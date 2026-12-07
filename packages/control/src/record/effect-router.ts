@@ -15,8 +15,99 @@ function sanitizeChannel(scope: string, runId?: string): string {
 
 export type RouterAdvisorEffect = Extract<M.Effect, { kind: "trigger_advisor" }>;
 export type GitSyncEffect = Extract<M.Effect, { kind: "sync_git" }>;
-export type HarnessTurnEffect = Extract<M.Effect, { kind: "invoke_harness_turn" }>;
 export type NotifyLiveEffect = Extract<M.Effect, { kind: "notify_live" }>;
+
+const HIDDEN_KEYS = new Set([
+  "hiddenRepo",
+  "hiddenMounts",
+  "hiddenCases",
+  "hiddenGoals",
+  "hiddenChecks",
+  "hiddenEvidence",
+  "hiddenSummary",
+  "hiddenDetails",
+  "hiddenGoalIds",
+]);
+
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Redacts hidden judge metadata, hidden goal commands/details, and hidden step diagnostics
+ * from deltas published on unauthenticated `t.live.<runId>.*` public streams (REQ-095).
+ */
+export function redactHiddenLiveDelta(
+  delta: unknown,
+  hiddenGoalIds?: ReadonlySet<string>,
+): unknown {
+  if (!isPlainObj(delta)) return delta;
+  const hiddenSet = new Set<string>(hiddenGoalIds ?? []);
+  const collectHiddenIds = (obj: Record<string, unknown>) => {
+    const rawIds = obj.hiddenGoalIds;
+    if (Array.isArray(rawIds)) {
+      for (const id of rawIds) if (typeof id === "string" && id) hiddenSet.add(id);
+    }
+    const verdict = isPlainObj(obj.verdict) ? obj.verdict : undefined;
+    const details = verdict && isPlainObj(verdict.details) ? verdict.details : undefined;
+    if (details && Array.isArray(details.hiddenGoalIds)) {
+      for (const id of details.hiddenGoalIds) if (typeof id === "string" && id) hiddenSet.add(id);
+    }
+  };
+  collectHiddenIds(delta);
+
+  const scrub = (val: unknown, depth: number): unknown => {
+    if (depth > 8 || val === null || val === undefined || typeof val !== "object") return val;
+    if (Array.isArray(val)) {
+      return val
+        .filter((item) => {
+          if (!isPlainObj(item)) return true;
+          if (item.hidden === true) return false;
+          const gid =
+            typeof item.goalId === "string"
+              ? item.goalId
+              : typeof item.id === "string"
+                ? item.id
+                : "";
+          if (gid && hiddenSet.has(gid)) return false;
+          return true;
+        })
+        .map((item) => scrub(item, depth + 1));
+    }
+    const src = val as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (HIDDEN_KEYS.has(k)) continue;
+      if (k === "goalChecks" && Array.isArray(v)) {
+        out[k] = v
+          .filter((c) => {
+            if (!isPlainObj(c)) return true;
+            if (c.hidden === true) return false;
+            return !(typeof c.goalId === "string" && hiddenSet.has(c.goalId));
+          })
+          .map((c) => scrub(c, depth + 1));
+        continue;
+      }
+      if (k === "stepResults" && Array.isArray(v)) {
+        out[k] = v
+          .filter((sr) => {
+            if (!isPlainObj(sr)) return true;
+            if (sr.hidden === true) return false;
+            return !(typeof sr.id === "string" && hiddenSet.has(sr.id));
+          })
+          .map((sr) => scrub(sr, depth + 1));
+        continue;
+      }
+      if (k === "goalId" && typeof v === "string" && hiddenSet.has(v)) {
+        out[k] = "[hidden]";
+        continue;
+      }
+      out[k] = scrub(v, depth + 1);
+    }
+    return out;
+  };
+  return scrub(delta, 0);
+}
 
 export interface EffectRouterDeps {
   readonly bus?: ControlBus;
@@ -45,16 +136,12 @@ export interface EffectRouterDeps {
     state: M.ControlState,
     signal: AbortSignal,
   ) => Promise<void>;
-  readonly enqueueHarnessTurn?: (
-    ef: HarnessTurnEffect,
-    state: M.ControlState,
-    signal: AbortSignal,
-  ) => Promise<void>;
   readonly onPersistedEvents?: (
     events: readonly M.StoredEvent[],
     state: M.ControlState,
   ) => void | Promise<void>;
   readonly publishLive?: (ef: NotifyLiveEffect) => Promise<void>;
+  readonly redactPublicLiveDelta?: (ef: NotifyLiveEffect, state: M.ControlState) => unknown;
   readonly onEffectError?: (ef: M.Effect, err: unknown) => void;
 }
 
@@ -108,7 +195,10 @@ export function createEffectRouter(deps: EffectRouterDeps): EffectRouter {
         const chan = sanitizeChannel(ef.scope, ef.runId);
         await deps.bus.publishLive(runLiveSubject(ef.runId ?? "global", chan), ef.delta);
         if (ef.publishPublic && ef.runId) {
-          await deps.bus.publishLive(publicLiveSubject(ef.runId, chan), ef.delta);
+          const publicDelta = deps.redactPublicLiveDelta
+            ? deps.redactPublicLiveDelta(ef, state)
+            : redactHiddenLiveDelta(ef.delta);
+          await deps.bus.publishLive(publicLiveSubject(ef.runId, chan), publicDelta);
         }
         return;
       }
@@ -170,17 +260,6 @@ export function createEffectRouter(deps: EffectRouterDeps): EffectRouter {
             (sig) => runGitSync(ef, state, sig),
             { onError: (err) => deps.onEffectError?.(ef, err) },
           ),
-        );
-        return;
-      }
-      case "invoke_harness_turn": {
-        if (!deps.enqueueHarnessTurn) return;
-        const scope = deps.getRunScope?.(ef.runId) ?? deps.rootScope;
-        const fn = deps.enqueueHarnessTurn;
-        void track(
-          scope.spawn(`harness:${ef.runId}:${ef.laneId}`, (sig) => fn(ef, state, sig), {
-            onError: (err) => deps.onEffectError?.(ef, err),
-          }),
         );
         return;
       }

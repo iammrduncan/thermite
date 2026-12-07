@@ -162,13 +162,13 @@ kb:
       { metric: "max_err", op: "<", value: 0.0001 },
     ]);
 
-    // Advisor models & merged_by alias
+    // Advisor models & merged_by alias (legacy strategist key stripped cleanly)
     assert.equal(m.models?.advisors?.teachers?.length, 2);
     assert.deepEqual(m.models?.advisors?.combiner, {
       providerKind: "google",
       modelId: "gemini-2.5-pro",
     });
-    assert.deepEqual(m.models?.advisors?.strategist, { modelId: "gpt-4.1" });
+    assert.equal(Object.hasOwn(m.models?.advisors ?? {}, "strategist"), false);
     assert.deepEqual(m.models?.advisors?.reviewer, {
       providerKind: "openai",
       modelId: "gpt-4.1-mini",
@@ -1309,10 +1309,11 @@ models:
           }
         }
 
-        // 6. Singleton KnowledgeStore must NOT return stale emptyScope after engine/worker writes
+        // 6. Singleton KnowledgeStore must NOT return stale emptyScope after engine/worker writes;
+        //    authoritative attempt outcomes are served live via virtual attempt-log/ (REQ-096).
         const afterKb = await rt.server.door.execute(
           "kb.search",
-          { query: "", collectionIds: [cmp.collectionId], limit: 20 },
+          { query: "", collectionIds: [cmp.collectionId], includeAttemptLog: true, limit: 20 },
           ownerCtx(),
         );
         const rawAfter = await rt.kb.search({
@@ -1327,24 +1328,27 @@ models:
         assert.equal(rawAfter.emptyScope, false, "singleton KB must not return stale emptyScope");
         assert.ok(
           afterKb.hits.length >= 2,
-          "Door kb.search must return both verdict and worker note",
+          "Door kb.search must return both virtual attempt-log verdict and worker note",
         );
         assert.ok(
-          afterKb.hits.some((h) => h.slot === "records" && h.kind === "verdict"),
-          "campaign KB collection must contain authoritative verdict record",
+          afterKb.hits.some((h) => h.slot === "records" && h.kind === "verdict" && h.virtual),
+          "campaign KB collection must expose live virtual attempt-log verdict",
         );
         assert.ok(
           afterKb.hits.some((h) => h.slot === "worker:lane-1" && h.kind === "note"),
           "campaign KB collection must contain worker note",
         );
-        const verdictHit = afterKb.hits.find((h) => h.slot === "records" && h.kind === "verdict");
+        const verdictHit = afterKb.hits.find(
+          (h) => h.slot === "records" && h.kind === "verdict" && h.virtual,
+        );
         assert.ok(verdictHit);
         const fullItem = await rt.server.door.execute(
           "kb.item_get",
           { itemId: verdictHit.itemId },
           ownerCtx(),
         );
-        assert.ok(fullItem.item.content.includes("Outcome: promoted"));
+        assert.equal(fullItem.item.virtual, true);
+        assert.match(fullItem.item.content, /Outcome:\*\*\s*promoted|Status:\*\*\s*promoted/i);
       } finally {
         runnerStop.abort();
         await runnerLoop;
@@ -1897,7 +1901,7 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       await record.dispatch({
         type: "advisor.completed",
         runId,
-        role: "strategist",
+        role: "teacher",
         directives: [
           { id: "d-active", kind: "focus", instruction: "Keep SIMD tiling", expiresAt: 10_000 },
           {

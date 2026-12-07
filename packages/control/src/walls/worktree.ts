@@ -67,6 +67,9 @@ export function runAttemptRefName(runId: string, attemptId: string): string {
 export function runFrontierRefName(runId: string, laneId: string): string {
   return `refs/thermite/runs/${refSegment(runId, "runId")}/frontier/${refSegment(laneId, "laneId")}`;
 }
+export function runWipPreviewRefName(runId: string, laneId: string, seq: number | string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/wip/${refSegment(laneId, "laneId")}/${refSegment(String(seq), "seq")}`;
+}
 export function runRefsPrefix(runId: string): string {
   return `refs/thermite/runs/${refSegment(runId, "runId")}/`;
 }
@@ -171,6 +174,82 @@ export async function validateAndDiffWorktree(
     await git(["add", "-A", "--", ...changedFiles], root, env);
     const dArgs = ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "HEAD"];
     return { changedFiles, patch: await git(dArgs, root, env) };
+  } finally {
+    await fs.rm(idx, { force: true });
+  }
+}
+export type SnapshotWorktreeOptions = R<
+  WorktreeValidateOptions & {
+    editablePaths: readonly string[];
+    message?: string;
+    author?: R<{ name: string; email: string }>;
+  }
+>;
+export type SnapshotWorktreeResult = R<{
+  commitRef: string;
+  refName: string;
+  changedFiles: string[];
+  patch: string;
+  dirty: boolean;
+}>;
+/**
+ * Creates a temporary commit snapshot of a dirty (or clean) trial worktree under `refName`
+ * without mutating `HEAD` or the worktree's index. Enforces `editable_paths` and immutable
+ * `runtime.dockerfile` via `validateAndDiffWorktree`. Used by advisory `worker_preview` jobs.
+ */
+export async function snapshotWorktreeToRef(
+  wtDir: string,
+  refName: string,
+  opts: SnapshotWorktreeOptions,
+): Promise<SnapshotWorktreeResult> {
+  if (
+    !refName ||
+    refName.startsWith("-") ||
+    !refName.startsWith("refs/") ||
+    refName.includes("..") ||
+    refName.includes("\0")
+  ) {
+    throw valE(`Invalid snapshot ref name: ${refName}`);
+  }
+  const diff = await validateAndDiffWorktree(
+    wtDir,
+    opts.editablePaths,
+    opts.manifest ? { manifest: opts.manifest } : undefined,
+  );
+  const root = await fs.realpath(wtDir);
+  const headSha = (await git(["rev-parse", "HEAD"], root)).trim();
+  if (!diff.changedFiles.length) {
+    await git(["update-ref", refName, headSha], root);
+    return { commitRef: headSha, refName, changedFiles: [], patch: "", dirty: false };
+  }
+  const idx = path.join(os.tmpdir(), `thermite-wip-idx-${randomBytes(6).toString("hex")}`);
+  try {
+    const [n, m] = [opts.author?.name ?? "Thermite", opts.author?.email ?? "thermite@local"];
+    const env = {
+      GIT_INDEX_FILE: idx,
+      GIT_AUTHOR_NAME: n,
+      GIT_AUTHOR_EMAIL: m,
+      GIT_COMMITTER_NAME: n,
+      GIT_COMMITTER_EMAIL: m,
+    };
+    await git(["read-tree", "HEAD"], root, env);
+    await git(["add", "-A", "--", ...diff.changedFiles], root, env);
+    const tree = (await git(["write-tree"], root, env)).trim();
+    const commitRef = (
+      await git(
+        ["commit-tree", tree, "-p", headSha, "-m", opts.message ?? "wip preview snapshot"],
+        root,
+        env,
+      )
+    ).trim();
+    await git(["update-ref", refName, commitRef], root);
+    return {
+      commitRef,
+      refName,
+      changedFiles: diff.changedFiles,
+      patch: diff.patch,
+      dirty: true,
+    };
   } finally {
     await fs.rm(idx, { force: true });
   }
@@ -308,6 +387,39 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       if (!isInsideRoot(mDir, mirrorDir)) return null;
       const out = await gDir(mirrorDir, "rev-parse", "--verify", `${ref}^{commit}`).catch(() => "");
       return out.trim() || null;
+    },
+    async removeBareMirror(repoId: string) {
+      checkId(repoId, "repoId");
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      await fs.rm(mirrorDir, { recursive: true, force: true });
+    },
+    async readUnifiedDiff(repoId: string, baseRef: string, headRef: string, maxBytes = 65_536) {
+      checkId(repoId, "repoId");
+      if (
+        !baseRef ||
+        !headRef ||
+        baseRef.startsWith("-") ||
+        headRef.startsWith("-") ||
+        baseRef.includes("\0") ||
+        headRef.includes("\0")
+      ) {
+        return null;
+      }
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      const out = await gDir(
+        mirrorDir,
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        baseRef,
+        headRef,
+      ).catch(() => "");
+      if (!out) return "";
+      if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+      return `${out.slice(0, Math.max(256, maxBytes - 64))}\n... [diff truncated at ${maxBytes} bytes]`;
     },
     async diffStat(repoId: string, baseRef: string, headRef: string) {
       checkId(repoId, "repoId");

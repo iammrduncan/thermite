@@ -59,7 +59,7 @@ export function HomeView({
     };
   });
 
-  const resolve = (need: Api.NeedSummary, resolution: "approve" | "decline" | "dismiss") => () => {
+  const resolve = (need: Api.NeedSummary, resolution: Api.NeedResolution) => () => {
     setBusyId(need.needId);
     setActErr("");
     const note = notes[need.needId]?.trim();
@@ -303,7 +303,7 @@ export function HomeView({
                                 onChange={(e) =>
                                   setNotes((p) => ({ ...p, [need.needId]: e.target.value }))
                                 }
-                                className="h-8 max-w-none bg-background text-xs"
+                                className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
                               />
                             ) : undefined
                           }
@@ -326,29 +326,18 @@ export function HomeView({
                           >
                             Inspect
                           </M.Act>
-                          <M.Act
-                            disabled={busy}
-                            onClick={resolve(need, "dismiss")}
-                            className="h-7.5 px-2.5 text-xs"
-                          >
-                            Dismiss
-                          </M.Act>
-                          <M.Act
-                            look="red"
-                            disabled={busy}
-                            onClick={resolve(need, "decline")}
-                            className="h-7.5 px-2.5 text-xs"
-                          >
-                            Decline
-                          </M.Act>
-                          <M.Act
-                            look="main"
-                            disabled={busy}
-                            onClick={resolve(need, "approve")}
-                            className="h-7.5 px-2.5 text-xs"
-                          >
-                            Approve
-                          </M.Act>
+                          {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
+                            <M.Act
+                              key={actSpec.resolution}
+                              look={actSpec.look === "plain" ? undefined : actSpec.look}
+                              disabled={busy}
+                              data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
+                              onClick={resolve(need, actSpec.resolution)}
+                              className="h-7.5 px-2.5 text-xs"
+                            >
+                              {actSpec.label}
+                            </M.Act>
+                          ))}
                         </M.NeedCard>
                       );
                     })}

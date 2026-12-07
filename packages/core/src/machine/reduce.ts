@@ -2,6 +2,7 @@ import * as B from "./breakers.ts";
 import { buildEventPublishEffect, type Effect, liveEffect, type ReduceResult } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as GF from "./goal-frontier.ts";
+import * as I from "./ideas.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
 import {
@@ -31,7 +32,12 @@ export function abortSubmittedAttempt(
   error?: string,
 ): S.AttemptState | undefined {
   if (!isAbortingJobOutcome(outcome)) return undefined;
-  if (!job.attemptId || job.rejudgeOf !== undefined || job.kind === "worker_preview") {
+  if (
+    !job.attemptId ||
+    job.rejudgeOf !== undefined ||
+    job.kind === "worker_preview" ||
+    job.executionRole === "worker_preview"
+  ) {
     return undefined;
   }
   const att = attempts[job.attemptId];
@@ -39,6 +45,48 @@ export function abortSubmittedAttempt(
   const detail = S.sanitizeJobError(error, 160);
   const abortedReason = detail ? `${outcome}: ${detail}` : outcome;
   return { ...att, status: "aborted", abortedReason, pendingNeedId: undefined };
+}
+
+function applyIdeaReleasedMap(
+  ideas: Readonly<Record<string, I.IdeaState>>,
+  prev: I.IdeaState,
+  now: number,
+  reason: string,
+  infra: boolean,
+): Readonly<Record<string, I.IdeaState>> {
+  const isInfra =
+    infra || reason === "infra_paused" || reason === "control_restarted" || reason === "run_paused";
+  const nextRetries = isInfra ? prev.releaseRetries : prev.releaseRetries + 1;
+  const stalled = !isInfra && nextRetries >= I.MAX_IDEA_RELEASE_RETRIES;
+  const { claimedByLaneId: _cl, claimToken: _ct, claimedAt: _ca, leaseUntil: _lu, ...rest } = prev;
+  const nextIdea: I.IdeaState = {
+    ...rest,
+    status: stalled ? "stalled" : "queued",
+    releaseRetries: nextRetries,
+    lastReleaseReason: reason,
+    updatedAt: now,
+  };
+  const updated = S.put(ideas, prev.ideaId, nextIdea);
+  return stalled ? I.pruneTerminalIdeas(updated, prev.runId) : updated;
+}
+
+function applyIdeaCompletedMap(
+  ideas: Readonly<Record<string, I.IdeaState>>,
+  prev: I.IdeaState,
+  now: number,
+  attemptId?: string,
+  outcome?: string,
+): Readonly<Record<string, I.IdeaState>> {
+  const { leaseUntil: _lu, ...rest } = prev;
+  const nextIdea: I.IdeaState = {
+    ...rest,
+    status: "completed",
+    ...(attemptId !== undefined ? { completedAttemptId: attemptId } : {}),
+    completedAt: now,
+    ...(outcome !== undefined ? { completedOutcome: outcome } : {}),
+    updatedAt: now,
+  };
+  return I.pruneTerminalIdeas(S.put(ideas, prev.ideaId, nextIdea), prev.runId);
 }
 
 export type ReplayEntry = Readonly<{ seq?: number; event: DomainEvent; now: number }>;
@@ -119,7 +167,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
 type TickEv = Extract<DomainEvent, { readonly type: "clock.tick" }>;
 function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
   const t = ev.now;
-  let { seq, jobs, machines, runs, attempts } = s;
+  let { seq, jobs, machines, runs, attempts, ideas } = s;
   const effects: Effect[] = [];
   const tickStored: StoredEvent[] = [];
   const tickPubs: Effect[] = [];
@@ -155,6 +203,30 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
           const { [abortedAtt.attemptId]: _dropA, ...pendingAudits } = rCur.pendingAudits;
           runs = S.put(runs, j.runId, { ...rCur, pendingAudits });
         }
+        if (abortedAtt.ideaId) {
+          const linked = ideas[abortedAtt.ideaId];
+          if (
+            linked &&
+            linked.runId === j.runId &&
+            linked.status === "claimed" &&
+            (abortedAtt.ideaClaimToken === undefined ||
+              linked.claimToken === abortedAtt.ideaClaimToken)
+          ) {
+            seq += 1;
+            const relEv: PersistedDomainEvent = {
+              type: "idea.released",
+              runId: j.runId,
+              ideaId: linked.ideaId,
+              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+              reason: "attempt_aborted",
+              infra: true,
+            };
+            const relSt: StoredEvent = { seq, at: t, event: relEv };
+            tickStored.push(relSt);
+            tickPubs.push(buildEventPublishEffect(relSt, j.runId));
+            ideas = applyIdeaReleasedMap(ideas, linked, t, "attempt_aborted", true);
+          }
+        }
       }
       const mCur = machines[j.machineId];
       if (mCur?.activeJobs.includes(j.jobId)) {
@@ -189,12 +261,99 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
       effects.push(liveEffect(`machine.${m.machineId}`, d));
     }
   }
-  for (const r of Object.values(runs)) {
+  for (const r0 of Object.values(runs)) {
+    let r = r0;
     const active = r.activeDirectives.filter((d) => !d.expiresAt || d.expiresAt > t);
-    if (active.length !== r.activeDirectives.length)
-      runs = S.put(runs, r.runId, { ...r, activeDirectives: active });
+    if (active.length !== r.activeDirectives.length) r = { ...r, activeDirectives: active };
+
+    // Bounded teacherRun lease timeout (persisted via tickStored + persist_pg)
+    if (r.teacherRun !== undefined && t >= r.teacherRun.leaseUntil) {
+      seq += 1;
+      const toEv: PersistedDomainEvent = {
+        type: "teacher.timed_out",
+        runId: r.runId,
+        token: r.teacherRun.token,
+        reason: "lease_expired",
+      };
+      const stEv: StoredEvent = { seq, at: t, event: toEv };
+      tickStored.push(stEv);
+      tickPubs.push(buildEventPublishEffect(stEv, r.runId));
+      const { teacherRun: _dropTr, ...restRun } = r;
+      r = restRun;
+      effects.push(liveEffect(`run.${r.runId}.advisor`, toEv, r.runId, S.isPublicLiveRun(r)));
+    }
+
+    // Periodic non-overlapping Teacher trigger (persisted via tickStored + persist_pg)
+    if (r.status === "running" && !r.advisorsPaused && r.teacherRun === undefined) {
+      const cfg = S.resolveBreakerConfig(r.config);
+      const baseline = r.teacherLastStartedAt ?? r.startedAt;
+      if (
+        cfg.teacherIntervalMs > 0 &&
+        baseline !== undefined &&
+        t - baseline >= cfg.teacherIntervalMs
+      ) {
+        seq += 1;
+        const token = `teacher:${r.runId}:${seq}`;
+        const leaseUntil = t + cfg.teacherLeaseMs;
+        const trigEv: PersistedDomainEvent = {
+          type: "teacher.triggered",
+          runId: r.runId,
+          token,
+          leaseUntil,
+          reason: "periodic",
+        };
+        const stEv: StoredEvent = { seq, at: t, event: trigEv };
+        tickStored.push(stEv);
+        tickPubs.push(buildEventPublishEffect(stEv, r.runId));
+        r = {
+          ...r,
+          teacherRun: { token, startedAt: t, leaseUntil, reason: "periodic" },
+          teacherLastStartedAt: t,
+          advisorLastAt: { ...r.advisorLastAt, teacher: t },
+        };
+        effects.push({
+          kind: "trigger_advisor",
+          runId: r.runId,
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: leaseUntil,
+        });
+        effects.push(liveEffect(`run.${r.runId}.advisor`, trigEv, r.runId, S.isPublicLiveRun(r)));
+      }
+    }
+
+    if (r !== r0) runs = S.put(runs, r.runId, r);
   }
-  const base = { ...s, seq, lastNow: Math.max(s.lastNow, t), jobs, machines, runs, attempts };
+  // Expired idea claim leases -> persisted synthetic idea.released via tickStored + persist_pg
+  for (const idea of Object.values(ideas)) {
+    if (idea.status !== "claimed" || idea.leaseUntil === undefined || t < idea.leaseUntil) continue;
+    if (I.hasActiveIdeaExecution({ jobs, attempts }, idea)) continue;
+    seq += 1;
+    const relEv: PersistedDomainEvent = {
+      type: "idea.released",
+      runId: idea.runId,
+      ideaId: idea.ideaId,
+      ...(idea.claimToken !== undefined ? { claimToken: idea.claimToken } : {}),
+      reason: "lease_expired",
+    };
+    const stEv: StoredEvent = { seq, at: t, event: relEv };
+    tickStored.push(stEv);
+    tickPubs.push(buildEventPublishEffect(stEv, idea.runId));
+    ideas = applyIdeaReleasedMap(ideas, idea, t, "lease_expired", false);
+    effects.push(
+      liveEffect(`run.${idea.runId}.idea`, relEv, idea.runId, S.isPublicLiveRun(runs[idea.runId])),
+    );
+  }
+  const base = {
+    ...s,
+    seq,
+    lastNow: Math.max(s.lastNow, t),
+    jobs,
+    machines,
+    runs,
+    attempts,
+    ideas,
+  };
   const aud = B.evaluateAuditTimeouts(base, t);
   if (!tickStored.length) {
     return { state: aud.state, effects: [...effects, ...aud.effects] };
@@ -234,7 +393,7 @@ const isBlockingRunNeed = (n: S.NeedState) =>
   (n.kind === "infra_paused" || n.kind === "custom" || n.kind === "planner_failed");
 
 const isSupersededBreakerNeed = (k: T.NeedKind) =>
-  k === "infra_paused" || k === "build_loop" || k === "planner_failed";
+  k === "infra_paused" || k === "build_loop" || k === "planner_failed" || k === "goal_stalled";
 
 function autoResolveNeeds(
   s: S.ControlState,
@@ -332,8 +491,27 @@ function resolveNeedRun(
     const res: S.LaneState = { ...b, status: "active", identicalInvalidStreak: 0 };
     return { ...run, lanes: S.put(run.lanes, l.laneId, res) };
   }
-  if (kind === "planner_failed")
-    return { ...run, planner: { ...run.planner, paused: false, invalidEpochStreak: 0 } };
+  if (kind === "goal_stalled") {
+    if (scope.laneId) {
+      const l = run.lanes[scope.laneId];
+      if (!l) return { ...run, noProgressStreak: 0, wipStreak: 0 };
+      const res: S.LaneState = {
+        ...l,
+        ...(l.pauseReason === "goal_stalled" ? { status: "active", pauseReason: undefined } : {}),
+        noProgressStreak: 0,
+        wipStreak: 0,
+      };
+      return { ...run, noProgressStreak: 0, lanes: S.put(run.lanes, l.laneId, res) };
+    }
+    return { ...run, noProgressStreak: 0, wipStreak: 0 };
+  }
+  if (kind === "planner_failed") {
+    const hasOtherBlockingNeed = Object.values(s.needs).some(
+      (n) => n.needId !== prev.needId && n.runId === run.runId && isBlockingRunNeed(n),
+    );
+    if (hasOtherBlockingNeed || run.status !== "paused") return run;
+    return { ...run, status: "running", startedAt: run.startedAt ?? now, advisorsPaused: false };
+  }
   if (kind === "research_oscillation" && scope.hypothesisId) {
     const h = run.hypotheses[scope.hypothesisId];
     if (!h) return undefined;
@@ -347,33 +525,34 @@ function resolveNeedRun(
 }
 
 function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunState {
-  const c0 = run.config;
-  const gitPolicy = patch.gitPolicy ? { ...c0.gitPolicy, ...patch.gitPolicy } : c0.gitPolicy;
-  const caps = patch.caps ? { ...c0.caps, ...patch.caps } : c0.caps;
-  const resources = patch.resources ? { ...c0.resources, ...patch.resources } : c0.resources;
-  const kb = patch.kb ? { ...c0.kb, ...patch.kb } : c0.kb;
+  const c0 = S.stripLegacyRunConfig(run.config);
+  const {
+    plannerModel: _pm,
+    plannerFallbackModel: _pfm,
+    plannerInvalidEpochLimit: _piel,
+    ...cleanPatch
+  } = patch as T.RunConfigPatch & Record<string, unknown>;
+  const gitPolicy = cleanPatch.gitPolicy
+    ? { ...c0.gitPolicy, ...cleanPatch.gitPolicy }
+    : c0.gitPolicy;
+  const caps = cleanPatch.caps ? { ...c0.caps, ...cleanPatch.caps } : c0.caps;
+  const resources = cleanPatch.resources
+    ? { ...c0.resources, ...cleanPatch.resources }
+    : c0.resources;
+  const kb = cleanPatch.kb ? { ...c0.kb, ...cleanPatch.kb } : c0.kb;
   const models =
-    patch.models !== undefined ? S.patchRunModelConfig(c0.models, patch.models) : c0.models;
-  const { models: _dropM, ...base } = { ...c0, ...patch, gitPolicy };
+    cleanPatch.models !== undefined
+      ? S.patchRunModelConfig(c0.models, cleanPatch.models)
+      : c0.models;
+  const { models: _dropM, ...base } = { ...c0, ...cleanPatch, gitPolicy };
   const rest = {
     ...(caps && { caps }),
     ...(resources && { resources }),
     ...(kb && { kb }),
     ...(models && { models }),
   };
-  const config: T.RunConfig = { ...base, ...rest, mode: run.mode };
-  const mp = patch.models;
-  const updP =
-    patch.plannerModel !== undefined ||
-    mp === null ||
-    mp?.default !== undefined ||
-    mp?.roles === null ||
-    mp?.roles?.planner !== undefined;
-  const activeModel = updP ? S.resolveRunModelSpec(config, "planner").modelId : undefined;
-  const planner = updP
-    ? { ...run.planner, activeModel, paused: false, usedFallback: false, invalidEpochStreak: 0 }
-    : run.planner;
-  return { ...run, mode: run.mode, config, planner };
+  const config: T.RunConfig = S.stripLegacyRunConfig({ ...base, ...rest, mode: run.mode });
+  return { ...run, mode: run.mode, config };
 }
 
 type FO1 = { p?: S.StatePatch; draft?: S.ControlState; rid?: string };
@@ -381,6 +560,8 @@ type FinOpts = FO1 & {
   extra?: readonly Effect[];
   syn?: readonly B.SyntheticNeed[];
   synJobs?: readonly B.SyntheticJob[];
+  synEvents?: readonly B.SyntheticEvent[];
+  storedEvent?: PersistedDomainEvent;
 };
 
 function reducePersisted(
@@ -391,18 +572,25 @@ function reducePersisted(
 ): ReduceResult {
   const pSeq = s.seq + 1;
   let seq = pSeq;
-  const ctx: B.BreakerCtx = { state: s, now, nextSeq: () => (seq += 1) };
+  const ctx: B.BreakerCtx = {
+    state: s,
+    now,
+    nextSeq: () => (seq += 1),
+    replayingPersisted,
+  };
   const eRid = "runId" in e ? e.runId : undefined;
   const run = eRid ? s.runs[eRid] : undefined;
   const fin = (tag: string, o: FinOpts = {}): ReduceResult => {
     const rid = o.rid ?? eRid;
     const base = o.draft ?? (o.p ? S.mergeState(s, o.p) : s);
     let needs = base.needs;
-    const primary: StoredEvent = { seq: pSeq, at: now, event: e };
+    const evToStore = o.storedEvent ?? e;
+    const primary: StoredEvent = { seq: pSeq, at: now, event: evToStore };
     const stored: StoredEvent[] = [primary];
     const pubs: Effect[] = [buildEventPublishEffect(primary, rid)];
     const synNeeds = replayingPersisted ? [] : (o.syn ?? []);
     const synJobs = replayingPersisted ? [] : (o.synJobs ?? []);
+    const synEvents = replayingPersisted ? [] : (o.synEvents ?? []);
     for (const item of synNeeds) {
       needs = S.put(needs, item.need.needId, item.need);
       const sn: StoredEvent = { seq: item.seq, at: now, event: item.event };
@@ -413,6 +601,11 @@ function reducePersisted(
       const sj: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(sj);
       pubs.push(buildEventPublishEffect(sj, item.job.runId));
+    }
+    for (const item of synEvents) {
+      const se: StoredEvent = { seq: item.seq, at: now, event: item.event };
+      stored.push(se);
+      pubs.push(buildEventPublishEffect(se, item.runId));
     }
     const nextSeq = replayingPersisted ? pSeq : seq;
     const next: S.ControlState = {
@@ -426,23 +619,22 @@ function reducePersisted(
     const scope = rid ? `run.${rid}.${tag}` : `machine.${tag}`;
     const pg: Effect = { kind: "persist_pg", events: stored, projections };
     const extra = o.extra ?? [];
-    return { state: next, effects: [pg, ...pubs, ...extra, liveEffect(scope, e, rid, pub)] };
+    return {
+      state: next,
+      effects: [pg, ...pubs, ...extra, liveEffect(scope, evToStore, rid, pub)],
+    };
   };
   const finM = (m: S.MachineState) => {
     if (replayingPersisted) return fin(m.machineId, { p: { m } });
     const res = applyMachineUpdate(ctx, m);
     return fin(m.machineId, { draft: res.state, extra: res.effects, synJobs: res.synJobs });
   };
-  const finB = (res: B.BreakerOut, tag: string) =>
-    fin(tag, { p: { r: res.run }, extra: res.effects, syn: res.syntheticNeeds });
 
   switch (e.type) {
     case "run.created": {
       if (s.runs[e.runId]) return noop(s);
       const { runId, campaignId, mode } = e;
-      const p = { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false };
-      const activeModel = S.resolveRunModelSpec(e.config, "planner").modelId;
-      const planner: S.PlannerState = { ...p, activeModel };
+      const cleanConfig = S.stripLegacyRunConfig({ ...e.config, mode });
       const status: T.RunStatus = e.initialStatus ?? "running";
       const bootstrap: T.RunBootstrapState | undefined =
         e.bootstrap ??
@@ -450,7 +642,7 @@ function reducePersisted(
           ? { status: "running", attempt: 1, startedAt: now, updatedAt: now }
           : undefined);
       const a = { runId, campaignId, mode, status };
-      const b = { config: { ...e.config, mode }, infraCrashStreak: 0, advisorsPaused: false };
+      const b = { config: cleanConfig, infraCrashStreak: 0, advisorsPaused: false };
       const c = { advisorLastAt: {}, activeDirectives: [], pendingAudits: {} };
       const initRevs =
         e.campaignYaml !== undefined && e.yamlSha256 !== undefined
@@ -468,7 +660,6 @@ function reducePersisted(
           : undefined;
       const d = {
         pendingRejudges: [],
-        planner,
         lanes: {},
         hypotheses: {},
         ...(status === "running" ? { startedAt: now } : {}),
@@ -507,22 +698,26 @@ function reducePersisted(
             lastInvalidHash: undefined,
           });
         }
-        const planner = run.planner.paused
-          ? { ...run.planner, paused: false, invalidEpochStreak: 0 }
-          : run.planner;
         nextRun = {
           ...nextRun,
           startedAt: run.startedAt ?? now,
           advisorsPaused: false,
           infraCrashStreak: 0,
           lanes,
-          planner,
         };
-      } else if (S.isTerminalRunStatus(e.status)) {
-        const { promotionSweepInFlightAttemptId: _dropSweep, ...termRest } = nextRun;
-        nextRun = { ...termRest, pendingAudits: {} };
+      } else {
+        const { teacherRun: _dropTeacher, ...nonRunningRest } = nextRun;
+        nextRun = nonRunningRest;
+        if (S.isTerminalRunStatus(e.status)) {
+          const { promotionSweepInFlightAttemptId: _dropSweep, ...termRest } = nextRun;
+          nextRun = { ...termRest, pendingAudits: {} };
+        }
       }
-      let draft = S.mergeState(s, { r: nextRun });
+      const nextIdeas = e.status === "closed" ? I.purgeRunIdeas(s.ideas, e.runId) : s.ideas;
+      let draft = S.mergeState(s, {
+        r: nextRun,
+        ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}),
+      });
       if (e.status === "running") {
         draft = autoResolveNeeds(
           draft,
@@ -766,6 +961,25 @@ function reducePersisted(
       };
       return fin("campaign", { p: { r: nextRun } });
     }
+    case "run.frontier_updated": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const pinned = GF.applyGoalFrontierPin(s, run, {
+        attemptId: e.attemptId,
+        ...(e.laneId !== undefined ? { laneId: e.laneId } : {}),
+      });
+      if (!pinned) return noop(s);
+      return fin("frontier", { p: { r: pinned } });
+    }
+    case "run.directive_added": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const dirs = S.mergeDirectives(
+        run.activeDirectives,
+        [e.directive],
+        e.directive.sourceRole ?? "owner",
+        now,
+      );
+      return fin("directive", { p: { r: { ...run, activeDirectives: dirs } } });
+    }
     case "run.bootstrap_proposed": {
       if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
         return noop(s);
@@ -1002,10 +1216,30 @@ function reducePersisted(
       const machineOk = replayingPersisted ? m !== undefined : S.isMachineEligible(m);
       if (!run || !m || !machineOk || s.jobs[e.jobId]) return noop(s);
       const a = e.attemptId ? s.attempts[e.attemptId] : undefined;
-      const { jobId, runId, attemptId, machineId, deviceIds, kind, deadlineAt, goalId, rejudgeOf } =
-        e;
+      const {
+        jobId,
+        runId,
+        attemptId,
+        machineId,
+        deviceIds,
+        kind,
+        deadlineAt,
+        goalId,
+        rejudgeOf,
+        executionRole,
+        cacheMounts,
+        cleanRoom,
+      } = e;
       const s1 = { jobId, runId, attemptId, laneId: e.laneId ?? a?.laneId, deviceIds, kind };
-      const spec = { ...s1, deadlineAt, ...(goalId ? { goalId } : {}), rejudgeOf };
+      const spec = {
+        ...s1,
+        deadlineAt,
+        ...(goalId ? { goalId } : {}),
+        rejudgeOf,
+        ...(executionRole !== undefined ? { executionRole } : {}),
+        ...(cacheMounts !== undefined ? { cacheMounts } : {}),
+        ...(cleanRoom !== undefined ? { cleanRoom } : {}),
+      };
       const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
       const rUpd =
         rejudgeOf !== undefined && run.pendingRejudges.includes(rejudgeOf)
@@ -1061,8 +1295,48 @@ function reducePersisted(
               ...(e.runtimeCacheHit !== undefined ? { runtimeCacheHit: e.runtimeCacheHit } : {}),
             }
           : abortedAtt;
-      const p = { r: nextRun, m: b.machine, j: done, ...(nextAtt ? { a: nextAtt } : {}) };
-      return fin("job", { p, rid: jr.runId, extra: b.effects, syn: b.syntheticNeeds });
+      const synEvents = [...b.syntheticEvents];
+      let nextIdeas = s.ideas;
+      if (abortedAtt?.ideaId && !replayingPersisted) {
+        const linked = s.ideas[abortedAtt.ideaId];
+        if (
+          linked &&
+          linked.runId === jr.runId &&
+          linked.status === "claimed" &&
+          (abortedAtt.ideaClaimToken === undefined ||
+            linked.claimToken === abortedAtt.ideaClaimToken)
+        ) {
+          const isInfra = outcome === "crash_infra" || outcome === "cancelled";
+          const relSeq = ctx.nextSeq();
+          synEvents.push({
+            seq: relSeq,
+            runId: jr.runId,
+            event: {
+              type: "idea.released",
+              runId: jr.runId,
+              ideaId: linked.ideaId,
+              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+              reason: "attempt_aborted",
+              infra: isInfra,
+            },
+          });
+          nextIdeas = applyIdeaReleasedMap(s.ideas, linked, now, "attempt_aborted", isInfra);
+        }
+      }
+      const p: S.StatePatch = {
+        r: nextRun,
+        m: b.machine,
+        j: done,
+        ...(nextAtt ? { a: nextAtt } : {}),
+        ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}),
+      };
+      return fin("job", {
+        p,
+        rid: jr.runId,
+        extra: b.effects,
+        syn: b.syntheticNeeds,
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "attempt.submitted": {
       if (!run || S.isTerminalRun(run) || s.attempts[e.attemptId]) return noop(s);
@@ -1073,12 +1347,17 @@ function reducePersisted(
       const uOpt = aUsage ? { usage: aUsage } : {};
       const campaignRevision = e.campaignRevision ?? run.campaignRevision;
       const judgeEpoch = e.judgeEpoch ?? run.judgeEpoch;
+      const frontierGeneration = e.frontierGeneration ?? run.frontierGeneration ?? 0;
       const a: S.AttemptState = {
         ...base,
         ...mOpt,
         ...uOpt,
         ...(e.baseCommitRef !== undefined ? { baseCommitRef: e.baseCommitRef } : {}),
         ...(e.changedFiles !== undefined ? { changedFiles: [...e.changedFiles] } : {}),
+        ...(e.ideaId !== undefined ? { ideaId: e.ideaId } : {}),
+        ...(e.ideaClaimToken !== undefined ? { ideaClaimToken: e.ideaClaimToken } : {}),
+        ...(e.targetGoalIds !== undefined ? { targetGoalIds: [...e.targetGoalIds] } : {}),
+        frontierGeneration,
         ...(campaignRevision !== undefined ? { campaignRevision } : {}),
         ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
         status: "submitted",
@@ -1111,7 +1390,37 @@ function reducePersisted(
         const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
         r = { ...run, pendingAudits };
       }
-      return fin("attempt", { p: { a: nextAtt, r } });
+      const synEvents: B.SyntheticEvent[] = [];
+      let nextIdeas = s.ideas;
+      if (a.ideaId && !replayingPersisted) {
+        const linked = s.ideas[a.ideaId];
+        if (
+          linked &&
+          linked.runId === e.runId &&
+          linked.status === "claimed" &&
+          (a.ideaClaimToken === undefined || linked.claimToken === a.ideaClaimToken)
+        ) {
+          const isInfra = e.outcome === "crash_infra" || e.outcome === "cancelled";
+          const relSeq = ctx.nextSeq();
+          synEvents.push({
+            seq: relSeq,
+            runId: e.runId,
+            event: {
+              type: "idea.released",
+              runId: e.runId,
+              ideaId: linked.ideaId,
+              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+              reason: "attempt_aborted",
+              infra: isInfra,
+            },
+          });
+          nextIdeas = applyIdeaReleasedMap(s.ideas, linked, now, "attempt_aborted", isInfra);
+        }
+      }
+      return fin("attempt", {
+        p: { a: nextAtt, r, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "attempt.judged": {
       if (!run) return noop(s);
@@ -1162,6 +1471,9 @@ function reducePersisted(
           ? { latestRuntimeImageDigest: runtimeImageDigest }
           : {}),
       };
+      const extra: Effect[] = [];
+      const synNeeds: B.SyntheticNeed[] = [];
+      const synEvents: B.SyntheticEvent[] = [];
       if (
         r.mode === "goal" &&
         !S.isTerminalRun(r) &&
@@ -1174,17 +1486,79 @@ function reducePersisted(
             j.attemptId === tid &&
             j.rejudgeOf === undefined &&
             j.kind !== "worker_preview" &&
+            j.executionRole !== "worker_preview" &&
             j.stepResults !== undefined,
         )?.stepResults;
-        r = GF.applyGoalJudgedToRun(r, a, verdict, jobStepResults);
+        const goalOut = GF.evaluateGoalJudgedOnRun(r, a, verdict, jobStepResults);
+        r = goalOut.run;
+        if (goalOut.rolledBack && !replayingPersisted) {
+          r = B.pushTeacherTrigger(
+            ctx,
+            r,
+            { reason: "goal_stalled", targetId: a.laneId },
+            extra,
+            synEvents,
+          );
+          const stallThreshold =
+            Math.max(S.resolveBreakerConfig(r.config).goalWipRepairLimit, 1) * 2;
+          if (
+            goalOut.laneNoProgressStreak >= stallThreshold &&
+            !S.hasOpenNeed(s, r.runId, "goal_stalled", { laneId: a.laneId })
+          ) {
+            synNeeds.push(
+              B.createSyntheticNeed(
+                {
+                  runId: r.runId,
+                  kind: "goal_stalled",
+                  scope: { laneId: a.laneId },
+                  summary: `Lane ${a.laneId} stalled after ${goalOut.laneNoProgressStreak} Goal attempts with no frontier progress`,
+                },
+                ctx.nextSeq(),
+                now,
+              ),
+            );
+          }
+        }
       }
       const o = verdict.outcome;
       const cand = o === "improve" || (run.mode === "goal" && o === "pass");
-      const role = cand ? "auditor" : o === "regress" ? "strategist" : null;
-      const reason = cand ? "candidate_audit" : "attempt_regressed";
-      const extra: Effect[] = [];
-      if (role) r = B.pushAdvisor(r, { role, reason, now, tid }, extra);
-      return fin("attempt", { p: { r, a }, extra });
+      if (cand) {
+        r = B.pushAdvisor(r, { role: "auditor", reason: "candidate_audit", now, tid }, extra);
+      } else if (o === "regress") {
+        r = B.pushTeacherTrigger(
+          ctx,
+          r,
+          { reason: "attempt_regressed", targetId: tid },
+          extra,
+          synEvents,
+        );
+      }
+      let nextIdeas = s.ideas;
+      if (rejudgeOf === undefined && target.ideaId && !replayingPersisted) {
+        const linked = s.ideas[target.ideaId];
+        if (linked && linked.runId === e.runId && !I.isTerminalIdeaStatus(linked.status)) {
+          const compSeq = ctx.nextSeq();
+          synEvents.push({
+            seq: compSeq,
+            runId: e.runId,
+            event: {
+              type: "idea.completed",
+              runId: e.runId,
+              ideaId: linked.ideaId,
+              attemptId: tid,
+              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+              outcome: verdict.outcome,
+            },
+          });
+          nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, tid, verdict.outcome);
+        }
+      }
+      return fin("attempt", {
+        p: { r, a, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
+        extra,
+        ...(synNeeds.length ? { syn: synNeeds } : {}),
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "attempt.rejudge_requested": {
       const a = s.attempts[e.attemptId];
@@ -1235,11 +1609,21 @@ function reducePersisted(
       };
       const policy = r.config.gitPolicy;
       const extra: Effect[] = [];
+      const synEvents: B.SyntheticEvent[] = [];
       if (policy.onChampion !== "none")
         extra.push({ kind: "sync_git", runId, attemptId, commitRef, policy });
-      const req = { role: "strategist" as const, reason: "attempt_promoted", now, tid: attemptId };
-      r = B.pushAdvisor(r, req, extra);
-      return fin("champion", { p: { r, a: { ...a, status: "promoted", metricDelta } }, extra });
+      r = B.pushTeacherTrigger(
+        ctx,
+        r,
+        { reason: "attempt_promoted", targetId: attemptId },
+        extra,
+        synEvents,
+      );
+      return fin("champion", {
+        p: { r, a: { ...a, status: "promoted", metricDelta } },
+        extra,
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "attempt.invalidated": {
       const a = s.attempts[e.attemptId];
@@ -1261,16 +1645,285 @@ function reducePersisted(
         },
       });
     }
+    case "idea.enqueued": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const ideaId = e.ideaId?.trim() || `idea:${e.runId}:${pSeq}`;
+      if (s.ideas[ideaId]) return noop(s);
+      const dedupeKey = e.dedupeKey?.trim() || I.computeIdeaDedupeKey(run.mode, e.title, e.payload);
+      const endorser = I.ideaEndorserKey(e.provenance);
+      const effectivePriority: I.IdeaPriority =
+        e.provenance.producerKind === "worker" && e.priority === "urgent" ? "high" : e.priority;
+
+      // Dedupe against currently active (queued || claimed) ideas in this run
+      let existing: I.IdeaState | undefined;
+      for (const cur of Object.values(s.ideas)) {
+        if (
+          cur.runId === e.runId &&
+          cur.dedupeKey === dedupeKey &&
+          (cur.status === "queued" || cur.status === "claimed")
+        ) {
+          existing = cur;
+          break;
+        }
+      }
+      if (existing) {
+        const alreadyEndorsed = existing.endorsedBy.includes(endorser);
+        const nextPriority = I.maxIdeaPriority(existing.priority, effectivePriority);
+        const nextScore =
+          e.score !== undefined
+            ? existing.score !== undefined
+              ? Math.max(existing.score, e.score)
+              : e.score
+            : existing.score;
+        if (alreadyEndorsed && nextPriority === existing.priority && nextScore === existing.score) {
+          return noop(s);
+        }
+        const endorsedBy = alreadyEndorsed
+          ? existing.endorsedBy
+          : [...existing.endorsedBy, endorser];
+        const merged: I.IdeaState = {
+          ...existing,
+          priority: nextPriority,
+          ...(nextScore !== undefined ? { score: nextScore } : {}),
+          endorsedBy,
+          endorsements: endorsedBy.length,
+          updatedAt: now,
+        };
+        // Keep original event shape (do NOT overwrite e.ideaId with existing.ideaId)
+        // so replay runs the exact same dedupe merge instead of hitting the exact-ideaId no-op guard.
+        return fin("idea", { p: { i: merged } });
+      }
+
+      if (!replayingPersisted) {
+        let queuedCount = 0;
+        for (const cur of Object.values(s.ideas)) {
+          if (cur.runId === e.runId && cur.status === "queued") queuedCount += 1;
+        }
+        if (queuedCount >= I.MAX_QUEUED_IDEAS_PER_RUN) return noop(s);
+      }
+
+      const idea: I.IdeaState = {
+        ideaId,
+        runId: e.runId,
+        title: e.title.trim().slice(0, I.MAX_IDEA_TITLE_CHARS),
+        ...(e.body !== undefined ? { body: e.body.slice(0, I.MAX_IDEA_BODY_CHARS) } : {}),
+        priority: effectivePriority,
+        ...(e.score !== undefined ? { score: e.score } : {}),
+        status: "queued",
+        ...(e.laneId !== undefined ? { laneId: e.laneId } : {}),
+        payload: e.payload,
+        provenance: e.provenance,
+        dedupeKey,
+        endorsements: 1,
+        endorsedBy: [endorser],
+        enqueuedAt: now,
+        updatedAt: now,
+        releaseRetries: 0,
+      };
+      const storedEvent: PersistedDomainEvent = e.ideaId ? e : { ...e, ideaId };
+      return fin("idea", { p: { i: idea }, storedEvent });
+    }
+    case "idea.updated": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const prev = s.ideas[e.ideaId];
+      if (!prev || prev.runId !== e.runId || prev.status !== "queued") return noop(s);
+      const nextTitle =
+        e.title !== undefined ? e.title.trim().slice(0, I.MAX_IDEA_TITLE_CHARS) : prev.title;
+      const nextPayload = e.payload ?? prev.payload;
+      const { body: _oldBody, score: _oldScore, laneId: _oldLane, ...rest } = prev;
+      const nextBody =
+        e.body === null
+          ? undefined
+          : e.body !== undefined
+            ? e.body.slice(0, I.MAX_IDEA_BODY_CHARS)
+            : prev.body;
+      const nextScore = e.score === null ? undefined : e.score !== undefined ? e.score : prev.score;
+      const nextLaneId =
+        e.laneId === null ? undefined : e.laneId !== undefined ? e.laneId : prev.laneId;
+      const nextIdea: I.IdeaState = {
+        ...rest,
+        title: nextTitle,
+        ...(nextBody !== undefined ? { body: nextBody } : {}),
+        priority: e.priority ?? prev.priority,
+        ...(nextScore !== undefined ? { score: nextScore } : {}),
+        ...(nextLaneId !== undefined ? { laneId: nextLaneId } : {}),
+        payload: nextPayload,
+        dedupeKey: I.computeIdeaDedupeKey(run.mode, nextTitle, nextPayload),
+        updatedAt: now,
+      };
+      return fin("idea", { p: { i: nextIdea } });
+    }
+    case "idea.claimed": {
+      if (run?.status !== "running") return noop(s);
+      const target = e.ideaId
+        ? (() => {
+            const c = s.ideas[e.ideaId];
+            return c &&
+              c.runId === e.runId &&
+              c.status === "queued" &&
+              (!c.laneId || c.laneId === e.laneId)
+              ? c
+              : undefined;
+          })()
+        : I.selectNextIdea(s, e.runId, e.laneId, now);
+      if (!target) return noop(s);
+      const leaseMs = e.leaseMs ?? S.resolveBreakerConfig(run.config).ideaLeaseMs;
+      const claimed: I.IdeaState = {
+        ...target,
+        status: "claimed",
+        claimedByLaneId: e.laneId,
+        claimToken: pSeq,
+        claimedAt: now,
+        leaseUntil: now + leaseMs,
+        updatedAt: now,
+      };
+      const storedEvent: PersistedDomainEvent = e.ideaId ? e : { ...e, ideaId: target.ideaId };
+      return fin("idea", { p: { i: claimed }, storedEvent });
+    }
+    case "idea.renewed": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const prev = s.ideas[e.ideaId];
+      if (
+        !prev ||
+        prev.runId !== e.runId ||
+        prev.status !== "claimed" ||
+        prev.claimToken !== e.claimToken ||
+        prev.claimedByLaneId !== e.laneId
+      ) {
+        return noop(s);
+      }
+      const leaseMs = e.leaseMs ?? S.resolveBreakerConfig(run.config).ideaLeaseMs;
+      const renewed: I.IdeaState = {
+        ...prev,
+        leaseUntil: now + leaseMs,
+        updatedAt: now,
+      };
+      return fin("idea", { p: { i: renewed } });
+    }
+    case "idea.released": {
+      if (!run) return noop(s);
+      const prev = s.ideas[e.ideaId];
+      if (!prev || prev.runId !== e.runId || prev.status !== "claimed") return noop(s);
+      if (e.claimToken !== undefined && prev.claimToken !== e.claimToken) return noop(s);
+      const nextIdeas = applyIdeaReleasedMap(s.ideas, prev, now, e.reason, e.infra === true);
+      return fin("idea", { p: { ideas: nextIdeas } });
+    }
+    case "idea.completed": {
+      if (!run) return noop(s);
+      const prev = s.ideas[e.ideaId];
+      if (!prev || prev.runId !== e.runId || I.isTerminalIdeaStatus(prev.status)) return noop(s);
+      if (
+        e.claimToken !== undefined &&
+        prev.claimToken !== undefined &&
+        prev.claimToken !== e.claimToken
+      ) {
+        return noop(s);
+      }
+      const nextIdeas = applyIdeaCompletedMap(s.ideas, prev, now, e.attemptId, e.outcome);
+      return fin("idea", { p: { ideas: nextIdeas } });
+    }
+    case "idea.dismissed": {
+      if (!run) return noop(s);
+      const prev = s.ideas[e.ideaId];
+      if (!prev || prev.runId !== e.runId || I.isTerminalIdeaStatus(prev.status)) return noop(s);
+      const {
+        claimedByLaneId: _cl,
+        claimToken: _ct,
+        claimedAt: _ca,
+        leaseUntil: _lu,
+        ...rest
+      } = prev;
+      const dismissed: I.IdeaState = {
+        ...rest,
+        status: e.supersededByIdeaId ? "superseded" : "dismissed",
+        dismissedReason: e.reason,
+        ...(e.supersededByIdeaId !== undefined ? { supersededByIdeaId: e.supersededByIdeaId } : {}),
+        dismissedAt: now,
+        updatedAt: now,
+      };
+      const nextIdeas = I.pruneTerminalIdeas(S.put(s.ideas, prev.ideaId, dismissed), e.runId);
+      return fin("idea", { p: { ideas: nextIdeas } });
+    }
+    case "teacher.triggered": {
+      if (run?.status !== "running" || run.advisorsPaused) return noop(s);
+      if (run.teacherRun !== undefined && now < run.teacherRun.leaseUntil) return noop(s);
+      const teacherRun: T.TeacherRunLease = {
+        token: e.token,
+        startedAt: now,
+        leaseUntil: e.leaseUntil,
+        reason: e.reason,
+      };
+      const nextRun: S.RunState = {
+        ...run,
+        teacherRun,
+        teacherLastStartedAt: now,
+        advisorLastAt: { ...run.advisorLastAt, teacher: now },
+      };
+      const extra: Effect[] = replayingPersisted
+        ? []
+        : [
+            {
+              kind: "trigger_advisor",
+              runId: e.runId,
+              role: "teacher",
+              ...(e.targetId !== undefined ? { targetId: e.targetId } : {}),
+              reason: e.reason,
+              deadlineAt: e.leaseUntil,
+            },
+          ];
+      return fin("advisor", { p: { r: nextRun }, extra });
+    }
+    case "teacher.timed_out": {
+      if (!run?.teacherRun || run.teacherRun.token !== e.token) return noop(s);
+      const { teacherRun: _dropTr, ...restRun } = run;
+      return fin("advisor", { p: { r: restRun } });
+    }
     case "planner.epoch_completed":
-      return run ? finB(B.evaluatePlannerEpoch(ctx, run, e), "planner") : noop(s);
-    case "research.round_recorded":
-      return run ? finB(B.evaluateResearchRound(ctx, run, e), "research") : noop(s);
+      // Retired role (REQ-094): retain replay no-op advancing seq/lastNow for historical logs.
+      return { state: { ...s, seq: pSeq, lastNow: Math.max(s.lastNow, now) }, effects: [] };
+    case "research.round_recorded": {
+      if (!run) return noop(s);
+      const res = B.evaluateResearchRound(ctx, run, e);
+      const synEvents = [...(res.syntheticEvents ?? [])];
+      let nextIdeas = s.ideas;
+      if (e.ideaId && !replayingPersisted) {
+        const linked = s.ideas[e.ideaId];
+        if (linked && linked.runId === e.runId && !I.isTerminalIdeaStatus(linked.status)) {
+          const compSeq = ctx.nextSeq();
+          synEvents.push({
+            seq: compSeq,
+            runId: e.runId,
+            event: {
+              type: "idea.completed",
+              runId: e.runId,
+              ideaId: linked.ideaId,
+              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+              outcome: e.decision,
+            },
+          });
+          nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, undefined, e.decision);
+        }
+      }
+      return fin("research", {
+        p: { r: res.run, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
+        extra: res.effects,
+        syn: res.syntheticNeeds,
+        ...(synEvents.length ? { synEvents } : {}),
+      });
+    }
     case "advisor.completed": {
       if (!run) return noop(s);
       const cur = run.activeDirectives;
       const dirs = e.directives?.length ? S.mergeDirectives(cur, e.directives, e.role, now) : cur;
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
-      const aud = B.evaluateAuditFinding(ctx, withDir, e);
+      const clearedTeacher =
+        e.role === "teacher" && withDir.teacherRun !== undefined
+          ? (() => {
+              const { teacherRun: _dropTr, ...rest } = withDir;
+              return rest;
+            })()
+          : withDir;
+      const aud = B.evaluateAuditFinding(ctx, clearedTeacher, e);
       const syn = replayingPersisted ? [] : aud.syntheticNeed ? [aud.syntheticNeed] : [];
       const nextRun = replayingPersisted ? (aud.replayRun ?? aud.run) : aud.run;
       return fin("advisor", {
@@ -1280,6 +1933,10 @@ function reducePersisted(
     }
     case "advisor.failed": {
       if (!run) return noop(s);
+      if (e.role === "teacher" && run.teacherRun !== undefined) {
+        const { teacherRun: _dropTr, ...rest } = run;
+        return fin("advisor", { p: { r: rest } });
+      }
       return fin("advisor");
     }
     case "audit.timed_out": {

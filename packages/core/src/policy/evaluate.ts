@@ -63,12 +63,33 @@ export function evaluatePolicy(
   const aOpts = req.callerKind ? { ...opts, callerKind: req.callerKind } : opts;
   const access = checkPolicyAccess(grant, req.capability, nowMs, aOpts);
   if (!access.ok) return access;
-  const { campaignIds: cs, runIds: rs } = access.grant.scope ?? {};
+  const { campaignIds: cs, runIds: rs, collectionIds: cols } = access.grant.scope ?? {};
+  const isKbCap = req.capability.startsWith("kb:");
+  const hasCamp = cs !== undefined && req.campaignId !== undefined && cs.includes(req.campaignId);
   const hasRun = rs !== undefined && req.runId !== undefined && rs.includes(req.runId);
-  if (cs && req.campaignId !== undefined && !cs.includes(req.campaignId))
+  const hasCol =
+    isKbCap &&
+    cols !== undefined &&
+    req.collectionId !== undefined &&
+    cols.includes(req.collectionId);
+  if (cols !== undefined) {
+    if (!isKbCap && cs === undefined && rs === undefined) {
+      return deny("FORBIDDEN", "Collection-scoped grant cannot access non-KB capabilities.");
+    }
+    if (isKbCap) {
+      if (req.collectionId !== undefined && !hasCol && !hasCamp && !hasRun) {
+        return deny("FORBIDDEN", "Collection out of scope.");
+      }
+      if (req.collectionId === undefined && cs === undefined && rs === undefined) {
+        return deny("FORBIDDEN", "Collection scope required.");
+      }
+    }
+  }
+  if (cs && req.campaignId !== undefined && !hasCamp)
     return deny("FORBIDDEN", "Campaign out of scope.");
-  if (rs && (req.runId === undefined || !hasRun)) return deny("FORBIDDEN", "Run out of scope.");
-  if (cs && req.campaignId === undefined && !hasRun)
+  if (rs && !hasCol && (req.runId === undefined || !hasRun))
+    return deny("FORBIDDEN", "Run out of scope.");
+  if (cs && req.campaignId === undefined && !hasRun && !hasCol)
     return deny("FORBIDDEN", "Campaign scope required.");
   const g = access.grant;
   const actor = { principalId: req.principalId, principalKind: g.principalKind, grantId: g.id };

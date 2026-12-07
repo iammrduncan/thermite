@@ -46,12 +46,14 @@ type InternalEntry = {
   bytes: number;
   turnGroup: number | null;
   sessionId: string | null;
+  noisyJobChunk: boolean;
 };
 
 type RunBucket = {
   items: InternalEntry[];
   bytes: number;
   nonTurnBytes: number;
+  noisyJobBytes: number;
   lastSeq: number;
   truncated: boolean;
   activeTurnBySession: Map<string, number>;
@@ -59,6 +61,21 @@ type RunBucket = {
 };
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isNoisyJobChunk = (subject: string, data: unknown): boolean => {
+  if (!subject.endsWith(".live.job")) return false;
+  if (!isObj(data)) return true;
+  if (
+    typeof data.stream === "string" ||
+    typeof data.text === "string" ||
+    typeof data.data === "string" ||
+    typeof data.chunk === "string"
+  ) {
+    return true;
+  }
+  const evType = typeof data.type === "string" ? data.type : "";
+  return !evType.includes(".");
+};
 
 const isDeltaObj = (v: unknown): v is DeltaObj =>
   isObj(v) &&
@@ -139,6 +156,7 @@ export class RunLiveBuffer {
       items: [],
       bytes: 0,
       nonTurnBytes: 0,
+      noisyJobBytes: 0,
       lastSeq: 0,
       truncated: false,
       activeTurnBySession: new Map(),
@@ -208,18 +226,36 @@ export class RunLiveBuffer {
       if (tg === oldestTurn) bucket.activeTurnBySession.delete(sid);
     }
     if (bucket.turnOrder.length > 0) {
-      while (bucket.items.length > 0 && bucket.items[0]?.turnGroup === null) {
+      while (
+        bucket.items.length > 0 &&
+        bucket.items[0]?.turnGroup === null &&
+        bucket.items[0]?.noisyJobChunk
+      ) {
         const dropped = bucket.items.shift();
         if (dropped) {
           bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
           bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+          bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
         }
       }
     }
     return true;
   }
 
+  #evictOldestNoisyJobChunk(bucket: RunBucket): boolean {
+    const idx = bucket.items.findIndex((item) => item.turnGroup === null && item.noisyJobChunk);
+    if (idx < 0) return false;
+    const [dropped] = bucket.items.splice(idx, 1);
+    if (!dropped) return false;
+    bucket.truncated = true;
+    bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+    bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+    bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
+    return true;
+  }
+
   #evictOldestNonTurn(bucket: RunBucket): boolean {
+    if (this.#evictOldestNoisyJobChunk(bucket)) return true;
     const idx = bucket.items.findIndex((item) => item.turnGroup === null);
     if (idx < 0) return false;
     const [dropped] = bucket.items.splice(idx, 1);
@@ -237,6 +273,9 @@ export class RunLiveBuffer {
     bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
     if (dropped.turnGroup === null) {
       bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+      if (dropped.noisyJobChunk) {
+        bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - dropped.bytes);
+      }
     } else {
       const stillPresent = bucket.items.some((item) => item.turnGroup === dropped.turnGroup);
       if (!stillPresent) {
@@ -298,6 +337,9 @@ export class RunLiveBuffer {
         bucket.bytes = Math.max(0, bucket.bytes - target.bytes) + nextBytes;
         if (target.turnGroup === null) {
           bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - target.bytes) + nextBytes;
+          if (target.noisyJobChunk) {
+            bucket.noisyJobBytes = Math.max(0, bucket.noisyJobBytes - target.bytes) + nextBytes;
+          }
         }
         target.entry = nextEntry;
         target.bytes = nextBytes;
@@ -345,10 +387,12 @@ export class RunLiveBuffer {
       bytes = entryByteSize(entry);
     }
 
-    bucket.items.push({ entry, bytes, turnGroup, sessionId });
+    const noisy = turnGroup === null && isNoisyJobChunk(subject, data);
+    bucket.items.push({ entry, bytes, turnGroup, sessionId, noisyJobChunk: noisy });
     bucket.bytes += bytes;
     if (turnGroup === null) {
       bucket.nonTurnBytes += bytes;
+      if (noisy) bucket.noisyJobBytes += bytes;
     }
     this.#enforceBounds(bucket);
     return entry;

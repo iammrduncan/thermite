@@ -1079,11 +1079,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
         snapshotDir,
         goals: [{ id: "g1", run: "true" }],
       });
-      assert.equal(seenDeadlines.length, 1);
-      assert.equal(
-        seenDeadlines[0],
-        fixedNow + 1_234_000,
-        "execJob must honor manifest.limits.timeoutMs from run.campaignYaml",
+      assert.equal(seenDeadlines.length, 2);
+      assert.deepEqual(
+        seenDeadlines,
+        [fixedNow + 1_234_000, fixedNow + 1_234_000],
+        "execJob (judge + clean-room confirmation) must honor manifest.limits.timeoutMs from run.campaignYaml",
       );
     } finally {
       await srv.close();

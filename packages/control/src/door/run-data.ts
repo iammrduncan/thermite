@@ -587,16 +587,21 @@ export async function mutateRunDirectives(opts: {
       id: `dir_${randomBytes(6).toString("hex")}`,
       kind: parsed.data.kind,
       instruction: parsed.data.instruction,
+      sourceRole: "owner",
       ...(parsed.data.laneId ? { laneId: parsed.data.laneId } : {}),
       ...(parsed.data.pathPattern ? { pathPattern: parsed.data.pathPattern } : {}),
       ...(parsed.data.condition ? { condition: parsed.data.condition } : {}),
     };
+    const actor = {
+      principalId: opts.auth.principalId,
+      principalKind: opts.auth.grant?.principalKind ?? ("owner_session" as const),
+      ...(opts.auth.grant?.id ? { grantId: opts.auth.grant.id } : {}),
+    };
     await opts.record.dispatch({
-      type: "advisor.completed",
+      type: "run.directive_added",
       runId: opts.runId,
-      role: "strategist",
-      targetId: "owner",
-      directives: [dir],
+      directive: dir,
+      actor,
     });
   } else {
     const dismissed = new Set(getDismissedDirectiveIds(run));

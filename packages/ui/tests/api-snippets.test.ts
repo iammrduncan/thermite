@@ -363,6 +363,302 @@ describe("UI app api.ts CORE_ACTIONS routing through ThermiteClient", () => {
       },
     );
   });
+
+  it("routes all Wave 3B P1 CORE_ACTIONS (frontier, ideas, KB v2, tokens scope.collectionIds) through ThermiteClient", async () => {
+    const sampleIdea = {
+      ideaId: "idea_1",
+      runId: "run_1",
+      title: "Tile matmul 64x64",
+      body: "Use shared memory tiling",
+      priority: "high" as const,
+      status: "queued" as const,
+      payload: { mode: "goal" as const, targetGoalIds: ["g_speed"] },
+      provenance: { producerKind: "owner" as const, producerId: "owner_1" },
+      dedupeKey: "k_tile_64",
+      endorsements: 1,
+      endorsedBy: ["owner_1"],
+      enqueuedAt: 1700000000000,
+      updatedAt: 1700000000000,
+      releaseRetries: 0,
+    };
+    const sampleCol = {
+      collectionId: "col_gen",
+      name: "cuda-handbook",
+      kind: "shared" as const,
+      autoGrantNewCampaigns: true,
+      itemCount: 3,
+      updatedAt: "2026-12-06T00:00:00Z",
+    };
+    const sampleItem = {
+      itemId: "99",
+      collectionId: "col_gen",
+      slot: "owner",
+      kind: "lesson",
+      path: "lessons/warp.md",
+      version: 2,
+      title: "Warp divergence notes",
+      content: "Avoid branch divergence inside inner loop.",
+      authority: 1,
+      updatedAt: "2026-12-06T00:00:00Z",
+    };
+
+    await withMockFetch(
+      ({ method, url }) => {
+        if (method === "POST" && url === "/v1/runs/run_1/frontier") {
+          return {
+            body: {
+              runId: "run_1",
+              pinnedBaseAttemptId: "att_42",
+              frontierAttemptId: "att_42",
+              frontierGeneration: 3,
+            },
+          };
+        }
+        if (method === "GET" && url.startsWith("/v1/runs/run_1/ideas")) {
+          return { body: { runId: "run_1", ideas: [sampleIdea], total: 1 } };
+        }
+        if (method === "POST" && url === "/v1/runs/run_1/ideas") {
+          return { status: 201, body: { idea: sampleIdea, deduplicated: false } };
+        }
+        if (method === "PATCH" && url === "/v1/runs/run_1/ideas/idea_1") {
+          return { body: { idea: { ...sampleIdea, priority: "urgent" } } };
+        }
+        if (method === "POST" && url === "/v1/runs/run_1/ideas/idea_1/dismiss") {
+          return { body: { idea: { ...sampleIdea, status: "dismissed" } } };
+        }
+        if (method === "GET" && url.startsWith("/v1/kb/collections")) {
+          return { body: { collections: [sampleCol] } };
+        }
+        if (method === "POST" && url === "/v1/kb/collections") {
+          return {
+            status: 201,
+            body: {
+              collectionId: "col_priv",
+              name: "thermy-vault",
+              kind: "private",
+              autoGrantNewCampaigns: false,
+            },
+          };
+        }
+        if (method === "PATCH" && url === "/v1/kb/collections/col_gen") {
+          return { body: { ...sampleCol, autoGrantNewCampaigns: false } };
+        }
+        if (method === "GET" && url.startsWith("/v1/kb/tree")) {
+          return {
+            body: {
+              collectionId: "col_gen",
+              prefix: "",
+              entries: [
+                { path: "lessons", name: "lessons", type: "folder", childCount: 1 },
+                {
+                  path: "lessons/warp.md",
+                  name: "warp.md",
+                  type: "file",
+                  itemId: "99",
+                  kind: "lesson",
+                },
+              ],
+            },
+          };
+        }
+        if (method === "POST" && url === "/v1/kb/search") {
+          return {
+            body: {
+              hits: [
+                {
+                  itemId: "99",
+                  collectionId: "col_gen",
+                  slot: "owner",
+                  kind: "lesson",
+                  path: "lessons/warp.md",
+                  title: "Warp divergence notes",
+                  snippet: "Avoid branch divergence",
+                  score: 0.91,
+                },
+              ],
+            },
+          };
+        }
+        if (method === "POST" && url === "/v1/kb/collections/col_gen/items") {
+          return {
+            status: 201,
+            body: {
+              itemId: "99",
+              versionId: "ver_1",
+              collectionId: "col_gen",
+              path: "lessons/warp.md",
+              version: 1,
+            },
+          };
+        }
+        if (method === "PATCH" && url === "/v1/kb/items/99") {
+          return { body: { item: sampleItem } };
+        }
+        if (method === "DELETE" && url === "/v1/kb/items/99") {
+          return { body: { itemId: "99", collectionId: "col_gen", deleted: true } };
+        }
+        if (method === "POST" && url === "/v1/kb/collections/col_gen/upload") {
+          return {
+            status: 201,
+            body: {
+              itemId: "100",
+              versionId: "ver_1",
+              collectionId: "col_gen",
+              path: "uploads/notes.md",
+              filename: "notes.md",
+              mime: "text/markdown",
+              rawSha256: "a".repeat(64),
+              sizeBytes: 12,
+              extractedChars: 12,
+            },
+          };
+        }
+        if (method === "GET" && url === "/v1/tokens") {
+          return {
+            body: {
+              grants: [
+                {
+                  id: "tok_1",
+                  label: "thermy",
+                  principalKind: "delegated_agent",
+                  capabilities: ["kb:read", "kb:write"],
+                  scope: { collectionIds: ["col_priv"] },
+                  grantedBy: "owner",
+                  createdAt: "2026-12-06T00:00:00Z",
+                },
+              ],
+            },
+          };
+        }
+        if (method === "POST" && url === "/v1/tokens") {
+          return {
+            status: 201,
+            body: {
+              token: "th_test_token_value",
+              grant: {
+                id: "tok_2",
+                label: "thermy-vault-agent",
+                principalKind: "delegated_agent",
+                capabilities: ["kb:read", "kb:write"],
+                scope: { collectionIds: ["col_priv"] },
+                grantedBy: "owner",
+                createdAt: "2026-12-06T00:00:00Z",
+              },
+            },
+          };
+        }
+        if (method === "DELETE" && url === "/v1/tokens/tok_2") {
+          return { body: { grantId: "tok_2", revoked: true } };
+        }
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Unhandled ${method} ${url}` } },
+        };
+      },
+      async (calls) => {
+        const front = await Api.setRunFrontier({ runId: "run_1", attemptId: "att_42" });
+        assert.equal(front.frontierAttemptId, "att_42");
+
+        const ideas = await Api.listIdeas({ runId: "run_1", status: "queued" });
+        assert.equal(ideas.ideas.length, 1);
+
+        const enq = await Api.enqueueIdea({
+          runId: "run_1",
+          title: "Tile matmul 64x64",
+          priority: "high",
+        });
+        assert.equal(enq.idea.ideaId, "idea_1");
+
+        const updIdea = await Api.updateIdea({
+          runId: "run_1",
+          ideaId: "idea_1",
+          priority: "urgent",
+        });
+        assert.equal(updIdea.idea.priority, "urgent");
+
+        const dism = await Api.dismissIdea({
+          runId: "run_1",
+          ideaId: "idea_1",
+          reason: "done",
+        });
+        assert.equal(dism.idea.status, "dismissed");
+
+        const cols = await Api.listKbCollections({ kind: "shared" });
+        assert.equal(cols.collections[0]?.autoGrantNewCampaigns, true);
+
+        const createdCol = await Api.createKbCollection({
+          name: "thermy-vault",
+          kind: "private",
+        });
+        assert.equal(createdCol.kind, "private");
+
+        const updatedCol = await Api.updateKbCollection({
+          collectionId: "col_gen",
+          autoGrantNewCampaigns: false,
+        });
+        assert.equal(updatedCol.autoGrantNewCampaigns, false);
+
+        const tree = await Api.getKbTree({ collectionId: "col_gen", depth: 2 });
+        assert.equal(tree.entries.length, 2);
+
+        const searched = await Api.searchKb({
+          query: "warp",
+          collectionIds: ["col_gen"],
+          pathPrefix: "lessons",
+          includeGranted: true,
+          include_transcripts: false,
+        });
+        assert.equal(searched.hits[0]?.path, "lessons/warp.md");
+
+        const written = await Api.writeKbItem({
+          collectionId: "col_gen",
+          kind: "lesson",
+          path: "lessons/warp.md",
+          title: "Warp divergence notes",
+          content: "Avoid branch divergence.",
+        });
+        assert.equal(written.itemId, "99");
+
+        const updatedItem = await Api.updateKbItem({
+          itemId: "99",
+          title: "Warp divergence notes",
+          path: "lessons/warp.md",
+          expectedVersion: 1,
+        });
+        assert.equal(updatedItem.item.version, 2);
+
+        const deletedItem = await Api.deleteKbItem("99");
+        assert.equal(deletedItem.deleted, true);
+
+        const uploaded = await Api.uploadKbItem({
+          collectionId: "col_gen",
+          filename: "notes.md",
+          mime: "text/markdown",
+          contentBase64: "IyBOb3Rlcwo=",
+          path: "uploads/notes.md",
+        });
+        assert.equal(uploaded.itemId, "100");
+
+        const tokens = await Api.listTokens();
+        assert.deepEqual(tokens.grants[0]?.scope?.collectionIds, ["col_priv"]);
+
+        const createdTok = await Api.createToken({
+          label: "thermy-vault-agent",
+          principalKind: "delegated_agent",
+          profile: "operator",
+          scope: { collectionIds: ["col_priv"] as readonly string[] },
+        });
+        assert.equal(createdTok.grant.id, "tok_2");
+
+        const revokedTok = await Api.revokeToken("tok_2");
+        assert.equal(revokedTok.revoked, true);
+
+        for (const c of calls) {
+          assert.equal(c.credentials, "same-origin", `missing credentials on ${c.method} ${c.url}`);
+        }
+      },
+    );
+  });
 });
 
 describe("Portal SDK snippet generation (snippets.ts)", () => {

@@ -159,7 +159,10 @@ export async function resolvePluginProgressMap(
 }
 
 const isIgnoredGoalJob = (j: M.JobState): boolean =>
-  j.kind === "worker_preview" || j.laneId === "prepare-runtime" || j.jobId.includes(":prep_");
+  j.kind === "worker_preview" ||
+  j.executionRole === "worker_preview" ||
+  j.laneId === "prepare-runtime" ||
+  j.jobId.includes(":prep_");
 
 export function buildGoalFrontierSummary(run: M.RunState): Api.GoalFrontierSummary {
   const wipLimit = M.resolveBreakerConfig(run.config).goalWipRepairLimit;
@@ -276,11 +279,16 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
           : "failed"
       : undefined;
 
+  const hiddenGoalIdSet = new Set<string>(
+    asArr(latestDet.hiddenGoalIds).filter((x): x is string => typeof x === "string"),
+  );
   const specs = mf?.goals?.length
     ? mf.goals.slice(0, 50)
     : (latestChecks.length ? latestChecks : frontierChecks).map((c) => ({
         id: c.goalId,
         run: c.command,
+        kind: undefined as Api.GoalProgress["kind"],
+        hidden: hiddenGoalIdSet.has(c.goalId) || undefined,
         metric: c.metric,
         op: c.op,
         value: c.target,
@@ -429,7 +437,9 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
 
     return clean({
       id: g.id,
-      command: g.run,
+      command: g.run ?? "",
+      kind: g.kind,
+      hidden: g.hidden ? true : undefined,
       status,
       metric: g.metric ?? displayChk?.metric,
       op: g.op ?? displayChk?.op,

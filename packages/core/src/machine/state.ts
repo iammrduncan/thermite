@@ -1,5 +1,6 @@
 import type { ActorRef } from "../policy/index.ts";
 import { scrubDiagnosticSecrets } from "./diagnostics.ts";
+import type { IdeaState } from "./ideas.ts";
 import type * as T from "./types.ts";
 import { DEFAULT_BREAKER_CONFIG } from "./types.ts";
 
@@ -26,6 +27,7 @@ type LaneGoal = {
   frontierStage?: T.GoalFrontierStage;
   frontierMetMask?: Strs;
   frontierProximity?: number;
+  pinnedBaseAttemptId?: string;
   wipHeadAttemptId?: string;
   wipStreak?: number;
   noProgressStreak?: number;
@@ -33,15 +35,12 @@ type LaneGoal = {
 export type LaneState = R<
   Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string } & LaneGoal
 >;
-type Plan1 = { lastEpoch: number; invalidEpochStreak: number; paused: boolean };
-type Plan2 = { activeModel?: string; usedFallback: boolean; lastError?: string };
-export type PlannerState = R<Plan1 & Plan2>;
 type Hyp1 = { hypothesisId: string; status: HypothesisStatus; resumedAtRound?: number };
 export type HypothesisState = R<Hyp1 & { history: readonly T.ResearchRoundEntry[] }>;
 type R1 = { runId: string; campaignId: string; mode: T.RunMode; status: T.RunStatus };
 type R2 = { config: T.RunConfig; championAttemptId?: string; infraCrashStreak: number };
 type R3 = { advisorsPaused: boolean; advisorLastAt: AdvAt; activeDirectives: Dirs };
-type R4 = { pendingAudits: MapOf<PendingAuditState>; pendingRejudges: Strs; planner: PlannerState };
+type R4 = { pendingAudits: MapOf<PendingAuditState>; pendingRejudges: Strs };
 type R5 = { lanes: MapOf<LaneState>; hypotheses: MapOf<HypothesisState> };
 export type RunState = R<
   R1 &
@@ -83,6 +82,8 @@ export type RunState = R<
       pinnedBaseAttemptId?: string;
       promotionSweepInFlightAttemptId?: string;
       goalFootprints?: Readonly<Record<string, Strs>>;
+      teacherRun?: T.TeacherRunLease;
+      teacherLastStartedAt?: number;
     }
 >;
 type M1 = {
@@ -126,7 +127,8 @@ type JE2 = {
   runtimeCacheHit?: boolean;
   stepResults?: readonly T.JobStepResult[];
 };
-export type JobState = Omit<T.JobSpec, "commitRef" | "reason"> & R<JE1 & JE2>;
+export type JobState = Omit<T.JobSpec, "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts"> &
+  R<JE1 & JE2>;
 type A1 = { attemptId: string; runId: string; laneId: string; parentId?: string };
 type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?: T.Verdict };
 type A3 = { judgePlugin?: string; judgeVersion?: string; verdicts: JRecs; rejudges: JRecs };
@@ -145,16 +147,30 @@ export type AttemptState = R<
       baseCommitRef?: string;
       changedFiles?: Strs;
       abortedReason?: string;
+      ideaId?: string;
+      ideaClaimToken?: number;
+      targetGoalIds?: Strs;
+      frontierGeneration?: number;
     }
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type N2 = { status: NeedStatus; openedAt: number; deadlineAt?: number; resolvedAt?: number };
 export type NeedState = R<N1 & N2 & { resolution?: T.NeedResolution; resolvedBy?: ActorRef }>;
 type C1 = { seq: number; lastNow: number; runs: MapOf<RunState>; machines: MapOf<MachineState> };
-type C2 = { jobs: MapOf<JobState>; attempts: MapOf<AttemptState>; needs: MapOf<NeedState> };
+type C2 = {
+  jobs: MapOf<JobState>;
+  attempts: MapOf<AttemptState>;
+  needs: MapOf<NeedState>;
+  ideas: MapOf<IdeaState>;
+};
 export type ControlState = R<C1 & C2>;
 type SP1 = { r?: RunState; m?: MachineState; j?: JobState };
-export type StatePatch = SP1 & { a?: AttemptState; n?: NeedState };
+export type StatePatch = SP1 & {
+  a?: AttemptState;
+  n?: NeedState;
+  i?: IdeaState;
+  ideas?: MapOf<IdeaState>;
+};
 
 export const put = <V>(m: MapOf<V>, k: string, v: V): MapOf<V> => ({ ...m, [k]: v });
 export const mergeState = (s: ControlState, p: StatePatch): ControlState => ({
@@ -164,32 +180,65 @@ export const mergeState = (s: ControlState, p: StatePatch): ControlState => ({
   jobs: p.j ? put(s.jobs, p.j.jobId, p.j) : s.jobs,
   attempts: p.a ? put(s.attempts, p.a.attemptId, p.a) : s.attempts,
   needs: p.n ? put(s.needs, p.n.needId, p.n) : s.needs,
+  ideas: p.ideas ? p.ideas : p.i ? put(s.ideas, p.i.ideaId, p.i) : s.ideas,
 });
 export function createInitialState(): ControlState {
-  return { seq: 0, lastNow: 0, runs: {}, machines: {}, jobs: {}, attempts: {}, needs: {} };
+  return {
+    seq: 0,
+    lastNow: 0,
+    runs: {},
+    machines: {},
+    jobs: {},
+    attempts: {},
+    needs: {},
+    ideas: {},
+  };
 }
 export const upsertOp = (table: T.ProjectionTable, id: string, data: unknown, runId?: string) =>
   ({ table, op: "upsert", id, ...(runId !== undefined ? { runId } : {}), data }) as T.ProjectionOp;
+export const deleteOp = (table: T.ProjectionTable, id: string, runId?: string) =>
+  ({
+    table,
+    op: "delete",
+    id,
+    ...(runId !== undefined ? { runId } : {}),
+    data: null,
+  }) as T.ProjectionOp;
 
 export function diffProjections(prev: ControlState, next: ControlState): T.ProjectionOp[] {
   const ops: T.ProjectionOp[] = [];
   type Opt<V> = MapOf<V> | undefined;
   type Rid<V> = (v: V) => string;
   const diff = <V>(t: T.ProjectionTable, p: Opt<V>, n: MapOf<V>, rid?: Rid<V>, pfx = "") => {
+    if (n === p) return;
     for (const [k, v] of Object.entries(n))
       if (v !== p?.[k]) ops.push(upsertOp(t, `${pfx}${k}`, v, rid?.(v)));
+    if (p) {
+      for (const [k, v] of Object.entries(p))
+        if (!Object.hasOwn(n, k)) ops.push(deleteOp(t, `${pfx}${k}`, rid?.(v)));
+    }
   };
-  for (const [id, r] of Object.entries(next.runs)) {
-    const pr = prev.runs[id];
-    if (r === pr) continue;
-    ops.push(upsertOp("runs", id, r, id));
-    diff("lanes", pr?.lanes, r.lanes, () => id, `${id}:`);
-    diff("hypotheses", pr?.hypotheses, r.hypotheses, () => id, `${id}:`);
+  if (next.runs !== prev.runs) {
+    for (const [id, r] of Object.entries(next.runs)) {
+      const pr = prev.runs[id];
+      if (r === pr) continue;
+      ops.push(upsertOp("runs", id, r, id));
+      diff("lanes", pr?.lanes, r.lanes, () => id, `${id}:`);
+      diff("hypotheses", pr?.hypotheses, r.hypotheses, () => id, `${id}:`);
+    }
+    for (const [id, pr] of Object.entries(prev.runs)) {
+      if (Object.hasOwn(next.runs, id)) continue;
+      ops.push(deleteOp("runs", id, id));
+      for (const lid of Object.keys(pr.lanes)) ops.push(deleteOp("lanes", `${id}:${lid}`, id));
+      for (const hid of Object.keys(pr.hypotheses))
+        ops.push(deleteOp("hypotheses", `${id}:${hid}`, id));
+    }
   }
   diff("machines", prev.machines, next.machines);
   diff("jobs", prev.jobs, next.jobs, (j) => j.runId);
   diff("attempts", prev.attempts, next.attempts, (a) => a.runId);
   diff("needs", prev.needs, next.needs, (n) => n.runId);
+  diff("ideas", prev.ideas, next.ideas, (i) => i.runId);
   return ops;
 }
 
@@ -252,7 +301,12 @@ export const selectActiveDirectives = (run: RunState, laneId: string | undefined
   );
 };
 
-export function mergeDirectives(existing: Dirs, incoming: Dirs, role: T.AdvisorRole, now: number) {
+export function mergeDirectives(
+  existing: Dirs,
+  incoming: Dirs,
+  role: T.LegacyAdvisorRole | "owner",
+  now: number,
+) {
   const map = new Map<string, T.ScopedDirective>();
   for (const d of existing) if (!d.expiresAt || d.expiresAt > now) map.set(d.id, d);
   for (const d of incoming) {
@@ -284,24 +338,121 @@ function mergeSpec(base?: T.ModelSpec, over?: T.ModelSpec): T.ModelSpec {
   if (!b) return o;
   return switchedProvider(b, o) ? { ...(b.effort && { effort: b.effort }), ...o } : { ...b, ...o };
 }
+const ACTIVE_MODEL_ROLES = new Set<string>(["worker", "advisor", "research"]);
+
+export function stripLegacyRunModelConfig(
+  raw: T.RunModelConfig | Readonly<Record<string, unknown>> | undefined,
+): T.RunModelConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const src = raw as Readonly<Record<string, unknown>>;
+  let roles: Partial<Record<T.ModelRole, T.ModelSpec>> | undefined;
+  if (src.roles && typeof src.roles === "object" && !Array.isArray(src.roles)) {
+    const nextRoles: Partial<Record<T.ModelRole, T.ModelSpec>> = {};
+    for (const [k, v] of Object.entries(src.roles as Record<string, unknown>)) {
+      if (!ACTIVE_MODEL_ROLES.has(k) || !v || typeof v !== "object") continue;
+      const spec = pickSpec(v as T.ModelSpec);
+      if (Object.keys(spec).length) nextRoles[k as T.ModelRole] = spec;
+    }
+    if (Object.keys(nextRoles).length) roles = nextRoles;
+  }
+  let advisors: T.AdvisorModelsConfig | undefined;
+  if (src.advisors && typeof src.advisors === "object" && !Array.isArray(src.advisors)) {
+    const a = src.advisors as Record<string, unknown>;
+    const teachers = Array.isArray(a.teachers)
+      ? (a.teachers as T.ModelSpec[]).map((t) => pickSpec(t)).filter((t) => Object.keys(t).length)
+      : undefined;
+    const combiner =
+      a.combiner && typeof a.combiner === "object"
+        ? pickSpec(a.combiner as T.ModelSpec)
+        : undefined;
+    const auditor =
+      a.auditor && typeof a.auditor === "object" ? pickSpec(a.auditor as T.ModelSpec) : undefined;
+    const reviewer =
+      a.reviewer && typeof a.reviewer === "object"
+        ? pickSpec(a.reviewer as T.ModelSpec)
+        : undefined;
+    const nextAdv: T.AdvisorModelsConfig = {
+      ...(teachers?.length ? { teachers } : {}),
+      ...(combiner && Object.keys(combiner).length ? { combiner } : {}),
+      ...(typeof a.combinerEnabled === "boolean" ? { combinerEnabled: a.combinerEnabled } : {}),
+      ...(auditor && Object.keys(auditor).length ? { auditor } : {}),
+      ...(reviewer && Object.keys(reviewer).length ? { reviewer } : {}),
+    };
+    if (Object.keys(nextAdv).length) advisors = nextAdv;
+  }
+  const def =
+    src.default && typeof src.default === "object"
+      ? pickSpec(src.default as T.ModelSpec)
+      : undefined;
+  const fb =
+    src.fallback && typeof src.fallback === "object"
+      ? pickSpec(src.fallback as T.ModelSpec)
+      : undefined;
+  const lanes =
+    src.lanes && typeof src.lanes === "object" && !Array.isArray(src.lanes)
+      ? (Object.fromEntries(
+          Object.entries(src.lanes as Record<string, unknown>).flatMap(([k, v]) => {
+            if (!v || typeof v !== "object") return [];
+            const spec = pickSpec(v as T.ModelSpec);
+            return Object.keys(spec).length ? [[k, spec]] : [];
+          }),
+        ) as MapOf<T.ModelSpec>)
+      : undefined;
+  const out: T.RunModelConfig = {
+    ...(def && Object.keys(def).length ? { default: def } : {}),
+    ...(fb && Object.keys(fb).length ? { fallback: fb } : {}),
+    ...(roles ? { roles } : {}),
+    ...(lanes && Object.keys(lanes).length ? { lanes } : {}),
+    ...(advisors ? { advisors } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function stripLegacyRunModelConfigPatch(
+  raw: T.RunModelConfigPatch | Readonly<Record<string, unknown>> | null | undefined,
+): T.RunModelConfigPatch | null | undefined {
+  if (raw === null || raw === undefined) return raw;
+  if (typeof raw !== "object") return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...src };
+  if (src.roles && typeof src.roles === "object" && !Array.isArray(src.roles)) {
+    const cleanRoles: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.roles as Record<string, unknown>)) {
+      if (ACTIVE_MODEL_ROLES.has(k)) cleanRoles[k] = v;
+    }
+    out.roles = cleanRoles;
+  }
+  if (src.advisors && typeof src.advisors === "object" && !Array.isArray(src.advisors)) {
+    const { strategist: _dropStrat, ...cleanAdv } = src.advisors as Record<string, unknown>;
+    out.advisors = cleanAdv;
+  }
+  return out as T.RunModelConfigPatch;
+}
+
+export function stripLegacyRunConfig(config: T.RunConfig): T.RunConfig {
+  const {
+    plannerModel: _pm,
+    plannerFallbackModel: _pfm,
+    plannerInvalidEpochLimit: _piel,
+    models,
+    ...rest
+  } = config as T.RunConfig & Record<string, unknown>;
+  const cleanModels = stripLegacyRunModelConfig(models);
+  return {
+    ...(rest as Omit<T.RunConfig, "models">),
+    ...(cleanModels ? { models: cleanModels } : {}),
+  };
+}
+
 export function resolveRunModelSpec(
   c: T.RunConfig,
   role: T.ModelRole,
   laneId?: string,
-  usedFallback = false,
 ): T.ModelSpec {
   const [def, m] = [c.models?.default, c.models];
-  if (role === "planner") {
-    const fb =
-      usedFallback &&
-      (m?.fallback ?? (c.plannerFallbackModel ? { modelId: c.plannerFallbackModel } : undefined));
-    if (fb) return mergeSpec(def, fb);
-    return mergeSpec(
-      def,
-      m?.roles?.planner ?? (c.plannerModel ? { modelId: c.plannerModel } : undefined),
-    );
-  }
-  const s = mergeSpec(def, m?.roles?.[role]);
+  const roleSpec =
+    role === "research" ? (m?.roles?.research ?? m?.roles?.worker) : m?.roles?.[role];
+  const s = mergeSpec(def, roleSpec);
   return (role === "worker" || role === "research") && laneId && m?.lanes?.[laneId]
     ? mergeSpec(s, m.lanes[laneId])
     : s;
@@ -372,10 +523,6 @@ function patchAdvisorsConfig(
         : patch.combinerEnabled;
   const auditor =
     patch.auditor === undefined ? prev?.auditor : patchSpec(prev?.auditor, patch.auditor);
-  const strategist =
-    patch.strategist === undefined
-      ? prev?.strategist
-      : patchSpec(prev?.strategist, patch.strategist);
   const reviewer =
     patch.reviewer === undefined ? prev?.reviewer : patchSpec(prev?.reviewer, patch.reviewer);
   const out: T.AdvisorModelsConfig = {
@@ -383,7 +530,6 @@ function patchAdvisorsConfig(
     ...(combiner && { combiner }),
     ...(combinerEnabled !== undefined && { combinerEnabled }),
     ...(auditor && { auditor }),
-    ...(strategist && { strategist }),
     ...(reviewer && { reviewer }),
   };
   return Object.keys(out).length ? out : undefined;
@@ -392,12 +538,20 @@ export function patchRunModelConfig(
   prev: T.RunModelConfig | undefined,
   p: T.RunModelConfigPatch | null,
 ): T.RunModelConfig | undefined {
-  if (p === null) return undefined;
-  const d = p.default === undefined ? prev?.default : patchSpec(prev?.default, p.default);
-  const f = p.fallback === undefined ? prev?.fallback : patchSpec(prev?.fallback, p.fallback);
-  const roles = patchSpecMap(prev?.roles, p.roles);
-  const lanes = patchSpecMap(prev?.lanes, p.lanes) as MapOf<T.ModelSpec> | undefined;
-  const advisors = patchAdvisorsConfig(prev?.advisors, p.advisors);
+  const cleanPrev = stripLegacyRunModelConfig(prev);
+  const cleanP = stripLegacyRunModelConfigPatch(p);
+  if (cleanP === null || cleanP === undefined) return undefined;
+  const d =
+    cleanP.default === undefined
+      ? cleanPrev?.default
+      : patchSpec(cleanPrev?.default, cleanP.default);
+  const f =
+    cleanP.fallback === undefined
+      ? cleanPrev?.fallback
+      : patchSpec(cleanPrev?.fallback, cleanP.fallback);
+  const roles = patchSpecMap(cleanPrev?.roles, cleanP.roles);
+  const lanes = patchSpecMap(cleanPrev?.lanes, cleanP.lanes) as MapOf<T.ModelSpec> | undefined;
+  const advisors = patchAdvisorsConfig(cleanPrev?.advisors, cleanP.advisors);
   const out = {
     ...(d && { default: d }),
     ...(f && { fallback: f }),

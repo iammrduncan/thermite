@@ -110,8 +110,12 @@ async function coerce(raw: S, flag: S, key: S, rawProp: SchemaProp, cwd: S, allo
     const ref = raw.slice(1);
     if (!/\s/.test(ref) || /^[/.~]/.test(ref)) {
       const f = ref.startsWith("~/") ? join(homedir(), ref.slice(2)) : resolve(cwd, ref);
-      if (existsSync(f)) text = await readFile(f, "utf8");
-      else if (key !== "source") usageErr(`Cannot read "${ref}".`);
+      if (existsSync(f)) {
+        text =
+          key === "contentBase64"
+            ? (await readFile(f)).toString("base64")
+            : await readFile(f, "utf8");
+      } else if (key !== "source") usageErr(`Cannot read "${ref}".`);
     }
   }
   if (t === "object") return jsonOf(text, isObj, `Flag "--${flag}" expects JSON object.`);
@@ -137,7 +141,8 @@ export async function parseFlags(
   fRef = false,
 ): ParseOut {
   const [flags, negs] = [new Map<S, S>(), new Map<S, S>()];
-  for (const [k, p] of Object.entries(props)) {
+  for (const [k, rawProp] of Object.entries(props)) {
+    const p = resolveProp(rawProp).prop;
     const names = [k, toKebab(k), toSnake(k)];
     for (const n of names) flags.set(n, k);
     if (p.type === "boolean") for (const n of names) negs.set(`no-${n}`, k);
@@ -166,7 +171,8 @@ export async function parseFlags(
         values[negKey] = false;
       } else {
         const key = flags.get(raw) ?? usageErr(`Unknown flag "--${raw}" for "${lbl}".`);
-        const prop = props[key] ?? {};
+        const rawProp = props[key] ?? {};
+        const prop = resolveProp(rawProp).prop;
         if (prop.type === "boolean") {
           const nxt = args[i + 1];
           if (inl !== undefined) values[key] = parseBool(inl, raw);
@@ -174,7 +180,7 @@ export async function parseFlags(
         } else {
           const next = inl !== undefined ? inl : args[++i];
           if (next === undefined) usageErr(`Flag "--${raw}" requires a value.`);
-          const val = await coerce(next, raw, key, prop, cwd, fRef);
+          const val = await coerce(next, raw, key, rawProp, cwd, fRef);
           const prev = (values[key] as unknown[]) ?? [];
           values[key] = prop.type === "array" ? [...prev, ...(val as unknown[])] : val;
         }
@@ -354,6 +360,78 @@ export function formatGeneratedOutput(cmd: GeneratedCommand, data: unknown, asJs
       cost: typeof r.costUsd === "number" ? `$${r.costUsd.toFixed(4)}` : "-",
     }));
     return `${formatTable(rows, ["requestId", "model", "provider", "status", "tokens", "latency", "cost"])}\n`;
+  }
+  if (cmd.def.name === "ideas.list" && isObj(data) && Array.isArray(data.ideas)) {
+    const items = data.ideas.filter(isObj);
+    if (!items.length) return "ideas: (none)\n";
+    const hasEndorsements = items.some(
+      (i) => typeof i.endorsements === "number" && i.endorsements > 1,
+    );
+    const cols = [
+      "ideaId",
+      "priority",
+      "status",
+      "producer",
+      "lane",
+      "targets",
+      ...(hasEndorsements ? ["endorsements"] : []),
+      "title",
+    ];
+    const rows = items.map((i) => {
+      const prov = isObj(i.provenance) ? i.provenance : {};
+      const payload = isObj(i.payload) ? i.payload : {};
+      const targets = Array.isArray(payload.targetGoalIds)
+        ? payload.targetGoalIds.map(String).join(",")
+        : typeof payload.questionId === "string"
+          ? payload.questionId
+          : "-";
+      const lane =
+        typeof i.claimedByLaneId === "string"
+          ? i.claimedByLaneId
+          : typeof i.laneId === "string"
+            ? i.laneId
+            : "-";
+      return {
+        ideaId: String(i.ideaId ?? "-"),
+        priority: String(i.priority ?? "-"),
+        status: String(i.status ?? "-"),
+        producer: String(prov.producerKind ?? "-"),
+        lane,
+        targets: targets || "-",
+        endorsements: String(i.endorsements ?? 1),
+        title: String(i.title ?? ""),
+      };
+    });
+    return `${formatTable(rows, cols)}\n`;
+  }
+  if (cmd.def.name === "kb.tree" && isObj(data) && Array.isArray(data.entries)) {
+    const items = data.entries.filter(isObj);
+    if (!items.length) return "entries: (none)\n";
+    const rows = items.map((e) => {
+      const isDir = e.type === "folder";
+      const rawPath = String(e.path ?? e.name ?? "-");
+      const displayPath = isDir && !rawPath.endsWith("/") ? `${rawPath}/` : rawPath;
+      return {
+        type: isDir ? "dir" : "file",
+        path: displayPath,
+        kind: typeof e.kind === "string" ? e.kind : isDir ? "-" : "doc",
+        itemId: typeof e.itemId === "string" ? e.itemId : "-",
+        access: e.virtual === true ? "read-only" : "rw",
+      };
+    });
+    return `${formatTable(rows, ["type", "path", "kind", "itemId", "access"])}\n`;
+  }
+  if (cmd.def.name === "kb.collections_list" && isObj(data) && Array.isArray(data.collections)) {
+    const items = data.collections.filter(isObj);
+    if (!items.length) return "collections: (none)\n";
+    const rows = items.map((c) => ({
+      collectionId: String(c.collectionId ?? "-"),
+      name: String(c.name ?? "-"),
+      kind: String(c.kind ?? "-"),
+      autoGrant: c.autoGrantNewCampaigns === true ? "yes" : "-",
+      items: String(c.itemCount ?? 0),
+    }));
+    return `${formatTable(rows, ["collectionId", "name", "kind", "autoGrant", "items"])}\n`;
   }
   return formatOutput(data, false);
 }

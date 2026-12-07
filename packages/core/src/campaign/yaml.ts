@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   ARTIFACT_DIGEST_RE,
   ARTIFACT_PROVIDER_ID_RE,
+  CampaignBuildCacheInputSchema,
+  CampaignBuildCacheSchema,
   CampaignRuntimeInputSchema,
   CampaignRuntimeMountSchema,
   CampaignRuntimeSchema,
@@ -9,8 +11,13 @@ import {
   DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
   DEFAULT_RUNTIME_TMPFS_EXEC,
   DEFAULT_RUNTIME_TMPFS_MB,
+  isValidBuildCacheMountPath,
+  isValidHiddenMountAt,
   isValidRuntimeMountTarget,
   isValidSafeVolumeName,
+  JudgeConfigSchema,
+  JudgeHiddenRepoSchema,
+  JudgeHiddenSchema,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   ModelSpecSchema,
@@ -35,6 +42,8 @@ import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/t
 export {
   ARTIFACT_DIGEST_RE,
   ARTIFACT_PROVIDER_ID_RE,
+  CampaignBuildCacheInputSchema,
+  CampaignBuildCacheSchema,
   CampaignRuntimeInputSchema,
   CampaignRuntimeMountSchema,
   CampaignRuntimeSchema,
@@ -42,8 +51,13 @@ export {
   DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
   DEFAULT_RUNTIME_TMPFS_EXEC,
   DEFAULT_RUNTIME_TMPFS_MB,
+  isValidBuildCacheMountPath,
+  isValidHiddenMountAt,
   isValidRuntimeMountTarget,
   isValidSafeVolumeName,
+  JudgeConfigSchema,
+  JudgeHiddenRepoSchema,
+  JudgeHiddenSchema,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   normalizeCampaignRuntime,
@@ -544,7 +558,16 @@ const ScoreS = o({
   maxBlocks: MaxBlocksS.optional(),
 });
 const G1 = { id: ne, run: ne, metric: opt, op: en(["<", "<=", ">", ">=", "=="]).optional() };
-const GoalS = o({ ...G1, value: n.finite().optional(), review: b.optional() });
+const GoalS = o({
+  ...G1,
+  value: n.finite().optional(),
+  review: b.optional(),
+  watchPaths: arr(ne).max(64).optional(),
+  kind: en(["deterministic", "llm", "hybrid"]).optional(),
+  rubric: z.string().max(8_000).optional(),
+  judgeId: opt,
+  hidden: b.optional(),
+});
 const SeedS = z.string().refine(isHttp, "Seed URL must use http:// or https://.");
 const DEF_SC = { metric: "time_s", direction: "min" as const, minEffect: 0.03 };
 const MODE = en(["hill_climb", "goal", "research"]).default("hill_climb");
@@ -562,9 +585,20 @@ const M5 = {
   score: ScoreS.default(DEF_SC),
   scoreExplicit: b.optional(),
   goals: arr(GoalS).optional(),
+  goalValidation: en(["affected", "all"]).optional(),
+  globalTriggerPaths: arr(ne).max(64).optional(),
+  judge: JudgeConfigSchema.optional(),
 };
 const M6 = { reviewPanel: b.optional(), topic: opt, questions: arr(ne).optional() };
-const M7 = { seeds: arr(SeedS).optional(), maxRounds: pi };
+const M7 = {
+  seeds: arr(SeedS).optional(),
+  maxRounds: pi,
+  teacherIntervalMs: n
+    .int()
+    .nonnegative()
+    .max(7 * 86_400_000)
+    .optional(),
+};
 const M8 = { model: ModelSpecSchema.optional(), models: RunModelConfigSchema.optional() };
 const M9 = {
   objective: opt,
@@ -590,9 +624,29 @@ const normSpec = (v: unknown): unknown =>
     : isObj(v)
       ? Object.fromEntries(Object.entries(al(v, ...M_AL)).filter(([k]) => !M_DROP.has(k)))
       : v;
+export function collectLegacyRoleWarnings(raw: unknown): S[] {
+  if (!isObj(raw)) return [];
+  const out: S[] = [];
+  const models = isObj(raw.models) ? raw.models : undefined;
+  if (models) {
+    if (isObj(models.roles) && Object.hasOwn(models.roles, "planner")) {
+      out.push(
+        'Deprecated "models.roles.planner" was stripped (Planner role has been removed; use Worker and periodic Teacher).',
+      );
+    }
+    if (isObj(models.advisors) && Object.hasOwn(models.advisors, "strategist")) {
+      out.push(
+        'Deprecated "models.advisors.strategist" was stripped (Strategist role has been removed; use periodic Teacher).',
+      );
+    }
+  }
+  return out;
+}
+
 const normAdvisors = (v: unknown): unknown => {
   if (!isObj(v)) return v;
   const o1: Obj = { ...v };
+  delete o1.strategist;
   if (o1.combinerEnabled === undefined && o1.combiner_enabled !== undefined)
     o1.combinerEnabled = o1.combiner_enabled;
   delete o1.combiner_enabled;
@@ -606,19 +660,54 @@ const normAdvisors = (v: unknown): unknown => {
     o1.teachers = Array.isArray(o1.teacher) ? o1.teacher : [o1.teacher];
   delete o1.teacher;
   if (Array.isArray(o1.teachers)) o1.teachers = o1.teachers.map(normSpec);
-  for (const k of ["auditor", "strategist", "reviewer"])
-    if (o1[k] !== undefined) o1[k] = normSpec(o1[k]);
+  for (const k of ["auditor", "reviewer"]) if (o1[k] !== undefined) o1[k] = normSpec(o1[k]);
   return o1;
 };
 const normModels = (v: unknown): unknown => {
   if (!isObj(v)) return v;
   const o1: Obj = { ...v };
   for (const k of ["default", "fallback"]) if (o1[k] !== undefined) o1[k] = normSpec(o1[k]);
-  for (const k of ["roles", "lanes"])
-    if (isObj(o1[k]))
-      o1[k] = Object.fromEntries(Object.entries(o1[k]).map(([mk, mv]) => [mk, normSpec(mv)]));
-  if (o1.advisors !== undefined) o1.advisors = normAdvisors(o1.advisors);
+  if (isObj(o1.roles)) {
+    const cleanRoles: Obj = {};
+    for (const [mk, mv] of Object.entries(o1.roles)) {
+      if (mk === "planner") continue;
+      cleanRoles[mk] = normSpec(mv);
+    }
+    if (Object.keys(cleanRoles).length) o1.roles = cleanRoles;
+    else delete o1.roles;
+  }
+  if (isObj(o1.lanes)) {
+    o1.lanes = Object.fromEntries(Object.entries(o1.lanes).map(([mk, mv]) => [mk, normSpec(mv)]));
+  }
+  if (o1.advisors !== undefined) {
+    const cleanAdv = normAdvisors(o1.advisors);
+    if (isObj(cleanAdv) && Object.keys(cleanAdv).length === 0) delete o1.advisors;
+    else o1.advisors = cleanAdv;
+  }
   return o1;
+};
+const normGoal = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const g = al(v, "watchPaths:watch_paths", "judgeId:judge_id");
+  delete g.watch_paths;
+  delete g.judge_id;
+  return g;
+};
+const normJudge = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const j: Obj = { ...v };
+  if (isObj(j.hidden)) {
+    const h = al(j.hidden, "hiddenFeedback:hidden_feedback");
+    delete h.hidden_feedback;
+    if (isObj(h.repo)) {
+      const rp = al(h.repo, "credentialId:credential_id", "mountAt:mount_at");
+      delete rp.credential_id;
+      delete rp.mount_at;
+      h.repo = rp;
+    }
+    j.hidden = h;
+  }
+  return j;
 };
 const normMachineRes = (v: unknown): unknown =>
   isObj(v)
@@ -692,7 +781,16 @@ const normManifest = (i: unknown) => {
     "tertiaryMetrics:tertiary_metrics",
     "guards:guard_metrics",
     "knowledge:kb",
+    "goalValidation:goal_validation",
+    "globalTriggerPaths:global_trigger_paths",
+    "teacherIntervalMs:teacher_interval_ms",
   );
+  delete o1.goal_validation;
+  delete o1.global_trigger_paths;
+  delete o1.teacher_interval_ms;
+  if (Array.isArray(o1.goals)) o1.goals = o1.goals.map(normGoal);
+  if (o1.judge === null) delete o1.judge;
+  else if (o1.judge !== undefined) o1.judge = normJudge(o1.judge);
   if (
     o1.editable_paths === null ||
     (Array.isArray(o1.editable_paths) && o1.editable_paths.length === 0)
@@ -749,7 +847,6 @@ export function validateManifestModelWarnings(m: Pick<RawManifest, "model" | "mo
       chk(`models.advisors.teachers[${idx}]`, s);
     chk("models.advisors.combiner", adv.combiner);
     chk("models.advisors.auditor", adv.auditor);
-    chk("models.advisors.strategist", adv.strategist);
     chk("models.advisors.reviewer", adv.reviewer);
   }
   return out;
@@ -850,6 +947,7 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
   if (!Object.keys(raw).length) return failYaml(["Empty campaign YAML."]);
   const rawMode = Object.hasOwn(raw, "mode") ? raw.mode : "";
   const rm = MODES.has(rawMode as RunMode) ? (rawMode as RunMode) : "hill_climb";
+  const legacyWarnings = collectLegacyRoleWarnings(raw);
   const p = CampaignManifestSchema.safeParse(raw);
   if (!p.success) {
     const es = p.error.issues.map(
@@ -882,7 +980,7 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
   ];
   const mw = m.modelWarnings ? [...m.modelWarnings] : [];
   const rtw = validateManifestRuntimeWarnings(m);
-  const baseWarnings = [...mw, ...rtw];
+  const baseWarnings = [...legacyWarnings, ...mw, ...rtw];
   const bad = Boolean(opts?.strict && miss.length);
   const [errors, warnings] = bad ? [miss, baseWarnings] : [[], [...miss, ...baseWarnings]];
   return { valid: !bad, mode: m.mode, manifest: m, errors, warnings };
@@ -943,11 +1041,13 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
   const bm = baseModels ? { models: baseModels } : {};
   const baseKb = cleanKb(m.knowledge);
   const bk = baseKb ? { kb: baseKb } : {};
+  const ti = m.teacherIntervalMs !== undefined ? { teacherIntervalMs: m.teacherIntervalMs } : {};
   const base: RunConfig = {
     mode: m.mode,
     live: m.live,
     gitPolicy: { ...m.git },
     ...to,
+    ...ti,
     ...bc,
     ...br,
     ...bm,

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix as posixPath } from "node:path";
 import { jobMsgId } from "@thermite/core/bus";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
@@ -11,6 +11,7 @@ import { fetchCommitFromControl } from "./git-fetch.ts";
 import type * as N from "./nats.ts";
 import {
   createRuntimeProvisioner,
+  type PreparedBuildCache,
   type PreparedRuntime,
   type RunnerRuntimePolicy,
   type RuntimeProvisioner,
@@ -18,7 +19,9 @@ import {
 import {
   type ContainerEngine,
   type ContainerExecOptions,
+  type ContainerStepSession,
   type ContainerWallPlugin,
+  type ContainerZone,
   createWallContainerPlugin,
   DEFAULT_MAX_PROCS,
   formatGitProbeResult,
@@ -280,8 +283,30 @@ function buildResourceEnv(
   }
   return env;
 }
-type JobPathScrub = R<{ workspaceDir: string; scratchDir: string; jobDir: string }>;
+type JobPathScrub = R<{
+  workspaceDir: string;
+  scratchDir: string;
+  jobDir: string;
+  hiddenDir?: string;
+}>;
 type RawStepDiag = R<{ stdout: string; stderr: string; fallback: string }>;
+
+const DEFAULT_HIDDEN_MOUNT_AT = "/judge-hidden";
+
+function validateHiddenMountTarget(raw: string, label = "hidden mount"): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || !trimmed.startsWith("/")) {
+    throw new Error(`Invalid ${label} target path: ${raw}`);
+  }
+  if (trimmed.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Invalid ${label} target path: ${raw}`);
+  }
+  const normalized = posixPath.normalize(trimmed).replace(/\/+$/, "") || "/";
+  if (normalized === "/" || normalized === "/workspace" || normalized.startsWith("/workspace/")) {
+    throw new Error(`Forbidden ${label} target path '${raw}' (cannot target / or /workspace)`);
+  }
+  return normalized;
+}
 
 const GENERIC_SUMMARY_LINE_RE =
   /^(?:ninja:\s*build\s+stopped:|make(?:\[\d+\])?:\s*\*\*\*|scons:\s*building\s+terminated|error:\s*could\s+not\s+compile|command\s+failed\s+with\s+exit\s+code|exit\s+status\s+\d+|…\s*\d+\s+bytes?\s+omitted\s*…|\[(?:stderr|stdout)\])$/i;
@@ -528,7 +553,9 @@ function summarizeErrorLine(combinedDiag: string, maxLen = MAX_JOB_ERROR_LINE_LE
 }
 
 function scrubJobPathsForHash(text: string, paths: JobPathScrub): string {
-  return text
+  let out = text;
+  if (paths.hiddenDir) out = out.replaceAll(paths.hiddenDir, DEFAULT_HIDDEN_MOUNT_AT);
+  return out
     .replaceAll(paths.workspaceDir, "/workspace")
     .replaceAll(paths.scratchDir, "/scratch")
     .replaceAll(paths.jobDir, "/job");
@@ -740,6 +767,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     const [workspaceDir, scratchDir] = [join(jobDir, "workspace"), join(jobDir, "scratch")];
     let alloc: Awaited<ReturnType<typeof allocDevices>> | null = null;
     let prepared: PreparedRuntime | null = null;
+    let preparedBuildCache: PreparedBuildCache | null = null;
+    let hiddenRepoDir: string | null = null;
     let zone: P.Zone | null = null;
     let seq = 0;
     let live: Promise<void> = Promise.resolve();
@@ -753,6 +782,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         atMs,
         seq: ++seq,
         ...(stepId ? { stepId } : {}),
+        ...(job.executionRole ? { executionRole: job.executionRole } : {}),
       };
       live = live.then(() => opts.bus.publishLive(jobId, c)).catch(onErr("live"));
     };
@@ -798,13 +828,21 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           job.env?.THERMITE_PRUNE_ALL === "true";
         const rawScope = job.pruneScope ?? job.env?.THERMITE_PRUNE_SCOPE;
         const scope =
-          rawScope === "images" || rawScope === "artifacts" || rawScope === "all"
+          rawScope === "images" ||
+          rawScope === "artifacts" ||
+          rawScope === "build_cache" ||
+          rawScope === "all"
             ? rawScope
             : undefined;
+        const pruneRunId =
+          job.pruneRunId?.trim() ||
+          job.env?.THERMITE_PRUNE_RUN_ID?.trim() ||
+          (scope === "build_cache" && runId && runId !== "system" ? runId : undefined);
         const pruned = await provisioner.pruneCache({
           ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
           ...(all ? { all: true } : {}),
           ...(scope ? { scope } : {}),
+          ...(pruneRunId ? { runId: pruneRunId } : {}),
         });
         const meta = await collectRuntimeMeta(lastDeviceProbes);
         return {
@@ -876,6 +914,40 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           finishedAt: now(),
         };
       }
+      const hasHiddenInputs =
+        job.hiddenRepo !== undefined ||
+        (job.hiddenMounts !== undefined && job.hiddenMounts.length > 0);
+      const isHiddenAllowedRole =
+        job.executionRole === "judge" || job.executionRole === "clean_room";
+      if (hasHiddenInputs && (job.kind === "worker_preview" || !isHiddenAllowedRole)) {
+        const detail = `FORBIDDEN: hiddenRepo and hiddenMounts are restricted to judge/clean_room jobs (got kind=${job.kind}, executionRole=${job.executionRole ?? "unset"})`;
+        return {
+          jobId,
+          runId,
+          machineId,
+          outcome: "invalid",
+          errorCode: "FORBIDDEN",
+          errorHash: sha256(detail),
+          error: detail,
+          finishedAt: now(),
+        };
+      }
+      const hiddenMountAt = job.hiddenRepo
+        ? validateHiddenMountTarget(
+            job.hiddenRepo.mountAt ?? DEFAULT_HIDDEN_MOUNT_AT,
+            "hidden repo",
+          )
+        : undefined;
+      const validatedHiddenMounts: P.ReadOnlyMount[] = [];
+      for (const hm of job.hiddenMounts ?? []) {
+        if (typeof hm === "string") {
+          validateHiddenMountTarget(hm, "hidden mount");
+        } else {
+          validateHiddenMountTarget(hm.target, "hidden mount");
+        }
+        validatedHiddenMounts.push(hm);
+      }
+
       const attemptArtifactsDir = join(workspaceDir, ".thermite-artifacts");
       await mkdir(attemptArtifactsDir, { recursive: true });
       await mkdir(scratchDir, { recursive: true });
@@ -890,6 +962,21 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           signal: ac.signal,
         };
         sha = (await fetchCommitFromControl(f)).commitSha;
+      }
+      if (job.hiddenRepo) {
+        hiddenRepoDir = join(jobDir, "hidden-repo");
+        const resolvedHidden = resolveJobRepoUrl(
+          job.hiddenRepo.repoUrl,
+          opts.controlUrl,
+          opts.forceControlGitProxy,
+        );
+        await fetchCommitFromControl({
+          repoUrl: resolvedHidden,
+          commitRef: job.hiddenRepo.commitRef,
+          jobToken: job.hiddenRepo.jobToken,
+          targetDir: hiddenRepoDir,
+          signal: ac.signal,
+        });
       }
       if (job.runtime) {
         const prepRemainingMs = Math.max(1, deadlineAt - now());
@@ -922,7 +1009,39 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const maxProcs = job.runtime?.maxProcs ?? l?.maxProcs ?? DEFAULT_MAX_PROCS;
       const limits = { ...lim, maxProcs, timeoutMs };
       const laneId = job.laneId ?? "default";
-      const readOnlyMounts = [...alloc.readOnlyMounts, ...(prepared?.mounts ?? [])];
+      const readOnlyMounts: P.ReadOnlyMount[] = [
+        ...alloc.readOnlyMounts,
+        ...(prepared?.mounts ?? []),
+        ...(hiddenRepoDir && hiddenMountAt
+          ? [{ kind: "bind" as const, source: hiddenRepoDir, target: hiddenMountAt }]
+          : []),
+        ...validatedHiddenMounts,
+      ];
+      // Clean-room confirmation jobs MUST NEVER attach any :rw build-cache mounts.
+      const isCleanRoom = job.cleanRoom === true || job.executionRole === "clean_room";
+      const requestedCacheMounts = isCleanRoom ? [] : (job.cacheMounts ?? []);
+      let effectiveCacheMounts: readonly P.WallCacheMount[] = requestedCacheMounts;
+      if (requestedCacheMounts.length > 0 && typeof provisioner.prepareBuildCache === "function") {
+        const blockedCacheTargets = new Set<string>(["/workspace", DEFAULT_HIDDEN_MOUNT_AT]);
+        for (const ro of readOnlyMounts) {
+          const tgt = typeof ro === "string" ? ro : ro.target;
+          if (tgt.startsWith("/")) {
+            blockedCacheTargets.add(posixPath.normalize(tgt).replace(/\/+$/, ""));
+          }
+        }
+        preparedBuildCache = await provisioner.prepareBuildCache({
+          runId,
+          laneId,
+          cacheMounts: requestedCacheMounts,
+          blockedTargets: blockedCacheTargets,
+          skipContainerVolumes: wall.capabilities.boundary !== "container",
+          ...(job.runtime?.buildCache?.maxGb !== undefined
+            ? { maxBuildCacheGb: job.runtime.buildCache.maxGb }
+            : {}),
+          signal: ac.signal,
+        });
+        effectiveCacheMounts = preparedBuildCache.mounts;
+      }
       const envAllowlist = prepared?.hostEnvAllowlist ?? job.runtime?.hostEnvAllowlist;
       zone = await wall.createZone({
         runId,
@@ -939,6 +1058,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           ? { tmpfsExec: prepared?.tmpfsExec ?? job.runtime.tmpfsExec }
           : {}),
         ...(readOnlyMounts.length ? { readOnlyMounts } : {}),
+        ...(effectiveCacheMounts.length ? { cacheMounts: effectiveCacheMounts } : {}),
         ...(envAllowlist?.length ? { envAllowlist } : {}),
         limits,
       });
@@ -948,11 +1068,20 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         wall.capabilities.boundary === "container"
           ? "/workspace/.thermite-artifacts"
           : attemptArtifactsDir;
-      const env = {
+      const hiddenEnv: Record<string, string> =
+        hiddenRepoDir && hiddenMountAt
+          ? {
+              THERMITE_HIDDEN_DIR:
+                wall.capabilities.boundary === "container" ? hiddenMountAt : hiddenRepoDir,
+            }
+          : {};
+      const env: Record<string, string> = {
         ...resourceEnv,
         THERMITE_ATTEMPT_ARTIFACTS: artifactsEnvPath,
+        ...hiddenEnv,
         ...alloc.env,
         ...(prepared?.env ?? {}),
+        ...(!isCleanRoom && job.runtime?.buildCache?.env ? job.runtime.buildCache.env : {}),
         ...job.env,
       };
       const runtimeMeta = {
@@ -960,7 +1089,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         ...(prepared ? { runtimeCacheHit: prepared.cacheHit } : {}),
       };
 
-      const jobPaths: JobPathScrub = { workspaceDir, scratchDir, jobDir };
+      const jobPaths: JobPathScrub = {
+        workspaceDir,
+        scratchDir,
+        jobDir,
+        ...(hiddenRepoDir ? { hiddenDir: hiddenRepoDir } : {}),
+      };
 
       if (job.steps && job.steps.length > 0) {
         const stepResults: M.JobStepResult[] = [];
@@ -973,98 +1107,115 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         let firstErrDiag: string | undefined;
         let combinedStdout = "";
 
-        for (let i = 0; i < job.steps.length; i += 1) {
-          const step = job.steps[i];
-          if (!step) continue;
-          if (ac.signal.aborted) {
-            abortedOutcome = "cancelled";
-            break;
+        const containerZone = zone as ContainerZone;
+        let stepSession: ContainerStepSession | null = null;
+        try {
+          if (typeof containerZone.openStepContainer === "function") {
+            stepSession = await containerZone.openStepContainer({ env, signal: ac.signal });
           }
-          const remMs = Math.max(1, deadlineAt - now());
-          const stepTimeoutMs =
-            step.timeoutMs !== undefined ? Math.max(1, Math.min(step.timeoutMs, remMs)) : remMs;
-          const stepStart = now();
-          emit("stdout", `[step:${step.id}] kind=${step.kind} started\n`, stepStart, step.id);
-          const seqBefore = seq;
-          const onChunk: ContainerExecOptions["onChunk"] = (c) =>
-            emit(c.stream, `[step:${step.id}] ${c.data}`, c.atMs, step.id);
-          const ex = await (zone.exec as StreamExec)([...step.command], {
-            timeoutMs: stepTimeoutMs,
-            env,
-            signal: ac.signal,
-            onChunk,
-          });
-          if (seq === seqBefore) {
-            if (ex.stdout) emit("stdout", `[step:${step.id}] ${ex.stdout}`, now(), step.id);
-            if (ex.stderr) emit("stderr", `[step:${step.id}] ${ex.stderr}`, now(), step.id);
-          }
-          const stepEnd = now();
-          const stepOutcome = outcomeOf(ex, ac.signal.aborted);
-          const stepMetrics = stepOutcome === "ok" ? toMetrics(ex.stdout, step.metric) : undefined;
-          const fallback = `exit:${ex.exitCode ?? ex.signal ?? "unknown"}`;
-          const rawDiag = combineRawDiagnostic(ex.stdout, ex.stderr, fallback);
-          combinedStdout += ex.stdout;
-          if (stepMetrics) {
-            mergedExtra = { ...mergedExtra, ...(stepMetrics.extra ?? {}) };
-            lastMetrics = {
-              ...stepMetrics,
-              ...(Object.keys(mergedExtra).length > 0 ? { extra: mergedExtra } : {}),
-            };
-          }
-          let stepErrorHash: string | undefined;
-          let stepErrorExcerpt: string | undefined;
-          if (stepOutcome !== "ok") {
-            const norm = normalizeForErrorHash(rawDiag, jobPaths) || fallback;
-            stepErrorHash = sha256(norm);
-            stepErrorExcerpt = extractBoundedDiagnosticExcerpt(
-              ex.stdout,
-              ex.stderr,
-              fallback,
-              MAX_STEP_ERROR_BYTES,
-            );
-            failedNormalized.push(norm);
-            rawDiagByStepIndex.set(stepResults.length, {
-              stdout: ex.stdout,
-              stderr: ex.stderr,
-              fallback,
-            });
-          }
-          stepResults.push({
-            id: step.id,
-            kind: step.kind,
-            outcome: stepOutcome,
-            exitCode: ex.exitCode,
-            durationMs: Math.max(0, stepEnd - stepStart),
-            ...(stepMetrics ? { metrics: stepMetrics } : {}),
-            ...(stepOutcome !== "ok" ? { errorHash: stepErrorHash, error: stepErrorExcerpt } : {}),
-          });
-          if (
-            stepOutcome === "timeout" ||
-            stepOutcome === "cancelled" ||
-            stepOutcome === "crash_infra"
-          ) {
-            abortedOutcome = stepOutcome;
-            lastExitCode = ex.exitCode;
-            firstErrDiag ??= rawDiag;
-            break;
-          }
-          if (stepOutcome === "invalid") {
-            lastExitCode = ex.exitCode;
-            firstErrDiag ??= rawDiag;
-            if (step.kind === "build" || step.kind === "check") {
-              for (let j = i + 1; j < job.steps.length; j += 1) {
-                const rem = job.steps[j];
-                if (!rem) continue;
-                stepResults.push({
-                  id: rem.id,
-                  kind: rem.kind,
-                  outcome: "skipped",
-                  detail: "Skipped: build/check failed",
-                });
-              }
+          const activeSession = stepSession;
+          const runStepExec: StreamExec = activeSession
+            ? (argv, o) => activeSession.exec(argv, o)
+            : (zone.exec as StreamExec);
+
+          for (let i = 0; i < job.steps.length; i += 1) {
+            const step = job.steps[i];
+            if (!step) continue;
+            if (ac.signal.aborted) {
+              abortedOutcome = "cancelled";
               break;
             }
+            const remMs = Math.max(1, deadlineAt - now());
+            const stepTimeoutMs =
+              step.timeoutMs !== undefined ? Math.max(1, Math.min(step.timeoutMs, remMs)) : remMs;
+            const stepStart = now();
+            emit("stdout", `[step:${step.id}] kind=${step.kind} started\n`, stepStart, step.id);
+            const seqBefore = seq;
+            const onChunk: ContainerExecOptions["onChunk"] = (c) =>
+              emit(c.stream, `[step:${step.id}] ${c.data}`, c.atMs, step.id);
+            const ex = await runStepExec([...step.command], {
+              timeoutMs: stepTimeoutMs,
+              env,
+              signal: ac.signal,
+              onChunk,
+            });
+            if (seq === seqBefore) {
+              if (ex.stdout) emit("stdout", `[step:${step.id}] ${ex.stdout}`, now(), step.id);
+              if (ex.stderr) emit("stderr", `[step:${step.id}] ${ex.stderr}`, now(), step.id);
+            }
+            const stepEnd = now();
+            const stepOutcome = outcomeOf(ex, ac.signal.aborted);
+            const stepMetrics =
+              stepOutcome === "ok" ? toMetrics(ex.stdout, step.metric) : undefined;
+            const fallback = `exit:${ex.exitCode ?? ex.signal ?? "unknown"}`;
+            const rawDiag = combineRawDiagnostic(ex.stdout, ex.stderr, fallback);
+            combinedStdout += ex.stdout;
+            if (stepMetrics) {
+              mergedExtra = { ...mergedExtra, ...(stepMetrics.extra ?? {}) };
+              lastMetrics = {
+                ...stepMetrics,
+                ...(Object.keys(mergedExtra).length > 0 ? { extra: mergedExtra } : {}),
+              };
+            }
+            let stepErrorHash: string | undefined;
+            let stepErrorExcerpt: string | undefined;
+            if (stepOutcome !== "ok") {
+              const norm = normalizeForErrorHash(rawDiag, jobPaths) || fallback;
+              stepErrorHash = sha256(norm);
+              stepErrorExcerpt = extractBoundedDiagnosticExcerpt(
+                ex.stdout,
+                ex.stderr,
+                fallback,
+                MAX_STEP_ERROR_BYTES,
+              );
+              failedNormalized.push(norm);
+              rawDiagByStepIndex.set(stepResults.length, {
+                stdout: ex.stdout,
+                stderr: ex.stderr,
+                fallback,
+              });
+            }
+            stepResults.push({
+              id: step.id,
+              kind: step.kind,
+              outcome: stepOutcome,
+              exitCode: ex.exitCode,
+              durationMs: Math.max(0, stepEnd - stepStart),
+              ...(stepMetrics ? { metrics: stepMetrics } : {}),
+              ...(stepOutcome !== "ok"
+                ? { errorHash: stepErrorHash, error: stepErrorExcerpt }
+                : {}),
+            });
+            if (
+              stepOutcome === "timeout" ||
+              stepOutcome === "cancelled" ||
+              stepOutcome === "crash_infra"
+            ) {
+              abortedOutcome = stepOutcome;
+              lastExitCode = ex.exitCode;
+              firstErrDiag ??= rawDiag;
+              break;
+            }
+            if (stepOutcome === "invalid") {
+              lastExitCode = ex.exitCode;
+              firstErrDiag ??= rawDiag;
+              if (step.kind === "build" || step.kind === "check") {
+                for (let j = i + 1; j < job.steps.length; j += 1) {
+                  const rem = job.steps[j];
+                  if (!rem) continue;
+                  stepResults.push({
+                    id: rem.id,
+                    kind: rem.kind,
+                    outcome: "skipped",
+                    detail: "Skipped: build/check failed",
+                  });
+                }
+                break;
+              }
+            }
           }
+        } finally {
+          if (stepSession) await stepSession.close().catch(onErr("step_container_close"));
         }
 
         await live;
@@ -1131,7 +1282,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     } finally {
       if (zone) await zone.destroy().catch(onErr("zone_destroy"));
       if (alloc) await alloc.release().catch(onErr("device_release"));
+      if (preparedBuildCache)
+        await preparedBuildCache.release().catch(onErr("build_cache_release"));
       if (prepared) await prepared.release().catch(onErr("runtime_release"));
+      if (hiddenRepoDir) {
+        await rm(hiddenRepoDir, { recursive: true, force: true }).catch(onErr("hidden_cleanup"));
+      }
       await rm(jobDir, { recursive: true, force: true }).catch(onErr("cleanup"));
     }
   }

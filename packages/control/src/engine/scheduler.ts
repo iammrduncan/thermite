@@ -1,15 +1,22 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isPathBlockedByRuntime, parseCampaignYaml } from "@thermite/core/campaign";
+import {
+  isPathBlockedByRuntime,
+  parseCampaignYaml,
+  selectGoalsForAttempt,
+} from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import type { ActorRef } from "@thermite/core/policy";
+import { DEFAULT_STALL_MS } from "@thermite/harness-libfx";
 import type { ControlRecord } from "../record/index.ts";
 import {
   commitTrialChanges,
   isInsideRoot,
   matchesEditablePaths,
+  runWipPreviewRefName,
+  snapshotWorktreeToRef,
   type WorktreeManager,
 } from "../walls/index.ts";
 import { sanitizeJobStepResults } from "./diagnostics.ts";
@@ -32,7 +39,7 @@ type Strs = readonly string[];
 type Obj = Record<string, unknown>;
 export type BlockOrder = "AB" | "BA";
 export type ThresholdOp = "<" | "<=" | ">" | ">=" | "==";
-type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge";
+type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge" | "worker_preview";
 type JC1 = { snapshotDir?: string; worktreeDir?: string; commitRef?: string; role?: Role };
 type JC2 = { blockOrder?: BlockOrder; blockIndex?: number; goalId?: string; command?: string };
 type JC3 = {
@@ -41,6 +48,9 @@ type JC3 = {
   steps?: readonly M.JobStepSpec[];
   runtime?: M.CampaignRuntimeSpec;
   timeoutMs?: number;
+  executionRole?: M.ExecutionRole;
+  cleanRoom?: boolean;
+  includeHidden?: boolean;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -405,12 +415,27 @@ type D5 = {
   effectsManagedByRecord?: boolean;
   awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
 };
+export type ReadAttemptDiffInput = R<{
+  runId: string;
+  attemptId: string;
+  compareTo?: "parent" | "epoch_base";
+}>;
+export type ReadAttemptLogsInput = R<{
+  runId: string;
+  attemptId: string;
+  stepId?: string;
+  stream?: "stdout" | "stderr";
+  tailLines?: number;
+  excludeHiddenSteps?: boolean;
+}>;
 type D6 = {
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
   onRecordVerdict?: (input: RecordVerdictHookInput) => Promise<void> | void;
   onRecordAdvisor?: (input: RecordAdvisorHookInput) => Promise<void> | void;
   onRecordResearch?: (input: RecordResearchHookInput) => Promise<void> | void;
+  readAttemptDiff?: (input: ReadAttemptDiffInput) => Promise<unknown>;
+  readAttemptLogs?: (input: ReadAttemptLogsInput) => Promise<unknown>;
 };
 export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
@@ -432,6 +457,14 @@ type TrialBase = TB1 &
     specOverride?: M.ModelSpec;
     runtime?: M.CampaignRuntimeSpec;
     timeoutMs?: number;
+    ideaId?: string;
+    ideaClaimToken?: number;
+    targetGoalIds?: Strs;
+    frontierGeneration?: number;
+    sessionId?: string;
+    resumeSession?: boolean;
+    enableWorkerPreview?: boolean;
+    visibleCases?: Strs;
   };
 type MS1 = {
   snapshotDir: string;
@@ -455,13 +488,18 @@ export type RejudgeAttemptRequest = R<
   RJ1 & MSpec & EpochProv & { actor?: ActorRef; judgeId?: string }
 >;
 type GC1 = { id: string; run: string; metric?: string; op?: ThresholdOp };
-export type GoalCheckSpec = R<GC1 & { value?: number; review?: boolean }>;
+export type GoalCheckSpec = R<
+  GC1 & { value?: number; review?: boolean; hidden?: boolean; watchPaths?: Strs }
+>;
 type GA1 = {
   snapshotDir?: string;
   goals: readonly GoalCheckSpec[];
   reviewPanel?: boolean;
   build?: string;
   check?: string;
+  goalValidation?: "affected" | "all";
+  globalTriggerPaths?: Strs;
+  hiddenFeedback?: "binary" | "category";
 };
 export type GoalAttemptRequest = R<TrialBase & GA1>;
 type RP1 = { hypothesisId: string; decision: M.ResearchDecision; certainty: M.Certainty };
@@ -514,10 +552,17 @@ export type ResearchSynthesisRequest = R<
 >;
 type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
 type MeasureOpts = M1 & MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string };
-type TR1 = MR1 & { sid: string; instr: string; prompt: string; ws?: string };
+type TR1 = MR1 & {
+  sid: string;
+  instr: string;
+  prompt: string;
+  ws?: string;
+  resume?: boolean;
+  turnId?: string;
+};
 type Sigs = { turnSignal?: AbortSignal; runSignal?: AbortSignal };
 type TurnReq = TR1 & Sigs & { tools: readonly P.HarnessTool[] };
-type JobIn = Omit<M.JobSpec, "jobId" | "deadlineAt">;
+type JobIn = Omit<M.JobSpec, "jobId" | "deadlineAt"> & { customJobId?: string };
 type JCtx = P.JudgeEvalContext;
 type DispEf = Extract<M.Effect, { kind: "dispatch_job" }>;
 
@@ -619,12 +664,14 @@ export function buildGoalStepSpecs(
   return [
     ...(buildCmd ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }] : []),
     ...(checkCmd ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }] : []),
-    ...req.goals.map((g) => ({
-      id: g.id,
-      kind: "goal" as const,
-      command: ["sh", "-c", g.run],
-      ...(g.metric ? { metric: g.metric } : {}),
-    })),
+    ...req.goals
+      .filter((g) => g.run.trim().length > 0)
+      .map((g) => ({
+        id: g.id,
+        kind: "goal" as const,
+        command: ["sh", "-c", g.run],
+        ...(g.metric ? { metric: g.metric } : {}),
+      })),
   ];
 }
 export function evaluateGoalSteps(
@@ -662,6 +709,20 @@ export function evaluateGoalSteps(
       if (sr.kind === "goal") byGoalId.set(sr.id, sr);
     }
     for (const g of req.goals) {
+      if (!g.run.trim()) {
+        passedGoalIds.push(g.id);
+        if (goalChecks.length < 50) {
+          goalChecks.push({
+            goalId: g.id,
+            command: "",
+            jobOutcome: "ok",
+            passed: true,
+            ...(g.hidden ? { hidden: true } : {}),
+            detail: g.review ? "Review-only goal (evaluated by reviewer)" : undefined,
+          });
+        }
+        continue;
+      }
       const sr = byGoalId.get(g.id);
       let passed = false;
       let actual: number | undefined;
@@ -726,6 +787,7 @@ export function evaluateGoalSteps(
           ...(g.value !== undefined ? { target: g.value } : {}),
           ...(actual !== undefined ? { actual } : {}),
           ...(detail ? { detail } : {}),
+          ...(g.hidden ? { hidden: true } : {}),
         });
       }
     }
@@ -766,6 +828,7 @@ export function evaluateGoalSteps(
           ...(g.value !== undefined ? { target: g.value } : {}),
           ...(actual !== undefined ? { actual } : {}),
           ...(detail ? { detail } : {}),
+          ...(g.hidden ? { hidden: true } : {}),
         });
       }
       if (
@@ -912,12 +975,81 @@ async function assertEditableToolPath(
   }
 }
 
+export function buildReadOnlyWorkspaceTools(z: P.Zone): P.HarnessTool[] {
+  const readTool: P.HarnessTool = {
+    name: "read_file",
+    description: "Read worktree file (supports optional 0-based line offset and line limit).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1 },
+      },
+      required: ["path"],
+    },
+    idempotent: true,
+    writes: false,
+    execute(i) {
+      const o = of(i);
+      const offset =
+        typeof o.offset === "number" && Number.isFinite(o.offset) && o.offset >= 0
+          ? Math.trunc(o.offset)
+          : undefined;
+      const limit =
+        typeof o.limit === "number" && Number.isFinite(o.limit) && o.limit >= 1
+          ? Math.trunc(o.limit)
+          : undefined;
+      if (offset !== undefined || limit !== undefined) {
+        return z.readFile(str(o.path), {
+          ...(offset !== undefined ? { offset } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+      }
+      return z.readFile(str(o.path));
+    },
+  };
+  const listTool: P.HarnessTool = {
+    name: "list_files",
+    description: "List worktree files.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" } },
+    },
+    idempotent: true,
+    writes: false,
+    execute: (i) => z.listFiles(str(of(i)?.path) || "."),
+  };
+  const searchTool: P.HarnessTool = {
+    name: "search_files",
+    description: "Search worktree files matching a regular expression pattern.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        path: { type: "string" },
+      },
+      required: ["pattern"],
+    },
+    idempotent: true,
+    writes: false,
+    execute: (i) => {
+      const o = of(i);
+      return z.searchFiles(str(o.pattern), str(o.path) || ".");
+    },
+  };
+  return [readTool, listTool, searchTool];
+}
+
 export function buildZoneTools(
   z: P.Zone,
   editablePaths: Strs = ["**"],
   manifest?: RuntimeManifestRef,
 ): P.HarnessTool[] {
-  const [p, pc, ed] = [["path"], ["path", "content"], ["path", "old_text", "new_text"]];
+  const [pc, ed] = [
+    ["path", "content"],
+    ["path", "old_text", "new_text"],
+  ];
   const allowedDesc = editablePaths.length ? editablePaths.join(", ") : "(none)";
   const wr: P.HarnessTool["execute"] = async (i) => {
     const fp = str(of(i).path);
@@ -931,9 +1063,7 @@ export function buildZoneTools(
     await assertEditableToolPath(z.workspaceDir, fp, editablePaths, manifest);
     return { replacements: await z.editFile(fp, str(o.old_text), str(o.new_text)) };
   };
-  const ls: P.HarnessTool["execute"] = (i) => z.listFiles(str(of(i)?.path) || ".");
-  const defs: ToolDef[] = [
-    ["read_file", "Read worktree file.", p, p, false, (i) => z.readFile(str(of(i).path))],
+  const writeDefs: ToolDef[] = [
     [
       "write_file",
       `Write worktree file (allowed editable_paths: ${allowedDesc}).`,
@@ -950,13 +1080,12 @@ export function buildZoneTools(
       true,
       edFn,
     ],
-    ["list_files", "List worktree files.", p, [], false, ls],
   ];
   if (z.exec) {
     const ex = z.exec;
     const sh: P.HarnessTool["execute"] = (i, c) =>
       ex(["sh", "-c", str(of(i).command)], { signal: c.signal });
-    defs.push([
+    writeDefs.push([
       "bash",
       `Run jailed command (only modify files matching editable_paths: ${allowedDesc}).`,
       ["command"],
@@ -965,7 +1094,336 @@ export function buildZoneTools(
       sh,
     ]);
   }
-  return defs.map(mkTool);
+  return [...buildReadOnlyWorkspaceTools(z), ...writeDefs.map(mkTool)];
+}
+
+export type BuildIdeaQueueToolsOptions = R<{
+  run: M.RunState;
+  producerKind: "worker" | "teacher" | "reviewer" | "auditor";
+  producerId: string;
+  sourceAttemptId?: string;
+  getState: () => M.ControlState;
+  dispatch: (ev: M.DomainEvent) => Promise<M.ReduceResult>;
+}>;
+
+const IDEA_PRIORITIES_SET = new Set<M.IdeaPriority>(["urgent", "high", "normal", "low"]);
+const RESEARCH_STANCES_SET = new Set<M.IdeaResearchStance>([
+  "support",
+  "refute",
+  "explore",
+  "verify",
+]);
+
+function parseIdeaStringArray(raw: unknown, max = 64): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    .map((x) => x.trim())
+    .slice(0, max);
+  return out.length ? [...new Set(out)] : undefined;
+}
+
+function buildIdeaPayloadForMode(mode: M.RunMode, o: Obj): M.IdeaPayload {
+  if (mode === "goal") {
+    const targetGoalIds = parseIdeaStringArray(o.targetGoalIds ?? o.target_goal_ids, 64);
+    const filesHint = parseIdeaStringArray(o.filesHint ?? o.files_hint, 64);
+    const baseAttemptId = str(o.baseAttemptId ?? o.base_attempt_id).trim() || undefined;
+    const strategyTag = str(o.strategyTag ?? o.strategy_tag).trim() || undefined;
+    return {
+      mode: "goal",
+      ...(targetGoalIds ? { targetGoalIds } : {}),
+      ...(baseAttemptId ? { baseAttemptId } : {}),
+      ...(filesHint ? { filesHint } : {}),
+      ...(strategyTag ? { strategyTag } : {}),
+    };
+  }
+  if (mode === "hill_climb") {
+    const hypothesis = str(o.hypothesis).trim().slice(0, 2_000) || undefined;
+    const dirRaw = str(o.expectedDirection ?? o.expected_direction).trim();
+    const expectedDirection = dirRaw === "min" || dirRaw === "max" ? dirRaw : undefined;
+    const baseAttemptId = str(o.baseAttemptId ?? o.base_attempt_id).trim() || undefined;
+    const filesHint = parseIdeaStringArray(o.filesHint ?? o.files_hint, 64);
+    return {
+      mode: "hill_climb",
+      ...(hypothesis ? { hypothesis } : {}),
+      ...(expectedDirection ? { expectedDirection } : {}),
+      ...(baseAttemptId ? { baseAttemptId } : {}),
+      ...(filesHint ? { filesHint } : {}),
+    };
+  }
+  const questionId = str(o.questionId ?? o.question_id).trim() || undefined;
+  const hypothesisId = str(o.hypothesisId ?? o.hypothesis_id).trim() || undefined;
+  const researchPath =
+    str(o.researchPath ?? o.research_path)
+      .trim()
+      .slice(0, 2_000) || undefined;
+  const seedUrls = parseIdeaStringArray(o.seedUrls ?? o.seed_urls, 32);
+  const stanceRaw = str(o.stance).trim();
+  const stance = RESEARCH_STANCES_SET.has(stanceRaw as M.IdeaResearchStance)
+    ? (stanceRaw as M.IdeaResearchStance)
+    : undefined;
+  return {
+    mode: "research",
+    ...(questionId ? { questionId } : {}),
+    ...(hypothesisId ? { hypothesisId } : {}),
+    ...(researchPath ? { researchPath } : {}),
+    ...(seedUrls ? { seedUrls } : {}),
+    ...(stance ? { stance } : {}),
+  };
+}
+
+/**
+ * In-process Priority Idea Queue harness tools (REQ-094).
+ * - Server-stamps provenance (`producerKind`, `producerId`, `sourceAttemptId`) — never trusting LLM input.
+ * - Clamps worker-submitted priorities via `M.clampWorkerIdeaPriority` (workers can never enqueue `"urgent"`).
+ * - Exposes queue curation tools (`list_ideas`, `update_idea`, `dismiss_idea`) exclusively to `teacher`.
+ */
+export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.HarnessTool[] {
+  const { run, producerKind, producerId, sourceAttemptId, getState, dispatch } = opts;
+  const proposeTool: P.HarnessTool = {
+    name: "propose_idea",
+    description:
+      producerKind === "worker"
+        ? "Enqueue a follow-up idea onto the run's Priority Idea Queue (priority clamped: normal default, high for blockers, never urgent)."
+        : "Enqueue a prioritized idea onto the run's Priority Idea Queue (set novel: true for an unexplored direction).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", minLength: 1, maxLength: 200 },
+        body: { type: "string", maxLength: 8000 },
+        priority: { type: "string", enum: ["urgent", "high", "normal", "low"] },
+        isBlocker: { type: "boolean" },
+        score: { type: "number", minimum: 0, maximum: 1000 },
+        laneId: { type: "string" },
+        targetGoalIds: { type: "array", items: { type: "string" } },
+        baseAttemptId: { type: "string" },
+        filesHint: { type: "array", items: { type: "string" } },
+        strategyTag: { type: "string" },
+        hypothesis: { type: "string" },
+        expectedDirection: { type: "string", enum: ["min", "max"] },
+        questionId: { type: "string" },
+        hypothesisId: { type: "string" },
+        researchPath: { type: "string" },
+        seedUrls: { type: "array", items: { type: "string" } },
+        stance: { type: "string", enum: ["support", "refute", "explore", "verify"] },
+        novel: { type: "boolean" },
+      },
+      required: ["title"],
+    },
+    idempotent: false,
+    writes: true,
+    async execute(input) {
+      const o = of(input);
+      const title = str(o.title).trim().slice(0, M.MAX_IDEA_TITLE_CHARS);
+      if (!title) throw new ThermiteError("VALIDATION_ERROR", "title is required.");
+      const body = str(o.body).trim().slice(0, M.MAX_IDEA_BODY_CHARS) || undefined;
+      const rawPri = str(o.priority).trim();
+      const requestedPri: M.IdeaPriority = IDEA_PRIORITIES_SET.has(rawPri as M.IdeaPriority)
+        ? (rawPri as M.IdeaPriority)
+        : "normal";
+      const priority: M.IdeaPriority =
+        producerKind === "worker"
+          ? M.clampWorkerIdeaPriority(requestedPri, o.isBlocker === true)
+          : requestedPri;
+      const score =
+        typeof o.score === "number" && Number.isFinite(o.score) && o.score >= 0 && o.score <= 1000
+          ? o.score
+          : undefined;
+      const laneId = str(o.laneId).trim() || undefined;
+      const payload = buildIdeaPayloadForMode(run.mode, o);
+      const dedupeKey = M.computeIdeaDedupeKey(run.mode, title, payload);
+      const existingBefore = Object.values(getState().ideas).find(
+        (cur) =>
+          cur.runId === run.runId &&
+          cur.dedupeKey === dedupeKey &&
+          (cur.status === "queued" || cur.status === "claimed"),
+      );
+      const provenance: M.IdeaProvenance = {
+        producerKind,
+        producerId,
+        ...(sourceAttemptId ? { sourceAttemptId } : {}),
+        ...(o.novel === true ? { novel: true } : {}),
+      };
+      const res = await dispatch({
+        type: "idea.enqueued",
+        runId: run.runId,
+        title,
+        ...(body !== undefined ? { body } : {}),
+        priority,
+        ...(score !== undefined ? { score } : {}),
+        ...(laneId !== undefined ? { laneId } : {}),
+        payload,
+        provenance,
+        dedupeKey,
+      });
+      const idea =
+        (existingBefore ? res.state.ideas[existingBefore.ideaId] : undefined) ??
+        Object.values(res.state.ideas).find(
+          (cur) =>
+            cur.runId === run.runId &&
+            cur.dedupeKey === dedupeKey &&
+            (cur.status === "queued" || cur.status === "claimed"),
+        );
+      return {
+        ok: true,
+        ideaId: idea?.ideaId ?? null,
+        priority: idea?.priority ?? priority,
+        deduplicated: Boolean(existingBefore),
+      };
+    },
+  };
+
+  if (producerKind !== "teacher") return [proposeTool];
+
+  const listTool: P.HarnessTool = {
+    name: "list_ideas",
+    description: "List ideas on this run's Priority Idea Queue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["queued", "claimed", "completed", "dismissed", "superseded", "stalled"],
+        },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+      },
+    },
+    idempotent: true,
+    writes: false,
+    async execute(input) {
+      const o = of(input ?? {});
+      const status = str(o.status).trim() || undefined;
+      const limit =
+        typeof o.limit === "number" && Number.isFinite(o.limit)
+          ? Math.min(50, Math.max(1, Math.trunc(o.limit)))
+          : 25;
+      const items = Object.values(getState().ideas)
+        .filter((i) => i.runId === run.runId && (!status || i.status === status))
+        .sort(
+          (a, b) =>
+            M.IDEA_PRIORITY_RANK[b.priority] - M.IDEA_PRIORITY_RANK[a.priority] ||
+            (b.score ?? -1) - (a.score ?? -1) ||
+            a.enqueuedAt - b.enqueuedAt,
+        )
+        .slice(0, limit)
+        .map((i) => ({
+          ideaId: i.ideaId,
+          title: i.title,
+          priority: i.priority,
+          status: i.status,
+          producerKind: i.provenance.producerKind,
+          endorsements: i.endorsements,
+          payload: i.payload,
+          ...(i.claimedByLaneId ? { claimedByLaneId: i.claimedByLaneId } : {}),
+        }));
+      return { ideas: items };
+    },
+  };
+
+  const updateTool: P.HarnessTool = {
+    name: "update_idea",
+    description: "Reprioritize or refine a queued idea on the Priority Idea Queue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ideaId: { type: "string" },
+        title: { type: "string" },
+        body: { type: "string" },
+        priority: { type: "string", enum: ["urgent", "high", "normal", "low"] },
+        score: { type: "number", minimum: 0, maximum: 1000 },
+        targetGoalIds: { type: "array", items: { type: "string" } },
+        filesHint: { type: "array", items: { type: "string" } },
+      },
+      required: ["ideaId"],
+    },
+    idempotent: true,
+    writes: true,
+    async execute(input) {
+      const o = of(input);
+      const ideaId = str(o.ideaId).trim();
+      const prev = getState().ideas[ideaId];
+      if (!prev || prev.runId !== run.runId) {
+        throw new ThermiteError("NOT_FOUND", `Idea "${ideaId}" not found.`);
+      }
+      if (prev.status !== "queued") {
+        throw new ThermiteError("CONFLICT", `Idea "${ideaId}" is ${prev.status}, not queued.`);
+      }
+      const rawPri = str(o.priority).trim();
+      const priority = IDEA_PRIORITIES_SET.has(rawPri as M.IdeaPriority)
+        ? (rawPri as M.IdeaPriority)
+        : undefined;
+      const title = str(o.title).trim().slice(0, M.MAX_IDEA_TITLE_CHARS) || undefined;
+      const body =
+        typeof o.body === "string" ? o.body.trim().slice(0, M.MAX_IDEA_BODY_CHARS) : undefined;
+      const score =
+        typeof o.score === "number" && Number.isFinite(o.score) && o.score >= 0 && o.score <= 1000
+          ? o.score
+          : undefined;
+      const targetGoalIds = parseIdeaStringArray(o.targetGoalIds, 64);
+      const filesHint = parseIdeaStringArray(o.filesHint, 64);
+      let payload: M.IdeaPayload | undefined;
+      if (prev.payload.mode === "goal" && (targetGoalIds || filesHint)) {
+        payload = {
+          ...prev.payload,
+          ...(targetGoalIds ? { targetGoalIds } : {}),
+          ...(filesHint ? { filesHint } : {}),
+        };
+      } else if (prev.payload.mode === "hill_climb" && filesHint) {
+        payload = { ...prev.payload, filesHint };
+      }
+      const res = await dispatch({
+        type: "idea.updated",
+        runId: run.runId,
+        ideaId,
+        ...(title !== undefined ? { title } : {}),
+        ...(body !== undefined ? { body } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(score !== undefined ? { score } : {}),
+        ...(payload !== undefined ? { payload } : {}),
+      });
+      const updated = res.state.ideas[ideaId];
+      return { ok: true, ideaId, priority: updated?.priority ?? prev.priority };
+    },
+  };
+
+  const dismissTool: P.HarnessTool = {
+    name: "dismiss_idea",
+    description: "Dismiss or supersede a stale or redundant idea on the Priority Idea Queue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ideaId: { type: "string" },
+        reason: { type: "string" },
+        supersededByIdeaId: { type: "string" },
+      },
+      required: ["ideaId", "reason"],
+    },
+    idempotent: true,
+    writes: true,
+    async execute(input) {
+      const o = of(input);
+      const ideaId = str(o.ideaId).trim();
+      const reason = str(o.reason).trim() || "dismissed_by_teacher";
+      const supersededByIdeaId = str(o.supersededByIdeaId).trim() || undefined;
+      const prev = getState().ideas[ideaId];
+      if (!prev || prev.runId !== run.runId) {
+        throw new ThermiteError("NOT_FOUND", `Idea "${ideaId}" not found.`);
+      }
+      if (M.isTerminalIdeaStatus(prev.status)) {
+        return { ok: true, ideaId, status: prev.status };
+      }
+      await dispatch({
+        type: "idea.dismissed",
+        runId: run.runId,
+        ideaId,
+        reason: reason.slice(0, 500),
+        ...(supersededByIdeaId ? { supersededByIdeaId } : {}),
+      });
+      return { ok: true, ideaId, status: supersededByIdeaId ? "superseded" : "dismissed" };
+    },
+  };
+
+  return [proposeTool, listTool, updateTool, dismissTool];
 }
 function buildResearchTools(sources: readonly Res.ArchivedSource[], out: Res.ResearchCitation[]) {
   const byId = new Map(sources.map((s) => [s.sourceId, s]));
@@ -1135,6 +1593,31 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   const defJudge = deps.judgeId ?? STATISTICAL_JUDGE_ID;
   const st = () => deps.record.getState();
   let jobSeq = 0;
+  let previewSeq = 0;
+  const promotionSweepLocks = new Map<string, Promise<void>>();
+  const withPromotionSweepLock = async <T>(runId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = promotionSweepLocks.get(runId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    promotionSweepLocks.set(runId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (promotionSweepLocks.get(runId) === tail) {
+        promotionSweepLocks.delete(runId);
+      }
+    }
+  };
+  const clipHeadTail = (text: string, maxChars = 4_096): string => {
+    if (text.length <= maxChars) return text;
+    const half = Math.max(128, Math.floor((maxChars - 40) / 2));
+    return `${text.slice(0, half)}\n... [${text.length - half * 2} chars omitted] ...\n${text.slice(-half)}`;
+  };
 
   async function dispatch(event: M.DomainEvent, depth = 0): Promise<M.ReduceResult> {
     const res = await deps.record.dispatch(event);
@@ -1266,7 +1749,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           await session.steer(rs.data).catch(() => undefined);
         }
         if (!sw()) {
-          const to = sig ? { limits, signal: sig } : { limits };
+          const effLimits: P.TurnLimits =
+            limits?.stallMs !== undefined
+              ? limits
+              : { ...(limits ?? {}), stallMs: DEFAULT_STALL_MS };
+          const to = {
+            limits: effLimits,
+            ...(sig ? { signal: sig } : {}),
+            ...(t.resume === true ? { resume: true } : {}),
+            ...(t.turnId !== undefined ? { turnId: t.turnId } : {}),
+          };
           for await (const ev of session.runTurn(t.prompt, to)) {
             events.push(ev);
             if (ev.type === "text_delta") text += ev.delta;
@@ -1331,10 +1823,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       reason,
     });
   }
-  async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
-    let jobId = `job:${spec.runId}:${++jobSeq}`;
+  async function execJob(rawSpec: JobIn, machineId: string, ctx: JobRunContext) {
+    const { customJobId, ...spec } = rawSpec;
+    let jobId = customJobId || `job:${spec.runId}:${++jobSeq}`;
     while (st().jobs[jobId]) {
-      jobId = `job:${spec.runId}:${++jobSeq}`;
+      jobId = customJobId ? `${customJobId}_${++jobSeq}` : `job:${spec.runId}:${++jobSeq}`;
     }
     const run = st().runs[spec.runId];
     const manifestTimeoutMs = extractManifestTimeoutMs(run?.campaignYaml);
@@ -1420,7 +1913,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...(stepResults !== undefined ? { stepResults } : {}),
     };
   }
-  async function runWorkerTrial(req: TrialBase & { snapshotDir?: string }) {
+  async function runWorkerTrial(
+    req: TrialBase & {
+      snapshotDir?: string;
+      build?: string;
+      check?: string;
+      goals?: readonly GoalCheckSpec[];
+    },
+  ) {
     const { runId, laneId, attemptId, repoId, baseRef, parentId, editablePaths } = req;
     const run = requireActiveRun(runId, laneId);
     const wtReq = { repoId, trialId: attemptId, ref: baseRef };
@@ -1443,12 +1943,238 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const kbCtx: EngineKbContext = { run, role: "worker", laneId, attemptId };
         const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
         const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+        const ideaTools = buildIdeaQueueTools({
+          run,
+          producerKind: "worker",
+          producerId: laneId,
+          sourceAttemptId: attemptId,
+          getState: st,
+          dispatch,
+        });
+        const extraTools: P.HarnessTool[] = [...ideaTools];
+        if (deps.readAttemptDiff) {
+          const readDiff = deps.readAttemptDiff;
+          extraTools.push({
+            name: "read_attempt_diff",
+            description:
+              "Read the git diff for an earlier attempt in this run (compareTo: 'parent' or 'epoch_base').",
+            inputSchema: {
+              type: "object",
+              properties: {
+                attemptId: { type: "string" },
+                compareTo: { type: "string", enum: ["parent", "epoch_base"] },
+              },
+              required: ["attemptId"],
+            },
+            idempotent: true,
+            writes: false,
+            async execute(input) {
+              const o = of(input);
+              const aid = str(o.attemptId).trim();
+              if (!aid) throw new ThermiteError("VALIDATION_ERROR", "attemptId is required.");
+              const cmp = o.compareTo === "epoch_base" ? "epoch_base" : "parent";
+              return readDiff({ runId, attemptId: aid, compareTo: cmp });
+            },
+          });
+        }
+        if (deps.readAttemptLogs) {
+          const readLogs = deps.readAttemptLogs;
+          extraTools.push({
+            name: "read_attempt_logs",
+            description:
+              "Read bounded stdout/stderr diagnostics for an earlier attempt in this run (public steps only).",
+            inputSchema: {
+              type: "object",
+              properties: {
+                attemptId: { type: "string" },
+                stepId: { type: "string" },
+                stream: { type: "string", enum: ["stdout", "stderr"] },
+                tailLines: { type: "integer", minimum: 1, maximum: 500 },
+              },
+              required: ["attemptId"],
+            },
+            idempotent: true,
+            writes: false,
+            async execute(input) {
+              const o = of(input);
+              const aid = str(o.attemptId).trim();
+              if (!aid) throw new ThermiteError("VALIDATION_ERROR", "attemptId is required.");
+              const stepId = str(o.stepId).trim() || undefined;
+              const stream = o.stream === "stdout" || o.stream === "stderr" ? o.stream : undefined;
+              const tailLines =
+                typeof o.tailLines === "number" && Number.isFinite(o.tailLines)
+                  ? Math.min(500, Math.max(1, Math.trunc(o.tailLines)))
+                  : 120;
+              return readLogs({
+                runId,
+                attemptId: aid,
+                ...(stepId ? { stepId } : {}),
+                ...(stream ? { stream } : {}),
+                tailLines,
+                excludeHiddenSteps: true,
+              });
+            },
+          });
+        }
+        if (req.enableWorkerPreview && (run.mode === "goal" || run.mode === "hill_climb")) {
+          const publicGoals = (req.goals ?? []).filter((g) => g.hidden !== true);
+          const hiddenGoalIds = new Set(
+            (req.goals ?? []).filter((g) => g.hidden === true).map((g) => g.id),
+          );
+          const visibleCasesSet = req.visibleCases ? new Set(req.visibleCases) : null;
+          extraTools.push({
+            name: "run_experiment",
+            description:
+              "Run an advisory in-turn preview on your current worktree edits using the public Epoch Judge Snapshot (warm cache, zero hidden checks, does not record an official attempt verdict).",
+            inputSchema: {
+              type: "object",
+              properties: {
+                ...(run.mode === "goal"
+                  ? {
+                      goalIds: {
+                        type: "array",
+                        items: { type: "string" },
+                        description: "Optional subset of public goal IDs to preview.",
+                      },
+                      build: { type: "boolean" },
+                      check: { type: "boolean" },
+                    }
+                  : {
+                      caseName: {
+                        type: "string",
+                        description: "Optional visible public benchmark case name.",
+                      },
+                    }),
+              },
+            },
+            idempotent: false,
+            writes: false,
+            async execute(input) {
+              const cur = st().runs[runId];
+              if (cur?.status !== "running") {
+                throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
+              }
+              if (req.ideaId && req.ideaClaimToken !== undefined) {
+                await dispatch({
+                  type: "idea.renewed",
+                  runId,
+                  ideaId: req.ideaId,
+                  laneId,
+                  claimToken: req.ideaClaimToken,
+                }).catch(() => undefined);
+              }
+              const o = of(input ?? {});
+              const pSeq = ++previewSeq;
+              const wipRef = runWipPreviewRefName(runId, laneId, pSeq);
+              const snap = await snapshotWorktreeToRef(wt.worktreeDir, wipRef, {
+                editablePaths: allowedPaths,
+                message: `Preview ${attemptId} #${pSeq}`,
+                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+              });
+              const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
+              let steps: readonly M.JobStepSpec[] | undefined;
+              let caseName: string | undefined;
+              if (run.mode === "goal") {
+                const reqIds = parseIdeaStringArray(o.goalIds, 32);
+                if (reqIds?.some((id) => hiddenGoalIds.has(id))) {
+                  throw new ThermiteError(
+                    "FORBIDDEN",
+                    "Hidden goals cannot be invoked from worker preview.",
+                  );
+                }
+                const selectedPreviewGoals = reqIds?.length
+                  ? publicGoals.filter((g) => reqIds.includes(g.id))
+                  : req.targetGoalIds?.length
+                    ? publicGoals.filter((g) => req.targetGoalIds?.includes(g.id))
+                    : publicGoals.slice(0, 4);
+                steps = buildGoalStepSpecs({
+                  build: o.build === false ? undefined : req.build,
+                  check: o.check === false ? undefined : req.check,
+                  goals: selectedPreviewGoals,
+                });
+              } else {
+                const rawCase = str(o.caseName).trim() || undefined;
+                if (rawCase && visibleCasesSet && !visibleCasesSet.has(rawCase)) {
+                  throw new ThermiteError(
+                    "FORBIDDEN",
+                    `Case "${rawCase}" is not a visible public case.`,
+                  );
+                }
+                caseName = rawCase ?? req.visibleCases?.[0];
+              }
+              const res = await execJob(
+                {
+                  customJobId: previewJobId,
+                  runId,
+                  laneId,
+                  deviceIds: req.deviceIds ?? [],
+                  kind: "worker_preview",
+                  commitRef: snap.commitRef,
+                  executionRole: "worker_preview",
+                  cleanRoom: false,
+                },
+                req.machineId,
+                {
+                  snapshotDir: req.snapshotDir,
+                  worktreeDir: wt.worktreeDir,
+                  commitRef: snap.commitRef,
+                  role: "worker_preview",
+                  executionRole: "worker_preview",
+                  cleanRoom: false,
+                  includeHidden: false,
+                  ...(steps?.length ? { steps } : {}),
+                  ...(caseName ? { caseName } : {}),
+                  ...(req.runtime ? { runtime: req.runtime } : {}),
+                  ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                },
+              );
+              if (req.ideaId && req.ideaClaimToken !== undefined) {
+                await dispatch({
+                  type: "idea.renewed",
+                  runId,
+                  ideaId: req.ideaId,
+                  laneId,
+                  claimToken: req.ideaClaimToken,
+                }).catch(() => undefined);
+              }
+              const stepSummaries = (res.stepResults ?? []).map((sr) => ({
+                id: sr.id,
+                kind: sr.kind,
+                outcome: sr.outcome,
+                ...(sr.exitCode !== undefined ? { exitCode: sr.exitCode } : {}),
+                ...(sr.durationMs !== undefined ? { durationMs: sr.durationMs } : {}),
+                ...(sr.metrics ? { metrics: sr.metrics } : {}),
+                ...(sr.error ? { error: clipHeadTail(sr.error, 2_048) } : {}),
+                ...(sr.detail ? { detail: clipHeadTail(sr.detail, 2_048) } : {}),
+              }));
+              return {
+                advisory: true,
+                outcome: res.outcome,
+                changedFiles: snap.changedFiles,
+                ...(res.metrics ? { metrics: res.metrics } : {}),
+                ...(res.error ? { error: clipHeadTail(res.error, 4_096) } : {}),
+                ...(stepSummaries.length ? { steps: stepSummaries } : {}),
+                note: "Advisory preview only; official Judge verdict runs when you finish your turn.",
+              };
+            },
+          });
+        }
         const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now(), allowedPaths);
         const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
-        const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
+        const t1 = {
+          runId,
+          attemptId,
+          laneId,
+          sid: req.sessionId ?? safeSid(runId, attemptId),
+          ...(req.resumeSession === true ? { resume: true, turnId: attemptId } : {}),
+        };
         const t2 = { role: "worker" as const, instr, prompt: req.prompt };
         const t3 = {
-          tools: [...buildZoneTools(zone, allowedPaths, runtimeManifest), ...kbTools],
+          tools: [
+            ...buildZoneTools(zone, allowedPaths, runtimeManifest),
+            ...extraTools,
+            ...kbTools,
+          ],
           ws: zone.workspaceDir,
         };
         turn = await runTurn({
@@ -1515,6 +2241,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...uOpt,
         ...(req.campaignRevision !== undefined ? { campaignRevision: req.campaignRevision } : {}),
         ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
+        ...(req.ideaId !== undefined ? { ideaId: req.ideaId } : {}),
+        ...(req.ideaClaimToken !== undefined ? { ideaClaimToken: req.ideaClaimToken } : {}),
+        ...(req.targetGoalIds?.length ? { targetGoalIds: req.targetGoalIds } : {}),
+        ...(req.frontierGeneration !== undefined
+          ? { frontierGeneration: req.frontierGeneration }
+          : {}),
       });
       return { abortedBySwitch: false as const, wt, turn, commit };
     } catch (e) {
@@ -2106,6 +2838,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       let abortReason = "Goal execution aborted";
       let runtimeImageDigest: string | undefined;
       let runtimeCacheHit: boolean | undefined;
+      let carriedForwardGoalIds: string[] = [];
+      let cleanRoomVerified: boolean | undefined;
+      let cleanRoomDiverged: boolean | undefined;
+      let hiddenPassed: boolean | undefined;
+      let hiddenFeedbackSummary: string | undefined;
+      let finalGoalChecks: GoalCheckOutcome[] = [];
+      let finalPassedGoalIds: readonly string[] = [];
+      let finalStage: M.GoalFrontierStage | undefined;
+
+      const publicGoals = req.goals.filter((g) => g.hidden !== true);
+      const hiddenGoals = req.goals.filter((g) => g.hidden === true);
+      const hiddenGoalIds = hiddenGoals.map((g) => g.id);
 
       const preRun = st().runs[runId];
       if (
@@ -2123,9 +2867,48 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       } else {
         const buildCmd = req.build?.trim() || "";
         const checkCmd = req.check?.trim() || "";
-        const steps = buildGoalStepSpecs({ build: buildCmd, check: checkCmd, goals: req.goals });
+        const curEpoch = preRun.judgeEpoch ?? 1;
+        const frontierMet =
+          preRun.frontierMetMask ??
+          (preRun.epochBaseline?.judgeEpoch === curEpoch
+            ? preRun.epochBaseline.passedGoalIds
+            : undefined) ??
+          [];
+        const selection = selectGoalsForAttempt(
+          {
+            build: buildCmd || undefined,
+            check: checkCmd || undefined,
+            goals: req.goals.map((g) => ({
+              id: g.id,
+              run: g.run,
+              ...(g.metric ? { metric: g.metric } : {}),
+              ...(g.op ? { op: g.op } : {}),
+              ...(g.value !== undefined ? { value: g.value } : {}),
+              ...(g.review ? { review: g.review } : {}),
+              ...(g.hidden ? { hidden: g.hidden } : {}),
+              ...(g.watchPaths ? { watchPaths: [...g.watchPaths] } : {}),
+            })),
+            ...(req.goalValidation ? { goalValidation: req.goalValidation } : {}),
+            ...(req.globalTriggerPaths ? { globalTriggerPaths: [...req.globalTriggerPaths] } : {}),
+          },
+          frontierMet,
+          req.targetGoalIds,
+          commit.changedFiles,
+          preRun.goalFootprints,
+          {
+            includeHidden: false,
+            ...(preRun.frontierAttemptId ? { carriedFromAttemptId: preRun.frontierAttemptId } : {}),
+          },
+        );
+        const selectedSet = new Set(selection.selectedGoalIds);
+        const selectedPublicGoals = publicGoals.filter((g) => selectedSet.has(g.id));
+        const goalsToRun =
+          selectedPublicGoals.length > 0 || selection.carriedForward.length > 0
+            ? selectedPublicGoals
+            : publicGoals;
+        const steps = buildGoalStepSpecs({ build: buildCmd, check: checkCmd, goals: goalsToRun });
         const singleGoalCompat =
-          req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+          goalsToRun.length === 1 && !buildCmd && !checkCmd ? goalsToRun[0] : undefined;
         const j1 = {
           runId,
           attemptId,
@@ -2133,10 +2916,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           deviceIds: req.deviceIds ?? [],
           ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
         };
-        const j = { ...j1, kind: "experiment" as const, commitRef: commit.commitRef };
+        const j = {
+          ...j1,
+          kind: "experiment" as const,
+          commitRef: commit.commitRef,
+          executionRole: "judge" as const,
+          cleanRoom: false,
+        };
         const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
         const c2 = {
           role: "goal_check" as const,
+          executionRole: "judge" as const,
+          cleanRoom: false,
+          includeHidden: false,
           steps,
           ...(req.runtime ? { runtime: req.runtime } : {}),
           ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
@@ -2149,7 +2941,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         runtimeCacheHit = res.runtimeCacheHit;
 
         evalRes = evaluateGoalSteps(
-          { goals: req.goals, build: buildCmd, check: checkCmd, reviewPanel: req.reviewPanel },
+          { goals: goalsToRun, build: buildCmd, check: checkCmd, reviewPanel: req.reviewPanel },
           res,
         );
 
@@ -2178,10 +2970,236 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               : postRun.advisorsPaused
                 ? "Run paused by infrastructure or advisor breaker"
                 : `Goal job ended with ${abortedOutcome}`);
+        } else {
+          // Stamp unaffected frontier-met goals as carried_forward when build & check passed.
+          const canCarry = !evalRes.blockedByBuild && evalRes.checkPassed !== false;
+          const carriedMap = new Map(
+            (canCarry ? selection.carriedForward : []).map((cf) => [cf.goalId, cf]),
+          );
+          carriedForwardGoalIds = [...carriedMap.keys()];
+          const checkById = new Map(evalRes.goalChecks.map((c) => [c.goalId, c]));
+          finalGoalChecks = publicGoals.map((g) => {
+            const ran = checkById.get(g.id);
+            if (ran) return ran;
+            const cf = carriedMap.get(g.id);
+            if (cf) {
+              return {
+                goalId: g.id,
+                command: g.run.slice(0, 200),
+                jobOutcome: "ok" as const,
+                passed: true,
+                ...(g.metric ? { metric: g.metric } : {}),
+                ...(g.op ? { op: g.op } : {}),
+                ...(g.value !== undefined ? { target: g.value } : {}),
+                detail: "Carried forward (unaffected by diff)",
+                carriedForward: true,
+                ...(cf.carriedFromAttemptId
+                  ? { carriedFromAttemptId: cf.carriedFromAttemptId }
+                  : {}),
+              };
+            }
+            return {
+              goalId: g.id,
+              command: g.run.slice(0, 200),
+              jobOutcome: "invalid" as const,
+              passed: false,
+              ...(g.metric ? { metric: g.metric } : {}),
+              ...(g.op ? { op: g.op } : {}),
+              ...(g.value !== undefined ? { target: g.value } : {}),
+              detail: "Not targeted in this attempt",
+            };
+          });
+          finalPassedGoalIds = M.canonicalizeGoalMask([
+            ...evalRes.passedGoalIds,
+            ...carriedForwardGoalIds,
+          ]);
+          const passedSet = new Set(finalPassedGoalIds);
+          const allPublicMet =
+            !evalRes.blockedByBuild &&
+            evalRes.checkPassed !== false &&
+            (publicGoals.length > 0 || hiddenGoals.length > 0) &&
+            publicGoals.every((g) => passedSet.has(g.id));
+
+          // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095):
+          // Before Goal promotion / goal_achieved, serialize and run ONE uncached clean-room
+          // confirmation job covering ALL public goals + ALL hidden goals/repos/mounts.
+          if (allPublicMet) {
+            await withPromotionSweepLock(runId, async () => {
+              const sweepRun = st().runs[runId];
+              if (
+                sweepRun?.status !== "running" ||
+                sweepRun.advisorsPaused ||
+                sweepRun.championAttemptId !== undefined
+              ) {
+                return;
+              }
+              const allSteps = buildGoalStepSpecs({
+                build: buildCmd,
+                check: checkCmd,
+                goals: req.goals,
+              });
+              const crSingle =
+                req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+              const crJob: JobIn = {
+                runId,
+                attemptId,
+                laneId,
+                deviceIds: req.deviceIds ?? [],
+                ...(crSingle ? { goalId: crSingle.id } : {}),
+                kind: "experiment",
+                commitRef: commit.commitRef,
+                executionRole: "clean_room",
+                cleanRoom: true,
+                cacheMounts: [],
+              };
+              const crCtx: JobRunContext = {
+                snapshotDir,
+                worktreeDir: wt.worktreeDir,
+                commitRef: commit.commitRef,
+                role: "goal_check",
+                executionRole: "clean_room",
+                cleanRoom: true,
+                includeHidden: true,
+                steps: allSteps,
+                ...(req.runtime ? { runtime: req.runtime } : {}),
+                ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
+              };
+              const crRes = await execJob(crJob, machineId, crCtx);
+              if (crRes.runtimeImageDigest !== undefined) {
+                runtimeImageDigest = crRes.runtimeImageDigest;
+                runtimeCacheHit = crRes.runtimeCacheHit;
+              }
+              const crEval = evaluateGoalSteps(
+                {
+                  goals: req.goals,
+                  build: buildCmd,
+                  check: checkCmd,
+                  reviewPanel: req.reviewPanel,
+                },
+                crRes,
+              );
+              const postCrRun = st().runs[runId];
+              if (
+                crRes.outcome === "crash_infra" ||
+                crRes.outcome === "cancelled" ||
+                crRes.outcome === "timeout" ||
+                crEval.stepAbortedOutcome !== undefined ||
+                !postCrRun ||
+                postCrRun.status !== "running" ||
+                postCrRun.advisorsPaused
+              ) {
+                abortedOutcome =
+                  crRes.outcome === "crash_infra" ||
+                  crRes.outcome === "cancelled" ||
+                  crRes.outcome === "timeout"
+                    ? crRes.outcome
+                    : (crEval.stepAbortedOutcome ?? crRes.outcome);
+                abortReason =
+                  crRes.error ?? `Clean-room confirmation job ended with ${abortedOutcome}`;
+                return;
+              }
+
+              // Clean-room ran ALL public + hidden goals fresh with ZERO :rw cacheMounts!
+              carriedForwardGoalIds = [];
+              finalGoalChecks = [...crEval.goalChecks];
+              const crPassedSet = new Set(crEval.passedGoalIds);
+              const failedPublic = publicGoals.filter((g) => !crPassedSet.has(g.id));
+              const failedHidden = hiddenGoals.filter((g) => !crPassedSet.has(g.id));
+              const publicCleanOk =
+                !crEval.blockedByBuild && crEval.checkPassed !== false && failedPublic.length === 0;
+              const hiddenCleanOk = failedHidden.length === 0;
+              hiddenPassed = hiddenGoals.length > 0 ? hiddenCleanOk : true;
+              finalPassedGoalIds = M.canonicalizeGoalMask(
+                publicGoals.filter((g) => crPassedSet.has(g.id)).map((g) => g.id),
+              );
+
+              if (publicCleanOk && hiddenCleanOk) {
+                cleanRoomVerified = true;
+                cleanRoomDiverged = false;
+                evalRes = crEval;
+                finalStage = crEval.stage;
+              } else {
+                cleanRoomVerified = false;
+                cleanRoomDiverged = !publicCleanOk;
+                evalRes = {
+                  ...crEval,
+                  vOk: 0,
+                  stage: crEval.blockedByBuild
+                    ? "build_fail"
+                    : crEval.checkPassed === false
+                      ? "build_ok_check_fail"
+                      : "check_ok_partial_goals",
+                };
+                finalStage = evalRes.stage;
+
+                if (!hiddenCleanOk && publicCleanOk) {
+                  const fbMode = req.hiddenFeedback ?? "category";
+                  const anyThresholdFail = failedHidden.some((g) => {
+                    const chk = crEval.goalChecks.find((c) => c.goalId === g.id);
+                    return chk?.jobOutcome === "ok" && !chk.passed;
+                  });
+                  const category = anyThresholdFail ? "threshold_missed" : "hidden_check_failed";
+                  hiddenFeedbackSummary =
+                    fbMode === "binary"
+                      ? "Hidden verification failed."
+                      : `Hidden verification failed (category: ${category}).`;
+                  await dispatch({
+                    type: "idea.enqueued",
+                    runId,
+                    title: `Investigate clean-room hidden verification failure (${attemptId})`,
+                    body: `${hiddenFeedbackSummary} Ensure implementation generalizes beyond public checks without hardcoding or stubbing.`,
+                    priority: "urgent",
+                    payload: {
+                      mode: "goal",
+                      baseAttemptId: attemptId,
+                      strategyTag: "clean_room_hidden_failure",
+                    },
+                    provenance: {
+                      producerKind: "system",
+                      producerId: "clean-room-gate",
+                      sourceAttemptId: attemptId,
+                    },
+                  }).catch(() => undefined);
+                } else {
+                  const failedIds = failedPublic.map((g) => g.id);
+                  const reasonDesc = crEval.blockedByBuild
+                    ? "clean-room uncached build failed (possible stale build-cache contamination)"
+                    : crEval.checkPassed === false
+                      ? "clean-room uncached check gate failed"
+                      : `clean-room uncached regression on: ${failedIds.join(", ")}`;
+                  await dispatch({
+                    type: "idea.enqueued",
+                    runId,
+                    title: `Fix clean-room uncached divergence (${failedIds.join(", ") || "build"})`,
+                    body: `Attempt ${attemptId} passed under warm cache / carried-forward validation, but ${reasonDesc}. Fix the root cause so a clean uncached build passes all goals.`,
+                    priority: "urgent",
+                    payload: {
+                      mode: "goal",
+                      ...(failedIds.length ? { targetGoalIds: failedIds } : {}),
+                      baseAttemptId: attemptId,
+                      strategyTag: "clean_room_divergence",
+                    },
+                    provenance: {
+                      producerKind: "system",
+                      producerId: "clean-room-gate",
+                      sourceAttemptId: attemptId,
+                    },
+                  }).catch(() => undefined);
+                }
+              }
+            });
+          } else {
+            finalStage = evalRes.blockedByBuild
+              ? "build_fail"
+              : evalRes.checkPassed === false
+                ? "build_ok_check_fail"
+                : "check_ok_partial_goals";
+          }
         }
       }
       const tail = doneTail(turn.events, commit.changedFiles);
-      const goalChecks = evalRes?.goalChecks ?? [];
+      const goalChecks = finalGoalChecks.length ? finalGoalChecks : (evalRes?.goalChecks ?? []);
       if (abortedOutcome !== null) {
         const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
           abortedOutcome === "crash_infra" ||
@@ -2215,12 +3233,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         };
       }
       const checked = evalRes;
+      const allGoalsSatisfied =
+        checked.vOk === 1 &&
+        checked.tOk === 1 &&
+        cleanRoomDiverged !== true &&
+        hiddenPassed !== false &&
+        (publicGoals.length === 0 && hiddenGoals.length === 0 ? true : cleanRoomVerified === true);
       const cm: Record<string, number> = {
-        verifiersPassed: checked.vOk,
+        verifiersPassed: allGoalsSatisfied ? 1 : 0,
         thresholdsPassed: checked.tOk,
       };
       let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
-      if (checked.reviewRequired && checked.vOk === 1 && checked.tOk === 1) {
+      if (checked.reviewRequired && allGoalsSatisfied) {
         const revRun = st().runs[runId];
         if (revRun?.status !== "running" || revRun.advisorsPaused) {
           const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
@@ -2268,7 +3292,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
       } else if (checked.reviewRequired) {
-        // Deterministic verifiers or thresholds already failed; skip the LLM review panel.
+        // Deterministic verifiers, thresholds, or clean-room confirmation failed; skip LLM review panel.
         reviewStatus = "skipped";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
@@ -2285,8 +3309,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
         ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
         blockedByBuild: checked.blockedByBuild,
-        goalStage: checked.stage,
-        passedGoalIds: checked.passedGoalIds,
+        goalStage: finalStage ?? checked.stage,
+        passedGoalIds: finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+        ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
+        ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
+        ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),
+        ...(hiddenPassed !== undefined ? { hiddenPassed } : {}),
+        ...(hiddenGoalIds.length ? { hiddenGoalIds } : {}),
+        ...(hiddenFeedbackSummary !== undefined ? { hiddenFeedbackSummary } : {}),
         thresholdProximity: checked.thresholdProximity,
       };
       const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {

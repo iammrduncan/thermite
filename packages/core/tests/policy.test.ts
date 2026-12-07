@@ -168,8 +168,13 @@ describe("built-in policy profiles & evaluatePolicy", () => {
   }
 
   it("enforces viewer read-only permissions", () => {
-    assert.deepEqual(POLICY_PROFILES.viewer, ["runs:read", "compute:read", "settings:read"]);
-    for (const cap of ["runs:read", "compute:read", "settings:read"] as const) {
+    assert.deepEqual(POLICY_PROFILES.viewer, [
+      "runs:read",
+      "compute:read",
+      "settings:read",
+      "kb:read",
+    ]);
+    for (const cap of ["runs:read", "compute:read", "settings:read", "kb:read"] as const) {
       assert.equal(check(viewer, cap).ok, true, `viewer should allow ${cap}`);
     }
     for (const cap of [
@@ -181,6 +186,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "needs:resolve",
       "compute:manage",
       "settings:write",
+      "kb:write",
       "terminal:input",
       "plugins:manage",
       "tokens:manage",
@@ -200,6 +206,8 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "compute:read",
       "compute:manage",
       "settings:read",
+      "kb:read",
+      "kb:write",
       "distill:export",
     ] as const) {
       assert.equal(check(operator, cap).ok, true, `operator should allow ${cap}`);
@@ -234,6 +242,8 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "compute:manage",
       "settings:read",
       "settings:write",
+      "kb:read",
+      "kb:write",
       "terminal:input",
       "live:toggle",
       "distill:export",
@@ -451,6 +461,90 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       evaluatePolicy(
         bothScoped,
         { capability: "runs:read", campaignId: "camp-2", runId: "run-1", principalId: "p-1" },
+        NOW,
+      ).ok,
+      false,
+    );
+  });
+
+  it("enforces PolicyScope.collectionIds fail-closed across KB and non-KB actions (REQ-096)", () => {
+    const colOnly = createGrantFromProfile({
+      id: "g-col-only",
+      label: "KB collection only",
+      profile: "autonomous_delegate",
+      grantedBy: "owner-1",
+      scope: { collectionIds: ["col-private-1"] },
+    });
+
+    // Allowed on matching collectionId for kb:read / kb:write
+    assert.equal(
+      evaluatePolicy(
+        colOnly,
+        { capability: "kb:read", collectionId: "col-private-1", principalId: "p-1" },
+        NOW,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      evaluatePolicy(
+        colOnly,
+        { capability: "kb:write", collectionId: "col-private-1", principalId: "p-1" },
+        NOW,
+      ).ok,
+      true,
+    );
+    // Denied on other collectionId or missing collectionId
+    assert.equal(
+      evaluatePolicy(
+        colOnly,
+        { capability: "kb:read", collectionId: "col-other", principalId: "p-1" },
+        NOW,
+      ).ok,
+      false,
+    );
+    assert.equal(
+      evaluatePolicy(colOnly, { capability: "kb:read", principalId: "p-1" }, NOW).ok,
+      false,
+    );
+    // FAIL-CLOSED: collection-only token MUST be denied non-KB runs/compute/settings capabilities!
+    for (const cap of ["runs:read", "runs:write", "compute:read", "settings:read"] as const) {
+      const res = evaluatePolicy(
+        colOnly,
+        { capability: cap, runId: "run-1", campaignId: "camp-1", principalId: "p-1" },
+        NOW,
+      );
+      assert.equal(res.ok, false, `collection-only grant must deny ${cap}`);
+      if (!res.ok) assert.equal(res.code, "FORBIDDEN");
+    }
+
+    // Combined scope (collectionIds + campaignIds) allows scoped campaign ops AND scoped KB ops
+    const combined = createGrantFromProfile({
+      id: "g-col-camp",
+      label: "Campaign + KB",
+      profile: "operator",
+      grantedBy: "owner-1",
+      scope: { campaignIds: ["camp-1"], collectionIds: ["col-1"] },
+    });
+    assert.equal(
+      evaluatePolicy(
+        combined,
+        { capability: "runs:read", campaignId: "camp-1", principalId: "p-1" },
+        NOW,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      evaluatePolicy(
+        combined,
+        { capability: "kb:write", collectionId: "col-1", principalId: "p-1" },
+        NOW,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      evaluatePolicy(
+        combined,
+        { capability: "runs:read", campaignId: "camp-2", principalId: "p-1" },
         NOW,
       ).ok,
       false,

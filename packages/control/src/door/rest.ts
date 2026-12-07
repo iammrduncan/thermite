@@ -27,7 +27,7 @@ import {
 } from "../providers/ssrf.ts";
 import type { ControlRecord } from "../record/index.ts";
 import type { LlmExchangeStore, LogIngestWriter } from "../telemetry/index.ts";
-import { handleMcpRpc, rpcError } from "./mcp.ts";
+import { handleMcpRpc, rpcError, stripLegacyActionInput } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
@@ -716,13 +716,13 @@ export const flatHeaders = (req: IncomingMessage): StrMap =>
   Object.fromEntries(
     Object.entries(req.headers).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : [])),
   );
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY): Promise<unknown> {
   const chunks: Buffer[] = [];
   let n = 0;
   for await (const c of req) {
     const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
     n += b.length;
-    if (n > MAX_BODY) throw new ThermiteError("VALIDATION_ERROR", "Body too large.");
+    if (n > maxBytes) throw new ThermiteError("VALIDATION_ERROR", "Body too large.");
     chunks.push(b);
   }
   try {
@@ -836,7 +836,8 @@ export function createRestHandler(opts: RestHandlerOptions) {
         now,
       })
     : null;
-  const readObj = async (req: IncomingMessage) => asObj(await readJson(req));
+  const readObj = async (req: IncomingMessage, maxBytes = MAX_BODY) =>
+    asObj(await readJson(req, maxBytes));
   const requirePolicy = async (
     req: IncomingMessage,
     capability: Capability,
@@ -1394,13 +1395,18 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       if (best) {
         const rawAuth = await A.authenticateRequest(req, sql, authOpts());
-        const body = method === "GET" ? {} : await readObj(req);
+        const body =
+          method === "GET" ? {} : await readObj(req, best.action.http.maxBodyBytes ?? MAX_BODY);
         let auth = rawAuth;
         if (best.action.name === "machines.enroll" && !rawAuth.grant) {
           const base = (await peekJoin(sql, body, rawAuth.nowMs)).auth;
           auth = rawAuth.viaWebPairing ? { ...base, viaWebPairing: true } : base;
         }
-        const inp = { ...coerceQuery(best.action, url.searchParams), ...body, ...best.params };
+        const inp = stripLegacyActionInput(best.action.name, {
+          ...coerceQuery(best.action, url.searchParams),
+          ...body,
+          ...best.params,
+        });
         const out = await door.execute(best.action.name, inp, auth);
         const status = best.action.http.status ?? 200;
         const headers = best.action.http.cacheControl

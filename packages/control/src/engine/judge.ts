@@ -36,6 +36,9 @@ export type GoalCheckOutcome = R<{
   target?: number;
   actual?: number;
   detail?: string;
+  hidden?: boolean;
+  carriedForward?: boolean;
+  carriedFromAttemptId?: string;
 }>;
 export type ResearchVerdictDetails = R<{
   topic?: string;
@@ -67,6 +70,12 @@ type O5 = {
   blockedByBuild?: boolean;
   goalStage?: GoalFrontierStage;
   passedGoalIds?: readonly string[];
+  carriedForwardGoalIds?: readonly string[];
+  cleanRoomVerified?: boolean;
+  cleanRoomDiverged?: boolean;
+  hiddenPassed?: boolean;
+  hiddenGoalIds?: readonly string[];
+  hiddenFeedbackSummary?: string;
   thresholdProximity?: number;
   researchDetails?: ResearchVerdictDetails;
 };
@@ -301,10 +310,27 @@ function evalGoal(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
   const [vOk, tOk] = [cm.verifiersPassed === 1, cm.thresholdsPassed === 1];
   const revReq = ctx.reviewRequired ?? (cm.reviewRequired === 1 || cm.reviewPassed !== undefined);
   const rOk = !revReq || cm.reviewPassed === 1;
-  const ok = vOk && tOk && rOk;
-  const failed = [!vOk && "verifiers", !tOk && "thresholds", !rOk && "review"].filter(Boolean);
-  const extra = { verifiersPassed: +vOk, thresholdsPassed: +tOk, reviewPassed: +rOk };
-  const summary = ok ? "All goal checks passed" : `Goal checks failed: ${failed.join(", ")}`;
+  const crOk = ctx.cleanRoomDiverged !== true && ctx.hiddenPassed !== false;
+  const ok = vOk && tOk && rOk && crOk;
+  const failed = [
+    !vOk && "verifiers",
+    !tOk && "thresholds",
+    !rOk && "review",
+    ctx.cleanRoomDiverged === true && "clean_room",
+    ctx.hiddenPassed === false && "hidden",
+  ].filter(Boolean);
+  const extra = {
+    verifiersPassed: +vOk,
+    thresholdsPassed: +tOk,
+    reviewPassed: +rOk,
+    ...(ctx.cleanRoomVerified !== undefined ? { cleanRoomVerified: +ctx.cleanRoomVerified } : {}),
+    ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: +ctx.hiddenPassed } : {}),
+  };
+  const summary = ok
+    ? "All goal checks passed"
+    : ctx.hiddenPassed === false && ctx.hiddenFeedbackSummary
+      ? ctx.hiddenFeedbackSummary
+      : `Goal checks failed: ${failed.join(", ")}`;
   const cs = ctx.goalChecks?.slice(0, 50);
   const details = cs
     ? {
@@ -320,6 +346,20 @@ function evalGoal(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
         ...(ctx.blockedByBuild !== undefined ? { blockedByBuild: ctx.blockedByBuild } : {}),
         ...(ctx.goalStage !== undefined ? { goalStage: ctx.goalStage } : {}),
         ...(ctx.passedGoalIds !== undefined ? { passedGoalIds: [...ctx.passedGoalIds] } : {}),
+        ...(ctx.carriedForwardGoalIds?.length
+          ? { carriedForwardGoalIds: [...ctx.carriedForwardGoalIds] }
+          : {}),
+        ...(ctx.cleanRoomVerified !== undefined
+          ? { cleanRoomVerified: ctx.cleanRoomVerified }
+          : {}),
+        ...(ctx.cleanRoomDiverged !== undefined
+          ? { cleanRoomDiverged: ctx.cleanRoomDiverged }
+          : {}),
+        ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: ctx.hiddenPassed } : {}),
+        ...(ctx.hiddenGoalIds?.length ? { hiddenGoalIds: [...ctx.hiddenGoalIds] } : {}),
+        ...(ctx.hiddenFeedbackSummary !== undefined
+          ? { hiddenFeedbackSummary: ctx.hiddenFeedbackSummary }
+          : {}),
         ...(ctx.thresholdProximity !== undefined
           ? { thresholdProximity: ctx.thresholdProximity }
           : {}),

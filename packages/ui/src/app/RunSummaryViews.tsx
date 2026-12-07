@@ -1,5 +1,6 @@
 import { Markdown } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
+import * as P from "@iammrduncan/magnesium/primitives";
 import type {
   GoalFrontierStageOut,
   GoalProgress,
@@ -360,10 +361,42 @@ export function HillClimbSummaryMain({
   );
 }
 
+export function formatGoalVerifierType(
+  g: Pick<GoalProgress, "reviewRequired">,
+  cfg?: Readonly<{ kind?: Api.GoalKind }>,
+): string {
+  if (cfg?.kind === "llm") return "LLM judge";
+  if (cfg?.kind === "hybrid") return "Hybrid";
+  if (g.reviewRequired) return "Deterministic + review";
+  return "Deterministic";
+}
+
+function readGoalMetaFromConfig(
+  config: Record<string, unknown> | undefined,
+): ReadonlyMap<string, Readonly<{ kind?: Api.GoalKind; hidden?: boolean }>> {
+  const out = new Map<string, Readonly<{ kind?: Api.GoalKind; hidden?: boolean }>>();
+  const raw = config?.goals;
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+    if (!id) continue;
+    const kind =
+      rec.kind === "deterministic" || rec.kind === "llm" || rec.kind === "hybrid"
+        ? rec.kind
+        : undefined;
+    const hidden = rec.hidden === true ? true : undefined;
+    out.set(id, { ...(kind ? { kind } : {}), ...(hidden ? { hidden } : {}) });
+  }
+  return out;
+}
+
 export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
   const { run, attempts, onSelectAttempt } = ctx;
   const [filter, setFilter] = useState<"all" | "remaining" | "met">("all");
   const goals = run.goals ?? [];
+  const goalConfigById = useMemo(() => readGoalMetaFromConfig(run.config), [run.config]);
   const seqById = useMemo(() => new Map(attempts.map((a, i) => [a.attemptId, i + 1])), [attempts]);
   const attemptById = useMemo(() => new Map(attempts.map((a) => [a.attemptId, a])), [attempts]);
   const met = goals.length
@@ -449,10 +482,30 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
     const [dist, seq] = [goalDist(g), g.lastAttemptId ? seqById.get(g.lastAttemptId) : undefined];
     const cleanDetail = g.detail?.trim() || undefined;
     const isErrDetail = g.status === "failing" || g.status === "blocked_by_build";
+    const gExtra = g as GoalProgress & { kind?: Api.GoalKind; hidden?: boolean };
+    const cfgMeta = goalConfigById.get(g.id);
+    const verifierLabel = formatGoalVerifierType(g, { kind: gExtra.kind ?? cfgMeta?.kind });
+    const isHidden = Boolean(gExtra.hidden || cfgMeta?.hidden);
+    const exceptionBadge = isHidden
+      ? ({
+          label: "Hidden",
+          cls: "border-needs-edge bg-needs-tint text-needs",
+        } as const)
+      : g.status === "carried_forward"
+        ? ({
+            label: "Carried forward",
+            cls: "border-good-edge bg-good-tint text-good",
+          } as const)
+        : g.status === "blocked_by_build"
+          ? ({
+              label: "Blocked by build",
+              cls: "border-wrong-edge bg-wrong-tint text-wrong",
+            } as const)
+          : null;
     const tgt =
       g.target !== undefined && g.op
         ? `${g.op} ${formatNumber(g.target)}${g.metric ? ` ${g.metric}` : ""}`
-        : g.command.trim()
+        : (g.command ?? "").trim()
           ? "exit 0"
           : g.reviewRequired
             ? "review"
@@ -465,13 +518,45 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
       cells: (
         <>
           <M.Status tone={tone}>{label}</M.Status>
-          <Cell
-            t={g.id}
-            sub={g.command}
-            detail={!isErrDetail ? cleanDetail : undefined}
-            err={isErrDetail ? cleanDetail : undefined}
-            mono
-          />
+          <span data-testid={`goal-row-${g.id}`} className={MAIN} title={g.command || g.id}>
+            <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="truncate font-mono text-[13px] font-semibold text-foreground">
+                {g.id}
+              </span>
+              <span className="truncate text-[11.5px] font-normal text-quiet">{verifierLabel}</span>
+              {exceptionBadge && (
+                <P.Badge
+                  variant="outline"
+                  data-testid={`goal-exception-badge-${g.id}`}
+                  className={`h-4.5 px-1.5 font-mono text-[10px] ${exceptionBadge.cls}`}
+                >
+                  {exceptionBadge.label}
+                </P.Badge>
+              )}
+              {isHidden && (g.status === "carried_forward" || g.status === "blocked_by_build") && (
+                <P.Badge
+                  variant="outline"
+                  data-testid={`goal-status-badge-${g.id}`}
+                  className={`h-4.5 px-1.5 font-mono text-[10px] ${
+                    g.status === "carried_forward"
+                      ? "border-good-edge bg-good-tint text-good"
+                      : "border-wrong-edge bg-wrong-tint text-wrong"
+                  }`}
+                >
+                  {g.status === "carried_forward" ? "Carried forward" : "Blocked by build"}
+                </P.Badge>
+              )}
+            </span>
+            {cleanDetail && (
+              <span
+                className={`whitespace-pre-wrap break-words font-mono text-[11px] leading-snug ${
+                  isErrDetail ? "text-wrong" : "text-soft"
+                }`}
+              >
+                {cleanDetail}
+              </span>
+            )}
+          </span>
           <span className="flex flex-wrap items-baseline gap-x-1.5 font-mono tabular-nums sm:flex-col sm:items-end sm:gap-0">
             <span className={`font-semibold ${ink}`}>
               {g.actual !== undefined ? formatNumber(g.actual) : fbActual}
@@ -607,7 +692,7 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
       )}
       <Ledger
         g={G_GOAL}
-        heads={["Status", "Goal & command", ">Current / Target", "Distance", ">Try"]}
+        heads={["Status", "Goal", ">Current / Target", "Distance", ">Try"]}
         empty="No goals declared in this campaign manifest yet."
         rows={rows}
       />

@@ -7,6 +7,7 @@ import {
   type CampaignProgressOut,
   type CoreActionHandlers,
   createDoorExecutor,
+  type DoorAuth,
   type DoorExecutor,
   type JobStepResultOut,
   type RunArtifactSyncPreview,
@@ -57,7 +58,16 @@ import {
 } from "../campaigns/index.ts";
 import * as Prog from "../campaigns/progress.ts";
 import type { GitCredentialStore } from "../git/index.ts";
-import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
+import {
+  createKnowledgeStore,
+  getVirtualAttemptLogItem,
+  isVirtualAttemptLogId,
+  type KbCollection,
+  type KbItemRecord,
+  type KbVersionRecord,
+  type KnowledgeStore,
+  parseVirtualAttemptLogId,
+} from "../kb/index.ts";
 import { normalizeBranchRef } from "../plugins/git-sync/pull.ts";
 import {
   derivePluginSlugFromSource,
@@ -91,6 +101,7 @@ import {
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
 import * as LH from "./local-host.ts";
+import { isOwnerSessionAuth } from "./rest.ts";
 import * as RD from "./run-data.ts";
 
 type S = string;
@@ -101,7 +112,8 @@ export type OnPruneMachineCache = (
   opts?: Readonly<{
     maxCacheGb?: number;
     all?: boolean;
-    scope?: "images" | "artifacts" | "all";
+    scope?: "images" | "artifacts" | "build_cache" | "all";
+    runId?: S;
   }>,
 ) => Promise<{ queued: true; machineId: S; jobId?: S }>;
 export type OnSetMachineArtifactStorage = (
@@ -195,6 +207,7 @@ const toKbCol = ({
   kind,
   campaignId,
   description,
+  autoGrantNewCampaigns,
   itemCount,
   updatedAt,
 }: KbCollection) => ({
@@ -203,8 +216,110 @@ const toKbCol = ({
   kind,
   ...(campaignId !== undefined ? { campaignId } : {}),
   ...(description !== undefined ? { description } : {}),
+  autoGrantNewCampaigns,
   itemCount,
   updatedAt,
+});
+const toKbItemDetail = (item: KbItemRecord, versions?: readonly KbVersionRecord[]) => ({
+  itemId: str(item.itemId),
+  collectionId: item.collectionId,
+  runId: item.runId,
+  slot: item.slot,
+  kind: item.kind,
+  path: item.path,
+  ref: item.ref,
+  ...(item.mime !== undefined ? { mime: item.mime } : {}),
+  ...(item.filename !== undefined ? { filename: item.filename } : {}),
+  ...(item.rawSha256 !== undefined ? { rawSha256: item.rawSha256 } : {}),
+  virtual: false,
+  version: item.version,
+  title: item.title,
+  content: item.content,
+  outcome: item.outcome,
+  authority: item.authority,
+  meta: { ...item.meta },
+  updatedAt: item.updatedAt,
+  ...(versions
+    ? {
+        versions: versions.map((v) => ({
+          version: v.version,
+          title: v.title,
+          body: v.body,
+          path: v.path,
+          by: v.by,
+          at: v.at,
+          meta: { ...v.meta },
+        })),
+      }
+    : {}),
+});
+const toIdeaPayloadOut = (p: M.IdeaPayload) => {
+  if (p.mode === "goal") {
+    return {
+      mode: "goal" as const,
+      ...(p.targetGoalIds ? { targetGoalIds: [...p.targetGoalIds] } : {}),
+      ...(p.baseAttemptId !== undefined ? { baseAttemptId: p.baseAttemptId } : {}),
+      ...(p.filesHint ? { filesHint: [...p.filesHint] } : {}),
+      ...(p.strategyTag !== undefined ? { strategyTag: p.strategyTag } : {}),
+    };
+  }
+  if (p.mode === "hill_climb") {
+    return {
+      mode: "hill_climb" as const,
+      ...(p.hypothesis !== undefined ? { hypothesis: p.hypothesis } : {}),
+      ...(p.expectedDirection !== undefined ? { expectedDirection: p.expectedDirection } : {}),
+      ...(p.baseAttemptId !== undefined ? { baseAttemptId: p.baseAttemptId } : {}),
+      ...(p.filesHint ? { filesHint: [...p.filesHint] } : {}),
+    };
+  }
+  return {
+    mode: "research" as const,
+    ...(p.questionId !== undefined ? { questionId: p.questionId } : {}),
+    ...(p.hypothesisId !== undefined ? { hypothesisId: p.hypothesisId } : {}),
+    ...(p.researchPath !== undefined ? { researchPath: p.researchPath } : {}),
+    ...(p.seedUrls ? { seedUrls: [...p.seedUrls] } : {}),
+    ...(p.stance !== undefined ? { stance: p.stance } : {}),
+  };
+};
+const toIdeaOut = (idea: M.IdeaState) => ({
+  ideaId: idea.ideaId,
+  runId: idea.runId,
+  title: idea.title,
+  ...(idea.body !== undefined ? { body: idea.body } : {}),
+  priority: idea.priority,
+  ...(idea.score !== undefined ? { score: idea.score } : {}),
+  status: idea.status,
+  ...(idea.laneId !== undefined ? { laneId: idea.laneId } : {}),
+  payload: toIdeaPayloadOut(idea.payload),
+  provenance: {
+    producerKind: idea.provenance.producerKind,
+    producerId: idea.provenance.producerId,
+    ...(idea.provenance.actor ? { actor: { ...idea.provenance.actor } } : {}),
+    ...(idea.provenance.sourceAttemptId !== undefined
+      ? { sourceAttemptId: idea.provenance.sourceAttemptId }
+      : {}),
+    ...(idea.provenance.parentIdeaId !== undefined
+      ? { parentIdeaId: idea.provenance.parentIdeaId }
+      : {}),
+    ...(idea.provenance.novel !== undefined ? { novel: idea.provenance.novel } : {}),
+  },
+  dedupeKey: idea.dedupeKey,
+  endorsements: idea.endorsements,
+  endorsedBy: [...idea.endorsedBy],
+  enqueuedAt: idea.enqueuedAt,
+  updatedAt: idea.updatedAt,
+  ...(idea.claimedByLaneId !== undefined ? { claimedByLaneId: idea.claimedByLaneId } : {}),
+  ...(idea.claimToken !== undefined ? { claimToken: idea.claimToken } : {}),
+  ...(idea.claimedAt !== undefined ? { claimedAt: idea.claimedAt } : {}),
+  ...(idea.leaseUntil !== undefined ? { leaseUntil: idea.leaseUntil } : {}),
+  releaseRetries: idea.releaseRetries,
+  ...(idea.lastReleaseReason !== undefined ? { lastReleaseReason: idea.lastReleaseReason } : {}),
+  ...(idea.completedAttemptId !== undefined ? { completedAttemptId: idea.completedAttemptId } : {}),
+  ...(idea.completedAt !== undefined ? { completedAt: idea.completedAt } : {}),
+  ...(idea.completedOutcome !== undefined ? { completedOutcome: idea.completedOutcome } : {}),
+  ...(idea.dismissedReason !== undefined ? { dismissedReason: idea.dismissedReason } : {}),
+  ...(idea.supersededByIdeaId !== undefined ? { supersededByIdeaId: idea.supersededByIdeaId } : {}),
+  ...(idea.dismissedAt !== undefined ? { dismissedAt: idea.dismissedAt } : {}),
 });
 const str = String;
 const rnd = (p: S) => `${p}_${randomBytes(8).toString("hex")}`;
@@ -214,7 +329,13 @@ const filt = <V>(m: Readonly<Record<S, V>>, fn: (v: V) => boolean) => Object.val
 const jp = <T>(v: unknown): T => (typeof v === "string" ? JSON.parse(v) : v) as T;
 const toG = (g: PolicyGrant) => {
   const s = g.scope;
-  const scope = s ? { campaignIds: cp(s.campaignIds), runIds: cp(s.runIds) } : undefined;
+  const scope = s
+    ? {
+        ...(s.campaignIds ? { campaignIds: cp(s.campaignIds) } : {}),
+        ...(s.runIds ? { runIds: cp(s.runIds) } : {}),
+        ...(s.collectionIds ? { collectionIds: cp(s.collectionIds) } : {}),
+      }
+    : undefined;
   return { ...g, capabilities: [...g.capabilities], scope };
 };
 const fail = (c: ThermiteErrorCode, m: S): never => {
@@ -399,18 +520,16 @@ function validateAdvisorsPatch(
     ...(adv.auditor !== undefined && {
       auditor: adv.auditor ? validateSpecRef(adv.auditor, byId) : adv.auditor,
     }),
-    ...(adv.strategist !== undefined && {
-      strategist: adv.strategist ? validateSpecRef(adv.strategist, byId) : adv.strategist,
-    }),
     ...(adv.reviewer !== undefined && {
       reviewer: adv.reviewer ? validateSpecRef(adv.reviewer, byId) : adv.reviewer,
     }),
   };
 }
 function validateModelsPatch(
-  m: M.RunModelConfigPatch,
+  rawM: M.RunModelConfigPatch,
   byId: ReadonlyMap<S, ProviderRecord>,
 ): M.RunModelConfigPatch {
+  const m = M.stripLegacyRunModelConfigPatch(rawM) ?? {};
   const mapObj = <V extends M.ModelSpec | M.ModelSpecPatch | null | undefined>(
     r: Readonly<Record<S, V>> | null | undefined,
   ) =>
@@ -682,7 +801,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
   const runAt = new Map<S, S>();
-  const kb = deps.kb ?? createKnowledgeStore({ sql: q, pluginHost, bus });
+  const kb =
+    deps.kb ??
+    createKnowledgeStore({
+      sql: q,
+      pluginHost,
+      bus,
+      ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+    });
   let localObsSettings = resolveObservabilitySettings();
   const getObsSettings = (): ObservabilitySettings =>
     deps.getObservabilitySettings ? deps.getObservabilitySettings() : localObsSettings;
@@ -785,7 +911,6 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ),
       ["models.advisors.combiner", manifest?.models?.advisors?.combiner],
       ["models.advisors.auditor", manifest?.models?.advisors?.auditor],
-      ["models.advisors.strategist", manifest?.models?.advisors?.strategist],
       ["models.advisors.reviewer", manifest?.models?.advisors?.reviewer],
     ];
     let firstOverrideErr: S | undefined;
@@ -1522,26 +1647,117 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     });
     check(v.ok, "VALIDATION_ERROR", v.errors.join(" "));
   };
+  const resolveEffectiveCampaignScope = (grant: PolicyGrant): readonly S[] | undefined => {
+    const gCamps = grant.scope?.campaignIds;
+    const gRuns = grant.scope?.runIds;
+    if (gCamps === undefined && gRuns === undefined) return undefined;
+    const runCamps = gRuns
+      ? [
+          ...new Set(
+            gRuns
+              .map((rid) => st().runs[rid]?.campaignId)
+              .filter((cid): cid is S => typeof cid === "string" && cid.length > 0),
+          ),
+        ]
+      : undefined;
+    if (gCamps !== undefined && runCamps !== undefined) {
+      const set = new Set(gCamps);
+      return runCamps.filter((cid) => set.has(cid));
+    }
+    return gCamps ?? runCamps ?? [];
+  };
+  const authorizeKbCollection = async (
+    grant: PolicyGrant,
+    col: KbCollection,
+    mode: "read" | "write",
+    auth: DoorAuth,
+  ): Promise<boolean> => {
+    if (col.kind === "private") {
+      if (isOwnerSessionAuth(auth)) return true;
+      return Boolean(grant.scope?.collectionIds?.includes(col.collectionId));
+    }
+    const gCols = grant.scope?.collectionIds;
+    if (gCols?.includes(col.collectionId)) {
+      return true;
+    }
+    const gCamps = grant.scope?.campaignIds;
+    const gRuns = grant.scope?.runIds;
+    const hasCamp = gCamps !== undefined;
+    const hasRun = gRuns !== undefined;
+    if (!hasCamp && !hasRun) {
+      return gCols === undefined;
+    }
+    const effCamps = resolveEffectiveCampaignScope(grant) ?? [];
+    if (mode === "write") {
+      return col.campaignId !== undefined && effCamps.includes(col.campaignId);
+    }
+    const allowed = new Set<S>();
+    if (hasRun && gRuns) {
+      const campSet = hasCamp && gCamps ? new Set(gCamps) : null;
+      for (const rid of gRuns) {
+        const run = st().runs[rid];
+        if (!run) continue;
+        if (campSet && !campSet.has(run.campaignId)) continue;
+        const byRun = await kb.resolveReadableCollections({ runId: rid });
+        if (byRun.collectionIds.length > 0) {
+          for (const cid of byRun.collectionIds) allowed.add(cid);
+        } else {
+          const byCamp = await kb.resolveReadableCollections({ campaignId: run.campaignId });
+          for (const cid of byCamp.collectionIds) allowed.add(cid);
+        }
+      }
+    } else if (effCamps.length > 0) {
+      const byCamps = await kb.resolveReadableCollections({ campaignIds: effCamps });
+      for (const cid of byCamps.collectionIds) allowed.add(cid);
+    }
+    return allowed.has(col.collectionId);
+  };
+  const writeKbAudit = async (
+    action: S,
+    capability: S,
+    actor: ActorRef,
+    nowMs: number,
+    scope: Record<S, unknown>,
+  ): Promise<void> => {
+    await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},${action},${capability},${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(scope)}::jsonb)`;
+  };
+  const makeAttemptLogSnippetProvider =
+    (grant: PolicyGrant, nowMs: number, auth: DoorAuth) =>
+    async (rid: S, aid: S): Promise<S | undefined> => {
+      const res = await telemetry
+        .getAttemptLogs(
+          { runId: rid, attemptId: aid, tailLines: 40, limit: 40 },
+          buildTelemetryScope(grant, nowMs, auth.callerKind),
+        )
+        .catch(() => null);
+      if (!res?.entries.length) return undefined;
+      return res.entries
+        .map((e) => e.message)
+        .join("\n")
+        .slice(0, 8_192);
+    };
   const verifyReadableCollectionIds = async (
     ids: readonly S[] | undefined,
     grant: PolicyGrant,
+    auth: DoorAuth,
   ): Promise<S[]> => {
     const uniqIds = [...new Set((ids ?? []).map((x) => x.trim()).filter(Boolean))];
     if (uniqIds.length === 0) return [];
-    const gCamps = grant.scope?.campaignIds;
-    const allowed = gCamps
-      ? new Set((await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds)
-      : null;
     for (const cid of uniqIds) {
-      const col = await kb.getCollection(cid);
-      check(col, "NOT_FOUND", `KB collection "${cid}" not found.`);
-      if (allowed) {
-        check(
-          allowed.has(cid),
-          "FORBIDDEN",
-          `KB collection "${cid}" is outside grant readable scope.`,
-        );
-      }
+      const col = must(
+        (await kb.getCollection(cid)) ?? undefined,
+        `KB collection "${cid}" not found.`,
+      );
+      check(
+        col.kind !== "private",
+        "FORBIDDEN",
+        `Private KB collection "${cid}" cannot be granted to campaigns or runs.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "read", auth),
+        "FORBIDDEN",
+        `KB collection "${cid}" is outside grant readable scope.`,
+      );
     }
     return uniqIds;
   };
@@ -2033,7 +2249,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "campaigns.create": async (
       { name, yaml, repoUrl, gitCredentialId, readableCollectionIds },
-      { nowMs, actor, grant },
+      { nowMs, actor, grant, auth },
     ) => {
       const p = parseCampaignYaml(yaml);
       check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
@@ -2067,6 +2283,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const verifiedReadable = await verifyReadableCollectionIds(
         [...mfReadable, ...(readableCollectionIds ?? [])],
         grant,
+        auth,
       );
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
       await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,git_credential_id,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${cleanRepoUrl ?? null},${cleanGitCredId ?? null},${createdAt})`;
@@ -2236,6 +2453,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         typeof rawActiveRev === "number" && Number.isInteger(rawActiveRev) && rawActiveRev >= 0
           ? rawActiveRev
           : undefined;
+      const teacherIntervalMs = M.resolveBreakerConfig(r.config).teacherIntervalMs;
+      const queuedIdeasCount = Object.values(curState.ideas).filter(
+        (idea) => idea.runId === runId && idea.status === "queued",
+      ).length;
       return {
         ...toRun(r, {
           curState,
@@ -2255,6 +2476,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(effMf?.runtime ? { runtime: effMf.runtime } : {}),
         modeRequirements: modeReqsFor(r.mode),
         ...(activeCampaignRevision !== undefined ? { activeCampaignRevision } : {}),
+        ...(teacherIntervalMs > 0 ? { teacherIntervalMs } : {}),
+        ...(r.teacherLastStartedAt !== undefined
+          ? { teacherLastStartedAt: r.teacherLastStartedAt }
+          : {}),
+        ...(r.teacherRun ? { teacherRun: { ...r.teacherRun } } : {}),
+        queuedIdeasCount,
       };
     },
     "runs.start": async (
@@ -2269,7 +2496,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         briefingText,
         ownRunOnly,
       },
-      { nowMs, grant, actor },
+      { nowMs, grant, actor, auth },
     ) => {
       const [cmp] =
         await q`SELECT name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
@@ -2352,6 +2579,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const verifiedExtraCols = await verifyReadableCollectionIds(
         [...mfReadable, ...(readableCollectionIds ?? [])],
         grant,
+        auth,
       );
       const scopeCollections = [...new Set([campCol.collectionId, ...verifiedExtraCols])];
       const effOwnRunOnly = ownRunOnly ?? mfKb?.ownRunOnly ?? false;
@@ -2369,6 +2597,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const item = must(
           (await kb.getItem(itemId)) ?? undefined,
           `Briefing KB item "${itemId}" not found.`,
+        );
+        const itemCol = await kb.getCollection(item.collectionId);
+        check(
+          itemCol && itemCol.kind !== "private",
+          "FORBIDDEN",
+          `Briefing KB item "${itemId}" belongs to a private collection and cannot be attached to a run.`,
         );
         check(
           readableSet.has(item.collectionId),
@@ -2900,6 +3134,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           const verifiedReadable = await verifyReadableCollectionIds(
             nextManifest.knowledge?.readableCollections ?? [],
             grant,
+            auth,
           );
           const collections = [...new Set([campColId, ...verifiedReadable])];
           const ownRunOnly =
@@ -2911,6 +3146,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             const item = must(
               (await kb.getItem(itemId)) ?? undefined,
               `Briefing KB item "${itemId}" not found.`,
+            );
+            const itemCol = await kb.getCollection(item.collectionId);
+            check(
+              itemCol && itemCol.kind !== "private",
+              "FORBIDDEN",
+              `Briefing KB item "${itemId}" belongs to a private collection and cannot be attached to a run.`,
             );
             check(
               allowedSet.has(item.collectionId),
@@ -3377,6 +3618,292 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "runs.bootstrap_log": async ({ runId }) => {
       const logRes = (await deps.getBootstrapLog?.(runId)) ?? { entries: [] };
       return { runId, entries: [...logRes.entries] };
+    },
+    "runs.set_frontier": async ({ runId, attemptId, laneId, reason }, { actor }) => {
+      const run = reqRun(runId);
+      check(
+        run.mode === "goal",
+        "VALIDATION_ERROR",
+        'Action "runs.set_frontier" is only supported for Goal runs.',
+      );
+      check(
+        !M.isTerminalRun(run),
+        "CONFLICT",
+        `Run "${runId}" is ${run.status} and cannot update its frontier.`,
+      );
+      if (attemptId !== null) {
+        const att = reqAtt(runId, attemptId);
+        check(
+          att.status !== "invalidated" && att.status !== "aborted",
+          "VALIDATION_ERROR",
+          `Attempt "${attemptId}" is ${att.status} and cannot be pinned as frontier.`,
+        );
+        check(
+          att.status !== "held",
+          "CONFLICT",
+          `Attempt "${attemptId}" is held awaiting approval and cannot be pinned as frontier.`,
+        );
+        const runEpoch = run.judgeEpoch ?? 1;
+        const attEpoch = att.verdicts.at(-1)?.judgeEpoch ?? att.judgeEpoch ?? 1;
+        check(
+          attEpoch === runEpoch,
+          "CONFLICT",
+          `Attempt "${attemptId}" belongs to Epoch ${attEpoch} (current Epoch is ${runEpoch}).`,
+        );
+      }
+      const res = await disp({
+        type: "run.frontier_updated",
+        runId,
+        attemptId,
+        ...(laneId !== undefined ? { laneId } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        actor,
+      });
+      const updated = must(res.state.runs[runId], `Run "${runId}" not found.`);
+      const laneState = laneId !== undefined ? updated.lanes[laneId] : undefined;
+      const pinnedBaseAttemptId =
+        laneId !== undefined
+          ? (laneState?.pinnedBaseAttemptId ?? null)
+          : (updated.pinnedBaseAttemptId ?? null);
+      const frontierAttemptId =
+        laneId !== undefined
+          ? (laneState?.frontierAttemptId ?? null)
+          : (updated.frontierAttemptId ?? null);
+      return {
+        runId,
+        pinnedBaseAttemptId,
+        frontierAttemptId,
+        frontierGeneration: updated.frontierGeneration ?? 0,
+        ...(laneId !== undefined ? { laneId } : {}),
+      };
+    },
+    "ideas.list": ({
+      runId,
+      status,
+      priority,
+      producerKind,
+      targetGoalId,
+      laneId,
+      limit,
+      order,
+    }) => {
+      reqRun(runId);
+      let items = Object.values(st().ideas).filter((idea) => {
+        if (idea.runId !== runId) return false;
+        if (status !== undefined && idea.status !== status) return false;
+        if (priority !== undefined && idea.priority !== priority) return false;
+        if (producerKind !== undefined && idea.provenance.producerKind !== producerKind)
+          return false;
+        if (laneId !== undefined && idea.laneId !== laneId) return false;
+        if (targetGoalId !== undefined) {
+          if (idea.payload.mode !== "goal") return false;
+          if (!idea.payload.targetGoalIds?.includes(targetGoalId)) return false;
+        }
+        return true;
+      });
+      const total = items.length;
+      if (order === "newest") {
+        items = [...items].sort(
+          (a, b) => b.enqueuedAt - a.enqueuedAt || a.ideaId.localeCompare(b.ideaId),
+        );
+      } else if (order === "oldest") {
+        items = [...items].sort(
+          (a, b) => a.enqueuedAt - b.enqueuedAt || a.ideaId.localeCompare(b.ideaId),
+        );
+      } else {
+        items = [...items].sort((a, b) => {
+          const rankDiff = M.IDEA_PRIORITY_RANK[b.priority] - M.IDEA_PRIORITY_RANK[a.priority];
+          if (rankDiff !== 0) return rankDiff;
+          const scoreDiff = (b.score ?? -1) - (a.score ?? -1);
+          if (scoreDiff !== 0) return scoreDiff;
+          const endDiff = b.endorsements - a.endorsements;
+          if (endDiff !== 0) return endDiff;
+          const timeDiff = a.enqueuedAt - b.enqueuedAt;
+          if (timeDiff !== 0) return timeDiff;
+          return a.ideaId.localeCompare(b.ideaId);
+        });
+      }
+      const sliced = limit !== undefined ? items.slice(0, limit) : items;
+      return { runId, ideas: sliced.map(toIdeaOut), total };
+    },
+    "ideas.enqueue": async (input, { actor, auth }) => {
+      const run = reqRun(input.runId);
+      check(
+        !M.isTerminalRun(run),
+        "CONFLICT",
+        `Run "${input.runId}" is ${run.status} and cannot accept new ideas.`,
+      );
+      let payload: M.IdeaPayload;
+      if (input.payload) {
+        check(
+          input.payload.mode === run.mode,
+          "VALIDATION_ERROR",
+          `Idea payload mode "${input.payload.mode}" does not match run mode "${run.mode}".`,
+        );
+        payload = input.payload;
+      } else if (run.mode === "goal") {
+        payload = {
+          mode: "goal",
+          ...(input.targetGoalIds?.length ? { targetGoalIds: [...input.targetGoalIds] } : {}),
+          ...(input.baseAttemptId !== undefined ? { baseAttemptId: input.baseAttemptId } : {}),
+          ...(input.filesHint?.length ? { filesHint: [...input.filesHint] } : {}),
+          ...(input.strategyTag !== undefined ? { strategyTag: input.strategyTag } : {}),
+        };
+      } else if (run.mode === "hill_climb") {
+        payload = {
+          mode: "hill_climb",
+          ...(input.hypothesis !== undefined ? { hypothesis: input.hypothesis } : {}),
+          ...(input.expectedDirection !== undefined
+            ? { expectedDirection: input.expectedDirection }
+            : {}),
+          ...(input.baseAttemptId !== undefined ? { baseAttemptId: input.baseAttemptId } : {}),
+          ...(input.filesHint?.length ? { filesHint: [...input.filesHint] } : {}),
+        };
+      } else {
+        payload = {
+          mode: "research",
+          ...(input.questionId !== undefined ? { questionId: input.questionId } : {}),
+          ...(input.hypothesisId !== undefined ? { hypothesisId: input.hypothesisId } : {}),
+          ...(input.researchPath !== undefined ? { researchPath: input.researchPath } : {}),
+          ...(input.seedUrls?.length ? { seedUrls: [...input.seedUrls] } : {}),
+          ...(input.stance !== undefined ? { stance: input.stance } : {}),
+        };
+      }
+      const isOwner = isOwnerSessionAuth(auth);
+      const requestedKind = input.producerKind;
+      const producerKind: M.IdeaProducerKind =
+        requestedKind === "thermy"
+          ? "thermy"
+          : requestedKind === "mcp"
+            ? "mcp"
+            : isOwner
+              ? "owner"
+              : "mcp";
+      const provenance: M.IdeaProvenance = {
+        producerKind,
+        producerId: actor.principalId,
+        actor,
+        ...(input.novel ? { novel: true } : {}),
+      };
+      const dedupeKey = M.computeIdeaDedupeKey(run.mode, input.title, payload);
+      const curIdeas = st().ideas;
+      const existingBefore = Object.values(curIdeas).find(
+        (cur) =>
+          cur.runId === input.runId &&
+          cur.dedupeKey === dedupeKey &&
+          (cur.status === "queued" || cur.status === "claimed"),
+      );
+      const requestedIdeaId = input.ideaId?.trim() || undefined;
+      if (requestedIdeaId && curIdeas[requestedIdeaId]) {
+        const same = curIdeas[requestedIdeaId];
+        check(
+          same.runId === input.runId,
+          "CONFLICT",
+          `Idea "${requestedIdeaId}" already exists on another run.`,
+        );
+        return { idea: toIdeaOut(same), deduplicated: true };
+      }
+      const res = await disp({
+        type: "idea.enqueued",
+        runId: input.runId,
+        ...(requestedIdeaId ? { ideaId: requestedIdeaId } : {}),
+        title: input.title,
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        priority: input.priority,
+        ...(input.score !== undefined ? { score: input.score } : {}),
+        ...(input.laneId !== undefined ? { laneId: input.laneId } : {}),
+        payload,
+        provenance,
+        dedupeKey,
+      });
+      const finalIdea =
+        (existingBefore ? res.state.ideas[existingBefore.ideaId] : undefined) ??
+        (requestedIdeaId ? res.state.ideas[requestedIdeaId] : undefined) ??
+        Object.values(res.state.ideas).find(
+          (cur) =>
+            cur.runId === input.runId &&
+            cur.dedupeKey === dedupeKey &&
+            (cur.status === "queued" || cur.status === "claimed"),
+        );
+      return {
+        idea: toIdeaOut(must(finalIdea, "Failed to enqueue idea.")),
+        deduplicated: Boolean(existingBefore),
+      };
+    },
+    "ideas.update": async (input) => {
+      const run = reqRun(input.runId);
+      check(
+        !M.isTerminalRun(run),
+        "CONFLICT",
+        `Run "${input.runId}" is ${run.status} and cannot update ideas.`,
+      );
+      const prev = must(st().ideas[input.ideaId], `Idea "${input.ideaId}" not found.`);
+      check(prev.runId === input.runId, "NOT_FOUND", `Idea "${input.ideaId}" not found.`);
+      check(
+        prev.status === "queued",
+        "CONFLICT",
+        `Idea "${input.ideaId}" is "${prev.status}" and can only be updated while queued.`,
+      );
+      let nextPayload: M.IdeaPayload | undefined;
+      if (input.payload) {
+        check(
+          input.payload.mode === run.mode,
+          "VALIDATION_ERROR",
+          `Idea payload mode "${input.payload.mode}" does not match run mode "${run.mode}".`,
+        );
+        nextPayload = input.payload;
+      } else if (input.targetGoalIds !== undefined || input.filesHint !== undefined) {
+        if (prev.payload.mode === "goal") {
+          nextPayload = {
+            ...prev.payload,
+            ...(input.targetGoalIds !== undefined
+              ? { targetGoalIds: [...input.targetGoalIds] }
+              : {}),
+            ...(input.filesHint !== undefined ? { filesHint: [...input.filesHint] } : {}),
+          };
+        } else if (prev.payload.mode === "hill_climb" && input.filesHint !== undefined) {
+          nextPayload = { ...prev.payload, filesHint: [...input.filesHint] };
+        }
+      }
+      const res = await disp({
+        type: "idea.updated",
+        runId: input.runId,
+        ideaId: input.ideaId,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.score !== undefined ? { score: input.score } : {}),
+        ...(input.laneId !== undefined ? { laneId: input.laneId } : {}),
+        ...(nextPayload !== undefined ? { payload: nextPayload } : {}),
+      });
+      const updated = must(res.state.ideas[input.ideaId], `Idea "${input.ideaId}" not found.`);
+      return { idea: toIdeaOut(updated) };
+    },
+    "ideas.dismiss": async ({ runId, ideaId, reason, supersededByIdeaId }, { nowMs }) => {
+      reqRun(runId);
+      const prev = must(st().ideas[ideaId], `Idea "${ideaId}" not found.`);
+      check(prev.runId === runId, "NOT_FOUND", `Idea "${ideaId}" not found.`);
+      check(
+        !M.isTerminalIdeaStatus(prev.status),
+        "CONFLICT",
+        `Idea "${ideaId}" is already "${prev.status}".`,
+      );
+      const res = await disp({
+        type: "idea.dismissed",
+        runId,
+        ideaId,
+        reason,
+        ...(supersededByIdeaId !== undefined ? { supersededByIdeaId } : {}),
+      });
+      const after: M.IdeaState = res.state.ideas[ideaId] ?? {
+        ...prev,
+        status: supersededByIdeaId ? "superseded" : "dismissed",
+        dismissedReason: reason,
+        ...(supersededByIdeaId !== undefined ? { supersededByIdeaId } : {}),
+        dismissedAt: nowMs,
+        updatedAt: nowMs,
+      };
+      return { idea: toIdeaOut(after) };
     },
     "attempts.list": async ({ runId, limit, offset, order, status, epoch }) => {
       const curState = st();
@@ -3956,42 +4483,211 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { machineId, status: nextStatus };
     },
     "machines.retire": (i) => setMach(i.machineId, "retired"),
-    "kb.collections_list": async ({ kind, campaignId }, { grant }) => {
+    "kb.collections_list": async ({ kind, campaignId }, { grant, auth }) => {
       const cols = await kb.listCollections({ kind, campaignId });
-      const gCamps = grant.scope?.campaignIds;
-      if (!gCamps) return { collections: cols.map(toKbCol) };
-      const allowed = new Set(
-        (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
-      );
-      return { collections: cols.filter((c) => allowed.has(c.collectionId)).map(toKbCol) };
+      const visible: KbCollection[] = [];
+      for (const col of cols) {
+        if (await authorizeKbCollection(grant, col, "read", auth)) {
+          visible.push(col);
+        }
+      }
+      return { collections: visible.map(toKbCol) };
     },
-    "kb.collection_create": async (i, { grant }) => {
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps)
+    "kb.collection_create": async (i, { grant, auth, actor, nowMs }) => {
+      const kind = i.kind ?? "shared";
+      if (i.autoGrantNewCampaigns === true) {
         check(
-          i.campaignId !== undefined && gCamps.includes(i.campaignId),
+          kind === "shared",
+          "VALIDATION_ERROR",
+          "autoGrantNewCampaigns is only allowed on shared KB collections.",
+        );
+        check(
+          isOwnerSessionAuth(auth),
+          "FORBIDDEN",
+          "Enabling autoGrantNewCampaigns requires an interactive owner session.",
+        );
+      }
+      if (kind === "private") {
+        check(
+          isOwnerSessionAuth(auth),
+          "FORBIDDEN",
+          "Creating private KB collections requires an interactive owner session.",
+        );
+      }
+      const gCols = grant.scope?.collectionIds;
+      const effCamps = resolveEffectiveCampaignScope(grant);
+      if (gCols !== undefined && effCamps === undefined) {
+        fail("FORBIDDEN", "Collection-scoped tokens cannot create new KB collections.");
+      }
+      if (effCamps !== undefined) {
+        check(
+          i.campaignId !== undefined && effCamps.includes(i.campaignId),
           "FORBIDDEN",
           "Collection campaign outside grant scope.",
         );
-      return toKbCol(await kb.createCollection(i));
+      }
+      const created = await kb.createCollection(i);
+      if (kind === "private" || i.autoGrantNewCampaigns === true) {
+        await writeKbAudit(
+          kind === "private" ? "kb.collection_create_private" : "kb.collection_auto_grant",
+          "kb:write",
+          actor,
+          nowMs,
+          {
+            collectionId: created.collectionId,
+            kind: created.kind,
+            autoGrantNewCampaigns: created.autoGrantNewCampaigns,
+          },
+        );
+      }
+      return toKbCol(created);
+    },
+    "kb.collection_update": async (
+      { collectionId, name, description, autoGrantNewCampaigns },
+      { grant, auth, actor, nowMs },
+    ) => {
+      const col = must(
+        (await kb.getCollection(collectionId)) ?? undefined,
+        `Collection "${collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "write", auth),
+        "FORBIDDEN",
+        `Collection "${collectionId}" is outside grant write scope.`,
+      );
+      if (autoGrantNewCampaigns !== undefined) {
+        check(
+          col.kind === "shared",
+          "VALIDATION_ERROR",
+          "autoGrantNewCampaigns is only allowed on shared KB collections.",
+        );
+        check(
+          isOwnerSessionAuth(auth),
+          "FORBIDDEN",
+          "Changing autoGrantNewCampaigns requires an interactive owner session.",
+        );
+      }
+      const updated = await kb.updateCollection(collectionId, {
+        ...(name !== undefined ? { name } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(autoGrantNewCampaigns !== undefined ? { autoGrantNewCampaigns } : {}),
+      });
+      if (autoGrantNewCampaigns !== undefined) {
+        await writeKbAudit("kb.collection_auto_grant", "kb:write", actor, nowMs, {
+          collectionId,
+          previous: col.autoGrantNewCampaigns,
+          next: updated.autoGrantNewCampaigns,
+        });
+      }
+      return toKbCol(updated);
+    },
+    "kb.tree": async ({ collectionId, runId, prefix, depth }, { grant, auth }) => {
+      const col = must(
+        (await kb.getCollection(collectionId)) ?? undefined,
+        `Collection "${collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "read", auth),
+        "FORBIDDEN",
+        `Collection "${collectionId}" is outside grant readable scope.`,
+      );
+      if (runId !== undefined && grant.scope?.runIds && !grant.scope.runIds.includes(runId)) {
+        fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+      }
+      const tree = await kb.listTree({
+        collectionId,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+        ...(depth !== undefined ? { depth } : {}),
+        state: st(),
+        ...(col.campaignId !== undefined ? { campaignId: col.campaignId } : {}),
+      });
+      return {
+        collectionId: tree.collectionId,
+        prefix: tree.prefix,
+        entries: tree.entries.map((entry) => ({ ...entry })),
+      };
     },
     "kb.search": async (
-      { query, collectionIds, campaignId, runId, include_transcripts, limit },
-      { grant },
-    ) => {
-      const resolved = await kb.resolveReadableCollections({
+      {
+        query,
         collectionIds,
         campaignId,
-        campaignIds: grant.scope?.campaignIds,
         runId,
-      });
+        collectionKind,
+        includeGranted,
+        pathPrefix,
+        includeAttemptLog,
+        include_transcripts,
+        limit,
+      },
+      { grant, auth, nowMs },
+    ) => {
+      if (runId !== undefined && grant.scope?.runIds && !grant.scope.runIds.includes(runId)) {
+        return { hits: [] };
+      }
+      const allCols = await kb.listCollections();
+      const authorizedSet = new Set<S>();
+      const campaignByCollectionId = new Map<S, S>();
+      for (const col of allCols) {
+        if (col.kind === "campaign" && col.campaignId) {
+          campaignByCollectionId.set(col.collectionId, col.campaignId);
+        }
+        if (collectionKind && col.kind !== collectionKind) continue;
+        if (await authorizeKbCollection(grant, col, "read", auth)) {
+          authorizedSet.add(col.collectionId);
+        }
+      }
+      let targetCollectionIds: S[];
+      let effectiveRunId: S | undefined = runId;
+      let ownRunOnly = false;
+      if (campaignId !== undefined || runId !== undefined) {
+        const resolved = await kb.resolveReadableCollections({
+          collectionIds,
+          campaignId,
+          campaignIds: resolveEffectiveCampaignScope(grant),
+          runId,
+          includeGranted,
+        });
+        targetCollectionIds = resolved.collectionIds.filter((cid) => authorizedSet.has(cid));
+        effectiveRunId = resolved.runId;
+        ownRunOnly = resolved.ownRunOnly;
+      } else if (collectionIds !== undefined) {
+        const directAuthorized = collectionIds.filter((cid) => authorizedSet.has(cid));
+        if (includeGranted && directAuthorized.length > 0) {
+          const expanded = await kb.resolveReadableCollections({
+            collectionIds: directAuthorized,
+            includeGranted: true,
+          });
+          targetCollectionIds = [
+            ...new Set([
+              ...directAuthorized,
+              ...expanded.collectionIds.filter((cid) => authorizedSet.has(cid)),
+            ]),
+          ];
+        } else {
+          targetCollectionIds = [...new Set(directAuthorized)];
+        }
+      } else {
+        targetCollectionIds = [...authorizedSet];
+      }
+      if (targetCollectionIds.length === 0) return { hits: [] };
       const res = await kb.search({
         query,
         scope: {
-          collectionIds: resolved.collectionIds,
-          ...(resolved.runId ? { runId: resolved.runId } : {}),
-          ownRunOnly: resolved.ownRunOnly,
+          collectionIds: targetCollectionIds,
+          ...(effectiveRunId ? { runId: effectiveRunId } : {}),
+          ownRunOnly,
           includeTranscripts: include_transcripts,
+        },
+        ...(collectionKind ? { collectionKind } : {}),
+        ...(includeGranted !== undefined ? { includeGranted } : {}),
+        ...(pathPrefix !== undefined ? { pathPrefix } : {}),
+        ...(includeAttemptLog !== undefined ? { includeAttemptLog } : {}),
+        virtualContext: {
+          state: st(),
+          campaignByCollectionId,
+          getAttemptLogSnippet: makeAttemptLogSnippetProvider(grant, nowMs, auth),
         },
         limit,
       });
@@ -4003,6 +4699,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           snippet: h.snippet,
           score: h.score,
           kind: h.kind,
+          ...(h.path ? { path: h.path } : {}),
+          ...(h.virtual ? { virtual: true } : {}),
+          ...(h.collectionKind ? { collectionKind: h.collectionKind } : {}),
           runId: h.runId,
           slot: h.slot,
           outcome: h.outcome,
@@ -4011,8 +4710,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       };
     },
     "kb.item_write": async (
-      { collectionId, title, content, kind, campaignId, tags },
-      { actor, grant },
+      {
+        collectionId,
+        title,
+        content,
+        kind,
+        campaignId,
+        runId,
+        path,
+        ref,
+        mime,
+        expectedVersion,
+        tags,
+      },
+      { actor, grant, auth },
     ) => {
       const col = must(
         (await kb.getCollection(collectionId)) ?? undefined,
@@ -4024,18 +4735,24 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           "FORBIDDEN",
           `Collection "${collectionId}" does not belong to campaign "${campaignId}".`,
         );
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps)
-        check(
-          col.campaignId !== undefined && gCamps.includes(col.campaignId),
-          "FORBIDDEN",
-          `Collection "${collectionId}" is outside grant campaign scope.`,
-        );
+      check(
+        await authorizeKbCollection(grant, col, "write", auth),
+        "FORBIDDEN",
+        `Collection "${collectionId}" is outside grant write scope.`,
+      );
+      if (runId !== undefined && grant.scope?.runIds && !grant.scope.runIds.includes(runId)) {
+        fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+      }
       const res = await kb.writeItem({
         collectionId,
         title,
         content,
         kind,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(path !== undefined ? { path } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(mime !== undefined ? { mime } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         meta: tags?.length ? { tags } : undefined,
         by: actor.principalId,
         syncIndex: true,
@@ -4044,9 +4761,66 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         itemId: str(res.itemId),
         versionId: `kbv_${res.itemId}_${res.version}`,
         collectionId: res.collectionId,
+        path: res.path,
+        version: res.version,
       };
     },
-    "kb.item_get": async ({ itemId }, { grant }) => {
+    "kb.item_get": async ({ itemId }, { grant, auth, nowMs }) => {
+      if (isVirtualAttemptLogId(itemId)) {
+        const parsed = parseVirtualAttemptLogId(itemId);
+        const run = must(
+          parsed ? st().runs[parsed.runId] : undefined,
+          `KB item "${itemId}" not found.`,
+        );
+        if (grant.scope?.runIds && !grant.scope.runIds.includes(run.runId)) {
+          fail("FORBIDDEN", `KB item "${itemId}" is outside run scope.`);
+        }
+        if (grant.scope?.campaignIds && !grant.scope.campaignIds.includes(run.campaignId)) {
+          fail("FORBIDDEN", `KB item "${itemId}" is outside campaign scope.`);
+        }
+        const col =
+          (run.config.kb?.collectionId
+            ? await kb.getCollection(run.config.kb.collectionId)
+            : null) ??
+          (await kb.listCollections({ kind: "campaign", campaignId: run.campaignId }))[0] ??
+          null;
+        if (col) {
+          check(
+            await authorizeKbCollection(grant, col, "read", auth),
+            "FORBIDDEN",
+            `KB item "${itemId}" is outside grant readable scope.`,
+          );
+        } else if (grant.scope?.collectionIds !== undefined) {
+          fail("FORBIDDEN", `KB item "${itemId}" is outside grant collection scope.`);
+        }
+        const vItem = await getVirtualAttemptLogItem({
+          state: st(),
+          itemIdOrPath: itemId,
+          ...(col ? { collectionId: col.collectionId } : {}),
+          campaignId: run.campaignId,
+          getAttemptLogSnippet: makeAttemptLogSnippetProvider(grant, nowMs, auth),
+        });
+        const v = must(vItem ?? undefined, `KB item "${itemId}" not found.`);
+        return {
+          item: {
+            itemId: v.itemId,
+            collectionId: v.collectionId,
+            runId: v.runId,
+            slot: v.slot,
+            kind: v.kind,
+            path: v.path,
+            ref: v.path,
+            virtual: true,
+            version: 1,
+            title: v.title,
+            content: v.content,
+            outcome: v.outcome,
+            authority: v.authority,
+            meta: { ...v.meta },
+            updatedAt: v.updatedAt,
+          },
+        };
+      }
       const numId = Number(itemId);
       check(
         Number.isSafeInteger(numId) && numId > 0,
@@ -4054,81 +4828,190 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         `Invalid KB itemId "${itemId}".`,
       );
       const item = must((await kb.getItem(numId)) ?? undefined, `KB item "${itemId}" not found.`);
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps) {
-        const allowed = new Set(
-          (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
-        );
-        check(
-          allowed.has(item.collectionId),
-          "FORBIDDEN",
-          `KB item "${itemId}" is outside grant campaign scope.`,
-        );
-      }
+      const col = must(
+        (await kb.getCollection(item.collectionId)) ?? undefined,
+        `Collection "${item.collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "read", auth),
+        "FORBIDDEN",
+        `KB item "${itemId}" is outside grant readable scope.`,
+      );
       const gRuns = grant.scope?.runIds;
-      if (gRuns && item.runId) {
+      if (gRuns && item.runId !== null) {
         check(gRuns.includes(item.runId), "FORBIDDEN", `KB item "${itemId}" is outside run scope.`);
       }
       const versions = await kb.listVersions(numId);
+      return { item: toKbItemDetail(item, versions) };
+    },
+    "kb.item_update": async (
+      { itemId, title, content, path, kind, tags, expectedVersion },
+      { actor, grant, auth },
+    ) => {
+      if (isVirtualAttemptLogId(itemId)) {
+        fail("FORBIDDEN", "Virtual attempt-log items are read-only.");
+      }
+      const numId = Number(itemId);
+      check(
+        Number.isSafeInteger(numId) && numId > 0,
+        "VALIDATION_ERROR",
+        `Invalid KB itemId "${itemId}".`,
+      );
+      const existing = must(
+        (await kb.getItem(numId)) ?? undefined,
+        `KB item "${itemId}" not found.`,
+      );
+      const col = must(
+        (await kb.getCollection(existing.collectionId)) ?? undefined,
+        `Collection "${existing.collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "write", auth),
+        "FORBIDDEN",
+        `KB item "${itemId}" is outside grant write scope.`,
+      );
+      if (grant.scope?.runIds && existing.runId !== null) {
+        check(
+          grant.scope.runIds.includes(existing.runId),
+          "FORBIDDEN",
+          `KB item "${itemId}" is outside run scope.`,
+        );
+      }
+      const updated = await kb.updateItem(numId, {
+        ...(title !== undefined ? { title } : {}),
+        ...(content !== undefined ? { content } : {}),
+        ...(path !== undefined ? { path } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        by: actor.principalId,
+        syncIndex: true,
+      });
+      const versions = await kb.listVersions(numId);
+      return { item: toKbItemDetail(updated, versions) };
+    },
+    "kb.item_delete": async ({ itemId }, { grant, auth }) => {
+      if (isVirtualAttemptLogId(itemId)) {
+        fail("FORBIDDEN", "Virtual attempt-log items are read-only.");
+      }
+      const numId = Number(itemId);
+      check(
+        Number.isSafeInteger(numId) && numId > 0,
+        "VALIDATION_ERROR",
+        `Invalid KB itemId "${itemId}".`,
+      );
+      const existing = must(
+        (await kb.getItem(numId)) ?? undefined,
+        `KB item "${itemId}" not found.`,
+      );
+      const col = must(
+        (await kb.getCollection(existing.collectionId)) ?? undefined,
+        `Collection "${existing.collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "write", auth),
+        "FORBIDDEN",
+        `KB item "${itemId}" is outside grant write scope.`,
+      );
+      if (grant.scope?.runIds && existing.runId !== null) {
+        check(
+          grant.scope.runIds.includes(existing.runId),
+          "FORBIDDEN",
+          `KB item "${itemId}" is outside run scope.`,
+        );
+      }
+      await kb.deleteItem(numId);
+      return { itemId: str(numId), collectionId: existing.collectionId, deleted: true as const };
+    },
+    "kb.item_upload": async (
+      { collectionId, filename, mime, contentBase64, path, title, kind, tags, runId },
+      { actor, grant, auth },
+    ) => {
+      const col = must(
+        (await kb.getCollection(collectionId)) ?? undefined,
+        `Collection "${collectionId}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, col, "write", auth),
+        "FORBIDDEN",
+        `Collection "${collectionId}" is outside grant write scope.`,
+      );
+      if (runId !== undefined && grant.scope?.runIds && !grant.scope.runIds.includes(runId)) {
+        fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+      }
+      const res = await kb.uploadBlobItem({
+        collectionId,
+        filename,
+        ...(mime !== undefined ? { mime } : {}),
+        contentBase64,
+        ...(path !== undefined ? { path } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(runId !== undefined ? { runId } : {}),
+        by: actor.principalId,
+        syncIndex: true,
+      });
       return {
-        item: {
-          itemId: str(item.itemId),
-          collectionId: item.collectionId,
-          runId: item.runId,
-          slot: item.slot,
-          kind: item.kind,
-          ref: item.ref,
-          version: item.version,
-          title: item.title,
-          content: item.content,
-          outcome: item.outcome,
-          authority: item.authority,
-          meta: { ...item.meta },
-          updatedAt: item.updatedAt,
-          versions: versions.map((v) => ({
-            version: v.version,
-            title: v.title,
-            body: v.body,
-            by: v.by,
-            at: v.at,
-            meta: { ...v.meta },
-          })),
-        },
+        itemId: str(res.itemId),
+        versionId: res.versionId,
+        collectionId: res.collectionId,
+        path: res.path,
+        filename: res.filename,
+        mime: res.mime,
+        rawSha256: res.rawSha256,
+        sizeBytes: res.sizeBytes,
+        extractedChars: res.extractedChars,
+        ...(res.pages !== undefined ? { pages: res.pages } : {}),
       };
     },
-    "kb.grants_list": async ({ granteeCollection, targetCollection }, { grant }) => {
+    "kb.grants_list": async ({ granteeCollection, targetCollection }, { grant, auth }) => {
       let grants = await kb.listGrants(granteeCollection);
       if (targetCollection) {
         grants = grants.filter((g) => g.targetCollection === targetCollection);
       }
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps) {
-        const allowed = new Set(
-          (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
-        );
-        grants = grants.filter((g) => allowed.has(g.granteeCollection));
+      const allCols = new Map((await kb.listCollections()).map((c) => [c.collectionId, c]));
+      const visible = [];
+      for (const g of grants) {
+        const grantee = allCols.get(g.granteeCollection);
+        const target = allCols.get(g.targetCollection);
+        if (!grantee || !target) continue;
+        if (grantee.kind === "private" || target.kind === "private") continue;
+        if (await authorizeKbCollection(grant, grantee, "read", auth)) {
+          visible.push(g);
+        }
       }
-      return { grants };
+      return { grants: visible };
     },
-    "kb.grant_create": async ({ granteeCollection, targetCollection }, { actor, grant }) => {
+    "kb.grant_create": async ({ granteeCollection, targetCollection }, { actor, grant, auth }) => {
       check(
         granteeCollection !== targetCollection,
         "VALIDATION_ERROR",
         "Cannot grant a KB collection to itself.",
       );
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps) {
-        const grantee = must(
-          (await kb.getCollection(granteeCollection)) ?? undefined,
-          `Collection "${granteeCollection}" not found.`,
-        );
-        check(
-          grantee.campaignId !== undefined && gCamps.includes(grantee.campaignId),
-          "FORBIDDEN",
-          `Collection "${granteeCollection}" is outside grant campaign scope.`,
-        );
-        await verifyReadableCollectionIds([targetCollection], grant);
-      }
+      const grantee = must(
+        (await kb.getCollection(granteeCollection)) ?? undefined,
+        `Collection "${granteeCollection}" not found.`,
+      );
+      const target = must(
+        (await kb.getCollection(targetCollection)) ?? undefined,
+        `Collection "${targetCollection}" not found.`,
+      );
+      check(
+        grantee.kind !== "private" && target.kind !== "private",
+        "FORBIDDEN",
+        "Private KB collections cannot participate in kb_grants.",
+      );
+      check(
+        await authorizeKbCollection(grant, grantee, "write", auth),
+        "FORBIDDEN",
+        `Collection "${granteeCollection}" is outside grant write scope.`,
+      );
+      check(
+        await authorizeKbCollection(grant, target, "read", auth),
+        "FORBIDDEN",
+        `Collection "${targetCollection}" is outside grant readable scope.`,
+      );
       const created = await kb.grantCollection(
         granteeCollection,
         targetCollection,
@@ -4136,19 +5019,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       );
       return { grant: created };
     },
-    "kb.grant_revoke": async ({ granteeCollection, targetCollection }, { grant }) => {
-      const gCamps = grant.scope?.campaignIds;
-      if (gCamps) {
-        const grantee = must(
-          (await kb.getCollection(granteeCollection)) ?? undefined,
-          `Collection "${granteeCollection}" not found.`,
-        );
-        check(
-          grantee.campaignId !== undefined && gCamps.includes(grantee.campaignId),
-          "FORBIDDEN",
-          `Collection "${granteeCollection}" is outside grant campaign scope.`,
-        );
-      }
+    "kb.grant_revoke": async ({ granteeCollection, targetCollection }, { grant, auth }) => {
+      const grantee = must(
+        (await kb.getCollection(granteeCollection)) ?? undefined,
+        `Collection "${granteeCollection}" not found.`,
+      );
+      check(
+        await authorizeKbCollection(grant, grantee, "write", auth),
+        "FORBIDDEN",
+        `Collection "${granteeCollection}" is outside grant write scope.`,
+      );
       const removed = await kb.revokeGrant(granteeCollection, targetCollection);
       check(
         removed,

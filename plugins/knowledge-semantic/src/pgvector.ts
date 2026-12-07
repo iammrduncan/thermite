@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
+import { normalizeKbPath } from "@thermite/core/kb";
 import type { KbCandidate, KbCompiledQuery, KbScopeFilter, PluginSql } from "@thermite/core/plugin";
 import { assertDims, assertModel } from "./embedder.ts";
 
@@ -17,9 +18,20 @@ export type SemanticStore = Awaited<ReturnType<typeof createSemanticStore>>;
 type Scored = { itemId: number; chunkId: number; score: number; content: S; headingPath: S };
 
 const valE = (m: S) => new ThermiteError("VALIDATION_ERROR", m);
-const escLike = (s: S) =>
-  `%${s.replaceAll("\0", "").replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+const escPrefix = (s: S) =>
+  s.replaceAll("\0", "").replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+const escLike = (s: S) => `%${escPrefix(s)}%`;
 const arrOrNull = (a?: readonly S[]) => (a?.length ? [...a] : null);
+const tryNormPath = (raw?: S): S | null => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    return normalizeKbPath(trimmed) || null;
+  } catch (err) {
+    void err;
+    return null;
+  }
+};
 const qSql = <T extends Row>(sql: PluginSql, q: S, p?: readonly unknown[]) => {
   if (!sql.unsafe) throw new ThermiteError("INTERNAL", "PluginSql requires unsafe()");
   return sql.unsafe<T>(q, p);
@@ -31,7 +43,18 @@ const Q_EXIST =
 const Q_COUNT = "SELECT COUNT(*) AS c FROM chunk_embeddings WHERE model=$1 AND dims=$2";
 const Q_IDX =
   "CREATE INDEX IF NOT EXISTS idx_kb_sem_scope ON chunk_embeddings (model, dims, collection_id, run_id)";
-const SCOPE_FILT = `e.collection_id=ANY($1::text[]) AND i.collection_id=ANY($1::text[]) AND ($2::text IS NULL OR (e.run_id=$2 AND i.run_id=$2)) AND ($3::boolean OR i.kind<>'transcript') AND ($4::text[] IS NULL OR i.kind=ANY($4::text[])) AND ($5::text[] IS NULL OR i.outcome=ANY($5::text[])) AND ($6::text[] IS NULL OR i.slot=ANY($6::text[]))`;
+const WORKER_EXCL = "(i.slot IS NULL OR (i.slot<>'worker' AND i.slot NOT LIKE 'worker:%'))";
+const SCOPE_FILT =
+  `e.collection_id=ANY($1::text[]) AND i.collection_id=ANY($1::text[]) ` +
+  `AND ($2::text IS NULL OR (e.run_id=$2 AND i.run_id=$2)) ` +
+  `AND ($3::boolean OR i.kind<>'transcript') ` +
+  `AND ($4::text[] IS NULL OR i.kind=ANY($4::text[])) ` +
+  `AND ($5::text[] IS NULL OR i.outcome=ANY($5::text[])) ` +
+  `AND ($6::text[] IS NULL OR i.slot=ANY($6::text[]))`;
+const scopeHierarchyFilt = (p: number) =>
+  `($${p}::text IS NULL OR i.path=$${p} OR i.path LIKE $${p + 1} ESCAPE '\\') ` +
+  `AND ($${p + 2}::text[] IS NULL OR i.path=ANY($${p + 2}::text[]) OR i.path LIKE ANY($${p + 3}::text[])) ` +
+  `AND (NOT $${p + 4}::boolean OR ${WORKER_EXCL})`;
 const PROBE_VEC = `SELECT 1 AS ok FROM pg_extension e JOIN pg_type t ON t.typnamespace=e.extnamespace JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector' AND t.typname='halfvec' AND n.nspname='public' LIMIT 1`;
 
 export const sha256Hex = (text: S): S => createHash("sha256").update(text, "utf8").digest("hex");
@@ -60,9 +83,9 @@ export function buildHalfvecSearchSql(opts: { model: S; dims: number; hasExclude
   const [m, d] = [assertModel(opts.model), assertDims(opts.dims)];
   const dist = `(e.embedding::public.halfvec(${d})) OPERATOR(public.<=>) $7::public.halfvec(${d})`;
   const ex = opts.hasExcluded
-    ? " AND NOT (c.content ILIKE ANY($10::text[]) OR c.heading_path ILIKE ANY($10::text[]))"
+    ? " AND NOT (c.content ILIKE ANY($15::text[]) OR c.heading_path ILIKE ANY($15::text[]))"
     : "";
-  return `WITH ranked AS (SELECT e.chunk_id,e.item_id,c.heading_path,c.content,${dist} AS dist FROM chunk_embeddings e JOIN public.kb_chunks c ON c.id=e.chunk_id JOIN public.kb_items i ON i.id=e.item_id WHERE e.embedding IS NOT NULL AND e.model='${m}' AND e.dims=${d} AND ${SCOPE_FILT}${ex} ORDER BY ${dist} ASC LIMIT $8) SELECT chunk_id,item_id,heading_path,content,(1.0 - dist) AS cosine FROM ranked WHERE dist <> 'NaN'::float8 AND dist <= (1.0 - $9) ORDER BY cosine DESC, chunk_id ASC`;
+  return `WITH ranked AS (SELECT e.chunk_id,e.item_id,c.heading_path,c.content,${dist} AS dist FROM chunk_embeddings e JOIN public.kb_chunks c ON c.id=e.chunk_id JOIN public.kb_items i ON i.id=e.item_id WHERE e.embedding IS NOT NULL AND e.model='${m}' AND e.dims=${d} AND ${SCOPE_FILT} AND ${scopeHierarchyFilt(10)}${ex} ORDER BY ${dist} ASC LIMIT $8) SELECT chunk_id,item_id,heading_path,content,(1.0 - dist) AS cosine FROM ranked WHERE dist <> 'NaN'::float8 AND dist <= (1.0 - $9) ORDER BY cosine DESC, chunk_id ASC`;
 }
 
 function mapChunkRow(r: Row) {
@@ -181,8 +204,25 @@ export async function createSemanticStore(sql: PluginSql, cfg: SemanticStoreConf
     ];
     const runId = scope.runId && scope.ownRunOnly !== false ? scope.runId : null;
     const incTx = Boolean(scope.includeTranscripts) || (kinds?.includes("transcript") ?? false);
+    const rawPathPrefix = scope.pathPrefix?.trim();
+    const pathExact = rawPathPrefix ? tryNormPath(rawPathPrefix) : null;
+    if (rawPathPrefix && !pathExact) return [];
+    const pathLike = pathExact ? `${escPrefix(pathExact)}/%` : null;
+    const rawInlinePaths = f.pathPrefixes ?? [];
+    const inlineClean = rawInlinePaths.map((p) => tryNormPath(p)).filter((p): p is S => p !== null);
+    if (rawInlinePaths.length > 0 && inlineClean.length === 0) return [];
+    const inlinePathExacts = inlineClean.length ? inlineClean : null;
+    const inlinePathLikes = inlineClean.length ? inlineClean.map((p) => `${escPrefix(p)}/%`) : null;
+    const excludeWorkerSlots = Boolean(scope.excludeWorkerSlots);
     const excluded = query.excluded.length ? query.excluded.map(escLike) : null;
     const base: unknown[] = [cols, runId, incTx, kinds, outcomes, slots];
+    const hier: unknown[] = [
+      pathExact,
+      pathLike,
+      inlinePathExacts,
+      inlinePathLikes,
+      excludeWorkerSlots,
+    ];
     if (hasPgvector) {
       await ensureIndex();
       const sSql = buildHalfvecSearchSql({ model, dims, hasExcluded: Boolean(excluded) });
@@ -192,6 +232,7 @@ export async function createSemanticStore(sql: PluginSql, cfg: SemanticStoreConf
         formatHalfvecLiteral(qVec),
         candLim,
         cfg.minCosine,
+        ...hier,
         ...(excluded ? [excluded] : []),
       ];
       const runTx = async (tx: PluginSql) => {
@@ -209,14 +250,15 @@ export async function createSemanticStore(sql: PluginSql, cfg: SemanticStoreConf
       return dedupeCandidates(valid, limit);
     }
     const ex = excluded
-      ? " AND NOT (c.content ILIKE ANY($9::text[]) OR c.heading_path ILIKE ANY($9::text[]))"
+      ? " AND NOT (c.content ILIKE ANY($14::text[]) OR c.heading_path ILIKE ANY($14::text[]))"
       : "";
-    const q = `SELECT e.chunk_id,e.item_id,c.heading_path,c.content,e.embedding_json FROM chunk_embeddings e JOIN public.kb_chunks c ON c.id=e.chunk_id JOIN public.kb_items i ON i.id=e.item_id WHERE e.embedding_json IS NOT NULL AND ${SCOPE_FILT} AND e.model=$7 AND e.dims=$8${ex}`;
+    const q = `SELECT e.chunk_id,e.item_id,c.heading_path,c.content,e.embedding_json FROM chunk_embeddings e JOIN public.kb_chunks c ON c.id=e.chunk_id JOIN public.kb_items i ON i.id=e.item_id WHERE e.embedding_json IS NOT NULL AND ${SCOPE_FILT} AND e.model=$7 AND e.dims=$8 AND ${scopeHierarchyFilt(9)}${ex}`;
     const scored: Scored[] = [];
     for (const r of await qSql<Row>(sql, q, [
       ...base,
       model,
       dims,
+      ...hier,
       ...(excluded ? [excluded] : []),
     ])) {
       const raw =

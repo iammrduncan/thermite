@@ -79,7 +79,17 @@ describe("Campaign runtime draft & YAML round-trip", () => {
       mode: "goal" as const,
       name: "cuda-inline",
       device: "cuda",
-      run: "python3 bench.py",
+      goals: [
+        {
+          key: "g1",
+          id: "bench",
+          run: "python3 bench.py",
+          metric: "",
+          op: "" as const,
+          value: "",
+          review: false,
+        },
+      ],
       runtime: createRuntimeDraft({
         bootstrap: false,
         mode: "inline",
@@ -105,8 +115,12 @@ describe("Campaign runtime draft & YAML round-trip", () => {
     );
 
     const yaml = buildStructuredYaml(manualDraft);
+    assert.doesNotMatch(yaml, /^score:/m);
+    assert.match(yaml, /^goals:\n {2}- \{ id: bench, run: /m);
     const parsedCore = parseCampaignYaml(yaml);
     assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
+    assert.equal(parsedCore.manifest?.goals?.length, 1);
+    assert.equal(parsedCore.manifest?.goals?.[0]?.id, "bench");
     assert.equal(parsedCore.manifest?.runtime?.dockerfileInline, inlineDf);
     assert.equal(parsedCore.manifest?.runtime?.tmpfsMb, 2048);
     assert.equal(parsedCore.manifest?.runtime?.tmpfsExec, true);
@@ -117,6 +131,9 @@ describe("Campaign runtime draft & YAML round-trip", () => {
     assert.deepEqual(parsedCore.manifest?.runtime?.env, { OPTIMIZE_ARCH: "sm_70" });
 
     const roundTripped = parseYamlToStructured(yaml, INITIAL_DRAFT);
+    assert.equal(roundTripped.goals.length, 1);
+    assert.equal(roundTripped.goals[0]?.id, "bench");
+    assert.equal(roundTripped.goals[0]?.run, "python3 bench.py");
     assert.equal(roundTripped.runtime.bootstrap, false);
     assert.equal(roundTripped.runtime.mode, "inline");
     assert.equal(roundTripped.runtime.dockerfileInline, inlineDf);

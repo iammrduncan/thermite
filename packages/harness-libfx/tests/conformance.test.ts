@@ -317,17 +317,18 @@ export function runHarnessConformanceSuite(
       }
     });
 
-    it("runs read tools in parallel, serializes write tools, and caps >60 KiB UTF-8 tool output to scratchDir", async () => {
+    it("runs read tools in parallel, serializes write tools, and spills >60 KiB UTF-8 tool output into readable virtual buffer", async () => {
       const scratchDir = await mkdtemp(join(tmpdir(), "thermite-libfx-scratch-"));
       let readActive = 0;
       let readMax = 0;
       let writeActive = 0;
       let writeMax = 0;
       let step = 0;
-      let lastRequestText = "";
+      let dumpRequestText = "";
+      let readbackRequestText = "";
 
       // Payload > 65,536 bytes full of 4-byte emoji + 3-byte CJK so naive slicing would split codepoints.
-      const hugePayload = "🚀漢".repeat(12_000);
+      const hugePayload = `HEADER_LINE_0\n${"🚀漢\n".repeat(10_000)}TAIL_SENTINEL_END`;
       assert.ok(new TextEncoder().encode(hugePayload).byteLength > 65_536);
 
       const tools: HarnessTool[] = [
@@ -394,7 +395,19 @@ export function runHarnessConformanceSuite(
           if (step === 3) {
             return sseResponse(toolCallChunks([{ id: "big_1", name: "dump_log", args: {} }]));
           }
-          lastRequestText = new TextDecoder().decode(init.body as Uint8Array);
+          if (step === 4) {
+            dumpRequestText = new TextDecoder().decode(init.body as Uint8Array);
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: "rd_1",
+                  name: "read_tool_output",
+                  args: { bufferId: "buffer://tool-output/big_1", offset: 10_000, limit: 5 },
+                },
+              ]),
+            );
+          }
+          readbackRequestText = new TextDecoder().decode(init.body as Uint8Array);
           return sseResponse(textChunks("tools verified"));
         },
       });
@@ -408,15 +421,31 @@ export function runHarnessConformanceSuite(
         assert.equal(readMax, 2, "idempotent read tools must execute in parallel");
         assert.equal(writeMax, 1, "writes:true tools must serialize");
 
-        const overflowFile = join(scratchDir, "tool-big_1.txt");
-        assert.ok(lastRequestText.includes(overflowFile), "model should receive overflow pointer");
-        const saved = await readFile(overflowFile, "utf8");
-        assert.equal(saved, hugePayload);
+        assert.ok(
+          dumpRequestText.includes("buffer://tool-output/big_1"),
+          "model should receive virtual buffer pointer instead of jailed host scratchDir path",
+        );
+        assert.equal(
+          dumpRequestText.includes(scratchDir),
+          false,
+          "must not leak host scratchDir path to model",
+        );
+        assert.ok(dumpRequestText.includes("HEADER_LINE_0"), "truncated snippet preserves head");
+        assert.ok(
+          dumpRequestText.includes("TAIL_SENTINEL_END"),
+          "truncated snippet preserves tail",
+        );
+        assert.ok(
+          readbackRequestText.includes("TAIL_SENTINEL_END"),
+          "read_tool_output must read spilled lines safely inside the session",
+        );
 
-        // Also unit-verify capToolOutput byte bound & zero replacement chars directly.
+        // Also unit-verify capToolOutput byte bound & zero replacement chars directly (including legacy scratchDir opt-in).
         const capped = String(await capToolOutput(hugePayload, { callId: "u1", scratchDir }));
         assert.ok(new TextEncoder().encode(capped).byteLength <= HOST_TOOL_CAP_BYTES);
         assert.equal(capped.includes("\uFFFD"), false);
+        const overflowFile = join(scratchDir, "tool-u1.txt");
+        assert.equal(await readFile(overflowFile, "utf8"), hugePayload);
       } finally {
         await session.close();
         await rm(scratchDir, { recursive: true, force: true });

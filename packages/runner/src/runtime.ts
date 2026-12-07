@@ -237,6 +237,7 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     }
     const maxCacheGb = nonNegNum("maxCacheGb");
     const maxArtifactCacheGb = nonNegNum("maxArtifactCacheGb");
+    const maxBuildCacheGb = nonNegNum("maxBuildCacheGb");
     const minFreeDiskGb = nonNegNum("minFreeDiskGb");
     const rpArtifactPlugins = parsePluginSlugs(
       rp.artifactPlugins,
@@ -265,6 +266,7 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
         ? { lockArtifactStorage: rp.lockArtifactStorage }
         : {}),
       ...(maxArtifactCacheGb !== undefined ? { maxArtifactCacheGb } : {}),
+      ...(maxBuildCacheGb !== undefined ? { maxBuildCacheGb } : {}),
       ...(minFreeDiskGb !== undefined ? { minFreeDiskGb } : {}),
       ...(rpArtifactPlugins ? { artifactPlugins: rpArtifactPlugins } : {}),
       ...(rpPluginSettings ? { pluginSettings: rpPluginSettings } : {}),

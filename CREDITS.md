@@ -332,6 +332,13 @@ The review of v0.3.0 (goal 242) studied these from their public code, for the pl
   - [`bubblewrap`](https://github.com/containers/bubblewrap) (the bubblewrap authors; LGPL-2.0-or-later) — optional host binary (`bwrap`) invoked by `wall-os` on Linux for user, mount, PID, IPC, UTS and network namespace isolation (no code copied or bundled).
   - [`microsandbox`](https://github.com/microsandbox/microsandbox) (the microsandbox authors; Apache-2.0) — optional microVM runtime (`msb`) alongside [libkrun](https://github.com/libkrun/libkrun) / `krunvm` / [krunkit](https://github.com/libkrun/krunkit) (credited above) targeted by `wall-microsandbox` (`packages/control/src/walls/wall-microsandbox.ts`; no code copied or bundled).
 
+### Studied for v1 campaign build-cache isolation (REQ-093)
+
+- **Scoped compiler caches and engine-managed cache volumes (studied only; no code copied or bundled):**
+  - [Mozilla `sccache`](https://github.com/mozilla/sccache) (Mozilla Foundation and contributors; Apache-2.0) — studied for content-addressed compiler caching across C/C++, Rust, and CUDA (`nvcc`) as an optional container environment preset.
+  - [Docker BuildKit](https://github.com/moby/buildkit) (Moby / Docker; Apache-2.0) and [Dagger](https://github.com/dagger/dagger) (Dagger Inc.; Apache-2.0) — studied for scoped `CacheVolume` and locked/private cache-mount isolation patterns preventing cross-run cache poisoning and concurrent writer lock races.
+  - [Zig Global Cache (`ZIG_GLOBAL_CACHE_DIR`)](https://github.com/ziglang/zig) (Zig Software Foundation; MIT) — studied for relocatable compiler caches hosted inside engine-managed named container volumes (`thermite-bcache-*`).
+
 ### Engines the earlier campaigns tuned
 
 Thermite grew out of long hill-climbing campaigns on inference kernels. They tuned these engines, and the methods they taught (prove that the changed code ran, measure the noise of the device, check output against a reference) became the judge's. Thermite uses none of their code. The papers those campaigns read are in their own records, not here.

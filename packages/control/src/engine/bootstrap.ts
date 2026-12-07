@@ -415,7 +415,6 @@ export function renderBootstrappedCampaignYaml(
         }
         if (adv.combiner) appendModelSpecBlock(lines, "    ", "combiner", adv.combiner);
         if (adv.auditor) appendModelSpecBlock(lines, "    ", "auditor", adv.auditor);
-        if (adv.strategist) appendModelSpecBlock(lines, "    ", "strategist", adv.strategist);
         if (adv.reviewer) appendModelSpecBlock(lines, "    ", "reviewer", adv.reviewer);
       }
     }

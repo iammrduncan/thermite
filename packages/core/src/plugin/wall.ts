@@ -8,6 +8,16 @@ export type ReadOnlyMountKind = "bind" | "volume";
 export type ReadOnlyMount =
   | string
   | Readonly<{ kind?: ReadOnlyMountKind; source: string; target: string }>;
+export const SAFE_BUILD_CACHE_VOLUME_RE = /^thermite-bcache-[a-z0-9][a-z0-9._-]{0,111}$/;
+export function isSafeBuildCacheVolumeName(name: string): boolean {
+  return typeof name === "string" && !name.includes("..") && SAFE_BUILD_CACHE_VOLUME_RE.test(name);
+}
+export type WallCacheMount = Readonly<{
+  volumeName: string;
+  mountPath: string;
+  readOnly?: false;
+  labels?: Readonly<Record<string, string>>;
+}>;
 type Zs1 = { runId: string; laneId: string; workspaceDir: string; scratchDir: string };
 type Zs2 = {
   image?: string;
@@ -17,6 +27,7 @@ type Zs2 = {
   tmpfsExec?: boolean;
   envAllowlist?: readonly string[];
   readOnlyMounts?: readonly ReadOnlyMount[];
+  cacheMounts?: readonly WallCacheMount[];
   proxySocketOrUrl?: string;
   limits: ZoneLimits;
 };

@@ -88,6 +88,9 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
     if (!pIn.success) fail("VALIDATION_ERROR", `Invalid input: "${name}".`, pIn.error.issues);
     const scope = def.extractScope ? def.extractScope(pIn.data) : {};
     const req = { capability: def.capability, principalId: auth.principalId, ...caller, ...scope };
+    const isKbCap = def.capability.startsWith("kb:");
+    const hasRunOrCampScope =
+      pre.grant.scope?.campaignIds !== undefined || pre.grant.scope?.runIds !== undefined;
     const grantForDoor = def.deferScopeToHandler
       ? {
           ...pre.grant,
@@ -98,6 +101,11 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
                   : {}),
                 ...(scope.runId !== undefined && pre.grant.scope.runIds
                   ? { runIds: pre.grant.scope.runIds }
+                  : {}),
+                ...(!hasRunOrCampScope &&
+                (!isKbCap || scope.collectionId !== undefined) &&
+                pre.grant.scope.collectionIds
+                  ? { collectionIds: pre.grant.scope.collectionIds }
                   : {}),
               }
             : undefined,

@@ -17,10 +17,22 @@ import { validateSafeRepoUrl } from "@thermite/core/git";
 export * from "@thermite/core/campaign";
 
 export const CampaignManifestSchema = CoreCampaignManifestSchema.superRefine((m, ctx) => {
-  if (!m.repo) return;
-  const check = validateSafeRepoUrl(m.repo);
-  if (!check.ok) {
-    ctx.addIssue({ code: "custom", path: ["repo"], message: check.error });
+  if (m.repo) {
+    const check = validateSafeRepoUrl(m.repo);
+    if (!check.ok) {
+      ctx.addIssue({ code: "custom", path: ["repo"], message: check.error });
+    }
+  }
+  const hiddenRepoUrl = m.judge?.hidden?.repo?.url;
+  if (hiddenRepoUrl) {
+    const check = validateSafeRepoUrl(hiddenRepoUrl);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["judge", "hidden", "repo", "url"],
+        message: check.error,
+      });
+    }
   }
 });
 
@@ -29,17 +41,24 @@ export function parseCampaignYaml(
   opts?: Readonly<{ strict?: boolean }>,
 ): ParsedCampaignResult {
   const parsed = coreParseCampaignYaml(yaml, opts);
+  const errors = [...parsed.errors];
   const repo = parsed.manifest?.repo;
   if (repo) {
     const check = validateSafeRepoUrl(repo);
-    if (!check.ok) {
-      return {
-        valid: false,
-        mode: parsed.mode,
-        errors: [check.error, ...parsed.errors],
-        warnings: [],
-      };
-    }
+    if (!check.ok) errors.unshift(check.error);
+  }
+  const hiddenRepoUrl = parsed.manifest?.judge?.hidden?.repo?.url;
+  if (hiddenRepoUrl) {
+    const check = validateSafeRepoUrl(hiddenRepoUrl);
+    if (!check.ok) errors.unshift(`judge.hidden.repo.url: ${check.error}`);
+  }
+  if (errors.length > parsed.errors.length) {
+    return {
+      valid: false,
+      mode: parsed.mode,
+      errors,
+      warnings: [],
+    };
   }
   return parsed;
 }

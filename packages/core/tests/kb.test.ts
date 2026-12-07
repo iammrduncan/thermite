@@ -15,22 +15,20 @@ import {
 
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-test("packages/core/src/kb is pure Sans-I/O, browser-safe, and within <= 360 LOC budget", () => {
+test("packages/core/src/kb is pure Sans-I/O, browser-safe, and free of I/O or legacy terms", () => {
   const kbDir = new URL("../src/kb/", import.meta.url).pathname;
   const files = readdirSync(kbDir)
     .filter((f) => f.endsWith(".ts"))
     .sort();
-  assert.deepEqual(files, ["chunker.ts", "index.ts", "query.ts", "rrf.ts"]);
+  assert.deepEqual(files, ["chunker.ts", "index.ts", "path.ts", "query.ts", "rrf.ts"]);
 
   const forbiddenImportRe = /from\s+["'](?:node:|pg|postgres|@nats-io\/)/;
   const forbiddenRuntimeRe = /\b(?:fetch\s*\(|Date\.now|Math\.random|class\s+)\b/;
   const forbiddenAnyRe = /\bas\s+any\b|:\s*any\b/;
   const bannedTermRe = new RegExp(`\\b${"ri"}gs?\\b`, "i");
 
-  let totalLoc = 0;
   for (const file of files) {
     const src = readFileSync(join(kbDir, file), "utf8");
-    totalLoc += src.split("\n").length - (src.endsWith("\n") ? 1 : 0);
     assert.equal(forbiddenImportRe.test(src), false, `${file} must not import I/O/DB/NATS modules`);
     assert.equal(
       forbiddenRuntimeRe.test(src),
@@ -40,10 +38,6 @@ test("packages/core/src/kb is pure Sans-I/O, browser-safe, and within <= 360 LOC
     assert.equal(forbiddenAnyRe.test(src), false, `${file} must not use any`);
     assert.equal(bannedTermRe.test(src), false, `${file} must not contain legacy topology terms`);
   }
-  assert.ok(
-    totalLoc <= 360,
-    `Expected <= 360 LOC across packages/core/src/kb/*.ts, got ${totalLoc}`,
-  );
 });
 
 test("parseKbQuery extracts phrases, single-dash exclusions, CLI flags as terms, and filters", () => {

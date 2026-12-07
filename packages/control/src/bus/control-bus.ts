@@ -49,6 +49,12 @@ export type JobDispatchLimits = R<{
   gpuMemoryMb?: number;
 }>;
 export type JobDispatchRuntimeMount = CampaignRuntimeMount;
+export type JobDispatchRuntimeBuildCache = R<{
+  enabled?: boolean;
+  paths?: readonly string[];
+  env?: R<Record<string, string>>;
+  maxGb?: number;
+}>;
 export type JobDispatchRuntime = R<{
   image?: string;
   dockerfile?: string;
@@ -62,6 +68,7 @@ export type JobDispatchRuntime = R<{
   mounts?: readonly JobDispatchRuntimeMount[];
   env?: R<Record<string, string>>;
   hostEnvAllowlist?: readonly string[];
+  buildCache?: JobDispatchRuntimeBuildCache;
   artifactPrepToken?: string;
   controlUrl?: string;
 }>;
@@ -76,7 +83,8 @@ export type JobDispatchPayload = JobSpec &
     limits?: JobDispatchLimits;
     maxCacheGb?: number;
     pruneAll?: boolean;
-    pruneScope?: "images" | "artifacts" | "all";
+    pruneScope?: "images" | "artifacts" | "build_cache" | "all";
+    pruneRunId?: string;
     artifactOp?: MachineArtifactOpSpec;
     selfTestNonce?: string;
   }>;

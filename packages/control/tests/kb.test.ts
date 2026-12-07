@@ -724,7 +724,7 @@ test("kb policy scopes: kb_grants, kb_run_scopes ownRunOnly, escalation block & 
     assert.deepEqual([...s2.collectionIds].sort(), [camp.collectionId, shared.collectionId].sort());
     const h2 = await kb.search({ query: "tensor_core_probe", scope: s2 });
     assert.deepEqual(
-      h2.hits.map((h) => h.itemId).sort((a, b) => a - b),
+      h2.hits.map((h) => Number(h.itemId)).sort((a, b) => a - b),
       [r1.itemId, r2.itemId, sh.itemId].sort((a, b) => a - b),
     );
 
@@ -851,7 +851,7 @@ test("kb Door integration: REST + MCP across profiles, Decision #13, run_worker 
 
     // Hygiene audit on packages/control/src/kb/*.ts
     const kbDir = join(import.meta.dirname, "../src/kb");
-    for (const f of ["store.ts", "search.ts", "index.ts"]) {
+    for (const f of ["store.ts", "search.ts", "virtual-attempt-log.ts", "index.ts"]) {
       const src = await readFile(join(kbDir, f), "utf8");
       assert.equal(/\bclass\s+/.test(src), false, `${f} must not use class`);
       assert.equal(/\bas\s+any\b|:\s*any\b/.test(src), false, `${f} must not use any`);

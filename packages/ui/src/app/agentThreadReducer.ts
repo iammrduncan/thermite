@@ -227,14 +227,8 @@ export type EventRowsWindow = R<{
   totalCount: number;
 }>;
 
-const ADVISOR_ROLES = new Set([
-  "advisor",
-  "teacher",
-  "auditor",
-  "strategist",
-  "reviewer",
-  "combiner",
-]);
+const ADVISOR_ROLES = new Set(["advisor", "teacher", "auditor", "reviewer", "combiner"]);
+const LEGACY_ADVISOR_ROLES = new Set(["strategist"]);
 const HARNESS_TYPES = new Set([
   "text_delta",
   "reasoning_delta",
@@ -257,13 +251,13 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated planner.epoch_completed research.round_recorded advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
 );
 const AGENT_EVENT_KINDS = new Set([
   ...HARNESS_TYPES,
-  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested advisor.started advisor.completed advisor.failed planner.epoch_completed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
+  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested idea.claimed idea.renewed idea.completed teacher.triggered teacher.timed_out advisor.started advisor.completed advisor.failed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
     " ",
   ),
 ]);
@@ -274,7 +268,9 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "run.config_updated",
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
+  "run.frontier_updated",
   "run.runtime_prepare_updated",
+  "run.directive_added",
   "run.directive_removed",
   "run.directives_updated",
   "attempt.submitted",
@@ -283,6 +279,15 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "attempt.promoted",
   "attempt.invalidated",
   "attempt.rejudge_requested",
+  "idea.enqueued",
+  "idea.updated",
+  "idea.claimed",
+  "idea.renewed",
+  "idea.released",
+  "idea.completed",
+  "idea.dismissed",
+  "teacher.triggered",
+  "teacher.timed_out",
   "advisor.completed",
   "advisor.failed",
   "research.round_recorded",
@@ -439,15 +444,18 @@ function isBootstrapOrigin(
 
 function canonicalLane(laneId?: string, role?: string, channel?: string): string {
   const lid = laneId?.trim();
-  if (lid && lid !== "all" && lid !== "*") return ADVISOR_ROLES.has(lid) ? "advisor" : lid;
+  if (lid && lid !== "all" && lid !== "*") {
+    if (lid === "planner") return "control";
+    return ADVISOR_ROLES.has(lid) || LEGACY_ADVISOR_ROLES.has(lid) ? "advisor" : lid;
+  }
   const r = role?.trim();
-  if (r === "planner") return "planner";
-  if (r && ADVISOR_ROLES.has(r)) return "advisor";
+  if (r === "planner") return "control";
+  if (r && (ADVISOR_ROLES.has(r) || LEGACY_ADVISOR_ROLES.has(r))) return "advisor";
   if (r && r !== "worker" && r !== "agent") return r;
   const seg = channel?.split(".").at(-1)?.trim();
   if (seg) {
-    if (ADVISOR_ROLES.has(seg)) return "advisor";
-    if (seg === "planner") return "planner";
+    if (ADVISOR_ROLES.has(seg) || LEGACY_ADVISOR_ROLES.has(seg)) return "advisor";
+    if (seg === "planner") return "control";
     if (!GENERIC_CHANS.has(seg)) return seg;
   }
   return "agent";
@@ -846,11 +854,7 @@ function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
   const laneKey = canonicalLane(rawLaneId, rawRole, channel);
   const role =
     rawRole ??
-    (laneKey === "planner" || laneKey === "advisor"
-      ? laneKey
-      : laneKey.startsWith("lane-")
-        ? "worker"
-        : "agent");
+    (laneKey === "advisor" ? "advisor" : laneKey.startsWith("lane-") ? "worker" : "agent");
   const laneId = rawLaneId ?? (laneKey.startsWith("lane-") ? laneKey : undefined);
   recordAttemptLane(d, attemptId, laneId);
   return {
@@ -1740,6 +1744,39 @@ function domainSemKey(type: string, p: Obj, atMs: number): SemKeySpec | null {
     const vObj = isObj(p.verdict) ? p.verdict : p;
     return aid ? { key: `sem:attempt.judged:${aid}:${str(vObj.outcome) ?? "judged"}` } : null;
   }
+  if (type === "idea.enqueued" || type === "idea.completed" || type === "idea.dismissed") {
+    return str(p.ideaId)
+      ? { key: `sem:${type}:${str(p.ideaId)}` }
+      : bucketedSemKey(`sem:${type}:${str(p.title) ?? str(p.reason) ?? ""}`, atMs);
+  }
+  if (
+    type === "idea.updated" ||
+    type === "idea.claimed" ||
+    type === "idea.renewed" ||
+    type === "idea.released"
+  ) {
+    return bucketedSemKey(
+      `sem:${type}:${str(p.ideaId) ?? ""}:${str(p.laneId) ?? str(p.priority) ?? str(p.reason) ?? ""}`,
+      atMs,
+    );
+  }
+  if (type === "run.frontier_updated") {
+    return bucketedSemKey(
+      `sem:${type}:${str(p.attemptId) ?? "clear"}:${str(p.laneId) ?? ""}`,
+      atMs,
+    );
+  }
+  if (type === "run.directive_added") {
+    const dir = isObj(p.directive) ? p.directive : null;
+    return str(dir?.id)
+      ? { key: `sem:${type}:${str(dir?.id)}` }
+      : bucketedSemKey(`sem:${type}:${str(dir?.instruction) ?? ""}`, atMs);
+  }
+  if (type === "teacher.triggered" || type === "teacher.timed_out") {
+    return str(p.token)
+      ? { key: `sem:${type}:${str(p.token)}` }
+      : bucketedSemKey(`sem:${type}:${str(p.reason) ?? ""}`, atMs);
+  }
   if (type === "planner.epoch_completed") {
     return num(p.epoch) !== undefined
       ? { key: `sem:${type}:${num(p.epoch)}` }
@@ -2084,55 +2121,202 @@ function applyDomainEvent(
         category: "agent",
       });
     }
-  } else if (type === "planner.epoch_completed") {
-    const epoch = num(p.epoch);
-    const valid = p.valid !== false;
-    const errText = str(p.error);
-    const assigns = Array.isArray(p.assignments) ? p.assignments : [];
-    const lines = [
-      epoch !== undefined
-        ? `Planner epoch ${epoch}${valid ? "" : " (invalid)"}`
-        : "Planner epoch completed",
-      ...(errText ? [errText] : []),
-      ...assigns
-        .filter(isObj)
-        .map((a) =>
-          str(a.laneId) && (str(a.goal) ?? str(a.task))
-            ? `- ${str(a.laneId)}: ${str(a.goal) ?? str(a.task)}`
-            : "",
-        )
-        .filter(Boolean),
-    ];
-    const text = lines.join("\n");
-    pushTurn(d, {
-      id,
-      kind: "agent",
-      actor: "planner",
-      laneKey: "planner",
-      role: "planner",
-      source: "domain",
-      startedAtMs: atMs,
-      updatedAtMs: atMs,
-      endedAtMs: atMs,
-      status: valid ? "done" : "error",
-      steps: [],
-      text: capPreview(text, d.s.maxTextBytes),
-      badge: epoch !== undefined ? `Epoch ${epoch}` : "Planner",
-      tone: valid ? "good" : "wrong",
-      ...(errText ? { error: errText } : {}),
-      notices: [],
-    });
+  } else if (type === "idea.enqueued") {
+    const ideaId = str(p.ideaId);
+    const title = str(p.title) ?? "Untitled idea";
+    const priority = str(p.priority) ?? "normal";
+    const laneId = str(p.laneId);
+    const prov = isObj(p.provenance) ? p.provenance : null;
+    const producer = str(prov?.producer) ?? "control";
     appendEvent(d, {
       id: eventId,
       atMs,
       subject,
-      laneKey: "planner",
-      actor: "planner",
+      ...(laneId ? { laneId } : {}),
+      laneKey: laneId ?? "*",
+      actor: producer,
+      kind: type,
+      category: "control",
+      summary: singleLine(`Idea enqueued [${priority}]${ideaId ? ` (${ideaId})` : ""}: ${title}`),
+      body,
+      tone: priority === "urgent" ? "needs" : "working",
+    });
+  } else if (type === "idea.updated") {
+    const ideaId = str(p.ideaId) ?? "";
+    const priority = str(p.priority);
+    const title = str(p.title);
+    const laneId = str(p.laneId);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      ...(laneId ? { laneId } : {}),
+      laneKey: laneId ?? "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(
+        `Idea ${ideaId || "item"} updated${priority ? ` → ${priority}` : ""}${title ? `: ${title}` : ""}`,
+      ),
+      body,
+      tone: "none",
+    });
+  } else if (type === "idea.claimed" || type === "idea.renewed") {
+    const ideaId = str(p.ideaId);
+    const laneId = str(p.laneId) ?? "lane-1";
+    const isClaim = type === "idea.claimed";
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneId,
+      laneKey: laneId,
+      actor: laneId,
       kind: type,
       category: "agent",
+      summary: singleLine(
+        isClaim
+          ? `${laneId} claimed idea${ideaId ? ` ${ideaId}` : ""}`
+          : `${laneId} renewed lease on idea${ideaId ? ` ${ideaId}` : ""}`,
+      ),
+      body,
+      tone: isClaim ? "working" : "none",
+    });
+  } else if (type === "idea.released") {
+    const ideaId = str(p.ideaId) ?? "";
+    const reason = str(p.reason);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(`Idea ${ideaId || "item"} released${reason ? `: ${reason}` : ""}`),
+      body,
+      tone: "needs",
+    });
+  } else if (type === "idea.completed") {
+    const ideaId = str(p.ideaId) ?? "";
+    const attemptId = str(p.attemptId);
+    const outcome = str(p.outcome);
+    const specificLane = resolveSpecificLane(d, str(p.laneId), attemptId);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      ...(specificLane ? { laneId: specificLane } : {}),
+      laneKey: specificLane ?? "*",
+      actor: specificLane ?? "control",
+      kind: type,
+      category: "agent",
+      summary: singleLine(
+        `Idea ${ideaId || "item"} completed${outcome ? ` (${outcome})` : ""}${attemptId ? ` · ${attemptId}` : ""}`,
+      ),
+      body,
+      tone: outcome ? outcomeTone(outcome) : "good",
+      ...(attemptId ? { attemptId } : {}),
+    });
+  } else if (type === "idea.dismissed") {
+    const ideaId = str(p.ideaId) ?? "";
+    const reason = str(p.reason);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(`Idea ${ideaId || "item"} dismissed${reason ? `: ${reason}` : ""}`),
+      body,
+      tone: "none",
+    });
+  } else if (type === "run.frontier_updated") {
+    const attemptId = str(p.attemptId);
+    const specificLane = resolveSpecificLane(d, str(p.laneId), attemptId);
+    const reason = str(p.reason);
+    const text = attemptId
+      ? `Frontier set to ${attemptId}${reason ? ` — ${reason}` : ""}`
+      : `Frontier cleared${reason ? ` — ${reason}` : ""}`;
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      ...(specificLane ? { laneId: specificLane } : {}),
+      laneKey: specificLane ?? "*",
+      actor: "control",
+      kind: type,
+      category: "control",
       summary: singleLine(text),
       body,
-      tone: valid ? "good" : "wrong",
+      tone: "good",
+      ...(attemptId ? { attemptId } : {}),
+    });
+  } else if (type === "run.directive_added") {
+    const dir = isObj(p.directive) ? p.directive : null;
+    const dirKind = str(dir?.kind) ?? str(p.kind);
+    const instr = str(dir?.instruction) ?? str(p.instruction);
+    const laneId = str(dir?.laneId) ?? str(p.laneId);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      ...(laneId ? { laneId } : {}),
+      laneKey: laneId ?? "*",
+      actor: "operator",
+      kind: type,
+      category: "control",
+      summary: singleLine(
+        `Steer rule added${dirKind ? ` [${dirKind}]` : ""}${instr ? `: ${instr}` : ""}`,
+      ),
+      body,
+      tone: "working",
+    });
+  } else if (type === "teacher.triggered" || type === "teacher.timed_out") {
+    const isTrigger = type === "teacher.triggered";
+    const reason = str(p.reason);
+    const targetId = str(p.targetId);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "advisor",
+      actor: "teacher",
+      kind: type,
+      category: "agent",
+      summary: singleLine(
+        isTrigger
+          ? `Teacher triggered${reason ? `: ${reason}` : ""}${targetId ? ` (${targetId})` : ""}`
+          : `Teacher timed out${reason ? `: ${reason}` : ""}`,
+      ),
+      body,
+      tone: isTrigger ? "working" : "needs",
+      ...(targetId ? { attemptId: targetId } : {}),
+    });
+  } else if (type === "planner.epoch_completed") {
+    // Gracefully tolerate historical persisted planner events without spawning a dead planner lane.
+    const epoch = num(p.epoch);
+    const valid = p.valid !== false;
+    const errText = str(p.error);
+    const text = [
+      epoch !== undefined
+        ? `Historical epoch ${epoch}${valid ? "" : " (invalid)"}`
+        : "Historical epoch event",
+      ...(errText ? [errText] : []),
+    ].join(" — ");
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(text),
+      body,
+      tone: valid ? "none" : "wrong",
     });
   } else if (type === "research.round_recorded") {
     const hypId = str(p.hypothesisId) ?? str(p.laneId) ?? "hyp-1";
@@ -2337,7 +2521,6 @@ export function handleSseStatusChange(
 }
 
 function laneOrder(id: string): [number, number, string] {
-  if (id === "planner") return [0, 0, id];
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
   const h = /^hyp-(\d+)$/.exec(id);
@@ -2350,19 +2533,17 @@ function laneOrder(id: string): [number, number, string] {
 }
 
 const laneLabel = (id: string): string =>
-  id === "planner"
-    ? "Planner"
-    : id === "synthesis"
-      ? "Synthesis"
-      : id === "advisor"
-        ? "Advisor"
-        : id === "bootstrap"
-          ? "Bootstrap"
-          : id === "control"
-            ? "Control"
-            : id === "agent"
-              ? "Agent"
-              : id;
+  id === "synthesis"
+    ? "Synthesis"
+    : id === "advisor"
+      ? "Advisor"
+      : id === "bootstrap"
+        ? "Bootstrap"
+        : id === "control"
+          ? "Control"
+          : id === "agent"
+            ? "Agent"
+            : id;
 
 export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] {
   const map = new Map<
@@ -2393,7 +2574,7 @@ export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] 
       if (cur.role === "agent" && t.role && t.role !== "operator") cur.role = t.role;
     } else {
       const defRole =
-        t.laneKey === "planner" || t.laneKey === "advisor" || t.laneKey === "control"
+        t.laneKey === "advisor" || t.laneKey === "control"
           ? t.laneKey
           : t.laneKey.startsWith("lane-")
             ? "worker"

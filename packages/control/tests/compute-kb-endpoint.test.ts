@@ -144,7 +144,6 @@ test("resources.ts: multi-machine headroom, metal/mps & vulkan aliases, formatRe
         activeDirectives: [],
         pendingAudits: {},
         pendingRejudges: [],
-        planner: { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false },
         lanes: {},
         hypotheses: {},
       },
@@ -284,9 +283,9 @@ test("KB singleton invalidation, campaigns.create auto-collection + grants, kb.i
     });
     assert.equal(emptySearch.hits.length, 0);
 
-    // Write via the server's singleton ctl.kb (as the Engine does!)
+    // Write via the server's singleton ctl.kb (as the Engine does!); recordAttemptVerdict is retired (no-op)
     const bridge = createKbBridge(ctl.kb);
-    const verdictWrite = await bridge.recordAttemptVerdict({
+    const retiredVerdict = await bridge.recordAttemptVerdict({
       campaignId: cmp.campaignId,
       collectionId: cmp.collectionId,
       runId: "run_prev",
@@ -297,7 +296,21 @@ test("KB singleton invalidation, campaigns.create auto-collection + grants, kb.i
       promoted: true,
       judgePlugin: "statistical-judge",
     });
-    assert.ok(verdictWrite);
+    assert.equal(retiredVerdict, null, "recordAttemptVerdict must be retired");
+
+    const lessonWrite = await ctl.kb.writeItem({
+      collectionId: cmp.collectionId,
+      runId: "run_prev",
+      slot: "records",
+      kind: "lesson",
+      path: "lessons/unrolled-4x.md",
+      title: "Unrolled 4x tiling lesson",
+      content: "Unrolled 4x inner loop achieved -14.5% latency",
+      outcome: "promoted",
+      by: "teacher",
+      syncIndex: true,
+    });
+    assert.ok(lessonWrite);
 
     // Door's kb.search MUST immediately see the item (singleton cache invalidated!)
     const afterEngineWrite = await client.call("kb.search", {
@@ -313,9 +326,9 @@ test("KB singleton invalidation, campaigns.create auto-collection + grants, kb.i
     assert.equal(typeof afterEngineWrite.hits[0]?.authority, "number");
 
     // kb.item_get returns full content + version history
-    const detail = await client.call("kb.item_get", { itemId: String(verdictWrite.itemId) });
+    const detail = await client.call("kb.item_get", { itemId: String(lessonWrite.itemId) });
     assert.equal(detail.item.slot, "records");
-    assert.equal(detail.item.kind, "verdict");
+    assert.equal(detail.item.kind, "lesson");
     assert.ok(detail.item.content.includes("Unrolled 4x"));
     assert.equal(detail.item.versions?.length, 1);
 

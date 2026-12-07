@@ -166,7 +166,7 @@ describe("advisor model resolution & patching", () => {
     assert.deepEqual(resolveTeacherModelSpecs(cfgLegacyAdvisor), [
       { providerId: "p-oai", providerKind: "openai", modelId: "o3", effort: "high" },
     ]);
-    assert.deepEqual(resolveAdvisorModelSpec(cfgLegacyAdvisor, "strategist"), {
+    assert.deepEqual(resolveAdvisorModelSpec(cfgLegacyAdvisor, "reviewer"), {
       providerId: "p-oai",
       providerKind: "openai",
       modelId: "o3",
@@ -207,7 +207,7 @@ describe("advisor model resolution & patching", () => {
     ]);
     // Combiner auto-enables on teacher[0] when >= 2 teachers
     assert.deepEqual(resolveCombinerModelSpec(cfgMulti), teachers[0]);
-    // MED-04: auditor, reviewer, and strategist inherit roles.advisor (not teachers[0])
+    // MED-04: auditor and reviewer inherit roles.advisor (not teachers[0])
     assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "auditor"), {
       providerId: "p-oai",
       providerKind: "openai",
@@ -221,12 +221,12 @@ describe("advisor model resolution & patching", () => {
       modelId: "claude-opus",
       effort: "medium",
     });
-    // Unspecified role inherits roles.advisor (not teachers[0])
-    assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "strategist"), {
-      providerId: "p-oai",
-      providerKind: "openai",
-      modelId: "gpt-4.1",
-      effort: "medium",
+    // Teacher resolves from advisors.teachers[0] via resolveAdvisorModelSpec("teacher")
+    assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "teacher"), {
+      providerId: "p-gem",
+      providerKind: "google",
+      modelId: "gemini-2.5-pro",
+      effort: "high",
     });
   });
 

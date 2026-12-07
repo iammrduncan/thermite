@@ -7,6 +7,9 @@
     "com.usethermite": {
       "minThermite": "1.0.0",
       "control": "./src/index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/knowledge-ingest-pdf/ui.js",
+      "uiSlots": ["knowledge.toolbar"],
       "settings": [
         {
           "name": "allowedRoots",

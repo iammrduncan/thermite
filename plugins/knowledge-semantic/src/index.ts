@@ -50,6 +50,12 @@ export type SemanticProvidedApi = R<{
 export const KNOWLEDGE_SEMANTIC_MANIFEST: PluginManifest = parsePluginManifest(
   JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")),
 );
+const UI_JS = readFileSync(new URL("../ui/client.mjs", import.meta.url), "utf8");
+const UI_HDR = {
+  "content-type": "text/javascript; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+};
 
 const MAX_CACHE = 512;
 const valE = (m: S) => new ThermiteError("VALIDATION_ERROR", m);
@@ -263,6 +269,9 @@ export function createSemanticKnowledgePlugin(opts?: SemanticKnowledgePluginOpti
       return { scannedChunks, embeddedChunks, skippedChunks };
     };
 
+    t.route("GET", "/ui.js", () => ({ status: 200, headers: UI_HDR, body: UI_JS }), {
+      auth: "public",
+    });
     t.registerActions([
       definePluginAction(
         {

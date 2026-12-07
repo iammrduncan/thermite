@@ -6,11 +6,23 @@ import { resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 
+export const HIDDEN_MIRROR_PREFIX = "hidden-" as const;
+
+export function hiddenMirrorRepoId(runId: string): string {
+  const clean = runId.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+  return `${HIDDEN_MIRROR_PREFIX}${clean || "run"}`;
+}
+
+export function isHiddenMirrorRepoId(repoId: string): boolean {
+  return repoId.startsWith(HIDDEN_MIRROR_PREFIX);
+}
+
 export type JobTokenIssueParams = Readonly<{
   jobId: string;
   machineId: string;
   repoId: string;
   ttlMs?: number;
+  hidden?: boolean;
 }>;
 export type JobTokenStore = {
   issue(params: JobTokenIssueParams): string;
@@ -53,6 +65,7 @@ type GitTokenV2Payload = {
   r: string;
   e: number;
   n: string;
+  h?: 1;
 };
 
 export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore {
@@ -60,7 +73,10 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
   const ttl = opts?.defaultTtlMs ?? 15 * 60_000;
   const signingKey = opts?.signingKey ? Buffer.from(opts.signingKey) : null;
   const isJobFinished = opts?.isJobFinished;
-  const map = new Map<string, { repoId: string; jobId: string; expiresAt: number }>();
+  const map = new Map<
+    string,
+    { repoId: string; jobId: string; expiresAt: number; hidden: boolean }
+  >();
   const revoked = new Map<string, number>();
 
   const pruneRevoked = (ts: number) => {
@@ -107,6 +123,7 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
   return {
     issue(p) {
       const expiresAt = now() + (p.ttlMs ?? ttl);
+      const isHidden = p.hidden ?? isHiddenMirrorRepoId(p.repoId);
       if (signingKey) {
         const payload: GitTokenV2Payload = {
           j: p.jobId,
@@ -114,17 +131,19 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
           r: p.repoId,
           e: expiresAt,
           n: randomBytes(8).toString("base64url"),
+          ...(isHidden ? { h: 1 } : {}),
         };
         const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
         const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
         return `${TOKEN_V2_PREFIX}${payloadB64}.${sigB64}`;
       }
       const token = `thm_git_${randomBytes(24).toString("base64url")}`;
-      map.set(hashTok(token), { repoId: p.repoId, jobId: p.jobId, expiresAt });
+      map.set(hashTok(token), { repoId: p.repoId, jobId: p.jobId, expiresAt, hidden: isHidden });
       return token;
     },
     validate(token, repoId) {
       const ts = now();
+      const targetHidden = isHiddenMirrorRepoId(repoId);
       if (token.startsWith(TOKEN_V2_PREFIX)) {
         const key = hashTok(token);
         const revExp = revoked.get(key);
@@ -135,6 +154,7 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
         const payload = parseV2(token);
         if (!payload) return false;
         if (payload.e <= ts || payload.r !== repoId) return false;
+        if (Boolean(payload.h === 1) !== targetHidden) return false;
         if (isJobFinished?.(payload.j)) return false;
         return true;
       }
@@ -146,6 +166,7 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
         return false;
       }
       if (entry.repoId !== repoId) return false;
+      if (entry.hidden !== targetHidden) return false;
       if (isJobFinished?.(entry.jobId)) {
         map.delete(key);
         return false;

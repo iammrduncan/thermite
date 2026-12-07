@@ -14,6 +14,7 @@ import {
   handleSseStatusChange,
   type LiveMessage,
   type PersistedEventListItem,
+  RUN_REFRESH_EVENT_KINDS,
   reduceLiveBatch,
   reduceLiveMessage,
   seedPersistedEvents,
@@ -22,6 +23,7 @@ import {
   selectEventRows,
   selectLanes,
   selectTurnsForLane,
+  shouldTriggerRunRefresh,
   type ThreadToolCall,
 } from "../src/app/agentThreadReducer.ts";
 
@@ -49,11 +51,10 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.deepEqual(selectTurnsForLane(s, "lane-1"), []);
   });
 
-  it("isolates concurrent sessions (lane-1, lane-2, lane-10, planner, advisor) with zero interleaving", () => {
+  it("isolates concurrent sessions (lane-1, lane-2, lane-10, advisor) with zero interleaving and folds legacy planner/strategist cleanly", () => {
     const s = reduceLiveBatch(
       createInitialThreadState(),
       [
-        msg({ type: "text_delta", delta: "Plan: ", sessionId: "sp", role: "planner" }, 1000),
         msg(
           {
             type: "text_delta",
@@ -113,7 +114,6 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
           },
           1050,
         ),
-        msg({ type: "text_delta", delta: "split work.", sessionId: "sp", role: "planner" }, 1060),
         msg(
           {
             type: "turn_end",
@@ -141,11 +141,11 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     );
 
     assert.equal(s.activeTurnBySession.s1, undefined);
-    assert.ok(s.activeTurnBySession.s2 && s.activeTurnBySession.sp && s.activeTurnBySession.sa);
+    assert.ok(s.activeTurnBySession.s2 && s.activeTurnBySession.sa);
     const lanes = selectLanes(s);
     assert.deepEqual(
       lanes.map((l) => l.id),
-      ["planner", "lane-1", "lane-2", "lane-10", "advisor"],
+      ["lane-1", "lane-2", "lane-10", "advisor"],
     );
     assert.equal(lanes.find((l) => l.id === "lane-1")?.streaming, false);
     assert.equal(lanes.find((l) => l.id === "lane-2")?.streaming, true);
@@ -155,7 +155,6 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.equal(selectTurnsForLane(s, "lane-1")[0]?.status, "done");
     assert.equal(selectTurnsForLane(s, "lane-2")[0]?.text, "Lane 2 step B continues!");
     assert.equal(selectTurnsForLane(s, "lane-2")[0]?.status, "streaming");
-    assert.equal(selectTurnsForLane(s, "planner")[0]?.text, "Plan: split work.");
     const advStep = selectTurnsForLane(s, "advisor")[0]?.steps[0];
     assert.equal(advStep?.type === "reasoning" ? advStep.text : "", "Auditing diff...");
     assert.deepEqual(selectTurnsForLane(s, "all"), []);
@@ -694,7 +693,14 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.deepEqual([s.turns.length, s.events.length], [tCount, eCount]);
     assert.deepEqual(
       selectLanes(s).map((l) => l.id),
-      ["planner", "lane-1", "advisor"],
+      ["lane-1", "advisor"],
+    );
+    // Historical planner.epoch_completed replays gracefully in Events without spawning a dead planner lane
+    assert.ok(
+      s.events.some(
+        (e) =>
+          e.kind === "planner.epoch_completed" && e.category === "control" && e.laneKey === "*",
+      ),
     );
     const l1 = selectTurnsForLane(s, "lane-1");
     assert.ok(l1.some((t) => t.source === "domain" && t.text.includes("SIMD matmul")));
@@ -1726,5 +1732,185 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       false,
       "hyp-1 round milestone must not leak into hyp-2",
     );
+  });
+
+  it("handles all 11 P1 domain events (ideas, frontier, directives, teacher) in refresh set & persisted replay without shattering turns", () => {
+    const p1Kinds = [
+      "idea.enqueued",
+      "idea.updated",
+      "idea.claimed",
+      "idea.renewed",
+      "idea.released",
+      "idea.completed",
+      "idea.dismissed",
+      "run.frontier_updated",
+      "run.directive_added",
+      "teacher.triggered",
+      "teacher.timed_out",
+    ] as const;
+
+    for (const kind of p1Kinds) {
+      assert.equal(
+        RUN_REFRESH_EVENT_KINDS.has(kind),
+        true,
+        `RUN_REFRESH_EVENT_KINDS missing ${kind}`,
+      );
+      assert.equal(
+        shouldTriggerRunRefresh({ kind, subject: `runs.r1.live.control` }),
+        true,
+        `shouldTriggerRunRefresh false for ${kind}`,
+      );
+      assert.equal(
+        shouldTriggerRunRefresh({ kind, subject: `domain.${kind}` }),
+        false,
+        `persisted domain.${kind} should not trigger live refresh`,
+      );
+    }
+
+    // Start an active streaming worker turn so we prove P1 control/queue events never shatter it
+    let s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "text_delta",
+            delta: "Working on kernel...",
+            sessionId: "w1",
+            role: "worker",
+            laneId: "lane-1",
+          },
+          1000,
+        ),
+      ],
+      1000,
+    );
+
+    const p1Events: PersistedEventListItem[] = [
+      {
+        seq: 101,
+        at: 1100,
+        type: "idea.enqueued",
+        runId: "r1",
+        payload: {
+          ideaId: "idea_1",
+          title: "Fuse Softmax epilogue",
+          priority: "urgent",
+          provenance: { producer: "teacher" },
+        },
+      },
+      {
+        seq: 102,
+        at: 1120,
+        type: "idea.updated",
+        runId: "r1",
+        payload: { ideaId: "idea_1", priority: "high", title: "Fuse Softmax epilogue" },
+      },
+      {
+        seq: 103,
+        at: 1140,
+        type: "idea.claimed",
+        runId: "r1",
+        payload: { ideaId: "idea_1", laneId: "lane-1" },
+      },
+      {
+        seq: 104,
+        at: 1160,
+        type: "idea.renewed",
+        runId: "r1",
+        payload: { ideaId: "idea_1", laneId: "lane-1", claimToken: 1 },
+      },
+      {
+        seq: 105,
+        at: 1180,
+        type: "idea.released",
+        runId: "r1",
+        payload: { ideaId: "idea_1", reason: "worker preempted" },
+      },
+      {
+        seq: 106,
+        at: 1200,
+        type: "idea.completed",
+        runId: "r1",
+        payload: { ideaId: "idea_1", attemptId: "att_9", outcome: "pass" },
+      },
+      {
+        seq: 107,
+        at: 1220,
+        type: "idea.dismissed",
+        runId: "r1",
+        payload: { ideaId: "idea_2", reason: "duplicate approach" },
+      },
+      {
+        seq: 108,
+        at: 1240,
+        type: "run.frontier_updated",
+        runId: "r1",
+        payload: { attemptId: "att_9", reason: "manual pin" },
+      },
+      {
+        seq: 109,
+        at: 1260,
+        type: "run.directive_added",
+        runId: "r1",
+        payload: {
+          directive: {
+            id: "dir_9",
+            kind: "focus",
+            instruction: "Keep smem <= 48 KiB",
+            scope: "run",
+          },
+        },
+      },
+      {
+        seq: 110,
+        at: 1280,
+        type: "teacher.triggered",
+        runId: "r1",
+        payload: { token: "tch_1", reason: "goal_stalled", targetId: "att_9" },
+      },
+      {
+        seq: 111,
+        at: 1300,
+        type: "teacher.timed_out",
+        runId: "r1",
+        payload: { token: "tch_1", reason: "deadline exceeded" },
+      },
+    ];
+
+    s = seedPersistedEvents(s, p1Events, 1300);
+    // Re-seeding identical events is idempotent
+    const countAfterFirst = s.events.length;
+    s = seedPersistedEvents(s, p1Events, 1300);
+    assert.equal(s.events.length, countAfterFirst);
+
+    for (const kind of p1Kinds) {
+      assert.ok(
+        s.events.some((e) => e.kind === kind),
+        `expected seeded EventRow for ${kind}`,
+      );
+    }
+
+    // Active worker turn remains intact (never shattered by P1 events)
+    const lane1Turns = selectTurnsForLane(s, "lane-1");
+    assert.equal(lane1Turns.length, 1);
+    assert.equal(lane1Turns[0]?.text, "Working on kernel...");
+    assert.equal(lane1Turns[0]?.status, "streaming");
+
+    // Historical strategist live messages fold into advisor lane, and planner folds into control (never creating a dead planner lane)
+    const legacy = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          { type: "text_delta", delta: "Legacy advice", sessionId: "leg1", role: "strategist" },
+          2000,
+        ),
+        msg({ type: "text_delta", delta: "Legacy plan", sessionId: "leg2", role: "planner" }, 2010),
+      ],
+      2000,
+    );
+    const legacyLaneIds = selectLanes(legacy).map((l) => l.id);
+    assert.equal(legacyLaneIds.includes("planner"), false);
+    assert.equal(legacyLaneIds.includes("strategist"), false);
+    assert.equal(legacyLaneIds.includes("advisor"), true);
   });
 });

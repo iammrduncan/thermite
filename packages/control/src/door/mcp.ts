@@ -1,6 +1,40 @@
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { isThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
+import { stripLegacyRunModelConfigPatch } from "@thermite/core/machine";
+
+export function stripLegacyActionInput(actionName: string, raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const inp = raw as Record<string, unknown>;
+  if (
+    (actionName === "runs.start" || actionName === "runs.confirm_bootstrap") &&
+    inp.models &&
+    typeof inp.models === "object"
+  ) {
+    return {
+      ...inp,
+      models: stripLegacyRunModelConfigPatch(inp.models as Record<string, unknown>),
+    };
+  }
+  if (
+    (actionName === "runs.update_config" || actionName === "runs.update_campaign") &&
+    inp.patch &&
+    typeof inp.patch === "object" &&
+    !Array.isArray(inp.patch)
+  ) {
+    const patchObj = inp.patch as Record<string, unknown>;
+    if (patchObj.models && typeof patchObj.models === "object") {
+      return {
+        ...inp,
+        patch: {
+          ...patchObj,
+          models: stripLegacyRunModelConfigPatch(patchObj.models as Record<string, unknown>),
+        },
+      };
+    }
+  }
+  return raw;
+}
 
 export type McpHttpResult = Readonly<{ status: number; body: Record<string, unknown> | null }>;
 type Exec = Api.DoorExecutor;
@@ -46,7 +80,7 @@ export async function handleMcpRpc(body: unknown, door: Exec, auth: Auth, opts?:
   const act = door.listActions().find((d) => Api.mcpToolName(d) === name || d.name === name);
   if (!act) return rpcError(id, -32601, `Unknown tool "${name}".`);
   try {
-    const res = await door.execute(act.name, args ?? {}, auth);
+    const res = await door.execute(act.name, stripLegacyActionInput(act.name, args ?? {}), auth);
     return ok(id, { content: [{ type: "text", text: JSON.stringify(res) }] });
   } catch (err) {
     return isThermiteError(err)

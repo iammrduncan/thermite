@@ -60,10 +60,12 @@ const MachSt = e(["online", "draining", "offline", "retired"]);
 const Res = e(["approve", "decline", "override", "resume", "dismiss"]);
 const Prin = e(["owner_session", "delegated_agent", "operator_token", "ci_token"]);
 const Prof = e(["viewer", "operator", "autonomous_delegate", "owner"]);
-const KbKind = e(["campaign", "shared"]);
+const KbKind = e(["campaign", "shared", "private"]);
 const NeedSt = e(["open", "resolved"]);
-const ItemKind = e([
+const ItemKindBase = e([
   "note",
+  "lesson",
+  "plan",
   "finding",
   "decision",
   "experiment",
@@ -72,7 +74,8 @@ const ItemKind = e([
   "doc",
   "source",
   "transcript",
-]).default("note");
+]);
+const ItemKind = ItemKindBase.default("note");
 const aBase = { attemptId: s, runId: s };
 const wall = { wallPlugin: id, wallVersion: id };
 const pNum = z.number().positive().optional();
@@ -82,10 +85,9 @@ const isMid = (v: string) =>
   utf8.encode(v).length <= 1024 && [...v].every((c) => c.charCodeAt(0) >= 32 && c !== "\x7f");
 const mIdStr = s.trim().min(1).max(1024).refine(isMid, "Invalid modelId");
 const pIdStr = s.trim().min(1).max(128);
-const rolesOf = <V extends z.ZodType>(v: V) =>
-  o({ worker: v, planner: v, advisor: v, research: v }).strict();
+const rolesOf = <V extends z.ZodType>(v: V) => o({ worker: v, advisor: v, research: v }).strict();
 export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh"]);
-export const ModelRoleSchema = e(["worker", "planner", "advisor", "research"]);
+export const ModelRoleSchema = e(["worker", "advisor", "research"]);
 export const ModelApplyModeSchema = e(["next_attempt", "apply_now"]);
 const [efO, pO, mO] = [ReasoningEffortSchema.optional(), pIdStr.optional(), mIdStr.optional()];
 const efN = ReasoningEffortSchema.nullable().optional();
@@ -101,7 +103,6 @@ export const AdvisorModelsConfigSchema = o({
   combiner: mOpt,
   combinerEnabled: ob,
   auditor: mOpt,
-  strategist: mOpt,
   reviewer: mOpt,
 }).strict();
 export const AdvisorModelsConfigPatchSchema = o({
@@ -109,7 +110,6 @@ export const AdvisorModelsConfigPatchSchema = o({
   combiner: mPOpt,
   combinerEnabled: b.nullable().optional(),
   auditor: mPOpt,
-  strategist: mPOpt,
   reviewer: mPOpt,
 }).strict();
 export const RunModelConfigSchema = o({
@@ -424,6 +424,127 @@ const rtPrepToS = z.number().int().min(10_000).max(1_800_000);
 const rtHostAllowS = arr(rtEnvKeyS).max(16);
 const rtGuidanceS = s.max(MAX_RUNTIME_GUIDANCE_CHARS);
 
+const BLOCKED_CACHE_MOUNT_ROOTS = new Set([
+  "workspace",
+  "judge-hidden",
+  "etc",
+  "proc",
+  "sys",
+  "dev",
+  "run",
+  "var/run",
+  "bin",
+  "sbin",
+  "usr",
+  "lib",
+  "lib64",
+]);
+
+export function isValidBuildCacheMountPath(v: string): boolean {
+  if (!v || v.length > 256 || !v.startsWith("/") || v.includes("\\") || v.includes(":")) {
+    return false;
+  }
+  if (hasCtrl(v) || /\s/.test(v) || v.includes("//")) return false;
+  const trimmed = v.replace(/\/+$/, "");
+  if (!trimmed || trimmed === "/") return false;
+  const segs = trimmed.slice(1).split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === "..")) return false;
+  const first = (segs[0] ?? "").toLowerCase();
+  const firstTwo = segs.length >= 2 ? `${first}/${(segs[1] ?? "").toLowerCase()}` : first;
+  return !BLOCKED_CACHE_MOUNT_ROOTS.has(first) && !BLOCKED_CACHE_MOUNT_ROOTS.has(firstTwo);
+}
+
+const BLOCKED_HIDDEN_MOUNT_ROOTS = new Set([
+  "workspace",
+  "etc",
+  "proc",
+  "sys",
+  "dev",
+  "run",
+  "bin",
+  "sbin",
+  "usr",
+  "lib",
+  "lib64",
+]);
+
+export function isValidHiddenMountAt(v: string): boolean {
+  if (!v || v.length > 256 || !v.startsWith("/") || v.includes("\\") || v.includes(":")) {
+    return false;
+  }
+  if (hasCtrl(v) || /\s/.test(v) || v.includes("//")) return false;
+  const trimmed = v.replace(/\/+$/, "");
+  if (!trimmed || trimmed === "/") return false;
+  const segs = trimmed.slice(1).split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === "..")) return false;
+  const first = (segs[0] ?? "").toLowerCase();
+  return !BLOCKED_HIDDEN_MOUNT_ROOTS.has(first);
+}
+
+export const CampaignBuildCacheSchema = o({
+  enabled: ob,
+  paths: arr(
+    s.refine(
+      isValidBuildCacheMountPath,
+      "Build cache path must be an absolute path outside /workspace, /judge-hidden, and system directories.",
+    ),
+  )
+    .max(16)
+    .optional(),
+  env: rtEnvS.optional(),
+  maxGb: z.number().positive().max(1024).optional(),
+}).strict();
+
+export const CampaignBuildCacheInputSchema = o({
+  enabled: ob,
+  paths: arr(
+    s.refine(
+      isValidBuildCacheMountPath,
+      "Build cache path must be an absolute path outside /workspace, /judge-hidden, and system directories.",
+    ),
+  )
+    .max(16)
+    .optional(),
+  env: rtEnvS.optional(),
+  maxGb: z.number().positive().max(1024).optional(),
+  max_gb: z.number().positive().max(1024).optional(),
+})
+  .strict()
+  .superRefine((v, ctx) => {
+    if (v.maxGb !== undefined && v.max_gb !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["max_gb"],
+        message: 'Provide either "maxGb" or "max_gb", not both.',
+      });
+    }
+  });
+
+export const JudgeHiddenRepoSchema = o({
+  url: id.max(2048),
+  ref: opt,
+  credentialId: opt,
+  mountAt: s
+    .trim()
+    .min(1)
+    .max(256)
+    .refine(
+      isValidHiddenMountAt,
+      "judge.hidden.repo.mountAt must be an absolute path outside /workspace and system directories.",
+    )
+    .optional(),
+}).strict();
+
+export const JudgeHiddenSchema = o({
+  repo: JudgeHiddenRepoSchema.optional(),
+  mounts: rtMountsS.optional(),
+  hiddenFeedback: e(["binary", "category"]).optional(),
+}).strict();
+
+export const JudgeConfigSchema = o({
+  hidden: JudgeHiddenSchema.optional(),
+}).strict();
+
 type RuntimeLike = Readonly<{
   image?: string;
   dockerfile?: string;
@@ -444,6 +565,8 @@ type RuntimeLike = Readonly<{
   prepare_timeout_ms?: number;
   hostEnvAllowlist?: readonly string[];
   host_env_allowlist?: readonly string[];
+  buildCache?: unknown;
+  build_cache?: unknown;
 }>;
 
 function refineRuntimeSpec(v: RuntimeLike, ctx: z.RefinementCtx) {
@@ -455,6 +578,7 @@ function refineRuntimeSpec(v: RuntimeLike, ctx: z.RefinementCtx) {
     ["maxProcs", "max_procs"],
     ["prepareTimeoutMs", "prepare_timeout_ms"],
     ["hostEnvAllowlist", "host_env_allowlist"],
+    ["buildCache", "build_cache"],
   ];
   for (const [camel, snake] of pairs) {
     if (v[camel] !== undefined && v[snake] !== undefined) {
@@ -506,6 +630,7 @@ export const CampaignRuntimeSchema = o({
   mounts: rtMountsS.optional(),
   env: rtEnvS.optional(),
   hostEnvAllowlist: rtHostAllowS.optional(),
+  buildCache: CampaignBuildCacheSchema.optional(),
 })
   .strict()
   .superRefine(refineRuntimeSpec);
@@ -532,6 +657,8 @@ export const CampaignRuntimeInputSchema = o({
   env: rtEnvS.optional(),
   hostEnvAllowlist: rtHostAllowS.optional(),
   host_env_allowlist: rtHostAllowS.optional(),
+  buildCache: CampaignBuildCacheInputSchema.optional(),
+  build_cache: CampaignBuildCacheInputSchema.optional(),
 })
   .strict()
   .superRefine(refineRuntimeSpec);
@@ -546,6 +673,7 @@ const RUNTIME_ALIAS_MAP: readonly (readonly [string, string])[] = [
   ["maxProcs", "max_procs"],
   ["prepareTimeoutMs", "prepare_timeout_ms"],
   ["hostEnvAllowlist", "host_env_allowlist"],
+  ["buildCache", "build_cache"],
 ];
 
 export function normalizeCampaignRuntime(raw: unknown): unknown {
@@ -554,6 +682,12 @@ export function normalizeCampaignRuntime(raw: unknown): unknown {
   for (const [camel, snake] of RUNTIME_ALIAS_MAP) {
     if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
     delete out[snake];
+  }
+  if (out.buildCache && typeof out.buildCache === "object" && !Array.isArray(out.buildCache)) {
+    const bc: Record<string, unknown> = { ...(out.buildCache as Record<string, unknown>) };
+    if (bc.maxGb === undefined && bc.max_gb !== undefined) bc.maxGb = bc.max_gb;
+    delete bc.max_gb;
+    out.buildCache = bc;
   }
   return out;
 }
@@ -575,7 +709,7 @@ export const MachineDeviceProbeSchema = o({
 export const RuntimeImagePolicyModeSchema = e(["any", "allowlist"]);
 export const ArtifactStorageTargetSchema = e(["container_volume", "runner_host"]);
 export const MachineArtifactSourceSchema = e(["static", "local", "cached"]);
-export const RuntimeCachePruneScopeSchema = e(["images", "artifacts", "all"]);
+export const RuntimeCachePruneScopeSchema = e(["images", "artifacts", "build_cache", "all"]);
 export const MachineRuntimeCapabilitiesSchema = o({
   containerEngine: e(["podman", "docker", "none"]).optional(),
   cdiReady: ob,
@@ -680,6 +814,7 @@ export const RuntimeReadinessSummarySchema = o({
   issues: oss,
 });
 
+export const GoalKindSchema = e(["deterministic", "llm", "hybrid"]);
 const BootstrapGoalSpecS = o({
   id,
   run: id,
@@ -687,6 +822,11 @@ const BootstrapGoalSpecS = o({
   op: GuardOpS.optional(),
   value: z.number().finite().optional(),
   review: ob,
+  watchPaths: arr(id).max(64).readonly().optional(),
+  kind: GoalKindSchema.optional(),
+  rubric: s.max(8_000).optional(),
+  judgeId: opt,
+  hidden: ob,
 });
 const BootstrapStatusS = e(["running", "proposed", "confirmed", "failed"]);
 const BootstrapProposalS = o({
@@ -805,6 +945,8 @@ const gRev = {
 export const GoalProgressSchema = o({
   id: s,
   status: GoalProgressStatusSchema,
+  kind: GoalKindSchema.optional(),
+  hidden: ob,
   ...gShared,
   ...gRev,
 });
@@ -980,6 +1122,7 @@ const KbCol = o({
   kind: KbKind,
   campaignId: opt,
   description: opt,
+  autoGrantNewCampaigns: ob,
   itemCount: uInt,
   updatedAt: opt,
 });
@@ -990,6 +1133,9 @@ const KbHit = o({
   snippet: s,
   score: z.number(),
   kind: s,
+  path: opt,
+  virtual: ob,
+  collectionKind: KbKind.optional(),
   runId: s.nullable().optional(),
   slot: opt,
   outcome: s.nullable().optional(),
@@ -999,6 +1145,7 @@ const KbVersion = o({
   version: z.number().int().positive(),
   title: s,
   body: s,
+  path: opt,
   by: s,
   at: s,
   meta: rec.optional(),
@@ -1009,7 +1156,12 @@ const KbItemDetail = o({
   runId: s.nullable().optional(),
   slot: s,
   kind: s,
+  path: opt,
   ref: opt,
+  mime: opt,
+  filename: opt,
+  rawSha256: opt,
+  virtual: ob,
   version: z.number().int().positive(),
   title: s,
   content: s,
@@ -1019,13 +1171,25 @@ const KbItemDetail = o({
   updatedAt: s,
   versions: arr(KbVersion).optional(),
 });
+const KbTreeEntrySchema = o({
+  path: s,
+  name: s,
+  type: e(["folder", "file"]),
+  itemId: opt,
+  kind: opt,
+  title: opt,
+  virtual: ob,
+  childCount: uInt,
+  updatedAt: opt,
+  sizeBytes: uInt,
+});
 const KbGrant = o({
   granteeCollection: s,
   targetCollection: s,
   grantedBy: s,
   grantedAt: s,
 });
-const Scope = o({ campaignIds: oss, runIds: oss });
+const Scope = o({ campaignIds: oss, runIds: oss, collectionIds: oss });
 const oScope = Scope.optional();
 const gBase = { id: s, label: s, principalKind: Prin, capabilities: ss };
 const Grant = o({ ...gBase, scope: oScope, grantedBy: s, expiresAt: opt, revoked: ob });
@@ -1102,6 +1266,15 @@ const rO = Run.extend({
   runtime: CampaignRuntimeSchema.optional(),
   modeRequirements: ModeRuntimeRequirementsSchema.optional(),
   activeCampaignRevision: uInt,
+  teacherIntervalMs: uInt,
+  teacherLastStartedAt: uInt,
+  teacherRun: o({
+    token: s,
+    startedAt: nnInt,
+    leaseUntil: nnInt,
+    reason: s,
+  }).optional(),
+  queuedIdeasCount: uInt,
 });
 const stI = o({
   campaignId: id,
@@ -1217,6 +1390,16 @@ export const CampaignManifestPatchSchema = o({
     .strict()
     .optional(),
   goals: arr(BootstrapGoalSpecS).max(64).nullable().optional(),
+  goalValidation: e(["affected", "all"]).nullable().optional(),
+  globalTriggerPaths: arr(id).max(64).nullable().optional(),
+  judge: JudgeConfigSchema.nullable().optional(),
+  teacherIntervalMs: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(7 * 86_400_000)
+    .nullable()
+    .optional(),
   reviewPanel: b.nullable().optional(),
   guards: arr(GuardMetricS).max(64).nullable().optional(),
   secondaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
@@ -1429,17 +1612,83 @@ const kcO = o({ collections: arr(KbCol) });
 const knI = KbCol.omit({ collectionId: true, itemCount: true, updatedAt: true }).extend({
   name: id,
 });
+const kcuI = o({
+  collectionId: id,
+  name: s.trim().min(1).max(200).optional(),
+  description: s.max(2_000).nullable().optional(),
+  autoGrantNewCampaigns: ob,
+});
+const ktI = o({
+  collectionId: id,
+  runId: opt,
+  prefix: opt,
+  depth: z.number().int().min(1).max(16).optional(),
+});
+const ktO = o({
+  collectionId: s,
+  prefix: s,
+  entries: arr(KbTreeEntrySchema),
+});
 const kbMeta = { collectionIds: oss, campaignId: opt, runId: opt };
 const ksI = o({
   query: s.default(""),
   ...kbMeta,
+  collectionKind: KbKind.optional(),
+  includeGranted: ob,
+  pathPrefix: opt,
+  includeAttemptLog: ob,
   include_transcripts: b.default(false),
   limit: kbLim,
 });
 const ksO = o({ hits: arr(KbHit) });
-const itemMeta = { kind: ItemKind, campaignId: opt, tags: oss };
+const itemMeta = {
+  kind: ItemKind,
+  campaignId: opt,
+  runId: opt,
+  path: s.max(512).optional(),
+  ref: opt,
+  mime: opt,
+  expectedVersion: pInt,
+  tags: oss,
+};
 const kiI = o({ collectionId: id, title: id, content: s, ...itemMeta });
-const kiO = o({ itemId: s, versionId: s, collectionId: s });
+const kiO = o({ itemId: s, versionId: s, collectionId: s, path: opt, version: pInt });
+const kiuI = o({
+  itemId: id,
+  title: s.trim().min(1).max(400).optional(),
+  content: s.optional(),
+  path: s.max(512).nullable().optional(),
+  kind: ItemKindBase.optional(),
+  tags: oss,
+  expectedVersion: pInt,
+});
+const kiuO = o({ item: KbItemDetail });
+const kidI = o({ itemId: id });
+const kidO = o({ itemId: s, collectionId: s, deleted: lit(true) });
+export const MAX_KB_UPLOAD_BODY_BYTES = 14 * 1024 * 1024;
+const kupI = o({
+  collectionId: id,
+  filename: s.trim().min(1).max(256),
+  mime: s.trim().min(1).max(128).optional(),
+  contentBase64: id,
+  path: s.max(512).optional(),
+  title: s.trim().min(1).max(400).optional(),
+  kind: ItemKindBase.optional(),
+  tags: oss,
+  runId: opt,
+});
+const kupO = o({
+  itemId: s,
+  versionId: s,
+  collectionId: s,
+  path: s,
+  filename: s,
+  mime: s,
+  rawSha256: s,
+  sizeBytes: nnInt,
+  extractedChars: nnInt,
+  pages: uInt,
+});
 const kgI = o({ itemId: id });
 const kgO = o({ item: KbItemDetail });
 const kglI = o({ granteeCollection: opt, targetCollection: opt });
@@ -1448,6 +1697,156 @@ const kgcI = o({ granteeCollection: id, targetCollection: id });
 const kgcO = o({ grant: KbGrant });
 const kgrI = o({ granteeCollection: id, targetCollection: id });
 const kgrO = o({ granteeCollection: s, targetCollection: s, revoked: lit(true) });
+
+export const IdeaPrioritySchema = e(["urgent", "high", "normal", "low"]);
+export const IdeaStatusSchema = e([
+  "queued",
+  "claimed",
+  "completed",
+  "dismissed",
+  "superseded",
+  "stalled",
+]);
+export const IdeaProducerKindSchema = e([
+  "owner",
+  "worker",
+  "teacher",
+  "reviewer",
+  "auditor",
+  "mcp",
+  "thermy",
+  "system",
+]);
+export const IdeaResearchStanceSchema = e(["support", "refute", "explore", "verify"]);
+export const IdeaPayloadSchema = z.discriminatedUnion("mode", [
+  o({
+    mode: lit("goal"),
+    targetGoalIds: arr(id).max(64).optional(),
+    baseAttemptId: id.optional(),
+    filesHint: arr(id).max(64).optional(),
+    strategyTag: opt,
+  }),
+  o({
+    mode: lit("hill_climb"),
+    hypothesis: s.max(2_000).optional(),
+    expectedDirection: MetricDir.optional(),
+    baseAttemptId: id.optional(),
+    filesHint: arr(id).max(64).optional(),
+  }),
+  o({
+    mode: lit("research"),
+    questionId: opt,
+    hypothesisId: opt,
+    researchPath: s.max(2_000).optional(),
+    seedUrls: arr(id).max(32).optional(),
+    stance: IdeaResearchStanceSchema.optional(),
+  }),
+]);
+export const IdeaProvenanceSchema = o({
+  producerKind: IdeaProducerKindSchema,
+  producerId: s,
+  actor: o({ principalId: s, principalKind: s, grantId: opt }).optional(),
+  sourceAttemptId: opt,
+  parentIdeaId: opt,
+  novel: ob,
+});
+export const IdeaItemSchema = o({
+  ideaId: s,
+  runId: s,
+  title: s,
+  body: opt,
+  priority: IdeaPrioritySchema,
+  score: z.number().min(0).max(1000).optional(),
+  status: IdeaStatusSchema,
+  laneId: opt,
+  payload: IdeaPayloadSchema,
+  provenance: IdeaProvenanceSchema,
+  dedupeKey: s,
+  endorsements: nnInt,
+  endorsedBy: ss,
+  enqueuedAt: nnInt,
+  updatedAt: nnInt,
+  claimedByLaneId: opt,
+  claimToken: uInt,
+  claimedAt: uInt,
+  leaseUntil: uInt,
+  releaseRetries: nnInt,
+  lastReleaseReason: opt,
+  completedAttemptId: opt,
+  completedAt: uInt,
+  completedOutcome: opt,
+  dismissedReason: opt,
+  supersededByIdeaId: opt,
+  dismissedAt: uInt,
+});
+const sfI = o({
+  runId: id,
+  attemptId: id.nullable(),
+  laneId: id.optional(),
+  reason: s.trim().max(500).optional(),
+});
+const sfO = o({
+  runId: s,
+  pinnedBaseAttemptId: s.nullable(),
+  frontierAttemptId: s.nullable(),
+  frontierGeneration: nnInt,
+  laneId: opt,
+});
+const ilI = o({
+  runId: id,
+  status: IdeaStatusSchema.optional(),
+  priority: IdeaPrioritySchema.optional(),
+  producerKind: IdeaProducerKindSchema.optional(),
+  targetGoalId: id.optional(),
+  laneId: id.optional(),
+  limit: lim,
+  order: e(["priority", "newest", "oldest"]).optional(),
+});
+const ilO = o({ runId: s, ideas: arr(IdeaItemSchema), total: nnInt });
+const ieI = o({
+  runId: id,
+  ideaId: id.optional(),
+  title: s.trim().min(1).max(200),
+  body: s.max(8_000).optional(),
+  priority: IdeaPrioritySchema.default("normal"),
+  score: z.number().min(0).max(1000).optional(),
+  laneId: id.optional(),
+  payload: IdeaPayloadSchema.optional(),
+  targetGoalIds: arr(id).max(64).optional(),
+  baseAttemptId: id.optional(),
+  filesHint: arr(id).max(64).optional(),
+  strategyTag: opt,
+  hypothesis: s.max(2_000).optional(),
+  expectedDirection: MetricDir.optional(),
+  questionId: opt,
+  hypothesisId: opt,
+  researchPath: s.max(2_000).optional(),
+  seedUrls: arr(id).max(32).optional(),
+  stance: IdeaResearchStanceSchema.optional(),
+  producerKind: IdeaProducerKindSchema.optional(),
+  novel: ob,
+});
+const ieO = o({ idea: IdeaItemSchema, deduplicated: b });
+const iuI = o({
+  runId: id,
+  ideaId: id,
+  title: s.trim().min(1).max(200).optional(),
+  body: s.max(8_000).nullable().optional(),
+  priority: IdeaPrioritySchema.optional(),
+  score: z.number().min(0).max(1000).nullable().optional(),
+  laneId: id.nullable().optional(),
+  targetGoalIds: arr(id).max(64).optional(),
+  filesHint: arr(id).max(64).optional(),
+  payload: IdeaPayloadSchema.optional(),
+});
+const iuO = o({ idea: IdeaItemSchema });
+const idI = o({
+  runId: id,
+  ideaId: id,
+  reason: s.trim().min(1).max(500).default("dismissed"),
+  supersededByIdeaId: id.optional(),
+});
+const idO = o({ idea: IdeaItemSchema });
 const setI = o({ section: opt });
 const upI = o({
   patch: z.looseObject({
@@ -1737,7 +2136,7 @@ const smO = o({ name: s, yaml: s });
 
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
-type HttpExtra = Partial<Pick<ActionDef["http"], "status" | "cacheControl">>;
+type HttpExtra = Partial<Pick<ActionDef["http"], "status" | "cacheControl" | "maxBodyBytes">>;
 type Extra = Pick<
   ActionDef,
   "idempotent" | "mcp" | "cli" | "deferScopeToHandler" | "extractScope"
@@ -1751,11 +2150,18 @@ function autoScope(input: unknown): ActionScope {
     campaignId: c,
     runId: r,
     machineId: m,
-  } = input as { campaignId?: unknown; runId?: unknown; machineId?: unknown };
+    collectionId: col,
+  } = input as {
+    campaignId?: unknown;
+    runId?: unknown;
+    machineId?: unknown;
+    collectionId?: unknown;
+  };
   return {
     ...(typeof c === "string" && c ? { campaignId: c } : {}),
     ...(typeof r === "string" && r ? { runId: r } : {}),
     ...(typeof m === "string" && m ? { machineId: m } : {}),
+    ...(typeof col === "string" && col ? { collectionId: col } : {}),
   };
 }
 
@@ -1790,6 +2196,14 @@ const idem = mk({ idempotent: true });
 const idem202 = mk({ idempotent: true, http: { status: 202, cacheControl: "no-store" } });
 const acc202 = mk({ http: { status: 202, cacheControl: "no-store" } });
 const ds = mk({ idempotent: true, mcp: { destructive: true } });
+const kbRo = mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true });
+const kbAct = mk({ deferScopeToHandler: true });
+const kbIdem = mk({ idempotent: true, deferScopeToHandler: true });
+const kbDs = mk({ idempotent: true, mcp: { destructive: true }, deferScopeToHandler: true });
+const kbUpload = mk({
+  deferScopeToHandler: true,
+  http: { maxBodyBytes: MAX_KB_UPLOAD_BODY_BYTES },
+});
 const tok = mk({ cli: { path: "thermite machine token" } });
 const CP = "/campaigns/:campaignId" as const;
 const AP = "/runs/:runId/attempts/:attemptId" as const;
@@ -1888,6 +2302,36 @@ export const CORE_ACTIONS = [
     "POST /runs/:runId/directives|runs:write|Add or dismiss scoped steering directives on a run.",
     dmI,
     dmO,
+  ),
+  idem(
+    "runs.set_frontier",
+    "POST /runs/:runId/frontier|runs:write|Pin, advance, or revert the Goal working base without terminating the run.",
+    sfI,
+    sfO,
+  ),
+  ro(
+    "ideas.list",
+    "GET /runs/:runId/ideas|runs:read|List priority queue ideas for a run.",
+    ilI,
+    ilO,
+  ),
+  idem(
+    "ideas.enqueue",
+    "POST /runs/:runId/ideas|runs:write|Enqueue a prioritized work idea on a run.",
+    ieI,
+    ieO,
+  ),
+  idem(
+    "ideas.update",
+    "PATCH /runs/:runId/ideas/:ideaId|runs:write|Update priority, lane, or details of a queued idea.",
+    iuI,
+    iuO,
+  ),
+  idem(
+    "ideas.dismiss",
+    "POST /runs/:runId/ideas/:ideaId/dismiss|runs:write|Dismiss or supersede an idea on a run.",
+    idI,
+    idO,
   ),
   idem(
     "runs.confirm_bootstrap",
@@ -1995,14 +2439,44 @@ export const CORE_ACTIONS = [
     udO,
   ),
   ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),
-  ro("kb.collections_list", "GET /kb/collections|runs:read|List KB collections.", kcI, kcO),
-  act("kb.collection_create", "POST /kb/collections|runs:write|Create KB collection.", knI, KbCol),
-  ro("kb.search", "POST /kb/search|runs:read|Search knowledge collections.", ksI, ksO),
-  act("kb.item_write", `POST ${KP}/items|runs:write|Write knowledge item.`, kiI, kiO),
-  ro("kb.item_get", "GET /kb/items/:itemId|runs:read|Get knowledge item details.", kgI, kgO),
-  ro("kb.grants_list", "GET /kb/grants|runs:read|List knowledge collection grants.", kglI, kglO),
-  idem("kb.grant_create", "POST /kb/grants|runs:write|Grant collection read access.", kgcI, kgcO),
-  ds("kb.grant_revoke", "DELETE /kb/grants|runs:write|Revoke collection read access.", kgrI, kgrO),
+  kbRo("kb.collections_list", "GET /kb/collections|kb:read|List KB collections.", kcI, kcO),
+  kbAct("kb.collection_create", "POST /kb/collections|kb:write|Create KB collection.", knI, KbCol),
+  kbIdem(
+    "kb.collection_update",
+    `PATCH ${KP}|kb:write|Update KB collection metadata or auto-grant policy.`,
+    kcuI,
+    KbCol,
+  ),
+  kbRo(
+    "kb.tree",
+    "GET /kb/tree|kb:read|Browse hierarchical folders, documents, and virtual attempt-log entries in a KB collection.",
+    ktI,
+    ktO,
+  ),
+  kbRo("kb.search", "POST /kb/search|kb:read|Search knowledge collections.", ksI, ksO),
+  kbIdem("kb.item_write", `POST ${KP}/items|kb:write|Write knowledge item.`, kiI, kiO),
+  kbRo("kb.item_get", "GET /kb/items/:itemId|kb:read|Get knowledge item details.", kgI, kgO),
+  kbIdem(
+    "kb.item_update",
+    "PATCH /kb/items/:itemId|kb:write|Update or move a knowledge item and append a new version.",
+    kiuI,
+    kiuO,
+  ),
+  kbDs(
+    "kb.item_delete",
+    "DELETE /kb/items/:itemId|kb:write|Delete a knowledge item and reclaim orphaned blobs.",
+    kidI,
+    kidO,
+  ),
+  kbUpload(
+    "kb.item_upload",
+    `POST ${KP}/upload|kb:write|Upload a bounded binary or text document into a KB collection.`,
+    kupI,
+    kupO,
+  ),
+  kbRo("kb.grants_list", "GET /kb/grants|kb:read|List knowledge collection grants.", kglI, kglO),
+  kbIdem("kb.grant_create", "POST /kb/grants|kb:write|Grant collection read access.", kgcI, kgcO),
+  kbDs("kb.grant_revoke", "DELETE /kb/grants|kb:write|Revoke collection read access.", kgrI, kgrO),
   ro("settings.get", "GET /settings|settings:read|Read control settings.", setI, setO),
   idem("settings.update", "PATCH /settings|settings:write|Update control settings.", upI, setO),
   ro("providers.list", "GET /providers|settings:read|List connected model providers.", o({}), pvLO),

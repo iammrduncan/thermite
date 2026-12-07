@@ -891,7 +891,7 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     const dirId = added.directives[0]?.id ?? "";
     assert.ok(dirId.startsWith("dir_"));
     assert.equal(added.directives[0]?.kind, "avoid");
-    assert.equal(added.directives[0]?.sourceRole, "strategist");
+    assert.equal(added.directives[0]?.sourceRole, "owner");
 
     const runAfterAdd = await ownerClient.call("runs.get", { runId: run1.runId });
     assert.equal(runAfterAdd.directives?.length, 1);

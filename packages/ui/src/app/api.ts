@@ -1,11 +1,15 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
-import type {
-  CampaignRuntimeInput,
-  InputOf,
-  OutputOf,
-  RunArtifactSyncPreview,
-  ThemeMeta,
+import {
+  type CampaignRuntimeInput,
+  type GoalFrontierSummary,
+  type GoalProgress,
+  type GoalProgressStatus,
+  type InputOf,
+  MAX_KB_UPLOAD_BODY_BYTES,
+  type OutputOf,
+  type RunArtifactSyncPreview,
+  type ThemeMeta,
 } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 import type {
@@ -19,8 +23,9 @@ import type {
   ParsedGitRemote,
   ValidateGitRemoteResult,
 } from "@thermite/core/git";
-import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
-import type { PolicyGrant as CorePolicyGrant } from "@thermite/core/policy";
+import type { KbPathValidationResult } from "@thermite/core/kb";
+import type { DeviceInfo, NeedResolution, ResourceAllocation } from "@thermite/core/machine";
+import type { PolicyGrant as CorePolicyGrant, PolicyScope } from "@thermite/core/policy";
 import {
   buildLogHistogramBuckets,
   DEFAULT_LLM_PAYLOAD_BYTES,
@@ -64,6 +69,15 @@ export {
   parseGitRemoteUrl,
   validateSafeRepoUrl,
 } from "@thermite/core/git";
+export {
+  ATTEMPT_LOG_PREFIX,
+  isAttemptLogPath,
+  listAncestorPaths,
+  MAX_KB_PATH_LEN,
+  normalizeKbPath,
+  parentKbPath,
+  validateKbPath,
+} from "@thermite/core/kb";
 export type {
   AdvisorModelsConfig,
   AdvisorModelsConfigPatch,
@@ -79,8 +93,16 @@ export type {
   ComputePoolValidationInput,
   ComputePoolValidationResult,
   ComputeRunRef,
+  GoalKind,
   GuardMetric,
   GuardOp,
+  IdeaPayload,
+  IdeaPriority,
+  IdeaProducerKind,
+  IdeaProvenance,
+  IdeaResearchStance,
+  IdeaState,
+  IdeaStatus,
   JobStepKind,
   JobStepOutcome,
   JobStepResult,
@@ -96,6 +118,8 @@ export type {
   ModelSpec,
   ModeRuntimePolicy,
   ModeRuntimeRequirements,
+  NeedKind,
+  NeedResolution,
   PendingArtifactSyncState,
   ReasoningEffort,
   RunBootstrapState,
@@ -110,11 +134,18 @@ export type {
   RuntimePrepareArtifactStage,
   RuntimePrepareStage,
   RuntimePrepareStatus,
+  TeacherRunLease,
 } from "@thermite/core/machine";
 export {
+  DEFAULT_TEACHER_INTERVAL_MS,
+  DEFAULT_TEACHER_LEASE_MS,
   deviceMatchesPool,
   getAllocationForMachine,
   getMachineAllocations,
+  IDEA_PRIORITIES,
+  IDEA_PRIORITY_RANK,
+  IDEA_PRODUCER_KINDS,
+  IDEA_STATUSES,
   isGpuDevicePool,
   machineMatchesDevicePool,
   resolveAdvisorModelSpec,
@@ -124,6 +155,8 @@ export {
   resolveTeacherModelSpecs,
   validateComputePoolMatch,
 } from "@thermite/core/machine";
+export { MAX_KB_UPLOAD_BODY_BYTES };
+export const MAX_KB_UPLOAD_DECODED_BYTES = 10 * 1024 * 1024;
 export type {
   CampaignRuntimeInput,
   DeviceInfo,
@@ -134,7 +167,11 @@ export type {
   GitCredentialSummary,
   GitForge,
   GitTransport,
+  GoalFrontierSummary,
+  GoalProgress,
+  GoalProgressStatus,
   HistogramBucket,
+  KbPathValidationResult,
   LlmPayloadCaptureMode,
   LlmRequestSummary,
   LogEntry,
@@ -147,6 +184,7 @@ export type {
   ParsedExcludeSpec,
   ParsedGitRemote,
   ParsedLogQuery,
+  PolicyScope,
   ResourceAllocation,
   RunArtifactSyncPreview,
   ThemeMeta,
@@ -193,10 +231,48 @@ export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
 export type SetArtifactStorageInput = InputOf<"machines.set_artifact_storage">;
 export type SetArtifactStorageResult = OutputOf<"machines.set_artifact_storage">;
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
+export type KbCollectionKind = KbCollection["kind"];
+export type ListKbCollectionsInput = InputOf<"kb.collections_list">;
+export type ListKbCollectionsResult = OutputOf<"kb.collections_list">;
+export type CreateKbCollectionInput = InputOf<"kb.collection_create">;
+export type CreateKbCollectionResult = OutputOf<"kb.collection_create">;
+export type UpdateKbCollectionInput = InputOf<"kb.collection_update">;
+export type UpdateKbCollectionResult = OutputOf<"kb.collection_update">;
+export type KbTreeInput = InputOf<"kb.tree">;
+export type KbTreeResult = OutputOf<"kb.tree">;
+export type KbTreeEntry = OutputOf<"kb.tree">["entries"][number];
+export type SearchKbInput = InputOf<"kb.search">;
+export type SearchKbResult = OutputOf<"kb.search">;
 export type KbHit = OutputOf<"kb.search">["hits"][number];
+export type WriteKbItemInput = InputOf<"kb.item_write">;
+export type WriteKbItemResult = OutputOf<"kb.item_write">;
 export type KbItemDetail = OutputOf<"kb.item_get">["item"];
+export type UpdateKbItemInput = InputOf<"kb.item_update">;
+export type UpdateKbItemResult = OutputOf<"kb.item_update">;
+export type DeleteKbItemInput = InputOf<"kb.item_delete">;
+export type DeleteKbItemResult = OutputOf<"kb.item_delete">;
+export type UploadKbItemInput = InputOf<"kb.item_upload">;
+export type UploadKbItemResult = OutputOf<"kb.item_upload">;
 export type KbGrant = OutputOf<"kb.grants_list">["grants"][number];
+export type SetRunFrontierInput = InputOf<"runs.set_frontier">;
+export type SetRunFrontierResult = OutputOf<"runs.set_frontier">;
+export type IdeaItem = OutputOf<"ideas.list">["ideas"][number];
+export type ListIdeasInput = InputOf<"ideas.list">;
+export type ListIdeasResult = OutputOf<"ideas.list">;
+export type EnqueueIdeaInput = InputOf<"ideas.enqueue">;
+export type EnqueueIdeaResult = OutputOf<"ideas.enqueue">;
+export type UpdateIdeaInput = InputOf<"ideas.update">;
+export type UpdateIdeaResult = OutputOf<"ideas.update">;
+export type DismissIdeaInput = InputOf<"ideas.dismiss">;
+export type DismissIdeaResult = OutputOf<"ideas.dismiss">;
 export type PolicyGrant = OutputOf<"tokens.list">["grants"][number];
+export type ListTokensInput = InputOf<"tokens.list">;
+export type ListTokensResult = OutputOf<"tokens.list">;
+export type CreateTokenInput = Omit<InputOf<"tokens.create">, "capabilities" | "scope"> & {
+  capabilities?: readonly S[];
+  scope?: PolicyScope;
+};
+export type CreateTokenResult = OutputOf<"tokens.create">;
 export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
 export type PluginCatalogItem = NonNullable<OutputOf<"plugins.list">["available"]>[number];
 export type PluginsListResult = OutputOf<"plugins.list">;
@@ -635,6 +711,26 @@ export const addRunDirective = (runId: S, body: AddDirectiveInput) =>
   createAppClient().call("runs.directives_mutate", { runId, action: "add", ...body });
 export const removeRunDirective = (runId: S, directiveId: S) =>
   createAppClient().call("runs.directives_mutate", { runId, action: "remove", directiveId });
+export const setRunFrontier = (
+  input: SetRunFrontierInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<SetRunFrontierResult> => client.call("runs.set_frontier", input);
+export const listIdeas = (
+  input: ListIdeasInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<ListIdeasResult> => client.call("ideas.list", input);
+export const enqueueIdea = (
+  input: EnqueueIdeaInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<EnqueueIdeaResult> => client.call("ideas.enqueue", input);
+export const updateIdea = (
+  input: UpdateIdeaInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<UpdateIdeaResult> => client.call("ideas.update", input);
+export const dismissIdea = (
+  input: DismissIdeaInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<DismissIdeaResult> => client.call("ideas.dismiss", input);
 export const sendTerminalInput = (runId: S, data: S, laneId?: S): Promise<TerminalInputResult> =>
   createAppClient().call("terminal.input", {
     runId,
@@ -667,17 +763,87 @@ export const getBootstrapLog = async (runId: S): Promise<BootstrapLogResult> => 
     }),
   };
 };
-export const getKbItem = (itemId: S | number) =>
-  createAppClient().call("kb.item_get", { itemId: String(itemId) });
-export const listKbGrants = (params?: InputOf<"kb.grants_list">) =>
-  createAppClient().call("kb.grants_list", {
+export const listKbCollections = (
+  input: ListKbCollectionsInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<ListKbCollectionsResult> => client.call("kb.collections_list", input);
+export const createKbCollection = (
+  input: CreateKbCollectionInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<CreateKbCollectionResult> => client.call("kb.collection_create", input);
+export const updateKbCollection = (
+  input: UpdateKbCollectionInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<UpdateKbCollectionResult> => client.call("kb.collection_update", input);
+export const getKbTree = (
+  input: KbTreeInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<KbTreeResult> => client.call("kb.tree", input);
+export const searchKb = (
+  input: SearchKbInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<SearchKbResult> => client.call("kb.search", input);
+export const writeKbItem = (
+  input: WriteKbItemInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<WriteKbItemResult> => client.call("kb.item_write", input);
+export const getKbItem = (itemId: S | number, client: ThermiteClient = createAppClient()) =>
+  client.call("kb.item_get", { itemId: String(itemId) });
+export const updateKbItem = (
+  input: UpdateKbItemInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<UpdateKbItemResult> => client.call("kb.item_update", input);
+export const deleteKbItem = (
+  itemId: S | number,
+  client: ThermiteClient = createAppClient(),
+): Promise<DeleteKbItemResult> => client.call("kb.item_delete", { itemId: String(itemId) });
+export const uploadKbItem = (
+  input: UploadKbItemInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<UploadKbItemResult> => client.call("kb.item_upload", input);
+export const listKbGrants = (
+  params?: InputOf<"kb.grants_list">,
+  client: ThermiteClient = createAppClient(),
+) =>
+  client.call("kb.grants_list", {
     ...(params?.granteeCollection ? { granteeCollection: params.granteeCollection } : {}),
     ...(params?.targetCollection ? { targetCollection: params.targetCollection } : {}),
   });
-export const grantKbCollection = (granteeCollection: S, targetCollection: S) =>
-  createAppClient().call("kb.grant_create", { granteeCollection, targetCollection });
-export const revokeKbGrant = (granteeCollection: S, targetCollection: S) =>
-  createAppClient().call("kb.grant_revoke", { granteeCollection, targetCollection });
+export const grantKbCollection = (
+  granteeCollection: S,
+  targetCollection: S,
+  client: ThermiteClient = createAppClient(),
+) => client.call("kb.grant_create", { granteeCollection, targetCollection });
+export const revokeKbGrant = (
+  granteeCollection: S,
+  targetCollection: S,
+  client: ThermiteClient = createAppClient(),
+) => client.call("kb.grant_revoke", { granteeCollection, targetCollection });
+export const listTokens = (
+  input: ListTokensInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<ListTokensResult> => client.call("tokens.list", input);
+export const createToken = (
+  input: CreateTokenInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<CreateTokenResult> => {
+  const { capabilities, scope, ...rest } = input;
+  return client.call("tokens.create", {
+    ...rest,
+    ...(capabilities ? { capabilities: [...capabilities] } : {}),
+    ...(scope
+      ? {
+          scope: {
+            ...(scope.campaignIds ? { campaignIds: [...scope.campaignIds] } : {}),
+            ...(scope.runIds ? { runIds: [...scope.runIds] } : {}),
+            ...(scope.collectionIds ? { collectionIds: [...scope.collectionIds] } : {}),
+          },
+        }
+      : {}),
+  });
+};
+export const revokeToken = (grantId: S, client: ThermiteClient = createAppClient()) =>
+  client.call("tokens.revoke", { grantId });
 export const setPluginEnabled = (name: S, enabled: B) =>
   createAppClient().call("plugins.set_enabled", { name, enabled });
 
@@ -873,6 +1039,47 @@ export const isOpenRun = (run: Pick<RunSummary, "status">): B =>
   run.status === "awaiting_confirmation" ||
   run.status === "running" ||
   run.status === "paused";
+
+export type NeedActionLook = "plain" | "main" | "red";
+export type NeedActionSpec = Readonly<{
+  resolution: NeedResolution;
+  label: S;
+  look: NeedActionLook;
+}>;
+
+/**
+ * Context-specific NeedCard resolution actions matching `need.kind` (Subtraction #8 / GOAL-21).
+ * Never emits one-size-fits-all buttons across unrelated Need kinds.
+ */
+export function getNeedResolutionActions(kind: S): readonly NeedActionSpec[] {
+  switch (kind) {
+    case "build_loop":
+    case "goal_stalled":
+      return [
+        { resolution: "override", label: "Override", look: "plain" },
+        { resolution: "resume", label: "Resume lane", look: "main" },
+      ];
+    case "audit_hold":
+    case "audit_timeout":
+    case "approval":
+      return [
+        { resolution: "decline", label: "Decline", look: "red" },
+        { resolution: "approve", label: "Approve", look: "main" },
+      ];
+    case "research_question_proposal":
+      return [
+        { resolution: "dismiss", label: "Dismiss", look: "plain" },
+        { resolution: "approve", label: "Add to research", look: "main" },
+      ];
+    case "infra_paused":
+      return [
+        { resolution: "dismiss", label: "Dismiss", look: "plain" },
+        { resolution: "resume", label: "Resume run", look: "main" },
+      ];
+    default:
+      return [{ resolution: "dismiss", label: "Dismiss", look: "plain" }];
+  }
+}
 export const runTone = (s: S): Tone =>
   s === "running" || s === "bootstrapping"
     ? "working"

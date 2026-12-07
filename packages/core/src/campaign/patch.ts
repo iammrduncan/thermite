@@ -22,6 +22,9 @@ const ALIAS_GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["tertiaryMetrics", ["tertiaryMetrics", "tertiary_metrics"]],
   ["guards", ["guards", "guard_metrics"]],
   ["maxRounds", ["maxRounds", "max_rounds"]],
+  ["goalValidation", ["goalValidation", "goal_validation"]],
+  ["globalTriggerPaths", ["globalTriggerPaths", "global_trigger_paths"]],
+  ["teacherIntervalMs", ["teacherIntervalMs", "teacher_interval_ms"]],
   ["models", ["models", "model"]],
   ["knowledge", ["knowledge", "kb"]],
 ];
@@ -43,6 +46,9 @@ const RENDER_ORDER = [
   "editable_paths",
   "score",
   "goals",
+  "goalValidation",
+  "globalTriggerPaths",
+  "judge",
   "reviewPanel",
   "secondaryMetrics",
   "tertiaryMetrics",
@@ -52,6 +58,7 @@ const RENDER_ORDER = [
   "questions",
   "seeds",
   "maxRounds",
+  "teacherIntervalMs",
   "git",
   "live",
   "limits",
@@ -124,12 +131,23 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
           `  host_env_allowlist: [${rt.hostEnvAllowlist.map((v) => yamlScalar(v)).join(", ")}]`,
         );
       }
+      if (rt.buildCache) {
+        out.push(`  build_cache: ${yamlFlowObj(rt.buildCache)}`);
+      }
       return out.length ? ["runtime:", ...out] : ["runtime:", `  tmpfs_mb: ${rt.tmpfsMb}`];
     }
     case "reviewPanel":
       return optScalar("review_panel", m.reviewPanel);
     case "maxRounds":
       return optScalar("max_rounds", m.maxRounds);
+    case "goalValidation":
+      return optScalar("goal_validation", m.goalValidation);
+    case "globalTriggerPaths":
+      return strList("global_trigger_paths", m.globalTriggerPaths);
+    case "judge":
+      return m.judge ? [`judge: ${yamlFlowObj(m.judge)}`] : [];
+    case "teacherIntervalMs":
+      return optScalar("teacher_interval_ms", m.teacherIntervalMs);
     case "editable_paths":
       return m.editable_paths.length
         ? [`editable_paths: [${m.editable_paths.map((p) => yamlScalar(p)).join(", ")}]`]
@@ -197,7 +215,7 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
           aOut.push("    teachers:", ...adv.teachers.map((t) => `      - ${yamlFlowObj(t)}`));
         if (adv.combinerEnabled !== undefined)
           aOut.push(`    combinerEnabled: ${adv.combinerEnabled ? "true" : "false"}`);
-        for (const k of ["combiner", "auditor", "strategist", "reviewer"] as const) {
+        for (const k of ["combiner", "auditor", "reviewer"] as const) {
           if (adv[k]) aOut.push(`    ${k}: ${yamlFlowObj(adv[k])}`);
         }
         if (aOut.length) out.push("  advisors:", ...aOut);
@@ -278,6 +296,10 @@ export function applyCampaignManifestPatch(
   setStr("check", patch.check);
   setStr("topic", patch.topic);
   setArr("goals", patch.goals);
+  setOpt("goalValidation", patch.goalValidation);
+  setArr("globalTriggerPaths", patch.globalTriggerPaths);
+  setOpt("judge", patch.judge);
+  setOpt("teacherIntervalMs", patch.teacherIntervalMs);
   setArr("guards", patch.guards);
   setArr("secondaryMetrics", patch.secondaryMetrics);
   setArr("tertiaryMetrics", patch.tertiaryMetrics);

@@ -1587,7 +1587,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         prompt: "Work.",
       });
       assert.equal(gOk.verdict?.outcome, "pass");
-      assert.deepEqual(observedDeadlines, [42_000]);
+      assert.deepEqual(observedDeadlines, [42_000, 42_000]);
 
       // #4b(i): rejudgeAttempt refuses undrained device BEFORE creating any job (zero leaked jobs!)
       await engine.dispatch({
@@ -2036,7 +2036,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
     }
   });
 
-  test("CRIT-03 & CRIT-04: promotions.approve triggers sync_git+strategist, remote job.finished normalizes metrics+runs teacher, and attempts.rejudge dispatches hydrated jobs", async () => {
+  test("CRIT-03 & CRIT-04: promotions.approve triggers sync_git+teacher, remote job.finished normalizes metrics+runs teacher, and attempts.rejudge dispatches hydrated jobs", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-p0-crit34-"));
     const sql = await createTestPgSql();
     const rawBus = createTestBus();
@@ -2253,7 +2253,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       }
 
       // Part 1 (CRIT-03): Manual promotions.approve MUST trigger sync_git EXACTLY ONCE,
-      // run strategist, AND deliver attempt.promoted to plugin t.onEvent listeners!
+      // run teacher, AND deliver attempt.promoted to plugin t.onEvent listeners!
       const promotedListenerEvents: string[] = [];
       await rt.pluginHost.load({
         manifest: {
@@ -2273,7 +2273,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       await waitUntil(
         () =>
           rt.server.record.getState().runs[runId]?.lastGitSync?.ok === true &&
-          advisorRolesSeen.includes("strategist") &&
+          advisorRolesSeen.includes("teacher") &&
           promotedListenerEvents.includes(`${runId}:att-c34`),
         4_000,
       );
@@ -2292,7 +2292,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         "persisted domain events must still be delivered to plugin t.onEvent listeners",
       );
       assert.equal(rt.server.record.getState().runs[runId]?.lastGitSync?.ok, true);
-      assert.ok(advisorRolesSeen.includes("strategist"), "strategist must run on manual promote");
+      assert.ok(advisorRolesSeen.includes("teacher"), "teacher must run on manual promote");
 
       // Part 2 (CRIT-03): Remote NATS job.finished normalizes metrics.primary once & trips Breaker 2 teacher!
       const runnerPort = rawBus.createRunnerPort(machineId);

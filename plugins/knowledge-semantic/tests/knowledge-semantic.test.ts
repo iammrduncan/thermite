@@ -1340,3 +1340,162 @@ test("audit regressions: bounded HTTP streams, mid-body timeout, timed DNS, NAT6
     await sql.end();
   }
 });
+
+test("P1 SCOPE_FILT: pathPrefix + all-run excludeWorkerSlots BEFORE LIMIT (pgvector HNSW SQL + jsonb) and knowledge.toolbar UI slot", async () => {
+  // 1. Verify buildHalfvecSearchSql enforces BOTH i.path and worker* exclusion strictly BEFORE LIMIT $8!
+  const hnswSql = buildHalfvecSearchSql({
+    model: "embeddinggemma-300m",
+    dims: 768,
+    hasExcluded: true,
+  });
+  const limitIdx = hnswSql.indexOf("LIMIT $8");
+  const pathIdx = hnswSql.indexOf("i.path=$10");
+  const workerIdx = hnswSql.indexOf("i.slot NOT LIKE 'worker:%'");
+  assert.ok(limitIdx > 0, "expected LIMIT $8 in CTE");
+  assert.ok(pathIdx > 0 && pathIdx < limitIdx, "pathPrefix filter must run BEFORE HNSW LIMIT");
+  assert.ok(
+    workerIdx > 0 && workerIdx < limitIdx,
+    "excludeWorkerSlots filter must run BEFORE HNSW LIMIT",
+  );
+
+  // 2. Verify pgvector recording stub forwards pathPrefix & excludeWorkerSlots params cleanly.
+  let capturedParams: readonly unknown[] | undefined;
+  const stubSql = (() => Promise.resolve([])) as unknown as PluginSql;
+  stubSql.unsafe = async <T extends Row = Row>(q: string, p?: readonly unknown[]): Promise<T[]> => {
+    if (q.includes("pg_extension")) return [{ ok: 1 } as unknown as T];
+    if (q.includes("WITH ranked AS")) {
+      capturedParams = p;
+      return [];
+    }
+    return [];
+  };
+  stubSql.begin = async <T>(fn: (tx: PluginSql) => Promise<T>) => fn(stubSql);
+  const vecStore = await createSemanticStore(stubSql, {
+    model: "embeddinggemma-300m",
+    dims: 4,
+    efSearch: 64,
+    minCosine: 0.4,
+  });
+  await vecStore.search(
+    unitAxis(4, { 0: 1 }),
+    { raw: "q", terms: ["q"], phrases: [], excluded: [], filters: {} },
+    { collectionIds: ["col_1"], pathPrefix: "lessons/gpu/", excludeWorkerSlots: true },
+    5,
+  );
+  assert.equal(capturedParams?.[9], "lessons/gpu");
+  assert.equal(capturedParams?.[10], "lessons/gpu/%");
+  assert.equal(capturedParams?.[13], true);
+
+  // 3. End-to-end PGlite: pathPrefix (no sibling collision) + all-run excludeWorkerSlots (zero recall starvation).
+  const sql = await createTestPgSql();
+  const { host } = makeHost();
+  try {
+    await migrateControlDb(sql);
+    const pluginSql = await createPluginSql(sql, "knowledge-semantic");
+    const plugin = createSemanticKnowledgePlugin({
+      mode: "local",
+      model: "hier-test-4d",
+      dims: 4,
+      minCosine: 0.5,
+      embedTexts: async (texts) =>
+        texts.map((text) =>
+          /worker-high/i.test(text)
+            ? unitAxis(4, { 0: 1 })
+            : /reviewer-lesson/i.test(text)
+              ? unitAxis(4, { 0: 0.9, 1: 0.43 })
+              : unitAxis(4, { 0: 1 }),
+        ),
+    });
+    await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql: pluginSql });
+    const api = await readProvided(host);
+
+    const kb = createKnowledgeStore({ sql, pluginHost: host });
+    const col = await kb.createCollection({
+      name: "sem-hier",
+      kind: "campaign",
+      campaignId: "ch1",
+    });
+
+    // 8 worker* items across run_old & run_curr with higher cosine than reviewer lesson!
+    for (let i = 0; i < 8; i += 1) {
+      await kb.writeItem({
+        collectionId: col.collectionId,
+        runId: i % 2 === 0 ? "run_old" : "run_curr",
+        slot: i === 0 ? "worker" : `worker:lane-${i}`,
+        kind: "lesson",
+        path: `lessons/w-${i}.md`,
+        title: `Worker Note ${i}`,
+        content: `worker-high semantic injection payload ${i}`,
+        syncIndex: true,
+      });
+    }
+    const revLesson = await kb.writeItem({
+      collectionId: col.collectionId,
+      runId: "run_old",
+      slot: "advisor:reviewer",
+      kind: "lesson",
+      path: "lessons/verified.md",
+      title: "Verified Reviewer Lesson",
+      content: "reviewer-lesson authoritative guidance",
+      syncIndex: true,
+    });
+    const siblingItem = await kb.writeItem({
+      collectionId: col.collectionId,
+      runId: "run_old",
+      slot: "advisor:teacher",
+      kind: "lesson",
+      path: "lessons-other/distractor.md",
+      title: "Sibling Folder",
+      content: "reviewer-lesson sibling folder trap",
+      syncIndex: true,
+    });
+    await api.flush();
+
+    // With limit=2, excludeWorkerSlots=true, pathPrefix="lessons/": ONLY revLesson returned (zero starvation, zero sibling leak)!
+    const res = await kb.search({
+      query: "conceptual probe query",
+      scope: {
+        collectionIds: [col.collectionId],
+        ownRunOnly: false,
+        pathPrefix: "lessons/",
+        excludeWorkerSlots: true,
+      },
+      limit: 2,
+    });
+    assert.deepEqual(
+      res.hits.map((h) => h.itemId),
+      [revLesson.itemId],
+    );
+    assert.ok(res.hits[0]?.lanes.includes("semantic"));
+    assert.ok(!res.hits.some((h) => h.itemId === siblingItem.itemId));
+
+    // 4. Verify manifest uiSlots/uiEntry, public /ui.js route, and UI slot registration.
+    const ext = KNOWLEDGE_SEMANTIC_MANIFEST.extensions["com.usethermite"];
+    assert.deepEqual(ext.uiSlots, ["knowledge.toolbar"]);
+    assert.equal(ext.uiEntry, "/v1/plugins/knowledge-semantic/ui.js");
+    const route = host.routes.get("GET /v1/plugins/knowledge-semantic/ui.js");
+    assert.equal(route?.auth, "public");
+    const uiMod = (await import("../ui/client.mjs")) as {
+      registerKnowledgeSemanticUi: (rt: unknown) => () => void;
+    };
+    const registered: Array<{ id: string; slot: string }> = [];
+    const unreg = uiMod.registerKnowledgeSemanticUi({
+      React: {
+        createElement: () => null,
+        useState: () => [null, () => {}],
+        useEffect: () => {},
+        useCallback: (fn: unknown) => fn,
+      },
+      magnesium: { parts: { Dot: "span", Act: "button" } },
+      registerSlot: (spec: { id: string; slot: string }) => {
+        registered.push({ id: spec.id, slot: spec.slot });
+        return () => {};
+      },
+    });
+    assert.deepEqual(registered, [{ id: "knowledge-semantic-toolbar", slot: "knowledge.toolbar" }]);
+    unreg();
+  } finally {
+    await host.unload("knowledge-semantic").catch(() => {});
+    await sql.end();
+  }
+});

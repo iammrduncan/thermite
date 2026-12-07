@@ -9,6 +9,8 @@ export const CORE_CAPABILITIES = [
   "needs:resolve",
   "compute:read",
   "compute:manage",
+  "kb:read",
+  "kb:write",
   "settings:read",
   "settings:write",
   "terminal:input",
@@ -19,7 +21,7 @@ export const CORE_CAPABILITIES = [
 export type CoreCapability = (typeof CORE_CAPABILITIES)[number];
 export type Capability = CoreCapability | `${string}:${string}`;
 export const CORE_CAPABILITY_PREFIXES: ReadonlySet<string> = new Set(
-  "runs attempts promotions needs compute settings terminal plugins tokens plugin".split(" "),
+  "runs attempts promotions needs compute kb settings terminal plugins tokens plugin".split(" "),
 );
 export const PRINCIPAL_KINDS = [
   "owner_session",
@@ -40,6 +42,7 @@ export type ActorRef = {
 export type PolicyScope = {
   readonly campaignIds?: readonly string[];
   readonly runIds?: readonly string[];
+  readonly collectionIds?: readonly string[];
 };
 export type CapabilityMatchOptions = { readonly installedPluginPrefixes?: readonly string[] };
 export type PolicyGrant = {
@@ -56,6 +59,7 @@ export type PolicyRequest = {
   readonly capability: Capability;
   readonly campaignId?: string;
   readonly runId?: string;
+  readonly collectionId?: string;
   readonly principalId: string;
   readonly callerKind?: PrincipalKind | InternalPrincipalKind;
 };

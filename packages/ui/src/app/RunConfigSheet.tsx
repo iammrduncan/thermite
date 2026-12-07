@@ -34,12 +34,15 @@ import {
   type GoalRowDraft,
   GuardMetricListEditor,
   MetricSpecListEditor,
+  ReadableCollectionsPicker,
   RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
   createRuntimeDraft,
+  filterCampaignReadableCollections,
   type GitSyncMode,
   type GuardDraft,
+  goalRowDraftToSpec,
   isAllEditablePaths,
   type MetricDraft,
   mergeRuntimeSlotIntoDraft,
@@ -117,6 +120,10 @@ function manifestToGoalDrafts(items: readonly Api.BootstrapGoalSpec[] | undefine
     op: g.op ?? "",
     value: g.value !== undefined ? String(g.value) : "",
     review: Boolean(g.review),
+    ...(g.kind ? { kind: g.kind } : {}),
+    ...(g.hidden ? { hidden: true } : {}),
+    ...(g.watchPaths?.length ? { watchPaths: g.watchPaths.join(", ") } : {}),
+    ...(g.rubric ? { rubric: g.rubric } : {}),
   }));
 }
 
@@ -565,18 +572,8 @@ export function RunConfigSheet({
     (next: GoalRowDraft[]) => {
       setGoalDrafts(next);
       const valid = next
-        .filter((g) => g.id.trim() && g.run.trim())
-        .map((g) => {
-          const val = g.value.trim() !== "" ? Number(g.value.trim()) : Number.NaN;
-          return {
-            id: g.id.trim(),
-            run: g.run.trim(),
-            ...(g.metric.trim() ? { metric: g.metric.trim() } : {}),
-            ...(g.op ? { op: g.op } : {}),
-            ...(Number.isFinite(val) ? { value: val } : {}),
-            ...(g.review ? { review: true } : {}),
-          };
-        });
+        .map(goalRowDraftToSpec)
+        .filter((g): g is Api.BootstrapGoalSpec => g !== null);
       applyStructuredPatch({ goals: valid.length ? valid : null }, ["goals"]);
     },
     [applyStructuredPatch],
@@ -774,6 +771,14 @@ export function RunConfigSheet({
       limitsText.maxSpendUsd,
   );
   const casesCount = activeManifest?.cases ? Object.keys(activeManifest.cases).length : 0;
+  const campaignReadableKbCollections = useMemo(
+    () => filterCampaignReadableCollections(kbCollections),
+    [kbCollections],
+  );
+  const privateKbCollectionIds = useMemo(
+    () => new Set(kbCollections.filter((c) => c.kind === "private").map((c) => c.collectionId)),
+    [kbCollections],
+  );
 
   const renderHistoryList = (allowLoad: boolean) => {
     if (!revisionsNewestFirst.length) {
@@ -1122,6 +1127,20 @@ export function RunConfigSheet({
                                     </M.Mono>
                                   ),
                                 },
+                                ...(activeManifest.teacherIntervalMs !== undefined
+                                  ? [
+                                      {
+                                        label: "Teacher cadence",
+                                        value: (
+                                          <M.Mono>
+                                            {MP.formatTeacherInterval(
+                                              activeManifest.teacherIntervalMs,
+                                            )}
+                                          </M.Mono>
+                                        ),
+                                      },
+                                    ]
+                                  : []),
                               ]
                             : []),
                         ]}
@@ -1567,69 +1586,66 @@ export function RunConfigSheet({
                         </div>
                       )}
 
-                      <M.Fold title="Observational metrics & knowledge scope">
+                      <M.Fold
+                        title={
+                          activeMode === "hill_climb"
+                            ? "Observational metrics & knowledge scope"
+                            : "Knowledge scope"
+                        }
+                      >
                         <div className="flex flex-col gap-4">
-                          <MetricSpecListEditor
-                            title="Secondary metrics"
-                            items={secDrafts}
-                            disabled={saving}
-                            addLabel="Add secondary"
-                            onChange={(next) => handleMetricsChange("secondaryMetrics", next)}
-                          />
-                          <MetricSpecListEditor
-                            title="Tertiary metrics"
-                            items={terDrafts}
-                            disabled={saving}
-                            addLabel="Add tertiary"
-                            onChange={(next) => handleMetricsChange("tertiaryMetrics", next)}
-                          />
-                          <P.Separator />
-                          {kbCollections.length > 0 && (
+                          {activeMode === "hill_climb" && (
+                            <>
+                              <MetricSpecListEditor
+                                title="Secondary metrics"
+                                hint="Tiebreakers tracked alongside primary metric"
+                                items={secDrafts}
+                                disabled={saving}
+                                addLabel="Add secondary"
+                                onChange={(next) => handleMetricsChange("secondaryMetrics", next)}
+                              />
+                              <MetricSpecListEditor
+                                title="Informational metrics"
+                                hint="Additional diagnostic metrics"
+                                items={terDrafts}
+                                disabled={saving}
+                                addLabel="Add informational"
+                                onChange={(next) => handleMetricsChange("tertiaryMetrics", next)}
+                              />
+                              <P.Separator />
+                            </>
+                          )}
+                          {campaignReadableKbCollections.length > 0 && (
                             <div className="flex flex-col gap-2">
                               <span className="text-xs font-semibold text-foreground">
                                 Readable KB collections
                               </span>
-                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                                {kbCollections.map((col) => {
-                                  const selected = (
+                              <ReadableCollectionsPicker
+                                idPrefix={`${id}-cfg`}
+                                collections={campaignReadableKbCollections}
+                                selectedIds={(
+                                  activeManifest.knowledge?.readableCollections ?? []
+                                ).filter((cid) => !privateKbCollectionIds.has(cid))}
+                                disabled={saving}
+                                showItemCount={false}
+                                onToggle={(collectionId) => {
+                                  const cur = (
                                     activeManifest.knowledge?.readableCollections ?? []
-                                  ).includes(col.collectionId);
-                                  const cbId = `${id}-kb-${col.collectionId}`;
-                                  return (
-                                    <div
-                                      key={col.collectionId}
-                                      className="flex items-center gap-2 rounded-md border bg-background px-2.5 py-1.5 text-xs"
-                                    >
-                                      <P.Checkbox
-                                        id={cbId}
-                                        checked={selected}
-                                        disabled={saving}
-                                        onCheckedChange={() => {
-                                          const cur =
-                                            activeManifest.knowledge?.readableCollections ?? [];
-                                          const next = selected
-                                            ? cur.filter((c) => c !== col.collectionId)
-                                            : [...cur, col.collectionId];
-                                          applyStructuredPatch(
-                                            {
-                                              knowledge: {
-                                                readableCollections: next.length ? next : null,
-                                              },
-                                            },
-                                            ["knowledge"],
-                                          );
-                                        }}
-                                      />
-                                      <label
-                                        htmlFor={cbId}
-                                        className="min-w-0 flex-1 cursor-pointer truncate select-none"
-                                      >
-                                        {col.name}
-                                      </label>
-                                    </div>
+                                  ).filter((cid) => !privateKbCollectionIds.has(cid));
+                                  const selected = cur.includes(collectionId);
+                                  const next = selected
+                                    ? cur.filter((c) => c !== collectionId)
+                                    : [...cur, collectionId];
+                                  applyStructuredPatch(
+                                    {
+                                      knowledge: {
+                                        readableCollections: next.length ? next : null,
+                                      },
+                                    },
+                                    ["knowledge"],
                                   );
-                                })}
-                              </div>
+                                }}
+                              />
                             </div>
                           )}
                           <div className="flex items-center gap-2 text-xs text-soft">
@@ -1815,10 +1831,8 @@ export function RunConfigSheet({
                             check={activeManifest.check ?? ""}
                             metric={activeManifest.score.metric}
                             direction={activeManifest.score.direction}
-                            showRun={activeMode === "hill_climb" || Boolean(activeManifest.run)}
-                            showMetric={
-                              activeMode === "hill_climb" || Boolean(activeManifest.scoreExplicit)
-                            }
+                            showRun={activeMode === "hill_climb"}
+                            showMetric={activeMode === "hill_climb"}
                             disabled={saving || !canEditJudge}
                             onChange={(patch) => {
                               const keys: string[] = [];
@@ -1849,32 +1863,12 @@ export function RunConfigSheet({
                           />
 
                           {activeMode === "goal" && (
-                            <>
-                              <GoalListEditor
-                                idPrefix={`${id}-g`}
-                                items={goalDrafts}
-                                disabled={saving || !canEditJudge}
-                                onChange={handleGoalsChange}
-                              />
-                              <div className="flex items-center gap-2 text-xs text-soft">
-                                <P.Checkbox
-                                  id={`${id}-review-panel`}
-                                  checked={Boolean(activeManifest.reviewPanel)}
-                                  disabled={saving || !canEditJudge}
-                                  onCheckedChange={(v) =>
-                                    applyStructuredPatch({ reviewPanel: v === true }, [
-                                      "reviewPanel",
-                                    ])
-                                  }
-                                />
-                                <label
-                                  htmlFor={`${id}-review-panel`}
-                                  className="cursor-pointer select-none"
-                                >
-                                  Require reviewer panel on goal completion
-                                </label>
-                              </div>
-                            </>
+                            <GoalListEditor
+                              idPrefix={`${id}-g`}
+                              items={goalDrafts}
+                              disabled={saving || !canEditJudge}
+                              onChange={handleGoalsChange}
+                            />
                           )}
 
                           <GuardMetricListEditor
@@ -1952,7 +1946,7 @@ export function RunConfigSheet({
                             </div>
                           )}
 
-                          {casesCount > 0 && (
+                          {activeMode === "hill_climb" && casesCount > 0 && (
                             <M.Callout
                               tone="neutral"
                               className="px-3 py-2"
@@ -2181,6 +2175,16 @@ export function RunConfigSheet({
                             activeManifest.models ??
                             (activeManifest.model ? { default: activeManifest.model } : {})
                           }
+                          teacherIntervalMs={activeManifest.teacherIntervalMs}
+                          onTeacherIntervalMsChange={(nextMs) =>
+                            applyStructuredPatch(
+                              {
+                                teacherIntervalMs:
+                                  nextMs === Api.DEFAULT_TEACHER_INTERVAL_MS ? null : nextMs,
+                              },
+                              ["teacherIntervalMs"],
+                            )
+                          }
                           disabled={saving}
                           onChange={(nextModels) =>
                             applyStructuredPatch(
@@ -2191,6 +2195,39 @@ export function RunConfigSheet({
                             )
                           }
                         />
+                        <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0">
+                            <label
+                              htmlFor={`${id}-cfg-teacher-interval`}
+                              className="block text-xs font-semibold text-foreground"
+                            >
+                              Periodic Teacher cadence{" "}
+                              <span className="font-mono text-[11px] font-normal text-quiet">
+                                (teacherIntervalMs)
+                              </span>
+                            </label>
+                            <p className="text-[11px] text-quiet">
+                              Tier 1 runtime setting — updates cadence without resetting Epoch{" "}
+                              {activeEpoch}.
+                            </p>
+                          </div>
+                          <MP.TeacherCadenceSelect
+                            id={`${id}-cfg-teacher-interval`}
+                            testId="config-teacher-interval"
+                            value={activeManifest.teacherIntervalMs}
+                            disabled={saving}
+                            onChange={(nextMs) =>
+                              applyStructuredPatch(
+                                {
+                                  teacherIntervalMs:
+                                    nextMs === Api.DEFAULT_TEACHER_INTERVAL_MS ? null : nextMs,
+                                },
+                                ["teacherIntervalMs"],
+                              )
+                            }
+                            className="w-full shrink-0 sm:w-[200px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                          />
+                        </div>
                         {modeReqs.devicePolicy !== "none" && (
                           <ResourceAllocationPicker
                             multiMachine

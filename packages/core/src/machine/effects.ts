@@ -8,7 +8,6 @@ export const EFFECT_KINDS = [
   "publish_nats",
   "dispatch_job",
   "cancel_job",
-  "invoke_harness_turn",
   "trigger_advisor",
   "notify_live",
   "sync_git",
@@ -18,8 +17,6 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
 type Ef<K, P> = Readonly<{ kind: K } & P>;
 type REf<K, P> = Readonly<{ kind: K; runId: string } & P>;
 type Hdr = Readonly<Record<string, string>>;
-type Dirs = readonly T.ScopedDirective[];
-type Turn = { laneId: string; harness: string; promptCtx: T.TurnContext; directives: Dirs };
 type Adv = { role: T.AdvisorRole; targetId?: string; reason: string; deadlineAt: number };
 
 export type Effect =
@@ -27,7 +24,6 @@ export type Effect =
   | Ef<"publish_nats", { subject: string; payload: unknown; msgId?: string; headers?: Hdr }>
   | Ef<"dispatch_job", { machineId: string; job: T.JobSpec }>
   | Ef<"cancel_job", { machineId: string; jobId: string; reason: string }>
-  | REf<"invoke_harness_turn", Turn>
   | REf<"trigger_advisor", Adv>
   | Ef<"notify_live", { runId?: string; scope: string; delta: unknown; publishPublic: boolean }>
   | REf<"sync_git", { attemptId: string; commitRef: string; policy: T.GitChampionPolicy }>;

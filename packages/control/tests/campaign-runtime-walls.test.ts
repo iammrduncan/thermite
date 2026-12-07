@@ -919,11 +919,19 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
         prompt: "Improve app",
       };
 
-      // A. Passing attempt: ONE job with [build, check, smoke, bench, verify] + runtimeImageDigest stamped
+      // A. Passing attempt: warm judge job + mandatory uncached clean-room confirmation job
+      //    (both carrying [build, check, smoke, bench, verify]) + runtimeImageDigest stamped
       modeScenario = "pass";
       const passRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-pass" });
-      assert.equal(seenSteps.length, 1);
+      assert.equal(seenSteps.length, 2);
       assert.deepEqual(seenSteps[0], [
+        "build:build",
+        "check:check",
+        "goal:smoke",
+        "goal:bench",
+        "goal:verify",
+      ]);
+      assert.deepEqual(seenSteps[1], [
         "build:build",
         "check:check",
         "goal:smoke",
@@ -942,11 +950,11 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       assert.equal(stAfterPass.runs["run-steps"]?.runtimePrepare?.imageDigest, digest);
 
       // B. Build failure marks all downstream goals skipped cleanly, preserves the build error,
-      // and must NOT invoke the LLM reviewer panel or open spurious audit_hold needs.
+      // and must NOT invoke the LLM reviewer panel, clean-room sweep, or open spurious audit_hold needs.
       const revBeforeBuildFail = reviewerCalls;
       modeScenario = "build_fail";
       const failRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-bfail" });
-      assert.equal(seenSteps.length, 2);
+      assert.equal(seenSteps.length, 3);
       assert.equal(failRes.abortedBySwitch, false);
       assert.equal(failRes.verdict?.outcome, "fail");
       assert.equal(failRes.promoted, false);
@@ -974,7 +982,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       const revBefore = reviewerCalls;
       modeScenario = "crash_infra";
       const crashRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-crash" });
-      assert.equal(seenSteps.length, 3);
+      assert.equal(seenSteps.length, 4);
       assert.equal(crashRes.verdict, undefined);
       assert.equal("jobOutcome" in crashRes ? crashRes.jobOutcome : undefined, "crash_infra");
       assert.equal(reviewerCalls, revBefore, "crash_infra must not invoke reviewer");
@@ -1178,7 +1186,6 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       activeDirectives: [],
       pendingAudits: {},
       pendingRejudges: [],
-      planner: { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false },
       lanes: {},
       hypotheses: {},
       judgeEpoch: 2,
@@ -1189,6 +1196,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       runs: { run_sm70: run },
       machines: {},
       needs: {},
+      ideas: {},
       attempts: {
         att_old: {
           attemptId: "att_old",

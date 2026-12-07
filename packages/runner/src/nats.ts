@@ -31,6 +31,12 @@ export type RunnerJobRuntimeMount = R<{
   files?: readonly string[];
   digest?: string;
 }>;
+export type RunnerJobRuntimeBuildCache = R<{
+  enabled?: boolean;
+  paths?: readonly string[];
+  env?: R<Record<string, string>>;
+  maxGb?: number;
+}>;
 export type RunnerJobRuntimeSpec = R<{
   image?: string;
   dockerfile?: string;
@@ -42,6 +48,7 @@ export type RunnerJobRuntimeSpec = R<{
   maxProcs?: number;
   prepareTimeoutMs?: number;
   mounts?: readonly RunnerJobRuntimeMount[];
+  buildCache?: RunnerJobRuntimeBuildCache;
   env?: R<Record<string, string>>;
   hostEnvAllowlist?: readonly string[];
   artifactPrepToken?: string;
@@ -55,7 +62,8 @@ type J2 = {
   steps?: readonly M.JobStepSpec[];
   maxCacheGb?: number;
   pruneAll?: boolean;
-  pruneScope?: "images" | "artifacts" | "all";
+  pruneScope?: "images" | "artifacts" | "build_cache" | "all";
+  pruneRunId?: string;
   artifactOp?: P.MachineArtifactOpSpec;
   selfTestNonce?: string;
 };
@@ -90,7 +98,9 @@ type R3 = {
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };
-export type RunnerLiveChunk = R<C1 & { atMs: number; seq: number; stepId?: string }>;
+export type RunnerLiveChunk = R<
+  C1 & { atMs: number; seq: number; stepId?: string; executionRole?: M.ExecutionRole }
+>;
 type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number };
 type H2 = {
   activeJobs: readonly string[];

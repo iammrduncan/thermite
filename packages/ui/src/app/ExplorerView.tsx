@@ -532,10 +532,67 @@ function entryHttpStatus(entry: Api.LogEntry): number | null {
   return metaNum(entry.meta, "httpStatus") ?? metaNum(entry.meta, "http_status");
 }
 
+export const DOMAIN_EVENT_LABELS: Readonly<Record<string, string>> = {
+  "idea.enqueued": "Idea enqueued",
+  "idea.updated": "Idea updated",
+  "idea.claimed": "Idea claimed",
+  "idea.renewed": "Idea lease renewed",
+  "idea.released": "Idea released",
+  "idea.completed": "Idea completed",
+  "idea.dismissed": "Idea dismissed",
+  "run.frontier_updated": "Frontier updated",
+  "run.directive_added": "Directive added",
+  "teacher.triggered": "Teacher triggered",
+  "teacher.timed_out": "Teacher timed out",
+};
+
+function entryDomainEventType(entry: Api.LogEntry): string {
+  if (entry.source !== "domain_event") return "";
+  const metaType =
+    typeof entry.meta?.eventType === "string"
+      ? entry.meta.eventType
+      : typeof entry.meta?.type === "string"
+        ? entry.meta.type
+        : "";
+  if (metaType) return metaType;
+  const firstToken = entry.message.trim().split(/[\s:·—(]/, 1)[0] ?? "";
+  return firstToken in DOMAIN_EVENT_LABELS ? firstToken : "";
+}
+
+export function formatDomainEventLabel(eventType: string): string {
+  return DOMAIN_EVENT_LABELS[eventType] ?? eventType;
+}
+
+export function formatExplorerEntryMessage(entry: Api.LogEntry): string {
+  if (entry.source !== "domain_event") return entry.message;
+  const evType = entryDomainEventType(entry);
+  if (!evType) return entry.message;
+  const label = DOMAIN_EVENT_LABELS[evType];
+  if (!label) return entry.message;
+  const trimmed = entry.message.trim();
+  if (!trimmed || trimmed === evType) return label;
+  if (trimmed.startsWith(`${evType}:`) || trimmed.startsWith(`${evType} `)) {
+    const rest = trimmed
+      .slice(evType.length)
+      .replace(/^[\s:—-]+/, "")
+      .trim();
+    return rest ? `${label}: ${rest}` : label;
+  }
+  if (trimmed.toLowerCase().startsWith(label.toLowerCase())) return trimmed;
+  return `${label} · ${trimmed}`;
+}
+
 export function formatSourceStream(entry: Api.LogEntry): string {
   if (entry.source === "llm_request") {
     const status = entryHttpStatus(entry);
     return status !== null ? `llm·${status}` : "llm";
+  }
+  if (entry.source === "domain_event") {
+    const evType = entryDomainEventType(entry);
+    if (evType.startsWith("idea.")) return "event·idea";
+    if (evType === "run.frontier_updated") return "event·frontier";
+    if (evType === "run.directive_added") return "event·steer";
+    if (evType.startsWith("teacher.")) return "event·teacher";
   }
   const base = SOURCE_SHORT_LABEL[entry.source] ?? entry.source;
   if (entry.source === "attempt_log" || entry.source === "prepare_log") {
@@ -558,6 +615,21 @@ export function entryTone(entry: Api.LogEntry): M.Tone {
   }
   if (entry.level === "warn" || httpStatus === 429) {
     return "needs";
+  }
+  const evType = entryDomainEventType(entry);
+  if (evType === "teacher.timed_out" || evType === "idea.released") {
+    return "needs";
+  }
+  if (evType === "run.frontier_updated" || evType === "idea.completed") {
+    return "good";
+  }
+  if (
+    evType === "idea.enqueued" ||
+    evType === "idea.claimed" ||
+    evType === "run.directive_added" ||
+    evType === "teacher.triggered"
+  ) {
+    return "working";
   }
   if (
     (entry.source === "llm_request" &&
@@ -1542,6 +1614,7 @@ export function ExplorerStreamTable({
               const isErr = tone === "wrong";
               const isWarn = tone === "needs";
               const srcText = formatSourceStream(entry);
+              const displayMsg = formatExplorerEntryMessage(entry);
               const runName = entry.runId ? runsById.get(entry.runId)?.campaignName : undefined;
               const machineName = entry.machineId
                 ? machinesById.get(entry.machineId)?.name
@@ -1610,12 +1683,12 @@ export function ExplorerStreamTable({
                   </td>
                   <td className="min-w-0 px-3 py-1.5 align-top">
                     <div
-                      title={entry.message}
+                      title={displayMsg}
                       className={`truncate font-mono text-[11.5px] ${
                         isErr ? "text-wrong" : isWarn ? "text-needs" : "text-foreground"
                       }`}
                     >
-                      {entry.message}
+                      {displayMsg}
                     </div>
                     {density === "detailed" && (
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] text-quiet">
@@ -1645,6 +1718,7 @@ export function ExplorerStreamTable({
           const isErr = tone === "wrong";
           const isWarn = tone === "needs";
           const srcText = formatSourceStream(entry);
+          const displayMsg = formatExplorerEntryMessage(entry);
           return (
             <button
               key={entry.id}
@@ -1679,7 +1753,7 @@ export function ExplorerStreamTable({
                   isErr ? "text-wrong" : isWarn ? "text-needs" : "text-foreground"
                 }`}
               >
-                {entry.message}
+                {displayMsg}
               </div>
             </button>
           );

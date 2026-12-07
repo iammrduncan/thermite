@@ -138,27 +138,35 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
       const specifier = match[2] ?? "";
       if (!specifier.startsWith("./")) {
         assert.ok(
-          specifier === "../policy/index.ts" || specifier === "../bus/subjects.ts",
+          specifier === "../policy/index.ts" ||
+            specifier === "../bus/subjects.ts" ||
+            specifier === "../plugin/wall.ts",
           `${file} has unexpected external import: ${specifier}`,
         );
-        if (specifier === "../policy/index.ts") {
-          assert.equal(isTypeImport, true, `${file} external policy import must be type-only`);
+        if (specifier === "../policy/index.ts" || specifier === "../plugin/wall.ts") {
+          assert.equal(
+            isTypeImport,
+            true,
+            `${file} external ${specifier} import must be type-only`,
+          );
         }
       }
     }
   }
 
-  // Also verify imported ../bus/subjects.ts stays 100% pure (zero I/O, clocks, zod, or legacy terms).
-  const busSubjects = readFileSync(join(dir, "..", "bus", "subjects.ts"), "utf8");
-  for (const [label, re] of forbiddenPatterns) {
-    assert.equal(re.test(busSubjects), false, `bus/subjects.ts violated purity rule: ${label}`);
+  // Also verify imported ../bus/subjects.ts and ../plugin/wall.ts stay 100% pure (zero I/O, clocks, zod, or legacy terms).
+  for (const rel of ["bus/subjects.ts", "plugin/wall.ts"]) {
+    const depSrc = readFileSync(join(dir, "..", rel), "utf8");
+    for (const [label, re] of forbiddenPatterns) {
+      assert.equal(re.test(depSrc), false, `${rel} violated purity rule: ${label}`);
+    }
   }
 });
 
-test("all 33 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 33);
+test("all 44 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 44);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
-  assert.equal(EFFECT_KINDS.length, 8);
+  assert.equal(EFFECT_KINDS.length, 7);
 
   const seenEvents = new Set<DomainEvent["type"]>();
   const seenEffects = new Set<Effect["kind"]>();
@@ -513,22 +521,88 @@ test("all 33 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
       },
     },
     {
-      now: 2000,
-      event: { type: "clock.tick", now: 2000 },
-    },
-    {
-      now: 2010,
+      now: 1960,
       event: {
-        type: "run.status_changed",
+        type: "run.frontier_updated",
         runId: "r-priv",
-        status: "completed",
-        reason: "done",
+        attemptId: null,
+        reason: "clear pin",
         actor: OWNER,
       },
     },
+    {
+      now: 1965,
+      event: {
+        type: "run.directive_added",
+        runId: "r-priv",
+        directive: { id: "dir-p1", kind: "focus", instruction: "Keep vectorization" },
+        actor: OWNER,
+      },
+    },
+    {
+      now: 1968,
+      event: {
+        type: "advisor.completed",
+        runId: "r-priv",
+        role: "teacher",
+      },
+    },
+    {
+      now: 1970,
+      event: {
+        type: "teacher.triggered",
+        runId: "r-priv",
+        token: "teacher:r-priv:manual",
+        leaseUntil: 300_000,
+        reason: "periodic",
+      },
+    },
+    {
+      now: 1975,
+      event: {
+        type: "teacher.timed_out",
+        runId: "r-priv",
+        token: "teacher:r-priv:manual",
+      },
+    },
+    {
+      now: 1980,
+      event: {
+        type: "idea.enqueued",
+        runId: "r-priv",
+        ideaId: "idea-priv-1",
+        title: "Tile inner loop",
+        priority: "high",
+        payload: { mode: "hill_climb", hypothesis: "better cache locality" },
+        provenance: { producerKind: "owner", producerId: "owner-1" },
+      },
+    },
+    {
+      now: 1982,
+      event: {
+        type: "idea.updated",
+        runId: "r-priv",
+        ideaId: "idea-priv-1",
+        priority: "urgent",
+      },
+    },
+    {
+      now: 1984,
+      event: {
+        type: "idea.claimed",
+        runId: "r-priv",
+        ideaId: "idea-priv-1",
+        laneId: "lane-1",
+        leaseMs: 600_000,
+      },
+    },
+    {
+      now: 2000,
+      event: { type: "clock.tick", now: 2000 },
+    },
   ];
 
-  for (const { event, now } of privateEvents) {
+  const applyOne = (event: DomainEvent, now: number) => {
     seenEvents.add(event.type);
     const res = step(state, event, now);
     state = res.state;
@@ -545,7 +619,10 @@ test("all 33 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         );
       }
     }
-    if (isPersistedEvent(event)) {
+    if (event.type === "planner.epoch_completed") {
+      // Retired P1 role: replay no-op emits zero effects.
+      assert.deepEqual(res.effects, []);
+    } else if (isPersistedEvent(event)) {
       assert.ok(
         res.effects.some((e) => e.kind === "persist_pg"),
         `${event.type} must emit persist_pg`,
@@ -559,11 +636,79 @@ test("all 33 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         `${event.type} must emit notify_live`,
       );
     }
+  };
+
+  for (const { event, now } of privateEvents) {
+    applyOne(event, now);
   }
 
-  // Every single one of the 26 DomainEvents and 8 Effects was exercised!
+  const claimToken = state.ideas["idea-priv-1"]?.claimToken;
+  assert.ok(typeof claimToken === "number");
+  applyOne(
+    {
+      type: "idea.renewed",
+      runId: "r-priv",
+      ideaId: "idea-priv-1",
+      laneId: "lane-1",
+      claimToken,
+      leaseMs: 600_000,
+    },
+    2002,
+  );
+  applyOne(
+    {
+      type: "idea.released",
+      runId: "r-priv",
+      ideaId: "idea-priv-1",
+      claimToken,
+      reason: "worker_yielded",
+    },
+    2004,
+  );
+  applyOne(
+    {
+      type: "idea.completed",
+      runId: "r-priv",
+      ideaId: "idea-priv-1",
+      outcome: "improve",
+    },
+    2006,
+  );
+  applyOne(
+    {
+      type: "idea.enqueued",
+      runId: "r-priv",
+      ideaId: "idea-priv-2",
+      title: "Drop superseded idea",
+      priority: "low",
+      payload: { mode: "hill_climb" },
+      provenance: { producerKind: "owner", producerId: "owner-1" },
+    },
+    2007,
+  );
+  applyOne(
+    {
+      type: "idea.dismissed",
+      runId: "r-priv",
+      ideaId: "idea-priv-2",
+      reason: "no longer needed",
+    },
+    2008,
+  );
+  applyOne(
+    {
+      type: "run.status_changed",
+      runId: "r-priv",
+      status: "completed",
+      reason: "done",
+      actor: OWNER,
+    },
+    2010,
+  );
+
+  // Every single one of the 44 DomainEvents and 7 Effects was exercised!
   assert.equal(seenEvents.size, DOMAIN_EVENT_TYPES.length);
-  assert.equal(seenEffects.size, 8);
+  assert.equal(seenEffects.size, 7);
   assert.equal(state.runs["r-priv"]?.config.caps, undefined, "no default research caps");
   assert.equal(state.runs["r-priv"]?.championAttemptId, undefined, "invalidated champion cleared");
 
@@ -974,24 +1119,10 @@ test("Breaker 2: identical build failure loop pauses ONLY that lane and triggers
   assert.equal(teacher?.role, "teacher");
   assert.equal(teacher?.targetId, "lane-a");
 
-  // Valid planner epoch still dispatches lane-b while skipping paused lane-a!
-  const epoch = step(
-    s,
-    {
-      type: "planner.epoch_completed",
-      runId: "run-1",
-      epoch: 1,
-      valid: true,
-      assignments: [
-        { laneId: "lane-a", goal: "blocked work" },
-        { laneId: "lane-b", goal: "healthy work" },
-      ],
-    },
-    t + 100,
-  );
-  const turns = epoch.effects.filter((e) => e.kind === "invoke_harness_turn");
-  assert.equal(turns.length, 1);
-  assert.equal(turns[0]?.laneId, "lane-b");
+  // Run stays running; lane-a is paused while lane-b stays active and can still claim ideas!
+  assert.equal(s.runs["run-1"]?.status, "running");
+  assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.status, "paused");
+  assert.notEqual(s.runs["run-1"]?.lanes["lane-b"]?.status, "paused");
 });
 
 test("Breaker 3: first-class rejudge queues without eligible machine, dispatches when wall passes, preserves history", () => {
@@ -1116,27 +1247,23 @@ test("Breaker 3: first-class rejudge queues without eligible machine, dispatches
   assert.equal(attempt.rejudges[0]?.judgeVersion, "1.1.0");
 });
 
-test("Breaker 4: planner invalid-epoch drift switches to fallback model or pauses (never silent FIFO)", () => {
-  // Case A: Fallback model configured -> switches after 2 invalid epochs, then pauses if fallback also fails twice.
-  let s = setupMachineAndRun({
-    config: { plannerModel: "model-primary", plannerFallbackModel: "model-fallback" },
-  });
+test("P1 retired planner.epoch_completed is a deterministic replay no-op (REQ-094)", () => {
+  let s = setupMachineAndRun();
+  const prevSeq = s.seq;
 
+  // Historical valid and invalid planner.epoch_completed events advance seq/lastNow with zero effects and zero planner_failed Needs.
   const e1 = step(
     s,
     { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false, error: "bad json" },
     2000,
   );
+  assert.equal(e1.state.seq, prevSeq + 1);
+  assert.equal(e1.state.lastNow, 2000);
+  assert.deepEqual(e1.effects, []);
+  assert.equal(Object.keys(e1.state.needs).length, 0);
   s = e1.state;
-  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 1);
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "model-primary");
-  assert.equal(
-    e1.effects.some((e) => e.kind === "invoke_harness_turn"),
-    false,
-  );
 
-  // Valid epoch resets streak.
-  const eValid = step(
+  const e2 = step(
     s,
     {
       type: "planner.epoch_completed",
@@ -1147,66 +1274,9 @@ test("Breaker 4: planner invalid-epoch drift switches to fallback model or pause
     },
     2010,
   );
-  s = eValid.state;
-  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 0);
-  assert.equal(eValid.effects.filter((e) => e.kind === "invoke_harness_turn").length, 1);
-
-  // Two consecutive invalid epochs -> switches to fallback model, resets streak, does NOT pause yet.
-  s = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 3, valid: false, error: "schema" },
-    2020,
-  ).state;
-  const switched = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 4, valid: false, error: "schema" },
-    2030,
-  );
-  s = switched.state;
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "model-fallback");
-  assert.equal(s.runs["run-1"]?.planner.usedFallback, true);
-  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 0);
-  assert.equal(s.runs["run-1"]?.planner.paused, false);
-  assert.equal(Object.keys(s.needs).length, 0);
-  assert.equal(
-    switched.effects.some((e) => e.kind === "invoke_harness_turn"),
-    false,
-  );
-
-  // Two consecutive invalid epochs on fallback -> pauses planning & opens planner_failed need!
-  s = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 5, valid: false, error: "empty" },
-    2040,
-  ).state;
-  const paused = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 6, valid: false, error: "empty" },
-    2050,
-  );
-  s = paused.state;
-  assert.equal(s.runs["run-1"]?.planner.paused, true);
-  assert.equal(
-    paused.effects.some((e) => e.kind === "invoke_harness_turn"),
-    false,
-  );
-  const need = Object.values(s.needs).find((n) => n.kind === "planner_failed");
-  assert.ok(need);
-
-  // Case B: No fallback configured -> pauses immediately at 2nd invalid epoch.
-  let noFb = setupMachineAndRun({ runId: "run-nofb", config: { plannerModel: "only-model" } });
-  noFb = step(
-    noFb,
-    { type: "planner.epoch_completed", runId: "run-nofb", epoch: 1, valid: false },
-    3000,
-  ).state;
-  noFb = step(
-    noFb,
-    { type: "planner.epoch_completed", runId: "run-nofb", epoch: 2, valid: false },
-    3010,
-  ).state;
-  assert.equal(noFb.runs["run-nofb"]?.planner.paused, true);
-  assert.ok(Object.values(noFb.needs).some((n) => n.kind === "planner_failed"));
+  assert.equal(e2.state.seq, prevSeq + 2);
+  assert.equal(e2.state.lastNow, 2010);
+  assert.deepEqual(e2.effects, []);
 });
 
 test("Breaker 5: research oscillation freezes ONLY oscillating hypothesis, allows monotonic certainty gain", () => {
@@ -1694,7 +1764,7 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
     2030,
   ).state;
 
-  // First promotion triggers strategist (and skips sync_git because onChampion === "none").
+  // First promotion triggers bounded teacher (and skips sync_git because onChampion === "none").
   const p1 = step(
     s,
     {
@@ -1713,9 +1783,22 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
     false,
   );
   assert.equal(
-    p1.effects.some((e) => e.kind === "trigger_advisor" && e.role === "strategist"),
+    p1.effects.some((e) => e.kind === "trigger_advisor" && e.role === "teacher"),
     true,
   );
+  assert.ok(s.runs["run-1"]?.teacherRun);
+
+  // Finish the teacher run so lease clears, then verify cooldown window still suppresses regression trigger.
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "teacher",
+    },
+    3500,
+  ).state;
+  assert.equal(s.runs["run-1"]?.teacherRun, undefined);
 
   // Regression inside cooldown window (3000 + 5000 < 13000) is suppressed!
   const regSuppressed = step(
@@ -1732,11 +1815,11 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
   );
   s = regSuppressed.state;
   assert.equal(
-    regSuppressed.effects.some((e) => e.kind === "trigger_advisor" && e.role === "strategist"),
+    regSuppressed.effects.some((e) => e.kind === "trigger_advisor" && e.role === "teacher"),
     false,
   );
 
-  // After cooldown window (13_500 >= 3000 + 10_000), strategist triggers again!
+  // After cooldown window (13_500 >= 3000 + 10_000), teacher triggers again!
   const regTriggered = step(
     s,
     {
@@ -1751,11 +1834,11 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
   );
   s = regTriggered.state;
   assert.equal(
-    regTriggered.effects.some((e) => e.kind === "trigger_advisor" && e.role === "strategist"),
+    regTriggered.effects.some((e) => e.kind === "trigger_advisor" && e.role === "teacher"),
     true,
   );
 
-  // Advisor emits ScopedDirectives: global AVOID carve-out, lane-1-only focus, and expiring constraint.
+  // Advisor emits ScopedDirectives (historical role="strategist" replay also supported):
   const directives: readonly ScopedDirective[] = [
     {
       id: "d-avoid",
@@ -1782,55 +1865,27 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
     {
       type: "advisor.completed",
       runId: "run-1",
-      role: "strategist",
+      role: "teacher",
       directives,
     },
     14_000,
   ).state;
 
+  const runAfterDir = s.runs["run-1"];
+  assert.ok(runAfterDir);
   // Before expiry (14_500): lane-1 gets all 3; lane-2 gets d-avoid + d-expiring (not d-lane1).
-  const ep1 = step(
-    s,
-    {
-      type: "planner.epoch_completed",
-      runId: "run-1",
-      epoch: 1,
-      valid: true,
-      assignments: [
-        { laneId: "lane-1", goal: "g1" },
-        { laneId: "lane-2", goal: "g2" },
-      ],
-    },
-    14_500,
-  );
-  s = ep1.state;
-  const turns1 = ep1.effects.filter((e) => e.kind === "invoke_harness_turn");
-  const tLane1 = turns1.find((t) => t.laneId === "lane-1");
-  const tLane2 = turns1.find((t) => t.laneId === "lane-2");
   assert.deepEqual(
-    tLane1?.directives.map((d) => d.id),
+    selectActiveDirectives(runAfterDir, "lane-1", 14_500).map((d) => d.id),
     ["d-avoid", "d-lane1", "d-expiring"],
   );
   assert.deepEqual(
-    tLane2?.directives.map((d) => d.id),
+    selectActiveDirectives(runAfterDir, "lane-2", 14_500).map((d) => d.id),
     ["d-avoid", "d-expiring"],
   );
 
   // After expiry (15_500): d-expiring is excluded!
-  const ep2 = step(
-    s,
-    {
-      type: "planner.epoch_completed",
-      runId: "run-1",
-      epoch: 2,
-      valid: true,
-      assignments: [{ laneId: "lane-1", goal: "g3" }],
-    },
-    15_500,
-  );
-  const turn2 = ep2.effects.find((e) => e.kind === "invoke_harness_turn");
   assert.deepEqual(
-    turn2?.directives.map((d) => d.id),
+    selectActiveDirectives(runAfterDir, "lane-1", 15_500).map((d) => d.id),
     ["d-avoid", "d-lane1"],
   );
 });
@@ -1844,7 +1899,7 @@ test("deterministic multi-mode replay produces byte-identical JSON in < 10 ms wi
         runId: "r-hc",
         campaignId: "c1",
         mode: "hill_climb",
-        config: baseConfig({ live: true, plannerModel: "m-main", plannerFallbackModel: "m-fb" }),
+        config: baseConfig({ live: true }),
       },
     },
     {
@@ -2040,7 +2095,6 @@ test("resolveRunModelSpec: 5-level precedence, cross-provider non-inheritance, a
       fallback: { modelId: "claude-haiku-4-5" },
       roles: {
         worker: { effort: "high" },
-        planner: { modelId: "claude-opus-4-1", effort: "xhigh" },
         advisor: { providerId: "prv_openai" },
         research: { providerKind: "ollama" },
       },
@@ -2078,27 +2132,6 @@ test("resolveRunModelSpec: 5-level precedence, cross-provider non-inheritance, a
     modelId: "claude-sonnet-4-5",
     effort: "high",
   });
-  // Planner ignores lanes[laneId] even if laneId is passed; uses roles.planner over default
-  assert.deepEqual(resolveRunModelSpec(cfg, "planner", "lane-1", false), {
-    providerId: "prv_anth",
-    providerKind: "anthropic",
-    modelId: "claude-opus-4-1",
-    effort: "xhigh",
-  });
-  // Planner with usedFallback=true uses models.fallback merged over default (not failing roles.planner)
-  assert.deepEqual(resolveRunModelSpec(cfg, "planner", "lane-1", true), {
-    providerId: "prv_anth",
-    providerKind: "anthropic",
-    modelId: "claude-haiku-4-5",
-    effort: "medium",
-  });
-  // Worker is NOT switched to planner fallback when usedFallback=true
-  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-1", true), {
-    providerId: "prv_anth",
-    providerKind: "anthropic",
-    modelId: "claude-sonnet-4-6",
-    effort: "high",
-  });
   // Advisor switching providerId without modelId does NOT inherit default.modelId or default.providerKind
   assert.deepEqual(resolveRunModelSpec(cfg, "advisor"), {
     providerId: "prv_openai",
@@ -2109,17 +2142,22 @@ test("resolveRunModelSpec: 5-level precedence, cross-provider non-inheritance, a
     providerKind: "ollama",
     effort: "medium",
   });
-
-  // Legacy plannerModel / plannerFallbackModel compat (no models block)
-  const legacy = baseConfig({ plannerModel: "leg-plan", plannerFallbackModel: "leg-fb" });
-  assert.deepEqual(resolveRunModelSpec(legacy, "planner", undefined, false), {
-    modelId: "leg-plan",
+  // When roles.research is absent, "research" aliases to roles.worker
+  const researchAliasCfg = baseConfig({
+    models: {
+      default: { providerId: "prv_anth", modelId: "default-m", effort: "low" },
+      roles: { worker: { modelId: "worker-m", effort: "high" } },
+    },
   });
-  assert.deepEqual(resolveRunModelSpec(legacy, "planner", undefined, true), { modelId: "leg-fb" });
-  assert.deepEqual(resolveRunModelSpec(legacy, "worker", "lane-1", false), {});
+  assert.deepEqual(resolveRunModelSpec(researchAliasCfg, "research"), {
+    providerId: "prv_anth",
+    modelId: "worker-m",
+    effort: "high",
+  });
+  assert.deepEqual(resolveRunModelSpec(baseConfig(), "worker", "lane-1"), {});
 });
 
-test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports null clears, and resets planner fallback lock", () => {
+test("run.config_updated: deep-merges models/caps/resources/gitPolicy and supports null clears", () => {
   let s = setupMachineAndRun({
     config: {
       caps: { maxAttempts: 10, maxTurns: 20 },
@@ -2133,7 +2171,7 @@ test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports 
         },
         fallback: { modelId: "claude-haiku-4-5" },
         roles: {
-          planner: { modelId: "claude-opus-4-1", effort: "high" },
+          advisor: { modelId: "claude-opus-4-1", effort: "high" },
           worker: { effort: "low" },
         },
         lanes: {
@@ -2144,32 +2182,7 @@ test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports 
     },
   });
 
-  // Initial planner activeModel resolves from models.roles.planner
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-opus-4-1");
-
-  // Trip planner fallback via models.fallback (not only legacy plannerFallbackModel)
-  s = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false },
-    2000,
-  ).state;
-  s = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 2, valid: false },
-    2010,
-  ).state;
-  assert.equal(s.runs["run-1"]?.planner.usedFallback, true);
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-haiku-4-5");
-
-  // Accumulate 1 invalid epoch on fallback
-  s = step(
-    s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 3, valid: false },
-    2020,
-  ).state;
-  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 1);
-
-  // Non-planner patch (worker role + partial caps/resources/gitPolicy) preserves siblings & does NOT reset fallback
+  // Partial patch (worker role + partial caps/resources/gitPolicy) preserves siblings
   const r1 = step(
     s,
     {
@@ -2202,38 +2215,20 @@ test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports 
   });
   assert.equal(run1.config.models?.fallback, undefined);
   assert.deepEqual(run1.config.models?.roles?.worker, { effort: "high" });
-  assert.deepEqual(run1.config.models?.roles?.planner, {
+  assert.deepEqual(run1.config.models?.roles?.advisor, {
     modelId: "claude-opus-4-1",
     effort: "high",
   });
   assert.deepEqual(run1.config.models?.lanes, { "lane-1": { modelId: "claude-sonnet-4-6" } });
-  assert.equal(run1.planner.usedFallback, true);
-  assert.equal(run1.planner.invalidEpochStreak, 1);
   assert.equal("applyMode" in run1.config, false);
 
-  // Explicit planner model update MUST update activeModel & reset usedFallback=false, invalidEpochStreak=0
+  // Clearing roles.advisor falls back to models.default, and cross-provider default switch drops stale modelId/providerKind
   s = step(
     s,
     {
       type: "run.config_updated",
       runId: "run-1",
-      applyMode: "apply_now",
-      patch: { models: { roles: { planner: { modelId: "claude-opus-4-2" } } } },
-      actor: OWNER,
-    },
-    2040,
-  ).state;
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-opus-4-2");
-  assert.equal(s.runs["run-1"]?.planner.usedFallback, false);
-  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 0);
-
-  // Clearing roles.planner falls back to models.default, and cross-provider default switch drops stale modelId/providerKind
-  s = step(
-    s,
-    {
-      type: "run.config_updated",
-      runId: "run-1",
-      patch: { models: { roles: { planner: null }, default: { providerId: "prv_openai" } } },
+      patch: { models: { roles: { advisor: null }, default: { providerId: "prv_openai" } } },
       actor: OWNER,
     },
     2050,
@@ -2242,42 +2237,25 @@ test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports 
     providerId: "prv_openai",
     effort: "medium",
   });
-  assert.equal(s.runs["run-1"]?.config.models?.roles?.planner, undefined);
-  assert.equal(s.runs["run-1"]?.planner.activeModel, undefined);
+  assert.equal(s.runs["run-1"]?.config.models?.roles?.advisor, undefined);
 });
 
-test("breakers & attempt.submitted: worker/lane model resolution and immutable AttemptModelProvenance", () => {
+test("attempt.submitted: worker/lane model resolution and immutable AttemptModelProvenance", () => {
   let s = setupMachineAndRun({
     config: {
       models: {
         default: { providerId: "prv_1", modelId: "worker-default", effort: "medium" },
-        roles: { planner: { modelId: "planner-frontier" } },
+        roles: { advisor: { modelId: "advisor-frontier" } },
         lanes: { "lane-2": { modelId: "worker-lane-2" } },
       },
     },
   });
 
-  // Valid planner epoch resolves worker TurnContext.model per lane (NOT planner.activeModel!)
-  const epochRes = step(
-    s,
-    {
-      type: "planner.epoch_completed",
-      runId: "run-1",
-      epoch: 1,
-      valid: true,
-      assignments: [
-        { laneId: "lane-1", goal: "optimize matmul" },
-        { laneId: "lane-2", goal: "tune tiling" },
-      ],
-    },
-    2000,
-  );
-  s = epochRes.state;
-  const turns = epochRes.effects.filter((e) => e.kind === "invoke_harness_turn");
-  assert.equal(turns.length, 2);
-  assert.equal(turns[0]?.promptCtx.model, "worker-default");
-  assert.equal(turns[1]?.promptCtx.model, "worker-lane-2");
-  assert.equal(s.runs["run-1"]?.planner.activeModel, "planner-frontier");
+  const runCfg = s.runs["run-1"]?.config;
+  assert.ok(runCfg);
+  assert.equal(resolveRunModelSpec(runCfg, "worker", "lane-1").modelId, "worker-default");
+  assert.equal(resolveRunModelSpec(runCfg, "worker", "lane-2").modelId, "worker-lane-2");
+  assert.equal(resolveRunModelSpec(runCfg, "advisor").modelId, "advisor-frontier");
 
   // attempt.submitted stamps immutable AttemptModelProvenance that survives later model switches
   const prov1: AttemptModelProvenance = {
@@ -3684,10 +3662,10 @@ test("HIGH-13: duplicate creation guards and run.campaign_updated expectedRevisi
 });
 
 test("HIGH-14: auto-resolve superseded breaker Needs on resume/build-edit (never audit/approval) and dedup audit_hold", () => {
-  // 1. run.status_changed("running") resolves open infra_paused / build_loop / planner_failed Needs,
+  // 1. run.status_changed("running") resolves open infra_paused / build_loop / historical planner_failed Needs,
   //    preserves open audit_hold / audit_timeout / approval Needs, and allows subsequent breaker re-trips!
   let s = setupMachineAndRun({
-    config: { infraCrashLimit: 1, identicalBuildLimit: 1, plannerInvalidEpochLimit: 1 },
+    config: { infraCrashLimit: 1, identicalBuildLimit: 1 },
   });
   s = step(
     s,
@@ -3744,9 +3722,17 @@ test("HIGH-14: auto-resolve superseded breaker Needs on resume/build-edit (never
   assert.equal(s.attempts["att-hold"]?.pendingNeedId, firstHoldId);
   assert.equal(Object.values(s.needs).filter((n) => n.kind === "audit_hold").length, 1);
 
+  // Historical planner_failed Need opened directly still auto-resolves on run.status_changed("running")
   s = step(
     s,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false, error: "bad" },
+    {
+      type: "need.opened",
+      needId: "need-hist-planner",
+      runId: "run-1",
+      kind: "planner_failed",
+      scope: {},
+      summary: "historical planner failed need",
+    },
     2_020,
   ).state;
   s = step(
@@ -4039,7 +4025,7 @@ test("MED-07: RunState.startedAt, pendingAACalibrationEpoch, and persisted run.a
   assert.equal(JSON.stringify(replayed), JSON.stringify(s2));
 });
 
-test("MED-04: selectActiveDirectives and evaluatePlannerEpoch filter dismissed and expired directives", () => {
+test("MED-04: selectActiveDirectives filters dismissed and expired directives (including historical strategist replay)", () => {
   let s = setupMachineAndRun();
   s = step(
     s,
@@ -4071,24 +4057,6 @@ test("MED-04: selectActiveDirectives and evaluatePlannerEpoch filter dismissed a
   const active = selectActiveDirectives(run1, "lane-1", 2_000);
   assert.deepEqual(
     active.map((d) => d.id),
-    ["d-keep"],
-  );
-
-  const planRes = step(
-    s,
-    {
-      type: "planner.epoch_completed",
-      runId: "run-1",
-      epoch: 1,
-      valid: true,
-      assignments: [{ laneId: "lane-1", goal: "optimize" }],
-    },
-    2_000,
-  );
-  const turnEf = planRes.effects.find((ef) => ef.kind === "invoke_harness_turn");
-  assert.ok(turnEf && turnEf.kind === "invoke_harness_turn");
-  assert.deepEqual(
-    turnEf.directives.map((d) => d.id),
     ["d-keep"],
   );
 });
@@ -4356,25 +4324,8 @@ test("MED-10: cancelling job force-finishes after grace, pool-wide degraded limi
   assert.deepEqual(hbDrain.state.runs["r-cuda"]?.pendingRejudges, []);
   assert.ok(hbDrain.effects.some((ef) => ef.kind === "dispatch_job" && ef.machineId === "m-cuda"));
 
-  // 5. Editing planner model clears planner.paused & passing wall_checked clears stale wallDetail
-  let sPlan = setupMachineAndRun({ config: { plannerInvalidEpochLimit: 1 } });
-  sPlan = step(
-    sPlan,
-    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false, error: "bad json" },
-    2_000,
-  ).state;
-  assert.equal(sPlan.runs["run-1"]?.planner.paused, true);
-  sPlan = step(
-    sPlan,
-    {
-      type: "run.config_updated",
-      runId: "run-1",
-      patch: { plannerModel: "new-planner" },
-      actor: OWNER,
-    },
-    2_100,
-  ).state;
-  assert.equal(sPlan.runs["run-1"]?.planner.paused, false);
+  // 5. Passing wall_checked clears stale wallDetail
+  let sPlan = setupMachineAndRun();
 
   sPlan = step(
     sPlan,

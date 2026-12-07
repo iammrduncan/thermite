@@ -2706,3 +2706,419 @@ test("CLI telemetry namespace resolution: logs query|facets|context|tail vs Comp
     "Patching bounds check",
   );
 });
+
+test("CLI P1 actions: runs set-frontier, ideas CRUD, hierarchical KB commands, binary upload, and token collectionIds (REQ-094..096)", async () => {
+  // 1. Verify exact generated command paths for all 10 new P1 actions and zero planner/strategist CLI commands
+  const cmds = buildGeneratedCommands();
+  const byName = new Map(cmds.map((c) => [c.def.name, c]));
+  const expectedP1 = [
+    ["runs.set_frontier", "runs", "set-frontier"],
+    ["ideas.list", "ideas", "list"],
+    ["ideas.enqueue", "ideas", "enqueue"],
+    ["ideas.update", "ideas", "update"],
+    ["ideas.dismiss", "ideas", "dismiss"],
+    ["kb.collection_update", "kb", "collection-update"],
+    ["kb.tree", "kb", "tree"],
+    ["kb.item_update", "kb", "item-update"],
+    ["kb.item_delete", "kb", "item-delete"],
+    ["kb.item_upload", "kb", "item-upload"],
+  ] as const;
+  for (const [name, group, sub] of expectedP1) {
+    const cmd = byName.get(name);
+    assert.ok(cmd, `missing generated CLI command for ${name}`);
+    assert.equal(cmd.group, group);
+    assert.equal(cmd.subcommand, sub);
+    assert.equal(canonicalCliCommandPath(cmd.def), `thermite ${group} ${sub}`);
+  }
+  for (const cmd of cmds) {
+    assert.doesNotMatch(
+      `${cmd.def.name} ${cmd.group} ${cmd.subcommand}`,
+      /\b(planner|strategist)\b/i,
+      `dead planner/strategist CLI command must not exist: ${cmd.def.name}`,
+    );
+  }
+
+  const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+  const sampleIdea = {
+    ideaId: "idea:run_1:12",
+    runId: "run_1",
+    title: "Fuse shared-memory transpose kernel",
+    body: "Avoid bank conflicts with 33-col padding",
+    priority: "urgent",
+    score: 950,
+    status: "queued",
+    laneId: "lane-0",
+    payload: {
+      mode: "goal",
+      targetGoalIds: ["goal-fp16", "goal-perf"],
+      filesHint: ["src/transpose.cu"],
+    },
+    provenance: { producerKind: "teacher", producerId: "teacher:1", novel: true },
+    dedupeKey: "goal:fuse-shared-memory-transpose-kernel",
+    endorsements: 2,
+    endorsedBy: ["teacher:1", "owner:alice"],
+    enqueuedAt: 1_733_558_000_000,
+    updatedAt: 1_733_558_010_000,
+    releaseRetries: 0,
+  };
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    seen.push({ method, url, body });
+
+    if (url.endsWith("/v1/runs/run_1/frontier") && method === "POST") {
+      const req = (body ?? {}) as { attemptId?: string | null; laneId?: string };
+      return new Response(
+        JSON.stringify({
+          runId: "run_1",
+          pinnedBaseAttemptId: req.attemptId ?? null,
+          frontierAttemptId: req.attemptId ?? "att_2",
+          frontierGeneration: 4,
+          ...(req.laneId ? { laneId: req.laneId } : {}),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/runs/run_1/ideas") && method === "GET") {
+      return new Response(JSON.stringify({ runId: "run_1", ideas: [sampleIdea], total: 1 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/runs/run_1/ideas") && method === "POST") {
+      return new Response(JSON.stringify({ idea: sampleIdea, deduplicated: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/runs/run_1/ideas/") && url.endsWith("/dismiss") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          idea: { ...sampleIdea, status: "dismissed", dismissedReason: "obsolete" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/runs/run_1/ideas/") && method === "PATCH") {
+      return new Response(JSON.stringify({ idea: { ...sampleIdea, priority: "high" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/kb/collections/col_shared") && method === "PATCH") {
+      return new Response(
+        JSON.stringify({
+          collectionId: "col_shared",
+          name: "cuda-handbook",
+          kind: "shared",
+          autoGrantNewCampaigns: true,
+          itemCount: 14,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/kb/collections/col_1/upload") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          itemId: "99",
+          versionId: "v_99",
+          collectionId: "col_1",
+          path: "uploads/notes.pdf",
+          filename: "notes.pdf",
+          mime: "application/pdf",
+          rawSha256: "a".repeat(64),
+          sizeBytes: 9,
+          extractedChars: 42,
+          pages: 1,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/kb/collections") && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          collections: [
+            {
+              collectionId: "col_priv",
+              name: "thermy-memory",
+              kind: "private",
+              autoGrantNewCampaigns: false,
+              itemCount: 7,
+            },
+            {
+              collectionId: "col_shared",
+              name: "cuda-handbook",
+              kind: "shared",
+              autoGrantNewCampaigns: true,
+              itemCount: 14,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/kb/tree") && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          collectionId: "col_1",
+          prefix: "",
+          entries: [
+            { path: "attempt-log", name: "attempt-log", type: "folder", virtual: true },
+            {
+              path: "lessons/sm70-shared-mem.md",
+              name: "sm70-shared-mem.md",
+              type: "file",
+              itemId: "42",
+              kind: "lesson",
+              title: "SM70 Shared Memory Bank Conflicts",
+              virtual: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/kb/items/42") && method === "PATCH") {
+      return new Response(
+        JSON.stringify({
+          item: {
+            itemId: "42",
+            collectionId: "col_1",
+            slot: "owner",
+            kind: "lesson",
+            path: "lessons/cuda.md",
+            version: 3,
+            title: "Updated CUDA lesson",
+            content: "Pad shared memory rows by +1.",
+            authority: 90,
+            updatedAt: "2026-12-07T00:00:00.000Z",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/kb/items/42") && method === "DELETE") {
+      return new Response(JSON.stringify({ itemId: "42", collectionId: "col_1", deleted: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/tokens") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          grant: {
+            id: "grant_thermy",
+            label: "thermy-ops",
+            principalKind: "delegated_agent",
+            capabilities: ["runs:read", "kb:read", "kb:write"],
+            scope: { collectionIds: ["col_priv"] },
+            grantedBy: "owner",
+          },
+          token: "demo-token-placeholder",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: url } }), {
+      status: 404,
+    });
+  };
+
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-p1-"));
+  try {
+    const io = {
+      cwd: dir,
+      env: { THERMITE_URL: "http://127.0.0.1:8800" },
+      fetch: mockFetch,
+    };
+
+    // 2. `thermite runs set-frontier` (pin & unpin via null)
+    const pinRes = await invokeCli(
+      ["runs", "set-frontier", "run_1", "--attempt-id", "att_5", "--reason", "good base", "--json"],
+      io,
+    );
+    assert.equal(pinRes.code, 0, pinRes.stderr);
+    assert.equal(
+      (pinRes.json as { pinnedBaseAttemptId: string | null }).pinnedBaseAttemptId,
+      "att_5",
+    );
+
+    const unpinRes = await invokeCli(
+      ["runs", "set-frontier", "run_1", "--attempt-id", "null", "--json"],
+      io,
+    );
+    assert.equal(unpinRes.code, 0, unpinRes.stderr);
+    assert.equal(
+      (unpinRes.json as { pinnedBaseAttemptId: string | null }).pinnedBaseAttemptId,
+      null,
+    );
+    assert.deepEqual(seen.at(-1)?.body, { attemptId: null });
+
+    // 3. `thermite ideas list|enqueue|update|dismiss` + table output
+    const ideasListText = await invokeCli(["ideas", "list", "run_1"], io);
+    assert.equal(ideasListText.code, 0, ideasListText.stderr);
+    assert.equal(ANSI_RE.test(ideasListText.stdout), false);
+    assert.match(ideasListText.stdout, /idea:run_1:12/);
+    assert.match(ideasListText.stdout, /urgent/);
+    assert.match(ideasListText.stdout, /teacher/);
+    assert.match(ideasListText.stdout, /goal-fp16,goal-perf/);
+    assert.match(ideasListText.stdout, /Fuse shared-memory transpose kernel/);
+
+    const enqueueRes = await invokeCli(
+      [
+        "ideas",
+        "enqueue",
+        "run_1",
+        "--title",
+        "Fuse shared-memory transpose kernel",
+        "--priority",
+        "high",
+        "--target-goal-ids",
+        "goal-fp16,goal-perf",
+        "--files-hint",
+        "src/transpose.cu",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(enqueueRes.code, 0, enqueueRes.stderr);
+    assert.deepEqual(seen.at(-1)?.body, {
+      title: "Fuse shared-memory transpose kernel",
+      priority: "high",
+      targetGoalIds: ["goal-fp16", "goal-perf"],
+      filesHint: ["src/transpose.cu"],
+    });
+
+    const updateRes = await invokeCli(
+      [
+        "ideas",
+        "update",
+        "run_1",
+        "idea:run_1:12",
+        "--priority",
+        "high",
+        "--lane-id",
+        "null",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(updateRes.code, 0, updateRes.stderr);
+    assert.deepEqual(seen.at(-1)?.body, { priority: "high", laneId: null });
+
+    const dismissRes = await invokeCli(
+      ["ideas", "dismiss", "run_1", "idea:run_1:12", "--reason", "obsolete", "--json"],
+      io,
+    );
+    assert.equal(dismissRes.code, 0, dismissRes.stderr);
+    assert.equal((dismissRes.json as { idea: { status: string } }).idea.status, "dismissed");
+
+    // 4. `thermite kb collections-list|collection-update|tree|item-update|item-delete|item-upload`
+    const colsText = await invokeCli(["kb", "collections-list"], io);
+    assert.equal(colsText.code, 0, colsText.stderr);
+    assert.equal(ANSI_RE.test(colsText.stdout), false);
+    assert.match(colsText.stdout, /thermy-memory/);
+    assert.match(colsText.stdout, /private/);
+    assert.match(colsText.stdout, /cuda-handbook/);
+    assert.match(colsText.stdout, /\byes\b/);
+
+    const colUpd = await invokeCli(
+      ["kb", "collection-update", "col_shared", "--auto-grant-new-campaigns", "true", "--json"],
+      io,
+    );
+    assert.equal(colUpd.code, 0, colUpd.stderr);
+    assert.deepEqual(seen.at(-1)?.body, { autoGrantNewCampaigns: true });
+
+    const treeText = await invokeCli(
+      ["kb", "tree", "--collection-id", "col_1", "--prefix", "lessons/", "--depth", "2"],
+      io,
+    );
+    assert.equal(treeText.code, 0, treeText.stderr);
+    assert.equal(ANSI_RE.test(treeText.stdout), false);
+    assert.ok(seen.at(-1)?.url.includes("collectionId=col_1"));
+    assert.ok(seen.at(-1)?.url.includes("prefix=lessons%2F"));
+    assert.match(treeText.stdout, /attempt-log\//);
+    assert.match(treeText.stdout, /read-only/);
+    assert.match(treeText.stdout, /lessons\/sm70-shared-mem\.md/);
+
+    const itemUpd = await invokeCli(
+      [
+        "kb",
+        "item-update",
+        "42",
+        "--path",
+        "lessons/cuda.md",
+        "--kind",
+        "lesson",
+        "--expected-version",
+        "2",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(itemUpd.code, 0, itemUpd.stderr);
+    assert.deepEqual(seen.at(-1)?.body, {
+      path: "lessons/cuda.md",
+      kind: "lesson",
+      expectedVersion: 2,
+    });
+
+    const itemDel = await invokeCli(["kb", "item-delete", "42", "--json"], io);
+    assert.equal(itemDel.code, 0, itemDel.stderr);
+    assert.equal((itemDel.json as { deleted: boolean }).deleted, true);
+
+    const binPath = join(dir, "notes.pdf");
+    const rawBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a]);
+    await writeFile(binPath, rawBytes);
+    const itemUp = await invokeCli(
+      [
+        "kb",
+        "item-upload",
+        "col_1",
+        "--filename",
+        "notes.pdf",
+        "--mime",
+        "application/pdf",
+        "--kind",
+        "doc",
+        "--content-base64",
+        `@${binPath}`,
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(itemUp.code, 0, itemUp.stderr);
+    assert.deepEqual(seen.at(-1)?.body, {
+      filename: "notes.pdf",
+      mime: "application/pdf",
+      kind: "doc",
+      contentBase64: rawBytes.toString("base64"),
+    });
+
+    // 5. `thermite tokens create` with `PolicyScope.collectionIds`
+    const tokRes = await invokeCli(
+      [
+        "tokens",
+        "create",
+        "--label",
+        "thermy-ops",
+        "--principal-kind",
+        "delegated_agent",
+        "--profile",
+        "autonomous_delegate",
+        "--scope",
+        JSON.stringify({ collectionIds: ["col_priv"] }),
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(tokRes.code, 0, tokRes.stderr);
+    assert.deepEqual((seen.at(-1)?.body as { scope?: unknown })?.scope, {
+      collectionIds: ["col_priv"],
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

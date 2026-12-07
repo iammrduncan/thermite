@@ -211,7 +211,7 @@ describe("Run model selection & live mid-run model switching (Gate 6 M2)", () =>
     });
 
     const nonPortable = parseCampaignYaml(
-      `${MATMUL_CPU_SAMPLE_YAML}\nmodels:\n  default: { provider_kind: prv_local1, model: gpt-5 }\n  roles:\n    planner: { providerId: prv_local2, model: o3 }\n`,
+      `${MATMUL_CPU_SAMPLE_YAML}\nmodels:\n  default: { provider_kind: prv_local1, model: gpt-5 }\n  roles:\n    worker: { providerId: prv_local2, model: o3 }\n`,
       { strict: true },
     );
     assert.equal(nonPortable.valid, true);

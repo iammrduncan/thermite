@@ -589,4 +589,75 @@ describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", ()
     assert.match(logsHtml, /RuntimeError: CUDA illegal memory access \(exit 134\)/);
     assert.doesNotMatch(logsHtml, /border-l-(?:needs|wrong|good|working|primary|brand-accent)/);
   });
+
+  it("formats all 11 P1 domain events with clear labels, streams, and semantic tones in Explorer", () => {
+    const p1Cases: readonly {
+      evType: string;
+      expectedStream: string;
+      expectedTone: string;
+    }[] = [
+      { evType: "idea.enqueued", expectedStream: "event·idea", expectedTone: "working" },
+      { evType: "idea.updated", expectedStream: "event·idea", expectedTone: "none" },
+      { evType: "idea.claimed", expectedStream: "event·idea", expectedTone: "working" },
+      { evType: "idea.renewed", expectedStream: "event·idea", expectedTone: "none" },
+      { evType: "idea.released", expectedStream: "event·idea", expectedTone: "needs" },
+      { evType: "idea.completed", expectedStream: "event·idea", expectedTone: "good" },
+      { evType: "idea.dismissed", expectedStream: "event·idea", expectedTone: "none" },
+      { evType: "run.frontier_updated", expectedStream: "event·frontier", expectedTone: "good" },
+      { evType: "run.directive_added", expectedStream: "event·steer", expectedTone: "working" },
+      { evType: "teacher.triggered", expectedStream: "event·teacher", expectedTone: "working" },
+      { evType: "teacher.timed_out", expectedStream: "event·teacher", expectedTone: "needs" },
+    ];
+
+    const entries: ApiMod.LogEntry[] = p1Cases.map((tc, i) => ({
+      id: `ev:${i + 1}`,
+      atMs: 1_733_558_500_000 + i * 1000,
+      seq: 100 + i,
+      source: "domain_event",
+      stream: "event",
+      level: "info",
+      runId: "run_triton",
+      campaignId: "cmp_1",
+      attemptId: null,
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: null,
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: null,
+      message: `${tc.evType}: sample payload ${i}`,
+      meta: { eventType: tc.evType },
+    }));
+
+    for (let i = 0; i < p1Cases.length; i += 1) {
+      const tc = p1Cases[i];
+      const entry = entries[i];
+      assert.ok(tc && entry);
+      const label = explorerMod.formatDomainEventLabel(tc.evType);
+      assert.notEqual(label, tc.evType, `missing label for ${tc.evType}`);
+      assert.equal(explorerMod.formatSourceStream(entry), tc.expectedStream);
+      assert.equal(explorerMod.entryTone(entry), tc.expectedTone);
+      assert.match(explorerMod.formatExplorerEntryMessage(entry), new RegExp(label));
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(explorerMod.ExplorerStreamTable, {
+        entries,
+        selectedId: entries[0]?.id ?? null,
+        density: "compact",
+        runsById: new Map(),
+        machinesById: new Map(),
+        onSelect: () => {},
+      }),
+    );
+    assert.match(html, /event·idea/);
+    assert.match(html, /event·frontier/);
+    assert.match(html, /event·steer/);
+    assert.match(html, /event·teacher/);
+    assert.match(html, /Idea enqueued: sample payload 0/);
+    assert.match(html, /Frontier updated: sample payload 7/);
+    assert.match(html, /Teacher timed out: sample payload 10/);
+  });
 });

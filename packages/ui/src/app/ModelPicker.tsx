@@ -63,22 +63,90 @@ const LINK = "shrink-0 font-semibold text-brand-accent hover:underline";
 const TRIG =
   "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/50";
 const CARD = "flex max-w-[720px] flex-col gap-4 rounded-md border bg-sidebar p-4 text-sm";
-const SEL_SM = "max-w-none flex-1 [&_select]:h-8 [&_select]:text-xs";
+const SEL_SM = "max-w-none flex-1 [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs";
 const OFF_MSG = "Could not reach /models — showing defaults. Type any model ID.";
 
+export const TEACHER_INTERVAL_OPTIONS: readonly Readonly<{
+  value: number;
+  label: string;
+  shortLabel: string;
+}>[] = [
+  { value: 0, label: "Off (bootstrap & rescue only)", shortLabel: "Off" },
+  { value: 1_800_000, label: "30m", shortLabel: "30m" },
+  { value: Api.DEFAULT_TEACHER_INTERVAL_MS, label: "1h (default)", shortLabel: "1h" },
+  { value: 7_200_000, label: "2h", shortLabel: "2h" },
+  { value: 21_600_000, label: "6h", shortLabel: "6h" },
+];
+
+export function formatTeacherInterval(ms?: number): string {
+  const effective = ms === undefined ? Api.DEFAULT_TEACHER_INTERVAL_MS : ms;
+  if (!Number.isFinite(effective) || effective <= 0) return "Off";
+  if (effective % 86_400_000 === 0) return `${effective / 86_400_000}d`;
+  if (effective % 3_600_000 === 0) return `${effective / 3_600_000}h`;
+  if (effective % 60_000 === 0) return `${effective / 60_000}m`;
+  return `${Math.max(1, Math.round(effective / 1000))}s`;
+}
+
+export function TeacherCadenceSelect({
+  id,
+  value,
+  onChange,
+  disabled,
+  testId = "teacher-interval-select",
+  className = "max-w-[240px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs",
+}: {
+  id?: string;
+  value?: number;
+  onChange?: (nextMs: number) => void;
+  disabled?: boolean;
+  testId?: string;
+  className?: string;
+}) {
+  const effective =
+    value !== undefined && Number.isFinite(value) && value >= 0
+      ? Math.round(value)
+      : Api.DEFAULT_TEACHER_INTERVAL_MS;
+  const isPreset = TEACHER_INTERVAL_OPTIONS.some((o) => o.value === effective);
+
+  return (
+    <M.Select
+      id={id}
+      data-testid={testId}
+      aria-label="Periodic Teacher cadence"
+      value={String(effective)}
+      disabled={disabled || !onChange}
+      onChange={(e) => {
+        if (!onChange) return;
+        const parsed = Number.parseInt(e.target.value, 10);
+        if (Number.isInteger(parsed) && parsed >= 0) onChange(parsed);
+      }}
+      className={className}
+    >
+      {TEACHER_INTERVAL_OPTIONS.map((opt) => (
+        <P.NativeSelectOption key={opt.value} value={String(opt.value)}>
+          {opt.label}
+        </P.NativeSelectOption>
+      ))}
+      {!isPreset && (
+        <P.NativeSelectOption value={String(effective)}>
+          Custom ({formatTeacherInterval(effective)})
+        </P.NativeSelectOption>
+      )}
+    </M.Select>
+  );
+}
+
 const ROLE_HELP = {
-  worker: "Implements candidate code changes and runs experiments on each attempt.",
-  planner: "Plans and assigns upcoming experiment directions across worker lanes.",
+  worker:
+    "Runs the core campaign loop across Goal, Hill-Climb, and Research modes inside its isolated workspace.",
   teacher:
-    "Provides independent high-leverage guidance and scoped directives (avoid, focus, constraint) for upcoming experiments. With multiple teachers, all run in parallel.",
+    "Runs at bootstrap, on stuck-run rescue, and on a periodic non-overlapping cadence to research, review progress, update KB, curate the Priority Idea Queue, and inject 1 novel idea.",
   combiner:
-    "Synthesizes multiple independent teacher reviews into one unified set of directives without dropping distinct ideas.",
-  auditor:
-    "Inspects candidate attempts for defects, benchmark gaming, overfitting, or contract violations.",
-  strategist:
-    "Analyzes recent trial outcomes (promotions and regressions) and emits actionable directives (avoid, focus, constraint) to steer upcoming attempts.",
+    "Optional multi-teacher synthesis step inside Teacher that merges outputs when 2 or more teacher models are configured.",
   reviewer:
-    "Reviews whether a goal attempt genuinely satisfies the campaign's acceptance criteria.",
+    "Main first judge with public worker-equivalent visibility; validates criteria and writes distilled KB lessons.",
+  auditor:
+    "Critical anti-gamer and hidden-verification gate with zero KB writes; checks cumulative diffs and hidden suites.",
 } as const;
 
 const toSpec = (p?: Pv, modelId?: string, effort?: Api.ReasoningEffort): Spec => ({
@@ -504,7 +572,6 @@ function cleanAdvisors(next: AdvCfg): AdvCfg | undefined {
     ...(hasMultiTeachers && next.combiner?.modelId ? { combiner: next.combiner } : {}),
     ...(hasMultiTeachers && next.combinerEnabled === false ? { combinerEnabled: false } : {}),
     ...(next.auditor?.modelId ? { auditor: next.auditor } : {}),
-    ...(next.strategist?.modelId ? { strategist: next.strategist } : {}),
     ...(next.reviewer?.modelId ? { reviewer: next.reviewer } : {}),
   };
   return Object.keys(out).length > 0 ? out : undefined;
@@ -519,9 +586,12 @@ export function ModelPicker(p: {
   disabled?: boolean;
   refreshSeq?: number;
   statusLabel?: string;
+  teacherIntervalMs?: number;
+  onTeacherIntervalMsChange?: (nextMs: number) => void;
+  defaultRolesOpen?: boolean;
 }) {
   const id = useId();
-  const [rolesOpen, setRolesOpen] = useState(false);
+  const [rolesOpen, setRolesOpen] = useState(Boolean(p.defaultRolesOpen));
   const enabled = useMemo(() => p.providers.filter((x) => x.enabled), [p.providers]);
   const modelsCache = useProviderModelsCache(enabled);
   const def = p.value.default;
@@ -531,20 +601,25 @@ export function ModelPicker(p: {
     defaultProviderFor(enabled);
 
   const roleN = countRoleOverrides(p.value);
+  const showTeacherCadence =
+    p.onTeacherIntervalMsChange !== undefined || p.teacherIntervalMs !== undefined;
+  const hasCustomTeacherInterval =
+    p.teacherIntervalMs !== undefined && p.teacherIntervalMs !== Api.DEFAULT_TEACHER_INTERVAL_MS;
   const roleTag = [
     roleN ? `${roleN} override${roleN > 1 ? "s" : ""}` : "",
     p.value.fallback?.modelId ? "+ fallback" : "",
+    hasCustomTeacherInterval ? `Teacher ${formatTeacherInterval(p.teacherIntervalMs)}` : "",
   ]
     .filter(Boolean)
-    .join(" ");
+    .join(" · ");
 
   const setDef = (patch: Partial<Spec>) =>
     p.onChange({ ...p.value, default: { ...toSpec(prov), ...def, ...patch } });
 
-  const setCoreRole = (k: "worker" | "planner", next?: Spec) => {
+  const setWorkerRole = (next?: Spec) => {
     const roles: Partial<Record<Api.ModelRole, Spec>> = { ...(p.value.roles ?? {}) };
-    if (next) roles[k] = next;
-    else delete roles[k];
+    if (next) roles.worker = next;
+    else delete roles.worker;
     const { roles: _r, ...rest } = p.value;
     p.onChange(Object.keys(roles).length ? { ...rest, roles } : rest);
   };
@@ -606,7 +681,7 @@ export function ModelPicker(p: {
       aria-label={o.aria}
       disabled={p.disabled}
       value={val}
-      className={o.sm ? SEL_SM : "max-w-none flex-1"}
+      className={o.sm ? SEL_SM : "max-w-none flex-1 [&_select]:text-base sm:[&_select]:text-sm"}
       onChange={(e) => {
         const x = enabled.find((i) => i.id === e.target.value);
         if (x) onPick(x);
@@ -696,35 +771,34 @@ export function ModelPicker(p: {
             </span>
           </button>
         </P.CollapsibleTrigger>
-        <P.CollapsibleContent className="flex flex-col gap-2.5 border-t px-3 py-2.5">
-          {(
-            [
-              ["worker", "Worker"],
-              ["planner", "Planner"],
-            ] as const
-          ).map(([key, label]) => (
-            <div key={key} className="flex flex-col gap-1">
-              <span className="inline-flex items-center gap-1.5">
-                <span className={LBL}>{label}</span>
-                <M.Info>{ROLE_HELP[key]}</M.Info>
-              </span>
-              <CrossProviderModelBox
-                providers={enabled}
-                catalog={p.catalog}
-                modelsCache={modelsCache}
-                fallbackProvider={prov}
-                value={p.value.roles?.[key]}
-                placeholder="Same as run model"
-                clearLabel="Same as run model"
-                disabled={p.disabled}
-                onChange={(next) => setCoreRole(key, next)}
-              />
-            </div>
-          ))}
+        <P.CollapsibleContent className="flex flex-col gap-3 border-t px-3 py-2.5">
+          <div className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1.5">
+              <span className={LBL}>Worker</span>
+              <M.Info>{ROLE_HELP.worker}</M.Info>
+            </span>
+            <CrossProviderModelBox
+              providers={enabled}
+              catalog={p.catalog}
+              modelsCache={modelsCache}
+              fallbackProvider={prov}
+              value={p.value.roles?.worker}
+              placeholder="Same as run model"
+              clearLabel="Same as run model"
+              disabled={p.disabled}
+              onChange={setWorkerRole}
+            />
+          </div>
 
-          <div className="flex flex-col gap-2 border-t pt-2.5">
+          <div
+            data-testid="model-picker-teacher-card"
+            className="flex flex-col gap-2.5 rounded-md border border-border bg-sidebar/40 p-2.5"
+          >
             <div className="flex items-center justify-between gap-2">
-              <span className={SUB_LBL}>Advisors</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className={LBL}>Teacher</span>
+                <M.Info>{ROLE_HELP.teacher}</M.Info>
+              </span>
               {teacherList.length < MAX_TEACHERS && (
                 <P.Button
                   type="button"
@@ -746,23 +820,22 @@ export function ModelPicker(p: {
               const slotKey = TEACHER_SLOT_KEYS[idx] ?? `teacher-slot-${tSpec.modelId ?? "empty"}`;
               return (
                 <div key={slotKey} className="flex flex-col gap-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className={LBL}>Teacher {idx + 1}</span>
-                      <M.Info>{ROLE_HELP.teacher}</M.Info>
-                    </span>
-                    {!isPrimary && (
-                      <button
-                        type="button"
-                        disabled={p.disabled}
-                        onClick={() => removeTeacherAt(idx)}
-                        aria-label={`Remove Teacher ${idx + 1}`}
-                        className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-quiet transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-                      >
-                        <XIcon className="size-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
+                  {(hasMultiTeachers || !isPrimary) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-soft">Teacher {idx + 1}</span>
+                      {!isPrimary && (
+                        <button
+                          type="button"
+                          disabled={p.disabled}
+                          onClick={() => removeTeacherAt(idx)}
+                          aria-label={`Remove Teacher ${idx + 1}`}
+                          className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-quiet transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                        >
+                          <XIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <CrossProviderModelBox
                     providers={enabled}
                     catalog={p.catalog}
@@ -779,7 +852,10 @@ export function ModelPicker(p: {
             })}
 
             {hasMultiTeachers && (
-              <div className="flex flex-col gap-1 rounded-md border bg-sidebar/60 p-2">
+              <div
+                data-testid="model-picker-combiner"
+                className="flex flex-col gap-1.5 rounded-sm border border-border bg-background p-2"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5">
                     <span className={LBL}>Combiner</span>
@@ -818,11 +894,40 @@ export function ModelPicker(p: {
               </div>
             )}
 
+            {showTeacherCadence && (
+              <div className="flex flex-col gap-1.5 border-t border-border pt-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <label
+                    htmlFor={`${id}-teacher-interval`}
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Periodic Teacher cadence{" "}
+                    <span className="font-mono text-[11px] font-normal text-quiet">
+                      (teacherIntervalMs)
+                    </span>
+                  </label>
+                  <p className="text-[11px] text-quiet">
+                    Non-overlapping schedule; skips if a prior Teacher run is active.
+                  </p>
+                </div>
+                <TeacherCadenceSelect
+                  id={`${id}-teacher-interval`}
+                  testId="model-picker-teacher-interval"
+                  value={p.teacherIntervalMs}
+                  onChange={p.onTeacherIntervalMsChange}
+                  disabled={p.disabled}
+                  className="w-full shrink-0 sm:w-[190px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2 border-t pt-2.5">
+            <span className={SUB_LBL}>Judges</span>
             {(
               [
-                ["auditor", "Auditor"],
-                ["strategist", "Strategist"],
                 ["reviewer", "Reviewer"],
+                ["auditor", "Auditor"],
               ] as const
             ).map(([key, label]) => (
               <div key={key} className="flex flex-col gap-1">

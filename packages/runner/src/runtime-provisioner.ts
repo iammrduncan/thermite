@@ -9,19 +9,24 @@ import {
 import type * as M from "@thermite/core/machine";
 import { DEFAULT_PREWARM_TIMEOUT_MS } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
+import { isSafeBuildCacheVolumeName } from "@thermite/core/plugin";
 import type { RunnerJobRuntimeSpec } from "./nats.ts";
 import { spawnInProcessGroup } from "./pgid.ts";
 import {
+  buildCacheVolumeLabels,
   type ContainerEngine,
   type ContainerExecRunner,
   DEFAULT_MAX_PROCS,
   DEFAULT_TMPFS_MB,
   DEFAULT_WALL_IMAGE,
+  ensureBuildCacheVolume,
+  validateCacheMount,
 } from "./wall/container.ts";
 
 type R<T> = Readonly<T>;
 
 export const DEFAULT_MAX_ARTIFACT_CACHE_GB = 200;
+export const DEFAULT_MAX_BUILD_CACHE_GB = 20;
 export const DEFAULT_MIN_FREE_DISK_GB = 10;
 export const ARTIFACT_LIST_CACHE_TTL_MS = 60_000;
 export const MAX_ADVERTISED_ARTIFACTS = 200;
@@ -32,6 +37,7 @@ export type RunnerRuntimePolicy = R<{
   allowDockerfileBuild?: boolean;
   requireDigestPin?: boolean;
   maxCacheGb?: number;
+  maxBuildCacheGb?: number;
   artifacts?: R<Record<string, string>>;
   allowedHostEnv?: readonly string[];
   artifactStorage?: M.ArtifactStorageTarget;
@@ -80,18 +86,33 @@ export type PreparedRuntime = R<{
   release(): Promise<void>;
 }>;
 
-export type PruneCacheScope = "images" | "artifacts" | "all";
+export type PruneCacheScope = "images" | "artifacts" | "build_cache" | "all";
 export type PruneCacheOptions = R<{
   maxCacheGb?: number;
   all?: boolean;
   scope?: PruneCacheScope;
   slug?: string;
+  runId?: string;
 }>;
 export type PruneCacheResult = R<{
   reclaimedBytes: number;
   cacheUsedBytes: number;
   prunedRefs: readonly string[];
   skippedActiveRefs?: readonly string[];
+}>;
+export type PrepareBuildCacheInput = R<{
+  runId: string;
+  laneId?: string;
+  epoch?: number | string;
+  cacheMounts: readonly P.WallCacheMount[];
+  blockedTargets?: ReadonlySet<string>;
+  skipContainerVolumes?: boolean;
+  maxBuildCacheGb?: number;
+  signal?: AbortSignal;
+}>;
+export type PreparedBuildCache = R<{
+  mounts: readonly P.WallCacheMount[];
+  release(): Promise<void>;
 }>;
 
 export type RunArtifactOpInput = R<{
@@ -127,6 +148,7 @@ export type ManagedOciVolumeInfo = R<{
 
 export type RuntimeProvisioner = R<{
   prepare(input: PrepareRuntimeInput): Promise<PreparedRuntime>;
+  prepareBuildCache?(input: PrepareBuildCacheInput): Promise<PreparedBuildCache>;
   pruneCache(opts?: PruneCacheOptions): Promise<PruneCacheResult>;
   listArtifacts(): Promise<readonly M.MachineArtifactInfo[]>;
   getCapabilities(
@@ -140,11 +162,23 @@ export type RuntimeProvisioner = R<{
   ): Promise<void>;
   removeVolume(volumeName: string): Promise<void>;
   listVolumes(filterLabels?: R<Record<string, string>>): Promise<readonly ManagedOciVolumeInfo[]>;
+  listBuildCacheVolumes?(
+    filterLabels?: R<Record<string, string>>,
+  ): Promise<readonly ManagedOciVolumeInfo[]>;
   getArtifactCacheDir(providerId: string): string;
 }>;
 
 type CacheEntry = { ref: string; digest: string; sizeBytes: number; lastUsedAt: number };
 type CacheState = { entries: Record<string, CacheEntry> };
+type BuildCacheEntry = {
+  volumeName: string;
+  runId?: string;
+  epoch?: string;
+  laneId?: string;
+  sizeBytes: number;
+  lastUsedAt: number;
+};
+type BuildCacheState = { entries: Record<string, BuildCacheEntry> };
 
 const DEFAULT_MAX_CACHE_GB = 40;
 const DEFAULT_PREPARE_TIMEOUT_MS = 600_000;
@@ -242,6 +276,7 @@ export async function listManagedOciVolumes(
   exec: ContainerExecRunner,
   filterLabels?: R<Record<string, string>>,
   signal?: AbortSignal,
+  validateName: (name: string) => boolean = (n) => isValidSafeVolumeName(n) && !n.includes(".."),
 ): Promise<readonly ManagedOciVolumeInfo[]> {
   const lsArgs = [engine, "volume", "ls"];
   const entries = Object.entries(filterLabels ?? {}).filter(
@@ -264,7 +299,7 @@ export async function listManagedOciVolumes(
       lsRes.stdout
         .split(/\r?\n/)
         .map((s) => s.trim())
-        .filter((s) => s.length > 0 && isValidSafeVolumeName(s) && !s.includes("..")),
+        .filter((s) => s.length > 0 && validateName(s)),
     ),
   ];
   if (names.length === 0) return [];
@@ -293,7 +328,7 @@ export async function listManagedOciVolumes(
     const rawName =
       typeof obj.Name === "string" ? obj.Name : typeof obj.name === "string" ? obj.name : "";
     const name = rawName.trim();
-    if (!name || !isValidSafeVolumeName(name) || name.includes("..")) continue;
+    if (!name || !validateName(name)) continue;
     const rawLabels = obj.Labels ?? obj.labels;
     const labels: Record<string, string> = {};
     if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
@@ -304,6 +339,20 @@ export async function listManagedOciVolumes(
     out.push({ name, labels });
   }
   return out;
+}
+
+export async function listBuildCacheOciVolumes(
+  engine: ContainerEngine,
+  exec: ContainerExecRunner,
+  filterLabels?: R<Record<string, string>>,
+  signal?: AbortSignal,
+): Promise<readonly ManagedOciVolumeInfo[]> {
+  const labels: Record<string, string> = {
+    "thermite.managed": "true",
+    "thermite.kind": "build_cache",
+    ...(filterLabels ?? {}),
+  };
+  return listManagedOciVolumes(engine, exec, labels, signal, isSafeBuildCacheVolumeName);
 }
 
 function parsePrepareDedupKey(line: string): string | null {
@@ -486,29 +535,449 @@ function extractMountFromOpParams(
   };
 }
 
-async function hashContextTree(contextDir: string): Promise<string> {
+const GLOB_META_RE = /[*?[]/;
+const REMOTE_URL_RE = /^(?:https?:\/\/|git:\/\/|git@|ssh:\/\/)/i;
+const HEREDOC_RE = /<<(-)?\s*(?:["']([^"']+)["']|([A-Za-z_][A-Za-z0-9_]*))/;
+
+function matchSegmentGlob(seg: string, pat: string): boolean {
+  let si = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starSi = 0;
+  while (si < seg.length) {
+    if (pi < pat.length && (pat[pi] === "?" || pat[pi] === seg[si])) {
+      si += 1;
+      pi += 1;
+    } else if (pi < pat.length && pat[pi] === "*") {
+      starPi = pi;
+      starSi = si;
+      pi += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starSi += 1;
+      si = starSi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === "*") pi += 1;
+  return pi === pat.length;
+}
+
+export function matchContextGlob(relPosixPath: string, pattern: string): boolean {
+  const pathSegs = relPosixPath.split("/").filter(Boolean);
+  const patSegs = pattern.split("/").filter(Boolean);
+  const n = pathSegs.length;
+  const m = patSegs.length;
+  let prev = new Uint8Array(m + 1);
+  prev[0] = 1;
+  for (let j = 1; j <= m; j += 1) {
+    if (patSegs[j - 1] === "**") prev[j] = prev[j - 1] ?? 0;
+  }
+  for (let i = 1; i <= n; i += 1) {
+    const curr = new Uint8Array(m + 1);
+    const seg = pathSegs[i - 1] ?? "";
+    for (let j = 1; j <= m; j += 1) {
+      const p = patSegs[j - 1] ?? "";
+      if (p === "**") {
+        curr[j] = (curr[j - 1] ?? 0) | (prev[j] ?? 0) ? 1 : 0;
+      } else if ((prev[j - 1] ?? 0) === 1 && matchSegmentGlob(seg, p)) {
+        curr[j] = 1;
+      }
+    }
+    prev = curr;
+  }
+  return prev[m] === 1;
+}
+
+type DockerignoreRule = R<{ negated: boolean; pattern: string }>;
+
+function normalizeDockerPattern(raw: string): string {
+  const norm = raw.trim().replaceAll("\\", "/");
+  const stripped = norm.replace(/^(?:\.\/|\/)+/, "").replace(/\/+$/, "");
+  return stripped;
+}
+
+export function parseDockerignore(
+  content: string,
+): (relPosixPath: string, isDir?: boolean) => boolean {
+  const rules: DockerignoreRule[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const negated = trimmed.startsWith("!");
+    const body = normalizeDockerPattern(negated ? trimmed.slice(1) : trimmed);
+    if (!body) continue;
+    rules.push({ negated, pattern: body });
+  }
+  return (relPosixPath: string) => {
+    const clean = normalizeDockerPattern(relPosixPath);
+    if (!clean) return false;
+    const parts = clean.split("/");
+    if (parts[0] === ".git" || parts[0] === ".thermite-artifacts") return true;
+    let ignored = false;
+    for (const rule of rules) {
+      let matched = matchContextGlob(clean, rule.pattern);
+      if (!matched && parts.length > 1) {
+        let prefix = "";
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          prefix = i === 0 ? (parts[i] ?? "") : `${prefix}/${parts[i] ?? ""}`;
+          if (matchContextGlob(prefix, rule.pattern)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) ignored = !rule.negated;
+    }
+    return ignored;
+  };
+}
+
+function splitShellTokens(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let inTok = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? "";
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        i += 1;
+        cur += raw[i] ?? "";
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inTok = true;
+    } else if (/\s/.test(ch)) {
+      if (inTok) {
+        tokens.push(cur);
+        cur = "";
+        inTok = false;
+      }
+    } else if (ch === "\\" && i + 1 < raw.length) {
+      i += 1;
+      cur += raw[i] ?? "";
+      inTok = true;
+    } else {
+      cur += ch;
+      inTok = true;
+    }
+  }
+  if (inTok) tokens.push(cur);
+  return tokens;
+}
+
+function expandDockerfileVars(
+  token: string,
+  args: ReadonlyMap<string, string>,
+): { value: string; unresolved: boolean } {
+  let unresolved = false;
+  const value = token.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-)([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (full, bracedName?: string, op?: string, fallback?: string, bareName?: string) => {
+      const name = bracedName ?? bareName ?? "";
+      const hit = args.get(name);
+      if (hit !== undefined && (op !== ":-" || hit.length > 0)) return hit;
+      if (fallback !== undefined) return fallback;
+      unresolved = true;
+      return full;
+    },
+  );
+  return { value, unresolved };
+}
+
+export type ParsedDockerfileContextSources = R<{
+  sources: readonly string[];
+  hasWildcardRoot: boolean;
+}>;
+
+export function parseDockerfileContextSources(
+  dockerfileBytes: string,
+  buildArgs?: R<Record<string, string>>,
+): ParsedDockerfileContextSources {
+  const rawLines = dockerfileBytes.split(/\r?\n/);
+  let escapeChar = "\\";
+  let lineIdx = 0;
+  while (lineIdx < rawLines.length) {
+    const t = (rawLines[lineIdx] ?? "").trim();
+    if (!t) {
+      lineIdx += 1;
+      continue;
+    }
+    const escMatch = /^#\s*escape\s*=\s*([\\`])\s*$/i.exec(t);
+    if (escMatch?.[1]) {
+      escapeChar = escMatch[1];
+      lineIdx += 1;
+      continue;
+    }
+    if (t.startsWith("#")) {
+      lineIdx += 1;
+      continue;
+    }
+    break;
+  }
+
+  // Unfold logical instructions while skipping comments and heredoc bodies
+  const instructions: string[] = [];
+  let heredocDelim: { delim: string; stripTabs: boolean } | null = null;
+  let buf = "";
+  for (let i = lineIdx; i < rawLines.length; i += 1) {
+    const line = rawLines[i] ?? "";
+    if (heredocDelim) {
+      const cmp = heredocDelim.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (cmp === heredocDelim.delim) heredocDelim = null;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (buf) {
+        instructions.push(buf);
+        buf = "";
+      }
+      continue;
+    }
+    if (trimmed.startsWith("#")) {
+      continue;
+    }
+    const endsWithEscape =
+      trimmed.endsWith(escapeChar) && !trimmed.endsWith(`${escapeChar}${escapeChar}`);
+    const piece = endsWithEscape ? trimmed.slice(0, -1).trimEnd() : trimmed;
+    buf = buf ? `${buf} ${piece}` : piece;
+    if (!endsWithEscape) {
+      instructions.push(buf);
+      const hd = HEREDOC_RE.exec(buf);
+      if (hd) {
+        const delim = hd[2] ?? hd[3];
+        if (delim) heredocDelim = { delim, stripTabs: hd[1] === "-" };
+      }
+      buf = "";
+    }
+  }
+  if (buf) instructions.push(buf);
+
+  const argMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(buildArgs ?? {})) argMap.set(k, v);
+
+  const sources: string[] = [];
+  const seen = new Set<string>();
+  let hasWildcardRoot = false;
+
+  for (const instr of instructions) {
+    const argMatch = /^ARG\s+(.+)$/i.exec(instr);
+    if (argMatch?.[1]) {
+      for (const part of splitShellTokens(argMatch[1])) {
+        const eq = part.indexOf("=");
+        if (eq > 0) {
+          const k = part.slice(0, eq).trim();
+          const v = part.slice(eq + 1);
+          if (k && !argMap.has(k)) argMap.set(k, v);
+        }
+      }
+      continue;
+    }
+
+    const m = /^(COPY|ADD)\s+([\s\S]+)$/i.exec(instr);
+    if (!m?.[1] || !m[2]) continue;
+    const op = m[1].toUpperCase();
+    let rest = m[2].trim();
+    let fromStage = false;
+    while (rest.startsWith("--")) {
+      const sp = rest.search(/\s/);
+      const flag = sp >= 0 ? rest.slice(0, sp) : rest;
+      if (/^--from=/i.test(flag)) fromStage = true;
+      rest = sp >= 0 ? rest.slice(sp).trimStart() : "";
+    }
+    if (fromStage || !rest) continue;
+
+    let tokens: string[];
+    if (rest.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(rest) as unknown;
+        if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+          tokens = parsed;
+        } else {
+          tokens = splitShellTokens(rest);
+        }
+      } catch {
+        tokens = splitShellTokens(rest);
+      }
+    } else {
+      tokens = splitShellTokens(rest);
+    }
+    if (tokens.length < 2) continue;
+    const srcTokens = tokens.slice(0, -1);
+
+    for (const rawTok of srcTokens) {
+      if (rawTok.startsWith("<<")) continue;
+      if (op === "ADD" && REMOTE_URL_RE.test(rawTok)) continue;
+      const expanded = expandDockerfileVars(rawTok, argMap);
+      if (expanded.unresolved) {
+        hasWildcardRoot = true;
+        continue;
+      }
+      if (op === "ADD" && REMOTE_URL_RE.test(expanded.value)) continue;
+      const norm = normalizeDockerPattern(expanded.value);
+      if (!norm || norm === "." || norm === "*" || norm === "**" || norm === "**/*") {
+        hasWildcardRoot = true;
+        continue;
+      }
+      if (norm.split("/").some((seg) => seg === "..")) {
+        hasWildcardRoot = true;
+        continue;
+      }
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        sources.push(norm);
+      }
+    }
+  }
+
+  return { sources, hasWildcardRoot };
+}
+
+export async function hashDockerfileContext(
+  contextDir: string,
+  dockerfileBytes: string,
+  opts?: R<{ buildArgs?: R<Record<string, string>>; dockerfileRelPath?: string }>,
+): Promise<string> {
   const root = await fs.realpath(contextDir);
-  const hash = createHash("sha256");
-  const files: string[] = [];
-  const walk = async (dir: string) => {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+  const parsed = parseDockerfileContextSources(dockerfileBytes, opts?.buildArgs);
+  if (!parsed.hasWildcardRoot && parsed.sources.length === 0) {
+    return sha256("NO_CONTEXT_INPUTS\0");
+  }
+
+  // Load .dockerignore (BuildKit precedence: <dockerfile>.dockerignore, then <context>/.dockerignore)
+  let dockerignoreContent = "";
+  const candidateIgnores: string[] = [];
+  if (opts?.dockerfileRelPath) {
+    const dfIgnore = path.resolve(root, `${opts.dockerfileRelPath}.dockerignore`);
+    if (inside(root, dfIgnore)) candidateIgnores.push(dfIgnore);
+  }
+  candidateIgnores.push(path.join(root, ".dockerignore"));
+  for (const igPath of candidateIgnores) {
+    try {
+      dockerignoreContent = await fs.readFile(igPath, "utf8");
+      break;
+    } catch (err) {
+      if (!isErrno(err, "ENOENT")) throw err;
+    }
+  }
+  const hasNegations = dockerignoreContent.split(/\r?\n/).some((l) => l.trim().startsWith("!"));
+  const isIgnored = parseDockerignore(dockerignoreContent);
+
+  const matchedRelFiles = new Set<string>();
+  const missingSources = new Set<string>();
+
+  const walkDir = async (
+    dir: string,
+    filter?: (rel: string) => boolean,
+    maxDepth?: number,
+    curDepth = 0,
+    descendPredicate?: (rel: string) => boolean,
+  ) => {
+    if (matchedRelFiles.size >= MAX_CONTEXT_HASH_FILES) return;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      if (isErrno(err, "ENOENT") || isErrno(err, "ENOTDIR")) return;
+      throw err;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const e of entries) {
       if (e.name === ".git" || e.name === ".thermite-artifacts") continue;
-      const full = path.join(dir, e.name);
       if (e.isSymbolicLink()) continue;
+      const full = path.join(dir, e.name);
+      const rel = path.relative(root, full).replaceAll(path.sep, "/");
       if (e.isDirectory()) {
-        await walk(full);
+        if (!hasNegations && isIgnored(rel, true)) continue;
+        if (maxDepth !== undefined && curDepth >= maxDepth) {
+          if (descendPredicate?.(rel)) {
+            await walkDir(full, filter);
+          }
+          continue;
+        }
+        await walkDir(full, filter, maxDepth, curDepth + 1, descendPredicate);
       } else if (e.isFile()) {
-        files.push(full);
-        if (files.length >= MAX_CONTEXT_HASH_FILES) return;
+        if (isIgnored(rel, false)) continue;
+        if (filter && !filter(rel)) continue;
+        matchedRelFiles.add(rel);
+        if (matchedRelFiles.size >= MAX_CONTEXT_HASH_FILES) return;
       }
     }
   };
-  await walk(root);
+
+  if (parsed.hasWildcardRoot) {
+    await walkDir(root);
+  } else {
+    for (const src of parsed.sources) {
+      if (!GLOB_META_RE.test(src)) {
+        const full = path.resolve(root, src);
+        if (!inside(root, full)) continue;
+        const st = await fs
+          .lstat(full)
+          .catch((e) => (isErrno(e, "ENOENT") ? null : Promise.reject(e)));
+        if (!st) {
+          missingSources.add(src);
+          continue;
+        }
+        if (st.isSymbolicLink()) continue;
+        const rel = path.relative(root, full).replaceAll(path.sep, "/");
+        if (st.isFile()) {
+          if (!isIgnored(rel, false)) matchedRelFiles.add(rel);
+        } else if (st.isDirectory()) {
+          await walkDir(full);
+        }
+      } else {
+        const segs = src.split("/").filter(Boolean);
+        const firstGlobIdx = segs.findIndex((s) => GLOB_META_RE.test(s));
+        const staticPrefix = firstGlobIdx > 0 ? segs.slice(0, firstGlobIdx).join("/") : "";
+        const startDir = staticPrefix ? path.resolve(root, staticPrefix) : root;
+        if (!inside(root, startDir)) continue;
+        const hasDoubleStar = segs.includes("**");
+        const maxDepth = hasDoubleStar
+          ? undefined
+          : Math.max(0, segs.length - Math.max(0, firstGlobIdx) - 1);
+        const beforeCount = matchedRelFiles.size;
+        const matchFileOrAncestor = (rel: string): boolean => {
+          if (matchContextGlob(rel, src)) return true;
+          const relParts = rel.split("/");
+          let pfx = "";
+          for (let i = 0; i < relParts.length - 1; i += 1) {
+            pfx = i === 0 ? (relParts[i] ?? "") : `${pfx}/${relParts[i] ?? ""}`;
+            if (matchContextGlob(pfx, src)) return true;
+          }
+          return false;
+        };
+        await walkDir(startDir, matchFileOrAncestor, maxDepth, 0, (dirRel) =>
+          matchContextGlob(dirRel, src),
+        );
+        if (matchedRelFiles.size === beforeCount) {
+          missingSources.add(src);
+        }
+      }
+    }
+  }
+
+  const hash = createHash("sha256");
+  if (dockerignoreContent) {
+    hash.update(`DI:\0${dockerignoreContent}\0`);
+  }
+  const sortedMissing = [...missingSources].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const m of sortedMissing) {
+    hash.update(`M:${m}\0`);
+  }
+  const sortedFiles = [...matchedRelFiles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   let totalBytes = 0;
-  for (const f of files) {
-    const rel = path.relative(root, f).replaceAll(path.sep, "/");
+  for (const rel of sortedFiles) {
+    const f = path.join(root, rel);
     hash.update(`F:${rel}\0`);
     const st = await fs.stat(f);
     hash.update(`S:${st.size}\0`);
@@ -520,6 +989,26 @@ async function hashContextTree(contextDir: string): Promise<string> {
     }
   }
   return hash.digest("hex");
+}
+
+async function readBuildCacheState(cacheFile: string): Promise<BuildCacheState> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(cacheFile, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || !("entries" in parsed)) return { entries: {} };
+    const entries = (parsed as { entries?: unknown }).entries;
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return { entries: {} };
+    return { entries: { ...(entries as Record<string, BuildCacheEntry>) } };
+  } catch (err) {
+    if (isErrno(err, "ENOENT")) return { entries: {} };
+    return { entries: {} };
+  }
+}
+
+async function writeBuildCacheState(cacheFile: string, state: BuildCacheState): Promise<void> {
+  await fs.mkdir(path.dirname(cacheFile), { recursive: true });
+  const tmp = `${cacheFile}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  await fs.rename(tmp, cacheFile);
 }
 
 async function readCacheState(cacheFile: string): Promise<CacheState> {
@@ -550,6 +1039,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
   const defaultImage = opts.defaultImage ?? DEFAULT_WALL_IMAGE;
   const machineLabel = opts.machineId ?? "runner";
   const cacheFile = path.join(opts.workRoot, "runtime-cache.json");
+  const buildCacheFile = path.join(opts.workRoot, "build-cache.json");
   const providers = opts.artifactProviders ?? [];
   const providersById = new Map<string, P.RuntimeArtifactProvider>();
   const extraMountPrefixes: string[] = [];
@@ -736,6 +1226,221 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     const engine = await detectEngine();
     if (!engine) return [];
     return listManagedOciVolumes(engine, exec, filterLabels);
+  }
+
+  async function listBuildCacheVolumes(
+    filterLabels?: R<Record<string, string>>,
+  ): Promise<readonly ManagedOciVolumeInfo[]> {
+    if (opts.wallBoundary === "app") return [];
+    const engine = await detectEngine();
+    if (!engine) return [];
+    return listBuildCacheOciVolumes(engine, exec, filterLabels);
+  }
+
+  async function inspectBuildCacheVolumeSizeBytes(
+    engine: ContainerEngine,
+    volumeName: string,
+    signal?: AbortSignal,
+  ): Promise<number | null> {
+    const res = await exec([engine, "volume", "inspect", volumeName], {
+      timeoutMs: 10_000,
+      signal,
+    }).catch(() => null);
+    if (res?.exitCode !== 0 || res.timedOut || res.cancelled) return null;
+    try {
+      const parsed = JSON.parse(res.stdout) as unknown;
+      const row = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (!row || typeof row !== "object") return null;
+      const obj = row as Record<string, unknown>;
+      const usage = obj.UsageData as Record<string, unknown> | undefined;
+      if (
+        usage &&
+        typeof usage.Size === "number" &&
+        Number.isFinite(usage.Size) &&
+        usage.Size >= 0
+      ) {
+        return Math.round(usage.Size);
+      }
+      const labels = (obj.Labels ?? obj.labels) as Record<string, unknown> | undefined;
+      const rawSz = labels?.["thermite.size_bytes"];
+      if (typeof rawSz === "string") {
+        const parsedSz = Number(rawSz);
+        if (Number.isFinite(parsedSz) && parsedSz >= 0) return Math.round(parsedSz);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function pruneBuildCache(pruneOpts?: PruneCacheOptions): Promise<PruneCacheResult> {
+    const state = await readBuildCacheState(buildCacheFile);
+    const engine = opts.wallBoundary === "app" ? null : await detectEngine();
+    if (engine) {
+      const liveVols = await listBuildCacheOciVolumes(engine, exec).catch(() => []);
+      for (const v of liveVols) {
+        if (!isSafeBuildCacheVolumeName(v.name)) continue;
+        const existing = state.entries[v.name];
+        const labelSize = Number(v.labels["thermite.size_bytes"]);
+        const fallbackSize =
+          Number.isFinite(labelSize) && labelSize >= 0 ? Math.round(labelSize) : 0;
+        if (!existing) {
+          state.entries[v.name] = {
+            volumeName: v.name,
+            ...(v.labels["thermite.run_id"] ? { runId: v.labels["thermite.run_id"] } : {}),
+            ...(v.labels["thermite.epoch"] ? { epoch: v.labels["thermite.epoch"] } : {}),
+            ...(v.labels["thermite.lane"] ? { laneId: v.labels["thermite.lane"] } : {}),
+            sizeBytes: fallbackSize,
+            lastUsedAt: 0,
+          };
+        } else if (existing.sizeBytes === 0 && fallbackSize > 0) {
+          existing.sizeBytes = fallbackSize;
+        }
+      }
+    }
+
+    const filterRunId = pruneOpts?.runId?.trim() || undefined;
+    const allEntries = Object.values(state.entries).filter((e) =>
+      isSafeBuildCacheVolumeName(e.volumeName),
+    );
+    const candidates = allEntries
+      .filter((e) => !filterRunId || e.runId === filterRunId)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const forceAll =
+      pruneOpts?.all === true || (Boolean(filterRunId) && pruneOpts?.maxCacheGb === undefined);
+    const maxGb =
+      pruneOpts?.maxCacheGb ?? currentPolicy.maxBuildCacheGb ?? DEFAULT_MAX_BUILD_CACHE_GB;
+    const limitBytes = forceAll ? 0 : Math.max(0, Math.round(maxGb * 1024 * 1024 * 1024));
+    let totalUsedBytes = allEntries.reduce((s, e) => s + nonNegInt(e.sizeBytes), 0);
+    let reclaimedBytes = 0;
+    const prunedRefs: string[] = [];
+    const skippedActiveRefs: string[] = [];
+
+    for (const entry of candidates) {
+      if (!forceAll && totalUsedBytes <= limitBytes) break;
+      if (activeRefs.has(entry.volumeName) || activeRefs.has(`bcache:${entry.volumeName}`)) {
+        skippedActiveRefs.push(entry.volumeName);
+        continue;
+      }
+      let removed = false;
+      if (engine) {
+        const res = await exec([engine, "volume", "rm", entry.volumeName], {
+          timeoutMs: 30_000,
+        }).catch(() => null);
+        removed =
+          Boolean(res && res.exitCode === 0) ||
+          Boolean(res && /no such volume|not found/i.test(`${res.stderr}\n${res.stdout}`));
+      } else {
+        removed = true;
+      }
+      if (removed) {
+        delete state.entries[entry.volumeName];
+        const sz = nonNegInt(entry.sizeBytes);
+        totalUsedBytes = Math.max(0, totalUsedBytes - sz);
+        reclaimedBytes += sz;
+        prunedRefs.push(entry.volumeName);
+      }
+    }
+
+    await writeBuildCacheState(buildCacheFile, state);
+    return {
+      reclaimedBytes,
+      cacheUsedBytes: totalUsedBytes,
+      prunedRefs,
+      ...(skippedActiveRefs.length ? { skippedActiveRefs } : {}),
+    };
+  }
+
+  async function prepareBuildCache(input: PrepareBuildCacheInput): Promise<PreparedBuildCache> {
+    if (!input.cacheMounts.length) {
+      return { mounts: [], release: async () => {} };
+    }
+    const seenTargets = new Set<string>();
+    const validated = input.cacheMounts.map((cm) => {
+      const v = validateCacheMount(cm, input.blockedTargets);
+      if (seenTargets.has(v.mountPath)) {
+        throw new Error(`Duplicate build-cache mount path: ${v.mountPath}`);
+      }
+      seenTargets.add(v.mountPath);
+      return v;
+    });
+
+    const normalizedMounts: P.WallCacheMount[] = validated.map((v) => ({
+      volumeName: v.volumeName,
+      mountPath: v.mountPath,
+      readOnly: false,
+      labels: buildCacheVolumeLabels({
+        runId: input.runId,
+        ...(input.laneId ? { laneId: input.laneId } : {}),
+        ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
+        extra: v.labels,
+      }),
+    }));
+
+    if (input.skipContainerVolumes || opts.wallBoundary === "app") {
+      return { mounts: normalizedMounts, release: async () => {} };
+    }
+
+    const engine = await detectEngine();
+    if (!engine) {
+      return { mounts: normalizedMounts, release: async () => {} };
+    }
+
+    const refKeys: string[] = [];
+    for (const m of normalizedMounts) {
+      await ensureBuildCacheVolume(engine, exec, m.volumeName, m.labels ?? {}, input.signal);
+      refKeys.push(m.volumeName, `bcache:${m.volumeName}`);
+    }
+    const releaseRefs = retainRef(refKeys);
+    try {
+      const state = await readBuildCacheState(buildCacheFile);
+      const ts = now();
+      for (const m of normalizedMounts) {
+        const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName, input.signal);
+        const prev = state.entries[m.volumeName];
+        state.entries[m.volumeName] = {
+          volumeName: m.volumeName,
+          runId: m.labels?.["thermite.run_id"] ?? input.runId,
+          epoch: m.labels?.["thermite.epoch"] ?? String(input.epoch ?? "0"),
+          laneId: m.labels?.["thermite.lane"] ?? input.laneId ?? "default",
+          sizeBytes: probed ?? prev?.sizeBytes ?? 0,
+          lastUsedAt: ts,
+        };
+      }
+      await writeBuildCacheState(buildCacheFile, state);
+      await pruneBuildCache({
+        ...(input.maxBuildCacheGb !== undefined ? { maxCacheGb: input.maxBuildCacheGb } : {}),
+      }).catch(() => {});
+    } catch (err) {
+      await releaseRefs();
+      throw err;
+    }
+
+    let released = false;
+    return {
+      mounts: normalizedMounts,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          const state = await readBuildCacheState(buildCacheFile);
+          const ts = now();
+          for (const m of normalizedMounts) {
+            const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName).catch(
+              () => null,
+            );
+            const cur = state.entries[m.volumeName];
+            if (cur) {
+              cur.lastUsedAt = ts;
+              if (probed !== null) cur.sizeBytes = probed;
+            }
+          }
+          await writeBuildCacheState(buildCacheFile, state).catch(() => {});
+        } finally {
+          await releaseRefs();
+        }
+      },
+    };
   }
 
   async function inspectImage(
@@ -989,13 +1694,19 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     const scope: PruneCacheScope = pruneOpts?.scope ?? "images";
     if (scope === "images") return pruneImageCache(pruneOpts);
     if (scope === "artifacts") return pruneArtifactProviders(pruneOpts);
+    if (scope === "build_cache") return pruneBuildCache(pruneOpts);
     const img = await pruneImageCache(pruneOpts);
     const art = await pruneArtifactProviders(pruneOpts);
+    const bcache = await pruneBuildCache(pruneOpts);
+    const skippedActiveRefs = [
+      ...(art.skippedActiveRefs ?? []),
+      ...(bcache.skippedActiveRefs ?? []),
+    ];
     return {
-      reclaimedBytes: img.reclaimedBytes + art.reclaimedBytes,
-      cacheUsedBytes: img.cacheUsedBytes + art.cacheUsedBytes,
-      prunedRefs: [...img.prunedRefs, ...art.prunedRefs],
-      ...(art.skippedActiveRefs?.length ? { skippedActiveRefs: art.skippedActiveRefs } : {}),
+      reclaimedBytes: img.reclaimedBytes + art.reclaimedBytes + bcache.reclaimedBytes,
+      cacheUsedBytes: img.cacheUsedBytes + art.cacheUsedBytes + bcache.cacheUsedBytes,
+      prunedRefs: [...img.prunedRefs, ...art.prunedRefs, ...bcache.prunedRefs],
+      ...(skippedActiveRefs.length ? { skippedActiveRefs } : {}),
     };
   }
 
@@ -1827,7 +2538,10 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
           throw new Error(`Build context escapes workspace: ${rt.context}`);
         }
         contextDir = resolvedCtx;
-        contextTreeHash = await hashContextTree(resolvedCtx);
+        contextTreeHash = await hashDockerfileContext(resolvedCtx, dockerfileBytes, {
+          buildArgs: rt.buildArgs,
+          ...(rt.dockerfile ? { dockerfileRelPath: rt.dockerfile } : {}),
+        });
       }
 
       const sortedArgs = Object.entries(rt.buildArgs ?? {}).sort(([a], [b]) => a.localeCompare(b));
@@ -1901,6 +2615,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
 
   return {
     prepare,
+    prepareBuildCache,
     pruneCache,
     listArtifacts,
     getCapabilities,
@@ -1909,6 +2624,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     stageIntoVolume,
     removeVolume,
     listVolumes,
+    listBuildCacheVolumes,
     getArtifactCacheDir,
   };
 }

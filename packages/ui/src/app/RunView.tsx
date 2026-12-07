@@ -5,20 +5,25 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
+  ArrowDownIcon,
   ArrowRightIcon,
+  ArrowUpIcon,
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   CopyIcon,
+  FlagIcon,
   GitBranchIcon,
   GitForkIcon,
   HistoryIcon,
+  ListOrderedIcon,
   LoaderCircleIcon,
   MoreHorizontalIcon,
   PanelRightIcon,
   PauseIcon,
   PlayIcon,
+  PlusIcon,
   RadioIcon,
   RefreshCwIcon,
   SendIcon,
@@ -91,30 +96,29 @@ const RUN_TABS = [
   { id: "journal", label: "Journal" },
 ] as const;
 
-type JournalFilter = "all" | "records" | "workers" | "planner" | "advisors" | "research";
+export type JournalFilter = "all" | "records" | "workers" | "advisors" | "research";
 
-const JOURNAL_FILTERS: readonly { id: JournalFilter; label: string }[] = [
+export const JOURNAL_FILTERS: readonly { id: JournalFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "records", label: "Records" },
   { id: "workers", label: "Workers" },
-  { id: "planner", label: "Planner" },
   { id: "advisors", label: "Advisors" },
   { id: "research", label: "Research" },
 ];
 
-function journalWriterBucket(hit: Api.KbHit): JournalFilter | "other" {
+export function journalWriterBucket(hit: Api.KbHit): JournalFilter | "other" {
   const slot = (hit.slot || "").trim().toLowerCase();
   if (slot === "research" || slot.startsWith("research")) return "research";
   if (slot === "records" || hit.kind === "verdict") return "records";
-  if (slot === "planner") return "planner";
   if (slot === "worker" || slot.startsWith("worker") || slot.startsWith("lane")) return "workers";
   if (
     slot === "advisor" ||
     slot === "teacher" ||
     slot === "auditor" ||
-    slot === "strategist" ||
     slot === "reviewer" ||
     slot === "combiner" ||
+    slot === "planner" ||
+    slot === "strategist" ||
     slot.startsWith("advisor")
   ) {
     return "advisors";
@@ -123,8 +127,38 @@ function journalWriterBucket(hit: Api.KbHit): JournalFilter | "other" {
 }
 
 type RunTab = (typeof RUN_TABS)[number]["id"];
-type InspectorTab = "trace" | "diff" | "steer";
+type InspectorTab = "trace" | "diff" | "queue" | "steer";
 type DirectiveKind = "focus" | "avoid" | "constraint";
+
+export function buildInspectorTabs(
+  opts: Readonly<{
+    tab: RunTab;
+    selectedAttemptSeq?: number;
+    activeIdeasCount: number;
+  }>,
+): readonly M.Tab[] {
+  const diffTab: M.Tab = {
+    id: "diff",
+    label: opts.selectedAttemptSeq !== undefined ? `Diff #${opts.selectedAttemptSeq}` : "Diff",
+    title:
+      opts.selectedAttemptSeq !== undefined
+        ? `Attempt #${opts.selectedAttemptSeq} diff`
+        : "Attempt diff",
+  };
+  const queueTab: M.Tab = {
+    id: "queue",
+    label: "Queue",
+    count: opts.activeIdeasCount,
+    title: "Priority Idea Queue",
+  };
+  const steerTab: M.Tab = {
+    id: "steer",
+    label: "Steer & rules",
+    title: "Steer & rules",
+  };
+  if (opts.tab === "live") return [diffTab, queueTab, steerTab];
+  return [{ id: "trace", label: "Trace", title: "Live trace" }, diffTab, queueTab, steerTab];
+}
 
 interface IndexedAttempt extends Api.AttemptSummary {
   seq: number;
@@ -159,7 +193,7 @@ function buildModelPatch(
   next: Api.RunModelConfig,
 ): Api.RunModelConfigPatch {
   const roles: Partial<Record<Api.ModelRole, Api.ModelSpec | null>> = {};
-  for (const k of ["worker", "planner", "advisor", "research"] as const) {
+  for (const k of ["worker", "advisor", "research"] as const) {
     if (next.roles?.[k]?.modelId) roles[k] = next.roles[k];
     else if (prev?.roles?.[k]) roles[k] = null;
   }
@@ -177,7 +211,6 @@ function buildModelPatch(
       combiner?: Api.ModelSpec | null;
       combinerEnabled?: boolean | null;
       auditor?: Api.ModelSpec | null;
-      strategist?: Api.ModelSpec | null;
       reviewer?: Api.ModelSpec | null;
     } = {};
     if (nextAdv?.teachers && nextAdv.teachers.length > 0) {
@@ -189,7 +222,7 @@ function buildModelPatch(
     else if (prevAdv?.combiner) patchAdv.combiner = null;
     if (nextAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = nextAdv.combinerEnabled;
     else if (prevAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = null;
-    for (const k of ["auditor", "strategist", "reviewer"] as const) {
+    for (const k of ["auditor", "reviewer"] as const) {
       if (nextAdv?.[k]?.modelId) patchAdv[k] = nextAdv[k];
       else if (prevAdv?.[k]) patchAdv[k] = null;
     }
@@ -773,6 +806,129 @@ export function canManuallyPromoteAttempt(
     return false;
   }
   return true;
+}
+
+export interface SetFrontierEligibility {
+  readonly eligible: boolean;
+  readonly isCurrentFrontier: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Eligibility predicate for the single Goal `Set as frontier` CTA in `AttemptDiffPanel` (REQ-095).
+ * Pins/advances/reverts the Goal working base without triggering `goal_achieved`; disabled with a
+ * clear explanation on failed-build, aborted, held, invalidated, stale-epoch, or unverified attempts.
+ */
+export function getSetFrontierEligibility(
+  run: Pick<Api.RunDetail, "mode" | "status" | "judgeEpoch" | "goalFrontier">,
+  attempt: Pick<
+    Api.AttemptRow,
+    | "attemptId"
+    | "status"
+    | "verdictOutcome"
+    | "judgeEpoch"
+    | "isFrontier"
+    | "frontierStage"
+    | "stepResults"
+    | "goalChecks"
+  >,
+  busy = false,
+): SetFrontierEligibility {
+  const isCurrentFrontier = Boolean(
+    attempt.isFrontier ||
+      (run.goalFrontier?.frontierAttemptId &&
+        run.goalFrontier.frontierAttemptId === attempt.attemptId),
+  );
+  if (run.mode !== "goal") {
+    return {
+      eligible: false,
+      isCurrentFrontier,
+      reason: "Goal frontier pinning is only available in Goal mode.",
+    };
+  }
+  if (isCurrentFrontier) {
+    return {
+      eligible: false,
+      isCurrentFrontier: true,
+      reason: "This attempt is already pinned as the active Goal frontier.",
+    };
+  }
+  if (run.status === "completed" || run.status === "closed") {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Run is finished — Goal frontier cannot be modified.",
+    };
+  }
+  if (busy) {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Another action is currently in progress.",
+    };
+  }
+  if (attempt.status === "aborted") {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Aborted attempts cannot be set as the Goal frontier.",
+    };
+  }
+  if (attempt.status === "invalidated" || attempt.status === "declined") {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Invalidated or declined attempts cannot be set as the Goal frontier.",
+    };
+  }
+  if (attempt.status === "held") {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Resolve the open audit hold before setting this attempt as frontier.",
+    };
+  }
+  if (attempt.status !== "judged" && attempt.status !== "promoted") {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Wait for Judge verification before setting an unverified attempt as frontier.",
+    };
+  }
+  if (
+    attempt.judgeEpoch !== undefined &&
+    run.judgeEpoch !== undefined &&
+    attempt.judgeEpoch !== run.judgeEpoch
+  ) {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Attempts from an older Judge Epoch cannot be pinned as the active frontier.",
+    };
+  }
+  const hasBuildFailStep = Boolean(
+    attempt.stepResults?.some((s) => s.kind === "build" && s.outcome !== "ok"),
+  );
+  if (attempt.verdictOutcome === "invalid" || hasBuildFailStep) {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Failed or broken-build attempts cannot be set as the Goal frontier.",
+    };
+  }
+  const hasVerifiedProgress =
+    attempt.verdictOutcome === "pass" ||
+    attempt.frontierStage !== undefined ||
+    Boolean(attempt.goalChecks?.some((g) => g.passed)) ||
+    Boolean(attempt.stepResults?.some((s) => s.kind === "build" && s.outcome === "ok"));
+  if (!hasVerifiedProgress) {
+    return {
+      eligible: false,
+      isCurrentFrontier: false,
+      reason: "Failed or unverified attempts without a passing build cannot be set as frontier.",
+    };
+  }
+  return { eligible: true, isCurrentFrontier: false };
 }
 
 const PREPARE_STAGE_FAIL_LABEL: Readonly<Record<string, string>> = {
@@ -1505,6 +1661,7 @@ export function AttemptDiffPanel({
   onRejudge,
   onInvalidate,
   onPromote,
+  onSetFrontier,
   maxHeight = "max-h-[380px]",
   initialSubTab = "diff",
   initialLogsState,
@@ -1522,6 +1679,7 @@ export function AttemptDiffPanel({
   onRejudge: (a: IndexedAttempt) => void;
   onInvalidate: (a: IndexedAttempt) => void;
   onPromote: (a: IndexedAttempt) => void;
+  onSetFrontier?: (a: IndexedAttempt) => void;
   maxHeight?: string;
   initialSubTab?: "diff" | "logs";
   initialLogsState?: AttemptLogsState;
@@ -1592,6 +1750,7 @@ export function AttemptDiffPanel({
   }
   const vis = attemptVisual(attempt, run.championAttemptId, run.mode);
   const canPromote = canManuallyPromoteAttempt(run, attempt, busy);
+  const frontierElig = getSetFrontierEligibility(run, attempt, busy);
   const diff = diffEntry?.data;
   const usageCompact = formatUsageCompact(attempt.usage);
   const stepResults = attempt.stepResults ?? [];
@@ -2177,6 +2336,31 @@ export function AttemptDiffPanel({
       )}
 
       <div className="flex flex-wrap gap-1.5 pt-0.5">
+        {run.mode === "goal" && (
+          <span
+            className="inline-flex"
+            title={
+              frontierElig.eligible
+                ? "Pin this attempt as the Goal working frontier (never terminates the run)"
+                : frontierElig.reason
+            }
+          >
+            <M.Act
+              icon={FlagIcon}
+              data-testid="btn-set-frontier"
+              disabled={!frontierElig.eligible || !onSetFrontier}
+              title={
+                frontierElig.eligible
+                  ? "Pin this attempt as the Goal working frontier (never terminates the run)"
+                  : frontierElig.reason
+              }
+              onClick={() => onSetFrontier?.(attempt)}
+              className="h-7.5 px-2.5 text-xs"
+            >
+              {frontierElig.isCurrentFrontier ? "Active frontier" : "Set as frontier"}
+            </M.Act>
+          </span>
+        )}
         <M.Act
           icon={RefreshCwIcon}
           disabled={busy}
@@ -2208,7 +2392,432 @@ export function AttemptDiffPanel({
   );
 }
 
-function SteerPanel({
+const IDEA_PRIORITY_ASC: readonly Api.IdeaPriority[] = ["low", "normal", "high", "urgent"];
+
+export const IDEA_PRIORITY_LABEL: Readonly<Record<Api.IdeaPriority, string>> = {
+  urgent: "Urgent",
+  high: "High",
+  normal: "Normal",
+  low: "Low",
+};
+
+export const IDEA_PRIORITY_TONE: Readonly<Record<Api.IdeaPriority, M.Tone>> = {
+  urgent: "wrong",
+  high: "needs",
+  normal: "working",
+  low: "none",
+};
+
+const PRODUCER_LABEL: Readonly<Record<string, string>> = {
+  teacher: "Teacher",
+  owner: "Owner",
+  reviewer: "Reviewer",
+  auditor: "Auditor",
+  worker: "Worker",
+  mcp: "MCP",
+  thermy: "Thermy",
+  system: "System",
+};
+
+export function formatIdeaProducer(kind: string): string {
+  return PRODUCER_LABEL[kind.toLowerCase()] ?? capitalizeStatus(kind);
+}
+
+export function stepIdeaPriority(
+  current: Api.IdeaPriority,
+  direction: "up" | "down",
+): Api.IdeaPriority | null {
+  const idx = IDEA_PRIORITY_ASC.indexOf(current);
+  if (idx < 0) return null;
+  const next = direction === "up" ? idx + 1 : idx - 1;
+  return IDEA_PRIORITY_ASC[next] ?? null;
+}
+
+export function IdeaQueuePanel({
+  run,
+  ideas,
+  loading = false,
+  busyId = "",
+  error = "",
+  initialComposerOpen = false,
+  onEnqueue,
+  onReprioritize,
+  onDismiss,
+}: {
+  run: Pick<Api.RunDetail, "runId" | "mode" | "status" | "goals">;
+  ideas: readonly Api.IdeaItem[];
+  loading?: boolean;
+  busyId?: string;
+  error?: string;
+  initialComposerOpen?: boolean;
+  onEnqueue: (draft: {
+    title: string;
+    body?: string;
+    priority: Api.IdeaPriority;
+    targetGoalIds?: readonly string[];
+  }) => Promise<boolean>;
+  onReprioritize: (ideaId: string, priority: Api.IdeaPriority) => void;
+  onDismiss: (ideaId: string) => void;
+}) {
+  const formId = useId();
+  const [prioFilter, setPrioFilter] = useState<"all" | Api.IdeaPriority>("all");
+  const [composerOpen, setComposerOpen] = useState(initialComposerOpen);
+  const [title, setTitle] = useState("");
+  const [notes, setNotes] = useState("");
+  const [priority, setPriority] = useState<Api.IdeaPriority>("high");
+  const [selectedGoals, setSelectedGoals] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [formErr, setFormErr] = useState("");
+
+  const isTerminal = run.status === "completed" || run.status === "closed";
+  const goals = run.goals ?? [];
+  const activeIdeas = useMemo(
+    () => ideas.filter((i) => i.status === "queued" || i.status === "claimed"),
+    [ideas],
+  );
+  const historyIdeas = useMemo(
+    () => ideas.filter((i) => i.status !== "queued" && i.status !== "claimed"),
+    [ideas],
+  );
+  const visibleIdeas = useMemo(
+    () =>
+      prioFilter === "all" ? activeIdeas : activeIdeas.filter((i) => i.priority === prioFilter),
+    [activeIdeas, prioFilter],
+  );
+
+  const toggleGoal = (gid: string) => {
+    setSelectedGoals((prev) =>
+      prev.includes(gid) ? prev.filter((item) => item !== gid) : [...prev, gid],
+    );
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = title.trim();
+    if (!cleanTitle || submitting) return;
+    setSubmitting(true);
+    setFormErr("");
+    try {
+      const ok = await onEnqueue({
+        title: cleanTitle,
+        ...(notes.trim() ? { body: notes.trim() } : {}),
+        priority,
+        ...(selectedGoals.length > 0 ? { targetGoalIds: selectedGoals } : {}),
+      });
+      if (ok) {
+        setTitle("");
+        setNotes("");
+        setSelectedGoals([]);
+        setComposerOpen(false);
+      }
+    } catch (err) {
+      setFormErr(Api.errMsg(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div data-testid="idea-queue-panel" className="flex min-w-0 flex-col gap-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <strong className="text-[13px] font-semibold text-foreground">
+              Priority Idea Queue
+            </strong>
+            <P.Badge variant="outline" className="font-mono text-[10.5px] tabular-nums">
+              {activeIdeas.length} active
+            </P.Badge>
+          </div>
+          <div className="font-mono text-[11px] text-quiet">Atomic lane claims · Dedupe on</div>
+        </div>
+        {!isTerminal && (
+          <M.Act
+            type="button"
+            icon={PlusIcon}
+            data-testid="btn-toggle-enqueue-idea"
+            onClick={() => setComposerOpen((v) => !v)}
+            className="h-7 px-2.5 text-xs"
+          >
+            {composerOpen ? "Hide form" : "Enqueue idea"}
+          </M.Act>
+        )}
+      </div>
+
+      <M.Segmented
+        small
+        label="Filter ideas by priority"
+        chosen={prioFilter}
+        onChoose={(v) => setPrioFilter(v as "all" | Api.IdeaPriority)}
+        options={[
+          { value: "all", label: "All" },
+          { value: "urgent", label: "Urgent" },
+          { value: "high", label: "High" },
+          { value: "normal", label: "Normal" },
+          { value: "low", label: "Low" },
+        ]}
+      />
+
+      {composerOpen && !isTerminal && (
+        <form
+          data-testid="idea-enqueue-form"
+          onSubmit={(e) => void handleSubmit(e)}
+          className="flex flex-col gap-2.5 rounded-md border bg-sidebar/50 p-3"
+        >
+          <M.TextInput
+            id={`${formId}-title`}
+            aria-label="Idea title"
+            required
+            placeholder="Describe a hypothesis or fix for the next idle lane..."
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
+          />
+          <M.TextArea
+            id={`${formId}-notes`}
+            aria-label="Idea notes"
+            rows={2}
+            placeholder="Optional notes, file hints, or acceptance context..."
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            className="max-w-none bg-background text-base sm:text-xs"
+          />
+          {goals.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="idea-goal-chips">
+              <span className="font-mono text-[11px] text-quiet">Target goalId:</span>
+              {goals.map((g) => {
+                const pressed = selectedGoals.includes(g.id);
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    aria-pressed={pressed}
+                    data-testid={`idea-goal-chip-${g.id}`}
+                    onClick={() => toggleGoal(g.id)}
+                    className={`inline-flex h-6 cursor-pointer items-center rounded-sm border px-2 font-mono text-[11px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                      pressed
+                        ? "border-brand-accent bg-brand-accent-tint font-semibold text-brand-accent"
+                        : "border-border bg-background text-soft hover:bg-muted hover:text-foreground"
+                    }`}
+                  >
+                    {g.id}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="w-[124px]">
+              <M.Select
+                id={`${formId}-priority`}
+                aria-label="Idea priority"
+                data-testid="idea-priority-select"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as Api.IdeaPriority)}
+                className="max-w-none [&_select]:h-8 [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="urgent">Urgent</P.NativeSelectOption>
+                <P.NativeSelectOption value="high">High</P.NativeSelectOption>
+                <P.NativeSelectOption value="normal">Normal</P.NativeSelectOption>
+                <P.NativeSelectOption value="low">Low</P.NativeSelectOption>
+              </M.Select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <M.Act
+                type="button"
+                onClick={() => setComposerOpen(false)}
+                className="h-7.5 px-2.5 text-xs"
+              >
+                Cancel
+              </M.Act>
+              <M.Act
+                look="main"
+                type="submit"
+                disabled={submitting || !title.trim()}
+                className="h-7.5 px-3 text-xs"
+              >
+                {submitting ? "Enqueuing..." : "Enqueue"}
+              </M.Act>
+            </div>
+          </div>
+          {formErr && <M.FormError>{formErr}</M.FormError>}
+        </form>
+      )}
+
+      {error && <M.Wrong said={error} />}
+
+      {loading && ideas.length === 0 ? (
+        <M.Loading what="Loading priority idea queue" />
+      ) : visibleIdeas.length === 0 ? (
+        <M.Callout tone="neutral" className="px-3 py-2.5">
+          <div className="flex flex-col gap-0.5 text-xs">
+            <strong className="text-foreground">
+              {activeIdeas.length === 0 ? "No ideas queued yet" : "No ideas match this priority"}
+            </strong>
+            <span className="text-quiet">
+              {activeIdeas.length === 0
+                ? "Enqueue a hypothesis or let Teacher / Reviewer populate the queue as the run progresses."
+                : "Switch back to All or enqueue a new idea."}
+            </span>
+          </div>
+        </M.Callout>
+      ) : (
+        <div className="divide-y overflow-hidden rounded-md border bg-card">
+          {visibleIdeas.map((idea) => {
+            const upPrio = stepIdeaPriority(idea.priority, "up");
+            const downPrio = stepIdeaPriority(idea.priority, "down");
+            const isQueued = idea.status === "queued";
+            const rowBusy = busyId === idea.ideaId;
+            const goalIds =
+              idea.payload.mode === "goal" && idea.payload.targetGoalIds
+                ? idea.payload.targetGoalIds
+                : [];
+            return (
+              <div
+                key={idea.ideaId}
+                data-testid={`idea-row-${idea.ideaId}`}
+                className="flex items-start justify-between gap-2 px-3 py-2.5 text-xs"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <M.Status tone={IDEA_PRIORITY_TONE[idea.priority]}>
+                      {IDEA_PRIORITY_LABEL[idea.priority]}
+                    </M.Status>
+                    <span className="min-w-0 break-words font-semibold text-foreground">
+                      {idea.title}
+                    </span>
+                  </div>
+                  {idea.body && (
+                    <p className="m-0 line-clamp-2 whitespace-pre-wrap break-words text-[11.5px] text-soft">
+                      {idea.body}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <P.Badge
+                      variant="outline"
+                      data-testid={`idea-producer-${idea.ideaId}`}
+                      className="h-4.5 px-1.5 font-mono text-[10px]"
+                    >
+                      {formatIdeaProducer(idea.provenance.producerKind)}
+                    </P.Badge>
+                    {idea.provenance.novel && (
+                      <P.Badge
+                        variant="outline"
+                        className="h-4.5 border-good-edge bg-good-tint px-1.5 font-mono text-[10px] text-good"
+                      >
+                        Novel
+                      </P.Badge>
+                    )}
+                    {goalIds.map((gid) => (
+                      <P.Badge
+                        key={gid}
+                        variant="outline"
+                        className="h-4.5 bg-sidebar px-1.5 font-mono text-[10px] text-soft"
+                      >
+                        {gid}
+                      </P.Badge>
+                    ))}
+                    {idea.status === "claimed" && idea.claimedByLaneId ? (
+                      <P.Badge
+                        variant="outline"
+                        data-testid={`idea-claimed-${idea.ideaId}`}
+                        className="h-4.5 border-working-edge bg-working-tint px-1.5 font-mono text-[10px] text-working"
+                      >
+                        {idea.claimedByLaneId}
+                      </P.Badge>
+                    ) : (
+                      <span className="font-mono text-[11px] text-quiet">
+                        {capitalizeStatus(idea.status)}
+                      </span>
+                    )}
+                    {idea.endorsements > 1 && (
+                      <span className="font-mono text-[10.5px] text-quiet tabular-nums">
+                        +{idea.endorsements}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {!isTerminal && (
+                  <div className="flex flex-none items-center gap-0.5">
+                    <button
+                      type="button"
+                      data-testid={`idea-up-${idea.ideaId}`}
+                      disabled={!isQueued || !upPrio || rowBusy}
+                      aria-label={`Raise priority for ${idea.title}`}
+                      title={
+                        !isQueued
+                          ? "Only queued ideas can be reprioritized"
+                          : upPrio
+                            ? `Raise priority to ${IDEA_PRIORITY_LABEL[upPrio]}`
+                            : "Already at highest priority"
+                      }
+                      onClick={() => upPrio && onReprioritize(idea.ideaId, upPrio)}
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm border border-border bg-background text-soft outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <ArrowUpIcon className="size-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`idea-down-${idea.ideaId}`}
+                      disabled={!isQueued || !downPrio || rowBusy}
+                      aria-label={`Lower priority for ${idea.title}`}
+                      title={
+                        !isQueued
+                          ? "Only queued ideas can be reprioritized"
+                          : downPrio
+                            ? `Lower priority to ${IDEA_PRIORITY_LABEL[downPrio]}`
+                            : "Already at lowest priority"
+                      }
+                      onClick={() => downPrio && onReprioritize(idea.ideaId, downPrio)}
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm border border-border bg-background text-soft outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <ArrowDownIcon className="size-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`idea-dismiss-${idea.ideaId}`}
+                      disabled={!isQueued || rowBusy}
+                      aria-label={`Dismiss idea ${idea.title}`}
+                      title={isQueued ? "Dismiss idea" : "Claimed ideas cannot be dismissed"}
+                      onClick={() => onDismiss(idea.ideaId)}
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-wrong-tint hover:text-wrong focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <XIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {historyIdeas.length > 0 && (
+        <M.Fold title={`Completed & dismissed (${historyIdeas.length})`}>
+          <div className="flex flex-col gap-1.5 text-xs">
+            {historyIdeas.slice(0, 20).map((idea) => (
+              <div
+                key={idea.ideaId}
+                className="flex items-start justify-between gap-2 rounded-sm border bg-sidebar/40 px-2.5 py-1.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium text-soft">{idea.title}</div>
+                  <div className="font-mono text-[10.5px] text-quiet">
+                    {formatIdeaProducer(idea.provenance.producerKind)} ·{" "}
+                    {capitalizeStatus(idea.status)}
+                    {idea.dismissedReason ? ` · ${idea.dismissedReason}` : ""}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </M.Fold>
+      )}
+    </div>
+  );
+}
+
+export function SteerPanel({
   run,
   lanes,
   steerLane,
@@ -2274,7 +2883,7 @@ function SteerPanel({
               aria-label="Target lane"
               value={steerLane}
               onChange={(e) => setSteerLane(e.target.value)}
-              className="max-w-none [&_select]:h-8 [&_select]:text-xs"
+              className="max-w-none [&_select]:h-9 [&_select]:text-base sm:[&_select]:h-8 sm:[&_select]:text-xs"
             >
               <P.NativeSelectOption value="">All lanes</P.NativeSelectOption>
               {lanes.map((lane) => (
@@ -2288,7 +2897,7 @@ function SteerPanel({
               value={steerKind}
               disabled={!keepAsRule}
               onChange={(e) => setSteerKind(e.target.value as DirectiveKind)}
-              className="max-w-none [&_select]:h-8 [&_select]:text-xs"
+              className="max-w-none [&_select]:h-9 [&_select]:text-base sm:[&_select]:h-8 sm:[&_select]:text-xs"
             >
               <P.NativeSelectOption value="focus">Focus</P.NativeSelectOption>
               <P.NativeSelectOption value="avoid">Avoid</P.NativeSelectOption>
@@ -2671,6 +3280,8 @@ export function RunView({
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
+  const [ideaBusyId, setIdeaBusyId] = useState("");
+  const [ideaErr, setIdeaErr] = useState("");
   const [confirmClose, setConfirmClose] = useState(false);
   const [needNotes, setNeedNotes] = useState<Record<string, string>>({});
   const [blockedLiveMsgs, setBlockedLiveMsgs] = useState<Api.LiveMessage[]>([]);
@@ -2694,13 +3305,18 @@ export function RunView({
   const diffRequestedRef = useRef(new Set<string>());
 
   const view = useAsync(async () => {
-    const [run, a, n, ev, pv, cat] = await Promise.all([
+    const [run, a, n, ev, pv, cat, idRes] = await Promise.all([
       client.call("runs.get", { runId }),
       client.call("attempts.list", { runId, order: "desc" }),
       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
       Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
       Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
+      Api.listIdeas({ runId, order: "priority", limit: 100 }, client).catch(() => ({
+        runId,
+        ideas: [] as Api.IdeaItem[],
+        total: 0,
+      })),
     ]);
     return {
       run,
@@ -2709,6 +3325,7 @@ export function RunView({
       events: ev.events,
       providers: pv.providers,
       catalog: cat.providers,
+      ideas: idRes.ideas,
     };
   }, runId);
 
@@ -2728,6 +3345,11 @@ export function RunView({
   const openNeeds = view.data?.openNeeds ?? [];
   const persistedEvents = view.data?.events ?? [];
   const providers = view.data?.providers ?? [];
+  const ideas = view.data?.ideas ?? [];
+  const activeIdeasCount = useMemo(() => {
+    const active = ideas.filter((i) => i.status === "queued" || i.status === "claimed").length;
+    return active > 0 ? active : (run?.queuedIdeasCount ?? 0);
+  }, [ideas, run?.queuedIdeasCount]);
   const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
   const catalog = view.data?.catalog;
 
@@ -2848,7 +3470,7 @@ export function RunView({
 
   useEffect(() => {
     if (tab === "live") {
-      setInspectorTab("diff");
+      setInspectorTab((cur) => (cur === "trace" ? "diff" : cur));
     } else {
       setRulesPopoverOpen(false);
     }
@@ -3000,7 +3622,7 @@ export function RunView({
       .finally(() => setBusy(""));
   };
 
-  const resolveNeed = (need: Api.NeedSummary, resolution: "approve" | "decline" | "dismiss") =>
+  const resolveNeed = (need: Api.NeedSummary, resolution: Api.NeedResolution) =>
     act(`need:${need.needId}`, () => {
       const note = needNotes[need.needId]?.trim();
       return client.call("needs.resolve", {
@@ -3010,6 +3632,69 @@ export function RunView({
         ...(note ? { note } : {}),
       });
     });
+
+  const handleSetFrontier = (a: IndexedAttempt, customReason?: string) => {
+    act(`frontier:${a.attemptId}`, () =>
+      Api.setRunFrontier(
+        {
+          runId,
+          attemptId: a.attemptId,
+          ...(customReason?.trim() ? { reason: customReason.trim() } : {}),
+        },
+        client,
+      ),
+    )();
+  };
+
+  const handleEnqueueIdea = async (draft: {
+    title: string;
+    body?: string;
+    priority: Api.IdeaPriority;
+    targetGoalIds?: readonly string[];
+  }): Promise<boolean> => {
+    setIdeaErr("");
+    try {
+      await Api.enqueueIdea(
+        {
+          runId,
+          title: draft.title,
+          ...(draft.body ? { body: draft.body } : {}),
+          priority: draft.priority,
+          ...(draft.targetGoalIds && draft.targetGoalIds.length > 0
+            ? { targetGoalIds: [...draft.targetGoalIds] }
+            : {}),
+        },
+        client,
+      );
+      await view.refresh();
+      return true;
+    } catch (e) {
+      setIdeaErr(Api.errMsg(e));
+      return false;
+    }
+  };
+
+  const handleReprioritizeIdea = (ideaId: string, priority: Api.IdeaPriority) => {
+    setIdeaBusyId(ideaId);
+    setIdeaErr("");
+    void Api.updateIdea({ runId, ideaId, priority }, client)
+      .then(
+        () => view.refresh(),
+        (e) => setIdeaErr(Api.errMsg(e)),
+      )
+      .finally(() => setIdeaBusyId(""));
+  };
+
+  const handleDismissIdea = (ideaId: string) => {
+    setIdeaBusyId(ideaId);
+    setIdeaErr("");
+    void Api.dismissIdea({ runId, ideaId, reason: "Dismissed from Run Workspace" }, client)
+      .then(
+        () => view.refresh(),
+        (e) => setIdeaErr(Api.errMsg(e)),
+      )
+      .finally(() => setIdeaBusyId(""));
+  };
 
   const handleRejudge = (a: IndexedAttempt, customReason?: string) => {
     act(`rejudge:${a.attemptId}`, () =>
@@ -3295,15 +3980,17 @@ export function RunView({
     ? diffs[`${runId}:${selectedAttempt.attemptId}:${diffCompareTo}`]
     : undefined;
 
-  const activeInspectorTab: InspectorTab = tab === "live" ? "diff" : inspectorTab;
-  const inspectorTabs = useMemo<readonly M.Tab[]>(() => {
-    const diffTab: M.Tab = {
-      id: "diff",
-      label: selectedAttempt ? `Attempt #${selectedAttempt.seq} diff` : "Attempt diff",
-    };
-    if (tab === "live") return [diffTab];
-    return [{ id: "trace", label: "Live trace" }, diffTab, { id: "steer", label: "Steer & rules" }];
-  }, [selectedAttempt, tab]);
+  const activeInspectorTab: InspectorTab =
+    tab === "live" && inspectorTab === "trace" ? "diff" : inspectorTab;
+  const inspectorTabs = useMemo<readonly M.Tab[]>(
+    () =>
+      buildInspectorTabs({
+        tab,
+        selectedAttemptSeq: selectedAttempt?.seq,
+        activeIdeasCount,
+      }),
+    [activeIdeasCount, selectedAttempt?.seq, tab],
+  );
 
   const steeringDraft = useMemo<SteeringDraftProps>(
     () => ({
@@ -3349,8 +4036,8 @@ export function RunView({
       minWidth={320}
       maxWidth={800}
     >
-      <div className="flex min-h-[42px] flex-none items-center justify-between gap-2 border-b bg-background px-3">
-        <div className="min-w-0 flex-1 overflow-x-auto [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:text-xs [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:gap-x-3.5 [&_[role=tablist]]:border-b-0">
+      <div className="flex min-h-[42px] flex-none items-center justify-between gap-1.5 border-b bg-background px-3">
+        <div className="min-w-0 flex-1 overflow-x-auto [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:text-xs [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:gap-x-3 [&_[role=tablist]]:border-b-0">
           <M.Tabs
             bare
             label="Inspector views"
@@ -3424,8 +4111,24 @@ export function RunView({
                   onPromote={(a) =>
                     handlePromote(a, tab === "attempts" ? attemptReason : undefined)
                   }
+                  onSetFrontier={(a) =>
+                    handleSetFrontier(a, tab === "attempts" ? attemptReason : undefined)
+                  }
                 />
               </>
+            )}
+
+            {activeInspectorTab === "queue" && (
+              <IdeaQueuePanel
+                run={run}
+                ideas={ideas}
+                loading={view.loading}
+                busyId={ideaBusyId}
+                error={ideaErr}
+                onEnqueue={handleEnqueueIdea}
+                onReprioritize={handleReprioritizeIdea}
+                onDismiss={handleDismissIdea}
+              />
             )}
 
             {activeInspectorTab === "steer" && (
@@ -4515,6 +5218,31 @@ export function RunView({
                 )}
                 <button
                   type="button"
+                  aria-pressed={inspectorOpen && activeInspectorTab === "queue"}
+                  data-testid="subbar-queue-btn"
+                  onClick={() => {
+                    if (inspectorOpen && activeInspectorTab === "queue") {
+                      setInspectorOpen(false);
+                    } else {
+                      setInspectorTab("queue");
+                      setInspectorOpen(true);
+                    }
+                  }}
+                  title="Open Priority Idea Queue in side inspector"
+                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                    inspectorOpen && activeInspectorTab === "queue"
+                      ? "border-border bg-muted text-foreground"
+                      : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+                  }`}
+                >
+                  <ListOrderedIcon className="size-3.5" aria-hidden="true" />
+                  <span>Queue</span>
+                  <span className="font-mono text-[11px] text-quiet tabular-nums">
+                    ({activeIdeasCount})
+                  </span>
+                </button>
+                <button
+                  type="button"
                   aria-pressed={inspectorOpen}
                   data-testid="inspector-toggle"
                   onClick={() => setInspectorOpen((v) => !v)}
@@ -4717,29 +5445,18 @@ export function RunView({
                           />
                         }
                       >
-                        <M.Act
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "dismiss")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Dismiss
-                        </M.Act>
-                        <M.Act
-                          look="red"
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "decline")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Decline
-                        </M.Act>
-                        <M.Act
-                          look="main"
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "approve")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Approve
-                        </M.Act>
+                        {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
+                          <M.Act
+                            key={actSpec.resolution}
+                            look={actSpec.look === "plain" ? undefined : actSpec.look}
+                            disabled={Boolean(busy)}
+                            data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
+                            onClick={resolveNeed(need, actSpec.resolution)}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            {actSpec.label}
+                          </M.Act>
+                        ))}
                       </M.NeedCard>
                     ))}
                   </section>
@@ -4784,35 +5501,6 @@ export function RunView({
                     onSelect={selectAttemptForDiff}
                   />
                 )}
-
-                <button
-                  type="button"
-                  onClick={openSteerInspector}
-                  className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border bg-sidebar px-3 py-2 text-left text-xs text-soft outline-none transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {run.directives && run.directives.length > 0 ? (
-                    <>
-                      <span className="min-w-0 truncate">
-                        <strong className="text-foreground">
-                          Active directive
-                          {run.directives.length > 1 ? ` (${run.directives.length})` : ""}:
-                        </strong>{" "}
-                        <span className="font-mono text-brand-accent">
-                          [{run.directives[0]?.kind}]
-                        </span>{" "}
-                        {run.directives[0]?.instruction}
-                      </span>
-                      <span className="flex-none font-medium text-brand-accent">Edit rules →</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="min-w-0 truncate">
-                        No active steer directives — click Steer to guide the next step
-                      </span>
-                      <span className="flex-none font-medium text-brand-accent">Steer →</span>
-                    </>
-                  )}
-                </button>
               </div>
             </div>
           )}

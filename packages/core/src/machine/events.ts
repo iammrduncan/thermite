@@ -1,4 +1,5 @@
 import type { ActorRef } from "../policy/index.ts";
+import type * as I from "./ideas.ts";
 import type * as T from "./types.ts";
 
 export const DOMAIN_EVENT_TYPES = [
@@ -8,6 +9,8 @@ export const DOMAIN_EVENT_TYPES = [
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
   "run.aa_calibrated",
+  "run.frontier_updated",
+  "run.directive_added",
   "run.bootstrap_proposed",
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
@@ -25,6 +28,15 @@ export const DOMAIN_EVENT_TYPES = [
   "attempt.rejudge_requested",
   "attempt.promoted",
   "attempt.invalidated",
+  "idea.enqueued",
+  "idea.updated",
+  "idea.claimed",
+  "idea.renewed",
+  "idea.released",
+  "idea.completed",
+  "idea.dismissed",
+  "teacher.triggered",
+  "teacher.timed_out",
   "planner.epoch_completed",
   "research.round_recorded",
   "advisor.completed",
@@ -62,11 +74,15 @@ type JF2 = {
 type NeedOp = { needId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type NeedRes = { type: "need.resolved"; needId: string; runId?: string };
 type NeedRes2 = { resolution: T.NeedResolution; note?: string; actor: ActorRef };
-type Adv = { role: T.AdvisorRole; targetId?: string; finding?: T.AuditFinding };
+type Adv = { role: T.LegacyAdvisorRole; targetId?: string; finding?: T.AuditFinding };
 type Plan = { epoch: number; valid: boolean; assignments?: readonly T.LaneTask[]; error?: string };
 type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string } & {
   baseCommitRef?: string;
   changedFiles?: readonly string[];
+  ideaId?: string;
+  ideaClaimToken?: number;
+  targetGoalIds?: readonly string[];
+  frontierGeneration?: number;
   model?: T.AttemptModelProvenance;
   usage?: T.UsageTotals;
   campaignRevision?: number;
@@ -79,7 +95,7 @@ type UsageRec = {
   model?: T.AttemptModelProvenance;
   usage: T.UsageTotals;
 };
-type ResRound = { hypothesisId: string; settled?: boolean } & Omit<
+type ResRound = { hypothesisId: string; settled?: boolean; ideaId?: string } & Omit<
   T.ResearchRoundEntry,
   "recordedAt"
 >;
@@ -156,6 +172,22 @@ export type DomainEvent =
       }
     >
   | REv<
+      "run.frontier_updated",
+      {
+        attemptId: string | null;
+        laneId?: string;
+        reason?: string;
+        actor: ActorRef;
+      }
+    >
+  | REv<
+      "run.directive_added",
+      {
+        directive: T.ScopedDirective;
+        actor: ActorRef;
+      }
+    >
+  | REv<
       "run.bootstrap_proposed",
       { proposal: T.BootstrapProposal; model?: T.AttemptModelProvenance }
     >
@@ -220,7 +252,12 @@ export type DomainEvent =
       }
     >
   | MEv<"machine.status_changed", { status: T.MachineStatus }>
-  | R<{ type: "job.dispatched"; machineId: string } & Omit<T.JobSpec, "commitRef" | "reason">>
+  | R<
+      { type: "job.dispatched"; machineId: string } & Omit<
+        T.JobSpec,
+        "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts"
+      >
+    >
   | MEv<"job.finished", JF1 & JF2>
   | AEv<"attempt.submitted", AttSub>
   | AEv<
@@ -239,6 +276,93 @@ export type DomainEvent =
   | AEv<"attempt.rejudge_requested", { reason: string; actor: ActorRef }>
   | AEv<"attempt.promoted", { commitRef: string; metricDelta: number; actor: ActorRef }>
   | AEv<"attempt.invalidated", { reason: string; actor: ActorRef }>
+  | REv<
+      "idea.enqueued",
+      {
+        ideaId?: string;
+        title: string;
+        body?: string;
+        priority: I.IdeaPriority;
+        score?: number;
+        laneId?: string;
+        payload: I.IdeaPayload;
+        provenance: I.IdeaProvenance;
+        dedupeKey?: string;
+      }
+    >
+  | REv<
+      "idea.updated",
+      {
+        ideaId: string;
+        title?: string;
+        body?: string | null;
+        priority?: I.IdeaPriority;
+        score?: number | null;
+        laneId?: string | null;
+        payload?: I.IdeaPayload;
+        actor?: ActorRef;
+      }
+    >
+  | REv<
+      "idea.claimed",
+      {
+        ideaId?: string;
+        laneId: string;
+        leaseMs?: number;
+      }
+    >
+  | REv<
+      "idea.renewed",
+      {
+        ideaId: string;
+        laneId: string;
+        claimToken: number;
+        leaseMs?: number;
+      }
+    >
+  | REv<
+      "idea.released",
+      {
+        ideaId: string;
+        claimToken?: number;
+        reason: string;
+        infra?: boolean;
+      }
+    >
+  | REv<
+      "idea.completed",
+      {
+        ideaId: string;
+        attemptId?: string;
+        claimToken?: number;
+        outcome?: string;
+      }
+    >
+  | REv<
+      "idea.dismissed",
+      {
+        ideaId: string;
+        reason: string;
+        supersededByIdeaId?: string;
+        actor?: ActorRef;
+      }
+    >
+  | REv<
+      "teacher.triggered",
+      {
+        token: string;
+        leaseUntil: number;
+        reason: string;
+        targetId?: string;
+      }
+    >
+  | REv<
+      "teacher.timed_out",
+      {
+        token: string;
+        reason?: string;
+      }
+    >
   | REv<"planner.epoch_completed", Plan>
   | REv<"research.round_recorded", ResRound>
   | REv<"advisor.completed", Adv & { directives?: readonly T.ScopedDirective[] }>

@@ -109,7 +109,14 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
     return all ? n : Math.min(n, 1);
   };
   const searchFiles = async (pat: string, rel = ".") => {
-    const [re, out] = [new RegExp(pat), [] as string[]];
+    if (pat.length > 512) throw valE("Search pattern exceeds 512 characters");
+    let re: RegExp;
+    try {
+      re = new RegExp(pat);
+    } catch {
+      throw valE(`Invalid search regex: ${pat}`);
+    }
+    const out: string[] = [];
     for (const f of (await listFiles(rel)).slice(0, 2_000))
       if (re.test(await readFile(f))) out.push(f);
     return out;

@@ -210,6 +210,7 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
   const ws = path.join(dir, "ws");
   await fs.mkdir(ws, { recursive: true });
   await fs.writeFile(path.join(ws, "main.c"), "int main() { return 0; }\n", "utf8");
+  await fs.writeFile(path.join(ws, "deps.txt"), "zlib==1.3\n", "utf8");
 
   const prevSecret = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = "test-openai-sentinel-never-reach-build";
@@ -256,8 +257,8 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
     );
     await p2.release();
 
-    // 2. Dockerfile build uses isolated scrubbed env (no OPENAI_API_KEY) and content-addressed tag
-    const df = "FROM ubuntu:24.04\nARG ZIG_VER=0.14\nRUN echo ok\n";
+    // 2. Dockerfile build uses isolated scrubbed env (no OPENAI_API_KEY) and narrowed content-addressed tag
+    const df = "FROM ubuntu:24.04\nARG ZIG_VER=0.14\nCOPY deps.txt /deps.txt\nRUN echo ok\n";
     const buildLines: string[] = [];
     const b1 = await prov.prepare({
       jobId: "j-df-1",
@@ -284,7 +285,8 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
     );
     await b1.release();
 
-    // Same Dockerfile + context + buildArgs -> cache hit with identical tag
+    // Editing unrelated source file (not referenced by COPY/ADD) stays a cache hit with identical tag
+    await fs.writeFile(path.join(ws, "main.c"), "int main() { return 1; }\n", "utf8");
     const b2 = await prov.prepare({
       jobId: "j-df-2",
       workspaceDir: ws,
@@ -298,8 +300,8 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
     assert.equal(b2.image, b1.image);
     await b2.release();
 
-    // Mutating context file invalidates content-addressed tag and triggers rebuild
-    await fs.writeFile(path.join(ws, "main.c"), "int main() { return 1; }\n", "utf8");
+    // Mutating COPY-referenced context file invalidates content-addressed tag and triggers rebuild
+    await fs.writeFile(path.join(ws, "deps.txt"), "zlib==1.3.1\n", "utf8");
     const b3 = await prov.prepare({
       jobId: "j-df-3",
       workspaceDir: ws,

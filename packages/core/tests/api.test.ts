@@ -351,6 +351,90 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       ],
     }),
     "runs.bootstrap_log": (i) => ({ runId: i.runId, entries: [] }),
+    "runs.set_frontier": (i) => ({
+      runId: i.runId,
+      pinnedBaseAttemptId: i.attemptId,
+      frontierAttemptId: i.attemptId,
+      frontierGeneration: 1,
+      ...(i.laneId ? { laneId: i.laneId } : {}),
+    }),
+    "ideas.list": (i) => ({
+      runId: i.runId,
+      ideas: [
+        {
+          ideaId: "idea:run-1:1",
+          runId: i.runId,
+          title: "Unroll GEMM inner loop",
+          priority: "high",
+          status: "queued",
+          payload: { mode: "hill_climb", hypothesis: "Reduce branch overhead" },
+          provenance: { producerKind: "owner", producerId: "owner-1" },
+          dedupeKey: "hill_climb|unroll gemm inner loop",
+          endorsements: 1,
+          endorsedBy: ["owner:owner-1"],
+          enqueuedAt: NOW,
+          updatedAt: NOW,
+          releaseRetries: 0,
+        },
+      ],
+      total: 1,
+    }),
+    "ideas.enqueue": (i) => ({
+      idea: {
+        ideaId: i.ideaId ?? "idea:run-1:2",
+        runId: i.runId,
+        title: i.title,
+        ...(i.body !== undefined ? { body: i.body } : {}),
+        priority: i.priority,
+        status: "queued",
+        payload: i.payload ?? { mode: "goal" },
+        provenance: { producerKind: i.producerKind ?? "owner", producerId: "owner-1" },
+        dedupeKey: `goal|${i.title.toLowerCase()}`,
+        endorsements: 1,
+        endorsedBy: ["owner:owner-1"],
+        enqueuedAt: NOW,
+        updatedAt: NOW,
+        releaseRetries: 0,
+      },
+      deduplicated: false,
+    }),
+    "ideas.update": (i) => ({
+      idea: {
+        ideaId: i.ideaId,
+        runId: i.runId,
+        title: i.title ?? "Unroll GEMM inner loop",
+        priority: i.priority ?? "high",
+        status: "queued",
+        payload: i.payload ?? { mode: "goal" },
+        provenance: { producerKind: "owner", producerId: "owner-1" },
+        dedupeKey: "goal|unroll gemm inner loop",
+        endorsements: 1,
+        endorsedBy: ["owner:owner-1"],
+        enqueuedAt: NOW,
+        updatedAt: NOW,
+        releaseRetries: 0,
+      },
+    }),
+    "ideas.dismiss": (i) => ({
+      idea: {
+        ideaId: i.ideaId,
+        runId: i.runId,
+        title: "Unroll GEMM inner loop",
+        priority: "normal",
+        status: i.supersededByIdeaId ? "superseded" : "dismissed",
+        payload: { mode: "goal" },
+        provenance: { producerKind: "owner", producerId: "owner-1" },
+        dedupeKey: "goal|unroll gemm inner loop",
+        endorsements: 1,
+        endorsedBy: ["owner:owner-1"],
+        enqueuedAt: NOW,
+        updatedAt: NOW,
+        releaseRetries: 0,
+        dismissedReason: i.reason,
+        ...(i.supersededByIdeaId ? { supersededByIdeaId: i.supersededByIdeaId } : {}),
+        dismissedAt: NOW,
+      },
+    }),
     "attempts.list": (i) => ({
       attempts: [
         {
@@ -468,6 +552,39 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       kind: i.kind,
       ...(i.campaignId ? { campaignId: i.campaignId } : {}),
       ...(i.description ? { description: i.description } : {}),
+      ...(i.autoGrantNewCampaigns !== undefined
+        ? { autoGrantNewCampaigns: i.autoGrantNewCampaigns }
+        : {}),
+    }),
+    "kb.collection_update": (i) => ({
+      collectionId: i.collectionId,
+      name: i.name ?? "Bench notes",
+      kind: "shared",
+      ...(i.description ? { description: i.description } : {}),
+      ...(i.autoGrantNewCampaigns !== undefined
+        ? { autoGrantNewCampaigns: i.autoGrantNewCampaigns }
+        : {}),
+    }),
+    "kb.tree": (i) => ({
+      collectionId: i.collectionId,
+      prefix: i.prefix ?? "",
+      entries: [
+        {
+          path: "lessons",
+          name: "lessons",
+          type: "folder",
+          childCount: 2,
+        },
+        {
+          path: "lessons/cache.md",
+          name: "cache.md",
+          type: "file",
+          itemId: "item-1",
+          kind: "lesson",
+          title: "Cache blocking",
+          updatedAt: "2026-11-28T00:00:00Z",
+        },
+      ],
     }),
     "kb.search": (i) => ({
       hits: [
@@ -485,6 +602,8 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       itemId: "item-1",
       versionId: "ver-1",
       collectionId: i.collectionId,
+      ...(i.path ? { path: i.path } : {}),
+      version: 1,
     }),
     "kb.item_get": (i) => ({
       item: {
@@ -498,6 +617,35 @@ function buildAllCoreHandlers(): CoreActionHandlers {
         authority: 70,
         updatedAt: "2026-11-28T00:00:00Z",
       },
+    }),
+    "kb.item_update": (i) => ({
+      item: {
+        itemId: i.itemId,
+        collectionId: "col-1",
+        slot: "notes",
+        kind: i.kind ?? "lesson",
+        version: 2,
+        title: i.title ?? "Updated Note",
+        content: i.content ?? "Updated details",
+        authority: 90,
+        updatedAt: "2026-11-28T12:00:00Z",
+      },
+    }),
+    "kb.item_delete": (i) => ({
+      itemId: i.itemId,
+      collectionId: "col-1",
+      deleted: true,
+    }),
+    "kb.item_upload": (i) => ({
+      itemId: "item-up-1",
+      versionId: "ver-1",
+      collectionId: i.collectionId,
+      path: i.path ?? `uploads/${i.filename}`,
+      filename: i.filename,
+      mime: i.mime ?? "text/markdown",
+      rawSha256: "a".repeat(64),
+      sizeBytes: 128,
+      extractedChars: 128,
     }),
     "kb.grants_list": () => ({
       grants: [
@@ -640,6 +788,16 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.confirm_bootstrap": { runId: "run-1", yaml: "name: matmul\nmode: hill_climb\n" },
   "runs.retry_bootstrap": { runId: "run-1", feedback: "use cmake --build" },
   "runs.bootstrap_log": { runId: "run-1" },
+  "runs.set_frontier": { runId: "run-1", attemptId: "att-1", reason: "pin best base" },
+  "ideas.list": { runId: "run-1", status: "queued", limit: 20 },
+  "ideas.enqueue": {
+    runId: "run-1",
+    title: "Tile inner matmul loop",
+    priority: "high",
+    payload: { mode: "hill_climb", hypothesis: "Improve L1 cache reuse" },
+  },
+  "ideas.update": { runId: "run-1", ideaId: "idea:run-1:1", priority: "urgent" },
+  "ideas.dismiss": { runId: "run-1", ideaId: "idea:run-1:1", reason: "already covered" },
   "attempts.list": { runId: "run-1", limit: 20 },
   "attempts.diff": { runId: "run-1", attemptId: "att-1" },
   "attempts.logs": { runId: "run-1", attemptId: "att-1", limit: 100 },
@@ -669,9 +827,19 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "machines.retire": { machineId: "m-1", reason: "retired" },
   "kb.collections_list": { kind: "shared" },
   "kb.collection_create": { name: "Bench notes", kind: "campaign", campaignId: "camp-1" },
+  "kb.collection_update": { collectionId: "col-1", autoGrantNewCampaigns: true },
+  "kb.tree": { collectionId: "col-1", prefix: "lessons" },
   "kb.search": { query: "cache blocking" },
-  "kb.item_write": { collectionId: "col-1", title: "Note", content: "Details" },
+  "kb.item_write": { collectionId: "col-1", title: "Note", content: "Details", path: "notes/a.md" },
   "kb.item_get": { itemId: "item-1" },
+  "kb.item_update": { itemId: "item-1", title: "Updated Note", kind: "lesson" },
+  "kb.item_delete": { itemId: "item-1" },
+  "kb.item_upload": {
+    collectionId: "col-1",
+    filename: "paper.md",
+    mime: "text/markdown",
+    contentBase64: "IyBUaXRsZQo=",
+  },
   "kb.grants_list": { granteeCollection: "col-camp" },
   "kb.grant_create": { granteeCollection: "col-camp", targetCollection: "col-shared" },
   "kb.grant_revoke": { granteeCollection: "col-camp", targetCollection: "col-shared" },
@@ -703,7 +871,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 66);
+    assert.equal(CORE_ACTIONS.length, 76);
 
     const names = new Set<string>();
     const routes = new Set<string>();
@@ -745,7 +913,7 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     }
   });
 
-  it("enforces Decision #13 KB defaults (include_transcripts=false, campaign|shared kinds)", () => {
+  it("enforces Decision #13 & P1 REQ-096 KB defaults (include_transcripts=false, campaign|shared|private kinds)", () => {
     const searchDef = CORE_ACTIONS.find((a) => a.name === "kb.search");
     assert.ok(searchDef);
     const parsed = searchDef.input.parse({ query: "matmul" }) as {
@@ -760,7 +928,8 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     assert.ok(createDef);
     assert.equal(createDef.input.safeParse({ name: "A", kind: "campaign" }).success, true);
     assert.equal(createDef.input.safeParse({ name: "B", kind: "shared" }).success, true);
-    assert.equal(createDef.input.safeParse({ name: "C", kind: "private" }).success, false);
+    assert.equal(createDef.input.safeParse({ name: "C", kind: "private" }).success, true);
+    assert.equal(createDef.input.safeParse({ name: "D", kind: "global" }).success, false);
   });
 
   it("validates promoted action contracts (directives_mutate superRefine, machines.enroll wsFallbackUrl/busCaPem, 202 status)", async () => {
@@ -1638,7 +1807,7 @@ describe("providers & run model selection actions", () => {
         models: {
           default: { providerId: "prv_1", modelId: "claude-sonnet-4-5", effort: "high" },
           fallback: { modelId: "claude-haiku-4-5" },
-          roles: { planner: { effort: "xhigh" } },
+          roles: { advisor: { effort: "xhigh" } },
           lanes: { "lane-1": { modelId: "claude-opus-4-1" } },
         },
       },
@@ -1654,7 +1823,7 @@ describe("providers & run model selection actions", () => {
           models: {
             default: { effort: "xhigh" },
             fallback: null,
-            roles: { planner: null },
+            roles: { advisor: null },
             lanes: { "lane-1": null },
           },
         },
@@ -1664,12 +1833,14 @@ describe("providers & run model selection actions", () => {
     );
     assert.equal(upd.runId, "run-1");
 
-    // Reject secret keys, bad effort, bad applyMode, or >1024B modelId
+    // Reject secret keys, bad effort, bad applyMode, legacy planner/strategist keys, or >1024B modelId
     for (const bad of [
       { runId: "run-1", patch: { models: { default: { apiKey: "sk-1" } } } },
       { runId: "run-1", patch: { models: { default: { baseUrl: "http://evil" } } } },
       { runId: "run-1", patch: { models: { default: { effort: "ultra" } } } },
       { runId: "run-1", patch: { models: { default: { modelId: "x".repeat(1025) } } } },
+      { runId: "run-1", patch: { models: { roles: { planner: { effort: "high" } } } } },
+      { runId: "run-1", patch: { models: { advisors: { strategist: { effort: "high" } } } } },
       { runId: "run-1", patch: {}, applyMode: "immediate" },
     ]) {
       await assert.rejects(

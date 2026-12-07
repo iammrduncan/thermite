@@ -102,7 +102,6 @@ function writeStoredViewMode(mode: ThreadViewMode): void {
 }
 
 function laneOrderTuple(id: string): [number, number, string] {
-  if (id === "planner") return [0, 0, id];
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
   if (id === "advisor") return [3, 0, id];
@@ -112,7 +111,6 @@ function laneOrderTuple(id: string): [number, number, string] {
 }
 
 function formatLaneLabel(id: string): string {
-  if (id === "planner") return "Planner";
   if (id === "advisor") return "Advisor";
   if (id === "bootstrap") return "Bootstrap";
   if (id === "control") return "Control";
@@ -355,7 +353,7 @@ export function LiveTracePanel({
       byId.set(id, {
         id,
         label: formatLaneLabel(id),
-        role: id === "planner" || id === "advisor" ? id : "worker",
+        role: id === "advisor" ? "advisor" : "worker",
         streaming: false,
         status: "idle",
         lastActivityMs: 0,

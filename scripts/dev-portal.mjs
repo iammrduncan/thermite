@@ -644,7 +644,7 @@ const authAt = (
 const bootstrapBase = {
   principalId: "owner:dev",
   grant: /** @type {import("@thermite/core/policy").PolicyGrant} */ ({
-    id: "dev:bootstrap",
+    id: "session:dev-bootstrap",
     label: "dev-bootstrap",
     principalKind: "owner_session",
     capabilities: ["*"],
@@ -716,6 +716,62 @@ await ctl.record.dispatch({
 });
 await sql`UPDATE thermite_machines SET wall_passed=TRUE WHERE machine_id=${enrolled.machineId}`;
 const cpuTelemetry = await cpuPlugin.telemetry();
+
+// 3b. Seed P1 multi-scope KB before campaign creation so autoGrantNewCampaigns wires automatically
+const ownerSessionAuth = authAt(bootstrapBase);
+const generalAutoCol = await ctl.door.execute(
+  "kb.collection_create",
+  {
+    name: "GPU & Systems Handbook",
+    kind: "shared",
+    autoGrantNewCampaigns: true,
+    description: "General engineering playbook automatically granted to every new campaign.",
+  },
+  ownerSessionAuth,
+);
+await ctl.door.execute(
+  "kb.item_write",
+  {
+    collectionId: generalAutoCol.collectionId,
+    path: "guides/cache-blocking.md",
+    title: "L1/L2 Cache Blocking & Register Tiling",
+    content:
+      "Tile inner matmul loops into 4x4 or 8x4 micro-kernels so accumulators stay in SIMD registers and B-panels fit in L1d.",
+    kind: "doc",
+  },
+  ownerSessionAuth,
+);
+const thermyCol = await ctl.door.execute(
+  "kb.collection_create",
+  {
+    name: "thermy-memory",
+    kind: "private",
+    description: "Private operator/agent memory vault (never auto-granted to campaigns).",
+  },
+  ownerSessionAuth,
+);
+await ctl.door.execute(
+  "kb.item_write",
+  {
+    collectionId: thermyCol.collectionId,
+    path: "notes/escalation-policy.md",
+    title: "Thermy Escalation & Handoff Notes",
+    content:
+      "Escalate to owner when clean-room confirmation diverges from warm cache twice in a row.",
+    kind: "note",
+  },
+  ownerSessionAuth,
+);
+const thermyOpsTok = await ctl.door.execute(
+  "tokens.create",
+  {
+    label: "thermy-ops",
+    principalKind: "delegated_agent",
+    capabilities: ["kb:read", "kb:write"],
+    scope: { collectionIds: [thermyCol.collectionId] },
+  },
+  ownerSessionAuth,
+);
 
 // 4. Create sample campaign (real Goal 5 12-line matmul-cpu manifest), live run, 16-attempt progression, open need, KB & settings
 fakeNow = seedEndMs - 46 * 60_000;
@@ -1448,6 +1504,201 @@ await ctl.record.dispatch({
 
 const delAuth = authAt(delBase);
 
+// Seed campaign KB folder hierarchy (lessons/ & plans/) alongside virtual attempt-log/<runId>/
+if (campaign.collectionId) {
+  await ctl.door.execute(
+    "kb.item_write",
+    {
+      collectionId: campaign.collectionId,
+      path: "lessons/register-tiling.md",
+      title: "4x4 Register Tiling & Odd Tail Guard",
+      content:
+        "Unrolling 4x4 tiles yielded +14.2% speedup; guard remainder loops explicitly to avoid NaN on 63x63 inputs.",
+      kind: "lesson",
+    },
+    delAuth,
+  );
+  await ctl.door.execute(
+    "kb.item_write",
+    {
+      collectionId: campaign.collectionId,
+      path: "plans/simd-roadmap.md",
+      title: "Next Optimization Wave Plan",
+      content:
+        "1. Pack B-panel micro-strips aligned to 64B cache lines.\n2. Explore prefetching next K-block during FMA accumulation.",
+      kind: "plan",
+    },
+    delAuth,
+  );
+}
+
+// Seed P1 Priority Idea Queue on matmul-cpu-demo run
+await ctl.door.execute(
+  "ideas.enqueue",
+  {
+    runId: run.runId,
+    title: "Pack B-panel strips into 64-byte cache-line aligned scratch buffer",
+    body: "Eliminates TLB/cache set conflict misses on power-of-two matrix strides.",
+    priority: "urgent",
+    hypothesis: "Packing B-panel reduces L1d miss rate by >30%",
+    expectedDirection: "min",
+    filesHint: ["kernel.mjs"],
+  },
+  ownerSessionAuth,
+);
+await ctl.door.execute(
+  "ideas.enqueue",
+  {
+    runId: run.runId,
+    title: "Fuse odd-dimension remainder cleanup into masked tail micro-kernel",
+    body: "Avoids branchy scalar fallback on 63x63 and 127x127 edge cases.",
+    priority: "high",
+    hypothesis: "Reduces tail overhead without hurting 64x64 throughput",
+    filesHint: ["kernel.mjs"],
+  },
+  delAuth,
+);
+await ctl.door.execute(
+  "ideas.enqueue",
+  {
+    runId: run.runId,
+    title: "Explore Morton (Z-order) tile traversal for large N>=512 matrices",
+    body: "Novel cache-oblivious traversal to cut L2 thrashing across tiles.",
+    priority: "normal",
+    novel: true,
+    producerKind: "thermy",
+  },
+  ownerSessionAuth,
+);
+
+// Seed a P1 Goal campaign with frontier + Priority Idea Queue
+const goalYaml = [
+  "name: kernel-goal-demo",
+  "mode: goal",
+  "device: cpu",
+  "editable_paths:",
+  "  - kernel.mjs",
+  "build: node --check kernel.mjs",
+  "check: node check.mjs",
+  "goals:",
+  "  - id: g_correctness",
+  "    run: node check.mjs --suite unit",
+  "    watchPaths: [kernel.mjs]",
+  "  - id: g_odd_shapes",
+  "    run: node check.mjs --suite odd",
+  "    watchPaths: [kernel.mjs]",
+  "  - id: g_throughput",
+  "    run: node bench.mjs --target-ms 6.5",
+  "    metric: ms_per_iter",
+  "    op: '<='",
+  "    value: 6.5",
+  "    watchPaths: [kernel.mjs]",
+  "  - id: g_hidden_stress",
+  "    run: node check.mjs --suite hidden-stress",
+  "    hidden: true",
+].join("\n");
+const goalCampaign = await ctl.door.execute(
+  "campaigns.create",
+  {
+    name: "kernel-goal-demo",
+    yaml: goalYaml,
+    repoUrl: `${ctl.url}/git/matmul-cpu-demo.git`,
+  },
+  delAuth,
+);
+const goalRun = await ctl.door.execute(
+  "runs.start",
+  {
+    campaignId: goalCampaign.campaignId,
+    live: true,
+    models: {
+      default: { providerKind: "openai", modelId: "gpt-5.4", effort: "high" },
+    },
+  },
+  delAuth,
+);
+await ctl.record.dispatch({
+  type: "attempt.submitted",
+  runId: goalRun.runId,
+  laneId: "lane-1",
+  attemptId: "att_goal_seed_01",
+  commitRef: optCommitRef,
+  baseCommitRef: commitRef,
+  changedFiles: ["kernel.mjs"],
+  summary: "Fixed odd-dimension bounds and passed unit + odd shape checks",
+  targetGoalIds: ["g_correctness", "g_odd_shapes"],
+  model: modelPhase2,
+});
+await ctl.record.dispatch({
+  type: "attempt.judged",
+  runId: goalRun.runId,
+  attemptId: "att_goal_seed_01",
+  judgePlugin: "thermite-stat-judge",
+  judgeVersion: "1.0.0",
+  verdict: {
+    outcome: "fail",
+    score: 0,
+    summary: "Goal checks failed: thresholds (2/3 public goals met)",
+    metrics: { primary: 7.12, extra: { verifiersPassed: 1, thresholdsPassed: 0, reviewPassed: 1 } },
+    details: {
+      buildPassed: true,
+      checkPassed: true,
+      blockedByBuild: false,
+      goalStage: "check_ok_partial_goals",
+      passedGoalIds: ["g_correctness", "g_odd_shapes"],
+      goalChecks: [
+        {
+          goalId: "g_correctness",
+          command: "node check.mjs --suite unit",
+          passed: true,
+          jobOutcome: "ok",
+        },
+        {
+          goalId: "g_odd_shapes",
+          command: "node check.mjs --suite odd",
+          passed: true,
+          jobOutcome: "ok",
+        },
+        {
+          goalId: "g_throughput",
+          command: "node bench.mjs --target-ms 6.5",
+          passed: false,
+          jobOutcome: "ok",
+          metric: "ms_per_iter",
+          op: "<=",
+          target: 6.5,
+          actual: 7.12,
+          detail: "ms_per_iter=7.12 failed <= 6.5",
+        },
+      ],
+    },
+  },
+});
+await ctl.door.execute(
+  "ideas.enqueue",
+  {
+    runId: goalRun.runId,
+    title: "Unroll inner K loop by 4x to hit <= 6.5 ms target",
+    body: "Targets g_throughput while preserving g_correctness and g_odd_shapes.",
+    priority: "urgent",
+    targetGoalIds: ["g_throughput"],
+    baseAttemptId: "att_goal_seed_01",
+    filesHint: ["kernel.mjs"],
+  },
+  ownerSessionAuth,
+);
+await ctl.door.execute(
+  "ideas.enqueue",
+  {
+    runId: goalRun.runId,
+    title: "Transpose B tile into contiguous scratch strip before multiply",
+    priority: "high",
+    targetGoalIds: ["g_throughput"],
+    filesHint: ["kernel.mjs"],
+  },
+  delAuth,
+);
+
 const col = await ctl.door.execute(
   "kb.collection_create",
   {
@@ -1572,15 +1823,21 @@ demoPayload.tokens = {
   autonomous_delegate: delTok.token,
   operator: opTok.token,
   viewer: viewerTok.token,
+  thermy_ops: thermyOpsTok.token,
 };
 demoPayload.seedIds = {
   campaignId: campaign.campaignId,
   runId: run.runId,
+  goalCampaignId: goalCampaign.campaignId,
+  goalRunId: goalRun.runId,
   attemptId,
   needId,
   machineId: enrolled.machineId,
   collectionId: col.collectionId,
+  generalCollectionId: generalAutoCol.collectionId,
+  privateCollectionId: thermyCol.collectionId,
   grantId: viewerTok.grant.id,
+  thermyOpsGrantId: thermyOpsTok.grant.id,
   providerIds: [ollamaProvider.id, llamacppProvider.id],
 };
 

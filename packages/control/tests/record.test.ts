@@ -80,6 +80,56 @@ test("migrateControlDb creates all 27 tables and is idempotent", async () => {
       SELECT total_tokens FROM thermite_llm_requests WHERE request_id = ${"req-mig-1"}
     `;
     assert.equal(llmRow?.total_tokens, 165);
+
+    // Verify 013_kb_hierarchy additive columns and partial unique/prefix indexes on PGlite.
+    const kbCols = await sql<{ table_name: string; column_name: string }>`
+      SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name IN ('kb_collections', 'kb_items', 'kb_versions', 'kb_blobs')
+    `;
+    const hasCol = (tbl: string, col: string) =>
+      kbCols.some((r) => r.table_name === tbl && r.column_name === col);
+    assert.ok(hasCol("kb_collections", "auto_grant_new_campaigns"));
+    assert.ok(hasCol("kb_items", "path"));
+    assert.ok(hasCol("kb_versions", "path"));
+    assert.ok(hasCol("kb_blobs", "filename"));
+    assert.ok(hasCol("kb_blobs", "raw_sha256"));
+
+    const kbIndexes = await sql<{ indexname: string }>`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = 'public' AND tablename IN ('kb_items', 'kb_blobs')
+    `;
+    const idxNames = new Set(kbIndexes.map((r) => r.indexname));
+    assert.ok(idxNames.has("idx_kb_items_col_path_prefix"));
+    assert.ok(idxNames.has("kb_items_col_path_uniq"));
+    assert.ok(idxNames.has("idx_kb_blobs_raw_sha256"));
+
+    // Verify partial unique index allows multiple path='' items while rejecting duplicate non-empty paths.
+    await sql`
+      INSERT INTO kb_collections (id, name, kind, auto_grant_new_campaigns)
+      VALUES (${"col_mig_13"}, ${"mig-shared"}, ${"shared"}, TRUE)
+    `;
+    await sql`
+      INSERT INTO kb_items (collection_id, slot, kind, ref, title, path)
+      VALUES (${"col_mig_13"}, ${"owner"}, ${"note"}, ${"ref-empty-1"}, ${"Empty 1"}, ${""})
+    `;
+    await sql`
+      INSERT INTO kb_items (collection_id, slot, kind, ref, title, path)
+      VALUES (${"col_mig_13"}, ${"owner"}, ${"note"}, ${"ref-empty-2"}, ${"Empty 2"}, ${""})
+    `;
+    await sql`
+      INSERT INTO kb_items (collection_id, slot, kind, ref, title, path)
+      VALUES (${"col_mig_13"}, ${"owner"}, ${"lesson"}, ${"ref-p-1"}, ${"Lesson 1"}, ${"lessons/a.md"})
+    `;
+    await assert.rejects(
+      () => sql`
+        INSERT INTO kb_items (collection_id, slot, kind, ref, title, path)
+        VALUES (${"col_mig_13"}, ${"owner"}, ${"lesson"}, ${"ref-p-2"}, ${"Lesson 2"}, ${"lessons/a.md"})
+      `,
+      (err: unknown) =>
+        Boolean(err && typeof err === "object" && "code" in err && err.code === "23505"),
+      "duplicate non-empty path in same collection must violate kb_items_col_path_uniq (23505)",
+    );
   } finally {
     await sql.end();
   }
@@ -446,7 +496,6 @@ test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.ta
   try {
     await migrateControlDb(sql);
     let gitSynced = 0;
-    let harnessTurns = 0;
     let recordRef: Awaited<ReturnType<typeof createControlRecord>> | null = null;
 
     const router = createEffectRouter({
@@ -467,9 +516,6 @@ test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.ta
       },
       runGitSync: async () => {
         gitSynced += 1;
-      },
-      enqueueHarnessTurn: async () => {
-        harnessTurns += 1;
       },
     });
     const record = await createControlRecord({
@@ -508,7 +554,7 @@ test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.ta
       "awaitPendingAudit must wait until re-entrant auditor.completed holds the attempt",
     );
 
-    // Direct invoke_harness_turn & sync_git on rootScope (surviving runScope.close()).
+    // Direct sync_git on rootScope (surviving runScope.close()).
     await runScope.close("completed");
     await router.execute(
       {
@@ -520,26 +566,8 @@ test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.ta
       },
       record.getState(),
     );
-    await router.execute(
-      {
-        kind: "invoke_harness_turn",
-        runId: "r-other",
-        laneId: "lane-1",
-        harness: "libfx",
-        promptCtx: {
-          runId: "r-other",
-          laneId: "lane-1",
-          goal: "test",
-          epoch: 1,
-          mode: "hill_climb",
-        },
-        directives: [],
-      },
-      record.getState(),
-    );
     await router.drain();
     assert.equal(gitSynced, 1, "sync_git on rootScope must execute even after runScope closes");
-    assert.equal(harnessTurns, 1, "invoke_harness_turn must invoke enqueueHarnessTurn");
   } finally {
     await rootScope.close();
     await sql.end();

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { isThermiteErrorCode, ThermiteError } from "@thermite/core/errors";
 import {
   type KbExtractLimits,
+  type KbExtractMeta,
   type KbExtractor,
   type PluginApi,
   type PluginManifest,
@@ -35,6 +36,12 @@ export type IngestExtractorOptions = Readonly<
 export const KNOWLEDGE_INGEST_PDF_MANIFEST: PluginManifest = parsePluginManifest(
   JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")),
 );
+const UI_JS = readFileSync(new URL("../ui/client.mjs", import.meta.url), "utf8");
+const UI_HDR = {
+  "content-type": "text/javascript; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+};
 
 const DEFAULT_WORKER = fileURLToPath(new URL("./worker.ts", import.meta.url));
 const [POSIX, HARD_MAX_CHARS, MAX_STDERR] = [process.platform !== "win32", 5_000_000, 64 * 1024];
@@ -213,7 +220,12 @@ export function createIngestExtractor(opts?: IngestExtractorOptions): KbExtracto
 
   return {
     mimeTypes: P.SUPPORTED_INGEST_MIMES,
-    async extract(filePath: string, limits: KbExtractLimits, sig: AbortSignal) {
+    async extract(
+      filePath: string,
+      limits: KbExtractLimits,
+      sig: AbortSignal,
+      meta?: KbExtractMeta,
+    ) {
       const maxBytes = Math.min(posInt(limits.maxBytes, defBytes, "maxBytes"), defBytes);
       const maxPages = Math.min(posInt(limits.maxPages, defPages, "maxPages"), defPages);
       const maxChars = Math.min(
@@ -224,7 +236,13 @@ export function createIngestExtractor(opts?: IngestExtractorOptions): KbExtracto
       const signal = opts?.signal ? AbortSignal.any([sig, opts.signal]) : sig;
       if (signal.aborted) throw new ThermiteError("INTERNAL", "Document extraction aborted");
       const { realPath } = resolveSafeFilePath(filePath, maxBytes, opts?.allowedRoots);
-      const mime = P.inferMimeFromPath(filePath);
+      const rawMetaMime = meta?.mime?.split(";", 1)[0]?.trim().toLowerCase();
+      const mime =
+        (rawMetaMime && rawMetaMime !== "application/octet-stream"
+          ? P.normalizeMime(rawMetaMime)
+          : undefined) ??
+        (meta?.filename ? P.inferMimeFromPath(meta.filename) : undefined) ??
+        P.inferMimeFromPath(filePath);
       const req: WorkerRequest = {
         path: realPath,
         ...(mime ? { mime } : {}),
@@ -258,8 +276,8 @@ export function createKnowledgeIngestPdfPlugin(opts?: IngestExtractorOptions): {
     const active = new Set<Promise<void>>();
     const extractor: KbExtractor = {
       mimeTypes: base.mimeTypes,
-      extract(filePath, limits, sig) {
-        const run = base.extract(filePath, limits, sig);
+      extract(filePath, limits, sig, meta) {
+        const run = base.extract(filePath, limits, sig, meta);
         const settled = run.then(
           () => {
             active.delete(settled);
@@ -272,6 +290,9 @@ export function createKnowledgeIngestPdfPlugin(opts?: IngestExtractorOptions): {
         return run;
       },
     };
+    t.route("GET", "/ui.js", () => ({ status: 200, headers: UI_HDR, body: UI_JS }), {
+      auth: "public",
+    });
     t.kb.registerExtractor(extractor);
     t.provide({ extractor });
     return async () => {

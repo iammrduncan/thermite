@@ -22,7 +22,6 @@ export function countRoleOverrides(c?: Cfg | null): number {
   if (!c) return 0;
   let n = 0;
   if (c.roles?.worker?.modelId) n += 1;
-  if (c.roles?.planner?.modelId) n += 1;
   if (c.roles?.research?.modelId) n += 1;
 
   const adv = c.advisors;
@@ -32,7 +31,6 @@ export function countRoleOverrides(c?: Cfg | null): number {
   if (teachers.length > 1) n += teachers.length - 1;
   if (teachers.length >= 2 && (adv?.combiner?.modelId || adv?.combinerEnabled === false)) n += 1;
   if (adv?.auditor?.modelId) n += 1;
-  if (adv?.strategist?.modelId) n += 1;
   if (adv?.reviewer?.modelId) n += 1;
   return n;
 }

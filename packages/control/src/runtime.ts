@@ -26,8 +26,11 @@ import {
   deviceMatchesPool,
   getAllocationForMachine,
   getMachineAllocations,
+  type IdeaState,
   isGpuDevicePool,
   isMachineEligible,
+  type JobHiddenMountSpec,
+  type JobHiddenRepoSpec,
   type JobOutcome,
   type JobSpec,
   type MachineResourceAllocation,
@@ -59,8 +62,10 @@ import {
   type PluginManifest,
   type PluginSetup,
   type PluginSql,
+  type WallCacheMount,
   type WallPlugin,
   type WallSelfTestReport,
+  type Zone,
 } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import {
@@ -69,7 +74,12 @@ import {
   type ObservabilitySettings,
   resolveObservabilitySettings,
 } from "@thermite/core/telemetry";
-import { createLibfxHarnessPlugin, createPgHarnessPersistence } from "@thermite/harness-libfx";
+import {
+  createLibfxHarnessPlugin,
+  createPgHarnessPersistence,
+  DEFAULT_STALL_MS,
+  laneSessionId,
+} from "@thermite/harness-libfx";
 import { createJoinToken } from "./auth/index.ts";
 import {
   type ControlBus,
@@ -94,12 +104,15 @@ import {
   MATMUL_CPU_JUDGE_FILES,
   parseCampaignYaml,
 } from "./campaigns/index.ts";
+import { getAttemptDiff } from "./door/run-data.ts";
 import {
   type AABlock,
   type ArchivedSource,
   type BlockedSeed,
   BootstrapLogBuffer,
   buildGoalStepSpecs,
+  buildIdeaQueueTools,
+  buildReadOnlyWorkspaceTools,
   classifyModelTurnError,
   createAdvisorRunner,
   createCampaignEngine,
@@ -117,9 +130,10 @@ import {
   type JobRunResult,
   type KbBridgeRole,
   planResearchLanes,
+  type ReadAttemptDiffInput,
+  type ReadAttemptLogsInput,
   type RecordAdvisorHookInput,
   type RecordResearchHookInput,
-  type RecordVerdictHookInput,
   type ResearchCitation,
   type ResolvedAttemptModel,
   RunLiveBuffer,
@@ -134,6 +148,7 @@ import {
   type TransientRetryConfig,
 } from "./engine/index.ts";
 import { createGitCredentialStore } from "./git/index.ts";
+import { hiddenMirrorRepoId } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import {
   abortSlotTurns,
@@ -186,6 +201,7 @@ import {
   type GitSyncEffect,
   migrateControlDb,
   type RouterAdvisorEffect,
+  redactHiddenLiveDelta,
 } from "./record/index.ts";
 import {
   computeRemainingResources,
@@ -208,6 +224,7 @@ import {
   startTelemetryGcTask,
 } from "./telemetry/index.ts";
 import {
+  createJailedFs,
   createWallMicrosandboxPlugin,
   createWallOsPlugin,
   createWallToolsPlugin,
@@ -667,13 +684,96 @@ function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): s
     return vars[k] === undefined || vars[k] === null ? m : shQuote(String(vars[k]));
   });
 }
+const DEFAULT_BUILD_CACHE_MOUNT_PATH = "/var/cache/thermite";
+
+function safeBuildCacheSeg(raw: string, maxLen: number, fallback: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "");
+  return (cleaned || fallback).slice(0, maxLen);
+}
+
+function buildCacheVolumeNameForLane(
+  runId: string,
+  judgeEpoch: number | string,
+  laneId: string,
+  slot = "default",
+): string {
+  const digest = createHash("sha256")
+    .update(`${runId}\0${String(judgeEpoch)}\0${laneId}\0${slot}`)
+    .digest("hex")
+    .slice(0, 12);
+  const rSeg = safeBuildCacheSeg(runId, 24, "run");
+  const eSeg = safeBuildCacheSeg(String(judgeEpoch), 12, "0");
+  const lSeg = safeBuildCacheSeg(laneId, 20, "lane");
+  return `thermite-bcache-${rSeg}-e${eSeg}-${lSeg}-${digest}`;
+}
+
+function isBuildCacheEnabledForManifest(manifest: CampaignManifest): boolean {
+  const bc = manifest.runtime?.buildCache;
+  if (bc?.enabled === false) return false;
+  if (bc?.enabled === true) return true;
+  // Gate 5 Q3: Goal build-cache is ON by default; hill-climb / others opt in explicitly.
+  return manifest.mode === "goal";
+}
+
+function buildJobCacheMounts(
+  manifest: CampaignManifest,
+  runId: string,
+  judgeEpoch: number,
+  laneId: string,
+  isCleanRoom: boolean,
+): readonly WallCacheMount[] {
+  if (isCleanRoom || !isBuildCacheEnabledForManifest(manifest)) return [];
+  const rawPaths = manifest.runtime?.buildCache?.paths?.length
+    ? manifest.runtime.buildCache.paths
+    : [DEFAULT_BUILD_CACHE_MOUNT_PATH];
+  const mounts: WallCacheMount[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rawPaths.length; i += 1) {
+    const raw = rawPaths[i]?.trim() ?? "";
+    if (!raw.startsWith("/")) continue;
+    const norm = raw.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+    if (
+      !norm ||
+      norm === "/" ||
+      norm === "/workspace" ||
+      norm.startsWith("/workspace/") ||
+      norm === "/thermite-hidden" ||
+      norm.startsWith("/thermite-hidden/") ||
+      seen.has(norm)
+    ) {
+      continue;
+    }
+    seen.add(norm);
+    const slot = i === 0 ? "default" : `p${i}`;
+    mounts.push({
+      volumeName: buildCacheVolumeNameForLane(runId, judgeEpoch, laneId, slot),
+      mountPath: norm,
+      readOnly: false,
+      labels: {
+        "thermite.managed": "true",
+        "thermite.kind": "build_cache",
+        "thermite.run_id": runId,
+        "thermite.epoch": String(judgeEpoch),
+        "thermite.lane": laneId,
+      },
+    });
+  }
+  return mounts;
+}
+
 function buildJobDispatchRuntime(
   manifest: CampaignManifest,
   snapshot: JudgeSnapshot,
   controlUrl?: string,
+  opts?: Readonly<{ cleanRoom?: boolean }>,
 ): JobDispatchRuntime | undefined {
   const rt = manifest.runtime;
-  if (!rt && snapshot.dockerfileBytes === undefined) return undefined;
+  const cacheOn = !opts?.cleanRoom && isBuildCacheEnabledForManifest(manifest);
+  const bc = rt?.buildCache;
+  if (!rt && snapshot.dockerfileBytes === undefined && !cacheOn) return undefined;
   return {
     ...(rt?.image ? { image: rt.image } : {}),
     ...(rt?.dockerfile ? { dockerfile: rt.dockerfile } : {}),
@@ -689,6 +789,16 @@ function buildJobDispatchRuntime(
     ...(rt?.mounts?.length ? { mounts: rt.mounts.map((m) => ({ ...m })) } : {}),
     ...(rt?.env ? { env: { ...rt.env } } : {}),
     ...(rt?.hostEnvAllowlist?.length ? { hostEnvAllowlist: [...rt.hostEnvAllowlist] } : {}),
+    ...(cacheOn
+      ? {
+          buildCache: {
+            enabled: true,
+            ...(bc?.paths?.length ? { paths: [...bc.paths] } : {}),
+            ...(bc?.env ? { env: { ...bc.env } } : {}),
+            ...(bc?.maxGb !== undefined ? { maxGb: bc.maxGb } : {}),
+          },
+        }
+      : {}),
     ...(rt?.mounts?.length && controlUrl ? { controlUrl } : {}),
   };
 }
@@ -762,8 +872,7 @@ export async function resolveAttemptModel(
   opts: Readonly<RMO1 & RMO2 & { skipUnmockedProbe?: boolean }>,
 ): Promise<ResolvedAttemptModel> {
   const { run, role, laneId, providerStore, modelCache } = opts;
-  const spec =
-    opts.specOverride ?? resolveRunModelSpec(run.config, role, laneId, run.planner.usedFallback);
+  const spec = opts.specOverride ?? resolveRunModelSpec(run.config, role, laneId);
   const enabled = (await providerStore.listProviders()).filter((p) => p.enabled);
   const noProv = "No enabled model provider configured. Connect a provider in Setup, then resume.";
   if (!enabled.length) throw modelBlock("no_provider", "provider", noProv);
@@ -817,7 +926,7 @@ export async function resolveAttemptModel(
     provider: provSpec,
     credentials: () => providerStore.resolveCredentials(id),
     onCredentials,
-    ...(maxTurns ? { limits: { maxTurns } } : {}),
+    limits: { ...(maxTurns ? { maxTurns } : {}), stallMs: DEFAULT_STALL_MS },
   };
   const p1 = { providerId: id, providerKind: kind, providerName: name, modelId };
   return { config, provenance: { ...p1, ...(effort && { effort }), harness: opts.harnessId } };
@@ -828,12 +937,15 @@ export type WorkerPromptContext = Readonly<{
   baseCommitRef?: string;
   baseAttemptId?: string;
   cumulativeDiffStat?: string;
+  claimedIdea?: IdeaState;
+  enableWorkerPreview?: boolean;
 }>;
 
 function formatRecentRunnerFeedback(
   run: RunState,
   state?: ControlState,
   laneId?: string,
+  hiddenGoalIds?: ReadonlySet<string>,
 ): string[] {
   if (!state) return [];
   const curEpoch = run.judgeEpoch ?? 1;
@@ -897,7 +1009,9 @@ function formatRecentRunnerFeedback(
 
     const jobs = jobsByAttempt.get(a.attemptId) ?? [];
     const latestJob = jobs.at(-1);
-    const stepResults = latestJob?.stepResults ?? [];
+    const stepResults = (latestJob?.stepResults ?? []).filter(
+      (sr) => !(sr.kind === "goal" && hiddenGoalIds?.has(sr.id)),
+    );
     if (stepResults.length > 0) {
       const matrix = stepResults
         .map((sr) => {
@@ -933,16 +1047,26 @@ function formatRecentRunnerFeedback(
     }
 
     if (a.verdict?.details && typeof a.verdict.details === "object") {
-      const checks = (
-        a.verdict.details as {
-          goalChecks?: readonly { goalId: string; passed: boolean; detail?: string }[];
-        }
-      ).goalChecks;
-      const failedChecks = (checks ?? []).filter((g) => !g.passed && g.detail).slice(0, 3);
+      const detObj = a.verdict.details as {
+        goalChecks?: readonly {
+          goalId: string;
+          passed: boolean;
+          detail?: string;
+          hidden?: boolean;
+        }[];
+        hiddenPassed?: boolean;
+        hiddenFeedbackSummary?: string;
+      };
+      const failedChecks = (detObj.goalChecks ?? [])
+        .filter((g) => !g.passed && g.detail && g.hidden !== true && !hiddenGoalIds?.has(g.goalId))
+        .slice(0, 3);
       if (failedChecks.length > 0) {
         lines.push(
           `  Failed goal checks: ${failedChecks.map((c) => `${c.goalId}: ${c.detail}`).join(" | ")}`,
         );
+      }
+      if (detObj.hiddenPassed === false && detObj.hiddenFeedbackSummary) {
+        lines.push(`  Hidden verification: ${detObj.hiddenFeedbackSummary}`);
       }
     }
   }
@@ -957,8 +1081,10 @@ export function buildWorkerPrompts(
   extra?: WorkerPromptContext,
 ) {
   const editable = manifest.editable_paths.join(", ");
-  const toolGuide =
-    "Inspect the workspace with list_files and read_file, then apply concrete changes to the editable paths using edit_file or write_file before ending your turn. Do not finish without modifying files.";
+  const previewNote = extra?.enableWorkerPreview
+    ? " You may call run_experiment mid-turn to run a fast advisory preview against public checks on your current edits before finishing."
+    : "";
+  const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with read_attempt_diff/read_attempt_logs, enqueue follow-up leads with propose_idea, and apply concrete changes to the editable paths using edit_file or write_file before ending your turn.${previewNote} Do not finish without modifying files.`;
   const remoteExecNote =
     "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). After you finish editing files, Thermite automatically commits your patch and runs build, check, and evaluation commands remotely inside the provisioned runner container. Never stop or submit blocker documents because tools, GPUs, or mounted paths are absent locally — diagnose the code and runner feedback and apply concrete code fixes.";
 
@@ -1015,15 +1141,45 @@ export function buildWorkerPrompts(
     }
   }
 
-  const feedbackLines = formatRecentRunnerFeedback(run, state, extra?.laneId);
+  if (extra?.claimedIdea) {
+    const idea = extra.claimedIdea;
+    const ideaLines = [
+      `Assigned Idea [${idea.ideaId}] (priority=${idea.priority}, producer=${idea.provenance.producerKind}): ${idea.title}`,
+      ...(idea.body ? [`Details: ${idea.body}`] : []),
+    ];
+    if (idea.payload.mode === "goal") {
+      if (idea.payload.targetGoalIds?.length) {
+        ideaLines.push(`Target goals: ${idea.payload.targetGoalIds.join(", ")}`);
+      }
+      if (idea.payload.filesHint?.length) {
+        ideaLines.push(`Files hint: ${idea.payload.filesHint.join(", ")}`);
+      }
+      if (idea.payload.strategyTag) {
+        ideaLines.push(`Strategy tag: ${idea.payload.strategyTag}`);
+      }
+    } else if (idea.payload.mode === "hill_climb") {
+      if (idea.payload.hypothesis) ideaLines.push(`Hypothesis: ${idea.payload.hypothesis}`);
+      if (idea.payload.filesHint?.length) {
+        ideaLines.push(`Files hint: ${idea.payload.filesHint.join(", ")}`);
+      }
+    }
+    contextLines.push(ideaLines.join("\n"));
+  }
+
+  const hiddenGoalIds = new Set(
+    (manifest.goals ?? []).filter((g) => g.hidden === true).map((g) => g.id),
+  );
+  const feedbackLines = formatRecentRunnerFeedback(run, state, extra?.laneId, hiddenGoalIds);
   if (feedbackLines.length) contextLines.push(feedbackLines.join("\n"));
   const contextBlock = contextLines.length ? `\n\n${contextLines.join("\n")}` : "";
 
   if (manifest.mode === "goal") {
-    const lines = (manifest.goals ?? []).map((g) => {
+    const publicGoals = (manifest.goals ?? []).filter((g) => g.hidden !== true);
+    const lines = publicGoals.map((g) => {
       const th =
         g.metric && g.op && g.value !== undefined ? ` (${g.metric} ${g.op} ${g.value})` : "";
-      return `- ${g.id}: \`${g.run}\`${th}`;
+      const cmdDesc = g.run.trim() ? `\`${g.run}\`` : "(LLM review criteria)";
+      return `- ${g.id}: ${cmdDesc}${th}`;
     });
     return {
       instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote} Satisfy all goal checks.`,
@@ -1585,7 +1741,8 @@ export async function bootControlRuntime(
       pruneOpts?: Readonly<{
         maxCacheGb?: number;
         all?: boolean;
-        scope?: "images" | "artifacts" | "all";
+        scope?: "images" | "artifacts" | "build_cache" | "all";
+        runId?: string;
       }>,
     ): Promise<{ queued: true; machineId: string; jobId: string }> => {
       if (closed) {
@@ -1615,6 +1772,7 @@ export async function bootControlRuntime(
           ? { THERMITE_PRUNE_MAX_CACHE_GB: String(pruneOpts.maxCacheGb) }
           : {}),
         ...(pruneOpts?.scope ? { THERMITE_PRUNE_SCOPE: pruneOpts.scope } : {}),
+        ...(pruneOpts?.runId ? { THERMITE_PRUNE_RUN_ID: pruneOpts.runId } : {}),
       };
       await dispatchToRunner(machineId, {
         jobId,
@@ -1625,6 +1783,7 @@ export async function bootControlRuntime(
         ...(pruneOpts?.maxCacheGb !== undefined ? { maxCacheGb: pruneOpts.maxCacheGb } : {}),
         ...(pruneOpts?.all ? { pruneAll: true } : {}),
         ...(pruneOpts?.scope ? { pruneScope: pruneOpts.scope } : {}),
+        ...(pruneOpts?.runId ? { pruneRunId: pruneOpts.runId } : {}),
         ...(Object.keys(env).length ? { env } : {}),
       });
       return { queued: true, machineId, jobId };
@@ -1976,7 +2135,19 @@ export async function bootControlRuntime(
               const nowTs = clock.now();
               for (const jid of hb.activeJobs) {
                 const curJob = stJobs[jid];
-                if (!curJob) continue;
+                if (!curJob) {
+                  // Cancel orphaned preview:* jobs (e.g. from prior Control process before restart)
+                  if (jid.startsWith("preview:") && !pendingJobs.has(jid)) {
+                    const lastSent = cancelledJobMirror.get(jid) ?? 0;
+                    if (nowTs - lastSent >= 4_000) {
+                      cancelledJobMirror.set(jid, nowTs);
+                      void rawBus
+                        .cancelJob(hb.machineId, jid, "orphaned_worker_preview")
+                        .catch(() => {});
+                    }
+                  }
+                  continue;
+                }
                 if (curJob.status === "finished") {
                   bootOrphanCancelIds.delete(jid);
                 }
@@ -2140,10 +2311,155 @@ export async function bootControlRuntime(
       return null;
     };
 
-    const kb = createKnowledgeStore({ sql, pluginHost: pluginHostProxy, bus: serverBus });
+    const kb = createKnowledgeStore({
+      sql,
+      pluginHost: pluginHostProxy,
+      bus: serverBus,
+      dataDir,
+    });
     const kbBridge = createKbBridge(kb);
     const bootstrapLogBuffer = new BootstrapLogBuffer();
     const bootstrapSlots = new Map<string, BootstrapSlot>();
+    const laneSessionGen = new Map<string, number>();
+    const bumpLaneSessionGen = (runId: string, laneId: string): number => {
+      const k = `${runId}:${laneId}`;
+      const next = (laneSessionGen.get(k) ?? 0) + 1;
+      laneSessionGen.set(k, next);
+      return next;
+    };
+    const getLaneSessionGen = (runId: string, laneId: string): number =>
+      laneSessionGen.get(`${runId}:${laneId}`) ?? 0;
+    const clearRunSessionGens = (runId: string) => {
+      const pfx = `${runId}:`;
+      for (const k of [...laneSessionGen.keys()]) {
+        if (k.startsWith(pfx)) laneSessionGen.delete(k);
+      }
+    };
+    const getHiddenGoalIdsForRun = (
+      runId: string | undefined,
+      state: ControlState,
+    ): ReadonlySet<string> => {
+      if (!runId) return new Set();
+      const r = state.runs[runId];
+      if (!r?.campaignYaml) return new Set();
+      try {
+        const parsed = parseCampaignYaml(r.campaignYaml);
+        const ids = (parsed.manifest?.goals ?? [])
+          .filter((g) => g.hidden === true)
+          .map((g) => g.id);
+        return new Set(ids);
+      } catch {
+        return new Set();
+      }
+    };
+    const makeAdvisorExtras = (rec: ControlRecord) => ({
+      buildWorkspaceTools: async (
+        run: RunState,
+        targetAttempt: ControlState["attempts"][string] | undefined,
+      ) => {
+        const repoId = run.repoId ?? campaignRepos.get(run.campaignId)?.repoId;
+        if (!repoId) return null;
+        const ref =
+          targetAttempt?.commitRef ??
+          resolveGoalBaseCommitRef(rec.getState(), run) ??
+          run.epochBaseCommitRef ??
+          "HEAD";
+        const trialId = `adv-${sanitizeId(run.runId.slice(-8), "r")}-${randomBytes(4).toString("hex")}`;
+        const wt = await worktrees.createTrialWorktree({ repoId, trialId, ref });
+        const jfs = createJailedFs(wt.worktreeDir);
+        const roZone: Zone = {
+          id: trialId,
+          workspaceDir: wt.worktreeDir,
+          readFile: jfs.readFile,
+          writeFile: async () => {
+            throw new ThermiteError("FORBIDDEN", "Advisor workspace is read-only.");
+          },
+          editFile: async () => {
+            throw new ThermiteError("FORBIDDEN", "Advisor workspace is read-only.");
+          },
+          listFiles: jfs.listFiles,
+          searchFiles: jfs.searchFiles,
+          destroy: () => wt.destroy(),
+        };
+        return {
+          tools: buildReadOnlyWorkspaceTools(roZone),
+          cleanup: () => wt.destroy(),
+        };
+      },
+      buildIdeaTools: (
+        run: RunState,
+        role: "teacher" | "reviewer" | "auditor",
+        targetId?: string,
+      ) =>
+        buildIdeaQueueTools({
+          run,
+          producerKind: role,
+          producerId: role,
+          sourceAttemptId: targetId,
+          getState: () => rec.getState(),
+          dispatch: (ev) => rec.dispatch(ev),
+        }),
+      getCumulativeDiff: async (
+        run: RunState,
+        attempt: ControlState["attempts"][string],
+      ): Promise<string | null> => {
+        const repoId = run.repoId ?? campaignRepos.get(run.campaignId)?.repoId;
+        if (!repoId || !attempt.commitRef) return null;
+        const epochBase =
+          run.epochBaseCommitRef ?? run.epochBaseline?.baseCommitRef ?? attempt.baseCommitRef;
+        if (!epochBase) return null;
+        return worktrees.readUnifiedDiff(repoId, epochBase, attempt.commitRef, 32_768);
+      },
+      getAttemptStepDiagnostics: async (
+        run: RunState,
+        attempt: ControlState["attempts"][string],
+      ): Promise<string | null> => {
+        const stNow = rec.getState();
+        const hiddenIds = getHiddenGoalIdsForRun(run.runId, stNow);
+        const attJobs = Object.values(stNow.jobs).filter(
+          (j) =>
+            j.runId === run.runId &&
+            j.attemptId === attempt.attemptId &&
+            j.kind !== "worker_preview",
+        );
+        const latest = attJobs.at(-1);
+        if (!latest?.stepResults?.length) return null;
+        const lines: string[] = [];
+        for (const sr of latest.stepResults) {
+          if (sr.kind === "goal" && hiddenIds.has(sr.id)) continue;
+          const errText = sr.error ?? sr.detail;
+          lines.push(
+            `- ${sr.kind}:${sr.id} outcome=${sr.outcome}${sr.exitCode != null ? ` exit=${sr.exitCode}` : ""}${errText ? ` — ${sanitizeJobExcerpt(errText, 600)}` : ""}`,
+          );
+        }
+        return lines.length ? lines.join("\n") : null;
+      },
+      getHiddenEvidence: async (
+        run: RunState,
+        attempt: ControlState["attempts"][string],
+      ): Promise<string | null> => {
+        const stNow = rec.getState();
+        const hiddenIds = getHiddenGoalIdsForRun(run.runId, stNow);
+        if (hiddenIds.size === 0) return null;
+        const attJobs = Object.values(stNow.jobs).filter(
+          (j) =>
+            j.runId === run.runId &&
+            j.attemptId === attempt.attemptId &&
+            (j.executionRole === "clean_room" || j.executionRole === "judge"),
+        );
+        const latest = attJobs.at(-1);
+        const lines: string[] = [];
+        for (const sr of latest?.stepResults ?? []) {
+          if (sr.kind === "goal" && hiddenIds.has(sr.id)) {
+            const errText = sr.error ?? sr.detail;
+            lines.push(
+              `- hidden:${sr.id} outcome=${sr.outcome}${sr.exitCode != null ? ` exit=${sr.exitCode}` : ""}${errText ? ` — ${sanitizeJobExcerpt(errText, 600)}` : ""}`,
+            );
+          }
+        }
+        return lines.length ? lines.join("\n") : null;
+      },
+    });
 
     const toKbBridgeRole = (role: EngineKbRole): KbBridgeRole =>
       role === "combiner" || role === "advisor" ? "teacher" : role;
@@ -2151,6 +2467,7 @@ export async function bootControlRuntime(
       kbBridge.buildKbTools({
         runId: ctx.run.runId,
         campaignId: ctx.run.campaignId,
+        mode: ctx.run.mode,
         collectionId: ctx.run.config.kb?.collectionId,
         readableCollections: ctx.run.config.kb?.readableCollections,
         ownRunOnly: ctx.run.config.kb?.ownRunOnly,
@@ -2163,6 +2480,7 @@ export async function bootControlRuntime(
       const text = await kbBridge.buildRoleBriefSection({
         runId: ctx.run.runId,
         campaignId: ctx.run.campaignId,
+        mode: ctx.run.mode,
         collectionId: ctx.run.config.kb?.collectionId,
         readableCollections: ctx.run.config.kb?.readableCollections,
         ownRunOnly: ctx.run.config.kb?.ownRunOnly,
@@ -2626,25 +2944,11 @@ export async function bootControlRuntime(
         kbToolsForRole,
         kbBriefForRole,
         steering: steeringRegistry,
+        ...makeAdvisorExtras(rec),
       });
-      const onRecordVerdict = async (input: RecordVerdictHookInput) => {
-        const curState = rec.getState();
-        const curRun = curState.runs[input.runId];
-        if (!curRun) return;
-        const att = curState.attempts[input.attemptId];
-        await kbBridge.recordAttemptVerdict({
-          collectionId: curRun.config.kb?.collectionId,
-          campaignId: curRun.campaignId,
-          runId: input.runId,
-          attemptId: input.attemptId,
-          laneId: input.laneId ?? att?.laneId,
-          commitRef: att?.commitRef,
-          summary: att?.summary,
-          verdict: input.verdict,
-          promoted: input.promoted,
-        });
-      };
       const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
+        // Defense-in-depth: never write raw auditor evidence to worker-readable KB.
+        if (input.role === "auditor") return;
         const curRun = rec.getState().runs[input.runId];
         if (!curRun) return;
         await kbBridge.recordAdvisorOutcome({
@@ -2656,6 +2960,41 @@ export async function bootControlRuntime(
           finding: input.finding,
           directives: input.directives,
         });
+      };
+      const readAttemptDiff = async (input: ReadAttemptDiffInput) =>
+        getAttemptDiff({
+          sql,
+          record: rec,
+          reposDir,
+          runId: input.runId,
+          attemptId: input.attemptId,
+          ...(input.compareTo ? { compareTo: input.compareTo } : {}),
+        });
+      const readAttemptLogs = async (input: ReadAttemptLogsInput) => {
+        const res = await srv.telemetryStore.getAttemptLogs(
+          {
+            runId: input.runId,
+            attemptId: input.attemptId,
+            ...(input.stepId ? { stepId: input.stepId } : {}),
+            ...(input.stream ? { stream: input.stream } : {}),
+            ...(input.tailLines !== undefined ? { tailLines: input.tailLines } : {}),
+            limit: input.tailLines ?? 120,
+            includeAgentTrace: false,
+          },
+          {
+            unrestricted: false,
+            allowedRunIds: [input.runId],
+            allowedCampaignIds: [],
+            allowAudit: false,
+          },
+        );
+        if (!input.excludeHiddenSteps) return res;
+        const hiddenIds = getHiddenGoalIdsForRun(input.runId, rec.getState());
+        if (hiddenIds.size === 0) return res;
+        return {
+          ...res,
+          entries: res.entries.filter((e) => !e.stepId || !hiddenIds.has(e.stepId)),
+        };
       };
       const onRecordResearch = async (input: RecordResearchHookInput) => {
         const curRun = rec.getState().runs[input.runId];
@@ -2695,9 +3034,10 @@ export async function bootControlRuntime(
         onAdvisor: advisorRunner.onAdvisor,
         kbToolsForRole,
         kbBriefForRole,
-        onRecordVerdict,
         onRecordAdvisor,
         onRecordResearch,
+        readAttemptDiff,
+        readAttemptLogs,
         runSignal: signal,
         getTurnSignal: (rid: string, lid?: string) =>
           registerSlotTurn(runSlots.get(rid), lid)?.signal,
@@ -3081,6 +3421,36 @@ export async function bootControlRuntime(
         forbiddenRoots: [worktreesDir],
       });
       const dispatchRuntime = buildJobDispatchRuntime(epochManifest, snapshot, serverUrl);
+      const cleanRoomRuntime = buildJobDispatchRuntime(epochManifest, snapshot, serverUrl, {
+        cleanRoom: true,
+      });
+      const hiddenCfg = epochManifest.judge?.hidden;
+      let hiddenRepoMirrored: { repoId: string; commitRef: string; mountAt?: string } | null = null;
+      if (hiddenCfg?.repo?.url) {
+        const hRepoId = hiddenMirrorRepoId(runId);
+        await worktrees.ensureBareMirror(hRepoId, hiddenCfg.repo.url, {
+          gitCredentialId: hiddenCfg.repo.credentialId ?? null,
+        });
+        const hSha = await worktrees.resolveCommitSha(hRepoId, hiddenCfg.repo.ref ?? "HEAD");
+        if (!hSha) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `Hidden judge repository ref "${hiddenCfg.repo.ref ?? "HEAD"}" could not be resolved.`,
+          );
+        }
+        hiddenRepoMirrored = {
+          repoId: hRepoId,
+          commitRef: hSha,
+          ...(hiddenCfg.repo.mountAt ? { mountAt: hiddenCfg.repo.mountAt } : {}),
+        };
+      }
+      const hiddenMountsSpec: readonly JobHiddenMountSpec[] = (hiddenCfg?.mounts ?? []).map(
+        (m) => ({
+          kind: "bind" as const,
+          source: m.source ?? m.artifact,
+          target: m.target,
+        }),
+      );
 
       try {
         const jobEpoch = randomBytes(3).toString("hex");
@@ -3203,7 +3573,17 @@ export async function bootControlRuntime(
           }
           const commitRef = ctx.commitRef ?? job.commitRef;
           const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, job.deadlineAt - clock.now());
+          const effExecRole =
+            ctx.executionRole ??
+            job.executionRole ??
+            (job.kind === "worker_preview" ? "worker_preview" : "judge");
+          const isCleanRoom =
+            ctx.cleanRoom === true || job.cleanRoom === true || effExecRole === "clean_room";
+          const allowHidden =
+            (effExecRole === "judge" || effExecRole === "clean_room") &&
+            (ctx.includeHidden === true || isCleanRoom);
           let jobToken = "";
+          let hiddenJobToken = "";
           try {
             jobToken = srv.jobTokens.issue({
               jobId,
@@ -3212,6 +3592,31 @@ export async function bootControlRuntime(
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
             const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            let hiddenRepo: JobHiddenRepoSpec | undefined;
+            if (allowHidden && hiddenRepoMirrored) {
+              hiddenJobToken = srv.jobTokens.issue({
+                jobId,
+                machineId: targetMid,
+                repoId: hiddenRepoMirrored.repoId,
+                hidden: true,
+                ttlMs: Math.max(30_000, timeoutMs + 15_000),
+              });
+              hiddenRepo = {
+                repoUrl: `${gitBaseUrl()}/git/${encodeURIComponent(hiddenRepoMirrored.repoId)}.git`,
+                commitRef: hiddenRepoMirrored.commitRef,
+                jobToken: hiddenJobToken,
+                ...(hiddenRepoMirrored.mountAt ? { mountAt: hiddenRepoMirrored.mountAt } : {}),
+              };
+            }
+            const effectiveHiddenMounts =
+              allowHidden && hiddenMountsSpec.length > 0 ? hiddenMountsSpec : undefined;
+            const cacheMounts = buildJobCacheMounts(
+              epochManifest,
+              runId,
+              coordinatorEpoch,
+              job.laneId ?? "default",
+              isCleanRoom,
+            );
             const hasMultiSteps = Boolean(ctx.steps?.length);
             const builtCmd = hasMultiSteps
               ? null
@@ -3222,17 +3627,29 @@ export async function bootControlRuntime(
                   THERMITE_JOB_ROLE: ctx.role ?? "goal_check",
                   ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
                 };
+            const baseJobRuntime = isCleanRoom ? cleanRoomRuntime : dispatchRuntime;
             const jobRuntime = await attachArtifactPrepToken(
-              dispatchRuntime,
+              baseJobRuntime,
               jobId,
               targetMid,
               timeoutMs,
             );
+            const {
+              cacheMounts: _dropSpecCache,
+              hiddenRepo: _dropSpecHiddenRepo,
+              hiddenMounts: _dropSpecHiddenMounts,
+              ...jobRest
+            } = job;
             const payload: JobDispatchPayload = {
-              ...job,
+              ...jobRest,
               jobId,
               deviceIds,
               deadlineAt: clock.now() + timeoutMs,
+              executionRole: effExecRole,
+              cleanRoom: isCleanRoom,
+              ...(cacheMounts.length > 0 ? { cacheMounts } : {}),
+              ...(hiddenRepo ? { hiddenRepo } : {}),
+              ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
@@ -3330,6 +3747,7 @@ export async function bootControlRuntime(
             throw err;
           } finally {
             if (jobToken) srv.jobTokens.revoke(jobToken);
+            if (hiddenJobToken) srv.jobTokens.revoke(hiddenJobToken);
             await realPluginHost?.revokeArtifactPrepTokensForJob(jobId).catch(() => {});
           }
         };
@@ -4041,6 +4459,8 @@ export async function bootControlRuntime(
         ) => {
           const laneSignal = laneScope.signal;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
+          let lastAttemptCommitRef: string | undefined;
+          let lastSeenFrontierGen = rec.getState().runs[runId]?.frontierGeneration ?? 0;
           while (!laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
@@ -4153,36 +4573,136 @@ export async function bootControlRuntime(
             attemptSeq += 1;
             const thisAttemptSeq = attemptSeq;
             const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${thisAttemptSeq}_${randomBytes(3).toString("hex")}`;
-            const curStateSnap = rec.getState();
+
+            // Priority Idea Queue claim (REQ-094): atomically claim highest-priority queued idea for this lane.
+            // If empty, fall back gracefully to autonomous_explore and trigger non-overlapping Teacher ideation.
+            const claimRes = await rec
+              .dispatch({ type: "idea.claimed", runId, laneId })
+              .catch(() => null);
+            const curStateSnap = claimRes?.state ?? rec.getState();
+            const claimedIdea = Object.values(curStateSnap.ideas).find(
+              (idea) =>
+                idea.runId === runId &&
+                idea.status === "claimed" &&
+                idea.claimedByLaneId === laneId,
+            );
+            const releaseClaimedIdea = async (reason: string, infra: boolean) => {
+              if (!claimedIdea || claimedIdea.claimToken === undefined) return;
+              const liveIdea = rec.getState().ideas[claimedIdea.ideaId];
+              if (
+                liveIdea &&
+                liveIdea.status === "claimed" &&
+                liveIdea.claimedByLaneId === laneId &&
+                liveIdea.claimToken === claimedIdea.claimToken
+              ) {
+                await rec
+                  .dispatch({
+                    type: "idea.released",
+                    runId,
+                    ideaId: claimedIdea.ideaId,
+                    claimToken: claimedIdea.claimToken,
+                    reason,
+                    infra,
+                  })
+                  .catch(() => undefined);
+              }
+            };
+            const liveRunForIdea = curStateSnap.runs[runId] ?? postDrainRun;
+            if (!claimedIdea && !liveRunForIdea.teacherRun && !liveRunForIdea.advisorsPaused) {
+              const bCfg = resolveBreakerConfig(liveRunForIdea.config);
+              const hasCompletedAttempt = Object.values(curStateSnap.attempts).some(
+                (a) => a.runId === runId && a.status !== "submitted",
+              );
+              if (bCfg.teacherIntervalMs > 0 && hasCompletedAttempt) {
+                const baseline =
+                  liveRunForIdea.teacherLastStartedAt ?? liveRunForIdea.startedAt ?? clock.now();
+                const minGap = Math.min(bCfg.teacherIntervalMs, bCfg.advisorCooldownMs);
+                if (clock.now() - baseline >= minGap) {
+                  await rec
+                    .dispatch({
+                      type: "teacher.triggered",
+                      runId,
+                      token: `tch_${randomBytes(6).toString("hex")}`,
+                      leaseUntil: clock.now() + bCfg.teacherLeaseMs,
+                      reason: "queue_empty_ideation",
+                    })
+                    .catch(() => undefined);
+                }
+              }
+            }
+
             let baseRef: string;
             let parentId: string | undefined;
+            const ideaBaseAttemptId =
+              claimedIdea &&
+              (claimedIdea.payload.mode === "goal" || claimedIdea.payload.mode === "hill_climb")
+                ? claimedIdea.payload.baseAttemptId
+                : undefined;
+            const ideaBaseAtt = ideaBaseAttemptId
+              ? curStateSnap.attempts[ideaBaseAttemptId]
+              : undefined;
+            const validIdeaBase =
+              ideaBaseAtt &&
+              ideaBaseAtt.runId === runId &&
+              ideaBaseAtt.status !== "invalidated" &&
+              ideaBaseAtt.status !== "aborted" &&
+              (ideaBaseAtt.judgeEpoch ?? 1) === coordinatorEpoch
+                ? ideaBaseAtt
+                : undefined;
+
             if (epochManifest.mode === "goal") {
-              baseRef = resolveGoalBaseCommitRef(curStateSnap, postDrainRun, laneId);
-              const goalBaseAid = resolveGoalBaseAttemptId(postDrainRun, laneId);
-              const goalBaseAtt = goalBaseAid ? curStateSnap.attempts[goalBaseAid] : undefined;
-              parentId =
-                goalBaseAtt && goalBaseAtt.runId === runId && goalBaseAtt.status !== "invalidated"
-                  ? goalBaseAid
-                  : undefined;
+              const lanePinned = liveRunForIdea.lanes[laneId]?.pinnedBaseAttemptId;
+              const runPinned = liveRunForIdea.pinnedBaseAttemptId;
+              if (!lanePinned && !runPinned && validIdeaBase?.commitRef) {
+                baseRef = validIdeaBase.commitRef;
+                parentId = validIdeaBase.attemptId;
+              } else {
+                baseRef = resolveGoalBaseCommitRef(curStateSnap, liveRunForIdea, laneId);
+                const goalBaseAid = resolveGoalBaseAttemptId(liveRunForIdea, laneId);
+                const goalBaseAtt = goalBaseAid ? curStateSnap.attempts[goalBaseAid] : undefined;
+                parentId =
+                  goalBaseAtt && goalBaseAtt.runId === runId && goalBaseAtt.status !== "invalidated"
+                    ? goalBaseAid
+                    : undefined;
+              }
             } else {
-              const champId = postDrainRun.championAttemptId;
-              baseRef =
-                (champId ? curStateSnap.attempts[champId]?.commitRef : undefined) ??
-                postDrainRun.epochBaseCommitRef ??
-                "HEAD";
-              parentId = champId ?? postDrainRun.epochBaseAttemptId;
+              const champId = liveRunForIdea.championAttemptId;
+              if (validIdeaBase?.commitRef) {
+                baseRef = validIdeaBase.commitRef;
+                parentId = validIdeaBase.attemptId;
+              } else {
+                baseRef =
+                  (champId ? curStateSnap.attempts[champId]?.commitRef : undefined) ??
+                  liveRunForIdea.epochBaseCommitRef ??
+                  "HEAD";
+                parentId = champId ?? liveRunForIdea.epochBaseAttemptId;
+              }
+            }
+            // Detect Goal frontier rollback / owner frontier pin change -> reset lane session generation
+            const curFrontierGen = liveRunForIdea.frontierGeneration ?? 0;
+            if (
+              curFrontierGen !== lastSeenFrontierGen ||
+              (epochManifest.mode === "goal" &&
+                lastAttemptCommitRef !== undefined &&
+                baseRef !== lastAttemptCommitRef &&
+                baseRef === (liveRunForIdea.epochBaseCommitRef ?? "HEAD"))
+            ) {
+              bumpLaneSessionGen(runId, laneId);
+              lastSeenFrontierGen = curFrontierGen;
             }
             const epochBaseRef =
-              postDrainRun.epochBaseCommitRef ??
-              postDrainRun.epochBaseline?.baseCommitRef ??
+              liveRunForIdea.epochBaseCommitRef ??
+              liveRunForIdea.epochBaseline?.baseCommitRef ??
               "HEAD";
             const cumulativeDiffStat =
               epochManifest.mode === "goal" && baseRef !== epochBaseRef
                 ? await worktrees.diffStat(repo.repoId, epochBaseRef, baseRef).catch(() => null)
                 : null;
+            const enableWorkerPreview =
+              epochManifest.mode === "goal" || epochManifest.mode === "hill_climb";
             const { instructions, prompt } = buildWorkerPrompts(
               curManifest,
-              postDrainRun,
+              liveRunForIdea,
               thisAttemptSeq,
               curStateSnap,
               {
@@ -4190,11 +4710,21 @@ export async function bootControlRuntime(
                 baseCommitRef: baseRef,
                 ...(parentId !== undefined ? { baseAttemptId: parentId } : {}),
                 ...(cumulativeDiffStat ? { cumulativeDiffStat } : {}),
+                ...(claimedIdea ? { claimedIdea } : {}),
+                enableWorkerPreview,
               },
             );
-            const specOverride = recovery.activeSpecOverride(postDrainRun.config, laneId);
+            const specOverride = recovery.activeSpecOverride(liveRunForIdea.config, laneId);
             const effectiveJobTimeoutMs =
               opts.jobTimeoutMs ?? curManifest.limits?.timeoutMs ?? epochManifest.limits?.timeoutMs;
+            const targetGoalIds =
+              claimedIdea?.payload.mode === "goal" ? claimedIdea.payload.targetGoalIds : undefined;
+            const persistentSessionId = laneSessionId(
+              runId,
+              laneId,
+              coordinatorEpoch,
+              getLaneSessionGen(runId, laneId),
+            );
             const baseReq = {
               runId,
               laneId,
@@ -4212,6 +4742,20 @@ export async function bootControlRuntime(
               judgeEpoch: coordinatorEpoch,
               judgeDigest: snapshot.digest,
               runSignal: laneSignal,
+              sessionId: persistentSessionId,
+              resumeSession: true,
+              enableWorkerPreview,
+              visibleCases: Object.keys(snapshot.visibleCases),
+              ...(claimedIdea
+                ? {
+                    ideaId: claimedIdea.ideaId,
+                    ...(claimedIdea.claimToken !== undefined
+                      ? { ideaClaimToken: claimedIdea.claimToken }
+                      : {}),
+                  }
+                : {}),
+              ...(targetGoalIds?.length ? { targetGoalIds } : {}),
+              frontierGeneration: curFrontierGen,
               ...(effectiveJobTimeoutMs !== undefined ? { timeoutMs: effectiveJobTimeoutMs } : {}),
               ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
               ...(specOverride ? { specOverride } : {}),
@@ -4228,6 +4772,15 @@ export async function bootControlRuntime(
                       reviewPanel: epochManifest.reviewPanel,
                       ...(epochManifest.build ? { build: epochManifest.build } : {}),
                       ...(epochManifest.check ? { check: epochManifest.check } : {}),
+                      ...(epochManifest.goalValidation
+                        ? { goalValidation: epochManifest.goalValidation }
+                        : {}),
+                      ...(epochManifest.globalTriggerPaths?.length
+                        ? { globalTriggerPaths: epochManifest.globalTriggerPaths }
+                        : {}),
+                      ...(epochManifest.judge?.hidden?.hiddenFeedback
+                        ? { hiddenFeedback: epochManifest.judge.hidden.hiddenFeedback }
+                        : {}),
                     })
                   : await engine.runHillClimbAttempt({
                       ...baseReq,
@@ -4249,9 +4802,14 @@ export async function bootControlRuntime(
                     });
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                bumpLaneSessionGen(runId, laneId);
+                await releaseClaimedIdea("aborted_by_model_switch", true);
                 recovery.recordSwitch();
                 publishLive(runId, { type: "control.attempt_switched", attemptId });
                 continue;
+              }
+              if ("commitRef" in res && typeof res.commitRef === "string") {
+                lastAttemptCommitRef = res.commitRef;
               }
               if (res.verdict !== undefined) {
                 completedAttempts += 1;
@@ -4276,6 +4834,7 @@ export async function bootControlRuntime(
               }
             } catch (err) {
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+              await releaseClaimedIdea(errMsg(err).slice(0, 200), true);
               if (laneSignal.aborted || signal.aborted || closed) break;
               if (await handleModelBlock(err, attemptId)) break;
               const errDetails =
@@ -4605,11 +5164,58 @@ export async function bootControlRuntime(
             runsAwaitingReverify.delete(ev.runId);
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
+            const scheduleRunBuildCachePrune = (targetRunId: string) => {
+              if (closed) return;
+              const targetRun = postState.runs[targetRunId];
+              let shouldPruneBuildCache = targetRun?.config.mode === "goal";
+              if (targetRun?.campaignYaml) {
+                try {
+                  const parsedClose = parseCampaignYaml(targetRun.campaignYaml);
+                  if (parsedClose.manifest) {
+                    shouldPruneBuildCache = isBuildCacheEnabledForManifest(parsedClose.manifest);
+                  }
+                } catch {
+                  // Fall back to mode-derived build-cache default if YAML is unparseable.
+                }
+              }
+              if (!shouldPruneBuildCache) return;
+              const targetMachines = new Set<string>();
+              for (const j of Object.values(postState.jobs)) {
+                if (j.runId === targetRunId && j.machineId) targetMachines.add(j.machineId);
+              }
+              for (const a of getMachineAllocations(targetRun?.config.resources)) {
+                if (a.machineId) targetMachines.add(a.machineId);
+              }
+              if (targetMachines.size === 0) return;
+              void rootScope.spawn(
+                `prune-run-bcache:${targetRunId}`,
+                async () => {
+                  const liveMachines = recordRef?.getState().machines ?? postState.machines;
+                  for (const mid of targetMachines) {
+                    const machine = liveMachines[mid];
+                    if (machine?.status !== "online") continue;
+                    if (machine.wallPlugin !== "wall-container") continue;
+                    await pruneMachineRuntimeCache(mid, {
+                      scope: "build_cache",
+                      runId: targetRunId,
+                    }).catch(() => undefined);
+                  }
+                },
+                {
+                  onError: (err) => {
+                    if (!closed)
+                      log(`run build-cache prune error (${targetRunId}): ${errMsg(err)}`);
+                  },
+                },
+              );
+            };
             if (ev.status === "completed") {
               clearResearchEpochCache(ev.runId);
               steeringRegistry.clearRun(ev.runId);
+              scheduleRunBuildCachePrune(ev.runId);
             } else if (ev.status === "closed") {
               clearResearchEpochCache(ev.runId);
+              clearRunSessionGens(ev.runId);
               runScoreMetric.delete(ev.runId);
               bootstrapLogBuffer.clear(ev.runId);
               runLiveBuffer.clear(ev.runId);
@@ -4618,7 +5224,7 @@ export async function bootControlRuntime(
               const closedRepoId =
                 closedRun?.repoId ??
                 (closedRun ? campaignRepos.get(closedRun.campaignId)?.repoId : undefined);
-              if (closedRepoId && !closed) {
+              if (!closed) {
                 const preserveAttemptIds = Object.values(postState.attempts)
                   .filter((a) => a.runId === ev.runId && a.status === "promoted")
                   .map((a) => a.attemptId);
@@ -4629,17 +5235,34 @@ export async function bootControlRuntime(
                   preserveAttemptIds.push(closedRun.championAttemptId);
                 }
                 void rootScope.spawn(
-                  `cleanup-refs:${ev.runId}`,
+                  `cleanup-run-close:${ev.runId}`,
                   async () => {
-                    await worktrees.cleanupRunRefs(closedRepoId, ev.runId, { preserveAttemptIds });
+                    if (closedRepoId) {
+                      await worktrees.cleanupRunRefs(closedRepoId, ev.runId, {
+                        preserveAttemptIds,
+                      });
+                    }
+                    await worktrees
+                      .removeBareMirror(hiddenMirrorRepoId(ev.runId))
+                      .catch(() => undefined);
                   },
                   {
                     onError: (err) => {
-                      if (!closed) log(`run ref cleanup error (${ev.runId}): ${errMsg(err)}`);
+                      if (!closed) log(`run close cleanup error (${ev.runId}): ${errMsg(err)}`);
                     },
                   },
                 );
+                scheduleRunBuildCachePrune(ev.runId);
               }
+            }
+          }
+        } else if (ev.type === "run.frontier_updated") {
+          if (ev.laneId) {
+            bumpLaneSessionGen(ev.runId, ev.laneId);
+          } else {
+            const rNow = postState.runs[ev.runId];
+            for (const lid of Object.keys(rNow?.lanes ?? {})) {
+              bumpLaneSessionGen(ev.runId, lid);
             }
           }
         } else if (ev.type === "attempt.judged") {
@@ -4915,7 +5538,7 @@ export async function bootControlRuntime(
           failReason = "advisors paused";
           return;
         }
-        if (ef.role !== "strategist" && run.status !== "running") {
+        if (run.status !== "running") {
           failReason = `run status is ${run.status}`;
           return;
         }
@@ -4944,6 +5567,8 @@ export async function bootControlRuntime(
             skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
           });
         const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
+          // Defense-in-depth: never write raw auditor evidence to worker-readable KB.
+          if (input.role === "auditor") return;
           const curRun = rec.getState().runs[input.runId];
           if (!curRun) return;
           await kbBridge.recordAdvisorOutcome({
@@ -4967,6 +5592,7 @@ export async function bootControlRuntime(
           kbBriefForRole,
           onRecordAdvisor,
           steering: steeringRegistry,
+          ...makeAdvisorExtras(rec),
         });
         const out = await runner.onAdvisor(ef, rec.getState(), signal);
         if (closed) return;
@@ -5251,6 +5877,7 @@ export async function bootControlRuntime(
           kbToolsForRole,
           kbBriefForRole,
           steering: steeringRegistry,
+          ...makeAdvisorExtras(rec),
         });
         const rejudgeEngine = createCampaignEngine({
           record: scopedRecord,
@@ -5319,10 +5946,9 @@ export async function bootControlRuntime(
       enqueueRejudge,
       runAdvisor: runAdvisorForEffect,
       runGitSync: runGitSyncForEffect,
-      enqueueHarnessTurn: async (ef) => {
-        log(`invoke_harness_turn effect queued for run=${ef.runId} lane=${ef.laneId}`);
-      },
       onPersistedEvents,
+      redactPublicLiveDelta: (ef, state) =>
+        redactHiddenLiveDelta(ef.delta, getHiddenGoalIdsForRun(ef.runId, state)),
       onEffectError: (ef, err) => {
         if (!closed) log(`effect ${ef.kind} error: ${errMsg(err)}`);
       },
@@ -5616,6 +6242,33 @@ export async function bootControlRuntime(
           set.add(j.jobId);
           bootOrphanJobsByMachine.set(j.machineId, set);
         }
+      }
+      // Boot orphan cleanup for P1 leases: release stale claimed ideas & expire stale teacherRun leases
+      for (const idea of Object.values(bootState.ideas)) {
+        if (idea.status !== "claimed" || !idea.claimedByLaneId || idea.claimToken === undefined) {
+          continue;
+        }
+        await server.record
+          .dispatch({
+            type: "idea.released",
+            runId: idea.runId,
+            ideaId: idea.ideaId,
+            claimToken: idea.claimToken,
+            reason: "control_restarted",
+            infra: true,
+          })
+          .catch(() => undefined);
+      }
+      for (const r of Object.values(bootState.runs)) {
+        if (!r.teacherRun) continue;
+        await server.record
+          .dispatch({
+            type: "teacher.timed_out",
+            runId: r.runId,
+            token: r.teacherRun.token,
+            reason: "control_restarted",
+          })
+          .catch(() => undefined);
       }
     }
 

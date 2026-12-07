@@ -1,14 +1,36 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isValidSafeVolumeName } from "@thermite/core/api";
 import type * as P from "@thermite/core/plugin";
+import { isSafeBuildCacheVolumeName } from "@thermite/core/plugin";
 import type { ExecChunk, PgidExecOptions as Opt, PgidExecResult } from "../pgid.ts";
 import { spawnInProcessGroup } from "../pgid.ts";
 
 const FPROBES = ["secret_read", "state_write", "sibling_read", "network_egress"] as const;
 const SAFE_HOST_ENV = ["PATH", "LANG", "LC_ALL", "TERM"] as const;
+const FORBIDDEN_CACHE_MOUNT_PREFIXES = [
+  "/workspace",
+  "/judge-hidden",
+  "/judge",
+  "/models",
+  "/data",
+  "/artifacts",
+  "/datasets",
+  "/etc",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/lib",
+  "/lib64",
+  "/boot",
+  "/run",
+] as const;
+const STEP_CONTAINER_KEEPALIVE_CMD = "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done";
 export const DEFAULT_WALL_IMAGE = "docker.io/library/alpine:3.20";
 export const DEFAULT_TMPFS_MB = 512;
 export const DEFAULT_MAX_PROCS = 1024;
@@ -34,7 +56,19 @@ type W1 = {
   execRunner?: ContainerExecRunner;
   gitProbe?: GitProbeFn;
 };
-type ZFn = { exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult> };
+export type ContainerStepSessionOptions = R<{
+  env?: Env;
+  signal?: AbortSignal;
+}>;
+export type ContainerStepSession = R<{
+  containerName: string;
+  exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
+  close(): Promise<void>;
+}>;
+type ZFn = {
+  exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
+  openStepContainer?(o?: ContainerStepSessionOptions): Promise<ContainerStepSession>;
+};
 type MkZ = { createZone(s: P.ZoneSpec): Promise<ContainerZone> };
 type RunP = (z: ContainerZone) => Promise<Record<string, string>>;
 export type ContainerEngine = "podman" | "docker";
@@ -127,6 +161,153 @@ function validateMountToken(p: string, label: string): string {
   }
   return p;
 }
+function normalizePosixMountPath(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || !trimmed.startsWith("/")) {
+    throw new Error(`Invalid container ${label} mount path: ${raw}`);
+  }
+  if (trimmed.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Invalid container ${label} mount path: ${raw}`);
+  }
+  const normalized = path.posix.normalize(trimmed).replace(/\/+$/, "") || "/";
+  if (normalized === "/") {
+    throw new Error(`Invalid container ${label} mount path: ${raw}`);
+  }
+  return normalized;
+}
+function isPathEqualOrUnder(candidate: string, prefix: string): boolean {
+  return candidate === prefix || candidate.startsWith(`${prefix}/`);
+}
+export function validateCacheMountTarget(
+  mountPath: string,
+  blockedTargets?: ReadonlySet<string>,
+): string {
+  const norm = normalizePosixMountPath(mountPath, "build-cache target");
+  for (const forbidden of FORBIDDEN_CACHE_MOUNT_PREFIXES) {
+    if (isPathEqualOrUnder(norm, forbidden)) {
+      throw new Error(
+        `Forbidden build-cache mount path '${mountPath}' (cannot target ${forbidden})`,
+      );
+    }
+  }
+  if (blockedTargets) {
+    for (const blocked of blockedTargets) {
+      if (isPathEqualOrUnder(norm, blocked) || isPathEqualOrUnder(blocked, norm)) {
+        throw new Error(
+          `Forbidden build-cache mount path '${mountPath}' (conflicts with restricted mount ${blocked})`,
+        );
+      }
+    }
+  }
+  return norm;
+}
+export type ValidatedCacheMount = R<{
+  volumeName: string;
+  mountPath: string;
+  labels: R<Record<string, string>>;
+}>;
+export function validateCacheMount(
+  mount: P.WallCacheMount,
+  blockedTargets?: ReadonlySet<string>,
+): ValidatedCacheMount {
+  if (!isSafeBuildCacheVolumeName(mount.volumeName)) {
+    throw new Error(
+      `Invalid container build-cache volume name '${mount.volumeName}' (must match thermite-bcache-* and never mount shared artifact volumes :rw)`,
+    );
+  }
+  if (mount.readOnly !== undefined && mount.readOnly !== false) {
+    throw new Error(`Invalid container build-cache mount readOnly flag for '${mount.volumeName}'`);
+  }
+  const mountPath = validateCacheMountTarget(mount.mountPath, blockedTargets);
+  const labels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(mount.labels ?? {})) {
+    if (!k || k.includes("\0") || v.includes("\0")) continue;
+    labels[k] = v;
+  }
+  return { volumeName: mount.volumeName, mountPath, labels };
+}
+function safeVolSeg(raw: string, maxLen: number, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[-._]+$/g, "");
+  return (cleaned || fallback).slice(0, maxLen);
+}
+export function buildCacheVolumeName(
+  runId: string,
+  judgeEpoch: number | string,
+  laneId: string,
+  slot = "default",
+): string {
+  const digest = createHash("sha256")
+    .update(`${runId}\0${String(judgeEpoch)}\0${laneId}\0${slot}`)
+    .digest("hex")
+    .slice(0, 12);
+  const rSeg = safeVolSeg(runId, 24, "run");
+  const eSeg = safeVolSeg(String(judgeEpoch), 12, "0");
+  const lSeg = safeVolSeg(laneId, 20, "lane");
+  const name = `thermite-bcache-${rSeg}-e${eSeg}-${lSeg}-${digest}`;
+  if (!isSafeBuildCacheVolumeName(name)) {
+    return `thermite-bcache-${digest}`;
+  }
+  return name;
+}
+export function buildCacheVolumeLabels(
+  meta: R<{
+    runId: string;
+    laneId?: string;
+    epoch?: number | string;
+    extra?: R<Record<string, string>>;
+  }>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(meta.extra ?? {})) {
+    if (!k || k.includes("\0") || v.includes("\0")) continue;
+    out[k] = v;
+  }
+  out["thermite.managed"] = "true";
+  out["thermite.kind"] = "build_cache";
+  out["thermite.run_id"] = meta.runId;
+  out["thermite.epoch"] = String(meta.epoch ?? out["thermite.epoch"] ?? "0");
+  out["thermite.lane"] = meta.laneId ?? out["thermite.lane"] ?? "default";
+  return out;
+}
+export async function ensureBuildCacheVolume(
+  engine: ContainerEngine,
+  exec: ContainerExecRunner,
+  volumeName: string,
+  labels: R<Record<string, string>>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!isSafeBuildCacheVolumeName(volumeName)) {
+    throw new Error(`Invalid container build-cache volume name '${volumeName}'`);
+  }
+  const createArgs = [engine, "volume", "create"];
+  if (engine === "podman") {
+    createArgs.push("--ignore");
+  }
+  for (const [k, v] of Object.entries(labels)) {
+    if (!k || k.includes("\0") || v.includes("\0")) continue;
+    createArgs.push("--label", `${k}=${v}`);
+  }
+  createArgs.push(volumeName);
+  const res = await exec(createArgs, { timeoutMs: 30_000, signal });
+  const alreadyExists =
+    res.exitCode !== 0 &&
+    !res.timedOut &&
+    !res.cancelled &&
+    /already exists/i.test(`${res.stderr}\n${res.stdout}`);
+  if ((res.exitCode !== 0 && !alreadyExists) || res.timedOut || res.cancelled) {
+    const detail = res.cancelled
+      ? "cancelled"
+      : res.timedOut
+        ? "timed out"
+        : (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+          `exit ${String(res.exitCode)}`;
+    throw new Error(`Failed to create build-cache volume ${volumeName}: ${detail}`);
+  }
+}
 const tag = (v: string) => v.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 24) || "z";
 const isErrno = (e: unknown, c: string) => e instanceof Error && "code" in e && e.code === c;
 const miss = (e: unknown) => isErrno(e, "ENOENT") || isErrno(e, "ESRCH");
@@ -140,14 +321,14 @@ function isCdiDevice(dev: string): boolean {
   const d = dev.trim();
   return d.length > 0 && !d.startsWith("/") && d.includes("=");
 }
-export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
+function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; image: string } {
   const validatedDevices = (s.devices ?? []).map(validateContainerDevice);
   const hasCdiDevice = validatedDevices.some(isCdiDevice);
   // OCI runtimes (crun) mount --read-only rootfs before running CDI createContainer hooks
   // (e.g. nvidia-cdi-hook create-symlinks + update-ldcache), which fails with EROFS. Keep
-  // --read-only for all non-CDI containers; CDI jobs stay isolated in an ephemeral --rm
-  // overlay with --network=none, --cap-drop=ALL, no-new-privileges, and :ro mounts.
-  const a = ["run", "--rm", "--name", o.containerName, "--network=none"];
+  // --read-only for all non-CDI containers; CDI jobs stay isolated in an ephemeral overlay
+  // with --network=none, --cap-drop=ALL, no-new-privileges, and :ro mounts.
+  const a = ["--name", o.containerName, "--network=none"];
   if (!hasCdiDevice) a.push("--read-only");
   a.push("--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit");
   a.push(String(s.limits.maxProcs ?? DEFAULT_MAX_PROCS), "--memory", `${s.limits.memoryMb}m`);
@@ -168,25 +349,58 @@ export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<
   const tmpfsMode = s.tmpfsExec ? "exec" : "noexec";
   a.push(`--tmpfs=/tmp:rw,${tmpfsMode},nosuid,size=${tmpfsMb}m`);
   a.push("-v", `${s.workspaceDir}:/workspace:rw`);
+  const blockedCacheTargets = new Set<string>(["/workspace", "/judge-hidden"]);
   for (const ro of s.readOnlyMounts ?? []) {
     if (typeof ro === "string") {
       const m = validateMountToken(ro, "read-only");
+      if (m.startsWith("/")) blockedCacheTargets.add(path.posix.normalize(m).replace(/\/+$/, ""));
       a.push("-v", `${m}:${m}:ro`);
     } else if (ro.kind === "volume") {
       if (!isValidSafeVolumeName(ro.source) || ro.source.includes("..")) {
         throw new Error(`Invalid container read-only volume name: ${ro.source}`);
       }
       const tgt = validateMountToken(ro.target, "read-only target");
+      if (tgt.startsWith("/"))
+        blockedCacheTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
       a.push("-v", `${ro.source}:${tgt}:ro`);
     } else {
       const src = validateMountToken(ro.source, "read-only source");
       const tgt = validateMountToken(ro.target, "read-only target");
+      if (tgt.startsWith("/"))
+        blockedCacheTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
       a.push("-v", `${src}:${tgt}:ro`);
     }
   }
+  const seenCacheTargets = new Set<string>();
+  for (const cm of s.cacheMounts ?? []) {
+    const validated = validateCacheMount(cm, blockedCacheTargets);
+    if (seenCacheTargets.has(validated.mountPath)) {
+      throw new Error(`Duplicate build-cache mount path: ${validated.mountPath}`);
+    }
+    seenCacheTargets.add(validated.mountPath);
+    a.push("-v", `${validated.volumeName}:${validated.mountPath}:rw`);
+  }
   for (const [k, v] of Object.entries(o.env ?? {})) a.push("-e", `${k}=${v}`);
   const img = s.image?.trim() || o.image;
-  return a.concat(img, argv);
+  return { flags: a, image: img };
+}
+export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
+  const { flags, image } = buildCommonContainerFlags(s, o);
+  return ["run", "--rm", ...flags, image, ...argv];
+}
+export function buildContainerCreateArgs(s: P.ZoneSpec, o: R<B1>): string[] {
+  const { flags, image } = buildCommonContainerFlags(s, o);
+  return ["create", ...flags, "--entrypoint", "/bin/sh", image, "-c", STEP_CONTAINER_KEEPALIVE_CMD];
+}
+export function buildContainerExecArgs(
+  containerName: string,
+  argv: readonly string[],
+  env?: Env,
+): string[] {
+  const a = ["exec", "-w", "/workspace"];
+  for (const [k, v] of Object.entries(env ?? {})) a.push("-e", `${k}=${v}`);
+  a.push(containerName, ...argv);
+  return a;
 }
 async function jailPath(root: string, rel: string, write: boolean): Promise<string> {
   if (rel.includes("\0")) throw new Error("Invalid null byte in path");
@@ -208,7 +422,14 @@ async function jailPath(root: string, rel: string, write: boolean): Promise<stri
   }
   return cur;
 }
-async function makeZone(spec: P.ZoneSpec, exec: ContainerZone["exec"]): Promise<ContainerZone> {
+async function makeZone(
+  spec: P.ZoneSpec,
+  exec: ContainerZone["exec"],
+  extras?: R<{
+    openStepContainer?: ContainerZone["openStepContainer"];
+    onDestroy?: () => Promise<void>;
+  }>,
+): Promise<ContainerZone> {
   const mk = (d: string) => fs.mkdir(d, { recursive: true });
   await Promise.all([mk(spec.workspaceDir), mk(spec.scratchDir)]);
   const root = await fs.realpath(spec.workspaceDir);
@@ -251,7 +472,14 @@ async function makeZone(spec: P.ZoneSpec, exec: ContainerZone["exec"]): Promise<
       return out;
     },
     exec,
-    destroy: () => fs.rm(spec.scratchDir, { recursive: true, force: true }),
+    ...(extras?.openStepContainer ? { openStepContainer: extras.openStepContainer } : {}),
+    destroy: async () => {
+      try {
+        await extras?.onDestroy?.();
+      } finally {
+        await fs.rm(spec.scratchDir, { recursive: true, force: true });
+      }
+    },
   };
 }
 async function orphanProbe(scratch: string): Promise<string> {
@@ -336,20 +564,113 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   const createZone = async (spec: P.ZoneSpec): Promise<ContainerZone> => {
     const engine = det ?? (await detect());
     if (!engine) throw new Error("No container engine (podman/docker) available");
-    return makeZone(spec, async (argv, o) => {
+    const blockedCacheTargets = new Set<string>(["/workspace", "/judge-hidden"]);
+    for (const ro of spec.readOnlyMounts ?? []) {
+      const tgt = typeof ro === "string" ? ro : ro.target;
+      if (tgt.startsWith("/")) {
+        blockedCacheTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
+      }
+    }
+    const validatedCacheMounts = (spec.cacheMounts ?? []).map((cm) =>
+      validateCacheMount(cm, blockedCacheTargets),
+    );
+    for (const cm of validatedCacheMounts) {
+      const labels = buildCacheVolumeLabels({
+        runId: spec.runId,
+        laneId: spec.laneId,
+        extra: cm.labels,
+      });
+      await ensureBuildCacheVolume(engine, exec, cm.volumeName, labels);
+    }
+    const activeStepContainers = new Set<string>();
+    const forceRemoveContainer = async (containerName: string) => {
+      activeStepContainers.delete(containerName);
+      await exec([engine, "rm", "-f", containerName], { timeoutMs: 15_000 }).catch(ignErr);
+    };
+    const openStepContainer = async (
+      sessionOpts?: ContainerStepSessionOptions,
+    ): Promise<ContainerStepSession> => {
       const containerName = `thermite-${tag(spec.runId)}-${randomBytes(4).toString("hex")}`;
-      const args = buildContainerArgs(spec, argv, {
+      const createArgs = buildContainerCreateArgs(spec, {
         engine,
         image: spec.image?.trim() || image,
         containerName,
-        env: o?.env,
+        env: sessionOpts?.env,
       });
-      const timeoutMs = o?.timeoutMs ?? spec.limits.timeoutMs;
-      const r = await exec([engine, ...args], { ...o, timeoutMs });
-      if (r.timedOut || r.cancelled)
-        await exec([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(ignErr);
-      return r;
-    });
+      const cr = await exec([engine, ...createArgs], {
+        timeoutMs: 30_000,
+        signal: sessionOpts?.signal,
+      });
+      if (cr.exitCode !== 0 || cr.timedOut || cr.cancelled) {
+        await forceRemoveContainer(containerName);
+        const detail = cr.cancelled
+          ? "cancelled"
+          : cr.timedOut
+            ? "timed out"
+            : (cr.stderr || cr.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+              `exit ${String(cr.exitCode)}`;
+        throw new Error(`Failed to create step container ${containerName}: ${detail}`);
+      }
+      activeStepContainers.add(containerName);
+      const st = await exec([engine, "start", containerName], {
+        timeoutMs: 30_000,
+        signal: sessionOpts?.signal,
+      });
+      if (st.exitCode !== 0 || st.timedOut || st.cancelled) {
+        await forceRemoveContainer(containerName);
+        const detail = st.cancelled
+          ? "cancelled"
+          : st.timedOut
+            ? "timed out"
+            : (st.stderr || st.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+              `exit ${String(st.exitCode)}`;
+        throw new Error(`Failed to start step container ${containerName}: ${detail}`);
+      }
+      let closed = false;
+      const close = async () => {
+        if (closed) return;
+        closed = true;
+        await forceRemoveContainer(containerName);
+      };
+      return {
+        containerName,
+        async exec(argv, o) {
+          const execArgs = buildContainerExecArgs(containerName, argv, o?.env);
+          const timeoutMs = o?.timeoutMs ?? spec.limits.timeoutMs;
+          const r = await exec([engine, ...execArgs], { ...o, timeoutMs });
+          if (r.timedOut || r.cancelled) {
+            await exec([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(ignErr);
+          }
+          return r;
+        },
+        close,
+      };
+    };
+    return makeZone(
+      spec,
+      async (argv, o) => {
+        const containerName = `thermite-${tag(spec.runId)}-${randomBytes(4).toString("hex")}`;
+        const args = buildContainerArgs(spec, argv, {
+          engine,
+          image: spec.image?.trim() || image,
+          containerName,
+          env: o?.env,
+        });
+        const timeoutMs = o?.timeoutMs ?? spec.limits.timeoutMs;
+        const r = await exec([engine, ...args], { ...o, timeoutMs });
+        if (r.timedOut || r.cancelled)
+          await exec([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(ignErr);
+        return r;
+      },
+      {
+        openStepContainer,
+        onDestroy: async () => {
+          for (const containerName of [...activeStepContainers]) {
+            await forceRemoveContainer(containerName);
+          }
+        },
+      },
+    );
   };
   const [wallId, boundary] = ["wall-container", "container" as const];
   return {
@@ -473,14 +794,70 @@ async function runHostWallSelfTest(
     await fs.rm(base, { recursive: true, force: true });
   }
 }
+type HostCacheFallbackMapping = R<{ mountPath: string; hostDir: string }>;
+
+async function prepareHostCacheFallback(
+  spec: P.ZoneSpec,
+): Promise<readonly HostCacheFallbackMapping[]> {
+  if (!spec.cacheMounts?.length) return [];
+  const blockedTargets = new Set<string>(["/workspace", "/judge-hidden"]);
+  for (const ro of spec.readOnlyMounts ?? []) {
+    const tgt = typeof ro === "string" ? ro : ro.target;
+    if (tgt.startsWith("/")) {
+      blockedTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
+    }
+  }
+  const seenTargets = new Set<string>();
+  const mappings: HostCacheFallbackMapping[] = [];
+  for (let i = 0; i < spec.cacheMounts.length; i += 1) {
+    const cm = spec.cacheMounts[i];
+    if (!cm) continue;
+    const validated = validateCacheMount(cm, blockedTargets);
+    if (seenTargets.has(validated.mountPath)) {
+      throw new Error(`Duplicate build-cache mount path: ${validated.mountPath}`);
+    }
+    seenTargets.add(validated.mountPath);
+    // Non-container host walls isolate each cacheMount in an ephemeral per-zone scratch subdir
+    // (never sharing across runs/epochs and always deleted on zone.destroy()).
+    const hostDir = path.join(spec.scratchDir, "bcache", `${i}-${tag(validated.volumeName)}`);
+    await fs.mkdir(hostDir, { recursive: true });
+    mappings.push({ mountPath: validated.mountPath, hostDir });
+  }
+  return mappings;
+}
+
+function rewriteEnvForHostCacheMounts(
+  env: Env | undefined,
+  mappings: readonly HostCacheFallbackMapping[],
+): Env | undefined {
+  if (!env || mappings.length === 0) return env;
+  const next: Env = { ...env };
+  for (const [k, v] of Object.entries(next)) {
+    for (const m of mappings) {
+      if (v === m.mountPath) {
+        next[k] = m.hostDir;
+        break;
+      }
+      if (v.startsWith(`${m.mountPath}/`)) {
+        next[k] = path.join(m.hostDir, v.slice(m.mountPath.length + 1));
+        break;
+      }
+    }
+  }
+  return next;
+}
+
 export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
   const id = opts?.id ?? "wall-host";
-  const createZone = (s: P.ZoneSpec) =>
-    makeZone(s, (a, o) => {
-      const env = scrubHostEnv(s.scratchDir, o?.env, s.envAllowlist, opts?.allowedHostEnv);
+  const createZone = async (s: P.ZoneSpec) => {
+    const cacheMappings = await prepareHostCacheFallback(s);
+    return makeZone(s, (a, o) => {
+      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, cacheMappings);
+      const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
     });
+  };
   return {
     id,
     version: "1.0.0",
@@ -496,12 +873,15 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
 }
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
   const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
-  const createZone = (s: P.ZoneSpec) =>
-    makeZone(s, (a, o) => {
-      const env = scrubHostEnv(s.scratchDir, o?.env, s.envAllowlist, opts?.allowedHostEnv);
+  const createZone = async (s: P.ZoneSpec) => {
+    const cacheMappings = await prepareHostCacheFallback(s);
+    return makeZone(s, (a, o) => {
+      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, cacheMappings);
+      const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
     });
+  };
   return {
     id,
     version: "1.0.0",

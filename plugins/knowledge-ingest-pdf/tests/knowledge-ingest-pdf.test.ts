@@ -988,3 +988,95 @@ test("audit regressions: O(N) HTML/DOCX, unclosed comments/scripts, PDF amp/trai
     await fs.rm(base, { recursive: true, force: true });
   }
 });
+
+test("P1 uploadBlobItem + meta?: KbExtractMeta on extensionless blobs & knowledge.toolbar UI slot", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "kb-ingest-p1-"));
+  const sql = await makePgSql();
+  const host = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async () => {
+      throw new Error("unused");
+    },
+  });
+  try {
+    await migrateControlDb(sql);
+    const blobsDir = path.join(dir, "kb-blobs");
+    await fs.mkdir(blobsDir, { recursive: true });
+    const plugin = createKnowledgeIngestPdfPlugin({
+      preferPdftotext: false,
+      allowedRoots: [blobsDir],
+    });
+    await host.load(plugin);
+
+    // 1. Manifest declares knowledge.toolbar slot + uiEntry and registers public /ui.js route.
+    const ext = KNOWLEDGE_INGEST_PDF_MANIFEST.extensions["com.usethermite"];
+    assert.deepEqual(ext.uiSlots, ["knowledge.toolbar"]);
+    assert.equal(ext.uiEntry, "/v1/plugins/knowledge-ingest-pdf/ui.js");
+    assert.equal(host.routes.get("GET /v1/plugins/knowledge-ingest-pdf/ui.js")?.auth, "public");
+
+    // 2. End-to-end kb.uploadBlobItem stores extensionless <dataDir>/kb-blobs/<raw_sha256> and passes meta { mime, filename }!
+    const kb = createKnowledgeStore({ sql, pluginHost: host, dataDir: dir });
+    const col = await kb.createCollection({ name: "p1-uploads", kind: "shared" });
+    const pdfBuf = buildPdf([
+      { content: "BT (Meta guided extraction verified 99.4 percent) Tj ET", compress: true },
+    ]);
+    const uploaded = await kb.uploadBlobItem({
+      collectionId: col.collectionId,
+      filename: "benchmark-report.pdf",
+      mime: "application/pdf",
+      contentBase64: pdfBuf.toString("base64"),
+      by: "owner",
+    });
+    assert.equal(uploaded.path, "uploads/benchmark-report.pdf");
+    assert.equal(uploaded.pages, 1);
+    assert.ok(uploaded.extractedChars > 10);
+
+    const search = await kb.search({
+      query: "Meta guided extraction 99.4",
+      scope: { collectionIds: [col.collectionId] },
+      pathPrefix: "uploads/",
+    });
+    assert.equal(search.hits[0]?.itemId, uploaded.itemId);
+
+    // 3. Direct extract(..., meta) infers DOCX from meta.filename on extensionless file!
+    const extBlob = path.join(blobsDir, "extensionless_docx_blob");
+    await fs.writeFile(
+      extBlob,
+      buildSampleDocx(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+          "<w:p><w:r><w:t>Docx metadata filename inference works</w:t></w:r></w:p>" +
+          "</w:body></w:document>",
+      ),
+    );
+    const directExt = createIngestExtractor({ allowedRoots: [blobsDir], preferPdftotext: false });
+    const extracted = await directExt.extract(
+      extBlob,
+      { maxChars: 10_000 },
+      AbortSignal.timeout(10_000),
+      { mime: "application/octet-stream", filename: "notes.docx" },
+    );
+    assert.equal(extracted.text, "Docx metadata filename inference works");
+
+    // 4. Verify knowledge.toolbar UI slot registration.
+    const uiMod = (await import("../ui/client.mjs")) as {
+      registerKnowledgeIngestPdfUi: (rt: unknown) => () => void;
+    };
+    const registered: Array<{ id: string; slot: string }> = [];
+    const unreg = uiMod.registerKnowledgeIngestPdfUi({
+      React: { createElement: () => null },
+      magnesium: { parts: { Dot: "span" } },
+      registerSlot: (spec: { id: string; slot: string }) => {
+        registered.push({ id: spec.id, slot: spec.slot });
+        return () => {};
+      },
+    });
+    assert.deepEqual(registered, [
+      { id: "knowledge-ingest-pdf-toolbar", slot: "knowledge.toolbar" },
+    ]);
+    unreg();
+  } finally {
+    await host.unload("knowledge-ingest-pdf").catch(() => {});
+    await sql.end();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

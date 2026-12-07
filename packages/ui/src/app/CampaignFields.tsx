@@ -4,13 +4,17 @@ import { ChevronDownIcon, ChevronRightIcon, PlusIcon, XIcon } from "lucide-react
 import { useState } from "react";
 import * as Api from "./api.ts";
 import {
+  filterCampaignReadableCollections,
   GIT_SYNC_OPTIONS,
   type GitSyncMode,
   type GoalDirection,
+  type GoalRowDraft,
   GUARD_OPS,
   type GuardDraft,
   type HillClimbMaxBlocks,
+  hasPartialGoalThreshold,
   isAllEditablePaths,
+  isCompleteGoalThreshold,
   type MetricDraft,
   nextRowKey,
   parseEditablePathsInput,
@@ -23,15 +27,7 @@ import {
 } from "./campaign-draft.ts";
 import { applyPathChipToInput, type PathChipSuggestion } from "./run-config-errors.ts";
 
-export type GoalRowDraft = {
-  key: string;
-  id: string;
-  run: string;
-  metric: string;
-  op: "" | Api.GuardOp;
-  value: string;
-  review: boolean;
-};
+export type { GoalRowDraft };
 
 export function MetricSpecListEditor({
   title,
@@ -232,20 +228,44 @@ export function GuardMetricListEditor({
   );
 }
 
+const GOAL_KIND_OPTIONS: readonly Readonly<{ value: Api.GoalKind; label: string }>[] = [
+  { value: "deterministic", label: "Deterministic" },
+  { value: "llm", label: "LLM Judge" },
+  { value: "hybrid", label: "Hybrid" },
+];
+
 export function GoalListEditor({
   items,
   onChange,
   disabled,
   idPrefix = "goal",
+  emptyText = "No goals defined — leave empty for Teacher bootstrap, or add explicit verifiable goals.",
+  defaultExpandedKeys = [],
 }: {
   items: readonly GoalRowDraft[];
   onChange: (next: GoalRowDraft[]) => void;
   disabled?: boolean;
   idPrefix?: string;
+  emptyText?: string;
+  defaultExpandedKeys?: readonly string[];
 }) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(defaultExpandedKeys.map((k) => [k, true])),
+  );
   const update = (idx: number, patch: Partial<GoalRowDraft>) =>
     onChange(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
-  const remove = (idx: number) => onChange(items.filter((_, i) => i !== idx));
+  const remove = (idx: number) => {
+    const key = items[idx]?.key;
+    if (key) {
+      setExpanded((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+    onChange(items.filter((_, i) => i !== idx));
+  };
   const add = () =>
     onChange([
       ...items,
@@ -257,14 +277,19 @@ export function GoalListEditor({
         op: "",
         value: "",
         review: false,
+        kind: "deterministic",
+        hidden: false,
+        watchPaths: "",
+        rubric: "",
       },
     ]);
+  const toggleOptions = (key: string) => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2" data-testid={`${idPrefix}-list-editor`}>
       <div className="flex items-center justify-between gap-2">
-        <div>
-          <span className="text-xs font-semibold text-foreground">Goals</span>
+        <div className="min-w-0">
+          <span className="text-xs font-semibold text-foreground">Goals ({items.length})</span>
           <span className="ml-2 text-[11px] text-quiet">
             Verifiable target criteria checked on each attempt
           </span>
@@ -275,7 +300,8 @@ export function GoalListEditor({
           variant="ghost"
           disabled={disabled}
           onClick={add}
-          className="h-6 gap-1 px-2 text-xs text-brand-accent"
+          data-testid={`${idPrefix}-add-btn`}
+          className="h-6 shrink-0 gap-1 px-2 text-xs text-brand-accent"
         >
           <PlusIcon className="size-3" aria-hidden="true" />
           Add goal
@@ -283,90 +309,323 @@ export function GoalListEditor({
       </div>
       {items.length === 0 ? (
         <p className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-quiet">
-          No goals defined — add at least one goal with an ID and run command.
+          {emptyText}
         </p>
       ) : (
         <div className="flex flex-col gap-2">
-          {items.map((g, idx) => (
-            <div key={g.key} className="flex flex-col gap-2 rounded-md border bg-background p-2.5">
-              <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_minmax(0,1fr)_28px]">
-                <M.TextInput
-                  aria-label={`Goal id ${idx + 1}`}
-                  placeholder="goal-id"
-                  value={g.id}
-                  disabled={disabled}
-                  onChange={(e) => update(idx, { id: e.target.value })}
-                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                />
-                <M.TextInput
-                  aria-label={`Goal run command ${idx + 1}`}
-                  placeholder="npm test"
-                  value={g.run}
-                  disabled={disabled}
-                  onChange={(e) => update(idx, { run: e.target.value })}
-                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                />
-                <button
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => remove(idx)}
-                  aria-label={`Remove goal ${idx + 1}`}
-                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
-                >
-                  <XIcon className="size-3.5" aria-hidden="true" />
-                </button>
-              </div>
-              <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_100px_auto]">
-                <M.TextInput
-                  aria-label={`Goal metric ${idx + 1}`}
-                  placeholder="metric (optional)"
-                  value={g.metric}
-                  disabled={disabled}
-                  onChange={(e) => update(idx, { metric: e.target.value })}
-                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                />
-                <M.Select
-                  aria-label={`Goal op ${idx + 1}`}
-                  value={g.op}
-                  disabled={disabled}
-                  onChange={(e) => update(idx, { op: e.target.value as "" | Api.GuardOp })}
-                  className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
-                >
-                  <P.NativeSelectOption value="">exit 0</P.NativeSelectOption>
-                  {GUARD_OPS.map((op) => (
-                    <P.NativeSelectOption key={op} value={op}>
-                      {op}
-                    </P.NativeSelectOption>
-                  ))}
-                </M.Select>
-                <M.TextInput
-                  aria-label={`Goal value ${idx + 1}`}
-                  inputMode="decimal"
-                  placeholder="target"
-                  value={g.value}
-                  disabled={disabled}
-                  onChange={(e) => update(idx, { value: e.target.value })}
-                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                />
-                <div className="inline-flex items-center gap-1.5 px-1 text-xs text-soft">
-                  <P.Checkbox
-                    id={`${idPrefix}-goal-review-${idx}`}
-                    checked={g.review}
+          {items.map((g, idx) => {
+            const optOpen = Boolean(expanded[g.key]);
+            const judgeKind: Api.GoalKind = g.kind ?? (g.review ? "hybrid" : "deterministic");
+            const completeThreshold = isCompleteGoalThreshold(g);
+            const partialThreshold = hasPartialGoalThreshold(g);
+            const hasWatchPaths = Boolean(g.watchPaths?.trim());
+            const optionsCustomized =
+              judgeKind !== "deterministic" ||
+              Boolean(g.hidden) ||
+              hasWatchPaths ||
+              completeThreshold ||
+              partialThreshold ||
+              Boolean(g.rubric?.trim());
+
+            return (
+              <div
+                key={g.key}
+                data-testid={`${idPrefix}-row-${idx}`}
+                className="flex flex-col rounded-md border border-border bg-background"
+              >
+                <div className="grid grid-cols-1 items-center gap-2 p-2 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
+                  <M.TextInput
+                    aria-label={`Goal id ${idx + 1}`}
+                    placeholder="goal-id"
+                    value={g.id}
                     disabled={disabled}
-                    onCheckedChange={(v) => update(idx, { review: v === true })}
+                    onChange={(e) => update(idx, { id: e.target.value })}
+                    className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
                   />
-                  <label
-                    htmlFor={`${idPrefix}-goal-review-${idx}`}
-                    className="cursor-pointer select-none"
-                  >
-                    Review
-                  </label>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
+                    <M.TextInput
+                      aria-label={`Goal run command ${idx + 1}`}
+                      placeholder="ctest --output-on-failure"
+                      value={g.run}
+                      disabled={disabled}
+                      onChange={(e) => update(idx, { run: e.target.value })}
+                      className="h-8 min-w-[140px] max-w-none flex-1 font-mono text-base sm:h-7.5 sm:text-xs"
+                    />
+                    {g.hidden && (
+                      <P.Badge
+                        variant="outline"
+                        data-testid={`${idPrefix}-hidden-badge-${idx}`}
+                        className="shrink-0 border-needs-edge bg-needs-tint font-mono text-[10px] text-needs"
+                      >
+                        Hidden
+                      </P.Badge>
+                    )}
+                    {judgeKind !== "deterministic" && (
+                      <P.Badge
+                        variant="outline"
+                        data-testid={`${idPrefix}-kind-badge-${idx}`}
+                        className="shrink-0 font-mono text-[10px]"
+                      >
+                        {judgeKind === "llm" ? "LLM" : "Hybrid"}
+                      </P.Badge>
+                    )}
+                    {completeThreshold && (
+                      <span className="shrink-0 rounded-sm border border-border bg-sidebar px-1.5 py-0.5 font-mono text-[10px] text-soft">
+                        {g.metric.trim()} {g.op} {g.value.trim()}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-end gap-1">
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      aria-expanded={optOpen}
+                      data-testid={`${idPrefix}-options-toggle-${idx}`}
+                      onClick={() => toggleOptions(g.key)}
+                      className={
+                        optionsCustomized
+                          ? "h-7 gap-1 px-2 text-xs text-foreground"
+                          : "h-7 gap-1 px-2 text-xs text-quiet"
+                      }
+                    >
+                      {optOpen ? (
+                        <ChevronDownIcon className="size-3" aria-hidden="true" />
+                      ) : (
+                        <ChevronRightIcon className="size-3" aria-hidden="true" />
+                      )}
+                      Options
+                    </P.Button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => remove(idx)}
+                      aria-label={`Remove goal ${idx + 1}`}
+                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+                    >
+                      <XIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
+
+                {optOpen && (
+                  <div
+                    data-testid={`${idPrefix}-options-panel-${idx}`}
+                    className="flex flex-col gap-3 border-t border-border bg-sidebar/40 px-2.5 py-2.5"
+                  >
+                    <div className="grid grid-cols-1 items-end gap-2.5 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor={`${idPrefix}-kind-${idx}`}
+                          className="text-[11px] font-semibold text-foreground"
+                        >
+                          Judge type
+                        </label>
+                        <M.Select
+                          id={`${idPrefix}-kind-${idx}`}
+                          aria-label={`Goal judge type ${idx + 1}`}
+                          value={judgeKind}
+                          disabled={disabled}
+                          onChange={(e) => {
+                            const nextKind = e.target.value as Api.GoalKind;
+                            update(idx, {
+                              kind: nextKind,
+                              review: nextKind === "deterministic" ? false : g.review,
+                            });
+                          }}
+                          className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                        >
+                          {GOAL_KIND_OPTIONS.map((opt) => (
+                            <P.NativeSelectOption key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </P.NativeSelectOption>
+                          ))}
+                        </M.Select>
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor={`${idPrefix}-watch-${idx}`}
+                          className="text-[11px] font-semibold text-foreground"
+                        >
+                          watchPaths{" "}
+                          <span className="font-normal text-quiet">(affected-only re-run)</span>
+                        </label>
+                        <M.TextInput
+                          id={`${idPrefix}-watch-${idx}`}
+                          aria-label={`Goal watch paths ${idx + 1}`}
+                          placeholder="src/kernels/**, include/**"
+                          value={g.watchPaths ?? ""}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { watchPaths: e.target.value })}
+                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                        />
+                      </div>
+
+                      <div className="inline-flex h-8 items-center gap-1.5 px-1 text-xs text-soft sm:h-7.5">
+                        <P.Checkbox
+                          id={`${idPrefix}-hidden-${idx}`}
+                          checked={Boolean(g.hidden)}
+                          disabled={disabled}
+                          onCheckedChange={(v) => update(idx, { hidden: v === true })}
+                        />
+                        <label
+                          htmlFor={`${idPrefix}-hidden-${idx}`}
+                          className="cursor-pointer whitespace-nowrap select-none"
+                        >
+                          Hidden (Judge-only)
+                        </label>
+                      </div>
+                    </div>
+
+                    {(judgeKind === "llm" || judgeKind === "hybrid" || Boolean(g.rubric)) && (
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor={`${idPrefix}-rubric-${idx}`}
+                          className="text-[11px] font-semibold text-foreground"
+                        >
+                          Judge rubric (optional)
+                        </label>
+                        <M.TextInput
+                          id={`${idPrefix}-rubric-${idx}`}
+                          aria-label={`Goal rubric ${idx + 1}`}
+                          placeholder="Acceptance rubric checked by Reviewer / Auditor..."
+                          value={g.rubric ?? ""}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { rubric: e.target.value })}
+                          className="h-8 max-w-none text-base sm:h-7.5 sm:text-xs"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[11px] font-semibold text-foreground">
+                        Metric threshold{" "}
+                        <span className="font-normal text-quiet">
+                          (optional — complete all 3 fields, or leave blank for exit 0)
+                        </span>
+                      </span>
+                      <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_110px]">
+                        <M.TextInput
+                          aria-label={`Goal metric ${idx + 1}`}
+                          placeholder="metric (e.g. tok_s)"
+                          value={g.metric}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { metric: e.target.value })}
+                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                        />
+                        <M.Select
+                          aria-label={`Goal op ${idx + 1}`}
+                          value={g.op}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { op: e.target.value as "" | Api.GuardOp })}
+                          className="max-w-none [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                        >
+                          <P.NativeSelectOption value="">exit 0</P.NativeSelectOption>
+                          {GUARD_OPS.map((op) => (
+                            <P.NativeSelectOption key={op} value={op}>
+                              {op}
+                            </P.NativeSelectOption>
+                          ))}
+                        </M.Select>
+                        <M.TextInput
+                          aria-label={`Goal value ${idx + 1}`}
+                          inputMode="decimal"
+                          placeholder="target"
+                          value={g.value}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { value: e.target.value })}
+                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                        />
+                      </div>
+                      {partialThreshold && (
+                        <p
+                          data-testid={`${idPrefix}-threshold-warn-${idx}`}
+                          className="text-[11px] text-needs"
+                        >
+                          Set metric, operator, and a numeric target together; incomplete thresholds
+                          are omitted from YAML and evaluated by exit code only.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
+    </div>
+  );
+}
+
+export function ReadableCollectionsPicker({
+  idPrefix,
+  collections,
+  selectedIds,
+  onToggle,
+  disabled,
+  emptyText = "No existing collections yet — a campaign collection will be created on launch.",
+  showItemCount = true,
+}: {
+  idPrefix: string;
+  collections: readonly Api.KbCollection[];
+  selectedIds: readonly string[];
+  onToggle: (collectionId: string) => void;
+  disabled?: boolean;
+  emptyText?: string;
+  showItemCount?: boolean;
+}) {
+  const visible = filterCampaignReadableCollections(collections);
+  if (visible.length === 0) {
+    return <p className="text-xs text-quiet">{emptyText}</p>;
+  }
+  return (
+    <div
+      data-testid={`${idPrefix}-readable-kb-picker`}
+      className="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
+    >
+      {visible.map((col) => {
+        const checked = selectedIds.includes(col.collectionId);
+        const cbId = `${idPrefix}-kb-col-${col.collectionId}`;
+        const isAutoGranted = col.kind === "shared" && col.autoGrantNewCampaigns === true;
+        return (
+          <div
+            key={col.collectionId}
+            data-testid={`${idPrefix}-kb-col-row-${col.collectionId}`}
+            className="flex items-center gap-2 rounded-md border border-border bg-background px-2.5 py-2 text-xs hover:bg-muted/50"
+          >
+            <P.Checkbox
+              id={cbId}
+              checked={checked}
+              disabled={disabled}
+              onCheckedChange={() => onToggle(col.collectionId)}
+            />
+            <label
+              htmlFor={cbId}
+              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 select-none"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-medium text-foreground">{col.name}</span>
+                {isAutoGranted && (
+                  <P.Badge
+                    variant="outline"
+                    data-testid={`${idPrefix}-kb-auto-granted-${col.collectionId}`}
+                    className="shrink-0 border-good-edge bg-good-tint font-mono text-[10px] text-good"
+                  >
+                    Auto-granted
+                  </P.Badge>
+                )}
+              </span>
+              {showItemCount && (
+                <span className="shrink-0 font-mono text-[11px] text-quiet tabular-nums">
+                  {col.itemCount ?? 0} {col.itemCount === 1 ? "item" : "items"}
+                </span>
+              )}
+            </label>
+          </div>
+        );
+      })}
     </div>
   );
 }

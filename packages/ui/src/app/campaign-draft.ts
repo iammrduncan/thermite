@@ -63,6 +63,70 @@ export type GuardDraft = {
   label: string;
 };
 
+export type GoalRowDraft = {
+  key: string;
+  id: string;
+  run: string;
+  metric: string;
+  op: "" | Api.GuardOp;
+  value: string;
+  review: boolean;
+  kind?: Api.GoalKind;
+  hidden?: boolean;
+  watchPaths?: string;
+  rubric?: string;
+};
+
+export function parseWatchPathsInput(raw?: string): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function isCompleteGoalThreshold(g: Pick<GoalRowDraft, "metric" | "op" | "value">): boolean {
+  const metric = g.metric.trim();
+  const valueStr = g.value.trim();
+  return Boolean(metric && g.op && valueStr !== "" && Number.isFinite(Number(valueStr)));
+}
+
+export function hasPartialGoalThreshold(g: Pick<GoalRowDraft, "metric" | "op" | "value">): boolean {
+  const anySet = Boolean(g.metric.trim() || g.op || g.value.trim());
+  return anySet && !isCompleteGoalThreshold(g);
+}
+
+export function goalRowDraftToSpec(g: GoalRowDraft): Api.BootstrapGoalSpec | null {
+  const id = g.id.trim();
+  const run = g.run.trim();
+  if (!id || !run) return null;
+  const hasThreshold = isCompleteGoalThreshold(g);
+  const watchPaths = parseWatchPathsInput(g.watchPaths);
+  const rubric = g.rubric?.trim() ?? "";
+  return {
+    id,
+    run,
+    ...(hasThreshold
+      ? {
+          metric: g.metric.trim(),
+          op: g.op as Api.GuardOp,
+          value: Number(g.value.trim()),
+        }
+      : {}),
+    ...(g.kind && g.kind !== "deterministic" ? { kind: g.kind } : {}),
+    ...(g.hidden ? { hidden: true } : {}),
+    ...(watchPaths.length > 0 ? { watchPaths } : {}),
+    ...(rubric ? { rubric } : {}),
+    ...(g.review && !g.kind ? { review: true } : {}),
+  };
+}
+
+export function filterCampaignReadableCollections<T extends Pick<Api.KbCollection, "kind">>(
+  collections: readonly T[],
+): T[] {
+  return collections.filter((c) => c.kind !== "private");
+}
+
 let draftRowSeq = 0;
 export const nextRowKey = (prefix: string) => `${prefix}-${++draftRowSeq}`;
 
@@ -81,7 +145,8 @@ export type StructuredDraft = {
   secondaryMetrics: MetricDraft[];
   tertiaryMetrics: MetricDraft[];
   guards: GuardDraft[];
-  goalTarget: string;
+  goals: GoalRowDraft[];
+  teacherIntervalMs: number | undefined;
   gitMode: GitSyncMode;
   gitBranch: string;
   editablePaths: string;
@@ -161,7 +226,8 @@ export const INITIAL_DRAFT: StructuredDraft = {
   secondaryMetrics: [],
   tertiaryMetrics: [],
   guards: [],
-  goalTarget: "",
+  goals: [],
+  teacherIntervalMs: undefined,
   gitMode: "push",
   gitBranch: "thermite/champion",
   editablePaths: "",
@@ -679,12 +745,13 @@ export function parseYamlToStructured(
     secondaryMetrics: [],
     tertiaryMetrics: [],
     guards: [],
+    goals: [],
+    teacherIntervalMs: undefined,
     casesBlock: "",
     editablePaths: "",
     topic: "",
     questions: "",
     seeds: "",
-    goalTarget: "",
     runtime: createRuntimeDraft({ bootstrap: false }),
   };
   const lines = yaml.split(/\r?\n/);
@@ -749,11 +816,34 @@ export function parseYamlToStructured(
         const rest = trimmed.slice(2).trim();
         if (rest.startsWith("{") && rest.endsWith("}")) {
           const map = parseFlowMapEntries(rest.slice(1, -1));
-          if (map.run && !next.run) next.run = map.run;
-          if (map.metric) next.metric = map.metric;
-          if (map.value !== undefined) next.goalTarget = map.value;
-          if (map.op === "<" || map.op === "<=") next.direction = "min";
-          if (map.op === ">" || map.op === ">=") next.direction = "max";
+          const id = map.id ?? "";
+          const run = map.run ?? "";
+          if (id || run) {
+            const rawOp = map.op ?? "";
+            const op = GUARD_OPS.includes(rawOp as Api.GuardOp) ? (rawOp as Api.GuardOp) : "";
+            const rawKind = map.kind;
+            const kind: Api.GoalKind | undefined =
+              rawKind === "deterministic" || rawKind === "llm" || rawKind === "hybrid"
+                ? rawKind
+                : undefined;
+            const rawWatch = map.watchPaths ?? map.watch_paths ?? "";
+            const watchPaths = rawWatch.startsWith("[")
+              ? parseFlowListItems(rawWatch).join(", ")
+              : rawWatch;
+            next.goals.push({
+              key: nextRowKey("goal"),
+              id: id || `goal-${next.goals.length + 1}`,
+              run,
+              metric: map.metric ?? "",
+              op,
+              value: map.value ?? "",
+              review: map.review === "true",
+              ...(kind ? { kind } : {}),
+              ...(map.hidden === "true" ? { hidden: true } : {}),
+              ...(watchPaths ? { watchPaths } : {}),
+              ...(map.rubric ? { rubric: map.rubric } : {}),
+            });
+          }
         }
       } else if (
         (section === "secondary_metrics" || section === "tertiary_metrics") &&
@@ -812,7 +902,10 @@ export function parseYamlToStructured(
     else if (key === "run") next.run = unquoteYaml(valRaw);
     else if (key === "check") next.check = unquoteYaml(valRaw);
     else if (key === "topic") next.topic = unquoteYaml(valRaw);
-    else if (key === "live" && !opts?.preserveLive) {
+    else if (key === "teacherIntervalMs" || key === "teacher_interval_ms") {
+      const n = Number(unquoteYaml(valRaw));
+      if (Number.isInteger(n) && n >= 0) next.teacherIntervalMs = n;
+    } else if (key === "live" && !opts?.preserveLive) {
       const lv = unquoteYaml(valRaw).toLowerCase();
       if (lv === "true") next.live = true;
       else if (lv === "false") next.live = false;
@@ -868,13 +961,63 @@ export function parseYamlToStructured(
 
   try {
     const raw = parseSimpleYaml(yaml);
-    if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.runtime) {
-      next.runtime = runtimeSpecToDraft(raw.runtime as Record<string, unknown>, {
-        defaultBootstrap: false,
-      });
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      if (raw.runtime) {
+        next.runtime = runtimeSpecToDraft(raw.runtime as Record<string, unknown>, {
+          defaultBootstrap: false,
+        });
+      }
+      const rawTi = raw.teacherIntervalMs ?? raw.teacher_interval_ms;
+      if (typeof rawTi === "number" && Number.isInteger(rawTi) && rawTi >= 0) {
+        next.teacherIntervalMs = rawTi;
+      }
+      if (Array.isArray(raw.goals)) {
+        const parsedGoals: GoalRowDraft[] = [];
+        for (const item of raw.goals) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const g = item as Record<string, unknown>;
+          const id = typeof g.id === "string" ? g.id : "";
+          const run = typeof g.run === "string" ? g.run : "";
+          if (!id && !run) continue;
+          const rawOp = typeof g.op === "string" ? g.op : "";
+          const op = GUARD_OPS.includes(rawOp as Api.GuardOp) ? (rawOp as Api.GuardOp) : "";
+          const rawKind = g.kind;
+          const kind: Api.GoalKind | undefined =
+            rawKind === "deterministic" || rawKind === "llm" || rawKind === "hybrid"
+              ? rawKind
+              : undefined;
+          const rawWatch = g.watchPaths ?? g.watch_paths;
+          const watchPaths = Array.isArray(rawWatch)
+            ? rawWatch
+                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                .join(", ")
+            : typeof rawWatch === "string"
+              ? rawWatch
+              : "";
+          parsedGoals.push({
+            key: nextRowKey("goal"),
+            id: id || `goal-${parsedGoals.length + 1}`,
+            run,
+            metric: typeof g.metric === "string" ? g.metric : "",
+            op,
+            value:
+              typeof g.value === "number" && Number.isFinite(g.value)
+                ? String(g.value)
+                : typeof g.value === "string"
+                  ? g.value
+                  : "",
+            review: g.review === true,
+            ...(kind ? { kind } : {}),
+            ...(g.hidden === true ? { hidden: true } : {}),
+            ...(watchPaths ? { watchPaths } : {}),
+            ...(typeof g.rubric === "string" && g.rubric ? { rubric: g.rubric } : {}),
+          });
+        }
+        next.goals = parsedGoals;
+      }
     }
   } catch {
-    // Keep default runtime draft if raw YAML is temporarily incomplete during editing.
+    // Keep partial structured draft if raw YAML is temporarily incomplete during editing.
   }
 
   return next;
@@ -924,10 +1067,33 @@ function formatGuardFlow(g: GuardDraft): string | null {
   return `{ ${parts.join(", ")} }`;
 }
 
+function formatGoalFlow(g: GoalRowDraft): string | null {
+  const spec = goalRowDraftToSpec(g);
+  if (!spec) return null;
+  const parts = [`id: ${yamlScalar(spec.id, true)}`, `run: ${yamlScalar(spec.run, true)}`];
+  if (spec.metric !== undefined && spec.op !== undefined && spec.value !== undefined) {
+    parts.push(
+      `metric: ${yamlScalar(spec.metric, true)}`,
+      `op: ${JSON.stringify(spec.op)}`,
+      `value: ${spec.value}`,
+    );
+  }
+  if (spec.kind && spec.kind !== "deterministic") {
+    parts.push(`kind: ${yamlScalar(spec.kind, true)}`);
+  }
+  if (spec.hidden) parts.push("hidden: true");
+  if (spec.watchPaths && spec.watchPaths.length > 0) {
+    parts.push(`watchPaths: [${spec.watchPaths.map((p) => yamlScalar(p, true)).join(", ")}]`);
+  }
+  if (spec.rubric) parts.push(`rubric: ${yamlScalar(spec.rubric, true)}`);
+  if (spec.review) parts.push("review: true");
+  return `{ ${parts.join(", ")} }`;
+}
+
 export function willDraftCommandBootstrap(d: StructuredDraft): boolean {
   if (!d.objective.trim()) return false;
   if (d.mode === "hill_climb") return !d.run.trim();
-  if (d.mode === "goal") return !d.run.trim() && !d.goalTarget.trim();
+  if (d.mode === "goal") return !d.goals.some((g) => g.id.trim() && g.run.trim());
   return false;
 }
 
@@ -970,31 +1136,33 @@ export function buildStructuredYaml(
       lines.push(`objective: ${yamlScalar(d.objective.trim())}`);
     }
     if (d.build.trim()) lines.push(`build: ${yamlScalar(d.build.trim())}`);
-    if (d.run.trim()) lines.push(`run: ${yamlScalar(d.run.trim())}`);
+    if (d.mode === "hill_climb" && d.run.trim()) {
+      lines.push(`run: ${yamlScalar(d.run.trim())}`);
+    }
     if (d.check.trim()) lines.push(`check: ${yamlScalar(d.check.trim())}`);
-    if (d.casesBlock.trim()) {
-      lines.push("cases:");
-      for (const l of d.casesBlock.split(/\r?\n/)) lines.push(l);
-    }
-    const metric = d.metric.trim() || "time_ms";
-    if (!omitCommandsForBootstrap) {
-      const maxBlocksPart =
-        d.mode === "hill_climb" && (d.maxBlocks === 6 || d.maxBlocks === 8)
-          ? `, maxBlocks: ${d.maxBlocks}`
-          : "";
-      lines.push(
-        `score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction}${maxBlocksPart} }`,
-      );
-    }
-    const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
-    if (secFlows.length > 0) {
-      lines.push("secondary_metrics:");
-      for (const f of secFlows) lines.push(`  - ${f}`);
-    }
-    const terFlows = d.tertiaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
-    if (terFlows.length > 0) {
-      lines.push("tertiary_metrics:");
-      for (const f of terFlows) lines.push(`  - ${f}`);
+    if (d.mode === "hill_climb") {
+      if (d.casesBlock.trim()) {
+        lines.push("cases:");
+        for (const l of d.casesBlock.split(/\r?\n/)) lines.push(l);
+      }
+      const metric = d.metric.trim() || "time_ms";
+      if (!omitCommandsForBootstrap) {
+        const maxBlocksPart =
+          d.maxBlocks === 6 || d.maxBlocks === 8 ? `, maxBlocks: ${d.maxBlocks}` : "";
+        lines.push(
+          `score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction}${maxBlocksPart} }`,
+        );
+      }
+      const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
+      if (secFlows.length > 0) {
+        lines.push("secondary_metrics:");
+        for (const f of secFlows) lines.push(`  - ${f}`);
+      }
+      const terFlows = d.tertiaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
+      if (terFlows.length > 0) {
+        lines.push("tertiary_metrics:");
+        for (const f of terFlows) lines.push(`  - ${f}`);
+      }
     }
     const guardFlows = d.guards.map(formatGuardFlow).filter(Boolean) as string[];
     if (guardFlows.length > 0) {
@@ -1002,14 +1170,11 @@ export function buildStructuredYaml(
       for (const f of guardFlows) lines.push(`  - ${f}`);
     }
     if (d.mode === "goal" && !omitCommandsForBootstrap) {
-      const op = d.direction === "min" ? "<=" : ">=";
-      const goalRun = d.run.trim() || "npm test";
-      const parsedVal = d.goalTarget.trim() !== "" ? Number(d.goalTarget.trim()) : Number.NaN;
-      const valPart = Number.isFinite(parsedVal) ? `, value: ${parsedVal}` : "";
-      lines.push("goals:");
-      lines.push(
-        `  - { id: target, run: ${yamlScalar(goalRun, true)}, metric: ${yamlScalar(metric, true)}, op: ${JSON.stringify(op)}${valPart} }`,
-      );
+      const goalFlows = d.goals.map(formatGoalFlow).filter(Boolean) as string[];
+      if (goalFlows.length > 0) {
+        lines.push("goals:");
+        for (const f of goalFlows) lines.push(`  - ${f}`);
+      }
     }
     const branch = d.gitBranch.trim();
     if (d.gitMode === "none") {
@@ -1044,6 +1209,15 @@ export function buildStructuredYaml(
     lines.push(`editable_paths: [${paths.map((p) => yamlScalar(p, true)).join(", ")}]`);
   }
 
+  if (
+    d.teacherIntervalMs !== undefined &&
+    Number.isInteger(d.teacherIntervalMs) &&
+    d.teacherIntervalMs >= 0 &&
+    d.teacherIntervalMs !== Api.DEFAULT_TEACHER_INTERVAL_MS
+  ) {
+    lines.push(`teacher_interval_ms: ${d.teacherIntervalMs}`);
+  }
+
   if (!isDefaultModel(models, ps, cat)) {
     const flow = (s: Api.ModelSpec) => {
       const k = s.providerKind || ps.find((p) => p.id === s.providerId)?.kind;
@@ -1056,7 +1230,9 @@ export function buildStructuredYaml(
         .filter(Boolean)
         .join(", ")} }`;
     };
-    const rEnts = Object.entries(models.roles ?? {}).filter(([, v]) => v?.modelId);
+    const rEnts = Object.entries(models.roles ?? {}).filter(
+      ([k, v]) => k !== "planner" && Boolean(v?.modelId),
+    );
     const adv = models.advisors;
     const hasAdv = Boolean(
       adv &&
@@ -1064,7 +1240,6 @@ export function buildStructuredYaml(
           adv.combiner?.modelId ||
           adv.combinerEnabled === false ||
           adv.auditor?.modelId ||
-          adv.strategist?.modelId ||
           adv.reviewer?.modelId),
     );
     if (!rEnts.length && !hasAdv && !models.fallback?.modelId && models.default?.modelId) {
@@ -1092,7 +1267,6 @@ export function buildStructuredYaml(
           }
         }
         if (adv.auditor?.modelId) lines.push(`    auditor: ${flow(adv.auditor)}`);
-        if (adv.strategist?.modelId) lines.push(`    strategist: ${flow(adv.strategist)}`);
         if (adv.reviewer?.modelId) lines.push(`    reviewer: ${flow(adv.reviewer)}`);
       }
     }

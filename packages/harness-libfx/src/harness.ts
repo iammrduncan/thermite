@@ -28,8 +28,35 @@ type O2 = {
   runId?: string;
   campaignId?: string;
   scratchDir?: string;
+  toolOutputStore?: G.ToolOutputBufferStore;
+  toolOutputMaxEntries?: number;
+  toolOutputMaxBytes?: number;
+  exposeReadToolOutput?: boolean;
+  defaultStallMs?: number;
 };
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
+
+export function safeSid(...parts: readonly (string | number)[]): string {
+  const joined = parts
+    .map((p) => String(p).trim())
+    .filter((p) => p.length > 0)
+    .join("-");
+  const cleaned = joined.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return (cleaned || "session").slice(0, 128);
+}
+
+export function laneSessionId(
+  runId: string,
+  laneId: string,
+  epoch: number | string,
+  generation?: number | string,
+): string {
+  const parts: Array<string | number> = [runId, laneId, `e${epoch}`];
+  if (generation !== undefined && String(generation).trim() !== "") {
+    parts.push(`g${generation}`);
+  }
+  return safeSid(...parts);
+}
 type Emit = (ev: P.HarnessEvent) => void;
 type Stop = Extract<P.HarnessEvent, { type: "turn_end" }>["stopReason"];
 type Purpose = P.ModelCallTelemetry["purpose"];
@@ -206,9 +233,12 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     [st.scanned, st.counted, st.lastTransportError] = [null, false, null];
     if (g) g.refused = null;
     let tr = route;
-    const ms = g?.limits.stallMs;
+    const ms =
+      g?.limits.stallMs !== undefined
+        ? g.limits.stallMs
+        : (opts.defaultStallMs ?? G.DEFAULT_STALL_MS);
     const onStall = (m: number) => g?.trigger("error", `Stream stalled after ${m}ms`);
-    if (ms && ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
+    if (ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
     if (opts.onLlmExchange) {
       tr = createLlmCaptureFetch(tr, {
         onExchange: opts.onLlmExchange,
@@ -258,12 +288,25 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     st.lastTransportError = null;
     return res;
   };
-  const tools: Fx.FxHostTool[] = spec.tools.map((t) => {
+  const ownsBufferStore = !opts.toolOutputStore;
+  const bufferStore =
+    opts.toolOutputStore ??
+    G.createToolOutputBufferStore({
+      ...(opts.toolOutputMaxEntries !== undefined ? { maxEntries: opts.toolOutputMaxEntries } : {}),
+      ...(opts.toolOutputMaxBytes !== undefined ? { maxTotalBytes: opts.toolOutputMaxBytes } : {}),
+    });
+  const specTools: readonly P.HarnessTool[] =
+    opts.exposeReadToolOutput !== false &&
+    spec.tools.length > 0 &&
+    !spec.tools.some((t) => t.name === "read_tool_output")
+      ? [...spec.tools, G.createReadToolOutputTool(bufferStore)]
+      : spec.tools;
+  const tools: Fx.FxHostTool[] = specTools.map((t) => {
     const base = { name: t.name, description: t.description, inputSchema: t.inputSchema };
     const w = t.writes !== undefined ? { writes: t.writes } : {};
     const execute = async (input: unknown, ctx: Fx.FxToolContext) => {
       const out = await t.execute(input, { signal: ctx.signal, callId: ctx.executionId });
-      return G.capToolOutput(out, { callId: ctx.executionId, scratchDir: opts.scratchDir });
+      return G.capToolOutput(out, { callId: ctx.executionId, bufferStore });
     };
     return { ...base, idempotent: t.idempotent, ...w, execute };
   });
@@ -357,6 +400,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
           let hasProgress = false;
           let consecutiveStreamRetries = 0;
           let firstAttempt = true;
+          let pendingFollowUpPrompt: string | null = null;
           st.onModelStepSuccess = () => {
             hasProgress = true;
             consecutiveStreamRetries = 0;
@@ -367,17 +411,26 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
               for (;;) {
                 try {
                   let t: Fx.FxEngineTurn | null = null;
+                  let resumedOpenTurn = false;
                   if (firstAttempt && turnOpts?.resume) {
                     t = engine.resume({ signal: g.signal });
-                    if (t) hasProgress = true;
-                    else if (!input) {
+                    if (t) {
+                      hasProgress = true;
+                      resumedOpenTurn = true;
+                      if (initialPrompt.trim().length > 0) {
+                        pendingFollowUpPrompt = initialPrompt;
+                      }
+                    } else if (!input) {
                       emit({ type: "turn_end", stopReason: "end_turn" });
                       return;
                     }
                   }
                   if (!t) {
                     let prompt: string;
-                    if (firstAttempt) {
+                    if (pendingFollowUpPrompt !== null) {
+                      prompt = pendingFollowUpPrompt;
+                      pendingFollowUpPrompt = null;
+                    } else if (firstAttempt) {
                       prompt = initialPrompt;
                     } else {
                       pendingRetrySteers.push(...queued.splice(0).map((s) => s.text));
@@ -399,6 +452,19 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                   const r = (await t.result).stopReason;
                   const err = g.refused ?? (r === "refused" ? "Provider refused request" : null);
                   const stop: Stop = err ? "error" : (STOP_MAP[r] ?? "cancelled");
+                  if (
+                    resumedOpenTurn &&
+                    pendingFollowUpPrompt !== null &&
+                    !g.triggered &&
+                    !err &&
+                    stop === "end_turn" &&
+                    !g.signal.aborted &&
+                    open
+                  ) {
+                    hasProgress = false;
+                    consecutiveStreamRetries = 0;
+                    continue;
+                  }
                   const fb = err ? { stopReason: stop, error: err } : { stopReason: stop };
                   emit({ type: "turn_end", ...(g.triggered ?? fb) });
                   return;
@@ -500,7 +566,13 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
       else st.turn?.cancel();
       if (!st.turn || reason !== "handoff") st.guard?.cancel();
     },
-    close: () => engine.close(),
+    close: async () => {
+      try {
+        await engine.close();
+      } finally {
+        if (ownsBufferStore) bufferStore.clear();
+      }
+    },
   } satisfies P.HarnessSession;
 }
 

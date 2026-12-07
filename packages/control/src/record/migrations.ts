@@ -134,6 +134,16 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE INDEX IF NOT EXISTS idx_thermite_events_at ON thermite_events (at DESC, seq DESC)",
     "CREATE INDEX IF NOT EXISTS idx_thermite_audit_at ON thermite_audit (at DESC, id DESC)",
   ]),
+  mig("013_kb_hierarchy", "kb_collections", [
+    "ALTER TABLE kb_collections ADD COLUMN IF NOT EXISTS auto_grant_new_campaigns BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kb_items ADD COLUMN IF NOT EXISTS path TEXT NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS idx_kb_items_col_path_prefix ON kb_items (collection_id, path text_pattern_ops)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS kb_items_col_path_uniq ON kb_items (collection_id, path) WHERE path <> ''",
+    "ALTER TABLE kb_versions ADD COLUMN IF NOT EXISTS path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE kb_blobs ADD COLUMN IF NOT EXISTS filename TEXT",
+    "ALTER TABLE kb_blobs ADD COLUMN IF NOT EXISTS raw_sha256 TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_kb_blobs_raw_sha256 ON kb_blobs (raw_sha256) WHERE raw_sha256 IS NOT NULL",
+  ]),
 ];
 
 export async function migrateControlDb(sql: PluginSql): Promise<void> {

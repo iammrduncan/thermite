@@ -7,13 +7,23 @@ import { CERTAINTY_RANK, DEFAULT_BREAKER_CONFIG } from "./types.ts";
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
 type JobDispEv = Extract<PersistedDomainEvent, { readonly type: "job.dispatched" }>;
 type JobFinEv = Extract<DomainEvent, { readonly type: "job.finished" }>;
-type PlanEv = Extract<DomainEvent, { readonly type: "planner.epoch_completed" }>;
 type ResEv = Extract<DomainEvent, { readonly type: "research.round_recorded" }>;
 type AdvEv = Extract<DomainEvent, { readonly type: "advisor.completed" }>;
 export type SyntheticNeed = Readonly<{ seq: number; need: S.NeedState; event: NeedEv }>;
 export type SyntheticJob = Readonly<{ seq: number; job: S.JobState; event: JobDispEv }>;
-export type BreakerCtx = Readonly<{ state: S.ControlState; now: number; nextSeq: () => number }>;
-export type BreakerOut = { run: S.RunState; effects: Effect[]; syntheticNeeds: SyntheticNeed[] };
+export type SyntheticEvent = Readonly<{ seq: number; runId: string; event: PersistedDomainEvent }>;
+export type BreakerCtx = Readonly<{
+  state: S.ControlState;
+  now: number;
+  nextSeq: () => number;
+  replayingPersisted?: boolean;
+}>;
+export type BreakerOut = {
+  run: S.RunState;
+  effects: Effect[];
+  syntheticNeeds: SyntheticNeed[];
+  syntheticEvents?: SyntheticEvent[];
+};
 type NeedIn = { runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type AdvReq = { role: T.AdvisorRole; reason: string; now: number; tid?: string };
 type JobIn = { run: S.RunState; m: S.MachineState; job: S.JobState; ev: JobFinEv };
@@ -53,14 +63,62 @@ export function pushAdvisor(r: S.RunState, req: AdvReq, out: Effect[]): S.RunSta
   return { ...r, advisorLastAt };
 }
 
+export function pushTeacherTrigger(
+  ctx: BreakerCtx,
+  r: S.RunState,
+  req: Readonly<{ reason: string; targetId?: string; ignoreCooldown?: boolean }>,
+  outEffects: Effect[],
+  outSynEvents: SyntheticEvent[],
+): S.RunState {
+  if (ctx.replayingPersisted || r.advisorsPaused || r.status !== "running") return r;
+  if (r.teacherRun !== undefined && ctx.now < r.teacherRun.leaseUntil) return r;
+  const cfg = S.resolveBreakerConfig(r.config);
+  const last = r.advisorLastAt.teacher;
+  if (!req.ignoreCooldown && last !== undefined && ctx.now - last < cfg.advisorCooldownMs) {
+    return r;
+  }
+  const seq = ctx.nextSeq();
+  const token = `teacher:${r.runId}:${seq}`;
+  const leaseUntil = ctx.now + cfg.teacherLeaseMs;
+  const teacherRun: T.TeacherRunLease = {
+    token,
+    startedAt: ctx.now,
+    leaseUntil,
+    reason: req.reason,
+  };
+  const advisorLastAt = { ...r.advisorLastAt, teacher: ctx.now };
+  outSynEvents.push({
+    seq,
+    runId: r.runId,
+    event: {
+      type: "teacher.triggered",
+      runId: r.runId,
+      token,
+      leaseUntil,
+      reason: req.reason,
+      ...(req.targetId !== undefined ? { targetId: req.targetId } : {}),
+    },
+  });
+  outEffects.push({
+    kind: "trigger_advisor",
+    runId: r.runId,
+    role: "teacher",
+    ...(req.targetId !== undefined ? { targetId: req.targetId } : {}),
+    reason: req.reason,
+    deadlineAt: leaseUntil,
+  });
+  return { ...r, teacherRun, teacherLastStartedAt: ctx.now, advisorLastAt };
+}
+
 export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
-  const { state, now } = ctx;
+  const { state } = ctx;
   let { run, m } = i;
   const { job, ev } = i;
   const cfg = S.resolveBreakerConfig(run.config);
   const { runId } = run;
   const needs: SyntheticNeed[] = [];
   const effects: Effect[] = [];
+  const syntheticEvents: SyntheticEvent[] = [];
   const lid = job.laneId ?? (job.attemptId ? state.attempts[job.attemptId]?.laneId : undefined);
   const putL = (l: S.LaneState) => {
     run = { ...run, lanes: S.put(run.lanes, l.laneId, l) };
@@ -83,13 +141,15 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
       degraded: m.degraded || deg,
       ...(degradedReason !== undefined ? { degradedReason } : {}),
     };
-    if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
+    if (S.isTerminalRun(run))
+      return { run, machine: m, syntheticNeeds: needs, syntheticEvents, effects };
     const rs = run.infraCrashStreak + 1;
     run = { ...run, infraCrashStreak: rs };
     if (rs >= cfg.infraCrashLimit) {
       if (lid)
         putL({ ...S.ensureLane(run, lid), status: "paused", pauseReason: "infra_crash_loop" });
-      run = { ...run, status: "paused", advisorsPaused: true };
+      const { teacherRun: _dropTeacher, ...runWithoutTeacher } = run;
+      run = { ...runWithoutTeacher, status: "paused", advisorsPaused: true };
       const host = deg ? ` (machine ${m.machineId} degraded)` : "";
       const summary = `Paused after ${rs} infra crashes${host}${errSuffix}`;
       const scope = lid ? { laneId: lid } : {};
@@ -97,10 +157,12 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
     }
   } else {
     if (m.infraCrashStreak) m = { ...m, infraCrashStreak: 0 };
-    if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
+    if (S.isTerminalRun(run))
+      return { run, machine: m, syntheticNeeds: needs, syntheticEvents, effects };
     if (run.infraCrashStreak) run = { ...run, infraCrashStreak: 0 };
   }
-  if (lid && job.kind !== "worker_preview" && (ev.outcome === "invalid" || ev.outcome === "ok")) {
+  const isPreview = job.kind === "worker_preview" || job.executionRole === "worker_preview";
+  if (lid && !isPreview && (ev.outcome === "invalid" || ev.outcome === "ok")) {
     const existed = run.lanes[lid] !== undefined;
     const lane = S.ensureLane(run, lid);
     if (ev.outcome === "ok") {
@@ -119,12 +181,18 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
         if (trip) {
           const summary = `Lane ${lid} paused: ${n} identical builds (${h})`;
           addNeed(ctx, needs, { runId, kind: "build_loop", scope: { laneId: lid }, summary });
-          run = pushAdvisor(run, { role: "teacher", reason: "build_loop", now, tid: lid }, effects);
+          run = pushTeacherTrigger(
+            ctx,
+            run,
+            { reason: "build_loop", targetId: lid },
+            effects,
+            syntheticEvents,
+          );
         }
       }
     }
   }
-  return { run, machine: m, syntheticNeeds: needs, effects };
+  return { run, machine: m, syntheticNeeds: needs, syntheticEvents, effects };
 }
 
 export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
@@ -178,55 +246,6 @@ export function applyJudgedVerdict(a: S.AttemptState, r: T.JudgedVerdictRecord, 
   const verdicts = [...a.verdicts, r];
   const rejudges = rej ? [...a.rejudges, r] : a.rejudges;
   return { ...a, status, verdict, judgePlugin, judgeVersion, verdicts, rejudges };
-}
-
-export function evaluatePlannerEpoch(ctx: BreakerCtx, r0: S.RunState, ev: PlanEv): BreakerOut {
-  const cfg = S.resolveBreakerConfig(r0.config);
-  let run = r0;
-  const needs: SyntheticNeed[] = [];
-  const effects: Effect[] = [];
-  const { runId } = run;
-  const { epoch, valid, assignments, error } = ev;
-  if (valid) {
-    const p = { ...run.planner, lastEpoch: epoch, invalidEpochStreak: 0, lastError: undefined };
-    run = { ...run, planner: p };
-    if (run.status === "running" && !p.paused && assignments) {
-      let lanes = run.lanes;
-      for (const t of assignments) {
-        const lane = S.ensureLane(run, t.laneId);
-        if (!lanes[t.laneId]) lanes = S.put(lanes, t.laneId, lane);
-        if (lane.status !== "active") continue;
-        const { harness: h, ...rest } = t;
-        const model = S.resolveRunModelSpec(run.config, "worker", t.laneId, p.usedFallback).modelId;
-        const c1 = { ...rest, runId, epoch, mode: run.mode, model };
-        const promptCtx: T.TurnContext = { ...c1, championAttemptId: run.championAttemptId };
-        const directives = S.selectActiveDirectives(run, t.laneId, ctx.now);
-        const turn = { kind: "invoke_harness_turn" as const, runId, laneId: t.laneId };
-        effects.push({ ...turn, harness: h ?? cfg.harness, promptCtx, directives });
-      }
-      if (lanes !== run.lanes) run = { ...run, lanes };
-    }
-    return { run, syntheticNeeds: needs, effects };
-  }
-  const streak = run.planner.invalidEpochStreak + 1;
-  const fb = run.config.models?.fallback?.modelId ?? run.config.plannerFallbackModel;
-  const canFb = Boolean(fb) && !run.planner.usedFallback && run.planner.activeModel !== fb;
-  const trip = streak >= cfg.plannerInvalidEpochLimit;
-  const base = { ...run.planner, lastEpoch: epoch, lastError: error };
-  if (trip && canFb && fb) {
-    const planner = { ...base, invalidEpochStreak: 0, activeModel: fb, usedFallback: true };
-    run = { ...run, planner };
-    const delta = { type: "planner.fallback_activated", epoch, activeModel: fb, error };
-    effects.push(runLive(run, "planner", delta));
-  } else if (trip) {
-    run = { ...run, planner: { ...base, invalidEpochStreak: streak, paused: true } };
-    const m = run.planner.activeModel ? ` on ${run.planner.activeModel}` : "";
-    const summary = `Planning paused after ${streak} invalid epochs${m}${error ? `: ${error}` : ""}`;
-    addNeed(ctx, needs, { runId, kind: "planner_failed", scope: {}, summary });
-  } else {
-    run = { ...run, planner: { ...base, invalidEpochStreak: streak } };
-  }
-  return { run, syntheticNeeds: needs, effects };
 }
 
 export function detectResearchOscillation(hist: readonly T.ResearchRoundEntry[], win: number) {

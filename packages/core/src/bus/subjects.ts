@@ -1,10 +1,14 @@
 import type { DomainEvent } from "../machine/events.ts";
+import type { ExecutionRole } from "../machine/types.ts";
+
+export type { ExecutionRole };
 
 export const SUBJECT_PREFIX = "t" as const;
 export const THERMITE_HEADERS = {
   attempt: "Thermite-Attempt",
   job: "Thermite-Job",
   need: "Thermite-Need",
+  idea: "Thermite-Idea",
 } as const;
 
 export type ThermiteHeaderName = (typeof THERMITE_HEADERS)[keyof typeof THERMITE_HEADERS];
@@ -71,6 +75,7 @@ export function eventHeaders(event: DomainEvent): Record<string, string> {
   if ("jobId" in event && event.jobId) headers[THERMITE_HEADERS.job] = event.jobId;
   if ("attemptId" in event && event.attemptId) headers[THERMITE_HEADERS.attempt] = event.attemptId;
   if ("needId" in event) headers[THERMITE_HEADERS.need] = event.needId;
+  if ("ideaId" in event && event.ideaId) headers[THERMITE_HEADERS.idea] = event.ideaId;
   if (event.type === "need.opened" && event.scope.attemptId) {
     headers[THERMITE_HEADERS.attempt] = event.scope.attemptId;
   }

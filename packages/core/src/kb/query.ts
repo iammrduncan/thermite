@@ -11,7 +11,7 @@ const STOP = new Set(
   ),
 );
 const LEX = /[\p{L}\p{Nd}]+/gu;
-const FLT = /^(kind|outcome|slot):(.+)$/i;
+const FLT = /^(kind|outcome|slot|path|scope|collection):(.+)$/i;
 const NUM = /^\d+(?:\.\d+)?(?:e-\d+)?$/i;
 const escLike = (s: string) =>
   `%${s.replaceAll("\0", "").replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
@@ -29,7 +29,14 @@ const isCode = (t: string) =>
 export function parseKbQuery(rawInput: string): KbCompiledQuery {
   const raw = rawInput.replaceAll("\0", "");
   const [terms, phrases, excluded]: [string[], string[], string[]] = [[], [], []];
-  const flt: Record<string, string[]> = { kind: [], outcome: [], slot: [] };
+  const flt: Record<string, string[]> = {
+    kind: [],
+    outcome: [],
+    slot: [],
+    path: [],
+    scope: [],
+    collection: [],
+  };
   for (let i = 0; i < raw.length; ) {
     while (i < raw.length && /\s/.test(raw[i] ?? "")) i++;
     if (i >= raw.length) break;
@@ -56,8 +63,10 @@ export function parseKbQuery(rawInput: string): KbCompiledQuery {
     const tok = raw.slice(s, i);
     const fm = FLT.exec(tok);
     if (fm) {
-      const dst = flt[(fm[1] ?? "").toLowerCase()];
-      if (dst) put(dst, (fm[2] ?? "").replace(/^"|"$/g, "").trim());
+      const key = (fm[1] ?? "").toLowerCase();
+      const dst = flt[key];
+      const val = (fm[2] ?? "").replace(/^"|"$/g, "").trim();
+      if (dst) put(dst, key === "scope" ? val.toLowerCase() : val);
     } else if (/^-[A-Za-z0-9]/.test(tok) && !tok.includes("=")) {
       const v = tok.slice(1).trim();
       if (v) excluded.push(v);
@@ -67,6 +76,9 @@ export function parseKbQuery(rawInput: string): KbCompiledQuery {
     ...(flt.kind?.length ? { kinds: flt.kind } : {}),
     ...(flt.outcome?.length ? { outcomes: flt.outcome } : {}),
     ...(flt.slot?.length ? { slots: flt.slot } : {}),
+    ...(flt.path?.length ? { pathPrefixes: flt.path } : {}),
+    ...(flt.scope?.length ? { scopes: flt.scope } : {}),
+    ...(flt.collection?.length ? { collections: flt.collection } : {}),
   };
   return { raw, terms, phrases, excluded, filters };
 }

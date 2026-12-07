@@ -23,13 +23,16 @@ import {
   CommandsAndScoreFields,
   EditablePathsField,
   GitSyncFields,
+  GoalListEditor,
   GuardMetricListEditor,
   MetricSpecListEditor,
+  ReadableCollectionsPicker,
   RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
   buildStructuredYaml,
   EMPTY_KNOWLEDGE,
+  filterCampaignReadableCollections,
   hasAnyModelConfig,
   INITIAL_DRAFT,
   isDefaultModel,
@@ -502,12 +505,20 @@ export function CampaignsView({
   const needsWall = modeReqs.wallPolicy !== "none";
   const supportsRuntime = modeReqs.supportsRuntimeConfig;
 
-  const [providers, catalog, kbCollections, gitCredentials] = [
+  const [providers, catalog, allKbCollections, gitCredentials] = [
     compute.data?.providers ?? [],
     compute.data?.catalog,
     compute.data?.collections ?? [],
     compute.data?.gitCredentials ?? [],
   ];
+  const kbCollections = useMemo(
+    () => filterCampaignReadableCollections(allKbCollections),
+    [allKbCollections],
+  );
+  const privateCollectionIds = useMemo(
+    () => new Set(allKbCollections.filter((c) => c.kind === "private").map((c) => c.collectionId)),
+    [allKbCollections],
+  );
 
   const effectiveRepoUrl = useMemo(
     () => draft.repoUrl.trim() || (rawYamlMode ? extractRepoUrlFromYaml(rawYaml) : ""),
@@ -675,12 +686,13 @@ export function CampaignsView({
 
   const runKbSearch = () => {
     setKbSearching(true);
+    const nonPrivateIds = knowledge.readableCollectionIds.filter(
+      (cid) => !privateCollectionIds.has(cid),
+    );
     void client
       .call("kb.search", {
         query: kbQuery.trim(),
-        ...(knowledge.readableCollectionIds.length > 0
-          ? { collectionIds: knowledge.readableCollectionIds }
-          : {}),
+        ...(nonPrivateIds.length > 0 ? { collectionIds: nonPrivateIds } : {}),
         limit: 20,
       })
       .then(
@@ -714,7 +726,9 @@ export function CampaignsView({
       const name = draft.name.trim();
       const repo = effectiveRepoUrl;
       const pinnedCredId = resolvePinnedGitCredentialId(gitAuthChoice);
-      const readableIds = knowledge.readableCollectionIds;
+      const readableIds = knowledge.readableCollectionIds.filter(
+        (cid) => !privateCollectionIds.has(cid),
+      );
       const cmp = await client.call("campaigns.create", {
         name,
         yaml: activeYaml,
@@ -951,26 +965,37 @@ export function CampaignsView({
                   )}
 
                   {needsWall ? (
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={`${id}-objective`}
-                        className="text-xs font-semibold text-foreground"
-                      >
-                        Objective
-                      </label>
-                      <M.TextArea
-                        id={`${id}-objective`}
-                        rows={4}
-                        placeholder={
-                          draft.mode === "goal"
-                            ? "Describe the target outcomes and acceptance criteria in plain English (e.g. add FP16 support so the full test suite passes and inference reaches >= 120 tok/s). If Measure / run and Goal threshold are left blank, Teacher will inspect the repository and propose verifiable goals for your approval."
-                            : "Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). If Measure / run is left blank, Teacher will inspect the repository and propose the build, benchmark, and check commands for your approval."
-                        }
-                        value={draft.objective}
-                        onChange={(e) => patchDraft({ objective: e.target.value })}
-                        className="max-w-none text-base sm:text-sm"
-                      />
-                    </div>
+                    <>
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor={`${id}-objective`}
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Objective
+                        </label>
+                        <M.TextArea
+                          id={`${id}-objective`}
+                          rows={4}
+                          placeholder={
+                            draft.mode === "goal"
+                              ? "Describe the target outcomes and acceptance criteria in plain English (e.g. add FP16 support so the full test suite passes and inference reaches >= 120 tok/s). Leave Goals empty for Teacher bootstrap to inspect the repository and propose verifiable goals, or define goals directly below."
+                              : "Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). If Measure / run is left blank, Teacher will inspect the repository and propose the build, benchmark, and check commands for your approval."
+                          }
+                          value={draft.objective}
+                          onChange={(e) => patchDraft({ objective: e.target.value })}
+                          className="max-w-none text-base sm:text-sm"
+                        />
+                      </div>
+
+                      {draft.mode === "goal" && (
+                        <GoalListEditor
+                          idPrefix={`${id}-goal`}
+                          items={draft.goals}
+                          disabled={busy !== null}
+                          onChange={(goals) => patchDraft({ goals })}
+                        />
+                      )}
+                    </>
                   ) : (
                     <>
                       <div className="flex flex-col gap-1.5">
@@ -1101,6 +1126,8 @@ export function CampaignsView({
                 catalog={catalog}
                 value={modelConfig}
                 onChange={onModelChange}
+                teacherIntervalMs={draft.teacherIntervalMs}
+                onTeacherIntervalMsChange={(teacherIntervalMs) => patchDraft({ teacherIntervalMs })}
                 disabled={busy !== null}
                 statusLabel={
                   providers.some((p) => p.enabled)
@@ -1160,47 +1187,16 @@ export function CampaignsView({
                     </span>
                     <p className="text-xs text-quiet">
                       Every campaign gets its own Knowledge Base collection automatically. Select
-                      additional collections agents can search during this run.
+                      additional campaign or shared collections agents can search during this run
+                      (private vaults are excluded).
                     </p>
-                    {kbCollections.length === 0 ? (
-                      <p className="text-xs text-quiet">
-                        No existing collections yet — a campaign collection will be created on
-                        launch.
-                      </p>
-                    ) : (
-                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                        {kbCollections.map((col) => {
-                          const checked = knowledge.readableCollectionIds.includes(
-                            col.collectionId,
-                          );
-                          const cbId = `${id}-kb-col-${col.collectionId}`;
-                          return (
-                            <div
-                              key={col.collectionId}
-                              className="flex items-center gap-2 rounded-md border bg-background px-2.5 py-2 text-xs hover:bg-muted/50"
-                            >
-                              <P.Checkbox
-                                id={cbId}
-                                checked={checked}
-                                disabled={busy !== null}
-                                onCheckedChange={() => toggleReadableCollection(col.collectionId)}
-                              />
-                              <label
-                                htmlFor={cbId}
-                                className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 select-none"
-                              >
-                                <span className="truncate font-medium text-foreground">
-                                  {col.name}
-                                </span>
-                                <span className="shrink-0 font-mono text-[11px] text-quiet tabular-nums">
-                                  {col.itemCount ?? 0} {col.itemCount === 1 ? "item" : "items"}
-                                </span>
-                              </label>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
+                    <ReadableCollectionsPicker
+                      idPrefix={id}
+                      collections={kbCollections}
+                      selectedIds={knowledge.readableCollectionIds}
+                      disabled={busy !== null}
+                      onToggle={toggleReadableCollection}
+                    />
                   </div>
 
                   <div className="flex flex-col gap-2 border-t pt-3">
@@ -1366,13 +1362,18 @@ export function CampaignsView({
                 <details data-testid="fold-advanced" className="group border-y border-border">
                   <summary className="flex min-h-13 cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-semibold text-foreground outline-none select-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
                     <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                      <span>Advanced (build, metrics, runtime &amp; guards)</span>
+                      <span>
+                        {draft.mode === "goal"
+                          ? "Advanced (build, runtime, guards & Teacher)"
+                          : "Advanced (build, metrics, runtime, guards & Teacher)"}
+                      </span>
                       {supportsRuntime && (
                         <span
                           data-testid="advanced-runtime-summary"
                           className="font-mono text-[11.5px] font-normal text-quiet"
                         >
-                          {summarizeRuntimeDraft(draft.runtime)}
+                          {summarizeRuntimeDraft(draft.runtime)} · Teacher{" "}
+                          {MP.formatTeacherInterval(draft.teacherIntervalMs)}
                         </span>
                       )}
                     </span>
@@ -1412,49 +1413,63 @@ export function CampaignsView({
                       metric={draft.metric}
                       direction={draft.direction}
                       maxBlocks={draft.maxBlocks}
+                      showRun={draft.mode === "hill_climb"}
+                      showMetric={draft.mode === "hill_climb"}
                       disabled={busy !== null}
                       onChange={patchDraft}
                     />
-                    {draft.mode === "goal" && (
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-goal-target`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Goal threshold (optional)
-                        </label>
-                        <M.TextInput
-                          id={`${id}-goal-target`}
-                          inputMode="decimal"
-                          placeholder={draft.direction === "min" ? "e.g. 12.5" : "e.g. 1500"}
-                          value={draft.goalTarget}
-                          onChange={(e) => patchDraft({ goalTarget: e.target.value })}
-                          className="max-w-[240px] font-mono text-base sm:text-xs"
-                        />
-                      </div>
-                    )}
                     <P.Separator />
-                    <MetricSpecListEditor
-                      title="Secondary metrics"
-                      hint="Tracked alongside primary metric"
-                      items={draft.secondaryMetrics}
-                      onChange={(secondaryMetrics) => patchDraft({ secondaryMetrics })}
-                      disabled={busy !== null}
-                      addLabel="Add secondary"
-                    />
-                    <MetricSpecListEditor
-                      title="Tertiary metrics"
-                      hint="Additional diagnostic metrics"
-                      items={draft.tertiaryMetrics}
-                      onChange={(tertiaryMetrics) => patchDraft({ tertiaryMetrics })}
-                      disabled={busy !== null}
-                      addLabel="Add tertiary"
-                    />
+                    {draft.mode === "hill_climb" && (
+                      <>
+                        <MetricSpecListEditor
+                          title="Secondary metrics"
+                          hint="Tiebreakers tracked alongside primary metric"
+                          items={draft.secondaryMetrics}
+                          onChange={(secondaryMetrics) => patchDraft({ secondaryMetrics })}
+                          disabled={busy !== null}
+                          addLabel="Add secondary"
+                        />
+                        <MetricSpecListEditor
+                          title="Informational metrics"
+                          hint="Additional diagnostic metrics"
+                          items={draft.tertiaryMetrics}
+                          onChange={(tertiaryMetrics) => patchDraft({ tertiaryMetrics })}
+                          disabled={busy !== null}
+                          addLabel="Add informational"
+                        />
+                      </>
+                    )}
                     <GuardMetricListEditor
                       items={draft.guards}
                       onChange={(guards) => patchDraft({ guards })}
                       disabled={busy !== null}
                     />
+                    <P.Separator />
+                    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`${id}-adv-teacher-interval`}
+                          className="block text-xs font-semibold text-foreground"
+                        >
+                          Periodic Teacher cadence{" "}
+                          <span className="font-mono text-[11px] font-normal text-quiet">
+                            (teacherIntervalMs)
+                          </span>
+                        </label>
+                        <p className="text-xs text-quiet">
+                          Non-overlapping periodic mentoring across bootstrap, rescue, and active
+                          runs.
+                        </p>
+                      </div>
+                      <MP.TeacherCadenceSelect
+                        id={`${id}-adv-teacher-interval`}
+                        testId="advanced-teacher-interval"
+                        value={draft.teacherIntervalMs}
+                        onChange={(teacherIntervalMs) => patchDraft({ teacherIntervalMs })}
+                        disabled={busy !== null}
+                        className="w-full shrink-0 sm:w-[210px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                      />
+                    </div>
                     <P.Separator />
                     <GitSyncFields
                       idPrefix={id}
@@ -1491,6 +1506,31 @@ export function CampaignsView({
                         <span className="font-mono">supportsRuntimeConfig: false</span>).
                       </span>
                     </M.Callout>
+                    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`${id}-res-teacher-interval`}
+                          className="block text-xs font-semibold text-foreground"
+                        >
+                          Periodic Teacher cadence{" "}
+                          <span className="font-mono text-[11px] font-normal text-quiet">
+                            (teacherIntervalMs)
+                          </span>
+                        </label>
+                        <p className="text-xs text-quiet">
+                          Non-overlapping periodic mentoring, KB distillation, and idea queue
+                          curation.
+                        </p>
+                      </div>
+                      <MP.TeacherCadenceSelect
+                        id={`${id}-res-teacher-interval`}
+                        testId="research-teacher-interval"
+                        value={draft.teacherIntervalMs}
+                        onChange={(teacherIntervalMs) => patchDraft({ teacherIntervalMs })}
+                        disabled={busy !== null}
+                        className="w-full shrink-0 sm:w-[210px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                      />
+                    </div>
                     <EditablePathsField
                       id={`${id}-editable`}
                       label="Editable paths (optional)"

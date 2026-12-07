@@ -67,6 +67,11 @@ export type AdvisorRunResult = R<{
   preservedDirectives?: readonly M.ScopedDirective[];
 }>;
 
+export type AdvisorWorkspaceToolsHandle = R<{
+  tools: readonly P.HarnessTool[];
+  cleanup: () => Promise<void>;
+}>;
+
 export type AdvisorRunnerDeps = R<{
   harness: P.HarnessPlugin;
   resolveModel: ModelConfigResolver;
@@ -78,6 +83,19 @@ export type AdvisorRunnerDeps = R<{
   kbBriefForRole?: EngineKbBriefFn;
   onRecordAdvisor?: (input: RecordAdvisorHookInput) => Promise<void> | void;
   steering?: RunSteeringRegistry;
+  buildWorkspaceTools?: (
+    run: M.RunState,
+    targetAttempt: M.AttemptState | undefined,
+    signal?: AbortSignal,
+  ) => Promise<AdvisorWorkspaceToolsHandle | null>;
+  buildIdeaTools?: (
+    run: M.RunState,
+    role: M.AdvisorRole,
+    targetAttemptId?: string,
+  ) => readonly P.HarnessTool[];
+  getCumulativeDiff?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
+  getAttemptStepDiagnostics?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
+  getHiddenEvidence?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
 }>;
 
 export type AdvisorRunner = R<{
@@ -342,15 +360,27 @@ function buildRunSummaryContext(
   run: M.RunState,
   state: M.ControlState,
   nowMs: number,
+  extra?: R<{
+    cumulativeDiff?: string | null;
+    stepDiagnostics?: string | null;
+    hiddenEvidence?: string | null;
+  }>,
 ): string {
   const attempts = Object.values(state.attempts)
     .filter((a) => a.runId === run.runId)
     .slice(-10);
   const target = ef.targetId ? state.attempts[ef.targetId] : undefined;
+  const includeHidden = ef.role === "auditor";
   const lines = [
-    `Run: ${run.runId} (campaign=${run.campaignId}, mode=${run.mode}, status=${run.status})`,
+    `Run: ${run.runId} (campaign=${run.campaignId}, mode=${run.mode}, status=${run.status}, epoch=${run.judgeEpoch ?? 1})`,
     `Trigger reason: ${ef.reason}`,
     ...(run.championAttemptId ? [`Current champion: ${run.championAttemptId}`] : []),
+    ...(run.mode === "goal" && run.frontierAttemptId
+      ? [
+          `Goal frontier: ${run.frontierAttemptId} (stage=${run.frontierStage ?? "unknown"}, met=[${(run.frontierMetMask ?? []).join(", ")}], gen=${run.frontierGeneration ?? 0})`,
+        ]
+      : []),
+    ...(run.epochBaseCommitRef ? [`Epoch base commit: ${run.epochBaseCommitRef}`] : []),
   ];
   if (target) {
     lines.push(
@@ -361,18 +391,77 @@ function buildRunSummaryContext(
       lines.push(
         `Target verdict: ${target.verdict.outcome} (delta=${target.verdict.metricDelta ?? 0}, ${target.verdict.summary ?? ""})`,
       );
+      const rawDetails = isObj(target.verdict.details) ? target.verdict.details : undefined;
+      const rawGoalChecks = Array.isArray(rawDetails?.goalChecks) ? rawDetails.goalChecks : [];
+      const visibleChecks = rawGoalChecks.filter(
+        (c) => isObj(c) && (includeHidden || c.hidden !== true),
+      );
+      if (visibleChecks.length > 0) {
+        lines.push("Target goal checks:");
+        for (const c of visibleChecks.slice(0, 30)) {
+          if (!isObj(c)) continue;
+          const gid = str(c.goalId) || "goal";
+          const passed = c.passed === true ? "PASS" : "FAIL";
+          const statusNote = c.carriedForward === true ? " (carried_forward)" : "";
+          const det = str(c.detail) ? ` — ${str(c.detail).slice(0, 180)}` : "";
+          lines.push(`- ${gid}: ${passed}${statusNote}${det}`);
+        }
+      }
     }
   }
+  if (extra?.stepDiagnostics?.trim()) {
+    lines.push("", "Target step diagnostics:", extra.stepDiagnostics.trim().slice(0, 8_000));
+  }
+  if (extra?.cumulativeDiff?.trim()) {
+    lines.push(
+      "",
+      `Cumulative diff (${run.epochBaseCommitRef ?? "epoch_base"}..${target?.commitRef ?? "candidate"}):`,
+      "```diff",
+      extra.cumulativeDiff.trim().slice(0, 24_000),
+      "```",
+    );
+  }
+  if (includeHidden && extra?.hiddenEvidence?.trim()) {
+    lines.push(
+      "",
+      "Hidden Judge evidence (AUDITOR-ONLY — NEVER leak to worker-readable KB or directives):",
+      extra.hiddenEvidence.trim().slice(0, 8_000),
+    );
+  }
   if (attempts.length) {
-    lines.push("Recent attempts:");
+    lines.push("", "Recent attempts:");
     for (const a of attempts) {
       const vo = a.verdict ? `${a.verdict.outcome} (${a.verdict.metricDelta ?? 0})` : a.status;
       lines.push(`- ${a.attemptId} [${a.laneId}]: ${vo} — ${a.summary.slice(0, 160)}`);
     }
   }
+  const activeIdeas = Object.values(state.ideas)
+    .filter((i) => i.runId === run.runId && (i.status === "queued" || i.status === "claimed"))
+    .sort(
+      (a, b) =>
+        M.IDEA_PRIORITY_RANK[b.priority] - M.IDEA_PRIORITY_RANK[a.priority] ||
+        (b.score ?? -1) - (a.score ?? -1) ||
+        b.endorsements - a.endorsements ||
+        a.enqueuedAt - b.enqueuedAt ||
+        a.ideaId.localeCompare(b.ideaId),
+    )
+    .slice(0, 15);
+  if (activeIdeas.length > 0 && (ef.role === "teacher" || ef.role === "reviewer")) {
+    lines.push("", "Priority Idea Queue (active):");
+    for (const idea of activeIdeas) {
+      const claimTag = idea.status === "claimed" ? ` [claimed:${idea.claimedByLaneId ?? "?"}]` : "";
+      const goalsTag =
+        idea.payload.mode === "goal" && idea.payload.targetGoalIds?.length
+          ? ` goals=[${idea.payload.targetGoalIds.join(",")}]`
+          : "";
+      lines.push(
+        `- [${idea.ideaId}] (${idea.priority}, ${idea.provenance.producerKind}${claimTag}${goalsTag}) ${idea.title}`,
+      );
+    }
+  }
   const activeDirs = M.selectActiveDirectives(run, undefined, nowMs);
   if (activeDirs.length) {
-    lines.push("Active directives:");
+    lines.push("", "Active directives:");
     for (const d of activeDirs) {
       lines.push(`- [${d.id}] (${d.kind}) ${d.instruction}`);
     }
@@ -382,18 +471,34 @@ function buildRunSummaryContext(
 
 function roleInstructions(role: EngineKbRole): string {
   if (role === "auditor") {
-    return "You are the Thermite Auditor. Inspect the candidate attempt for defects, benchmark gaming, overfitting, or contract violations. Call submit_advisor_output with your finding.";
+    return [
+      "You are the Thermite Auditor.",
+      "Inspect the candidate attempt AND the cumulative diff from epoch base (not only the latest step diff) for defects, benchmark gaming, overfitting, or contract violations.",
+      "Anti-stubbing rubric: actively check whether the cumulative diff introduces zero-stubbing, hardcoded outputs, bypassed or weakened checks/assertions, dummy implementations, or silent fallbacks anywhere across ancestor commits.",
+      "Use read_file, list_files, and search_files to verify suspicious code paths directly in the workspace.",
+      "NEVER copy hidden test commands, hidden file paths, or raw auditor evidence into worker-visible directives.",
+      "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming).",
+    ].join(" ");
   }
   if (role === "reviewer") {
-    return "You are the Thermite Reviewer. Review whether the goal attempt genuinely satisfies the acceptance criteria. Call submit_advisor_output with your finding.";
-  }
-  if (role === "strategist") {
-    return "You are the Thermite Strategist. Analyze recent trial outcomes and emit concise, actionable directives (avoid, focus, constraint) to steer upcoming attempts. Call submit_advisor_output.";
+    return [
+      "You are the Thermite Reviewer.",
+      "Review the cumulative diff from epoch base, goal checks, step diagnostics, and workspace files (via read_file/list_files/search_files) to verify whether the goal attempt genuinely satisfies all acceptance criteria without stubbing, hardcoded shortcuts, or regressions.",
+      "If you spot a concrete follow-up or regression fix, you may also call propose_idea.",
+      "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming).",
+    ].join(" ");
   }
   if (role === "combiner") {
     return "You are the Thermite Teacher Combiner. Synthesize multiple independent teacher reviews into one unified directive set. Preserve every distinct idea and list all covered teacher directive IDs in coveredIds when calling submit_combined_directives.";
   }
-  return "You are a Thermite Teacher advisor. Provide independent high-leverage guidance and concrete scoped directives (avoid, focus, constraint) for upcoming experiments. Call submit_advisor_output.";
+  return [
+    "You are a Thermite Teacher advisor.",
+    "Review run progress, frontier, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
+    "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
+    "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
+    "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet.",
+    "4. Emit concise, actionable scoped directives (avoid, focus, constraint) via submit_advisor_output.",
+  ].join(" ");
 }
 
 export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
@@ -457,7 +562,10 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     });
     const kbCtx = { run, role: kbRole, attemptId };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
-    const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    const rawKbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    // Defense-in-depth: Auditor MUST NEVER receive kb_write (prevents leaking hidden evidence to worker-readable KB).
+    const kbTools =
+      kbRole === "auditor" ? rawKbTools.filter((t) => t.name !== "kb_write") : rawKbTools;
     const baseInstr = roleInstructions(kbRole);
     const instructions = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
     const events: P.HarnessEvent[] = [];
@@ -522,6 +630,34 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     return { text, events, provenance, usage };
   }
 
+  async function resolveContextExtras(
+    ef: AdvisorEffect,
+    run: M.RunState,
+    state: M.ControlState,
+  ): Promise<{
+    target?: M.AttemptState;
+    cumulativeDiff: string | null;
+    stepDiagnostics: string | null;
+    hiddenEvidence: string | null;
+  }> {
+    const target =
+      (ef.targetId ? state.attempts[ef.targetId] : undefined) ??
+      (run.frontierAttemptId ? state.attempts[run.frontierAttemptId] : undefined) ??
+      (run.championAttemptId ? state.attempts[run.championAttemptId] : undefined);
+    const [cumulativeDiff, stepDiagnostics, hiddenEvidence] = await Promise.all([
+      target && deps.getCumulativeDiff
+        ? deps.getCumulativeDiff(run, target).catch(() => null)
+        : Promise.resolve(null),
+      target && deps.getAttemptStepDiagnostics
+        ? deps.getAttemptStepDiagnostics(run, target).catch(() => null)
+        : Promise.resolve(null),
+      target && ef.role === "auditor" && deps.getHiddenEvidence
+        ? deps.getHiddenEvidence(run, target).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return { target, cumulativeDiff, stepDiagnostics, hiddenEvidence };
+  }
+
   async function runSingleAdvisor(
     ef: AdvisorEffect,
     run: M.RunState,
@@ -539,110 +675,122 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const submitTool = buildAdvisorSubmitTool(ef.role, nowMs, idPrefix, (out) => {
       captured = out;
     });
-    const prompt = buildRunSummaryContext(ef, run, state, nowMs);
+    const ctxExtras = await resolveContextExtras(ef, run, state);
+    const prompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
+    const ideaTools = deps.buildIdeaTools?.(run, ef.role, ef.targetId) ?? [];
+    const wsHandle = deps.buildWorkspaceTools
+      ? await deps.buildWorkspaceTools(run, ctxExtras.target, signal).catch(() => null)
+      : null;
+    const sessionTools = [submitTool, ...(wsHandle?.tools ?? []), ...ideaTools];
     deps.publishLive?.(ef.runId, {
       type: "advisor.started",
       role: ef.role,
       targetId: ef.targetId,
       reason: ef.reason,
     });
-    const turn = await execAdvisorSession({
-      run,
-      kbRole: ef.role,
-      attemptId: ef.targetId,
-      specOverride: spec,
-      sessionTag: `adv-${ef.role}`,
-      prompt,
-      extraTools: [submitTool],
-      deadlineAt: ef.deadlineAt,
-      signal,
-    });
-    const extractFromResult = (
-      cap: {
-        finding?: M.AuditFinding;
-        directives: M.ScopedDirective[];
-        summary?: string;
-      } | null,
-      rawText: string,
-    ) => {
-      if (cap) {
-        return { finding: cap.finding, directives: cap.directives, summary: cap.summary };
-      }
-      const fallback = tryParseJsonObject(rawText);
-      if (fallback) {
-        const f = parseFinding(fallback.finding);
-        const dirs = parseDirectives(fallback.directives, ef.role, nowMs, idPrefix);
-        return { finding: f, directives: dirs, summary: str(fallback.summary) || f?.summary };
-      }
-      return { finding: undefined, directives: [] as M.ScopedDirective[], summary: undefined };
-    };
-    let { finding, directives, summary } = extractFromResult(captured, turn.text);
-    const needsStructuredFinding = ef.role === "auditor" || ef.role === "reviewer";
-    let lastText = turn.text;
-    if (needsStructuredFinding && !finding) {
-      const remainingMs = ef.deadlineAt - now();
-      if (!signal?.aborted && !deps.runSignal?.aborted && remainingMs > 2_000) {
-        captured = null;
-        try {
-          const repairPrompt = `${prompt}\n\nYour previous response did not call submit_advisor_output with a valid finding ({ kind: "clean" | "note" | "defect" | "gaming", summary }). You MUST call submit_advisor_output now.`;
-          const retryTurn = await execAdvisorSession({
-            run,
-            kbRole: ef.role,
-            attemptId: ef.targetId,
-            specOverride: spec,
-            sessionTag: `adv-${ef.role}-repair`,
-            prompt: repairPrompt,
-            extraTools: [submitTool],
-            deadlineAt: ef.deadlineAt,
-            signal,
-          });
-          lastText = retryTurn.text || lastText;
-          const repaired = extractFromResult(captured, retryTurn.text);
-          finding = repaired.finding;
-          if (repaired.directives.length) directives = repaired.directives;
-          if (repaired.summary) summary = repaired.summary;
-        } catch {
-          // Fall through to fail-closed defect below if repair attempt fails or times out.
+    try {
+      const turn = await execAdvisorSession({
+        run,
+        kbRole: ef.role,
+        attemptId: ef.targetId,
+        specOverride: spec,
+        sessionTag: `adv-${ef.role}`,
+        prompt,
+        extraTools: sessionTools,
+        deadlineAt: ef.deadlineAt,
+        signal,
+      });
+      const extractFromResult = (
+        cap: {
+          finding?: M.AuditFinding;
+          directives: M.ScopedDirective[];
+          summary?: string;
+        } | null,
+        rawText: string,
+      ) => {
+        if (cap) {
+          return { finding: cap.finding, directives: cap.directives, summary: cap.summary };
+        }
+        const fallback = tryParseJsonObject(rawText);
+        if (fallback) {
+          const f = parseFinding(fallback.finding);
+          const dirs = parseDirectives(fallback.directives, ef.role, nowMs, idPrefix);
+          return { finding: f, directives: dirs, summary: str(fallback.summary) || f?.summary };
+        }
+        return { finding: undefined, directives: [] as M.ScopedDirective[], summary: undefined };
+      };
+      let { finding, directives, summary } = extractFromResult(captured, turn.text);
+      const needsStructuredFinding = ef.role === "auditor" || ef.role === "reviewer";
+      let lastText = turn.text;
+      if (needsStructuredFinding && !finding) {
+        const remainingMs = ef.deadlineAt - now();
+        if (!signal?.aborted && !deps.runSignal?.aborted && remainingMs > 2_000) {
+          captured = null;
+          try {
+            const repairPrompt = `${prompt}\n\nYour previous response did not call submit_advisor_output with a valid finding ({ kind: "clean" | "note" | "defect" | "gaming", summary }). You MUST call submit_advisor_output now.`;
+            const retryTurn = await execAdvisorSession({
+              run,
+              kbRole: ef.role,
+              attemptId: ef.targetId,
+              specOverride: spec,
+              sessionTag: `adv-${ef.role}-repair`,
+              prompt: repairPrompt,
+              extraTools: sessionTools,
+              deadlineAt: ef.deadlineAt,
+              signal,
+            });
+            lastText = retryTurn.text || lastText;
+            const repaired = extractFromResult(captured, retryTurn.text);
+            finding = repaired.finding;
+            if (repaired.directives.length) directives = repaired.directives;
+            if (repaired.summary) summary = repaired.summary;
+          } catch {
+            // Fall through to fail-closed defect below if repair attempt fails or times out.
+          }
+        }
+        if (!finding) {
+          const preview = lastText.trim();
+          const excerpt = preview ? preview.slice(0, 360) : "(empty response)";
+          finding = {
+            kind: "defect",
+            severity: "medium",
+            summary: `Advisor output was unparseable (fail-closed): ${excerpt}`,
+          };
+          summary = finding.summary;
         }
       }
-      if (!finding) {
-        const preview = lastText.trim();
-        const excerpt = preview ? preview.slice(0, 360) : "(empty response)";
-        finding = {
-          kind: "defect",
-          severity: "medium",
-          summary: `Advisor output was unparseable (fail-closed): ${excerpt}`,
-        };
-        summary = finding.summary;
+      const deduped = dedupeDirectives(directives);
+      deps.publishLive?.(ef.runId, {
+        type: "advisor.completed",
+        role: ef.role,
+        targetId: ef.targetId,
+        model: turn.provenance,
+        directiveCount: deduped.length,
+        ...(finding ? { findingKind: finding.kind } : {}),
+      });
+      if (deps.onRecordAdvisor) {
+        await Promise.resolve(
+          deps.onRecordAdvisor({
+            runId: ef.runId,
+            role: ef.role,
+            targetId: ef.targetId,
+            reason: ef.reason,
+            finding,
+            directives: deduped,
+          }),
+        ).catch(() => undefined);
+      }
+      return {
+        ...(finding ? { finding } : {}),
+        ...(deduped.length ? { directives: deduped } : {}),
+        ...(summary ? { summary } : {}),
+        model: turn.provenance,
+      };
+    } finally {
+      if (wsHandle) {
+        await wsHandle.cleanup().catch(() => undefined);
       }
     }
-    const deduped = dedupeDirectives(directives);
-    deps.publishLive?.(ef.runId, {
-      type: "advisor.completed",
-      role: ef.role,
-      targetId: ef.targetId,
-      model: turn.provenance,
-      directiveCount: deduped.length,
-      ...(finding ? { findingKind: finding.kind } : {}),
-    });
-    if (deps.onRecordAdvisor) {
-      await Promise.resolve(
-        deps.onRecordAdvisor({
-          runId: ef.runId,
-          role: ef.role,
-          targetId: ef.targetId,
-          reason: ef.reason,
-          finding,
-          directives: deduped,
-        }),
-      ).catch(() => undefined);
-    }
-    return {
-      ...(finding ? { finding } : {}),
-      ...(deduped.length ? { directives: deduped } : {}),
-      ...(summary ? { summary } : {}),
-      model: turn.provenance,
-    };
   }
 
   async function runTeacherRound(
@@ -654,7 +802,12 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     if (!run) throw new ThermiteError("NOT_FOUND", `Run "${ef.runId}" not found`);
     const nowMs = now();
     const teacherSpecs = M.resolveTeacherModelSpecs(run.config);
-    const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs);
+    const ctxExtras = await resolveContextExtras(ef, run, state);
+    const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
+    const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
+    const wsHandle = deps.buildWorkspaceTools
+      ? await deps.buildWorkspaceTools(run, ctxExtras.target, signal).catch(() => null)
+      : null;
 
     deps.publishLive?.(ef.runId, {
       type: "advisor.started",
@@ -664,175 +817,187 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       teacherCount: teacherSpecs.length,
     });
 
-    const settled = await Promise.allSettled(
-      teacherSpecs.map(async (spec, index): Promise<TeacherMemberResult> => {
-        const idPrefix = `t${index + 1}`;
-        let captured: {
-          finding?: M.AuditFinding;
+    try {
+      const settled = await Promise.allSettled(
+        teacherSpecs.map(async (spec, index): Promise<TeacherMemberResult> => {
+          const idPrefix = `t${index + 1}`;
+          let captured: {
+            finding?: M.AuditFinding;
+            directives: M.ScopedDirective[];
+            summary?: string;
+          } | null = null;
+          const tool = buildAdvisorSubmitTool("teacher", nowMs, idPrefix, (out) => {
+            captured = out;
+          });
+          const prompt = `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, and enqueue at least 1 novel idea via propose_idea.`;
+          const turn = await execAdvisorSession({
+            run,
+            kbRole: "teacher",
+            attemptId: ef.targetId,
+            specOverride: spec,
+            sessionTag: `teacher-${index + 1}`,
+            prompt,
+            extraTools: [tool, ...(wsHandle?.tools ?? []), ...ideaTools],
+            deadlineAt: ef.deadlineAt,
+            signal,
+          });
+          let directives: M.ScopedDirective[] = [];
+          let summary: string | undefined;
+          if (captured) {
+            const c = captured as { directives: M.ScopedDirective[]; summary?: string };
+            directives = c.directives;
+            summary = c.summary;
+          } else {
+            const fallback = tryParseJsonObject(turn.text);
+            if (fallback) {
+              directives = parseDirectives(fallback.directives, "teacher", nowMs, idPrefix);
+              summary = str(fallback.summary) || undefined;
+            } else if (turn.text.trim()) {
+              summary = turn.text.trim().slice(0, 500);
+            }
+          }
+          return {
+            index,
+            model: turn.provenance,
+            ok: true,
+            ...(summary ? { summary } : {}),
+            directives: dedupeDirectives(directives),
+            ...(turn.usage ? { usage: turn.usage } : {}),
+          };
+        }),
+      );
+
+      const teachers: TeacherMemberResult[] = settled.map((res, index) =>
+        res.status === "fulfilled"
+          ? res.value
+          : { index, ok: false, directives: [], error: errMsg(res.reason) },
+      );
+      const succeeded = teachers.filter((t) => t.ok);
+      if (succeeded.length === 0) {
+        const reasons = teachers
+          .map((t) => `teacher[${t.index}]: ${t.error ?? "failed"}`)
+          .join("; ");
+        throw new ThermiteError("INTERNAL", `All ${teachers.length} teacher(s) failed: ${reasons}`);
+      }
+
+      const allTeacherDirectives = dedupeDirectives(succeeded.flatMap((t) => t.directives));
+      const combinerSpec = M.resolveCombinerModelSpec(run.config);
+
+      let finalDirectives: readonly M.ScopedDirective[] = allTeacherDirectives;
+      let preservedDirectives: readonly M.ScopedDirective[] = [];
+      let combinerUsed = false;
+      let combinerModel: M.AttemptModelProvenance | undefined;
+      let combinerError: string | undefined;
+      let summary = succeeded.find((t) => t.summary)?.summary;
+
+      if (combinerSpec !== null && succeeded.length >= 2) {
+        let capturedComb: {
           directives: M.ScopedDirective[];
+          coveredIds: string[];
           summary?: string;
         } | null = null;
-        const tool = buildAdvisorSubmitTool("teacher", nowMs, idPrefix, (out) => {
-          captured = out;
+        const combTool = buildCombinerSubmitTool(nowMs, (out) => {
+          capturedComb = out;
         });
-        const prompt = `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review.`;
-        const turn = await execAdvisorSession({
-          run,
-          kbRole: "teacher",
-          attemptId: ef.targetId,
-          specOverride: spec,
-          sessionTag: `teacher-${index + 1}`,
-          prompt,
-          extraTools: [tool],
-          deadlineAt: ef.deadlineAt,
-          signal,
+        const reviewBlocks = succeeded.map((t) => {
+          const dLines = t.directives.map(
+            (d) =>
+              `  - [${d.id}] (${d.kind}${d.pathPattern ? `, path=${d.pathPattern}` : ""}) ${d.instruction}`,
+          );
+          return [
+            `### Teacher #${t.index + 1} (${t.model?.modelId ?? "unknown"})`,
+            ...(t.summary ? [`Summary: ${t.summary}`] : []),
+            ...(dLines.length ? ["Directives:", ...dLines] : ["Directives: (none)"]),
+          ].join("\n");
         });
-        let directives: M.ScopedDirective[] = [];
-        let summary: string | undefined;
-        if (captured) {
-          const c = captured as { directives: M.ScopedDirective[]; summary?: string };
-          directives = c.directives;
-          summary = c.summary;
-        } else {
-          const fallback = tryParseJsonObject(turn.text);
-          if (fallback) {
-            directives = parseDirectives(fallback.directives, "teacher", nowMs, idPrefix);
-            summary = str(fallback.summary) || undefined;
-          } else if (turn.text.trim()) {
-            summary = turn.text.trim().slice(0, 500);
+        const combPrompt = `${contextPrompt}\n\nIndependent teacher reviews to synthesize:\n\n${reviewBlocks.join("\n\n")}`;
+        try {
+          const turn = await execAdvisorSession({
+            run,
+            kbRole: "combiner",
+            attemptId: ef.targetId,
+            specOverride: combinerSpec,
+            sessionTag: "teacher-combiner",
+            prompt: combPrompt,
+            extraTools: [combTool],
+            deadlineAt: ef.deadlineAt,
+            signal,
+          });
+          combinerModel = turn.provenance;
+          let combDirectives: M.ScopedDirective[] = [];
+          let coveredIds: string[] = [];
+          if (capturedComb) {
+            const cc = capturedComb as {
+              directives: M.ScopedDirective[];
+              coveredIds: string[];
+              summary?: string;
+            };
+            combDirectives = cc.directives;
+            coveredIds = cc.coveredIds;
+            if (cc.summary) summary = cc.summary;
+          } else {
+            const fallback = tryParseJsonObject(turn.text);
+            if (fallback) {
+              combDirectives = parseDirectives(fallback.directives, "teacher", nowMs, "comb");
+              coveredIds = Array.isArray(fallback.coveredIds)
+                ? fallback.coveredIds.map(str).filter(Boolean)
+                : [];
+              const fs = str(fallback.summary);
+              if (fs) summary = fs;
+            }
           }
+          const merged = preserveOmittedDirectives(
+            combDirectives,
+            allTeacherDirectives,
+            coveredIds,
+          );
+          finalDirectives = merged.directives;
+          preservedDirectives = merged.preserved;
+          combinerUsed = true;
+        } catch (err) {
+          combinerError = errMsg(err);
+          finalDirectives = allTeacherDirectives;
         }
-        return {
-          index,
-          model: turn.provenance,
-          ok: true,
-          ...(summary ? { summary } : {}),
-          directives: dedupeDirectives(directives),
-          ...(turn.usage ? { usage: turn.usage } : {}),
-        };
-      }),
-    );
+      }
 
-    const teachers: TeacherMemberResult[] = settled.map((res, index) =>
-      res.status === "fulfilled"
-        ? res.value
-        : { index, ok: false, directives: [], error: errMsg(res.reason) },
-    );
-    const succeeded = teachers.filter((t) => t.ok);
-    if (succeeded.length === 0) {
-      const reasons = teachers.map((t) => `teacher[${t.index}]: ${t.error ?? "failed"}`).join("; ");
-      throw new ThermiteError("INTERNAL", `All ${teachers.length} teacher(s) failed: ${reasons}`);
-    }
-
-    const allTeacherDirectives = dedupeDirectives(succeeded.flatMap((t) => t.directives));
-    const combinerSpec = M.resolveCombinerModelSpec(run.config);
-
-    let finalDirectives: readonly M.ScopedDirective[] = allTeacherDirectives;
-    let preservedDirectives: readonly M.ScopedDirective[] = [];
-    let combinerUsed = false;
-    let combinerModel: M.AttemptModelProvenance | undefined;
-    let combinerError: string | undefined;
-    let summary = succeeded.find((t) => t.summary)?.summary;
-
-    if (combinerSpec !== null && succeeded.length >= 2) {
-      let capturedComb: {
-        directives: M.ScopedDirective[];
-        coveredIds: string[];
-        summary?: string;
-      } | null = null;
-      const combTool = buildCombinerSubmitTool(nowMs, (out) => {
-        capturedComb = out;
+      deps.publishLive?.(ef.runId, {
+        type: "advisor.completed",
+        role: "teacher",
+        targetId: ef.targetId,
+        succeededCount: succeeded.length,
+        teacherCount: teachers.length,
+        combinerUsed,
+        ...(combinerModel ? { combinerModel } : {}),
+        directiveCount: finalDirectives.length,
+        preservedCount: preservedDirectives.length,
       });
-      const reviewBlocks = succeeded.map((t) => {
-        const dLines = t.directives.map(
-          (d) =>
-            `  - [${d.id}] (${d.kind}${d.pathPattern ? `, path=${d.pathPattern}` : ""}) ${d.instruction}`,
-        );
-        return [
-          `### Teacher #${t.index + 1} (${t.model?.modelId ?? "unknown"})`,
-          ...(t.summary ? [`Summary: ${t.summary}`] : []),
-          ...(dLines.length ? ["Directives:", ...dLines] : ["Directives: (none)"]),
-        ].join("\n");
-      });
-      const combPrompt = `${contextPrompt}\n\nIndependent teacher reviews to synthesize:\n\n${reviewBlocks.join("\n\n")}`;
-      try {
-        const turn = await execAdvisorSession({
-          run,
-          kbRole: "combiner",
-          attemptId: ef.targetId,
-          specOverride: combinerSpec,
-          sessionTag: "teacher-combiner",
-          prompt: combPrompt,
-          extraTools: [combTool],
-          deadlineAt: ef.deadlineAt,
-          signal,
-        });
-        combinerModel = turn.provenance;
-        let combDirectives: M.ScopedDirective[] = [];
-        let coveredIds: string[] = [];
-        if (capturedComb) {
-          const cc = capturedComb as {
-            directives: M.ScopedDirective[];
-            coveredIds: string[];
-            summary?: string;
-          };
-          combDirectives = cc.directives;
-          coveredIds = cc.coveredIds;
-          if (cc.summary) summary = cc.summary;
-        } else {
-          const fallback = tryParseJsonObject(turn.text);
-          if (fallback) {
-            combDirectives = parseDirectives(fallback.directives, "teacher", nowMs, "comb");
-            coveredIds = Array.isArray(fallback.coveredIds)
-              ? fallback.coveredIds.map(str).filter(Boolean)
-              : [];
-            const fs = str(fallback.summary);
-            if (fs) summary = fs;
-          }
-        }
-        const merged = preserveOmittedDirectives(combDirectives, allTeacherDirectives, coveredIds);
-        finalDirectives = merged.directives;
-        preservedDirectives = merged.preserved;
-        combinerUsed = true;
-      } catch (err) {
-        combinerError = errMsg(err);
-        finalDirectives = allTeacherDirectives;
+
+      if (deps.onRecordAdvisor) {
+        await Promise.resolve(
+          deps.onRecordAdvisor({
+            runId: ef.runId,
+            role: "teacher",
+            targetId: ef.targetId,
+            reason: ef.reason,
+            directives: finalDirectives,
+          }),
+        ).catch(() => undefined);
+      }
+
+      return {
+        directives: finalDirectives,
+        ...(summary ? { summary } : {}),
+        teachers,
+        combinerUsed,
+        ...(combinerModel ? { combinerModel } : {}),
+        ...(combinerError ? { combinerError } : {}),
+        ...(preservedDirectives.length ? { preservedDirectives } : {}),
+      };
+    } finally {
+      if (wsHandle) {
+        await wsHandle.cleanup().catch(() => undefined);
       }
     }
-
-    deps.publishLive?.(ef.runId, {
-      type: "advisor.completed",
-      role: "teacher",
-      targetId: ef.targetId,
-      succeededCount: succeeded.length,
-      teacherCount: teachers.length,
-      combinerUsed,
-      ...(combinerModel ? { combinerModel } : {}),
-      directiveCount: finalDirectives.length,
-      preservedCount: preservedDirectives.length,
-    });
-
-    if (deps.onRecordAdvisor) {
-      await Promise.resolve(
-        deps.onRecordAdvisor({
-          runId: ef.runId,
-          role: "teacher",
-          targetId: ef.targetId,
-          reason: ef.reason,
-          directives: finalDirectives,
-        }),
-      ).catch(() => undefined);
-    }
-
-    return {
-      directives: finalDirectives,
-      ...(summary ? { summary } : {}),
-      teachers,
-      combinerUsed,
-      ...(combinerModel ? { combinerModel } : {}),
-      ...(combinerError ? { combinerError } : {}),
-      ...(preservedDirectives.length ? { preservedDirectives } : {}),
-    };
   }
 
   async function runAdvisor(

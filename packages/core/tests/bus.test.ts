@@ -45,7 +45,6 @@ const BASE_RUN_CONFIG = {
   live: false,
   infraCrashLimit: 3,
   identicalBuildLimit: 5,
-  plannerInvalidEpochLimit: 2,
   oscillationRounds: 3,
   auditTimeoutMs: 60_000,
   onAuditTimeout: "need_owner",
@@ -412,6 +411,85 @@ test("eventToSubject and eventHeaders cover all 21 DomainEvents with O(runs) car
     },
     {
       event: {
+        type: "run.frontier_updated",
+        runId: "r1",
+        attemptId: "att-highcard",
+        reason: "pin working base",
+        actor: ACTOR,
+      },
+      expectedSubject: "t.run.r1.ev.run_frontier_updated",
+      expectedHeaders: { [THERMITE_HEADERS.attempt]: "att-highcard" },
+    },
+    {
+      event: {
+        type: "run.directive_added",
+        runId: "r1",
+        directive: { id: "dir-1", kind: "focus", instruction: "Tile L1" },
+        actor: ACTOR,
+      },
+      expectedSubject: "t.run.r1.ev.run_directive_added",
+      expectedHeaders: {},
+    },
+    {
+      event: {
+        type: "teacher.triggered",
+        runId: "r1",
+        token: "teacher:r1:1",
+        reason: "periodic",
+        leaseUntil: 600_000,
+      },
+      expectedSubject: "t.run.r1.ev.teacher_triggered",
+      expectedHeaders: {},
+    },
+    {
+      event: {
+        type: "teacher.timed_out",
+        runId: "r1",
+        token: "teacher:r1:1",
+      },
+      expectedSubject: "t.run.r1.ev.teacher_timed_out",
+      expectedHeaders: {},
+    },
+    {
+      event: {
+        type: "idea.enqueued",
+        runId: "r1",
+        ideaId: "idea-highcard",
+        title: "Try SIMD",
+        priority: "high",
+        payload: { mode: "goal" },
+        provenance: { producerKind: "owner", producerId: "owner-1" },
+      },
+      expectedSubject: "t.run.r1.ev.idea_enqueued",
+      expectedHeaders: { [THERMITE_HEADERS.idea]: "idea-highcard" },
+    },
+    {
+      event: {
+        type: "idea.claimed",
+        runId: "r1",
+        ideaId: "idea-highcard",
+        laneId: "lane-highcard",
+        leaseMs: 100_000,
+      },
+      expectedSubject: "t.run.r1.ev.idea_claimed",
+      expectedHeaders: { [THERMITE_HEADERS.idea]: "idea-highcard" },
+    },
+    {
+      event: {
+        type: "idea.completed",
+        runId: "r1",
+        ideaId: "idea-highcard",
+        attemptId: "att-highcard",
+        outcome: "pass",
+      },
+      expectedSubject: "t.run.r1.ev.idea_completed",
+      expectedHeaders: {
+        [THERMITE_HEADERS.idea]: "idea-highcard",
+        [THERMITE_HEADERS.attempt]: "att-highcard",
+      },
+    },
+    {
+      event: {
         type: "clock.tick",
         now: 123456,
       },
@@ -420,8 +498,9 @@ test("eventToSubject and eventHeaders cover all 21 DomainEvents with O(runs) car
     },
   ];
 
-  assert.equal(cases.length, 21);
-  assert.equal(new Set(cases.map((c) => c.event.type)).size, 21);
+  assert.equal(THERMITE_HEADERS.idea, "Thermite-Idea");
+  assert.equal(cases.length, 28);
+  assert.equal(new Set(cases.map((c) => c.event.type)).size, 28);
 
   for (const item of cases) {
     const subject = eventToSubject(item.event, item.runIdArg);
@@ -441,6 +520,7 @@ test("eventToSubject and eventHeaders cover all 21 DomainEvents with O(runs) car
         "need-highcard",
         "lane-highcard",
         "hyp-highcard",
+        "idea-highcard",
       ]) {
         assert.equal(subject.includes(highCard), false, `${subject} leaked ${highCard}`);
       }

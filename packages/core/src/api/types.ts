@@ -7,6 +7,7 @@ export type ActionScope = {
   readonly campaignId?: string;
   readonly runId?: string;
   readonly machineId?: string;
+  readonly collectionId?: string;
 };
 export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = Z> = {
   readonly name: N;
@@ -18,6 +19,7 @@ export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = 
     readonly path: string;
     readonly status?: number;
     readonly cacheControl?: string;
+    readonly maxBodyBytes?: number;
   };
   readonly mcp?: {
     readonly tool?: string;

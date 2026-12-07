@@ -20,7 +20,7 @@ import * as Api from "./api.ts";
 import * as MP from "./ModelPicker.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
 import * as Bridge from "./plugin-bridge.ts";
-import { FieldInput, FieldSelect, useAsync, useForm } from "./ui.tsx";
+import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
 const TABS = [
   { id: "providers", label: "Providers", icon: KeyRoundIcon },
@@ -1710,27 +1710,447 @@ function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedba
   );
 }
 
-function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
-  const f = useForm({
-    label: "",
-    kind: "operator_token" as TokKind,
-    profile: "operator" as TokProf,
+export function parsePolicyScopeIds(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function formatKbCollectionKindLabel(kind: Api.KbCollectionKind): string {
+  if (kind === "private") return "Private";
+  if (kind === "shared") return "General";
+  return "Campaign";
+}
+
+function sortCollectionsForTokenScope(
+  collections: readonly Api.KbCollection[],
+): Api.KbCollection[] {
+  const rank = (k: Api.KbCollectionKind) => (k === "private" ? 0 : k === "shared" ? 1 : 2);
+  return [...collections].sort((a, b) => {
+    const d = rank(a.kind) - rank(b.kind);
+    return d !== 0 ? d : a.name.localeCompare(b.name);
   });
-  const [dlg, setDlg] = useState({ open: false, busy: false, err: "", secret: "" });
-  const view = useAsync(
-    async () => (await client.call("tokens.list", { includeRevoked: false })).grants,
+}
+
+export type CreatePolicyTokenPayload = Readonly<{
+  label: string;
+  principalKind: TokKind;
+  profile: TokProf;
+  scope?: Api.CreateTokenInput["scope"];
+}>;
+
+export function CreatePolicyTokenForm({
+  collections,
+  busy,
+  error,
+  onCancel,
+  onSubmit,
+  initialCollectionIds = [],
+}: {
+  collections: readonly Api.KbCollection[];
+  busy: boolean;
+  error: string;
+  onCancel: () => void;
+  onSubmit: (payload: CreatePolicyTokenPayload) => void;
+  initialCollectionIds?: readonly string[];
+}) {
+  const idPrefix = useId();
+  const [label, setLabel] = useState("");
+  const [principalKind, setPrincipalKind] = useState<TokKind>("delegated_agent");
+  const [profile, setProfile] = useState<TokProf>("operator");
+  const [campaignIdsText, setCampaignIdsText] = useState("");
+  const [runIdsText, setRunIdsText] = useState("");
+  const [selectedCollectionIds, setSelectedCollectionIds] = useState<string[]>([
+    ...initialCollectionIds,
+  ]);
+  const [manualCollectionIdsText, setManualCollectionIdsText] = useState("");
+
+  const orderedCollections = sortCollectionsForTokenScope(collections);
+
+  const toggleCollection = (collectionId: string) => {
+    setSelectedCollectionIds((prev) =>
+      prev.includes(collectionId)
+        ? prev.filter((id) => id !== collectionId)
+        : [...prev, collectionId],
+    );
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const campaignIds = parsePolicyScopeIds(campaignIdsText);
+    const runIds = parsePolicyScopeIds(runIdsText);
+    const collectionIds = parsePolicyScopeIds(
+      [...selectedCollectionIds, ...parsePolicyScopeIds(manualCollectionIdsText)].join(","),
+    );
+    const scope: Api.CreateTokenInput["scope"] =
+      campaignIds.length || runIds.length || collectionIds.length
+        ? {
+            ...(campaignIds.length ? { campaignIds } : {}),
+            ...(runIds.length ? { runIds } : {}),
+            ...(collectionIds.length ? { collectionIds } : {}),
+          }
+        : undefined;
+    onSubmit({
+      label: label.trim(),
+      principalKind,
+      profile,
+      ...(scope ? { scope } : {}),
+    });
+  };
+
+  return (
+    <M.Form onSubmit={handleSubmit} data-testid="create-policy-token-form">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <M.Field
+          label="Label"
+          help="Human-readable name shown in the active tokens list and audit log (for example, thermy-ops)."
+          htmlFor={`${idPrefix}-label`}
+        >
+          <M.TextInput
+            id={`${idPrefix}-label`}
+            required
+            disabled={busy}
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="thermy-ops"
+            className="max-w-none font-mono text-base sm:text-xs"
+          />
+        </M.Field>
+        <M.Field
+          label="Principal kind"
+          help="Caller identity recorded on requests: delegated_agent for external orchestrators, operator_token for humans, or ci_token for automation."
+          htmlFor={`${idPrefix}-kind`}
+        >
+          <M.Select
+            id={`${idPrefix}-kind`}
+            disabled={busy}
+            value={principalKind}
+            onChange={(e) => setPrincipalKind(e.target.value as TokKind)}
+            className="max-w-none [&_select]:text-base sm:[&_select]:text-xs"
+          >
+            <P.NativeSelectOption value="delegated_agent">delegated_agent</P.NativeSelectOption>
+            <P.NativeSelectOption value="operator_token">operator_token</P.NativeSelectOption>
+            <P.NativeSelectOption value="ci_token">ci_token</P.NativeSelectOption>
+          </M.Select>
+        </M.Field>
+      </div>
+
+      <M.Field
+        label="Capability profile"
+        help="Permission tier for this token; tokens remain immutable once minted. Internal run workers stay structurally blocked from the Door and Judge."
+        htmlFor={`${idPrefix}-profile`}
+      >
+        <M.Select
+          id={`${idPrefix}-profile`}
+          disabled={busy}
+          value={profile}
+          onChange={(e) => setProfile(e.target.value as TokProf)}
+          className="max-w-none [&_select]:text-base sm:[&_select]:text-xs"
+        >
+          <P.NativeSelectOption value="viewer">viewer (runs:read, kb:read)</P.NativeSelectOption>
+          <P.NativeSelectOption value="operator">
+            operator (runs:*, compute:*, kb:read/write)
+          </P.NativeSelectOption>
+          <P.NativeSelectOption value="autonomous_delegate">
+            autonomous_delegate (full API/MCP + kb:*)
+          </P.NativeSelectOption>
+          <P.NativeSelectOption value="owner">owner</P.NativeSelectOption>
+        </M.Select>
+      </M.Field>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <M.Field
+          label="Scope: campaignIds (optional)"
+          help="Comma-separated campaign IDs this token may access."
+          htmlFor={`${idPrefix}-campaigns`}
+        >
+          <M.TextInput
+            id={`${idPrefix}-campaigns`}
+            disabled={busy}
+            value={campaignIdsText}
+            onChange={(e) => setCampaignIdsText(e.target.value)}
+            placeholder="cmp_01, cmp_02"
+            className="max-w-none font-mono text-base sm:text-xs"
+          />
+        </M.Field>
+        <M.Field
+          label="Scope: runIds (optional)"
+          help="Leave empty for all runs within scoped campaigns."
+          htmlFor={`${idPrefix}-runs`}
+        >
+          <M.TextInput
+            id={`${idPrefix}-runs`}
+            disabled={busy}
+            value={runIdsText}
+            onChange={(e) => setRunIdsText(e.target.value)}
+            placeholder="run_01"
+            className="max-w-none font-mono text-base sm:text-xs"
+          />
+        </M.Field>
+      </div>
+
+      <div className="flex flex-col gap-2" data-testid="create-token-collections-section">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-foreground">
+            Scope: KB collections{" "}
+            <span className="font-mono text-[11px] font-normal text-quiet">
+              (PolicyScope.collectionIds · kb:read / kb:write)
+            </span>
+          </span>
+          {selectedCollectionIds.length > 0 && (
+            <span className="font-mono text-[11px] text-quiet tabular-nums">
+              {selectedCollectionIds.length} selected
+            </span>
+          )}
+        </div>
+        {orderedCollections.length > 0 ? (
+          <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto rounded-md border border-border bg-sidebar/50 p-2 sm:grid-cols-2">
+            {orderedCollections.map((col) => {
+              const checked = selectedCollectionIds.includes(col.collectionId);
+              const cbId = `${idPrefix}-col-${col.collectionId}`;
+              return (
+                <div
+                  key={col.collectionId}
+                  data-testid={`create-token-col-${col.collectionId}`}
+                  className="flex items-center gap-2 rounded-sm border border-border bg-background px-2.5 py-1.5 text-xs hover:bg-muted/50"
+                >
+                  <P.Checkbox
+                    id={cbId}
+                    checked={checked}
+                    disabled={busy}
+                    onCheckedChange={() => toggleCollection(col.collectionId)}
+                  />
+                  <label
+                    htmlFor={cbId}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 select-none"
+                  >
+                    <span className="truncate font-mono text-[11.5px] font-medium text-foreground">
+                      {col.name}
+                    </span>
+                    <P.Badge
+                      variant="outline"
+                      className={
+                        col.kind === "private"
+                          ? "shrink-0 border-needs-edge bg-needs-tint font-mono text-[10px] text-needs"
+                          : "shrink-0 font-mono text-[10px]"
+                      }
+                    >
+                      {formatKbCollectionKindLabel(col.kind)}
+                    </P.Badge>
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <M.TextInput
+            aria-label="Scope KB collection IDs"
+            disabled={busy}
+            value={manualCollectionIdsText}
+            onChange={(e) => setManualCollectionIdsText(e.target.value)}
+            placeholder="Comma-separated collection IDs (optional)"
+            className="max-w-none font-mono text-base sm:text-xs"
+          />
+        )}
+        <p className="text-[11.5px] text-quiet">
+          Private vaults (for example, <span className="font-mono">thermy-memory</span>) are only
+          reachable by tokens explicitly scoped via <span className="font-mono">collectionIds</span>
+          . Tokens scoped solely to <span className="font-mono">collectionIds</span> cannot invoke
+          non-KB campaign or run actions.
+        </p>
+      </div>
+
+      {error && <M.FormError>{error}</M.FormError>}
+      <M.Acts>
+        <M.Act type="button" onClick={onCancel}>
+          Cancel
+        </M.Act>
+        <M.Act look="main" type="submit" disabled={busy}>
+          {busy ? "Minting..." : "Create token"}
+        </M.Act>
+      </M.Acts>
+    </M.Form>
   );
-  const grants = view.data ?? [];
+}
+
+export function PolicyTokensPanel({
+  grants,
+  collections,
+  loading,
+  error,
+  onReload,
+  onCreateOpen,
+  onRevoke,
+}: {
+  grants: readonly Api.PolicyGrant[];
+  collections: readonly Api.KbCollection[];
+  loading: boolean;
+  error: string;
+  onReload: () => void;
+  onCreateOpen: () => void;
+  onRevoke: (grantId: string) => void;
+}) {
+  const collectionById = new Map(collections.map((c) => [c.collectionId, c]));
+
+  return (
+    <div className="overflow-hidden rounded-md border bg-card" data-testid="policy-tokens-panel">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2.5">
+        <div className="min-w-0">
+          <strong className="block text-[13px] font-semibold text-foreground">
+            Active API / MCP PolicyGrant tokens
+          </strong>
+          <span className="text-xs text-quiet">
+            Tokens are immutable once minted. Active secrets are never displayed again after
+            creation.
+          </span>
+        </div>
+        <M.Act look="main" icon={PlusIcon} onClick={onCreateOpen}>
+          Create token
+        </M.Act>
+      </div>
+
+      {loading ? (
+        <div className="p-4">
+          <M.Loading what="Loading tokens" />
+        </div>
+      ) : error ? (
+        <div className="p-4">
+          <M.Failure said={error} again={onReload} />
+        </div>
+      ) : !grants.length ? (
+        <div className="px-4 py-4 text-xs text-quiet">
+          No active policy tokens minted yet. Create one to grant API, MCP, or private KB vault
+          access.
+        </div>
+      ) : (
+        <div className="divide-y">
+          {grants.map((g) => {
+            const capsText = g.capabilities.includes("*")
+              ? "all capabilities (*)"
+              : g.capabilities.join(", ");
+            const campaignIds = g.scope?.campaignIds ?? [];
+            const runIds = g.scope?.runIds ?? [];
+            const collectionIds = g.scope?.collectionIds ?? [];
+            const hasExplicitScope =
+              campaignIds.length > 0 || runIds.length > 0 || collectionIds.length > 0;
+
+            return (
+              <div
+                key={g.id}
+                data-testid={`policy-token-row-${g.id}`}
+                className="flex flex-col gap-2.5 px-4 py-3 text-xs sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="font-mono text-[13px] font-semibold text-foreground">
+                      {g.label}
+                    </strong>
+                    <P.Badge variant="outline" className="font-mono text-[11px]">
+                      {g.principalKind}
+                    </P.Badge>
+                    <M.Status tone={g.revoked ? "none" : "good"}>
+                      {g.revoked ? "Revoked" : "Active"}
+                    </M.Status>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-quiet">
+                    <span className="break-all font-mono text-[11px]">{capsText}</span>
+                    {g.expiresAt && <span>· expires {g.expiresAt}</span>}
+                  </div>
+                  <div
+                    data-testid={`policy-token-scope-${g.id}`}
+                    className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                  >
+                    <span className="text-[11px] text-quiet">PolicyScope:</span>
+                    {!hasExplicitScope ? (
+                      <span className="font-medium text-soft">Workspace-wide (non-private)</span>
+                    ) : (
+                      <>
+                        {campaignIds.map((cid) => (
+                          <P.Badge
+                            key={`cmp-${cid}`}
+                            variant="outline"
+                            className="font-mono text-[10.5px]"
+                          >
+                            campaign: {cid}
+                          </P.Badge>
+                        ))}
+                        {runIds.map((rid) => (
+                          <P.Badge
+                            key={`run-${rid}`}
+                            variant="outline"
+                            className="font-mono text-[10.5px]"
+                          >
+                            run: {rid}
+                          </P.Badge>
+                        ))}
+                        {collectionIds.map((colId) => {
+                          const col = collectionById.get(colId);
+                          const isPrivate = col?.kind === "private";
+                          const label = col
+                            ? `${col.name} (${formatKbCollectionKindLabel(col.kind)})`
+                            : colId;
+                          return (
+                            <P.Badge
+                              key={`col-${colId}`}
+                              variant="outline"
+                              data-testid={`policy-token-col-${g.id}-${colId}`}
+                              className={
+                                isPrivate
+                                  ? "border-needs-edge bg-needs-tint font-mono text-[10.5px] text-needs"
+                                  : "font-mono text-[10.5px]"
+                              }
+                            >
+                              kb: {label}
+                            </P.Badge>
+                          );
+                        })}
+                      </>
+                    )}
+                  </div>
+                </div>
+                <P.Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={Boolean(g.revoked)}
+                  onClick={() => onRevoke(g.id)}
+                  className="shrink-0 self-start border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong sm:self-auto"
+                >
+                  Revoke
+                </P.Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+  const [dlg, setDlg] = useState({ open: false, busy: false, err: "", secret: "" });
+  const view = useAsync(async () => {
+    const [tokRes, kbRes] = await Promise.all([
+      Api.listTokens({ includeRevoked: false }, client),
+      Api.listKbCollections({}, client).catch(() => ({ collections: [] as Api.KbCollection[] })),
+    ]);
+    return { grants: tokRes.grants, collections: kbRes.collections };
+  });
+  const grants = view.data?.grants ?? [];
+  const collections = view.data?.collections ?? [];
 
   const setOpen = (open: boolean) => {
-    if (!open) f.reset();
     setDlg({ open, busy: false, err: "", secret: "" });
   };
-  const onCreate = (e: FormEvent) => {
-    e.preventDefault();
+  const onCreate = (payload: CreatePolicyTokenPayload) => {
     setDlg((d) => ({ ...d, busy: true, err: "" }));
-    const { label, kind, profile } = f.values;
-    void client.call("tokens.create", { label: label.trim(), principalKind: kind, profile }).then(
+    void Api.createToken(payload, client).then(
       async (r) => {
         setDlg({ open: true, busy: false, err: "", secret: r.token });
         await view.reload();
@@ -1738,9 +2158,9 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
       (er) => setDlg((d) => ({ ...d, busy: false, err: Api.errMsg(er) })),
     );
   };
-  const onRevoke = (grantId: string) => () => {
+  const onRevoke = (grantId: string) => {
     setErr("");
-    void client.call("tokens.revoke", { grantId }).then(
+    void Api.revokeToken(grantId, client).then(
       () => view.reload(),
       (e) => setErr(Api.errMsg(e)),
     );
@@ -1749,199 +2169,104 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   return (
     <M.Group
       title="Delegation & PolicyGrant tokens"
-      about="Grant operators or external orchestrators scoped API/MCP autonomy while keeping internal run workers walled from the Door and Judge."
+      about="Grant operators or external orchestrators scoped API/MCP autonomy and explicit private KB vault access while keeping internal run workers walled from the Door and Judge."
     >
-      {/* Role capability matrix matching mockup Screen 6b */}
-      <div className="overflow-hidden rounded-md border bg-card">
+      {/* Role capability & KB isolation matrix matching View 5 */}
+      <div className="overflow-hidden rounded-md border bg-card" data-testid="policy-role-matrix">
         <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet sm:hidden">
           Swipe horizontally to compare all roles →
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[520px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[460px] border-collapse text-left text-[11.5px] sm:min-w-0">
             <thead>
-              <tr className="border-b bg-surface-header text-[11.5px] font-semibold text-quiet">
-                <th scope="col" className="px-3 py-2 font-semibold">
-                  Role / Profile
+              <tr className="border-b bg-surface-header text-[11px] font-semibold text-quiet">
+                <th scope="col" className="px-2.5 py-2 font-semibold">
+                  Profile
                 </th>
-                <th scope="col" className="px-3 py-2 font-semibold">
-                  Campaigns &amp; Promote
+                <th scope="col" className="px-2.5 py-2 font-semibold">
+                  Campaigns &amp; Compute
                 </th>
-                <th scope="col" className="px-3 py-2 font-semibold">
-                  Compute &amp; Settings
+                <th scope="col" className="px-2.5 py-2 font-semibold">
+                  KB &amp; Private Vaults
                 </th>
-                <th scope="col" className="px-3 py-2 font-semibold">
-                  Plugins &amp; Tokens
-                </th>
-                <th scope="col" className="px-3 py-2 font-semibold">
+                <th scope="col" className="px-2.5 py-2 font-semibold">
                   Judge Isolation
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y text-foreground">
               <tr>
-                <td className="px-3 py-2 font-semibold">owner</td>
-                <td className="px-3 py-2 text-good">Full</td>
-                <td className="px-3 py-2 text-good">Full</td>
-                <td className="px-3 py-2 text-good">Full</td>
-                <td className="px-3 py-2 text-soft">External to worker</td>
+                <td className="px-2.5 py-2 font-semibold">owner</td>
+                <td className="px-2.5 py-2 text-good">Full</td>
+                <td className="px-2.5 py-2 text-good">Full (interactive session)</td>
+                <td className="px-2.5 py-2 text-soft">External to worker</td>
               </tr>
               <tr className="bg-surface-header">
-                <td className="px-3 py-2 font-mono font-semibold text-brand-accent">
+                <td className="px-2.5 py-2 font-mono font-semibold text-brand-accent">
                   autonomous_delegate
                 </td>
-                <td className="px-3 py-2 text-good">100% Full</td>
-                <td className="px-3 py-2 text-good">100% Full + terminal</td>
-                <td className="px-3 py-2 text-quiet">Opt-in via custom grant</td>
-                <td className="px-3 py-2 text-soft">External to worker</td>
+                <td className="px-2.5 py-2 text-good">Full API / MCP (no owner creds)</td>
+                <td className="px-2.5 py-2">
+                  <span className="font-mono">kb:read/write</span>{" "}
+                  <span className="text-quiet">(private via collectionIds)</span>
+                </td>
+                <td className="px-2.5 py-2 text-soft">External to worker</td>
               </tr>
               <tr>
-                <td className="px-3 py-2 font-semibold">operator</td>
-                <td className="px-3 py-2">
-                  <span className="text-good">Start / Steer / Rejudge</span>{" "}
+                <td className="px-2.5 py-2 font-semibold">operator</td>
+                <td className="px-2.5 py-2">
+                  <span className="text-good">Start / Steer / Compute</span>{" "}
                   <span className="text-quiet">(escalates promote)</span>
                 </td>
-                <td className="px-3 py-2">
-                  <span className="text-good">Compute manage</span>{" "}
-                  <span className="text-quiet">/ Settings read</span>
+                <td className="px-2.5 py-2">
+                  <span className="font-mono">kb:read/write</span>{" "}
+                  <span className="text-quiet">(scoped)</span>
                 </td>
-                <td className="px-3 py-2 text-quiet">None</td>
-                <td className="px-3 py-2 text-soft">External to worker</td>
+                <td className="px-2.5 py-2 text-soft">External to worker</td>
               </tr>
               <tr>
-                <td className="px-3 py-2 font-semibold">viewer</td>
-                <td className="px-3 py-2 text-quiet">Read only</td>
-                <td className="px-3 py-2 text-quiet">Read only</td>
-                <td className="px-3 py-2 text-quiet">None</td>
-                <td className="px-3 py-2 text-soft">External to worker</td>
+                <td className="px-2.5 py-2 font-semibold">viewer</td>
+                <td className="px-2.5 py-2 text-quiet">Read only</td>
+                <td className="px-2.5 py-2 text-quiet">
+                  <span className="font-mono">kb:read</span> (scoped)
+                </td>
+                <td className="px-2.5 py-2 text-soft">External to worker</td>
               </tr>
               <tr className="bg-surface-header/70">
-                <td className="px-3 py-2 font-mono font-semibold">run_worker / advisor</td>
-                <td className="px-3 py-2 text-wrong">Structurally blocked</td>
-                <td className="px-3 py-2 text-wrong">Structurally blocked</td>
-                <td className="px-3 py-2 text-wrong">Structurally blocked</td>
-                <td className="px-3 py-2 font-semibold">Cannot read or write Judge</td>
+                <td className="px-2.5 py-2 font-mono font-semibold">run_worker / advisor</td>
+                <td className="px-2.5 py-2 text-wrong">403 Blocked</td>
+                <td className="px-2.5 py-2 text-wrong">Private vaults blocked</td>
+                <td className="px-2.5 py-2 font-semibold">Cannot read/write Judge</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      {/* Active PolicyGrant tokens card */}
-      <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2.5">
-          <div className="min-w-0">
-            <strong className="block text-[13px] font-semibold text-foreground">
-              Active API / MCP PolicyGrant tokens
-            </strong>
-            <span className="text-xs text-quiet">
-              Active secrets are never displayed again after creation
-            </span>
-          </div>
-          <M.Act look="main" icon={PlusIcon} onClick={() => setOpen(true)}>
-            Create token
-          </M.Act>
-        </div>
-
-        {view.loading ? (
-          <div className="p-4">
-            <M.Loading what="Loading tokens" />
-          </div>
-        ) : view.error ? (
-          <div className="p-4">
-            <M.Failure said={view.error} again={() => void view.reload()} />
-          </div>
-        ) : !grants.length ? (
-          <div className="px-4 py-4 text-xs text-quiet">
-            No active policy tokens minted yet. Create one to grant API or MCP access.
-          </div>
-        ) : (
-          <div className="divide-y">
-            {grants.map((g) => {
-              const caps = g.capabilities.includes("*")
-                ? "all capabilities"
-                : `${g.capabilities.length} capabilities`;
-              return (
-                <div
-                  key={g.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
-                >
-                  <div className="flex min-w-0 flex-1 flex-col gap-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="font-mono text-[13px] font-semibold text-foreground">
-                        {g.label}
-                      </strong>
-                      <P.Badge variant="outline" className="font-mono text-[11px]">
-                        {g.principalKind}
-                      </P.Badge>
-                      <M.Status tone={g.revoked ? "none" : "good"}>
-                        {g.revoked ? "Revoked" : "Active"}
-                      </M.Status>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-quiet">
-                      <span className="font-mono">{caps}</span>
-                      {g.expiresAt && <span>· expires {g.expiresAt}</span>}
-                    </div>
-                  </div>
-                  <P.Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={Boolean(g.revoked)}
-                    onClick={onRevoke(g.id)}
-                    className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
-                  >
-                    Revoke
-                  </P.Button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <PolicyTokensPanel
+        grants={grants}
+        collections={collections}
+        loading={view.loading}
+        error={view.error ?? ""}
+        onReload={() => void view.reload()}
+        onCreateOpen={() => setOpen(true)}
+        onRevoke={onRevoke}
+      />
 
       <M.ResponsiveDialog
         open={dlg.open}
         onOpenChange={setOpen}
         title="Create policy token"
-        description="Mint a scoped bearer token. Copy it now; it cannot be shown again."
+        description="Mint a scoped PolicyGrant bearer token. Tokens are immutable once minted; copy it now."
       >
         {!dlg.secret ? (
-          <M.Form onSubmit={onCreate}>
-            <FieldInput
-              f={f.bind(
-                "label",
-                "Label",
-                "Human-readable name for this token shown in the active tokens list and audit log (for example, ci-runner).",
-              )}
-              req
-              ph="ci-runner"
-            />
-            <FieldSelect
-              f={f.bind(
-                "kind",
-                "Principal kind",
-                "Caller identity recorded on requests: operator_token for humans, delegated_agent for external orchestrators, or ci_token for automation.",
-              )}
-              options={["operator_token", "delegated_agent", "ci_token"]}
-            />
-            <FieldSelect
-              f={f.bind(
-                "profile",
-                "Capability profile",
-                "Permission tier for this token; see the role matrix above. Internal run workers remain structurally blocked from the Door and Judge.",
-              )}
-              options={["viewer", "operator", "autonomous_delegate", "owner"]}
-            />
-            {dlg.err && <M.FormError>{dlg.err}</M.FormError>}
-            <M.Acts>
-              <M.Act type="button" onClick={() => setOpen(false)}>
-                Cancel
-              </M.Act>
-              <M.Act look="main" type="submit" disabled={dlg.busy}>
-                {dlg.busy ? "Minting..." : "Create token"}
-              </M.Act>
-            </M.Acts>
-          </M.Form>
+          <CreatePolicyTokenForm
+            collections={collections}
+            busy={dlg.busy}
+            error={dlg.err}
+            onCancel={() => setOpen(false)}
+            onSubmit={onCreate}
+          />
         ) : (
           <div className="flex flex-col gap-4">
             <p className="text-sm text-soft">

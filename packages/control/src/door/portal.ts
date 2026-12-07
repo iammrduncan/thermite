@@ -62,7 +62,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns events logs llm_requests runs attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
+  "auth system campaigns events logs llm_requests runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);

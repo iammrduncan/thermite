@@ -554,7 +554,14 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       },
       executeEffect: opts.executeEffect,
     }));
-  const kb = opts.kb ?? createKnowledgeStore({ sql, pluginHost, bus });
+  const kb =
+    opts.kb ??
+    createKnowledgeStore({
+      sql,
+      pluginHost,
+      bus,
+      ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
+    });
   const gitSigningKey = secrets?.deriveSubkey?.("wire-git-token-v1");
   const jobTokens =
     opts.jobTokens ??
@@ -711,6 +718,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       const attemptId = job?.attemptId ?? null;
       const laneId = job?.laneId ?? null;
       const jobKind = job?.kind;
+      const executionRole =
+        typeof recObj.executionRole === "string" && recObj.executionRole
+          ? recObj.executionRole
+          : job?.executionRole;
       const machineId =
         (typeof recObj.machineId === "string" && recObj.machineId
           ? recObj.machineId
@@ -737,6 +748,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         : isPrepareRuntimeJob
           ? "prepare_log"
           : "attempt_log";
+      const logMeta: Record<string, unknown> = {
+        ...(jobKind ? { jobKind } : {}),
+        ...(executionRole ? { executionRole } : {}),
+      };
       logIngestWriter.push({
         streamId: `job:${jobId}`,
         source,
@@ -750,7 +765,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         laneId,
         text,
         atMs,
-        ...(jobKind ? { meta: { jobKind } } : {}),
+        ...(Object.keys(logMeta).length ? { meta: logMeta } : {}),
       });
       if (!runId) return;
       void doorBus
@@ -762,6 +777,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           ...(attemptId ? { attemptId } : {}),
           ...(laneId ? { laneId } : {}),
           ...(jobKind ? { jobKind } : {}),
+          ...(executionRole ? { executionRole } : {}),
           ...(stepId ? { stepId } : {}),
           ...(rawStream ? { stream: rawStream } : {}),
           ...(seq !== undefined ? { seq } : {}),

@@ -15,6 +15,7 @@ type ToolBase = { name: string; description: string; inputSchema: ObjRec; idempo
 type ToolFn = { writes?: boolean; execute(input: unknown, ctx: ToolCtx): P<unknown> };
 export type HarnessTool = R<ToolBase> & ToolFn;
 type ApiShape = "openai_chat" | "openai_responses" | "anthropic_messages" | "gateway" | "plan";
+/** `"planner"` is deprecated and retained solely for external harness plugin compatibility (0 breaks). */
 type Role = "worker" | "research" | "planner" | "advisor" | "check";
 type Model = { id: string; effort?: string; contextWindow?: number; maxOutputTokens?: number };
 type Prov1 = { id: string; authKind: AuthKind; apiShape: ApiShape };

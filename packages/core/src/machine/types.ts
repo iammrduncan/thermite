@@ -1,3 +1,4 @@
+import type { ReadOnlyMount, WallCacheMount } from "../plugin/wall.ts";
 import type { ActorRef } from "../policy/index.ts";
 
 export type RunMode = "hill_climb" | "goal" | "research";
@@ -20,6 +21,7 @@ export type JobKind =
   | "self_test"
   | "prune_cache"
   | "artifact_op";
+export type ExecutionRole = "judge" | "worker_preview" | "baseline" | "clean_room" | "prepare";
 export type JobOutcome = "ok" | "invalid" | "crash_infra" | "timeout" | "cancelled";
 export type JobStepKind = "build" | "check" | "goal";
 export type JobStepOutcome = JobOutcome | "skipped";
@@ -50,7 +52,9 @@ export type ModeRuntimeRequirements = Readonly<{
 }>;
 export type ResearchDecision = "support" | "refute" | "inconclusive" | "pivot" | "continue";
 export type Certainty = "low" | "medium" | "high" | "verified";
-export type AdvisorRole = "auditor" | "teacher" | "strategist" | "reviewer";
+export type AdvisorRole = "auditor" | "teacher" | "reviewer";
+/** Retained strictly for historical event replay (`advisor.completed { role: "strategist" }`). */
+export type LegacyAdvisorRole = AdvisorRole | "strategist";
 export type AuditFindingKind = "clean" | "note" | "defect" | "gaming";
 export type DirectiveKind = "avoid" | "focus" | "constraint";
 export type NeedResolution = "approve" | "decline" | "override" | "resume" | "dismiss";
@@ -58,7 +62,7 @@ export type AuditTimeoutAction = "proceed" | "need_owner";
 export type VerdictOutcome = "pass" | "fail" | "improve" | "regress" | "neutral" | "invalid";
 export type GitAction = "push" | "pr" | "tag" | "none";
 export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
-export type ModelRole = "worker" | "planner" | "advisor" | "research";
+export type ModelRole = "worker" | "advisor" | "research";
 export type ModelApplyMode = "next_attempt" | "apply_now";
 export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutable";
 export type CampaignRevisionTier = "initial" | "bootstrap" | "runtime" | "scope" | "judge";
@@ -79,9 +83,14 @@ export const GOAL_STAGE_RANK: Readonly<Record<GoalFrontierStage, number>> = {
 export const DEFAULT_GOAL_WIP_REPAIR_LIMIT = 3;
 export const MAX_CAMPAIGN_REVISIONS = 50;
 
-type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs";
+type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs" | "ideas";
 export type ProjectionTable = PT;
-type NK1 = "infra_paused" | "build_loop" | "planner_failed" | "research_oscillation";
+type NK1 =
+  | "infra_paused"
+  | "build_loop"
+  | "planner_failed"
+  | "research_oscillation"
+  | "goal_stalled";
 type NK2 = "audit_hold" | "audit_timeout" | "approval" | "custom";
 export type NeedKind = NK1 | NK2;
 
@@ -92,16 +101,20 @@ export const DEFAULT_CANCEL_GRACE_MS = 30_000;
 export const DEFAULT_PREWARM_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_ARTIFACT_OP_TIMEOUT_MS = 60_000;
 export const PREP_TOKEN_GRACE_MS = 60_000;
+export const DEFAULT_TEACHER_INTERVAL_MS = 3_600_000;
+export const DEFAULT_TEACHER_LEASE_MS = 300_000;
 export const DEFAULT_BREAKER_CONFIG = {
   infraCrashLimit: 3,
   identicalBuildLimit: 5,
-  plannerInvalidEpochLimit: 2,
   oscillationRounds: 3,
   auditTimeoutMs: 300_000,
   onAuditTimeout: "need_owner" as AuditTimeoutAction,
   advisorCooldownMs: 60_000,
   defaultJobTimeoutMs: 600_000,
   goalWipRepairLimit: DEFAULT_GOAL_WIP_REPAIR_LIMIT,
+  teacherIntervalMs: DEFAULT_TEACHER_INTERVAL_MS,
+  teacherLeaseMs: DEFAULT_TEACHER_LEASE_MS,
+  ideaLeaseMs: 900_000,
   harness: "libfx",
 } as const;
 
@@ -272,6 +285,12 @@ export type PendingArtifactSyncState = R<{
   requiredMachineIds?: Strs;
   readyMachineIds?: Strs;
 }>;
+export type CampaignBuildCacheSpec = R<{
+  enabled?: boolean;
+  paths?: Strs;
+  env?: Readonly<Record<string, string>>;
+  maxGb?: number;
+}>;
 export type CampaignRuntimeSpec = R<{
   image?: string;
   dockerfile?: string;
@@ -287,6 +306,7 @@ export type CampaignRuntimeSpec = R<{
   mounts?: readonly CampaignRuntimeMount[];
   env?: Readonly<Record<string, string>>;
   hostEnvAllowlist?: Strs;
+  buildCache?: CampaignBuildCacheSpec;
 }>;
 type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
 export type ResearchRoundEntry = R<Round & { recordedAt: number }>;
@@ -336,11 +356,34 @@ export type LaneTask = R<Task & { editablePaths?: Strs; metadata?: Meta }>;
 type TurnBase = { runId: string; epoch: number; mode: RunMode; model?: string };
 export type TurnContext = Omit<LaneTask, "harness"> & R<TurnBase & { championAttemptId?: string }>;
 type Dir1 = { id: string; kind: DirectiveKind; instruction: string; laneId?: string };
-type Dir2 = { pathPattern?: string; condition?: string; sourceRole?: AdvisorRole };
+type Dir2 = { pathPattern?: string; condition?: string; sourceRole?: LegacyAdvisorRole | "owner" };
 export type ScopedDirective = R<Dir1 & Dir2 & { createdAt?: number; expiresAt?: number }>;
+export type TeacherRunLease = R<{
+  token: string;
+  startedAt: number;
+  leaseUntil: number;
+  reason: string;
+}>;
+export type JobHiddenRepoSpec = R<{
+  repoUrl: string;
+  commitRef: string;
+  jobToken: string;
+  mountAt?: string;
+}>;
+export type JobHiddenMountSpec = ReadOnlyMount;
 type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string };
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
-export type JobSpec = R<Job1 & Job2 & { goalId?: string; rejudgeOf?: string; reason?: string }>;
+type Job3 = {
+  goalId?: string;
+  rejudgeOf?: string;
+  reason?: string;
+  executionRole?: ExecutionRole;
+  cacheMounts?: readonly WallCacheMount[];
+  hiddenRepo?: JobHiddenRepoSpec;
+  hiddenMounts?: readonly JobHiddenMountSpec[];
+  cleanRoom?: boolean;
+};
+export type JobSpec = R<Job1 & Job2 & Job3>;
 type MS1 = { providerId?: string; providerKind?: string; modelId?: string };
 type MSpec = MS1 & { effort?: ReasoningEffort };
 export type ModelSpec = R<MSpec>;
@@ -355,7 +398,6 @@ type AdvModels1 = {
 };
 type AdvModels2 = {
   auditor?: ModelSpec;
-  strategist?: ModelSpec;
   reviewer?: ModelSpec;
 };
 export type AdvisorModelsConfig = R<AdvModels1 & AdvModels2>;
@@ -366,7 +408,6 @@ type AdvModelsPatch1 = {
 };
 type AdvModelsPatch2 = {
   auditor?: MP;
-  strategist?: MP;
   reviewer?: MP;
 };
 export type AdvisorModelsConfigPatch = R<AdvModelsPatch1 & AdvModelsPatch2>;
@@ -381,6 +422,7 @@ export type RunModelConfigPatch = R<
 type Prov1 = { providerId?: string; providerKind?: string; providerName?: string };
 type Prov2 = { modelId: string; effort?: string; harness?: string };
 export type AttemptModelProvenance = R<Prov1 & Prov2>;
+export type GoalKind = "deterministic" | "llm" | "hybrid";
 export type BootstrapGoalSpec = R<{
   id: string;
   run: string;
@@ -388,6 +430,11 @@ export type BootstrapGoalSpec = R<{
   op?: GuardOp;
   value?: number;
   review?: boolean;
+  watchPaths?: Strs;
+  kind?: GoalKind;
+  rubric?: string;
+  judgeId?: string;
+  hidden?: boolean;
 }>;
 type BProp1 = {
   yaml: string;
@@ -444,19 +491,21 @@ type Usage1 = { inputTokens: number; outputTokens: number; cacheReadTokens: numb
 type Usage2 = { cacheWriteTokens: number; reasoningTokens?: number; costUsd: number | null };
 export type UsageTotals = R<Usage1 & Usage2 & { calls: number }>;
 type Cfg1 = { mode: RunMode; live: boolean; gitPolicy: GitChampionPolicy; harness?: string };
-type Cfg2 = { plannerModel?: string; plannerFallbackModel?: string; infraCrashLimit?: number };
-type Cfg3 = { identicalBuildLimit?: number; plannerInvalidEpochLimit?: number };
-type Cfg4 = { oscillationRounds?: number; auditTimeoutMs?: number; advisorCooldownMs?: number };
-type Cfg5 = {
+type Cfg2 = { infraCrashLimit?: number; identicalBuildLimit?: number };
+type Cfg3 = { oscillationRounds?: number; auditTimeoutMs?: number; advisorCooldownMs?: number };
+type Cfg4 = {
   onAuditTimeout?: AuditTimeoutAction;
   defaultJobTimeoutMs?: number;
   goalWipRepairLimit?: number;
+  teacherIntervalMs?: number;
+  teacherLeaseMs?: number;
+  ideaLeaseMs?: number;
   caps?: RunCaps;
   resources?: ResourceAllocation;
   models?: RunModelConfig;
   kb?: RunKbConfig;
   dismissedDirectiveIds?: Strs;
 };
-export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4 & Cfg5>;
+export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4>;
 export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &
   R<{ models?: RunModelConfigPatch | null }>;
