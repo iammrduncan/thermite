@@ -13,8 +13,9 @@ Confirm every gate passes locally and in CI on the final commit of `v1` before t
 # 1. Fast workspace check pipeline (typecheck, Biome lint, check:public, check:design, all tests, build:ui)
 npm run check -- --all
 
-# 2. Verify auto-generated API/MCP/CLI reference is exact
+# 2. Verify auto-generated API/MCP/CLI reference and public JSON registries are exact
 node --experimental-strip-types scripts/generate-api-docs.mjs --check
+node --experimental-strip-types scripts/generate-registries.mjs --check
 
 # 3. Verify shell syntax on install and lifecycle scripts
 bash -n setup.sh deploy/thermite && sh -n join.sh
@@ -34,6 +35,7 @@ Checklist before running git cutover:
 - [ ] All CI jobs (`checks`, `integration-services` on real PG 18 `pgvector` + NATS 2.15.1, and `gitleaks`) are green on `origin/v1`.
 - [ ] Zero untracked files, zero `check:public` hits, zero gitleaks findings.
 - [ ] `deploy/compose.yaml` pins exact SHA-256 digests for `nats:2.15.1-alpine` and `pgvector/pgvector:0.8.7-pg18-trixie` and mounts zero host Docker/Podman sockets.
+- [ ] All 3 public `schemaVersion: 1` registry JSON files (`docs/_site/public/examples/registry.json`, `docs/_site/public/plugins/registry.json`, `docs/_site/public/releases.json`) exist as a `v1.0.0` pre-cutover gate, match `DEFAULT_SYSTEM_REGISTRIES` and **Setup › System › System Registries** (`settings.registries`) in code, pass `scripts/generate-registries.mjs --check` (using live `minThermite` + additive optional `category?`/`provides?`/`defaultEnabled?`/`ui?` on `PluginManifestSchema` across `plugins/*/plugin.json` and bundled `packages/control/src/plugins/{git-sync,nats}/plugin.json`), and have `Content-Type: application/json; charset=utf-8`, `Cache-Control: public, max-age=300, stale-while-revalidate=3600`, and `Access-Control-Allow-Origin: *` headers in `docs/_site/public/_headers`.
 - [ ] Clean-VM smoke checklist (Section 4) signed off by the owner.
 
 ---
@@ -147,5 +149,10 @@ Run on a clean Linux VM (e.g., Ubuntu 24.04 or Debian 12 with `systemd`, `x86_64
 
 - [ ] Publish container image `ghcr.io/iammrduncan/thermite:v1.0.0` (multi-arch `linux/amd64` + `linux/arm64`) and verify digest.
 - [ ] Publish GitHub Release `v1.0.0` with changelog notes and link to `release/v0.2` for existing v0.2 operators.
-- [ ] Deploy `setup.sh`, `join.sh`, and `agent-setup.txt` to `https://usethermite.com/` and smoke-test `curl -fsSL https://usethermite.com/setup.sh | bash -s -- --help`.
+- [ ] Deploy `setup.sh`, `join.sh`, `agent-setup.txt`, and the 3 public JSON registries to `https://usethermite.com/` (from `docs/_site/public/` via Cloudflare Pages on `main`) and smoke-test:
+  - `curl -fsSL https://usethermite.com/setup.sh | bash -s -- --help`
+  - `curl -fsSL https://usethermite.com/examples/registry.json | jq '.schemaVersion'` (`1`)
+  - `curl -fsSL https://usethermite.com/plugins/registry.json | jq '.schemaVersion,.plugins[0].minThermite'` (`1`, semver)
+  - `curl -fsSL https://usethermite.com/releases.json | jq '.schemaVersion,.latest'` (`1`, `"1.0.0"`)
+  - *(Permanent compatibility note: treat these 3 public URLs as frozen `schemaVersion: 1` additive-only contracts after `v1.0.0` launches — never delete, rename, or break them in future site/docs refactors.)*
 - [ ] Announce Wave 1 (`v1.0.0`) complete and unlock Wave 2 plugin goals (Goal 9: `harness-claude` / `harness-agy`).

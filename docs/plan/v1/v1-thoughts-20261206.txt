@@ -1,0 +1,147 @@
+Thermite v1 Thoughts
+
+
+# intro
+
+I want to review how campaigns are working today.
+
+We have a great architecture and strong structural base for v1 now. Things are there but not quite how I think these modes should be ran.
+
+I’m going to list out ideas on all 3 modes and the roles of different agents etc. 
+
+# Tenants and philosophies
+ (this is in addition to core tenants we have already defined and something I want to double click on in this doc) 
+
+One of the core tenants of v1 is that workers do writing of attempt and submit them, and they get judged independently by judge agents and run_experimet. So it’s a mix of deterministic and non-deterministic judging. In the future we also want judges to be able to be decision 1 / system 1 type models like laya/gemini-decision/clef/jev and others.
+
+Another core tenant that is included our core campaign type plugins (hill climb, goal, research) is that workers need help. They need advanced capable models with research tools to be able to do research, ideate, and inject teachings into the campaign workers and system. 
+
+We often managed this with an idea queue. And it should really be a priority queue so it can have high priority and low priority etc. 
+
+Where do these ideas come from? Judges can submit, workers can submit, techers, etc can submit. I can submit, thermy (coming soon) can submit, and external agents via MCP can submit. 
+
+These ideas are typically implementation ideas, but in research campaign they could be ideas on where to go look, a research path untaken, etc.
+
+Everything is logged, traced, and repayable. Because everything later can be used as training data for models, debugging, and scientific proof of what was done (or not done)
+
+# Lets deep dive into each campaign:
+
+There was a lot of research that went into creating 0.2.x of thermite and its campaigns. These are the core campaigns, and folks can add new ones or modify existing ones via plugins.
+
+## Auto Research:
+
+(This one does not exist but it is a vision to have). Auto Research uses Research + Goal + Hill Climb to build a full scientific lab that is interacted with and steered over many phases. 
+
+Give thesis and hypothesis. 
+Deep research is done on this. 
+Then hypothesis and core systems needed to prove it in code execution are setup as a goal.
+After goal is completed then hillclimb is setup to improve it.
+It can fan out 1 thesis / research -> many goals -> many hillclimbs.
+
+We want to make sure our other campaign types are extremely solid before we attempt this system.
+
+## Research:
+
+This is a deep research campaign. One of the problem with existing deep research systems or asking a model / harness to do research is often they work for 5-30 minutes and then wrap up. When the diamond in the ruff might have been an hour or two away. So you set a minimum time that the system has to run and then a progress cooldown timer as backup (after minimum time, if it makes no progress after x time it wraps up). The main outcome is a write up full research paper and outcome (may have many types of things being answered or types of paper outputs depending on the research kind/task).
+
+Things a research campaign might have: 
+
+- Objective (what are we trying to do. This is required at a minimum and could be as simple as “find out everything about xyz and report back”)
+- Questions (optional) . What specific questions do we want answered? System works towards a judge level of answered (not answered, minimally answered, thorough, etc or however we rank the quality of outcomes). They can also be claims of hypothesis that we want to prove.
+- Thesis (optional) … The core purpose to back up and verify claim.
+
+Throughout a research agents might propose new questions/hypothesis related to the thesis that the owner can add to the list and then broadens the research.
+
+Throughout a research campaign anyone can submit ideas just like any other campaign that queues up research directions etc.
+
+The outcome of this is a paper + sub papers (one for each question/thesis/hypothesis) and one overarching paper. 
+
+As with any thermite campaign everything should be saved (raw research notes, traces, raw data scraped to prove data, etc). All sources should be included in raw output data.
+
+## Goal:
+
+Almost every harness out there includes a `/goal` mode these days. That allows you to set a goal and then its arbitrarily check by  a smaller judge model typically to decide when to stop. 
+
+Our goal is different. 
+
+It is 1 to many goals. Each one judged independently and verified.
+
+A goal may be deterministic or non-deterministic. Deterministic can be proved purely by run_experiment passing, a build passing, or whatever command is submitted to pass. Non-determinist requires an LLM judge to review to see if it is actually completed. Deterministic may be a hypothesis being proved and may have a set of public and hidden execution bits (Public can be seen by a worker, hidden cannot). Typically hidden is in a separate repo or directly sent in via container or something.
+
+One failure mode I have seen in v0.1.x of thermite and I think in v0.2.x is that at one point it tried to run through every Goal in order with every attempt. Which some goals take a long time. And thus could take hours to run the goal, especially if against a gpu or something that is compute bottlenecked.
+
+We want goals to be targetable for an attempt (Which I think we already have now) and only if that code affects the other goals do we run them to validate regression if the other goals were not targeted for the attempt (aka maybe one attempt supports many goals that are currently not passing). 
+
+In this way we can have more 1 to many goals, operated on, and validated as fast as possible while keeping judging and working separate and maintaining scientific separation.
+
+It maintains similar system to other goals in our core campaign plugins. Teachers and judges. Teachers need to be providing insight, additional research, help set priorities via the idea queue,  etc. 
+
+## Hill Climb:
+
+Hill climb is our bread and butter. It’s what people rant and rave about thermite for. It has proved itself time and time again for improving something. 
+
+The main goal is picking a primary outcome and improving it. That could be a metric, stat, result of something executed, etc… You can have primary and secondary metrics. Secondary metrics help break a tiebreaker. You can also have guard metrics that prevent you from gaming the system by improving one thing at the sake of another thing. You can also have information only metrics that are things important to capture for explorer and other dashboard views of the run. 
+
+Hill climb uses run_experiment to run a build command, set of experiments, benchmarks etc to capture all the metrics and validate it works.   Workers can submit run experiment to validate their work before the submit an attempt. Judges then use run experiment with the public set of benchmarks, and then test held out test cases etc. This prevents the workers from benchmaxing or fitting the experiment just to the benchmark. 
+
+Hill climbs run indefinitely until a goal is hit on the metric, the user stops the run, or optionally x number of failed attempts happen (off by default). 
+
+Each champion is committed and pushed up to the repo cloned down for the.
+
+Every worker works on a small change to push the metric in the direction it supposed to be going for. It in the campaign brief should describe to the agents the goal of the campaign. Every idea it pulls then describes the idea they should try.
+
+Ideas are organized and prioritized by planner/teachers etc (or owners/mcp agents). Anyone may submit an idea to the queue.
+
+
+# Knowledge Base
+
+The knowledge base needs to include lots of information that becomes accessible to workers, judges, teachers, over map, etc…
+
+- Attempt outcomes (as an exposed attempt log, not duplicated to kb)
+- Lessons/learnings/surprises/memories -> bite sized nuggets of information recorded by any agent for any agent to read/know about/search.
+- Research notes, reports, sources, outcomes on teacher research, external docs downloaded and fetched, etc… Searchable as a corpus of data created by the agents, created by research, etc.
+- Planning docs, phases, goals, ideas and notes about them, etc.
+- Others as they come later.
+
+The kb should be explorable with file trees and allow you to view any doc recorded, downloaded, added to the kb. It should allow users to upload via api/mcp/ui new kb items, update them, etc…
+
+# Templates
+
+We want to offer quick start templates across many domains, markets, industries, etc for using thermite. These allow folks to get quick ideas on how to do things, and we store the config as campaign configs in examples on our repo, which are served over an examples registry on our website for folks to browse in thermite. They can click start on any template, assign resources/devices, and let ti rip.
+
+# skills / map
+
+We want folks to be able to add skills and MCP’s to thermite, browse public ones on skills.sh and GitHub mcp lists, as well as mcp’s we add to the list or skills we provide as `thermite` skills/mcps. (Similar to how we do this in fxbot).
+
+These are then assigned to specific agents for a campaign or given to all agents.
+
+# Parallelism and Device reservations
+
+Every campaign type has lanes. One to many lanes. This determines the amount of parallel workers you can have running in a campaign. On a research campaign this purely limits the number of parallel researchers pulling ideas and contributing to the work. Judges judge their work, and then final reports on finished questions/hypothesis things. Workers can be added/removed during live run. Workers pull work from the idea queue, they are not left to fend for themselves.
+
+In a goal/hillclimb campaign there may be many things that restrict number of workers, but they are configurable in the campaign config and can be changed during a live run as well. 
+
+For workers that work with devices such as GPUs etc, they can use resources assigned to them.
+
+Devices are assigned to a resource pool for a campaign. They go as follows: 
+1. Any Judge
+2. Any worker
+3. Any worker any judge
+4. Worker lane-x (assigned to specific worker)
+
+The number of judges is defined by how many items in flight can be judged at once. Attempts queue up waiting for judges. Let’s say we have 3 gpu and 1 whole gpu is needed for a run_experiment. That means we may assign 1 GPU to workers and 2 GPUs to judges and two judges can run in parallel. Or lets say we have 3 gpu and we need a half GPU to run_experiment… that means we can have 2 GPUs for workers which allows 4 parallel workers run_experments to run… We could have 6 workers sharing the 4 slots and they just wait to submit their code until a slot is free. And we have 1 GPU assigned to judges which lets two parallel judge actions to happen… 
+
+This means we need the ability to not just assign a device by whole or fraction to a campaign, but also to pools and how much of that device a run_experiment needs (default whole device). (Remember machine can host many devices).
+
+Device reservations can be CPU, Memory, Disk, GPU, attached devices, etc…
+
+# Git & Exporting
+
+Runs should be exportable (especially research) outputs of research are typically committed to a repo. If no repo was provided then we create our own git repo internally and add our own git stuff. Which anyone with an api token with read access can git clone from our control server. 
+
+During campaign validation and preflight it should check the git repo referenced is pushable by thermite (has rights to do it). It should show a warning for this if it doesn’t have ability to push or cannot see it. If it can see the repo but cannot push to it, it will create a clone in our git server that it uses to track against instead of a branch on github/gitlab/bitbucket etc. Allowing folks to use our templates or work on public repos without setting up a new git repo or forking it. They can git clone our repo or git mirror (push it to a repo that they have rights to later). 
+
+Other exports is that folks may want to set a view in explorer and export that and all data that matches the explorer query etc. Which is why (docs/plan/v1/phases/explorer-all-logs.
+  md,) is so important.
+
+
