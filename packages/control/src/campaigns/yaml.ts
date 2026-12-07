@@ -4,10 +4,45 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { CampaignCase, CampaignManifest } from "@thermite/core/campaign";
+import {
+  type CampaignCase,
+  type CampaignManifest,
+  CampaignManifestSchema as CoreCampaignManifestSchema,
+  parseCampaignYaml as coreParseCampaignYaml,
+  type ParsedCampaignResult,
+} from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
+import { validateSafeRepoUrl } from "@thermite/core/git";
 
 export * from "@thermite/core/campaign";
+
+export const CampaignManifestSchema = CoreCampaignManifestSchema.superRefine((m, ctx) => {
+  if (!m.repo) return;
+  const check = validateSafeRepoUrl(m.repo);
+  if (!check.ok) {
+    ctx.addIssue({ code: "custom", path: ["repo"], message: check.error });
+  }
+});
+
+export function parseCampaignYaml(
+  yaml: string,
+  opts?: Readonly<{ strict?: boolean }>,
+): ParsedCampaignResult {
+  const parsed = coreParseCampaignYaml(yaml, opts);
+  const repo = parsed.manifest?.repo;
+  if (repo) {
+    const check = validateSafeRepoUrl(repo);
+    if (!check.ok) {
+      return {
+        valid: false,
+        mode: parsed.mode,
+        errors: [check.error, ...parsed.errors],
+        warnings: [],
+      };
+    }
+  }
+  return parsed;
+}
 
 const execFileP = promisify(execFile);
 export const MAX_SNAPSHOT_DOCKERFILE_BYTES = 64 * 1024;

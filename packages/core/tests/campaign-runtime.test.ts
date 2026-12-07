@@ -817,9 +817,9 @@ describe("Machine / Job / Attempt / Run runtime state reducers & validateCompute
   });
 });
 
-describe("Single Action Surface (CORE_ACTIONS 60, PolicyGrant, runs.confirm_bootstrap runtime)", () => {
+describe("Single Action Surface (CORE_ACTIONS 66, PolicyGrant, runs.confirm_bootstrap runtime)", () => {
   it("registers machines.prune_runtime_cache with 202 status, compute:manage capability, MCP & CLI parity, and PolicyGrant filtering", () => {
-    assert.equal(CORE_ACTIONS.length, 60);
+    assert.equal(CORE_ACTIONS.length, 66);
     const def = getCoreAction("machines.prune_runtime_cache");
     assert.equal(def.http.method, "POST");
     assert.equal(def.http.path, "/v1/machines/:machineId/runtime-cache/prune");

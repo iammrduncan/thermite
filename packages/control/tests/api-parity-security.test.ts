@@ -273,6 +273,12 @@ test("promoted CORE_ACTIONS parity: REST + ThermiteClient + MCP + 202/cache-cont
       "campaigns_list",
       "events_list",
       "attempts_diff",
+      "attempts_logs",
+      "logs_query",
+      "logs_facets",
+      "logs_context",
+      "llm_requests_list",
+      "llm_requests_get",
       "runs_bootstrap_log",
       "providers_catalog",
       "machines_local_host_get",
@@ -689,7 +695,7 @@ test("plugin routes & WebSockets enforce default-deny, auth modes, and cross-ori
 
 test("REST_NON_ACTION_ALLOWLIST is unique, exported, and strictly disjoint from CORE_ACTIONS", () => {
   assert.equal(REST_AD_HOC_ALLOWLIST, REST_NON_ACTION_ALLOWLIST);
-  assert.ok(REST_NON_ACTION_ALLOWLIST.length >= 25);
+  assert.ok(REST_NON_ACTION_ALLOWLIST.length >= 31);
 
   const coreRoutes = new Set(CORE_ACTIONS.map((a) => `${a.http.method} ${a.http.path}`));
   const seen = new Set<string>();
@@ -703,6 +709,16 @@ test("REST_NON_ACTION_ALLOWLIST is unique, exported, and strictly disjoint from 
       `Allowlist must not shadow CORE_ACTIONS route: ${key}`,
     );
     assert.ok(entry.reason.length > 5);
+  }
+  for (const required of [
+    "GET /v1/logs/live",
+    "GET /v1/git/credentials",
+    "POST /v1/git/credentials",
+    "PATCH /v1/git/credentials/:credentialId",
+    "DELETE /v1/git/credentials/:credentialId",
+    "POST /v1/git/credentials/test",
+  ]) {
+    assert.ok(seen.has(required), `Missing expected REST_NON_ACTION_ALLOWLIST route: ${required}`);
   }
 });
 

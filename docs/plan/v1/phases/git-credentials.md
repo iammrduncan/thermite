@@ -1,7 +1,7 @@
 # Sealed Git Credentials, Private Repo Mirroring & Push/PR Sync
 
 **Track:** `Phase / Architecture`  
-**Status:** `Approved` *(Locked 2026-12-04 — Ready to Build)*  
+**Status:** `Implemented (Gate 6 — Awaiting Owner Human Checks)` *(Locked 2026-12-04; Wave 1 built & verified 2026-12-07)*  
 **Intake (Gate 1):** Owner report that Git has no way to accept credentials for cloning private repos or pushing champions · Wave / Goal `v1.0`  
 **UX Mockup (Gate 4):** Verify directly in real browser (`1440px` & `390px`, Light & Dark) · **LOC bound:** `<= 1,800`
 
@@ -181,14 +181,14 @@
 ## 5. Checklist (Gate 6)
 
 **M1. Core & Security**
-- [ ] `git-remote.test.ts` passes in `< 1s` (HTTPS/SSH/SCP parsing, embedded credential refusal, host/prefix matching, port-443 aliases).
-- [ ] `git-door.test.ts` proves owner-session-only gate (`403` for `autonomous_delegate`, `owner` Bearer tokens, `run_worker`/`run_advisor`), zero MCP exposure, cross-host test rejection, and zero secret leakage in responses/errors/YAML/events.
+- [x] `git-remote.test.ts` passes in `< 1s` (HTTPS/SSH/SCP parsing, embedded credential refusal, host/prefix matching, port-443 aliases).
+- [x] `git-door.test.ts` proves owner-session-only gate (`403` for `autonomous_delegate`, `owner` Bearer tokens, `run_worker`/`run_advisor`), zero MCP exposure, cross-host test rejection, and zero secret leakage in responses/errors/YAML/events.
 
 **M2. Integration, UI & Docs**
-- [ ] `git-credentials.test.ts` proves real private clone/fetch (`ensureBareMirror`), `git ls-remote` test, SSH & HTTPS push (`git-sync`), Ed25519 keygen, temp-dir cleanup, and error redaction.
-- [ ] `deploy/Dockerfile` includes `openssh-client`; `packages/runner/src/git-fetch.ts` uses `GIT_CONFIG_COUNT` env.
-- [ ] Real browser check at `1440px` & `390px` in Light & Dark: Setup › Git credentials CRUD + deploy keygen + Test connection, New Campaign Git auth selector + `dryRun.gitCheck`, zero console errors, zero overflow.
-- [ ] `npm run check -- --all` + `generate-api-docs.mjs --check` pass; docs updated in same commit.
+- [x] `git-credentials.test.ts` proves real private clone/fetch (`ensureBareMirror`), `git ls-remote` test, SSH & HTTPS push (`git-sync`), Ed25519 keygen, temp-dir cleanup, and error redaction.
+- [x] `deploy/Dockerfile` includes `openssh-client`; `packages/runner/src/git-fetch.ts` uses `GIT_CONFIG_COUNT` env.
+- [x] Real browser check at `1440px` & `390px` in Light & Dark: Setup › Git credentials CRUD + deploy keygen + Test connection, New Campaign Git auth selector + `dryRun.gitCheck`, zero console errors, zero overflow.
+- [x] `npm run check -- --all` + `generate-api-docs.mjs --check` pass; docs updated in same commit.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Add a GitHub/GitLab PAT or generated Ed25519 deploy key in **Setup › Git & Sync**, run **Test connection** on a real private repo, start a campaign on it, and confirm champion push/PR succeeds.

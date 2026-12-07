@@ -5,6 +5,7 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
+  ArrowRightIcon,
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -1450,9 +1451,52 @@ function RuntimePreparingView({
   );
 }
 
+export function buildAttemptExplorerHash(
+  runId: string,
+  attemptId: string,
+  stepId?: string | null,
+): string {
+  const qs = new URLSearchParams({
+    run: runId,
+    attempt: attemptId,
+    source: "attempt_log",
+  });
+  if (stepId) qs.set("step", stepId);
+  return `#/explorer?${qs.toString()}`;
+}
+
+export interface AttemptLogsState {
+  readonly loading: boolean;
+  readonly loadingMore?: boolean;
+  readonly data?: Api.AttemptsLogsResult;
+  readonly error?: string;
+}
+
+function formatAttemptLogBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 ** 2) {
+    const mib = bytes / 1024 ** 2;
+    return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    const kib = bytes / 1024;
+    return `${Number.isInteger(kib) ? kib : kib.toFixed(1)} KiB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+function formatAttemptLogTime(ms: number): string {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 export function AttemptDiffPanel({
   attempt,
   run,
+  client,
+  onNavigate,
   seqById,
   diffEntry,
   compareTo,
@@ -1462,9 +1506,14 @@ export function AttemptDiffPanel({
   onInvalidate,
   onPromote,
   maxHeight = "max-h-[380px]",
+  initialSubTab = "diff",
+  initialLogsState,
+  initialStepFilter = null,
 }: {
   attempt: IndexedAttempt | undefined;
   run: Api.RunDetail;
+  client?: ThermiteClient;
+  onNavigate?: (hash: string) => void;
   seqById?: ReadonlyMap<string, number>;
   diffEntry: DiffCacheEntry | undefined;
   compareTo: Api.AttemptDiffCompareTo;
@@ -1474,11 +1523,70 @@ export function AttemptDiffPanel({
   onInvalidate: (a: IndexedAttempt) => void;
   onPromote: (a: IndexedAttempt) => void;
   maxHeight?: string;
+  initialSubTab?: "diff" | "logs";
+  initialLogsState?: AttemptLogsState;
+  initialStepFilter?: string | null;
 }) {
+  const [subTab, setSubTab] = useState<"diff" | "logs">(initialSubTab);
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(initialStepFilter);
+  const [logStream, setLogStream] = useState<"all" | "stdout" | "stderr">("all");
+  const [logsState, setLogsState] = useState<AttemptLogsState | null>(initialLogsState ?? null);
+  const [copiedLogs, setCopiedLogs] = useState(false);
+  const [logsReloadSeq, setLogsReloadSeq] = useState(0);
+  const prevAttemptIdRef = useRef<string | undefined>(attempt?.attemptId);
+  const seededLogsRef = useRef<boolean>(Boolean(initialLogsState));
+  const logsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (prevAttemptIdRef.current === attempt?.attemptId) return;
+    prevAttemptIdRef.current = attempt?.attemptId;
+    seededLogsRef.current = false;
+    setSelectedStepId(null);
+    setLogStream("all");
+    setLogsState(null);
+  }, [attempt?.attemptId]);
+
+  useEffect(() => {
+    void logsReloadSeq;
+    if (subTab !== "logs" || !attempt) return;
+    if (seededLogsRef.current) {
+      seededLogsRef.current = false;
+      return;
+    }
+    const seq = ++logsReqSeqRef.current;
+    let active = true;
+    setLogsState((prev) => ({
+      loading: true,
+      ...(prev?.data ? { data: prev.data } : {}),
+    }));
+    void Api.getAttemptLogs(
+      {
+        runId: run.runId,
+        attemptId: attempt.attemptId,
+        ...(selectedStepId ? { stepId: selectedStepId } : {}),
+        ...(logStream !== "all" ? { stream: logStream } : {}),
+        limit: 200,
+      },
+      client,
+    ).then(
+      (data) => {
+        if (!active || seq !== logsReqSeqRef.current) return;
+        setLogsState({ loading: false, data });
+      },
+      (e) => {
+        if (!active || seq !== logsReqSeqRef.current) return;
+        setLogsState({ loading: false, error: Api.errMsg(e) });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [attempt, client, logStream, logsReloadSeq, run.runId, selectedStepId, subTab]);
+
   if (!attempt) {
     return (
       <M.Nothing>
-        Select an attempt from the chart or table to inspect its diff and verdict.
+        Select an attempt from the chart or table to inspect its diff, logs, and verdict.
       </M.Nothing>
     );
   }
@@ -1508,6 +1616,72 @@ export function AttemptDiffPanel({
     compareTo === "epoch_base"
       ? (run.goalFrontier?.epochBaseCommitRef ?? null)
       : (diff?.parentCommitRef ?? attempt.baseCommitRef ?? diff?.parentRef ?? null);
+  const explorerHref = buildAttemptExplorerHash(run.runId, attempt.attemptId, selectedStepId);
+  const logsData = logsState?.data;
+  const logEntries = logsData?.entries ?? [];
+  const isLogsTruncated = Boolean(
+    logsData?.streams.some((s) => s.truncated) || logEntries.some((e) => e.truncated),
+  );
+
+  const handleOpenInExplorer = () => {
+    if (onNavigate) onNavigate(explorerHref);
+    else window.location.hash = explorerHref;
+  };
+
+  const handleLoadMoreLogs = () => {
+    if (!logsData?.nextCursor || logsState?.loadingMore) return;
+    const seq = ++logsReqSeqRef.current;
+    setLogsState((prev) => (prev ? { ...prev, loadingMore: true } : prev));
+    void Api.getAttemptLogs(
+      {
+        runId: run.runId,
+        attemptId: attempt.attemptId,
+        ...(selectedStepId ? { stepId: selectedStepId } : {}),
+        ...(logStream !== "all" ? { stream: logStream } : {}),
+        limit: 200,
+        cursor: logsData.nextCursor,
+      },
+      client,
+    ).then(
+      (more) => {
+        if (seq !== logsReqSeqRef.current) return;
+        setLogsState((prev) => {
+          const existing = prev?.data?.entries ?? [];
+          const seen = new Set(existing.map((e) => e.id));
+          const extra = more.entries.filter((e) => !seen.has(e.id));
+          return {
+            loading: false,
+            loadingMore: false,
+            data: { ...more, entries: [...existing, ...extra] },
+          };
+        });
+      },
+      (e) => {
+        if (seq !== logsReqSeqRef.current) return;
+        setLogsState((prev) => ({
+          loading: false,
+          loadingMore: false,
+          ...(prev?.data ? { data: prev.data } : {}),
+          error: Api.errMsg(e),
+        }));
+      },
+    );
+  };
+
+  const handleCopyLogs = () => {
+    if (logEntries.length === 0) return;
+    const text = logEntries
+      .map(
+        (line) =>
+          `[${formatAttemptLogTime(line.atMs)}] [${line.stream}${line.stepId ? `:${line.stepId}` : ""}] ${line.message}`,
+      )
+      .join("\n");
+    void M.copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopiedLogs(true);
+      setTimeout(() => setCopiedLogs(false), 1800);
+    });
+  };
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -1647,7 +1821,7 @@ export function AttemptDiffPanel({
         >
           <div className="flex items-center justify-between gap-2 bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-quiet">
             <span>Shared-workspace steps ({stepResults.length})</span>
-            <span className="font-mono font-normal">1× build → check → goals</span>
+            <span className="font-mono font-normal">Click step to filter logs</span>
           </div>
           {stepResults.map((step) => {
             const stepTone: M.Tone =
@@ -1666,12 +1840,25 @@ export function AttemptDiffPanel({
                   : step.outcome === "crash_infra"
                     ? "Infra"
                     : capitalizeStatus(step.outcome);
+            const isStepSelected = selectedStepId === step.id;
             return (
               <div
                 key={`${step.kind}:${step.id}`}
-                className="flex flex-col gap-1.5 px-3 py-2 text-xs"
+                className={`flex flex-col gap-1.5 px-3 py-2 text-xs transition-colors ${
+                  isStepSelected ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]" : ""
+                }`}
               >
-                <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid={`attempt-step-btn-${step.id}`}
+                  aria-pressed={isStepSelected}
+                  onClick={() => {
+                    seededLogsRef.current = false;
+                    setSelectedStepId((cur) => (cur === step.id ? null : step.id));
+                    setSubTab("logs");
+                  }}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xs text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
                   <span className="flex min-w-0 items-center gap-2">
                     <span className="inline-flex h-4.5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10px] font-semibold text-soft">
                       {step.kind}
@@ -1687,7 +1874,7 @@ export function AttemptDiffPanel({
                     )}
                     <M.Status tone={stepTone}>{stepLabel}</M.Status>
                   </span>
-                </div>
+                </button>
                 {step.detail && (
                   <div className="whitespace-pre-wrap break-words font-mono text-[11px] text-quiet">
                     {step.detail}
@@ -1748,48 +1935,243 @@ export function AttemptDiffPanel({
         </div>
       )}
 
-      {run.hasRepository !== false && (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <M.Segmented
-              small
-              label="Diff comparison base"
-              chosen={compareTo}
-              onChoose={(v) => onChangeCompareTo(v as Api.AttemptDiffCompareTo)}
-              options={[
-                { value: "parent", label: "Incremental vs Parent" },
-                { value: "epoch_base", label: "Cumulative vs Epoch Base" },
-              ]}
-            />
-            <span
-              data-testid="attempt-diff-lineage"
-              className="font-mono text-[11px] text-quiet tabular-nums"
-            >
-              {compareTo === "epoch_base"
-                ? "Epoch base"
-                : parentSeq !== undefined
-                  ? `Parent #${parentSeq}`
-                  : "Parent"}
-              : {resolvedBaseSha ? resolvedBaseSha.slice(0, 10) : "HEAD"}..
-              {attempt.commitRef.slice(0, 10)}
-            </span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <M.Segmented
+          small
+          label="Attempt detail view"
+          chosen={subTab}
+          onChoose={(v) => setSubTab(v as "diff" | "logs")}
+          options={[
+            { value: "diff", label: "Diff" },
+            { value: "logs", label: "Logs" },
+          ]}
+        />
+        <P.Button
+          variant="outline"
+          size="xs"
+          data-testid="btn-open-attempt-in-explorer"
+          onClick={handleOpenInExplorer}
+        >
+          Open in Explorer
+          <ArrowRightIcon className="size-3" aria-hidden="true" />
+        </P.Button>
+      </div>
+
+      {subTab === "diff" ? (
+        run.hasRepository !== false ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <M.Segmented
+                small
+                label="Diff comparison base"
+                chosen={compareTo}
+                onChoose={(v) => onChangeCompareTo(v as Api.AttemptDiffCompareTo)}
+                options={[
+                  { value: "parent", label: "Incremental vs Parent" },
+                  { value: "epoch_base", label: "Cumulative vs Epoch Base" },
+                ]}
+              />
+              <span
+                data-testid="attempt-diff-lineage"
+                className="font-mono text-[11px] text-quiet tabular-nums"
+              >
+                {compareTo === "epoch_base"
+                  ? "Epoch base"
+                  : parentSeq !== undefined
+                    ? `Parent #${parentSeq}`
+                    : "Parent"}
+                : {resolvedBaseSha ? resolvedBaseSha.slice(0, 10) : "HEAD"}..
+                {attempt.commitRef.slice(0, 10)}
+              </span>
+            </div>
+            {diffEntry?.loading ? (
+              <M.Loading what="Loading commit diff" />
+            ) : diffEntry?.error ? (
+              <M.Wrong said={diffEntry.error} />
+            ) : (
+              <M.DiffView
+                title={diff?.files[0] ?? attempt.commitRef}
+                stats={
+                  diff && diff.files.length > 1
+                    ? `${attempt.laneId} · ${diff.files.length} files`
+                    : attempt.laneId
+                }
+                diff={diff?.diffText ?? ""}
+                maxHeight={maxHeight}
+                emptyText="No unified diff available for this attempt yet."
+              />
+            )}
           </div>
-          {diffEntry?.loading ? (
-            <M.Loading what="Loading commit diff" />
-          ) : diffEntry?.error ? (
-            <M.Wrong said={diffEntry.error} />
-          ) : (
-            <M.DiffView
-              title={diff?.files[0] ?? attempt.commitRef}
-              stats={
-                diff && diff.files.length > 1
-                  ? `${attempt.laneId} · ${diff.files.length} files`
-                  : attempt.laneId
+        ) : (
+          <M.Nothing>
+            This run has no Git repository configured. Switch to Logs to inspect captured output.
+          </M.Nothing>
+        )
+      ) : (
+        <div data-testid="attempt-logs-panel" className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <M.Segmented
+                small
+                label="Log stream filter"
+                chosen={logStream}
+                onChoose={(v) => {
+                  seededLogsRef.current = false;
+                  setLogStream(v as "all" | "stdout" | "stderr");
+                }}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "stdout", label: "stdout" },
+                  { value: "stderr", label: "stderr" },
+                ]}
+              />
+              {selectedStepId && (
+                <span className="inline-flex h-6 items-center gap-1 rounded-sm border border-border bg-sidebar px-2 font-mono text-[11px] text-foreground">
+                  <span>step:{selectedStepId}</span>
+                  <button
+                    type="button"
+                    aria-label="Show all steps"
+                    onClick={() => {
+                      seededLogsRef.current = false;
+                      setSelectedStepId(null);
+                    }}
+                    className="text-quiet hover:text-foreground"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+            {logEntries.length > 0 && (
+              <P.Button variant="outline" size="xs" onClick={handleCopyLogs}>
+                {copiedLogs ? (
+                  <>
+                    <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon className="size-3" aria-hidden="true" />
+                    Copy
+                  </>
+                )}
+              </P.Button>
+            )}
+          </div>
+
+          {isLogsTruncated && logsData && (
+            <M.Callout tone="needs" data-testid="attempt-logs-truncated" className="px-3 py-2">
+              <span className="text-xs">
+                <strong className="text-foreground">
+                  Job log truncated at {formatAttemptLogBytes(logsData.maxJobLogBytes)} per-job cap
+                  · Retention {logsData.retentionDays}d
+                </strong>{" "}
+                — earliest 75% and latest 25% kept.
+              </span>
+            </M.Callout>
+          )}
+
+          {logsState?.loading && logEntries.length === 0 ? (
+            <M.Loading what="Loading persisted attempt logs" />
+          ) : logsState?.error && logEntries.length === 0 ? (
+            <M.Callout
+              tone="wrong"
+              title="Unable to load attempt logs"
+              action={
+                <P.Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setLogsReloadSeq((n) => n + 1)}
+                >
+                  Retry
+                </P.Button>
               }
-              diff={diff?.diffText ?? ""}
-              maxHeight={maxHeight}
-              emptyText="No unified diff available for this attempt yet."
-            />
+            >
+              {logsState.error}
+            </M.Callout>
+          ) : logEntries.length === 0 ? (
+            <M.Empty
+              action={
+                selectedStepId || logStream !== "all" ? (
+                  <P.Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      seededLogsRef.current = false;
+                      setSelectedStepId(null);
+                      setLogStream("all");
+                    }}
+                  >
+                    Show all attempt logs
+                  </P.Button>
+                ) : undefined
+              }
+            >
+              {selectedStepId || logStream !== "all"
+                ? `No persisted log lines match${selectedStepId ? ` step "${selectedStepId}"` : ""}${logStream !== "all" ? ` (${logStream})` : ""}.`
+                : "No persisted logs captured for this attempt yet."}
+            </M.Empty>
+          ) : (
+            <div className="overflow-hidden rounded-md border bg-card">
+              <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 font-mono text-[11px] text-quiet">
+                <span>
+                  attempts.logs · {selectedStepId ?? "all steps"}
+                  {logStream !== "all" ? ` · ${logStream}` : ""}
+                </span>
+                <span className="tabular-nums">
+                  {logEntries.length} {logEntries.length === 1 ? "line" : "lines"}
+                </span>
+              </div>
+              <div
+                data-testid="attempt-logs-viewer"
+                className={`${maxHeight} divide-y overflow-auto bg-background font-mono text-[11px] leading-relaxed`}
+              >
+                {logEntries.map((line) => {
+                  const isErr = line.stream === "stderr" || line.level === "error";
+                  const isWarn = !isErr && line.level === "warn";
+                  const isSynthetic = line.meta?.synthetic === "truncation_marker";
+                  return (
+                    <div
+                      key={line.id}
+                      data-log-stream={line.stream}
+                      className={`flex items-start gap-2 px-2.5 py-1 ${
+                        isSynthetic ? "bg-needs-card text-needs" : ""
+                      }`}
+                    >
+                      <span className="w-14 shrink-0 text-quiet tabular-nums">
+                        {formatAttemptLogTime(line.atMs)}
+                      </span>
+                      <span
+                        className={`w-12 shrink-0 ${
+                          isErr ? "font-semibold text-wrong" : "text-quiet"
+                        }`}
+                      >
+                        {line.stream}
+                      </span>
+                      <span
+                        className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${
+                          isErr ? "text-wrong" : isWarn ? "text-needs" : "text-foreground"
+                        }`}
+                      >
+                        {line.message}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              {logsData?.nextCursor && (
+                <div className="flex justify-center border-t bg-surface-header/40 px-3 py-2">
+                  <P.Button
+                    variant="outline"
+                    size="xs"
+                    disabled={logsState?.loadingMore}
+                    onClick={handleLoadMoreLogs}
+                  >
+                    {logsState?.loadingMore ? "Loading…" : "Load more lines"}
+                  </P.Button>
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -2248,6 +2630,7 @@ export function RunView({
   client,
   grant,
   initialConfigSection,
+  initialAttemptId,
   onNavigate,
   onRunsChanged,
 }: {
@@ -2255,6 +2638,7 @@ export function RunView({
   client: ThermiteClient;
   grant?: Api.CorePolicyGrant | null;
   initialConfigSection?: string;
+  initialAttemptId?: string;
   onNavigate?: (hash: string) => void;
   onRunsChanged?: () => void;
 }) {
@@ -2271,6 +2655,7 @@ export function RunView({
   const [localPendingRev, setLocalPendingRev] = useState<PendingCampaignRevisionInfo | null>(null);
   const [dismissedFailedPrepKey, setDismissedFailedPrepKey] = useState("");
   const deepLinkAppliedRef = useRef("");
+  const attemptDeepLinkRef = useRef("");
   const [inspectorOpen, setInspectorOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 768,
   );
@@ -2442,6 +2827,7 @@ export function RunView({
     setLocalPendingRev(null);
     setDismissedFailedPrepKey("");
     deepLinkAppliedRef.current = "";
+    attemptDeepLinkRef.current = "";
     diffRequestedRef.current.clear();
   }, [runId]);
 
@@ -2498,6 +2884,23 @@ export function RunView({
     () => [...chronologicalAttempts].reverse(),
     [chronologicalAttempts],
   );
+
+  // Support `#/runs/<runId>?attempt=<attemptId>` deep links from Explorer.
+  useEffect(() => {
+    const target = initialAttemptId?.trim();
+    if (!target || !chronologicalAttempts.length) return;
+    const key = `${runId}:${target}`;
+    if (attemptDeepLinkRef.current === key) return;
+    const match =
+      chronologicalAttempts.find((a) => a.attemptId === target) ??
+      chronologicalAttempts.find((a) => a.attemptId.startsWith(target));
+    if (!match) return;
+    attemptDeepLinkRef.current = key;
+    setSelectedAttemptId(match.attemptId);
+    setTab("attempts");
+    setInspectorTab("diff");
+    setInspectorOpen(true);
+  }, [chronologicalAttempts, initialAttemptId, runId]);
 
   useEffect(() => {
     if (!chronologicalAttempts.length) {
@@ -2996,12 +3399,14 @@ export function RunView({
                     placeholder="Optional reason or note for rejudge / invalidate / promote..."
                     value={attemptReason}
                     onChange={(e) => setAttemptReason(e.target.value)}
-                    className="h-8 max-w-none text-xs"
+                    className="h-9 max-w-none text-base sm:h-8 sm:text-xs"
                   />
                 )}
                 <AttemptDiffPanel
                   attempt={selectedAttempt}
                   run={run}
+                  client={client}
+                  onNavigate={onNavigate}
                   seqById={attemptSeqById}
                   diffEntry={selectedDiffEntry}
                   compareTo={diffCompareTo}
@@ -4308,7 +4713,7 @@ export function RunView({
                             onChange={(e) =>
                               setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
                             }
-                            className="h-8 max-w-none bg-background text-xs"
+                            className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
                           />
                         }
                       >

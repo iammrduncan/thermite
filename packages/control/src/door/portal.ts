@@ -62,7 +62,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns events runs attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
+  "auth system campaigns events logs llm_requests runs attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -180,6 +180,98 @@ export const CONNECT_PROVIDER_SCHEMA = z.object({
   contextWindow: z.number().int().positive().nullable().optional(),
 });
 const CONNECT_PROVIDER_IN = strip(z.toJSONSchema(CONNECT_PROVIDER_SCHEMA) as Schema);
+const GIT_CRED_KIND_SCHEMA = z.enum(["https_pat", "ssh_key"]);
+const GIT_FORGE_SCHEMA = z.enum(["github", "gitlab", "gitea", "generic"]);
+export const CREATE_GIT_CREDENTIAL_SCHEMA = z.object({
+  name: z.string().trim().min(1).max(200),
+  kind: GIT_CRED_KIND_SCHEMA,
+  forge: GIT_FORGE_SCHEMA.nullable().optional(),
+  host: z.string().trim().min(1).max(255),
+  pathPrefix: z.string().max(512).nullable().optional(),
+  username: z.string().max(128).nullable().optional(),
+  token: z.string().max(4096).optional(),
+  privateKey: z.string().max(65_536).optional(),
+  passphrase: z.string().max(4096).optional(),
+  generateSshKey: z.boolean().optional(),
+  knownHosts: z.string().max(32_768).nullable().optional(),
+  apiBase: z.string().max(2048).nullable().optional(),
+  isDefault: z.boolean().optional(),
+});
+export const UPDATE_GIT_CREDENTIAL_SCHEMA = z.object({
+  name: z.string().trim().min(1).max(200).optional(),
+  forge: GIT_FORGE_SCHEMA.nullable().optional(),
+  host: z.string().trim().min(1).max(255).optional(),
+  pathPrefix: z.string().max(512).nullable().optional(),
+  username: z.string().max(128).nullable().optional(),
+  token: z.string().max(4096).optional(),
+  privateKey: z.string().max(65_536).optional(),
+  passphrase: z.string().max(4096).nullable().optional(),
+  knownHosts: z.string().max(32_768).nullable().optional(),
+  apiBase: z.string().max(2048).nullable().optional(),
+  isDefault: z.boolean().optional(),
+});
+export const TEST_GIT_CREDENTIAL_SCHEMA = z.object({
+  repoUrl: z.string().trim().min(1).max(2048),
+  credentialId: z.string().max(128).optional(),
+  kind: GIT_CRED_KIND_SCHEMA.optional(),
+  forge: GIT_FORGE_SCHEMA.nullable().optional(),
+  username: z.string().max(128).nullable().optional(),
+  token: z.string().max(4096).optional(),
+  privateKey: z.string().max(65_536).optional(),
+  passphrase: z.string().max(4096).optional(),
+  knownHosts: z.string().max(32_768).nullable().optional(),
+});
+const CREATE_GIT_CRED_IN = strip(z.toJSONSchema(CREATE_GIT_CREDENTIAL_SCHEMA) as Schema);
+const UPDATE_GIT_CRED_IN = strip(z.toJSONSchema(UPDATE_GIT_CREDENTIAL_SCHEMA) as Schema);
+const TEST_GIT_CRED_IN = strip(z.toJSONSchema(TEST_GIT_CREDENTIAL_SCHEMA) as Schema);
+const GIT_CRED_SUMMARY_OUT: Schema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    name: { type: "string" },
+    kind: { type: "string", enum: ["https_pat", "ssh_key"] },
+    forge: NULLABLE_STR,
+    host: { type: "string" },
+    pathPrefix: NULLABLE_STR,
+    username: NULLABLE_STR,
+    sshPublicKey: NULLABLE_STR,
+    fingerprint: NULLABLE_STR,
+    knownHosts: NULLABLE_STR,
+    apiBase: NULLABLE_STR,
+    hasSecret: { type: "boolean" },
+    isDefault: { type: "boolean" },
+    createdAt: { type: "string" },
+    updatedAt: { type: "string" },
+  },
+  required: ["id", "name", "kind", "host", "hasSecret", "isDefault", "createdAt", "updatedAt"],
+};
+const GIT_CRED_LIST_OUT: Schema = {
+  type: "object",
+  properties: { credentials: { type: "array", items: GIT_CRED_SUMMARY_OUT } },
+  required: ["credentials"],
+};
+const GIT_CRED_ONE_OUT: Schema = {
+  type: "object",
+  properties: { credential: GIT_CRED_SUMMARY_OUT },
+  required: ["credential"],
+};
+const GIT_CRED_DEL_OUT: Schema = {
+  type: "object",
+  properties: { deleted: { type: "boolean" }, id: { type: "string" } },
+  required: ["deleted", "id"],
+};
+const GIT_CRED_TEST_OUT: Schema = {
+  type: "object",
+  properties: {
+    ok: { type: "boolean" },
+    latencyMs: { type: "number" },
+    defaultBranch: { type: "string" },
+    headCommit: { type: "string" },
+    refCount: { type: "integer" },
+    error: { type: "string" },
+  },
+  required: ["ok", "latencyMs"],
+};
 const SPECIAL: readonly SpecialEndpointEntry[] = [
   sp(
     "system.health|GET|/v1/health|system|none",
@@ -287,6 +379,60 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "logs.live|GET|/v1/logs/live|runs|runs:read",
+    "Stream live scrubbed logs, traces, events, and LLM metadata over Server-Sent Events (SSE).",
+    "Long-lived unified SSE live tail filtered by PolicyGrant scope, not an RPC MCP tool.",
+    { tryable: false },
+  ),
+  sp(
+    "git.credentials_list|GET|/v1/git/credentials|settings|session_cookie",
+    "List non-secret Git credential summaries configured on Control.",
+    "Owner browser session route returning host/prefix metadata and public keys outside MCP; raw secrets are never returned.",
+    { outputSchema: GIT_CRED_LIST_OUT },
+  ),
+  sp(
+    "git.credentials_create|POST|/v1/git/credentials|settings|session_cookie",
+    "Create a sealed Git HTTPS PAT, pasted SSH key, or generated Ed25519 deploy key.",
+    "Owner browser session route sealing Git credentials into Control's encrypted secrets store outside MCP.",
+    {
+      exampleInput: {
+        name: "GitHub Deploy Key",
+        kind: "ssh_key",
+        forge: "github",
+        host: "github.com",
+        generateSshKey: true,
+      },
+      inputSchema: CREATE_GIT_CRED_IN,
+      outputSchema: GIT_CRED_ONE_OUT,
+    },
+  ),
+  sp(
+    "git.credentials_update|PATCH|/v1/git/credentials/:credentialId|settings|session_cookie",
+    "Update Git credential metadata or rotate its sealed secret.",
+    "Owner browser session route mutating or rotating sealed Git credentials outside MCP.",
+    {
+      exampleInput: { name: "GitHub Deploy Key (Rotated)", isDefault: true },
+      inputSchema: UPDATE_GIT_CRED_IN,
+      outputSchema: GIT_CRED_ONE_OUT,
+    },
+  ),
+  sp(
+    "git.credentials_delete|DELETE|/v1/git/credentials/:credentialId|settings|session_cookie",
+    "Delete a Git credential and its sealed secret.",
+    "Owner browser session route removing sealed Git credentials outside MCP.",
+    { outputSchema: GIT_CRED_DEL_OUT },
+  ),
+  sp(
+    "git.credentials_test|POST|/v1/git/credentials/test|settings|session_cookie",
+    "Test Git repository connectivity via git ls-remote with host-matched credentials.",
+    "Owner browser session SSRF-hardened connectivity probe enforcing strict host matching for stored credentials outside MCP.",
+    {
+      exampleInput: { repoUrl: "https://github.com/org/repo.git" },
+      inputSchema: TEST_GIT_CRED_IN,
+      outputSchema: GIT_CRED_TEST_OUT,
+    },
+  ),
+  sp(
     "providers.connect|POST|/v1/providers|settings|session_cookie",
     "Connect or update a model provider and seal its credentials at rest.",
     "Owner browser session route ingesting raw provider credentials into Control's encrypted secrets store outside MCP.",
@@ -385,6 +531,12 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "campaigns.validate": { yaml: YAML },
   "campaigns.dry_run": { yaml: YAML },
   "campaigns.create": { name: "matmul-cpu-demo", yaml: YAML },
+  "logs.query": { runId: "run_demo", limit: 50 },
+  "logs.facets": { runId: "run_demo", buckets: 24 },
+  "logs.context": { entryId: "ev:1", before: 20, after: 20 },
+  "attempts.logs": { runId: "run_demo", attemptId: "att_demo", limit: 100 },
+  "llm_requests.list": { runId: "run_demo", limit: 25 },
+  "llm_requests.get": { requestId: "req_demo" },
   "runs.start": { campaignId: "cmp_demo", live: true },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
   "runs.get_campaign": { runId: "run_demo" },
@@ -452,6 +604,9 @@ const HINTS: Readonly<Record<S, S>> = {
   targetCollection: "kbc_shared",
   itemId: "1",
   grantId: "gr_demo",
+  entryId: "ev:1",
+  requestId: "req_demo",
+  credentialId: "gcr_demo",
   pluginName: "git-sync",
   name: "p2p-webrtc",
   reason: "portal check",

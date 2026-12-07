@@ -153,7 +153,13 @@ export function parseGitRemoteUrl(raw: string): ParsedGitRemote | null {
     }
   }
 
-  if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../")
+  ) {
     return {
       transport: "local",
       host: "",

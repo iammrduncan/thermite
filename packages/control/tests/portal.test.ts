@@ -55,7 +55,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const noDemo = await fetch(`${ctl.url}/v1/dev/demo-tokens`);
     assert.equal(noDemo.status, 404);
 
-    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 45 CORE_ACTIONS + special routes
+    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 66 CORE_ACTIONS + special routes
     const oaRes = await fetch(`${ctl.url}/v1/openapi.json`);
     assert.equal(oaRes.status, 200);
     const oa = (await oaRes.json()) as OpenApiDoc;
@@ -97,6 +97,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers/signin/{id}", "get"],
       ["/v1/providers/signin/{id}/finish", "post"],
       ["/v1/providers/signin/{id}", "delete"],
+      ["/v1/git/credentials", "get"],
+      ["/v1/git/credentials", "post"],
+      ["/v1/git/credentials/{credentialId}", "patch"],
+      ["/v1/git/credentials/{credentialId}", "delete"],
+      ["/v1/git/credentials/test", "post"],
       ["/mcp", "post"],
     ] as const) {
       assert.ok(oa.paths[spPath]?.[spMethod], `Missing special route ${spMethod} ${spPath}`);
@@ -106,11 +111,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 60);
+    assert.equal(cat.actions.length, 66);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 23);
+    assert.equal(cat.summary.nonMcpEndpoints, 29);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(
@@ -186,6 +191,23 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       run_worker: false,
       run_advisor: false,
     });
+    for (const telemetryAction of [
+      "logs.query",
+      "logs.facets",
+      "logs.context",
+      "attempts.logs",
+      "llm_requests.list",
+      "llm_requests.get",
+    ]) {
+      assert.deepEqual(byName.get(telemetryAction)?.policyCoverage, {
+        viewer: true,
+        operator: true,
+        autonomous_delegate: true,
+        owner: true,
+        run_worker: false,
+        run_advisor: false,
+      });
+    }
     for (const act of cat.actions) {
       assert.equal(act.policyCoverage.run_worker, false);
       assert.equal(act.policyCoverage.run_advisor, false);
@@ -206,6 +228,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/auth/password",
       "POST /v1/machines/preflight",
       "GET /v1/runs/:runId/live",
+      "GET /v1/logs/live",
       "POST /v1/providers",
       "POST /v1/providers/test",
       "DELETE /v1/providers/:providerId",
@@ -215,6 +238,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/providers/signin/:id/finish",
       "DELETE /v1/providers/signin/:id",
       "GET /v1/providers/signin/callback",
+      "GET /v1/git/credentials",
+      "POST /v1/git/credentials",
+      "PATCH /v1/git/credentials/:credentialId",
+      "DELETE /v1/git/credentials/:credentialId",
+      "POST /v1/git/credentials/test",
       "POST /mcp",
       "GET/POST /git/:repoId.git/*",
       "WS /nats",

@@ -8,6 +8,7 @@ import type * as Api from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
 import type { ReasoningEffort } from "@thermite/core/machine";
+import { type LogEntry, LogEntrySchema } from "@thermite/core/telemetry";
 import { detectHostHardware, loadRunnerPluginModule } from "@thermite/runner";
 import {
   type CliContext,
@@ -29,7 +30,7 @@ type Mode = "hill_climb" | "goal" | "research";
 type WallMode = "container" | "host";
 type Life = "up" | "down" | "logs" | "update" | "backup" | "restore";
 type Fn = (v: V, pos: readonly S[], ctx: CliContext) => Promise<ErgonomicResult>;
-export type ErgonomicResult = Readonly<{ data: unknown; text?: S }>;
+export type ErgonomicResult = Readonly<{ data: unknown; text?: S; streamed?: boolean }>;
 type EC1 = { path: readonly S[]; usage: S; summary: S; flags: Flags; required?: readonly S[] };
 type EC2 = { run: (args: readonly S[], ctx: CliContext) => Promise<ErgonomicResult> };
 export type ErgonomicCommand = Readonly<EC1 & EC2>;
@@ -112,7 +113,11 @@ const DB = "dbService dbUser dbName";
 const LIFE: readonly [Life, S, S][] = [
   ["up", "up||Start Compose stack.", "detach:b"],
   ["down", "down||Stop Compose stack.", "volumes:b"],
-  ["logs", "logs|[service]|Show Compose logs.", "follow:b tail:i service"],
+  [
+    "logs",
+    "logs|[service]|Show Compose logs (use `logs query|facets|context|tail` for Control telemetry).",
+    "follow:b tail:i service",
+  ],
   ["update", "update||Pull and recreate Compose stack.", ""],
   ["backup", "backup||Dump PostgreSQL to SQL.", `out ${DB}`],
   ["restore", "restore|--in <file>|Restore PostgreSQL from SQL.", `in ${DB}`],
@@ -699,6 +704,177 @@ const joinCmdSpec = (isPair: boolean): ErgonomicCommand => ({
   flags: JOIN_FLAGS,
   run: (args, ctx) => runJoinCommand(args, ctx, { isPairAlias: isPair }),
 });
+function extractTailEntries(raw: S): LogEntry[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const items: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray((parsed as V).entries)
+      ? ((parsed as V).entries as unknown[])
+      : isObj((parsed as V).entry)
+        ? [(parsed as V).entry]
+        : [parsed];
+  const out: LogEntry[] = [];
+  for (const item of items) {
+    const res = LogEntrySchema.safeParse(item);
+    if (res.success) out.push(res.data);
+  }
+  return out;
+}
+
+function formatTailLine(entry: LogEntry): S {
+  const iso = entry.atMs > 0 ? new Date(entry.atMs).toISOString().slice(11, 19) : "--:--:--";
+  const scope =
+    entry.source === "llm_request" && entry.modelId
+      ? entry.modelId
+      : entry.stepId
+        ? entry.stepId
+        : entry.attemptId
+          ? entry.attemptId.slice(0, 8)
+          : (entry.runId ?? "system");
+  return `[${iso}] ${entry.source}/${entry.stream} ${scope} ${entry.message}\n`;
+}
+
+const LOGS_TAIL_FLG =
+  "sources:a streams:a levels:a runId campaignId attemptId jobId stepId machineId laneId modelId providerId outcome exclude:a q limit:i";
+
+const logsTailCmd: Fn = async (v, _pos, ctx) => {
+  const limit = v.limit as number | undefined;
+  if (limit !== undefined && limit < 1) usageErr('Flag "--limit" must be >= 1.');
+  const qs = new URLSearchParams();
+  for (const src of (v.sources as S[] | undefined) ?? []) qs.append("source", src);
+  for (const st of (v.streams as S[] | undefined) ?? []) qs.append("stream", st);
+  for (const lv of (v.levels as S[] | undefined) ?? []) qs.append("level", lv);
+  for (const ex of (v.exclude as S[] | undefined) ?? []) qs.append("exclude", ex);
+  for (const k of [
+    "runId",
+    "campaignId",
+    "attemptId",
+    "jobId",
+    "stepId",
+    "machineId",
+    "laneId",
+    "modelId",
+    "providerId",
+    "outcome",
+    "q",
+  ] as const) {
+    const val = typeof v[k] === "string" ? v[k].trim() : "";
+    if (val) qs.set(k, val);
+  }
+  const query = qs.toString();
+  const url = `${ctx.baseUrl}/v1/logs/live${query ? `?${query}` : ""}`;
+  const headers: Record<S, S> = { accept: "text/event-stream" };
+  if (ctx.token) headers.authorization = `Bearer ${ctx.token}`;
+
+  const ac = new AbortController();
+  const abort = () => {
+    if (!ac.signal.aborted) ac.abort();
+  };
+  const extSig = ctx.io.signal;
+  if (extSig?.aborted) ac.abort();
+  else extSig?.addEventListener("abort", abort, { once: true });
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+
+  let count = 0;
+  try {
+    const res = await ctx.io.fetch(url, { method: "GET", headers, signal: ac.signal });
+    if (!res.ok) {
+      const text = await res.text();
+      let body: unknown = {};
+      try {
+        if (text) body = JSON.parse(text);
+      } catch {
+        body = { message: text };
+      }
+      const err = isObj(body) && isObj(body.error) ? body.error : isObj(body) ? body : {};
+      const hit = Object.entries(Err.ERROR_HTTP_STATUS).find(([, n]) => n === res.status)?.[0];
+      const fb: EC = res.status === 422 ? "VALIDATION_ERROR" : ((hit as EC) ?? "INTERNAL");
+      const code = Err.isThermiteErrorCode(err.code) ? err.code : fb;
+      const em = typeof err.message === "string" && err.message ? err.message : "";
+      throw new Err.ThermiteError(code, em || `HTTP ${res.status} (logs.tail).`, err.details);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) return { data: { count: 0 }, streamed: true };
+
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let eventName = "";
+    let dataLines: S[] = [];
+    const flushFrame = (): boolean => {
+      if (dataLines.length === 0) {
+        eventName = "";
+        return false;
+      }
+      const ev = eventName.trim().toLowerCase();
+      const raw = dataLines.join("\n").trim();
+      eventName = "";
+      dataLines = [];
+      if (!raw || ev === "connected" || ev === "ping") return false;
+      for (const entry of extractTailEntries(raw)) {
+        ctx.io.stdout(ctx.json ? `${JSON.stringify(entry)}\n` : formatTailLine(entry));
+        count += 1;
+        if (limit !== undefined && count >= limit) {
+          abort();
+          return true;
+        }
+      }
+      return false;
+    };
+
+    try {
+      while (!ac.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buf += decoder.decode();
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, "");
+          buf = buf.slice(nl + 1);
+          if (line === "") {
+            if (flushFrame()) break;
+          } else if (line.startsWith(":")) {
+            // SSE comment / keepalive
+          } else if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+          nl = buf.indexOf("\n");
+        }
+        if (ac.signal.aborted) break;
+      }
+      if (buf.trim()) {
+        const tailLine = buf.replace(/\r$/, "");
+        if (tailLine.startsWith("data:")) dataLines.push(tailLine.slice(5).trimStart());
+      }
+      flushFrame();
+    } catch (err) {
+      if (!ac.signal.aborted) throw err;
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+    return { data: { count }, streamed: true };
+  } catch (err) {
+    if (ac.signal.aborted) return { data: { count }, streamed: true };
+    throw err;
+  } finally {
+    extSig?.removeEventListener("abort", abort);
+    process.off("SIGINT", abort);
+    process.off("SIGTERM", abort);
+  }
+};
+
 const ROWS: readonly DefRow[] = [
   ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
   [
@@ -710,6 +886,12 @@ const ROWS: readonly DefRow[] = [
   ["edit|<runId>|Edit a run's campaign manifest in place.", EDIT_FLG, 1, editCmd],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
+  [
+    "logs tail||Stream live unified logs, traces, LLM metadata, and events over SSE.",
+    LOGS_TAIL_FLG,
+    0,
+    logsTailCmd,
+  ],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
   ["detect-devices||Probe local host hardware devices.", "", 0, detectDevicesCmd],
   ["leave||Remove runner files / retire.", "configDir machineId retire:b", 0, leaveCmd],
@@ -739,10 +921,13 @@ export const ERGONOMIC_CLI_COMMANDS: readonly ErgonomicCliCommandDoc[] = [
   },
 ];
 export const findErgonomicCommand = (tokens: readonly S[]) => {
-  const hit = (c: ErgonomicCommand) =>
-    tokens.length >= c.path.length && c.path.every((s, i) => tokens[i] === s);
-  const cmd = ERGONOMIC_COMMANDS.find(hit);
-  return cmd ? { cmd, rest: tokens.slice(cmd.path.length) } : undefined;
+  let best: ErgonomicCommand | undefined;
+  for (const c of ERGONOMIC_COMMANDS) {
+    if (tokens.length >= c.path.length && c.path.every((s, i) => tokens[i] === s)) {
+      if (!best || c.path.length > best.path.length) best = c;
+    }
+  }
+  return best ? { cmd: best, rest: tokens.slice(best.path.length) } : undefined;
 };
 export function renderErgonomicHelp(cmd: ErgonomicCommand): S {
   const fl = renderFlagsHelp(cmd.flags, new Set(cmd.required ?? []));

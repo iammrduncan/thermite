@@ -134,6 +134,22 @@ describe("parseGitRemoteUrl", () => {
       raw: "/srv/repos/demo.git",
     });
 
+    assert.deepEqual(parseGitRemoteUrl("."), {
+      transport: "local",
+      host: "",
+      repoPath: ".",
+      hasEmbeddedCredentials: false,
+      raw: ".",
+    });
+
+    assert.deepEqual(parseGitRemoteUrl(".."), {
+      transport: "local",
+      host: "",
+      repoPath: "..",
+      hasEmbeddedCredentials: false,
+      raw: "..",
+    });
+
     assert.deepEqual(parseGitRemoteUrl("./local-repo"), {
       transport: "local",
       host: "",
@@ -206,6 +222,10 @@ describe("validateSafeRepoUrl", () => {
       "ssh://git@github.com/org/repo.git",
       "ssh://git@ssh.github.com:443/org/repo.git",
       "/tmp/demo.git",
+      ".",
+      "..",
+      "./local-repo",
+      "../sibling-repo",
       "file:///tmp/demo.git",
     ]) {
       const res = validateSafeRepoUrl(good);

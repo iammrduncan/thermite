@@ -27,7 +27,7 @@ RUN npm run build:ui && npm prune --omit=dev
 FROM node:22-bookworm-slim AS runtime
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates curl \
+  && apt-get install -y --no-install-recommends git ca-certificates curl openssh-client \
   && rm -rf /var/lib/apt/lists/* \
   && groupmod -n thermite node \
   && usermod -l thermite -d /var/lib/thermite -s /usr/sbin/nologin node \

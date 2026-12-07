@@ -1648,11 +1648,12 @@ test("CLI dynamic plugin action discovery, direct & `plugin` dispatch, ERGONOMIC
 });
 
 test("CLI edit command & generated runs get-campaign / update-campaign: flags, dry-run, Tier 3, errors, and interactive $EDITOR", async () => {
-  // 1. ERGONOMIC_CLI_COMMANDS includes `edit` (18 CLI entries; 19th total with host `apply`)
+  // 1. ERGONOMIC_CLI_COMMANDS includes `edit` and `logs tail` (19 CLI entries; 20th total with host `apply`)
   //    and generated commands include `runs get-campaign` / `runs update-campaign`.
   const ergNames = new Set(ERGONOMIC_CLI_COMMANDS.map((c) => c.command));
   assert.equal(ergNames.has("edit"), true, "ERGONOMIC_CLI_COMMANDS must include edit");
-  assert.equal(ERGONOMIC_CLI_COMMANDS.length, 18);
+  assert.equal(ergNames.has("logs tail"), true, "ERGONOMIC_CLI_COMMANDS must include logs tail");
+  assert.equal(ERGONOMIC_CLI_COMMANDS.length, 19);
 
   const generated = buildGeneratedCommands();
   const genPaths = new Set(generated.map((c) => c.canonicalPath.join(" ")));
@@ -2377,4 +2378,331 @@ test("CLI attempts list defaults to order=desc, supports --order asc, and format
     `expected compareTo=epoch_base, got ${seenUrls[2]}`,
   );
   assert.equal((diffRes.json as { parentCommitRef?: string }).parentCommitRef, "00000000aaaaaaaa");
+});
+
+test("CLI telemetry namespace resolution: logs query|facets|context|tail vs Compose logs, attempts logs, and llm-requests list|get (REQ-088)", async () => {
+  const seen: Array<{ method: string; url: string; auth?: string }> = [];
+  const sampleEntry = {
+    id: "chunk:10:4",
+    atMs: 1_733_558_400_000,
+    seq: 42,
+    source: "attempt_log",
+    stream: "stderr",
+    level: "error",
+    runId: "run_1",
+    campaignId: "cmp_1",
+    attemptId: "189575d6aabb",
+    jobId: "job_189575d6_eval",
+    stepId: "goal_2",
+    machineId: "m_gpu_1",
+    laneId: "lane-0",
+    modelId: null,
+    providerId: null,
+    requestId: null,
+    outcome: "fail",
+    message: "RuntimeError: CUDA illegal memory access (exit 134)",
+  };
+  const sampleLlmSummary = {
+    requestId: "req_llm_1",
+    runId: "run_1",
+    campaignId: "cmp_1",
+    attemptId: "189575d6aabb",
+    laneId: "lane-0",
+    role: "worker",
+    sessionId: "sess_1",
+    turnId: "turn_3",
+    providerId: "anthropic",
+    modelId: "claude-sonnet-4",
+    apiShape: "anthropic_messages",
+    purpose: "worker_turn",
+    retryAttempt: 0,
+    httpStatus: 200,
+    startedAtMs: 1_733_558_390_000,
+    ttftMs: 420,
+    durationMs: 1850,
+    tokensIn: 3200,
+    tokensOut: 640,
+    totalTokens: 3840,
+    cacheReadTokens: 1200,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    costUsd: 0.0142,
+    stopReason: "tool_use",
+    errorMessage: null,
+    payloadMode: "truncated",
+    requestBytes: 12_400,
+    responseBytes: 2_400,
+    requestTruncated: false,
+    responseTruncated: false,
+  };
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const hdrs = new Headers(init?.headers);
+    seen.push({
+      method: (init?.method ?? "GET").toUpperCase(),
+      url,
+      ...(hdrs.get("authorization") ? { auth: hdrs.get("authorization") ?? undefined } : {}),
+    });
+
+    if (url.includes("/v1/logs/live")) {
+      const sseBody = [
+        'event: connected\ndata: {"ok":true}\n\n',
+        ": keepalive\n\n",
+        `event: log\ndata: ${JSON.stringify(sampleEntry)}\n\n`,
+        `data: ${JSON.stringify({ entry: { ...sampleEntry, id: "chunk:10:5", seq: 43, message: "exit code 134" } })}\n\n`,
+        `event: log\ndata: ${JSON.stringify({ ...sampleEntry, id: "chunk:10:6", seq: 44, message: "should be cut by limit" })}\n\n`,
+      ].join("");
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(sseBody));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (url.includes("/v1/logs/facets")) {
+      return new Response(
+        JSON.stringify({
+          totalMatched: 12,
+          facets: {
+            source: [{ value: "attempt_log", count: 12 }],
+            stream: [{ value: "stderr", count: 4 }],
+            level: [{ value: "error", count: 4 }],
+            runId: [{ value: "run_1", count: 12 }],
+            attemptId: [{ value: "189575d6aabb", count: 12 }],
+            modelId: [],
+            providerId: [],
+            stepId: [{ value: "goal_2", count: 4 }],
+            machineId: [{ value: "m_gpu_1", count: 12 }],
+            outcome: [{ value: "fail", count: 4 }],
+          },
+          histogram: [
+            {
+              startMs: 1_733_558_000_000,
+              endMs: 1_733_558_600_000,
+              total: 12,
+              normal: 8,
+              warn: 0,
+              error: 4,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/logs/chunk%3A10%3A4/context")) {
+      return new Response(
+        JSON.stringify({
+          targetId: "chunk:10:4",
+          streamId: "stream_1",
+          truncated: false,
+          droppedBytes: 0,
+          retainedUntilMs: 1_734_768_000_000,
+          lines: [
+            {
+              ...sampleEntry,
+              id: "chunk:10:3",
+              seq: 41,
+              stream: "stdout",
+              level: "info",
+              message: "running goal_2",
+              isTarget: false,
+            },
+            { ...sampleEntry, isTarget: true },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/logs?") || url.endsWith("/v1/logs")) {
+      return new Response(
+        JSON.stringify({
+          entries: [sampleEntry],
+          nextCursor: null,
+          totalMatched: 1,
+          retentionDays: 14,
+          maxJobLogBytes: 2_097_152,
+          backend: "pg",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/runs/run_1/attempts/189575d6aabb/logs")) {
+      return new Response(
+        JSON.stringify({
+          runId: "run_1",
+          attemptId: "189575d6aabb",
+          streams: [
+            {
+              streamId: "stream_1",
+              jobId: "job_189575d6_eval",
+              source: "attempt_log",
+              machineId: "m_gpu_1",
+              outcome: "fail",
+              lineCount: 1,
+              totalBytes: 128,
+              keptBytes: 128,
+              droppedBytes: 0,
+              truncated: false,
+              retainedUntilMs: 1_734_768_000_000,
+            },
+          ],
+          entries: [sampleEntry],
+          nextCursor: null,
+          retentionDays: 14,
+          maxJobLogBytes: 2_097_152,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/llm-requests/req_llm_1")) {
+      return new Response(
+        JSON.stringify({
+          ...sampleLlmSummary,
+          requestBody: {
+            system: "Optimize kernel",
+            messages: [{ role: "user", content: "Fix goal_2" }],
+          },
+          responseBody: { text: "Patching bounds check", toolCalls: [] },
+          retainedUntilMs: 1_734_768_000_000,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/v1/llm-requests")) {
+      return new Response(
+        JSON.stringify({
+          requests: [sampleLlmSummary],
+          nextCursor: null,
+          captureLlmPayloads: "truncated",
+          maxLlmPayloadBytes: 65_536,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: url } }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const io: CliIo = {
+    env: { THERMITE_URL: "http://127.0.0.1:8800", THERMITE_TOKEN: "thm_tok_logs_test" },
+    fetch: mockFetch,
+  };
+
+  // 1. `thermite logs query --exclude stream:stdout` hits `logs.query` (NOT Compose `logs`)
+  const qRes = await invokeCli(
+    [
+      "logs",
+      "query",
+      "--run-id",
+      "run_1",
+      "--source",
+      "attempt_log",
+      "--exclude",
+      "stream:stdout",
+      "--json",
+    ],
+    io,
+  );
+  assert.equal(qRes.code, 0, qRes.stderr);
+  assert.equal((qRes.json as { entries: Array<{ id: string }> }).entries[0]?.id, "chunk:10:4");
+  const qUrl = new URL(seen[0]?.url ?? "");
+  assert.equal(qUrl.pathname, "/v1/logs");
+  assert.equal(qUrl.searchParams.get("runId"), "run_1");
+  assert.deepEqual(qUrl.searchParams.getAll("sources"), ["attempt_log"]);
+  assert.deepEqual(qUrl.searchParams.getAll("exclude"), ["stream:stdout"]);
+
+  // 2. `thermite logs facets` & `thermite logs context`
+  const fRes = await invokeCli(["logs", "facets", "--run-id", "run_1", "--json"], io);
+  assert.equal(fRes.code, 0, fRes.stderr);
+  assert.equal((fRes.json as { totalMatched: number }).totalMatched, 12);
+
+  const cRes = await invokeCli(
+    ["logs", "context", "chunk:10:4", "--before", "20", "--after", "20"],
+    io,
+  );
+  assert.equal(cRes.code, 0, cRes.stderr);
+  assert.equal(ANSI_RE.test(cRes.stdout), false);
+  assert.match(cRes.stdout, /> \[.*\] \[stderr\] RuntimeError: CUDA illegal memory access/);
+
+  // 3. `thermite logs tail --limit 2 --json` streams pure NDJSON from `GET /v1/logs/live`
+  const tRes = await invokeCli(
+    ["logs", "tail", "--run-id", "run_1", "--source", "attempt_log", "--limit", "2", "--json"],
+    io,
+  );
+  assert.equal(tRes.code, 0, tRes.stderr);
+  const ndjsonLines = tRes.stdout.trim().split("\n");
+  assert.equal(ndjsonLines.length, 2, `expected exactly 2 NDJSON lines, got:\n${tRes.stdout}`);
+  assert.equal((JSON.parse(ndjsonLines[0] ?? "{}") as { id: string }).id, "chunk:10:4");
+  assert.equal((JSON.parse(ndjsonLines[1] ?? "{}") as { id: string }).id, "chunk:10:5");
+  const tailReq = seen.find((r) => r.url.includes("/v1/logs/live"));
+  assert.ok(tailReq, "expected GET /v1/logs/live request");
+  assert.equal(tailReq.auth, "Bearer thm_tok_logs_test");
+  assert.equal(new URL(tailReq.url).searchParams.get("source"), "attempt_log");
+
+  // 4. Compose `thermite logs control --dry-run` and `thermite logs --help` are 100% preserved
+  const composeLogs = await invokeCli(
+    ["logs", "control", "--follow", "--tail", "25", "--dry-run", "--json"],
+    io,
+  );
+  assert.equal(composeLogs.code, 0, composeLogs.stderr);
+  assert.deepEqual((composeLogs.json as { args: string[] }).args.slice(-5), [
+    "logs",
+    "-f",
+    "--tail",
+    "25",
+    "control",
+  ]);
+  const logsHelp = await invokeCli(["logs", "--help"], io);
+  assert.equal(logsHelp.code, 0, logsHelp.stderr);
+  assert.match(logsHelp.stdout, /Compose logs/);
+  assert.match(logsHelp.stdout, /Telemetry subcommands/);
+  assert.match(logsHelp.stdout, /\bquery\b/);
+  assert.match(logsHelp.stdout, /\bfacets\b/);
+  assert.match(logsHelp.stdout, /\bcontext\b/);
+  assert.match(logsHelp.stdout, /\btail\b/);
+
+  // 5. `thermite attempts logs` dispatches cleanly
+  const attLogs = await invokeCli(
+    [
+      "attempts",
+      "logs",
+      "run_1",
+      "189575d6aabb",
+      "--step-id",
+      "goal_2",
+      "--stream",
+      "stderr",
+      "--json",
+    ],
+    io,
+  );
+  assert.equal(attLogs.code, 0, attLogs.stderr);
+  assert.equal((attLogs.json as { attemptId: string }).attemptId, "189575d6aabb");
+
+  // 6. `thermite llm-requests list|get` and group `--help` dispatch cleanly
+  const llmHelp = await invokeCli(["llm-requests", "--help"], io);
+  assert.equal(llmHelp.code, 0, llmHelp.stderr);
+  assert.match(llmHelp.stdout, /\blist\b/);
+  assert.match(llmHelp.stdout, /\bget\b/);
+
+  const llmList = await invokeCli(["llm-requests", "list", "--run-id", "run_1"], io);
+  assert.equal(llmList.code, 0, llmList.stderr);
+  assert.equal(ANSI_RE.test(llmList.stdout), false);
+  assert.match(llmList.stdout, /req_llm_1/);
+  assert.match(llmList.stdout, /claude-sonnet-4/);
+
+  const llmGet = await invokeCli(["llm-requests", "get", "req_llm_1", "--json"], io);
+  assert.equal(llmGet.code, 0, llmGet.stderr);
+  assert.equal((llmGet.json as { requestId: string }).requestId, "req_llm_1");
+  assert.equal(
+    (llmGet.json as { responseBody?: { text?: string } }).responseBody?.text,
+    "Patching bounds check",
+  );
 });

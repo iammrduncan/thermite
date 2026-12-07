@@ -21,6 +21,31 @@ import type {
 } from "@thermite/core/git";
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 import type { PolicyGrant as CorePolicyGrant } from "@thermite/core/policy";
+import {
+  buildLogHistogramBuckets,
+  DEFAULT_LLM_PAYLOAD_BYTES,
+  DEFAULT_LOG_RETENTION_DAYS,
+  DEFAULT_MAX_JOB_LOG_BYTES,
+  type FacetBucket,
+  type HistogramBucket,
+  type LlmPayloadCaptureMode,
+  type LlmRequestSummary,
+  LOG_LEVELS,
+  LOG_SOURCES,
+  LOG_STREAMS,
+  type LogEntry,
+  LogEntrySchema,
+  type LogLevel,
+  type LogQueryChip,
+  type LogSource,
+  type LogStream,
+  type LogsFilter,
+  normalizeLogFilterKey,
+  type ParsedExcludeSpec,
+  type ParsedLogQuery,
+  parseExcludeSpec,
+  parseLogQuery,
+} from "@thermite/core/telemetry";
 
 export {
   DEFAULT_RUNTIME_MAX_PROCS,
@@ -102,18 +127,42 @@ export {
 export type {
   CampaignRuntimeInput,
   DeviceInfo,
+  FacetBucket,
   GitCheckMatchedCredential,
   GitCheckResult,
   GitCredentialKind,
   GitCredentialSummary,
   GitForge,
   GitTransport,
+  HistogramBucket,
+  LlmPayloadCaptureMode,
+  LlmRequestSummary,
+  LogEntry,
+  LogLevel,
+  LogQueryChip,
+  LogSource,
+  LogStream,
+  LogsFilter,
   MatchGitCredentialResult,
+  ParsedExcludeSpec,
   ParsedGitRemote,
+  ParsedLogQuery,
   ResourceAllocation,
   RunArtifactSyncPreview,
   ThemeMeta,
   ValidateGitRemoteResult,
+};
+export {
+  buildLogHistogramBuckets,
+  DEFAULT_LLM_PAYLOAD_BYTES,
+  DEFAULT_LOG_RETENTION_DAYS,
+  DEFAULT_MAX_JOB_LOG_BYTES,
+  LOG_LEVELS,
+  LOG_SOURCES,
+  LOG_STREAMS,
+  normalizeLogFilterKey,
+  parseExcludeSpec,
+  parseLogQuery,
 };
 
 type S = string;
@@ -332,6 +381,34 @@ export type EventListItem = Readonly<{
 }>;
 export type AttemptDiffCompareTo = NonNullable<InputOf<"attempts.diff">["compareTo"]>;
 export type AttemptDiffResult = OutputOf<"attempts.diff">;
+export type LogsQueryInput = InputOf<"logs.query">;
+export type LogsQueryResult = OutputOf<"logs.query">;
+export type LogsFacetsInput = InputOf<"logs.facets">;
+export type LogsFacetsResult = OutputOf<"logs.facets">;
+export type LogsContextInput = InputOf<"logs.context">;
+export type LogsContextResult = OutputOf<"logs.context">;
+export type AttemptsLogsInput = InputOf<"attempts.logs">;
+export type AttemptsLogsResult = OutputOf<"attempts.logs">;
+export type LlmRequestsListInput = InputOf<"llm_requests.list">;
+export type LlmRequestsListResult = OutputOf<"llm_requests.list">;
+export type LlmRequestDetail = OutputOf<"llm_requests.get">;
+export interface LogsLiveParams {
+  readonly sources?: readonly LogSource[];
+  readonly streams?: readonly LogStream[];
+  readonly levels?: readonly LogLevel[];
+  readonly runId?: S;
+  readonly campaignId?: S;
+  readonly attemptId?: S;
+  readonly jobId?: S;
+  readonly stepId?: S;
+  readonly machineId?: S;
+  readonly laneId?: S;
+  readonly modelId?: S;
+  readonly providerId?: S;
+  readonly outcome?: S;
+  readonly exclude?: readonly S[];
+  readonly q?: S;
+}
 export type RunDirectiveItem = NonNullable<RunDetail["directives"]>[number];
 export type AddDirectiveInput = Readonly<{
   kind: "avoid" | "focus" | "constraint";
@@ -512,6 +589,30 @@ export const listEvents = (params?: {
     ...(params?.sinceSeq !== undefined ? { sinceSeq: params.sinceSeq } : {}),
     ...(params?.limit !== undefined ? { limit: params.limit } : {}),
   });
+export const queryLogs = (
+  input: LogsQueryInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<LogsQueryResult> => client.call("logs.query", input);
+export const getLogFacets = (
+  input: LogsFacetsInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<LogsFacetsResult> => client.call("logs.facets", input);
+export const getLogContext = (
+  input: LogsContextInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<LogsContextResult> => client.call("logs.context", input);
+export const getAttemptLogs = (
+  input: AttemptsLogsInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<AttemptsLogsResult> => client.call("attempts.logs", input);
+export const listLlmRequests = (
+  input: LlmRequestsListInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<LlmRequestsListResult> => client.call("llm_requests.list", input);
+export const getLlmRequest = (
+  requestId: S,
+  client: ThermiteClient = createAppClient(),
+): Promise<LlmRequestDetail> => client.call("llm_requests.get", { requestId });
 export const getAttemptDiff = (
   runId: S,
   attemptId: S,
@@ -676,6 +777,93 @@ export function subscribeRunLive(
       onEvent({ id: ++liveSeq, subject: "live", data: raw, at: new Date().toISOString() });
     }
   });
+  es.onerror = () => onStatus("error");
+  return () => es.close();
+}
+
+export function buildLogsLiveUrl(params: LogsLiveParams = {}): S {
+  const qs = new URLSearchParams();
+  if (params.sources) {
+    for (const src of params.sources) qs.append("source", src);
+  }
+  if (params.streams) {
+    for (const stream of params.streams) qs.append("stream", stream);
+  }
+  if (params.levels) {
+    for (const level of params.levels) qs.append("level", level);
+  }
+  if (params.exclude) {
+    for (const ex of params.exclude) qs.append("exclude", ex);
+  }
+  const scalars: readonly [S, S | undefined][] = [
+    ["runId", params.runId],
+    ["campaignId", params.campaignId],
+    ["attemptId", params.attemptId],
+    ["jobId", params.jobId],
+    ["stepId", params.stepId],
+    ["machineId", params.machineId],
+    ["laneId", params.laneId],
+    ["modelId", params.modelId],
+    ["providerId", params.providerId],
+    ["outcome", params.outcome],
+    ["q", params.q],
+  ];
+  for (const [k, v] of scalars) {
+    if (v) qs.set(k, v);
+  }
+  const query = qs.toString();
+  return query ? `/v1/logs/live?${query}` : "/v1/logs/live";
+}
+
+export function parseLogsLivePayload(raw: S): LogEntry[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const candidates: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    candidates.push(...parsed);
+  } else {
+    const rec = parsed as Record<S, unknown>;
+    if (Array.isArray(rec.entries)) {
+      candidates.push(...rec.entries);
+    } else if (rec.entry && typeof rec.entry === "object") {
+      candidates.push(rec.entry);
+    } else {
+      candidates.push(rec);
+    }
+  }
+  const out: LogEntry[] = [];
+  for (const item of candidates) {
+    const res = LogEntrySchema.safeParse(item);
+    if (res.success) out.push(res.data);
+  }
+  return out;
+}
+
+export function subscribeLogsLive(
+  params: LogsLiveParams,
+  onEntry: (entry: LogEntry) => void,
+  onStatus: (status: LiveStatus) => void,
+): () => void {
+  onStatus("connecting");
+  const es = new EventSource(buildLogsLiveUrl(params));
+  const deliver = (ev: Event) => {
+    const raw = (ev as MessageEvent<S>).data;
+    if (typeof raw !== "string" || !raw) return;
+    for (const entry of parseLogsLivePayload(raw)) {
+      onEntry(entry);
+    }
+  };
+  es.onopen = () => onStatus("open");
+  es.addEventListener("connected", () => onStatus("open"));
+  es.addEventListener("log", deliver);
+  es.addEventListener("entry", deliver);
+  es.addEventListener("live", deliver);
+  es.onmessage = deliver;
   es.onerror = () => onStatus("error");
   return () => es.close();
 }

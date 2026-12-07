@@ -90,7 +90,7 @@ type R3 = {
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };
-export type RunnerLiveChunk = R<C1 & { atMs: number; seq: number }>;
+export type RunnerLiveChunk = R<C1 & { atMs: number; seq: number; stepId?: string }>;
 type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number };
 type H2 = {
   activeJobs: readonly string[];

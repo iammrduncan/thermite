@@ -4,6 +4,8 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
+  CheckIcon,
+  CopyIcon,
   GitBranchIcon,
   KeyRoundIcon,
   PaletteIcon,
@@ -12,7 +14,7 @@ import {
   ServerIcon,
   ShieldIcon,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import * as MP from "./ModelPicker.tsx";
@@ -387,17 +389,1213 @@ function ProvidersTab({ setErr, setNote }: Feedback) {
   );
 }
 
+export type GitCredAddTab = "https_pat" | "generate_ssh" | "paste_ssh";
+
+const ADD_GIT_CRED_TABS = [
+  { value: "https_pat", label: "HTTPS Token (PAT)" },
+  { value: "generate_ssh", label: "Generate SSH Deploy Key" },
+  { value: "paste_ssh", label: "Paste SSH Key" },
+] as const;
+
+type ForgeOption = "auto" | Api.GitForge;
+
+const FORGE_OPTIONS: readonly { value: ForgeOption; label: string }[] = [
+  { value: "auto", label: "Auto-detect from host" },
+  { value: "github", label: "GitHub" },
+  { value: "gitlab", label: "GitLab" },
+  { value: "gitea", label: "Gitea / Forgejo" },
+  { value: "generic", label: "Generic Git server" },
+];
+
+export function formatGitCredentialKind(kind: Api.GitCredentialKind): string {
+  return kind === "https_pat" ? "HTTPS PAT" : "SSH Key";
+}
+
+export function formatGitCredentialScope(
+  cred: Pick<Api.GitCredentialSummary, "host" | "pathPrefix">,
+): string {
+  return cred.pathPrefix ? `${cred.host}/${cred.pathPrefix}` : cred.host;
+}
+
+export function inferGitForgeFromHost(rawHost: string): Api.GitForge | null {
+  const host = Api.normalizeGitHost(rawHost);
+  if (!host) return null;
+  if (host === "github.com" || host === "ssh.github.com" || host.endsWith(".github.com")) {
+    return "github";
+  }
+  if (host === "gitlab.com" || host === "altssh.gitlab.com" || host.endsWith(".gitlab.com")) {
+    return "gitlab";
+  }
+  if (host === "codeberg.org" || host.startsWith("gitea.") || host.includes(".gitea.")) {
+    return "gitea";
+  }
+  return null;
+}
+
+export function formatGitTestSummary(result: Api.TestGitCredentialResult): string {
+  if (!result.ok) {
+    return result.error?.trim() || "Connection failed.";
+  }
+  const branch = result.defaultBranch?.trim() || "HEAD";
+  const count =
+    typeof result.refCount === "number" && Number.isFinite(result.refCount) ? result.refCount : 0;
+  const refsLabel = `${count} ${count === 1 ? "ref" : "refs"}`;
+  return `Connected · ${branch} · ${refsLabel} (${result.latencyMs}ms)`;
+}
+
+export function defaultTestRepoPlaceholder(
+  cred: Pick<Api.GitCredentialSummary, "kind" | "host" | "pathPrefix">,
+): string {
+  const path = cred.pathPrefix
+    ? cred.pathPrefix.includes("/")
+      ? cred.pathPrefix
+      : `${cred.pathPrefix}/repo`
+    : "org/repo";
+  return cred.kind === "ssh_key"
+    ? `git@${cred.host}:${path}.git`
+    : `https://${cred.host}/${path}.git`;
+}
+
+function CopyPublicKeyBlock({
+  publicKey,
+  fingerprint,
+  knownHostsPinned,
+  testId,
+}: {
+  publicKey: string | null;
+  fingerprint: string | null;
+  knownHostsPinned?: boolean;
+  testId?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  if (!publicKey && !fingerprint) return null;
+
+  const onCopy = () => {
+    if (!publicKey) return;
+    void M.copyText(publicKey).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 2000);
+    });
+  };
+
+  return (
+    <div
+      data-testid={testId}
+      className="flex min-w-0 flex-col gap-1.5 rounded-sm border border-border bg-sidebar/50 px-3 py-2"
+    >
+      <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+          <span className="font-medium text-foreground">SSH public key</span>
+          {fingerprint && (
+            <span className="break-all font-mono text-[11px] text-quiet">{fingerprint}</span>
+          )}
+        </div>
+        {publicKey && (
+          <P.Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onCopy}
+            className="h-6 shrink-0 self-start gap-1.5 px-2 text-xs sm:self-auto"
+          >
+            {copied ? (
+              <>
+                <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                Copied
+              </>
+            ) : (
+              <>
+                <CopyIcon className="size-3" aria-hidden="true" />
+                Copy public key
+              </>
+            )}
+          </P.Button>
+        )}
+      </div>
+      {publicKey && (
+        <code className="block break-all font-mono text-[11.5px] leading-relaxed text-soft select-all">
+          {publicKey}
+        </code>
+      )}
+      {knownHostsPinned && (
+        <span className="text-[11px] text-quiet">
+          Pinned known_hosts active (StrictHostKeyChecking=yes)
+        </span>
+      )}
+    </div>
+  );
+}
+
+type GitCredMetaState = {
+  name: string;
+  host: string;
+  pathPrefix: string;
+  forge: ForgeOption;
+};
+
+function GitCredentialMetaFields({
+  idPrefix,
+  values,
+  onPatch,
+  disabled,
+  namePlaceholder = "GitHub PAT",
+  compact = false,
+}: {
+  idPrefix: string;
+  values: GitCredMetaState;
+  onPatch: (patch: Partial<GitCredMetaState>) => void;
+  disabled: boolean;
+  namePlaceholder?: string;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={
+        compact ? "grid grid-cols-1 gap-3 sm:grid-cols-2" : "grid grid-cols-1 gap-4 sm:grid-cols-2"
+      }
+    >
+      <M.Field
+        label={compact ? "Name" : "Credential name"}
+        help="Label shown in Setup and New Campaign selectors (for example, GitHub org PAT)."
+        htmlFor={`${idPrefix}-name`}
+      >
+        <M.TextInput
+          id={`${idPrefix}-name`}
+          required
+          value={values.name}
+          disabled={disabled}
+          onChange={(e) => onPatch({ name: e.target.value })}
+          placeholder={namePlaceholder}
+          className="max-w-none text-base sm:text-sm"
+        />
+      </M.Field>
+      <M.Field
+        label="Host"
+        help="Exact Git host bound to this credential (for example, github.com or gitlab.example.com). Credentials are never sent to other hosts."
+        htmlFor={`${idPrefix}-host`}
+      >
+        <M.TextInput
+          id={`${idPrefix}-host`}
+          required
+          value={values.host}
+          disabled={disabled}
+          onChange={(e) => onPatch({ host: e.target.value })}
+          placeholder="github.com"
+          className="max-w-none font-mono text-base sm:text-xs"
+        />
+      </M.Field>
+      <M.Field
+        label={compact ? "Path prefix (optional)" : "Org or repo path prefix (optional)"}
+        help="Restrict auto-matching to repositories under this org or org/repo path. Longer prefixes take priority over host-wide defaults."
+        htmlFor={`${idPrefix}-prefix`}
+      >
+        <M.TextInput
+          id={`${idPrefix}-prefix`}
+          value={values.pathPrefix}
+          disabled={disabled}
+          onChange={(e) => onPatch({ pathPrefix: e.target.value })}
+          placeholder="my-org or my-org/repo"
+          className="max-w-none font-mono text-base sm:text-xs"
+        />
+      </M.Field>
+      <M.Field
+        label={compact ? "Forge" : "Forge (optional)"}
+        help="Forge type used for default HTTPS usernames and pull/merge request APIs."
+        htmlFor={`${idPrefix}-forge`}
+      >
+        <M.Select
+          id={`${idPrefix}-forge`}
+          value={values.forge}
+          disabled={disabled}
+          onChange={(e) => onPatch({ forge: e.target.value as ForgeOption })}
+          className="max-w-none [&_select]:text-base sm:[&_select]:text-sm"
+        >
+          {FORGE_OPTIONS.map((o) => (
+            <P.NativeSelectOption key={o.value} value={o.value}>
+              {o.label}
+            </P.NativeSelectOption>
+          ))}
+        </M.Select>
+      </M.Field>
+    </div>
+  );
+}
+
+type EditGitCredDraft = GitCredMetaState & {
+  username: string;
+  token: string;
+  privateKey: string;
+  passphrase: string;
+  clearPassphrase: boolean;
+  knownHosts: string;
+  apiBase: string;
+  isDefault: boolean;
+};
+
+function createEditDraft(cred: Api.GitCredentialSummary): EditGitCredDraft {
+  return {
+    name: cred.name,
+    host: cred.host,
+    pathPrefix: cred.pathPrefix ?? "",
+    forge: cred.forge ?? "auto",
+    username: cred.username ?? "",
+    token: "",
+    privateKey: "",
+    passphrase: "",
+    clearPassphrase: false,
+    knownHosts: cred.knownHosts ?? "",
+    apiBase: cred.apiBase ?? "",
+    isDefault: cred.isDefault,
+  };
+}
+
+export type GitCredentialsPanelProps = Readonly<{
+  credentials: readonly Api.GitCredentialSummary[];
+  loading: boolean;
+  error: string;
+  onReload: () => void;
+  onUpdated: (note: string) => void | Promise<void>;
+  onError: (msg: string) => void;
+  initialTestResults?: Readonly<Record<string, Api.TestGitCredentialResult>>;
+  initialTestingDrawerId?: string;
+  initialEditingId?: string;
+  newlyGenerated?: Api.GitCredentialSummary | null;
+  onDismissGenerated?: () => void;
+}>;
+
+export function GitCredentialsPanel({
+  credentials,
+  loading,
+  error,
+  onReload,
+  onUpdated,
+  onError,
+  initialTestResults,
+  initialTestingDrawerId = "",
+  initialEditingId = "",
+  newlyGenerated = null,
+  onDismissGenerated,
+}: GitCredentialsPanelProps) {
+  const idPrefix = useId();
+  const [testResults, setTestResults] = useState<Record<string, Api.TestGitCredentialResult>>(() =>
+    initialTestResults ? { ...initialTestResults } : {},
+  );
+  const [testingDrawerId, setTestingDrawerId] = useState(initialTestingDrawerId);
+  const [testRepoUrls, setTestRepoUrls] = useState<Record<string, string>>({});
+  const [testErrs, setTestErrs] = useState<Record<string, string>>({});
+  const [testingId, setTestingId] = useState("");
+  const [editingId, setEditingId] = useState(initialEditingId);
+  const [editDraft, setEditDraft] = useState<EditGitCredDraft | null>(() => {
+    if (!initialEditingId) return null;
+    const found = credentials.find((c) => c.id === initialEditingId);
+    return found ? createEditDraft(found) : null;
+  });
+  const [editErr, setEditErr] = useState("");
+  const [savingEditId, setSavingEditId] = useState("");
+  const [removingId, setRemovingId] = useState("");
+
+  const toggleTestDrawer = (cred: Api.GitCredentialSummary) => {
+    if (testingDrawerId === cred.id) {
+      setTestingDrawerId("");
+      return;
+    }
+    setEditingId("");
+    setEditDraft(null);
+    setEditErr("");
+    setTestingDrawerId(cred.id);
+    setTestErrs((prev) => ({ ...prev, [cred.id]: "" }));
+  };
+
+  const toggleEditDrawer = (cred: Api.GitCredentialSummary) => {
+    if (editingId === cred.id) {
+      setEditingId("");
+      setEditDraft(null);
+      setEditErr("");
+      return;
+    }
+    setTestingDrawerId("");
+    setEditingId(cred.id);
+    setEditDraft(createEditDraft(cred));
+    setEditErr("");
+  };
+
+  const onRunTest = (cred: Api.GitCredentialSummary) => (e: FormEvent) => {
+    e.preventDefault();
+    const rawUrl = (testRepoUrls[cred.id] ?? "").trim();
+    const safe = Api.validateSafeRepoUrl(rawUrl);
+    if (!safe.ok) {
+      setTestErrs((prev) => ({ ...prev, [cred.id]: safe.error }));
+      return;
+    }
+    const expectedTransport = cred.kind === "https_pat" ? "https" : "ssh";
+    if (safe.parsed.transport !== expectedTransport) {
+      setTestErrs((prev) => ({
+        ...prev,
+        [cred.id]: `${formatGitCredentialKind(cred.kind)} credentials can only test ${expectedTransport.toUpperCase()} repository URLs.`,
+      }));
+      return;
+    }
+    if (!Api.hostsMatchWithAliases(cred.host, safe.parsed.host, safe.parsed.port)) {
+      setTestErrs((prev) => ({
+        ...prev,
+        [cred.id]: `Repository host "${safe.parsed.host}" does not match credential host "${cred.host}".`,
+      }));
+      return;
+    }
+    setTestErrs((prev) => ({ ...prev, [cred.id]: "" }));
+    onError("");
+    setTestingId(cred.id);
+    void Api.testGitCredential({ credentialId: cred.id, repoUrl: rawUrl })
+      .then(
+        (res) => setTestResults((prev) => ({ ...prev, [cred.id]: res })),
+        (er) => setTestErrs((prev) => ({ ...prev, [cred.id]: Api.errMsg(er) })),
+      )
+      .finally(() => setTestingId(""));
+  };
+
+  const onSaveEdit = (cred: Api.GitCredentialSummary) => (e: FormEvent) => {
+    e.preventDefault();
+    if (!editDraft) return;
+    const name = editDraft.name.trim();
+    const host = Api.normalizeGitHost(editDraft.host);
+    if (!name) {
+      setEditErr("Credential name is required.");
+      return;
+    }
+    if (!host) {
+      setEditErr("Host is required (for example, github.com).");
+      return;
+    }
+    const pathPrefix = Api.normalizePathPrefix(editDraft.pathPrefix);
+    const forge: Api.GitForge | null =
+      editDraft.forge === "auto" ? inferGitForgeFromHost(host) : editDraft.forge;
+    const patch: Api.UpdateGitCredentialInput = {
+      name,
+      host,
+      pathPrefix,
+      forge,
+      isDefault: editDraft.isDefault,
+      ...(cred.kind === "https_pat"
+        ? {
+            username: editDraft.username.trim() || null,
+            apiBase: editDraft.apiBase.trim() || null,
+            ...(editDraft.token.trim() ? { token: editDraft.token.trim() } : {}),
+          }
+        : {
+            knownHosts: editDraft.knownHosts.trim() || null,
+            ...(editDraft.privateKey.trim() ? { privateKey: editDraft.privateKey.trim() } : {}),
+            ...(editDraft.clearPassphrase
+              ? { passphrase: null }
+              : editDraft.passphrase
+                ? { passphrase: editDraft.passphrase }
+                : {}),
+          }),
+    };
+    setEditErr("");
+    onError("");
+    setSavingEditId(cred.id);
+    void Api.updateGitCredential(cred.id, patch)
+      .then(
+        async () => {
+          setEditingId("");
+          setEditDraft(null);
+          setTestResults((prev) => {
+            if (!(cred.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[cred.id];
+            return next;
+          });
+          await onUpdated(`Updated Git credential "${name}".`);
+        },
+        (er) => setEditErr(Api.errMsg(er)),
+      )
+      .finally(() => setSavingEditId(""));
+  };
+
+  const onRemove = (cred: Api.GitCredentialSummary) => () => {
+    onError("");
+    setRemovingId(cred.id);
+    void Api.deleteGitCredential(cred.id)
+      .then(
+        async () => {
+          if (editingId === cred.id) {
+            setEditingId("");
+            setEditDraft(null);
+          }
+          if (testingDrawerId === cred.id) {
+            setTestingDrawerId("");
+          }
+          if (newlyGenerated?.id === cred.id) {
+            onDismissGenerated?.();
+          }
+          setTestResults((prev) => {
+            if (!(cred.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[cred.id];
+            return next;
+          });
+          await onUpdated(`Removed Git credential "${cred.name}".`);
+        },
+        (er) => onError(Api.errMsg(er)),
+      )
+      .finally(() => setRemovingId(""));
+  };
+
+  return (
+    <div data-testid="git-credentials-panel" className="flex min-w-0 flex-col gap-4">
+      <M.Callout
+        tone="neutral"
+        data-testid="git-credentials-security-note"
+        className="px-3.5 py-2.5"
+      >
+        <span className="text-xs text-soft">
+          Credentials are <strong className="font-medium text-foreground">AES-256-GCM</strong>{" "}
+          sealed on Control, never returned to the browser or MCP, and never exposed to workers or
+          runners.
+        </span>
+      </M.Callout>
+
+      {newlyGenerated?.sshPublicKey && (
+        <M.Callout
+          tone="good"
+          title={`Ed25519 deploy key ready: ${newlyGenerated.name}`}
+          data-testid="generated-ssh-key-callout"
+          action={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <P.Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setTestingDrawerId(newlyGenerated.id);
+                  setEditingId("");
+                  setEditDraft(null);
+                }}
+              >
+                Test on repo
+              </P.Button>
+              {onDismissGenerated && (
+                <P.Button type="button" size="xs" variant="ghost" onClick={onDismissGenerated}>
+                  Dismiss
+                </P.Button>
+              )}
+            </div>
+          }
+        >
+          <div className="flex min-w-0 flex-col gap-2 pt-1">
+            <p className="text-xs text-soft">
+              Add this public key to your repository&apos;s Deploy Keys on{" "}
+              <span className="font-mono text-foreground">{newlyGenerated.host}</span> (enable write
+              access if pushing champions). The private key stays sealed on Control.
+            </p>
+            <CopyPublicKeyBlock
+              publicKey={newlyGenerated.sshPublicKey}
+              fingerprint={newlyGenerated.fingerprint}
+              knownHostsPinned={Boolean(newlyGenerated.knownHosts)}
+              testId="generated-ssh-pubkey-block"
+            />
+          </div>
+        </M.Callout>
+      )}
+
+      {loading ? (
+        <M.Loading what="Loading Git credentials" />
+      ) : error ? (
+        <M.Failure said={error} again={onReload} />
+      ) : credentials.length === 0 ? (
+        <M.Nothing>
+          No Git credentials saved yet. Public repositories clone without credentials; add an HTTPS
+          token or SSH deploy key below for private repositories or champion sync.
+        </M.Nothing>
+      ) : (
+        <div
+          data-testid="git-credentials-list"
+          className="divide-y overflow-hidden rounded-md border bg-card"
+        >
+          {credentials.map((cred) => {
+            const isTestingOpen = testingDrawerId === cred.id;
+            const isEditing = editingId === cred.id && editDraft !== null;
+            const testRes = testResults[cred.id];
+            const testErr = testErrs[cred.id] ?? "";
+            const isTestBusy = testingId === cred.id;
+            const isEditBusy = savingEditId === cred.id;
+            const isRemoving = removingId === cred.id;
+            const scope = formatGitCredentialScope(cred);
+            const metaParts = [
+              scope,
+              ...(cred.forge ? [cred.forge] : []),
+              ...(cred.kind === "https_pat" && cred.username ? [`user: ${cred.username}`] : []),
+              ...(cred.apiBase ? [`api: ${cred.apiBase}`] : []),
+            ];
+
+            return (
+              <div
+                key={cred.id}
+                data-testid={`git-cred-row-${cred.id}`}
+                className="flex min-w-0 flex-col gap-2.5 px-4 py-3"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="truncate text-[13.5px] font-semibold text-foreground">
+                        {cred.name}
+                      </strong>
+                      <P.Badge variant="outline" className="font-mono text-[11px]">
+                        {formatGitCredentialKind(cred.kind)}
+                      </P.Badge>
+                      <M.Status tone={cred.hasSecret ? "good" : "needs"}>
+                        {cred.hasSecret ? "Secret sealed" : "Secret missing"}
+                      </M.Status>
+                      {cred.isDefault && (
+                        <P.Badge
+                          variant="outline"
+                          className="border-brand-accent/40 text-[11px] text-brand-accent"
+                        >
+                          Default
+                        </P.Badge>
+                      )}
+                    </div>
+                    <div className="mt-0.5 break-all font-mono text-xs text-quiet">
+                      {metaParts.join(" · ")}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={isRemoving || isEditBusy}
+                      onClick={() => toggleTestDrawer(cred)}
+                    >
+                      {isTestingOpen ? "Close test" : "Test"}
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={isRemoving || isTestBusy}
+                      onClick={() => toggleEditDrawer(cred)}
+                    >
+                      {isEditing ? "Close" : "Edit / Rotate"}
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={isRemoving || isEditBusy || isTestBusy}
+                      onClick={onRemove(cred)}
+                      className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                    >
+                      {isRemoving ? "Removing..." : "Remove"}
+                    </P.Button>
+                  </div>
+                </div>
+
+                {cred.kind === "ssh_key" && (cred.sshPublicKey || cred.fingerprint) && (
+                  <CopyPublicKeyBlock
+                    publicKey={cred.sshPublicKey}
+                    fingerprint={cred.fingerprint}
+                    knownHostsPinned={Boolean(cred.knownHosts)}
+                    testId={`git-cred-ssh-pub-${cred.id}`}
+                  />
+                )}
+
+                {isTestingOpen && (
+                  <form
+                    onSubmit={onRunTest(cred)}
+                    data-testid={`git-cred-test-drawer-${cred.id}`}
+                    className="flex min-w-0 flex-col gap-2 rounded-sm border border-border bg-sidebar/50 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <label
+                        htmlFor={`${idPrefix}-test-url-${cred.id}`}
+                        className="font-medium text-foreground"
+                      >
+                        Test on repository
+                      </label>
+                      <span className="break-all font-mono text-quiet">Host: {scope}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <M.TextInput
+                        id={`${idPrefix}-test-url-${cred.id}`}
+                        value={testRepoUrls[cred.id] ?? ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setTestRepoUrls((prev) => ({ ...prev, [cred.id]: val }));
+                          if (testErr) setTestErrs((prev) => ({ ...prev, [cred.id]: "" }));
+                        }}
+                        placeholder={defaultTestRepoPlaceholder(cred)}
+                        className="w-full min-w-0 max-w-none font-mono text-base sm:min-w-[220px] sm:flex-1 sm:text-xs"
+                        disabled={isTestBusy}
+                      />
+                      <P.Button
+                        type="submit"
+                        size="xs"
+                        disabled={isTestBusy || !(testRepoUrls[cred.id] ?? "").trim()}
+                      >
+                        {isTestBusy ? "Testing..." : "Run ls-remote"}
+                      </P.Button>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={isTestBusy}
+                        onClick={() => setTestingDrawerId("")}
+                      >
+                        Cancel
+                      </P.Button>
+                    </div>
+                    <p className="text-[11px] text-quiet">
+                      Runs <span className="font-mono">git ls-remote</span> on Control without
+                      cloning files to disk.
+                    </p>
+                    {testErr && <M.FormError>{testErr}</M.FormError>}
+                  </form>
+                )}
+
+                {isEditing && editDraft && (
+                  <form
+                    onSubmit={onSaveEdit(cred)}
+                    data-testid={`git-cred-edit-form-${cred.id}`}
+                    className="flex min-w-0 flex-col gap-3 rounded-sm border border-border bg-sidebar/50 p-3"
+                  >
+                    <GitCredentialMetaFields
+                      idPrefix={`${idPrefix}-edit-${cred.id}`}
+                      values={editDraft}
+                      onPatch={(patch) => setEditDraft((d) => (d ? { ...d, ...patch } : d))}
+                      disabled={isEditBusy}
+                      compact
+                    />
+
+                    {cred.kind === "https_pat" ? (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <M.Field
+                          label="Rotate personal access token (optional)"
+                          help="Enter a new token to replace the sealed secret, or leave blank to keep the existing token."
+                          htmlFor={`${idPrefix}-edit-token-${cred.id}`}
+                        >
+                          <M.SecretInput
+                            id={`${idPrefix}-edit-token-${cred.id}`}
+                            label="personal access token"
+                            value={editDraft.token}
+                            disabled={isEditBusy}
+                            placeholder="Leave blank to keep existing sealed token"
+                            onChange={(e) =>
+                              setEditDraft((d) => (d ? { ...d, token: e.target.value } : d))
+                            }
+                            className="max-w-none text-base sm:text-sm"
+                          />
+                        </M.Field>
+                        <M.Field
+                          label="HTTPS username (optional)"
+                          help="Defaults to x-access-token for GitHub/Gitea or oauth2 for GitLab when blank."
+                          htmlFor={`${idPrefix}-edit-user-${cred.id}`}
+                        >
+                          <M.TextInput
+                            id={`${idPrefix}-edit-user-${cred.id}`}
+                            value={editDraft.username}
+                            disabled={isEditBusy}
+                            placeholder="x-access-token"
+                            onChange={(e) =>
+                              setEditDraft((d) => (d ? { ...d, username: e.target.value } : d))
+                            }
+                            className="max-w-none font-mono text-base sm:text-xs"
+                          />
+                        </M.Field>
+                        <div className="sm:col-span-2">
+                          <M.Field
+                            label="Forge API base URL (optional)"
+                            help="Custom API base URL for self-hosted GitHub Enterprise, GitLab, or Gitea PR/MR sync."
+                            htmlFor={`${idPrefix}-edit-api-${cred.id}`}
+                          >
+                            <M.TextInput
+                              id={`${idPrefix}-edit-api-${cred.id}`}
+                              value={editDraft.apiBase}
+                              disabled={isEditBusy}
+                              placeholder="https://git.example.com/api/v4"
+                              onChange={(e) =>
+                                setEditDraft((d) => (d ? { ...d, apiBase: e.target.value } : d))
+                              }
+                              className="max-w-none font-mono text-base sm:text-xs"
+                            />
+                          </M.Field>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-3">
+                        <M.Field
+                          label="Rotate SSH private key (optional)"
+                          help="Paste a new OpenSSH or PEM private key to rotate the sealed secret, or leave blank to keep the current key."
+                          htmlFor={`${idPrefix}-edit-priv-${cred.id}`}
+                        >
+                          <M.TextArea
+                            id={`${idPrefix}-edit-priv-${cred.id}`}
+                            rows={3}
+                            spellCheck={false}
+                            autoComplete="off"
+                            value={editDraft.privateKey}
+                            disabled={isEditBusy}
+                            placeholder="Leave blank to keep existing sealed private key"
+                            onChange={(e) =>
+                              setEditDraft((d) => (d ? { ...d, privateKey: e.target.value } : d))
+                            }
+                            className="max-w-none font-mono text-base sm:text-xs"
+                          />
+                        </M.Field>
+                        <M.Field
+                          label="Rotate key passphrase (optional)"
+                          help="Leave blank to keep the existing passphrase, or check Clear below to remove it."
+                          htmlFor={`${idPrefix}-edit-pass-${cred.id}`}
+                        >
+                          <M.SecretInput
+                            id={`${idPrefix}-edit-pass-${cred.id}`}
+                            label="SSH key passphrase"
+                            value={editDraft.passphrase}
+                            disabled={isEditBusy || editDraft.clearPassphrase}
+                            placeholder="Leave blank to keep existing passphrase"
+                            onChange={(e) =>
+                              setEditDraft((d) => (d ? { ...d, passphrase: e.target.value } : d))
+                            }
+                            className="max-w-none text-base sm:text-sm"
+                          />
+                        </M.Field>
+                        <div className="flex items-center gap-2 text-xs text-soft">
+                          <P.Checkbox
+                            id={`${idPrefix}-edit-clear-pass-${cred.id}`}
+                            checked={editDraft.clearPassphrase}
+                            disabled={isEditBusy}
+                            onCheckedChange={(checked) =>
+                              setEditDraft((d) =>
+                                d
+                                  ? {
+                                      ...d,
+                                      clearPassphrase: checked === true,
+                                      ...(checked === true ? { passphrase: "" } : {}),
+                                    }
+                                  : d,
+                              )
+                            }
+                          />
+                          <label
+                            htmlFor={`${idPrefix}-edit-clear-pass-${cred.id}`}
+                            className="cursor-pointer select-none"
+                          >
+                            Clear saved passphrase
+                          </label>
+                        </div>
+                        <M.Field
+                          label="Pinned known_hosts (optional)"
+                          help="Supply host key line(s) to enforce StrictHostKeyChecking=yes; leave blank for accept-new."
+                          htmlFor={`${idPrefix}-edit-kh-${cred.id}`}
+                        >
+                          <M.TextArea
+                            id={`${idPrefix}-edit-kh-${cred.id}`}
+                            rows={2}
+                            spellCheck={false}
+                            value={editDraft.knownHosts}
+                            disabled={isEditBusy}
+                            placeholder="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+                            onChange={(e) =>
+                              setEditDraft((d) => (d ? { ...d, knownHosts: e.target.value } : d))
+                            }
+                            className="max-w-none font-mono text-base sm:text-xs"
+                          />
+                        </M.Field>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 text-xs text-soft">
+                      <P.Checkbox
+                        id={`${idPrefix}-edit-def-${cred.id}`}
+                        checked={editDraft.isDefault}
+                        disabled={isEditBusy}
+                        onCheckedChange={(checked) =>
+                          setEditDraft((d) => (d ? { ...d, isDefault: checked === true } : d))
+                        }
+                      />
+                      <label
+                        htmlFor={`${idPrefix}-edit-def-${cred.id}`}
+                        className="cursor-pointer select-none"
+                      >
+                        Default credential for this host
+                      </label>
+                    </div>
+
+                    {editErr && <M.FormError>{editErr}</M.FormError>}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <P.Button type="submit" size="xs" disabled={isEditBusy}>
+                        {isEditBusy ? "Saving..." : "Save changes"}
+                      </P.Button>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={isEditBusy}
+                        onClick={() => {
+                          setEditingId("");
+                          setEditDraft(null);
+                          setEditErr("");
+                        }}
+                      >
+                        Cancel
+                      </P.Button>
+                    </div>
+                  </form>
+                )}
+
+                {testRes && (
+                  <div
+                    data-testid={`git-cred-test-result-${cred.id}`}
+                    className="flex flex-wrap items-center gap-2 text-xs"
+                  >
+                    <M.Status tone={testRes.ok ? "good" : "wrong"}>
+                      {testRes.ok ? formatGitTestSummary(testRes) : "Connection failed"}
+                    </M.Status>
+                    {testRes.ok && testRes.headCommit && (
+                      <span className="font-mono text-quiet">{testRes.headCommit.slice(0, 7)}</span>
+                    )}
+                    {!testRes.ok && (
+                      <span className="break-words text-wrong">
+                        {testRes.error ?? "Check repository URL and credential scope."}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export type AddGitCredentialFormProps = Readonly<{
+  initialTab?: GitCredAddTab;
+  onCreated: (cred: Api.GitCredentialSummary, generated: boolean) => void | Promise<void>;
+}>;
+
+export function AddGitCredentialForm({
+  initialTab = "https_pat",
+  onCreated,
+}: AddGitCredentialFormProps) {
+  const idPrefix = useId();
+  const [tab, setTab] = useState<GitCredAddTab>(initialTab);
+  const [name, setName] = useState("");
+  const [host, setHost] = useState("github.com");
+  const [pathPrefix, setPathPrefix] = useState("");
+  const [forge, setForge] = useState<ForgeOption>("auto");
+  const [username, setUsername] = useState("");
+  const [token, setToken] = useState("");
+  const [apiBase, setApiBase] = useState("");
+  const [privateKey, setPrivateKey] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [knownHosts, setKnownHosts] = useState("");
+  const [isDefault, setIsDefault] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [formErr, setFormErr] = useState("");
+
+  const resetSecrets = () => {
+    setToken("");
+    setPrivateKey("");
+    setPassphrase("");
+  };
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    const normHost = Api.normalizeGitHost(host);
+    if (!trimmedName) {
+      setFormErr("Credential name is required.");
+      return;
+    }
+    if (!normHost) {
+      setFormErr("Host is required (for example, github.com).");
+      return;
+    }
+    if (tab === "https_pat" && !token.trim()) {
+      setFormErr("Personal access token is required.");
+      return;
+    }
+    if (tab === "paste_ssh" && !privateKey.trim()) {
+      setFormErr("SSH private key is required.");
+      return;
+    }
+
+    const normPrefix = Api.normalizePathPrefix(pathPrefix);
+    const resolvedForge: Api.GitForge | null =
+      forge === "auto" ? inferGitForgeFromHost(normHost) : forge;
+
+    const payload: Api.CreateGitCredentialInput =
+      tab === "https_pat"
+        ? {
+            name: trimmedName,
+            kind: "https_pat",
+            host: normHost,
+            pathPrefix: normPrefix,
+            forge: resolvedForge,
+            username: username.trim() || null,
+            token: token.trim(),
+            apiBase: apiBase.trim() || null,
+            isDefault,
+          }
+        : tab === "generate_ssh"
+          ? {
+              name: trimmedName,
+              kind: "ssh_key",
+              host: normHost,
+              pathPrefix: normPrefix,
+              forge: resolvedForge,
+              generateSshKey: true,
+              knownHosts: knownHosts.trim() || null,
+              isDefault,
+            }
+          : {
+              name: trimmedName,
+              kind: "ssh_key",
+              host: normHost,
+              pathPrefix: normPrefix,
+              forge: resolvedForge,
+              privateKey: privateKey.trim(),
+              ...(passphrase ? { passphrase } : {}),
+              knownHosts: knownHosts.trim() || null,
+              isDefault,
+            };
+
+    setFormErr("");
+    setSubmitting(true);
+    void Api.createGitCredential(payload)
+      .then(
+        async ({ credential }) => {
+          setName("");
+          setPathPrefix("");
+          setUsername("");
+          setApiBase("");
+          setKnownHosts("");
+          setIsDefault(false);
+          resetSecrets();
+          await onCreated(credential, tab === "generate_ssh");
+        },
+        (er) => setFormErr(Api.errMsg(er)),
+      )
+      .finally(() => setSubmitting(false));
+  };
+
+  return (
+    <div
+      data-testid="add-git-credential-form"
+      className="flex min-w-0 flex-col gap-4 rounded-md border bg-card p-4"
+    >
+      <div className="flex min-w-0 flex-col gap-2">
+        <span className="text-xs font-semibold text-foreground">Credential method</span>
+        <M.Segmented
+          label="Credential method"
+          options={ADD_GIT_CRED_TABS}
+          chosen={tab}
+          onChoose={(next) => {
+            setTab(next);
+            setFormErr("");
+          }}
+        />
+      </div>
+
+      {tab === "generate_ssh" && (
+        <p className="text-xs leading-relaxed text-soft">
+          Generates a fresh Ed25519 keypair on Control, seals the private key with AES-256-GCM, and
+          immediately displays the public key and fingerprint to add as a repository deploy key.
+        </p>
+      )}
+
+      <M.Form onSubmit={onSubmit}>
+        <GitCredentialMetaFields
+          idPrefix={`${idPrefix}-add`}
+          values={{ name, host, pathPrefix, forge }}
+          onPatch={(patch) => {
+            if (patch.name !== undefined) setName(patch.name);
+            if (patch.host !== undefined) setHost(patch.host);
+            if (patch.pathPrefix !== undefined) setPathPrefix(patch.pathPrefix);
+            if (patch.forge !== undefined) setForge(patch.forge);
+          }}
+          disabled={submitting}
+          namePlaceholder={
+            tab === "https_pat"
+              ? "GitHub PAT"
+              : tab === "generate_ssh"
+                ? "Repo deploy key"
+                : "GitLab SSH key"
+          }
+        />
+
+        {tab === "https_pat" && (
+          <div className="flex flex-col gap-4">
+            <M.Field
+              label="Personal access token"
+              help="Sealed with AES-256-GCM on Control and injected via GIT_CONFIG_COUNT scoped to this host so redirects never leak credentials."
+              htmlFor={`${idPrefix}-add-token`}
+            >
+              <M.SecretInput
+                id={`${idPrefix}-add-token`}
+                label="personal access token"
+                required
+                value={token}
+                disabled={submitting}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="ghp_... or github_pat_..."
+                className="max-w-none text-base sm:text-sm"
+              />
+            </M.Field>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <M.Field
+                label="HTTPS username (optional)"
+                help="Leave blank to use the forge default (x-access-token for GitHub/Gitea, oauth2 for GitLab)."
+                htmlFor={`${idPrefix}-add-username`}
+              >
+                <M.TextInput
+                  id={`${idPrefix}-add-username`}
+                  value={username}
+                  disabled={submitting}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="x-access-token"
+                  className="max-w-none font-mono text-base sm:text-xs"
+                />
+              </M.Field>
+
+              <M.Field
+                label="Forge API base URL (optional)"
+                help="Only needed for self-hosted GitHub Enterprise, GitLab, or Gitea instances when opening pull or merge requests."
+                htmlFor={`${idPrefix}-add-apibase`}
+              >
+                <M.TextInput
+                  id={`${idPrefix}-add-apibase`}
+                  value={apiBase}
+                  disabled={submitting}
+                  onChange={(e) => setApiBase(e.target.value)}
+                  placeholder="https://git.example.com/api/v4"
+                  className="max-w-none font-mono text-base sm:text-xs"
+                />
+              </M.Field>
+            </div>
+          </div>
+        )}
+
+        {tab === "paste_ssh" && (
+          <div className="flex flex-col gap-4">
+            <M.Field
+              label="SSH private key"
+              help="OpenSSH or PEM private key sealed on Control and written only to a 0700 ephemeral directory removed immediately after each Git command."
+              htmlFor={`${idPrefix}-add-privkey`}
+            >
+              <M.TextArea
+                id={`${idPrefix}-add-privkey`}
+                required
+                rows={4}
+                spellCheck={false}
+                autoComplete="off"
+                value={privateKey}
+                disabled={submitting}
+                onChange={(e) => setPrivateKey(e.target.value)}
+                placeholder="Paste your OpenSSH or PEM private key"
+                className="max-w-none font-mono text-base sm:text-xs"
+              />
+            </M.Field>
+
+            <M.Field
+              label="Key passphrase (optional)"
+              help="Optional passphrase for encrypted SSH private keys. Delivered via an ephemeral SSH_ASKPASS helper and scrubbed from output."
+              htmlFor={`${idPrefix}-add-passphrase`}
+            >
+              <M.SecretInput
+                id={`${idPrefix}-add-passphrase`}
+                label="SSH key passphrase"
+                value={passphrase}
+                disabled={submitting}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder="Leave blank if key is unencrypted"
+                className="max-w-none text-base sm:text-sm"
+              />
+            </M.Field>
+          </div>
+        )}
+
+        {(tab === "generate_ssh" || tab === "paste_ssh") && (
+          <M.Field
+            label="Pinned known_hosts (optional)"
+            help="Optional SSH host key line(s). When supplied, Control enforces StrictHostKeyChecking=yes; when blank, Control uses accept-new."
+            htmlFor={`${idPrefix}-add-knownhosts`}
+          >
+            <M.TextArea
+              id={`${idPrefix}-add-knownhosts`}
+              rows={2}
+              spellCheck={false}
+              value={knownHosts}
+              disabled={submitting}
+              onChange={(e) => setKnownHosts(e.target.value)}
+              placeholder="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+              className="max-w-none font-mono text-base sm:text-xs"
+            />
+          </M.Field>
+        )}
+
+        <div className="flex items-center gap-2 text-xs text-soft">
+          <P.Checkbox
+            id={`${idPrefix}-add-default`}
+            checked={isDefault}
+            disabled={submitting}
+            onCheckedChange={(checked) => setIsDefault(checked === true)}
+          />
+          <label htmlFor={`${idPrefix}-add-default`} className="cursor-pointer select-none">
+            Set as default credential for this host
+          </label>
+        </div>
+
+        {formErr && <M.FormError>{formErr}</M.FormError>}
+
+        <M.Acts>
+          <M.Act look="main" type="submit" disabled={submitting}>
+            {submitting
+              ? tab === "generate_ssh"
+                ? "Generating..."
+                : "Saving..."
+              : tab === "https_pat"
+                ? "Save HTTPS token"
+                : tab === "generate_ssh"
+                  ? "Generate Ed25519 deploy key"
+                  : "Save SSH key"}
+          </M.Act>
+        </M.Acts>
+      </M.Form>
+    </div>
+  );
+}
+
 function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
   const f = useForm({ mode: "none" as GitMode, remote: "origin" });
   const [saving, setSaving] = useState(false);
-  const view = useAsync(async () => {
+  const [newlyGenerated, setNewlyGenerated] = useState<Api.GitCredentialSummary | null>(null);
+
+  const settingsView = useAsync(async () => {
     const g = ((await client.call("settings.get", { section: "git" })).settings.git ??
       {}) as Api.GitSettings;
     f.set({ mode: g.mode ?? "none", remote: g.remote ?? "origin" });
     return g;
   });
 
-  const onSubmit = (e: FormEvent) => {
+  const credsView = useAsync(async () => (await Api.listGitCredentials()).credentials);
+
+  const onSubmitSettings = (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setErr("");
@@ -412,36 +1610,103 @@ function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedba
       .finally(() => setSaving(false));
   };
 
+  const modeBind = f.bind(
+    "mode",
+    "On champion promotion",
+    "Choose how Control publishes promoted champions: keep local bundles only, push a branch, open a pull request, or push a git tag.",
+  );
+  const remoteBind = f.bind(
+    "remote",
+    "Remote name",
+    "Git remote name on the mirrored repository used when pushing branches, tags, or pull requests (typically origin).",
+  );
+
   return (
-    <M.Group
-      title="Git & sync"
-      about="Control how promoted champions sync back to your repository."
-    >
-      {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
-      <M.Form onSubmit={onSubmit}>
-        <FieldSelect
-          f={f.bind(
-            "mode",
-            "On champion promotion",
-            "Choose how Control publishes promoted champions: keep local bundles only, push a branch, open a pull request, or push a git tag.",
-          )}
-          options={GIT_OPTS}
+    <>
+      <M.Group
+        title="Git credentials"
+        about="Host- and path-scoped HTTPS tokens and SSH deploy keys used by Control to mirror private repositories and sync champions."
+      >
+        <GitCredentialsPanel
+          credentials={credsView.data ?? []}
+          loading={credsView.loading}
+          error={credsView.error}
+          onReload={() => void credsView.reload()}
+          onUpdated={async (msg) => {
+            setErr("");
+            setNote(msg);
+            await credsView.refresh();
+          }}
+          onError={setErr}
+          newlyGenerated={newlyGenerated}
+          onDismissGenerated={() => setNewlyGenerated(null)}
         />
-        <FieldInput
-          f={f.bind(
-            "remote",
-            "Remote name",
-            "Git remote name on the mirrored repository used when pushing branches, tags, or pull requests (typically origin).",
-          )}
-          ph="origin"
+      </M.Group>
+
+      <P.Separator />
+
+      <M.Group
+        title="Add Git credential"
+        about="Save an HTTPS personal access token, generate an Ed25519 deploy key on Control, or paste an existing SSH private key."
+      >
+        <AddGitCredentialForm
+          onCreated={async (cred, generated) => {
+            setErr("");
+            if (generated) setNewlyGenerated(cred);
+            setNote(
+              generated
+                ? `Generated Ed25519 deploy key "${cred.name}". Copy the public key above and add it to your repository.`
+                : `Saved Git credential "${cred.name}".`,
+            );
+            await credsView.reload();
+          }}
         />
-        <M.Acts>
-          <M.Act look="main" type="submit" disabled={saving}>
-            {saving ? "Saving..." : "Save Git settings"}
-          </M.Act>
-        </M.Acts>
-      </M.Form>
-    </M.Group>
+      </M.Group>
+
+      <P.Separator />
+
+      <M.Group
+        title="Champion sync defaults"
+        about="Control how promoted champions sync back to your repository by default."
+      >
+        {settingsView.error && (
+          <M.Failure said={settingsView.error} again={() => void settingsView.reload()} />
+        )}
+        <M.Form onSubmit={onSubmitSettings}>
+          <M.Field label={modeBind.label} help={modeBind.help} htmlFor={modeBind.id}>
+            <M.Select
+              id={modeBind.id}
+              value={modeBind.value}
+              onChange={(e) => modeBind.onChange(e.target.value as GitMode)}
+              className="[&_select]:text-base sm:[&_select]:text-sm"
+            >
+              {GIT_OPTS.map((o) => {
+                const [v, text] = typeof o === "string" ? [o, o] : [o.value, o.label];
+                return (
+                  <P.NativeSelectOption key={v} value={v}>
+                    {text}
+                  </P.NativeSelectOption>
+                );
+              })}
+            </M.Select>
+          </M.Field>
+          <M.Field label={remoteBind.label} help={remoteBind.help} htmlFor={remoteBind.id}>
+            <M.TextInput
+              id={remoteBind.id}
+              value={remoteBind.value}
+              onChange={(e) => remoteBind.onChange(e.target.value)}
+              placeholder="origin"
+              className="text-base sm:text-sm"
+            />
+          </M.Field>
+          <M.Acts>
+            <M.Act look="main" type="submit" disabled={saving}>
+              {saving ? "Saving..." : "Save Git settings"}
+            </M.Act>
+          </M.Acts>
+        </M.Form>
+      </M.Group>
+    </>
   );
 }
 

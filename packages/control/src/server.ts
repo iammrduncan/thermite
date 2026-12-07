@@ -16,6 +16,16 @@ import {
   sanitizeJobError,
 } from "@thermite/core/machine";
 import type { PluginHost, PluginManifest, PluginSql } from "@thermite/core/plugin";
+import {
+  type LogEntry,
+  type LogLevel,
+  type LogSource,
+  type LogStream,
+  type ObservabilitySettings,
+  parseLeadingStepId,
+  resolveObservabilitySettings,
+  scrubLogText,
+} from "@thermite/core/telemetry";
 import { WebSocketServer } from "ws";
 import { assertNotInternalCaller } from "./auth/index.ts";
 import type * as B from "./bus/index.ts";
@@ -41,12 +51,21 @@ import {
 } from "./door/index.ts";
 import { sanitizeJobStepResults } from "./engine/diagnostics.ts";
 import { RunLiveBuffer } from "./engine/live-buffer.ts";
+import { createGitCredentialStore, type GitCredentialStore } from "./git/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
 import { createSecretsStore, type SecretsStore } from "./secrets.ts";
+import {
+  createLlmExchangeStore,
+  createLogIngestWriter,
+  createTelemetryQueryStore,
+  type LlmExchangeStore,
+  type LogIngestWriter,
+  type TelemetryQueryStore,
+} from "./telemetry/index.ts";
 import { attachNatsWsProxy } from "./ws-proxy.ts";
 
 type S = string;
@@ -68,6 +87,14 @@ type O5 = {
   controlRequestsDir?: S;
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
+  gitCredentialStore?: GitCredentialStore;
+  allowLoopbackGit?: boolean;
+  resolveGitHost?: ResolveProviderHost;
+  logIngestWriter?: LogIngestWriter;
+  llmExchangeStore?: LlmExchangeStore;
+  telemetryStore?: TelemetryQueryStore;
+  getObservabilitySettings?: () => ObservabilitySettings;
+  onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
@@ -97,6 +124,10 @@ type S3 = {
   secrets?: SecretsStore;
   providerStore?: ProviderStore;
   providerModelCache: ProviderModelCache;
+  gitCredentialStore?: GitCredentialStore;
+  logIngestWriter: LogIngestWriter;
+  llmExchangeStore: LlmExchangeStore;
+  telemetryStore: TelemetryQueryStore;
   jobTokens: JobTokenStore;
   pluginHost?: PluginHost;
   machineTransports: ReadonlyMap<S, S>;
@@ -386,19 +417,141 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const secrets = opts.secrets ?? (kp ? await createSecretsStore(sql, kp) : undefined);
   const providerStore =
     opts.providerStore ?? (secrets ? createProviderStore(sql, secrets) : undefined);
+  const gitCredentialStore =
+    opts.gitCredentialStore ?? (secrets ? createGitCredentialStore(sql, secrets) : undefined);
   const providerModelCache =
     opts.providerModelCache ??
     createProviderModelCache({
       now,
       ...(opts.resolveProviderHost ? { resolveHost: opts.resolveProviderHost } : {}),
     });
+  let localObsSettings = resolveObservabilitySettings();
+  if (!opts.getObservabilitySettings) {
+    const [obsRow] = await sql<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = 'observability'
+    `.catch(() => []);
+    if (obsRow) {
+      let parsed: unknown = obsRow.value;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          parsed = undefined;
+        }
+      }
+      localObsSettings = resolveObservabilitySettings(parsed);
+    }
+  }
+  const getObservabilitySettings = (): ObservabilitySettings =>
+    opts.getObservabilitySettings ? opts.getObservabilitySettings() : localObsSettings;
+  const onObservabilitySettingsUpdated = (next: ObservabilitySettings) => {
+    localObsSettings = next;
+    opts.onObservabilitySettingsUpdated?.(next);
+  };
+  const ownsLogIngest = !opts.logIngestWriter;
+  const logIngestWriter =
+    opts.logIngestWriter ??
+    createLogIngestWriter({
+      sql,
+      getSettings: getObservabilitySettings,
+      now,
+    });
+  const ownsLlmStore = !opts.llmExchangeStore;
+  const llmExchangeStore =
+    opts.llmExchangeStore ??
+    createLlmExchangeStore({
+      sql,
+      getSettings: getObservabilitySettings,
+      now,
+    });
+  const telemetryStore =
+    opts.telemetryStore ??
+    createTelemetryQueryStore({
+      sql,
+      getSettings: getObservabilitySettings,
+      now,
+    });
+  const domainEventListeners = new Set<(entry: LogEntry) => void>();
+  const subscribeLiveDomainEvents = (listener: (entry: LogEntry) => void) => {
+    domainEventListeners.add(listener);
+    return () => {
+      domainEventListeners.delete(listener);
+    };
+  };
+  const emitPersistedDomainEvents = (ef: Effect, state: ControlState) => {
+    if (domainEventListeners.size === 0 || ef.kind !== "persist_pg") return;
+    for (const stored of ef.events) {
+      const ev = stored.event as Record<string, unknown>;
+      const evType = typeof ev.type === "string" ? ev.type : "event";
+      const runId = typeof ev.runId === "string" ? ev.runId : null;
+      const machineId = typeof ev.machineId === "string" ? ev.machineId : null;
+      const attemptId = typeof ev.attemptId === "string" ? ev.attemptId : null;
+      const jobId = typeof ev.jobId === "string" ? ev.jobId : null;
+      const laneId = typeof ev.laneId === "string" ? ev.laneId : null;
+      const campaignId = runId ? (state.runs[runId]?.campaignId ?? null) : null;
+      const outcome =
+        typeof ev.outcome === "string"
+          ? ev.outcome
+          : ev.verdict && typeof ev.verdict === "object" && "outcome" in ev.verdict
+            ? String((ev.verdict as { outcome?: unknown }).outcome ?? "") || null
+            : null;
+      const level: LogLevel =
+        evType.includes("failed") ||
+        evType.includes("error") ||
+        outcome === "crash_infra" ||
+        outcome === "invalid"
+          ? "error"
+          : evType.includes("paused") || evType.includes("blocked") || outcome === "timeout"
+            ? "warn"
+            : "info";
+      const detail =
+        typeof ev.error === "string"
+          ? ev.error
+          : typeof ev.summary === "string"
+            ? ev.summary
+            : typeof ev.reason === "string"
+              ? ev.reason
+              : "";
+      const frame: LogEntry = {
+        id: `ev:${stored.seq}`,
+        atMs: stored.at,
+        seq: stored.seq,
+        source: "domain_event",
+        stream: "event",
+        level,
+        runId,
+        campaignId,
+        attemptId,
+        jobId,
+        stepId: null,
+        machineId,
+        laneId,
+        modelId: null,
+        providerId: null,
+        requestId: null,
+        outcome,
+        message: scrubLogText(detail ? `${evType}: ${detail}` : evType),
+        meta: { type: evType },
+      };
+      for (const fn of domainEventListeners) {
+        try {
+          fn(frame);
+        } catch {
+          // Isolate live SSE listener errors.
+        }
+      }
+    }
+  };
   const record =
     opts.record ??
     (await createControlRecord({
       sql,
       bus,
       now,
-      onEffect: opts.onEffect,
+      onEffect: (ef, st) => {
+        emitPersistedDomainEvents(ef, st);
+        return opts.onEffect?.(ef, st);
+      },
       executeEffect: opts.executeEffect,
     }));
   const kb = opts.kb ?? createKnowledgeStore({ sql, pluginHost, bus });
@@ -497,6 +650,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         ...(stepResults !== undefined ? { stepResults } : {}),
       };
       const res = await record.dispatch(ev);
+      await logIngestWriter.markStreamOutcome(`job:${m.jobId}`, m.outcome, now()).catch(() => {});
       const persisted = res.effects.some((ef) => ef.kind === "persist_pg");
       const isUntrackedControlJob =
         finishedJob === undefined &&
@@ -536,31 +690,86 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       const jobId = typeof recObj.jobId === "string" ? recObj.jobId : "";
       const text = typeof recObj.data === "string" ? recObj.data : "";
       if (!jobId || !text) return;
-      const job = record.getState().jobs[jobId];
-      const runId =
+      const curStateNow = record.getState();
+      const job = curStateNow.jobs[jobId];
+      const isSystemJobId =
+        jobId.startsWith("self_test:") ||
+        jobId.startsWith("prune_cache:") ||
+        jobId.startsWith("artifact_op:");
+      const rawRunId =
         job?.runId ??
+        (typeof recObj.runId === "string" && recObj.runId ? recObj.runId : undefined) ??
         (() => {
           const m = /^job:([^:]+):/.exec(jobId);
           const candidate = m?.[1];
-          return candidate && record.getState().runs[candidate] ? candidate : undefined;
+          return candidate && curStateNow.runs[candidate] ? candidate : undefined;
         })();
-      if (!runId) return;
+      const isSystemJob = isSystemJobId || rawRunId === "system";
+      const runId = isSystemJob ? null : (rawRunId ?? null);
+      if (!runId && !isSystemJob) return;
+      const campaignId = runId ? (curStateNow.runs[runId]?.campaignId ?? null) : null;
+      const attemptId = job?.attemptId ?? null;
+      const laneId = job?.laneId ?? null;
+      const jobKind = job?.kind;
       const machineId =
-        typeof recObj.machineId === "string" && recObj.machineId
+        (typeof recObj.machineId === "string" && recObj.machineId
           ? recObj.machineId
-          : job?.machineId;
+          : job?.machineId) ?? null;
+      const rawStepId =
+        typeof recObj.stepId === "string" && recObj.stepId.trim()
+          ? recObj.stepId.trim()
+          : undefined;
+      const stepId = rawStepId ?? parseLeadingStepId(text);
+      const seq =
+        typeof recObj.seq === "number" && Number.isFinite(recObj.seq)
+          ? Math.trunc(recObj.seq)
+          : undefined;
+      const rawStream = typeof recObj.stream === "string" ? recObj.stream : undefined;
+      const logStream: LogStream =
+        rawStream === "stderr" ? "stderr" : rawStream === "system" ? "system" : "stdout";
+      const atMs =
+        typeof recObj.atMs === "number" && Number.isFinite(recObj.atMs)
+          ? Math.trunc(recObj.atMs)
+          : liveMsg.at;
+      const isPrepareRuntimeJob = jobId.includes(":prep_") || job?.laneId === "prepare-runtime";
+      const source: LogSource = isSystemJob
+        ? "system_log"
+        : isPrepareRuntimeJob
+          ? "prepare_log"
+          : "attempt_log";
+      logIngestWriter.push({
+        streamId: `job:${jobId}`,
+        source,
+        stream: logStream,
+        runId,
+        campaignId,
+        attemptId,
+        jobId,
+        stepId: stepId ?? null,
+        machineId,
+        laneId,
+        text,
+        atMs,
+        ...(jobKind ? { meta: { jobKind } } : {}),
+      });
+      if (!runId) return;
       void doorBus
         ?.publishLive(runLiveSubject(runId, "job"), {
           jobId,
+          runId,
+          ...(campaignId ? { campaignId } : {}),
           ...(machineId ? { machineId } : {}),
-          ...(typeof recObj.stream === "string" ? { stream: recObj.stream } : {}),
+          ...(attemptId ? { attemptId } : {}),
+          ...(laneId ? { laneId } : {}),
+          ...(jobKind ? { jobKind } : {}),
+          ...(stepId ? { stepId } : {}),
+          ...(rawStream ? { stream: rawStream } : {}),
+          ...(seq !== undefined ? { seq } : {}),
           data: text,
           at: liveMsg.at,
         })
         .catch(() => {});
-      const isPrepareRuntimeJob = jobId.includes(":prep_") || job?.laneId === "prepare-runtime";
       const prepEpochMatch = /:prep_(\d+)_/.exec(jobId);
-      const curStateNow = record.getState();
       const jobAttemptEpoch = job?.attemptId
         ? curStateNow.attempts[job.attemptId]?.judgeEpoch
         : undefined;
@@ -674,6 +883,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     natsUsersConfig: opts.natsUsersConfig,
     providerStore,
     providerModelCache,
+    gitCredentialStore,
+    telemetryStore,
+    getObservabilitySettings,
+    onObservabilitySettingsUpdated,
     resolveProviderHost: opts.resolveProviderHost,
     onRunConfigUpdated: opts.onRunConfigUpdated,
     onRunCampaignUpdated: opts.onRunCampaignUpdated,
@@ -699,6 +912,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     pluginHost,
     providerStore,
     providerModelCache,
+    gitCredentialStore,
+    allowLoopbackGit: opts.allowLoopbackGit,
+    resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
+    record,
+    logIngestWriter,
+    llmExchangeStore,
+    subscribeLiveDomainEvents,
     natsUrl,
     wsFallbackUrl,
     busCaPem,
@@ -722,6 +942,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     secrets,
     providerStore,
     providerModelCache,
+    gitCredentialStore,
+    logIngestWriter,
+    llmExchangeStore,
+    telemetryStore,
     jobTokens,
     pluginHost,
     machineTransports: mt,
@@ -729,10 +953,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   };
   const close = async () => {
     for (const s of subs) s.unsubscribe();
+    domainEventListeners.clear();
     await wsProxy?.close();
     await closePluginWs();
     server.closeAllConnections?.();
     await new Promise<void>((r) => server.close(() => r()));
+    if (ownsLogIngest) await logIngestWriter.close().catch(() => {});
+    if (ownsLlmStore) await llmExchangeStore.close().catch(() => {});
   };
   return { ...c1, ...c2, close };
 }

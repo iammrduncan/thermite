@@ -1246,6 +1246,206 @@ await ctl.record.dispatch({
   activeJobs: [],
 });
 
+// Seed realistic durable telemetry (attempt/prepare/agent/system logs + LLM exchanges) for Explorer & Attempt Inspector
+{
+  const prepTs = seedEndMs - 52 * 60_000;
+  ctl.logIngestWriter.push({
+    streamId: `job:job:${run.runId}:prep_1_seed`,
+    source: "prepare_log",
+    stream: "stdout",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    jobId: `job:${run.runId}:prep_1_seed`,
+    machineId: enrolled.machineId,
+    laneId: "prepare-runtime",
+    text: "[prepare_runtime] stage=prepare_image image=node:22-slim\n[prepare_runtime] stage=cached image=node:22-slim\n[prepare_runtime] stage=ready image=node:22-slim",
+    atMs: prepTs,
+    meta: { jobKind: "prepare_runtime" },
+  });
+  await ctl.logIngestWriter.markStreamOutcome(
+    `job:job:${run.runId}:prep_1_seed`,
+    "ok",
+    prepTs + 4_000,
+  );
+
+  ctl.logIngestWriter.push({
+    streamId: `job:self_test:${enrolled.machineId}:seed`,
+    source: "system_log",
+    stream: "system",
+    runId: null,
+    campaignId: null,
+    jobId: `self_test:${enrolled.machineId}:seed`,
+    machineId: enrolled.machineId,
+    text: "wall-container self-test: network_egress=blocked fs_escape=blocked process_kill=killed",
+    atMs: prepTs - 30_000,
+    meta: { jobKind: "self_test" },
+  });
+  await ctl.logIngestWriter.markStreamOutcome(
+    `job:self_test:${enrolled.machineId}:seed`,
+    "ok",
+    prepTs - 28_000,
+  );
+
+  const failTs = seedEndMs - 25 * 60_000;
+  ctl.logIngestWriter.push({
+    streamId: "job:job:att_seed_08:measure",
+    source: "attempt_log",
+    stream: "stdout",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: "att_seed_08",
+    jobId: "job:att_seed_08:measure",
+    stepId: "build",
+    machineId: enrolled.machineId,
+    laneId: "lane-2",
+    text: "[step:build] Compiling matmul kernel (node --check kernel.mjs)...\n[step:build] Build succeeded in 84 ms",
+    atMs: failTs,
+    meta: { jobKind: "measure" },
+  });
+  ctl.logIngestWriter.push({
+    streamId: "job:job:att_seed_08:measure",
+    source: "attempt_log",
+    stream: "stderr",
+    level: "error",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: "att_seed_08",
+    jobId: "job:att_seed_08:measure",
+    stepId: "check",
+    machineId: enrolled.machineId,
+    laneId: "lane-2",
+    text: "[step:check] AssertionError: expected maxAbsErr <= 1e-9 on 63x63 odd tail, got NaN at index (62, 62)\n[step:check]     at verifyMatmul (file:///workspace/bench.mjs:47:11)\n[step:check] Process exited with status 1",
+    atMs: failTs + 4_500,
+    meta: { jobKind: "measure" },
+  });
+  await ctl.logIngestWriter.markStreamOutcome(
+    "job:job:att_seed_08:measure",
+    "invalid",
+    failTs + 5_000,
+  );
+
+  const champTs = seedEndMs - 60_000;
+  ctl.logIngestWriter.push({
+    streamId: "job:job:att_demo_001:measure",
+    source: "attempt_log",
+    stream: "stdout",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: attemptId,
+    jobId: "job:att_demo_001:measure",
+    stepId: "check",
+    machineId: enrolled.machineId,
+    laneId: "lane-1",
+    text: '[step:check] Verified 64x64, 63x63, and 128x128 matmul maxAbsErr=1.4e-14 (PASS)\n[step:measure] Block 1/4: candidate=6.12ms baseline=7.11ms\n[step:measure] Block 2/4: candidate=6.10ms baseline=7.13ms\n[step:measure] {"ms_per_iter": 6.11}',
+    atMs: champTs,
+    meta: { jobKind: "measure" },
+  });
+  await ctl.logIngestWriter.markStreamOutcome(
+    "job:job:att_demo_001:measure",
+    "ok",
+    champTs + 9_000,
+  );
+
+  ctl.logIngestWriter.push({
+    streamId: `session:sess_${attemptId}`,
+    source: "agent_trace",
+    stream: "trace",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: attemptId,
+    laneId: "lane-1",
+    text: '[worker] tool_start read_file {"path":"kernel.mjs"}\n[worker] tool_end read_file (142 lines)\n[worker] tool_start write_file {"path":"kernel.mjs"}\n[worker] turn_end stop=end_turn',
+    atMs: champTs - 12_000,
+    meta: { role: "worker", sessionId: `sess_${attemptId}` },
+  });
+  await ctl.logIngestWriter.markStreamOutcome(
+    `session:sess_${attemptId}`,
+    "end_turn",
+    champTs - 2_000,
+  );
+
+  ctl.llmExchangeStore.record({
+    requestId: "req_seed_att_08",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: "att_seed_08",
+    laneId: "lane-2",
+    role: "worker",
+    sessionId: "sess_att_seed_08",
+    turnId: "turn_08_1",
+    providerId: "anthropic",
+    modelId: "claude-sonnet-4",
+    apiShape: "anthropic_messages",
+    purpose: "agent",
+    retryAttempt: 0,
+    httpStatus: 200,
+    startedAtMs: failTs - 15_000,
+    ttftMs: 410,
+    durationMs: 2840,
+    tokensIn: 16200,
+    tokensOut: 2210,
+    cacheReadTokens: 10600,
+    cacheWriteTokens: 1250,
+    reasoningTokens: 510,
+    costUsd: 0.0351,
+    stopReason: "tool_use",
+    errorMessage: null,
+    requestBody: {
+      system: "Optimize matmul kernel.mjs without breaking numerical correctness.",
+      messages: [
+        { role: "user", content: "Improve inner loop memory bandwidth for matrix multiplication." },
+      ],
+      tools: [{ name: "read_file" }, { name: "write_file" }],
+    },
+    responseBody: {
+      text: "Switching row access to Float64Array.subarray slices to cut index math.",
+      toolCalls: [{ id: "tc_08", name: "write_file", arguments: '{"path":"kernel.mjs"}' }],
+    },
+  });
+  ctl.llmExchangeStore.record({
+    requestId: "req_seed_att_demo_001",
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    attemptId: attemptId,
+    laneId: "lane-1",
+    role: "worker",
+    sessionId: `sess_${attemptId}`,
+    turnId: "turn_demo_1",
+    providerId: "openai",
+    modelId: "gpt-5.4",
+    apiShape: "openai_responses",
+    purpose: "agent",
+    retryAttempt: 0,
+    httpStatus: 200,
+    startedAtMs: champTs - 14_000,
+    ttftMs: 320,
+    durationMs: 3120,
+    tokensIn: 27400,
+    tokensOut: 4080,
+    cacheReadTokens: 18600,
+    cacheWriteTokens: 1580,
+    reasoningTokens: 1390,
+    costUsd: 0.0684,
+    stopReason: "end_turn",
+    errorMessage: null,
+    requestBody: {
+      system: "Optimize matmul kernel.mjs with safe tail handling on odd matrix dimensions.",
+      messages: [
+        {
+          role: "user",
+          content: "Previous attempt improved to 7.12 ms. Try 4x4 register tiling with FMA unroll.",
+        },
+      ],
+      tools: [{ name: "read_file" }, { name: "write_file" }],
+    },
+    responseBody: {
+      text: "Implemented 4x4 cache-blocked register tiling with FMA unroll and guarded remainder loop.",
+      toolCalls: [{ id: "tc_demo_1", name: "write_file", arguments: '{"path":"kernel.mjs"}' }],
+    },
+  });
+  await Promise.all([ctl.logIngestWriter.flush(), ctl.llmExchangeStore.flush()]);
+}
+
 const delAuth = authAt(delBase);
 
 const col = await ctl.door.execute(

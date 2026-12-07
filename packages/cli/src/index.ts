@@ -108,11 +108,17 @@ function renderRootHelp(
   return `thermite ${THERMITE_VERSION} - Unified CLI for Thermite Control and compute runners\n\nUsage: thermite <command> [args] [flags]\n\nGlobal flags:\n  --url <url>      Control URL ($THERMITE_URL or http://127.0.0.1:8800)\n  --token <token>  Bearer token ($THERMITE_TOKEN) or join token for \`join\`\n  --json           Output pure JSON to stdout\n  -h, --help       Show help | -v, --version  Show Thermite version\n\nCommands:\n${erg}\n\nAPI resource groups (auto-generated from core/api):\n${api}${plugSec}\n\nRun "thermite <group> --help" or "thermite <command> --help" for detailed flags.\n`;
 }
 function findGenerated(commands: readonly G.GeneratedCommand[], tokens: readonly string[]) {
-  for (const cmd of commands)
-    for (const a of cmd.aliases)
-      if (tokens.length >= a.length && a.every((seg, i) => tokens[i] === seg))
-        return { cmd, rest: tokens.slice(a.length) };
-  return undefined;
+  let best: { cmd: G.GeneratedCommand; rest: readonly string[]; matchedLength: number } | undefined;
+  for (const cmd of commands) {
+    for (const a of cmd.aliases) {
+      if (tokens.length >= a.length && a.every((seg, i) => tokens[i] === seg)) {
+        if (!best || a.length > best.matchedLength) {
+          best = { cmd, rest: tokens.slice(a.length), matchedLength: a.length };
+        }
+      }
+    }
+  }
+  return best;
 }
 export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<number> {
   const [io, commands] = [resolveIo(ioArg), G.buildGeneratedCommands()];
@@ -177,14 +183,30 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
       );
     }
     const erg = E.findErgonomicCommand(g.rest);
-    if (erg) {
-      if (g.help) return ok(E.renderErgonomicHelp(erg.cmd));
+    const gen = findGenerated(commands, g.rest);
+    if (erg && (!gen || erg.cmd.path.length >= gen.matchedLength)) {
+      if (g.help) {
+        if (erg.cmd.path.length === 1 && erg.cmd.path[0] === "logs") {
+          const logCmds = groups.get("logs") ?? [];
+          const tailCmd = E.ERGONOMIC_COMMANDS.find(
+            (c) => c.path.length === 2 && c.path[0] === "logs" && c.path[1] === "tail",
+          );
+          const subs = [
+            ...logCmds.map((c) => `  ${c.subcommand.padEnd(22)} ${c.def.summary}`),
+            ...(tailCmd ? [`  ${"tail".padEnd(22)} ${tailCmd.summary}`] : []),
+          ].join("\n");
+          return ok(
+            `${E.renderErgonomicHelp(erg.cmd)}\nTelemetry subcommands (Control API / SSE):\n${subs}\n`,
+          );
+        }
+        return ok(E.renderErgonomicHelp(erg.cmd));
+      }
       const res = await erg.cmd.run(erg.rest, ctx);
+      if (res.streamed) return 0;
       return ok(
         ctx.json ? F.formatOutput(res.data, true) : (res.text ?? F.formatOutput(res.data, false)),
       );
     }
-    const gen = findGenerated(commands, g.rest);
     if (gen) {
       if (g.help) return ok(G.renderGeneratedHelp(gen.cmd));
       return ok(

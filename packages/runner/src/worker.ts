@@ -743,9 +743,17 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     let zone: P.Zone | null = null;
     let seq = 0;
     let live: Promise<void> = Promise.resolve();
-    const emit = (stream: "stdout" | "stderr", data: string, atMs: number) => {
+    const emit = (stream: "stdout" | "stderr", data: string, atMs: number, stepId?: string) => {
       if (!data) return;
-      const c = { jobId, machineId, stream, data, atMs, seq: ++seq };
+      const c: N.RunnerLiveChunk = {
+        jobId,
+        machineId,
+        stream,
+        data,
+        atMs,
+        seq: ++seq,
+        ...(stepId ? { stepId } : {}),
+      };
       live = live.then(() => opts.bus.publishLive(jobId, c)).catch(onErr("live"));
     };
     try {
@@ -976,10 +984,10 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           const stepTimeoutMs =
             step.timeoutMs !== undefined ? Math.max(1, Math.min(step.timeoutMs, remMs)) : remMs;
           const stepStart = now();
-          emit("stdout", `[step:${step.id}] kind=${step.kind} started\n`, stepStart);
+          emit("stdout", `[step:${step.id}] kind=${step.kind} started\n`, stepStart, step.id);
           const seqBefore = seq;
           const onChunk: ContainerExecOptions["onChunk"] = (c) =>
-            emit(c.stream, `[step:${step.id}] ${c.data}`, c.atMs);
+            emit(c.stream, `[step:${step.id}] ${c.data}`, c.atMs, step.id);
           const ex = await (zone.exec as StreamExec)([...step.command], {
             timeoutMs: stepTimeoutMs,
             env,
@@ -987,8 +995,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             onChunk,
           });
           if (seq === seqBefore) {
-            if (ex.stdout) emit("stdout", `[step:${step.id}] ${ex.stdout}`, now());
-            if (ex.stderr) emit("stderr", `[step:${step.id}] ${ex.stderr}`, now());
+            if (ex.stdout) emit("stdout", `[step:${step.id}] ${ex.stdout}`, now(), step.id);
+            if (ex.stderr) emit("stderr", `[step:${step.id}] ${ex.stderr}`, now(), step.id);
           }
           const stepEnd = now();
           const stepOutcome = outcomeOf(ex, ac.signal.aborted);

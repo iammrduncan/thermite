@@ -24,7 +24,6 @@ import {
   isUnpinnedRuntimeImage,
   manifestToRunConfig,
   needsTeacherBootstrap,
-  parseCampaignYaml,
   parseSimpleYaml,
   patchCampaignYamlTopLevel,
   stableJson,
@@ -32,20 +31,32 @@ import {
   validateManifestRuntimeWarnings,
 } from "@thermite/core/campaign";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
+import { validateSafeRepoUrl } from "@thermite/core/git";
 import * as M from "@thermite/core/machine";
 import type { PluginHost, PluginManifest, PluginSql, ThemeMeta } from "@thermite/core/plugin";
 import {
   type ActorRef,
   type CoreCapability,
+  checkPolicyAccess,
   evaluatePolicy,
   type InternalPrincipalKind,
   type PolicyGrant,
   type PrincipalKind,
 } from "@thermite/core/policy";
+import {
+  type ObservabilitySettings,
+  ObservabilitySettingsPatchSchema,
+  resolveObservabilitySettings,
+} from "@thermite/core/telemetry";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
-import { computeHostProportionalLimits, MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
+import {
+  computeHostProportionalLimits,
+  MATMUL_CPU_SAMPLE_YAML,
+  parseCampaignYaml,
+} from "../campaigns/index.ts";
 import * as Prog from "../campaigns/progress.ts";
+import type { GitCredentialStore } from "../git/index.ts";
 import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
 import { normalizeBranchRef } from "../plugins/git-sync/pull.ts";
 import {
@@ -74,6 +85,11 @@ import {
   machineMatchesResources,
   validateRunComputeAllocation,
 } from "../resources.ts";
+import {
+  createTelemetryQueryStore,
+  type TelemetryQueryStore,
+  type TelemetryScopeContext,
+} from "../telemetry/index.ts";
 import * as LH from "./local-host.ts";
 import * as RD from "./run-data.ts";
 
@@ -140,6 +156,10 @@ type D3 = {
   machineTransports?: ReadonlyMap<S, S>;
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
+  gitCredentialStore?: GitCredentialStore;
+  telemetryStore?: TelemetryQueryStore;
+  getObservabilitySettings?: () => ObservabilitySettings;
+  onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
   onRunCampaignUpdated?: OnRunCampaignUpdated;
@@ -209,8 +229,12 @@ const finNum = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
 const SECRET_PATCH_KEYS = new Set(
-  "apiKey accessToken refreshToken serviceAccount privateKey private_key".split(" "),
+  "apiKey accessToken refreshToken serviceAccount privateKey private_key pat gitToken git_token sshKey sshPrivateKey passphrase".split(
+    " ",
+  ),
 );
+const GIT_SETTINGS_SECRET_KEY_RE =
+  /^(?:token|secret|password|passwd|github_?token|gitlab_?token|gitea_?token)$/i;
 const SECRET_ENV_KEY_RE =
   /(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL)S?(?:$|_)/i;
 const EMBEDDED_URL_CREDS_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
@@ -253,6 +277,36 @@ function assertNoSecretsOrUrlCreds(val: unknown, pathLabel = "", inEnv = false, 
         fail("VALIDATION_ERROR", `Secret-shaped env key "${nextPath}" is not allowed.`);
       }
       assertNoSecretsOrUrlCreds(v, nextPath, inEnv || k === "env", depth + 1);
+    }
+  }
+}
+function assertNoGitSettingsSecrets(val: unknown, pathLabel = "git", depth = 0): void {
+  if (depth > 10 || val === null || val === undefined) return;
+  if (typeof val === "string") {
+    if (EMBEDDED_URL_CREDS_RE.test(val)) {
+      fail(
+        "VALIDATION_ERROR",
+        `Embedded URL credentials are not allowed in "${pathLabel}". Store credentials in Setup › Git & Sync instead.`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i += 1) {
+      assertNoGitSettingsSecrets(val[i], `${pathLabel}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (typeof val === "object") {
+    for (const [k, v] of Object.entries(val as Record<S, unknown>)) {
+      const nextPath = pathLabel ? `${pathLabel}.${k}` : k;
+      if (SECRET_PATCH_KEYS.has(k) || GIT_SETTINGS_SECRET_KEY_RE.test(k)) {
+        fail(
+          "VALIDATION_ERROR",
+          `Secret key "${nextPath}" is not allowed in settings. Use Setup › Git & Sync credentials instead.`,
+        );
+      }
+      assertNoGitSettingsSecrets(v, nextPath, depth + 1);
     }
   }
 }
@@ -629,6 +683,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
   const runAt = new Map<S, S>();
   const kb = deps.kb ?? createKnowledgeStore({ sql: q, pluginHost, bus });
+  let localObsSettings = resolveObservabilitySettings();
+  const getObsSettings = (): ObservabilitySettings =>
+    deps.getObservabilitySettings ? deps.getObservabilitySettings() : localObsSettings;
+  const telemetry =
+    deps.telemetryStore ??
+    createTelemetryQueryStore({
+      sql: q,
+      getSettings: getObsSettings,
+      now: deps.now,
+    });
   const resolvedPluginsDir = deps.pluginsDir === undefined ? resolvePluginsDir() : deps.pluginsDir;
   const modelCache =
     deps.providerModelCache ??
@@ -1561,13 +1625,200 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       parsed,
     };
   };
+  const buildTelemetryScope = (
+    grant: PolicyGrant,
+    nowMs: number,
+    callerKind?: PrincipalKind | InternalPrincipalKind,
+  ): TelemetryScopeContext => {
+    const gRuns = grant.scope?.runIds;
+    const gCamps = grant.scope?.campaignIds;
+    if (gRuns !== undefined || gCamps !== undefined) {
+      const runsById = st().runs;
+      if (gRuns !== undefined && gCamps !== undefined) {
+        const campSet = new Set(gCamps);
+        const intersectedRuns = gRuns.filter((rid) => {
+          const run = runsById[rid];
+          return run !== undefined && campSet.has(run.campaignId);
+        });
+        return {
+          unrestricted: false,
+          allowedRunIds: intersectedRuns,
+          allowedCampaignIds: [],
+          allowAudit: false,
+        };
+      }
+      if (gRuns !== undefined) {
+        return {
+          unrestricted: false,
+          allowedRunIds: [...gRuns],
+          allowedCampaignIds: [],
+          allowAudit: false,
+        };
+      }
+      const campSet = new Set(gCamps ?? []);
+      const campRuns = Object.values(runsById)
+        .filter((r) => campSet.has(r.campaignId))
+        .map((r) => r.runId);
+      return {
+        unrestricted: false,
+        allowedRunIds: campRuns,
+        allowedCampaignIds: [...(gCamps ?? [])],
+        allowAudit: false,
+      };
+    }
+    const allowAudit = checkPolicyAccess(grant, "settings:read", nowMs, {
+      ...(callerKind ? { callerKind } : {}),
+    }).ok;
+    return { unrestricted: true, allowAudit };
+  };
+  const assertScopedRunAccess = (
+    grant: PolicyGrant,
+    actor: ActorRef,
+    callerKind: PrincipalKind | InternalPrincipalKind | undefined,
+    runId: S,
+    nowMs: number,
+  ): void => {
+    const run = st().runs[runId];
+    if (run) {
+      const dec = evalRunPolicy(grant, actor, callerKind, "runs:read", run, nowMs);
+      if (!dec.ok) fail(dec.code, dec.reason);
+      return;
+    }
+    const dec = evaluatePolicy(
+      grant,
+      {
+        capability: "runs:read",
+        principalId: actor.principalId,
+        ...(callerKind ? { callerKind } : {}),
+        runId,
+      },
+      nowMs,
+    );
+    if (!dec.ok) fail(dec.code, dec.reason);
+  };
+  const buildDryRunGitCheck = async (
+    effectiveRepoUrl: S | undefined,
+    gitCredentialId: S | undefined,
+    manifest: CampaignManifest | undefined,
+    warnings: S[],
+    errors: S[],
+  ) => {
+    if (!effectiveRepoUrl) return undefined;
+    const validated = validateSafeRepoUrl(effectiveRepoUrl);
+    if (!validated.ok) {
+      if (!errors.includes(validated.error)) errors.push(validated.error);
+      if (!warnings.includes(validated.error)) warnings.push(validated.error);
+      return {
+        ok: false,
+        summary: validated.error,
+      };
+    }
+    const parsed = validated.parsed;
+    if (parsed.transport === "local") {
+      if (gitCredentialId) {
+        const msg = "Git credentials cannot be used with a local repository.";
+        return { ok: false, repoUrl: effectiveRepoUrl, scheme: "local" as const, summary: msg };
+      }
+      return {
+        ok: true,
+        repoUrl: effectiveRepoUrl,
+        scheme: "local" as const,
+        summary: "Local repository path (no credentials required).",
+      };
+    }
+    const match = deps.gitCredentialStore
+      ? await deps.gitCredentialStore.matchSummary(effectiveRepoUrl, gitCredentialId ?? null)
+      : gitCredentialId
+        ? { matched: null, error: `Git credential "${gitCredentialId}" was not found.` }
+        : { matched: null };
+    if (match.error) {
+      return {
+        ok: false,
+        repoUrl: effectiveRepoUrl,
+        scheme: parsed.transport,
+        summary: match.error,
+      };
+    }
+    const [gitSetRow] = await q`SELECT value FROM thermite_settings WHERE section = 'git'`;
+    const liveGit = gitSetRow ? jp<{ mode?: S; remote?: S }>(gitSetRow.value) : null;
+    const manifestOnChamp = manifest?.git?.onChampion;
+    const effectiveOnChampion =
+      manifestOnChamp && manifestOnChamp !== "none"
+        ? manifestOnChamp
+        : liveGit?.mode && liveGit.mode !== "none"
+          ? liveGit.mode
+          : "none";
+    const gitWarnings: S[] = [];
+    if (match.matched) {
+      if (effectiveOnChampion === "pr" && match.matched.kind === "ssh_key") {
+        const httpsEquiv = `https://${parsed.host}/${parsed.repoPath}.git`;
+        const patMatch = deps.gitCredentialStore
+          ? await deps.gitCredentialStore.matchSummary(httpsEquiv, null)
+          : { matched: null };
+        if (patMatch.matched?.kind !== "https_pat") {
+          gitWarnings.push(
+            `Champion sync mode "pr" requires an HTTPS PAT for forge PR/MR API calls; matched credential "${match.matched.name}" is an SSH key only.`,
+          );
+        }
+      }
+      for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
+      const kindLabel = match.matched.kind === "https_pat" ? "HTTPS PAT" : "SSH key";
+      const scope = match.matched.pathPrefix
+        ? `${match.matched.host}/${match.matched.pathPrefix}`
+        : match.matched.host;
+      return {
+        ok: true,
+        repoUrl: effectiveRepoUrl,
+        scheme: parsed.transport,
+        matchedCredential: {
+          id: match.matched.id,
+          name: match.matched.name,
+          kind: match.matched.kind,
+          host: match.matched.host,
+          pathPrefix: match.matched.pathPrefix,
+        },
+        summary: `Matched ${kindLabel} "${match.matched.name}" (${scope}).`,
+        ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
+      };
+    }
+    if (parsed.transport === "ssh") {
+      gitWarnings.push(
+        `No SSH key credential matches host "${parsed.host}". Add or generate an SSH deploy key in Setup › Git & Sync.`,
+      );
+    }
+    if (
+      effectiveOnChampion === "push" ||
+      effectiveOnChampion === "pr" ||
+      effectiveOnChampion === "tag"
+    ) {
+      gitWarnings.push(
+        `Champion sync mode "${effectiveOnChampion}" has no matching Git credential for "${parsed.host}". Configure one in Setup › Git & Sync.`,
+      );
+    }
+    for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
+    return {
+      ok: true,
+      repoUrl: effectiveRepoUrl,
+      scheme: parsed.transport,
+      summary:
+        parsed.transport === "ssh"
+          ? `No SSH credential matched for ${parsed.host}.`
+          : `No Git credential matched for ${parsed.host} (public access only).`,
+      ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
+    };
+  };
   let door!: DoorExecutor;
   const handlers: CoreActionHandlers = {
     "campaigns.list": (_i, { grant }) => RD.listCampaigns(q, grant.scope?.campaignIds),
-    "campaigns.validate": ({ yaml }) => {
+    "campaigns.validate": ({ yaml, repoUrl }) => {
       const parsed = parseCampaignYaml(yaml);
       const modeRequirements = modeReqsFor(parsed.mode);
       const errors = [...parsed.errors];
+      const cleanRepoUrl = trimOpt(repoUrl);
+      if (cleanRepoUrl) {
+        const rc = validateSafeRepoUrl(cleanRepoUrl);
+        if (!rc.ok && !errors.includes(rc.error)) errors.push(rc.error);
+      }
       if (parsed.manifest?.runtime !== undefined && !modeRequirements.supportsRuntimeConfig) {
         errors.push(
           `Mode "${parsed.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
@@ -1584,7 +1835,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
       };
     },
-    "campaigns.dry_run": async ({ yaml, machineIds: ids }) => {
+    "campaigns.dry_run": async ({ yaml, machineIds: ids, repoUrl, gitCredentialId }) => {
       const p = parseCampaignYaml(yaml);
       const modePlugin = pluginHost?.campaigns.get(p.mode);
       const modeRequirements = modeReqsFor(p.mode);
@@ -1751,6 +2002,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (!warnings.includes(issue)) warnings.push(issue);
       }
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
+      const effectiveRepoUrl = trimOpt(repoUrl) ?? trimOpt(p.manifest?.repo);
+      const gitCheck = await buildDryRunGitCheck(
+        effectiveRepoUrl,
+        trimOpt(gitCredentialId),
+        p.manifest,
+        warnings,
+        errors,
+      );
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
       const bootPart =
         p.valid && p.manifest && needsTeacherBootstrap(p.manifest, modePlugin)
@@ -1766,17 +2025,40 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         warnings,
         ...(errors.length > 0 ? { errors } : {}),
         ...(modelCheck ? { modelCheck } : {}),
+        ...(gitCheck ? { gitCheck } : {}),
         modeRequirements,
         ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
         ...(readiness ? { readiness } : {}),
       };
     },
     "campaigns.create": async (
-      { name, yaml, repoUrl, readableCollectionIds },
+      { name, yaml, repoUrl, gitCredentialId, readableCollectionIds },
       { nowMs, actor, grant },
     ) => {
       const p = parseCampaignYaml(yaml);
       check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
+      const cleanRepoUrl = trimOpt(repoUrl);
+      if (cleanRepoUrl) {
+        const rc = validateSafeRepoUrl(cleanRepoUrl);
+        check(rc.ok, "VALIDATION_ERROR", rc.ok ? "" : rc.error);
+      }
+      const cleanGitCredId = trimOpt(gitCredentialId);
+      if (cleanGitCredId) {
+        const cred = deps.gitCredentialStore
+          ? await deps.gitCredentialStore.getSummary(cleanGitCredId)
+          : null;
+        if (!cred) {
+          const [row] = await q`
+            SELECT id FROM thermite_git_credentials WHERE id = ${cleanGitCredId}
+          `;
+          check(row, "NOT_FOUND", `Git credential "${cleanGitCredId}" not found.`);
+        }
+        const targetRepo = cleanRepoUrl ?? trimOpt(p.manifest?.repo);
+        if (targetRepo && deps.gitCredentialStore) {
+          const matched = await deps.gitCredentialStore.matchSummary(targetRepo, cleanGitCredId);
+          check(!matched.error, "VALIDATION_ERROR", matched.error ?? "Git credential mismatch.");
+        }
+      }
       const dev = p.manifest?.device ?? "cpu";
       assertComputePool(st(), p.mode, dev, p.manifest?.resources, {
         checkHeadroomOnAttached: false,
@@ -1787,7 +2069,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         grant,
       );
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
-      await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
+      await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,git_credential_id,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${cleanRepoUrl ?? null},${cleanGitCredId ?? null},${createdAt})`;
       const col = await ensureCampaignCollection(campaignId, name);
       for (const targetId of verifiedReadable) {
         if (targetId === col.collectionId) continue;
@@ -1795,8 +2077,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       return { campaignId, name, mode: p.mode, createdAt, collectionId: col.collectionId };
     },
-    "events.list": ({ runId, type, sinceSeq, limit }, { grant }) =>
-      RD.listEvents(q, {
+    "events.list": ({ runId, type, sinceSeq, limit }, { grant, actor, nowMs, auth }) => {
+      const hasScope = Boolean(grant.scope?.runIds || grant.scope?.campaignIds);
+      if (hasScope) {
+        if (!runId) {
+          const dec = evaluatePolicy(
+            grant,
+            {
+              capability: "runs:read",
+              principalId: actor.principalId,
+              ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+            },
+            nowMs,
+          );
+          if (!dec.ok) fail(dec.code, dec.reason);
+        } else {
+          assertScopedRunAccess(grant, actor, auth.callerKind, runId, nowMs);
+        }
+      }
+      return RD.listEvents(q, {
         runId,
         type,
         sinceSeq: sinceSeq !== undefined ? str(sinceSeq) : undefined,
@@ -1804,7 +2103,60 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         allowedRunIds: grant.scope?.runIds,
         allowedCampaignIds: grant.scope?.campaignIds,
         runsById: st().runs,
-      }),
+      });
+    },
+    "logs.query": async (input, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      if (!scopeCtx.unrestricted && input.runId) {
+        assertScopedRunAccess(grant, actor, auth.callerKind, input.runId, nowMs);
+      }
+      return telemetry.queryLogs(input, scopeCtx);
+    },
+    "logs.facets": async (input, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      if (!scopeCtx.unrestricted && input.runId) {
+        assertScopedRunAccess(grant, actor, auth.callerKind, input.runId, nowMs);
+      }
+      return telemetry.queryFacets(input, scopeCtx);
+    },
+    "logs.context": async (input, { grant, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      const res = await telemetry.getLogContext(input, scopeCtx);
+      if (res.status === "forbidden") {
+        return fail("FORBIDDEN", `Log entry "${input.entryId}" is outside grant scope.`);
+      }
+      if (res.status === "not_found") {
+        if (!scopeCtx.unrestricted) {
+          return fail("FORBIDDEN", `Log entry "${input.entryId}" is outside grant scope.`);
+        }
+        return fail("NOT_FOUND", `Log entry "${input.entryId}" not found.`);
+      }
+      return res.data;
+    },
+    "llm_requests.list": async (input, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      if (!scopeCtx.unrestricted && input.runId) {
+        assertScopedRunAccess(grant, actor, auth.callerKind, input.runId, nowMs);
+      }
+      return telemetry.listLlmRequests(input, scopeCtx);
+    },
+    "llm_requests.get": async ({ requestId }, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      const res = await telemetry.getLlmRequest(requestId, scopeCtx);
+      if (res.status === "forbidden") {
+        return fail("FORBIDDEN", `LLM request "${requestId}" is outside grant scope.`);
+      }
+      if (res.status === "not_found") {
+        if (!scopeCtx.unrestricted) {
+          return fail("FORBIDDEN", `LLM request "${requestId}" is outside grant scope.`);
+        }
+        return fail("NOT_FOUND", `LLM request "${requestId}" not found.`);
+      }
+      if (!scopeCtx.unrestricted) {
+        assertScopedRunAccess(grant, actor, auth.callerKind, res.data.runId, nowMs);
+      }
+      return res.data;
+    },
     "runs.list": async ({ campaignId: c, status: s, limit }) => {
       const curState = st();
       const runs = filt(
@@ -3227,6 +3579,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
       return { ...res, files: [...res.files] };
     },
+    "attempts.logs": async (input, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      const run = st().runs[input.runId];
+      if (!run) {
+        if (!scopeCtx.unrestricted) {
+          return fail("FORBIDDEN", `Run "${input.runId}" is outside grant scope.`);
+        }
+        return fail("NOT_FOUND", `Run "${input.runId}" not found.`);
+      }
+      const dec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
+      if (!dec.ok) return fail(dec.code, dec.reason);
+      return telemetry.getAttemptLogs(input, scopeCtx);
+    },
     "attempts.rejudge": async ({ runId, attemptId, reason }, { actor }) => {
       reqAtt(runId, attemptId);
       const ev = { type: "attempt.rejudge_requested" as const, runId, attemptId, reason, actor };
@@ -3793,7 +4158,90 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { granteeCollection, targetCollection, revoked: true };
     },
     "settings.get": (i) => getSet(i.section),
-    "settings.update": async ({ patch }) => {
+    "settings.update": async ({ patch }, { actor, nowMs, viaWebPairing, auth }) => {
+      for (const topKey of Object.keys(patch)) {
+        if (SECRET_PATCH_KEYS.has(topKey)) {
+          fail(
+            "VALIDATION_ERROR",
+            `Secret key "${topKey}" is not allowed in settings. Use Setup credentials instead.`,
+          );
+        }
+      }
+      if (Object.hasOwn(patch, "git")) {
+        const rawGit = patch.git;
+        check(
+          rawGit !== null && typeof rawGit === "object" && !Array.isArray(rawGit),
+          "VALIDATION_ERROR",
+          'Setting "git" must be an object.',
+        );
+        assertNoGitSettingsSecrets(rawGit, "git");
+      }
+      let nextObs: ObservabilitySettings | null = null;
+      let obsAuditScope: Record<S, unknown> | null = null;
+      if (Object.hasOwn(patch, "observability") && patch.observability !== undefined) {
+        const obsParsed = ObservabilitySettingsPatchSchema.safeParse(patch.observability);
+        if (!obsParsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid observability settings patch.", {
+            issues: obsParsed.error.issues,
+          });
+        }
+        const [existingRow] = await q<{ value: unknown }>`
+          SELECT value FROM thermite_settings WHERE section = 'observability'
+        `;
+        const current = resolveObservabilitySettings(
+          existingRow ? jp<unknown>(existingRow.value) : getObsSettings(),
+        );
+        const obsPatch = obsParsed.data;
+        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+        if (isWebPaired) {
+          if (
+            obsPatch.logRetentionDays !== undefined &&
+            obsPatch.logRetentionDays < current.logRetentionDays
+          ) {
+            fail(
+              "FORBIDDEN",
+              "Reducing observability.logRetentionDays is blocked via web pairing.",
+            );
+          }
+          if (
+            obsPatch.maxJobLogBytes !== undefined &&
+            obsPatch.maxJobLogBytes < current.maxJobLogBytes
+          ) {
+            fail("FORBIDDEN", "Reducing observability.maxJobLogBytes is blocked via web pairing.");
+          }
+          if (
+            obsPatch.maxTotalLogBytes !== undefined &&
+            obsPatch.maxTotalLogBytes < current.maxTotalLogBytes
+          ) {
+            fail(
+              "FORBIDDEN",
+              "Reducing observability.maxTotalLogBytes is blocked via web pairing.",
+            );
+          }
+          if (
+            obsPatch.maxTotalLlmBytes !== undefined &&
+            obsPatch.maxTotalLlmBytes < current.maxTotalLlmBytes
+          ) {
+            fail(
+              "FORBIDDEN",
+              "Reducing observability.maxTotalLlmBytes is blocked via web pairing.",
+            );
+          }
+          if (obsPatch.captureLlmPayloads === "full") {
+            fail(
+              "FORBIDDEN",
+              'Escalating observability.captureLlmPayloads to "full" is blocked via web pairing.',
+            );
+          }
+        }
+        nextObs = resolveObservabilitySettings({ ...current, ...obsPatch });
+        obsAuditScope = {
+          section: "observability",
+          changedFields: Object.keys(obsPatch),
+          previous: current,
+          next: nextObs,
+        };
+      }
       if (Object.hasOwn(patch, "theme")) {
         const rawTheme = patch.theme;
         check(
@@ -3826,8 +4274,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         }
       }
-      for (const [k, v] of Object.entries(patch))
-        await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(v)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+      for (const [k, v] of Object.entries(patch)) {
+        const valueToStore = k === "observability" && nextObs ? nextObs : v;
+        await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(valueToStore)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+      }
+      if (nextObs) {
+        localObsSettings = nextObs;
+        deps.onObservabilitySettingsUpdated?.(nextObs);
+        if (obsAuditScope) {
+          await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.observability_update','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(obsAuditScope)}::jsonb)`;
+        }
+      }
       return getSet();
     },
     "providers.list": async () => {

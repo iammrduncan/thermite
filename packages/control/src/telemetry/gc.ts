@@ -1,0 +1,354 @@
+import { ThermiteError } from "@thermite/core/errors";
+import type { PluginSql } from "@thermite/core/plugin";
+import {
+  DEFAULT_MAX_TOTAL_LLM_BYTES,
+  DEFAULT_MAX_TOTAL_LOG_BYTES,
+  type ObservabilitySettings,
+  resolveObservabilitySettings,
+} from "@thermite/core/telemetry";
+import type { TaskScope } from "../lib/task-scope.ts";
+
+export const DEFAULT_LOG_GC_BATCH_SIZE = 500;
+export const DEFAULT_LLM_GC_BATCH_SIZE = 1_000;
+export const DEFAULT_GC_WATERMARK_RATIO = 0.9;
+export const DEFAULT_GC_INTERVAL_MS = 15 * 60 * 1_000;
+export const DEFAULT_GC_JITTER_MS = 60_000;
+
+export type TelemetryGcOptions = Readonly<{
+  sql: PluginSql;
+  nowMs?: number;
+  activeRunningRunIds?: readonly string[];
+  maxTotalLogBytes?: number;
+  maxTotalLlmBytes?: number;
+  watermarkRatio?: number;
+  logBatchSize?: number;
+  llmBatchSize?: number;
+  signal?: AbortSignal;
+}>;
+
+export type TelemetryGcResult = Readonly<{
+  expiredLogStreams: number;
+  expiredLogBytes: number;
+  expiredLlmRequests: number;
+  expiredLlmBytes: number;
+  evictedLogStreams: number;
+  evictedLogBytes: number;
+  evictedLlmRequests: number;
+  evictedLlmBytes: number;
+  remainingLogBytes: number;
+  remainingLlmBytes: number;
+}>;
+
+export type TelemetryGcTaskOptions = Readonly<{
+  scope: TaskScope;
+  sql: PluginSql;
+  getSettings?: () => ObservabilitySettings;
+  getActiveRunningRunIds: () => readonly string[];
+  now?: () => number;
+  intervalMs?: number;
+  jitterMs?: number;
+  immediate?: boolean;
+  onResult?: (result: TelemetryGcResult) => void;
+  onError?: (err: unknown) => void;
+}>;
+
+export type TelemetryGcTaskHandle = Readonly<{
+  runNow(): Promise<TelemetryGcResult>;
+}>;
+
+function qSql<T extends Record<string, unknown>>(
+  sql: PluginSql,
+  query: string,
+  params: readonly unknown[],
+): Promise<T[]> {
+  if (!sql.unsafe) throw new ThermiteError("INTERNAL", "PluginSql requires unsafe()");
+  return sql.unsafe<T>(query, params);
+}
+
+function num(v: unknown): number {
+  return Number(v ?? 0);
+}
+
+export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<TelemetryGcResult> {
+  const { sql, signal } = opts;
+  const nowMs = Math.floor(opts.nowMs ?? Date.now());
+  const activeRunIds = [...new Set(opts.activeRunningRunIds ?? [])];
+  const hasActive = activeRunIds.length > 0;
+  const maxTotalLogBytes = Math.max(
+    0,
+    Math.floor(opts.maxTotalLogBytes ?? DEFAULT_MAX_TOTAL_LOG_BYTES),
+  );
+  const maxTotalLlmBytes = Math.max(
+    0,
+    Math.floor(opts.maxTotalLlmBytes ?? DEFAULT_MAX_TOTAL_LLM_BYTES),
+  );
+  const watermarkRatio = Math.max(
+    0.1,
+    Math.min(0.99, opts.watermarkRatio ?? DEFAULT_GC_WATERMARK_RATIO),
+  );
+  const logBatchSize = Math.max(1, Math.floor(opts.logBatchSize ?? DEFAULT_LOG_GC_BATCH_SIZE));
+  const llmBatchSize = Math.max(1, Math.floor(opts.llmBatchSize ?? DEFAULT_LLM_GC_BATCH_SIZE));
+
+  let expiredLogStreams = 0;
+  let expiredLogBytes = 0;
+  let expiredLlmRequests = 0;
+  let expiredLlmBytes = 0;
+  let evictedLogStreams = 0;
+  let evictedLogBytes = 0;
+  let evictedLlmRequests = 0;
+  let evictedLlmBytes = 0;
+
+  // 1. Delete expired log streams (cascading to thermite_log_chunks) in batches of 500,
+  //    protecting active running runs while allowing NULL run_id (system_log) expiration.
+  while (!signal?.aborted) {
+    const rows = hasActive
+      ? await qSql<{ id: string; kept_bytes: string | number }>(
+          sql,
+          `WITH doomed AS (
+             SELECT id, kept_bytes FROM thermite_log_streams
+             WHERE retained_until_ms < $1::bigint
+               AND (run_id IS NULL OR NOT (run_id = ANY($2::text[])))
+             ORDER BY retained_until_ms ASC, id ASC
+             LIMIT $3
+           )
+           DELETE FROM thermite_log_streams
+           WHERE id IN (SELECT id FROM doomed)
+           RETURNING id, kept_bytes`,
+          [nowMs, activeRunIds, logBatchSize],
+        )
+      : await qSql<{ id: string; kept_bytes: string | number }>(
+          sql,
+          `WITH doomed AS (
+             SELECT id, kept_bytes FROM thermite_log_streams
+             WHERE retained_until_ms < $1::bigint
+             ORDER BY retained_until_ms ASC, id ASC
+             LIMIT $2
+           )
+           DELETE FROM thermite_log_streams
+           WHERE id IN (SELECT id FROM doomed)
+           RETURNING id, kept_bytes`,
+          [nowMs, logBatchSize],
+        );
+
+    if (rows.length === 0) break;
+    expiredLogStreams += rows.length;
+    for (const r of rows) expiredLogBytes += num(r.kept_bytes);
+    if (rows.length < logBatchSize) break;
+  }
+
+  // 2. Delete expired LLM requests in batches of 1,000, protecting active running runs.
+  while (!signal?.aborted) {
+    const rows = hasActive
+      ? await qSql<{
+          request_id: string;
+          request_bytes: string | number;
+          response_bytes: string | number;
+        }>(
+          sql,
+          `WITH doomed AS (
+             SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
+             WHERE retained_until_ms < $1::bigint
+               AND NOT (run_id = ANY($2::text[]))
+             ORDER BY retained_until_ms ASC, request_id ASC
+             LIMIT $3
+           )
+           DELETE FROM thermite_llm_requests
+           WHERE request_id IN (SELECT request_id FROM doomed)
+           RETURNING request_id, request_bytes, response_bytes`,
+          [nowMs, activeRunIds, llmBatchSize],
+        )
+      : await qSql<{
+          request_id: string;
+          request_bytes: string | number;
+          response_bytes: string | number;
+        }>(
+          sql,
+          `WITH doomed AS (
+             SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
+             WHERE retained_until_ms < $1::bigint
+             ORDER BY retained_until_ms ASC, request_id ASC
+             LIMIT $2
+           )
+           DELETE FROM thermite_llm_requests
+           WHERE request_id IN (SELECT request_id FROM doomed)
+           RETURNING request_id, request_bytes, response_bytes`,
+          [nowMs, llmBatchSize],
+        );
+
+    if (rows.length === 0) break;
+    expiredLlmRequests += rows.length;
+    for (const r of rows) expiredLlmBytes += num(r.request_bytes) + num(r.response_bytes);
+    if (rows.length < llmBatchSize) break;
+  }
+
+  // 3. Enforce maxTotalLogBytes ceiling down to 90% watermark (oldest completed/closed first).
+  const [logSumRow] = await qSql<{ total: string | number }>(
+    sql,
+    "SELECT COALESCE(SUM(kept_bytes), 0)::BIGINT AS total FROM thermite_log_streams",
+    [],
+  );
+  let remainingLogBytes = num(logSumRow?.total);
+
+  if (!signal?.aborted && remainingLogBytes > maxTotalLogBytes) {
+    const targetLogBytes = Math.floor(maxTotalLogBytes * watermarkRatio);
+    while (!signal?.aborted && remainingLogBytes > targetLogBytes) {
+      const candidates = hasActive
+        ? await qSql<{ id: string; kept_bytes: string | number }>(
+            sql,
+            `SELECT id, kept_bytes FROM thermite_log_streams
+             WHERE run_id IS NULL OR NOT (run_id = ANY($1::text[]))
+             ORDER BY ended_at_ms ASC, started_at_ms ASC, id ASC
+             LIMIT $2`,
+            [activeRunIds, logBatchSize],
+          )
+        : await qSql<{ id: string; kept_bytes: string | number }>(
+            sql,
+            `SELECT id, kept_bytes FROM thermite_log_streams
+             ORDER BY ended_at_ms ASC, started_at_ms ASC, id ASC
+             LIMIT $1`,
+            [logBatchSize],
+          );
+
+      if (candidates.length === 0) break;
+
+      const idsToDelete: string[] = [];
+      let batchBytes = 0;
+      for (const c of candidates) {
+        if (remainingLogBytes - batchBytes <= targetLogBytes) break;
+        idsToDelete.push(c.id);
+        batchBytes += num(c.kept_bytes);
+      }
+      if (idsToDelete.length === 0) break;
+
+      const deleted = await qSql<{ id: string; kept_bytes: string | number }>(
+        sql,
+        "DELETE FROM thermite_log_streams WHERE id = ANY($1::text[]) RETURNING id, kept_bytes",
+        [idsToDelete],
+      );
+      if (deleted.length === 0) break;
+
+      let reclaimed = 0;
+      for (const d of deleted) reclaimed += num(d.kept_bytes);
+      evictedLogStreams += deleted.length;
+      evictedLogBytes += reclaimed;
+      remainingLogBytes = Math.max(0, remainingLogBytes - reclaimed);
+    }
+  }
+
+  // 4. Enforce maxTotalLlmBytes ceiling down to 90% watermark (oldest completed/closed first).
+  const [llmSumRow] = await qSql<{ total: string | number }>(
+    sql,
+    "SELECT COALESCE(SUM(request_bytes::BIGINT + response_bytes::BIGINT), 0)::BIGINT AS total FROM thermite_llm_requests",
+    [],
+  );
+  let remainingLlmBytes = num(llmSumRow?.total);
+
+  if (!signal?.aborted && remainingLlmBytes > maxTotalLlmBytes) {
+    const targetLlmBytes = Math.floor(maxTotalLlmBytes * watermarkRatio);
+    while (!signal?.aborted && remainingLlmBytes > targetLlmBytes) {
+      const candidates = hasActive
+        ? await qSql<{
+            request_id: string;
+            request_bytes: string | number;
+            response_bytes: string | number;
+          }>(
+            sql,
+            `SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
+             WHERE NOT (run_id = ANY($1::text[]))
+             ORDER BY started_at_ms ASC, request_id ASC
+             LIMIT $2`,
+            [activeRunIds, llmBatchSize],
+          )
+        : await qSql<{
+            request_id: string;
+            request_bytes: string | number;
+            response_bytes: string | number;
+          }>(
+            sql,
+            `SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
+             ORDER BY started_at_ms ASC, request_id ASC
+             LIMIT $1`,
+            [llmBatchSize],
+          );
+
+      if (candidates.length === 0) break;
+
+      const idsToDelete: string[] = [];
+      let batchBytes = 0;
+      for (const c of candidates) {
+        if (remainingLlmBytes - batchBytes <= targetLlmBytes) break;
+        idsToDelete.push(c.request_id);
+        batchBytes += num(c.request_bytes) + num(c.response_bytes);
+      }
+      if (idsToDelete.length === 0) break;
+
+      const deleted = await qSql<{
+        request_id: string;
+        request_bytes: string | number;
+        response_bytes: string | number;
+      }>(
+        sql,
+        "DELETE FROM thermite_llm_requests WHERE request_id = ANY($1::text[]) RETURNING request_id, request_bytes, response_bytes",
+        [idsToDelete],
+      );
+      if (deleted.length === 0) break;
+
+      let reclaimed = 0;
+      for (const d of deleted) reclaimed += num(d.request_bytes) + num(d.response_bytes);
+      evictedLlmRequests += deleted.length;
+      evictedLlmBytes += reclaimed;
+      remainingLlmBytes = Math.max(0, remainingLlmBytes - reclaimed);
+    }
+  }
+
+  return {
+    expiredLogStreams,
+    expiredLogBytes,
+    expiredLlmRequests,
+    expiredLlmBytes,
+    evictedLogStreams,
+    evictedLogBytes,
+    evictedLlmRequests,
+    evictedLlmBytes,
+    remainingLogBytes,
+    remainingLlmBytes,
+  };
+}
+
+export function startTelemetryGcTask(opts: TelemetryGcTaskOptions): TelemetryGcTaskHandle {
+  const getSettings = opts.getSettings ?? (() => resolveObservabilitySettings());
+  const now = opts.now ?? (() => Date.now());
+  const baseInterval = Math.max(1_000, Math.floor(opts.intervalMs ?? DEFAULT_GC_INTERVAL_MS));
+  const jitterBound = Math.max(0, Math.floor(opts.jitterMs ?? DEFAULT_GC_JITTER_MS));
+  const jitter = jitterBound > 0 ? Math.floor(Math.random() * jitterBound) : 0;
+
+  const execute = async (signal?: AbortSignal): Promise<TelemetryGcResult> => {
+    const settings = getSettings();
+    const res = await runTelemetryGc({
+      sql: opts.sql,
+      nowMs: now(),
+      activeRunningRunIds: opts.getActiveRunningRunIds(),
+      maxTotalLogBytes: settings.maxTotalLogBytes,
+      maxTotalLlmBytes: settings.maxTotalLlmBytes,
+      signal,
+    });
+    opts.onResult?.(res);
+    return res;
+  };
+
+  opts.scope.interval(
+    "telemetry-gc",
+    baseInterval + jitter,
+    async (signal) => {
+      await execute(signal);
+    },
+    {
+      immediate: opts.immediate ?? false,
+      onError: opts.onError,
+    },
+  );
+
+  return {
+    runNow: () => execute(opts.scope.signal),
+  };
+}

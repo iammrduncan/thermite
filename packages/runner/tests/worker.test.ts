@@ -9,6 +9,7 @@ import {
   createRunnerWorker,
   type RunnerBus,
   type RunnerDevicePlugin,
+  type RunnerLiveChunk,
 } from "../src/index.ts";
 
 function createNoopBus(): RunnerBus {
@@ -594,6 +595,172 @@ test("MED-10: self_test echoes selfTestNonce on JobResultMessage", async () => {
     });
     assert.equal(published?.outcome, "ok");
     assert.equal(published?.selfTestNonce, "0123456789abcdef0123456789abcdef");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-step Goal execution emits structured stepId on RunnerLiveChunk while preserving [step:<id>] prefix and omitting stepId on single-command jobs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-stepid-"));
+  try {
+    const live: RunnerLiveChunk[] = [];
+    const bus: RunnerBus = {
+      ...createNoopBus(),
+      async publishLive(_jobId, chunk) {
+        live.push(chunk);
+      },
+    };
+
+    // 1. Streaming host wall: start line, stdout, and stderr all carry stepId and preserve [step:<id>] prefix.
+    const worker = createRunnerWorker({
+      machineId: "m-stepid-1",
+      bus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [],
+      workRoot: join(dir, "work-stream"),
+    });
+    const r1 = await worker.processOne({
+      job: {
+        jobId: "job-stepid-stream",
+        runId: "run-stepid",
+        kind: "experiment",
+        deviceIds: [],
+        deadlineAt: Date.now() + 15_000,
+        steps: [
+          {
+            id: "build",
+            kind: "build",
+            command: [
+              process.execPath,
+              "-e",
+              'process.stdout.write("compiling\\n"); process.stderr.write("warn: unused\\n");',
+            ],
+          },
+          {
+            id: "goal_2",
+            kind: "goal",
+            command: [
+              process.execPath,
+              "-e",
+              'process.stderr.write("CUDA assertion failed\\n"); process.exit(134);',
+            ],
+          },
+        ],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r1.outcome, "invalid");
+    const buildChunks = live.filter((c) => c.jobId === "job-stepid-stream" && c.stepId === "build");
+    const goalChunks = live.filter((c) => c.jobId === "job-stepid-stream" && c.stepId === "goal_2");
+    assert.ok(
+      buildChunks.some(
+        (c) => c.stream === "stdout" && c.data.includes("[step:build] kind=build started"),
+      ),
+    );
+    assert.ok(
+      buildChunks.some(
+        (c) =>
+          c.stream === "stdout" && c.data.includes("[step:build] ") && c.data.includes("compiling"),
+      ),
+    );
+    assert.ok(
+      buildChunks.some(
+        (c) =>
+          c.stream === "stderr" &&
+          c.data.includes("[step:build] ") &&
+          c.data.includes("warn: unused"),
+      ),
+    );
+    assert.ok(
+      goalChunks.some(
+        (c) =>
+          c.stream === "stderr" &&
+          c.data.includes("[step:goal_2] ") &&
+          c.data.includes("CUDA assertion failed"),
+      ),
+    );
+    assert.ok(
+      live
+        .filter((c) => c.jobId === "job-stepid-stream")
+        .every((c) => typeof c.stepId === "string"),
+      "every chunk from a multi-step job must carry structured stepId",
+    );
+
+    // 2. Non-streaming wall fallback (exec returns stdout/stderr without invoking onChunk) still sets stepId.
+    const baseWall = createHostTestWallPlugin();
+    const bufferedWall: WallPlugin = {
+      ...baseWall,
+      async createZone(spec) {
+        const zone = await baseWall.createZone(spec);
+        return {
+          ...zone,
+          async exec() {
+            return {
+              exitCode: 0,
+              signal: null,
+              stdout: "buffered out\n",
+              stderr: "buffered err\n",
+            };
+          },
+        };
+      },
+    };
+    const bufferedWorker = createRunnerWorker({
+      machineId: "m-stepid-2",
+      bus,
+      wall: bufferedWall,
+      devicePlugins: [],
+      workRoot: join(dir, "work-buffered"),
+    });
+    const r2 = await bufferedWorker.processOne({
+      job: {
+        jobId: "job-stepid-fallback",
+        runId: "run-stepid",
+        kind: "experiment",
+        deviceIds: [],
+        deadlineAt: Date.now() + 15_000,
+        steps: [{ id: "check_buf", kind: "check", command: ["true"] }],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r2.outcome, "ok");
+    const fbChunks = live.filter((c) => c.jobId === "job-stepid-fallback");
+    assert.ok(
+      fbChunks.some(
+        (c) =>
+          c.stepId === "check_buf" &&
+          c.stream === "stdout" &&
+          c.data.includes("[step:check_buf] buffered out"),
+      ),
+    );
+    assert.ok(
+      fbChunks.some(
+        (c) =>
+          c.stepId === "check_buf" &&
+          c.stream === "stderr" &&
+          c.data.includes("[step:check_buf] buffered err"),
+      ),
+    );
+
+    // 3. Single-command (non-step) jobs omit stepId cleanly.
+    const r3 = await worker.processOne({
+      job: {
+        jobId: "job-single-cmd",
+        runId: "run-stepid",
+        kind: "measure",
+        deviceIds: [],
+        deadlineAt: Date.now() + 15_000,
+        command: [process.execPath, "-e", 'console.log("single-cmd-out")'],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r3.outcome, "ok");
+    const singleChunks = live.filter((c) => c.jobId === "job-single-cmd");
+    assert.ok(singleChunks.length >= 1);
+    for (const c of singleChunks) {
+      assert.equal(c.stepId, undefined);
+      assert.equal(Object.hasOwn(c, "stepId"), false);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

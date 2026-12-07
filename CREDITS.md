@@ -132,6 +132,25 @@ Thermite v1's zero-dependency structured concurrency (`TaskScope` + `Clock`), co
 
 Existing credited works below also informed this phase (zero code copied): **Georges, Buytaert & Eeckhout (OOPSLA 2007)** (added under Measurement and statistics below), **Mytkowicz et al. (ASPLOS 2009)**, **Kalibera & Jones (ISMM 2013)**, **Lakens et al. (AMPPS 2018)**, **Johari et al. (KDD 2017)**, **Lan & DeMets (Biometrika 1983)**, **Stateless Language Agents**, **CORAL**, **STORM**, and **GRADE**.
 
+### Thermite v1 Unified Explorer All-Logs & First-Class LLM Tracing (Phase A — Prior Art Studied)
+
+Core durable log/trace chunking, first-class scrubbed LLM request/response capture, unified Explorer inspection, and the Core-vs-external observability boundary (`packages/{core,runner,harness-libfx,control,cli,ui}`) drew on architectural comparisons of the following public observability protocols and systems (studied from public documentation only; zero code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [OpenTelemetry Protocol (`OTLP`)](https://github.com/open-telemetry/opentelemetry-proto) | OpenTelemetry Authors (CNCF) | Apache-2.0 | Standard OTLP/HTTP JSON & Protobuf telemetry schema (including GenAI semantic conventions) studied for Thermite's telemetry data model and future optional OTLP export seam (no code copied). |
+| [VictoriaLogs](https://github.com/VictoriaMetrics/VictoriaLogs) | VictoriaMetrics | Apache-2.0 | Studied for high-cardinality wide-event log indexing without stream explosion, columnar/Bloom compression, native OTLP ingest (`/insert/opentelemetry/v1/logs`), and LogsQL HTTP APIs as the primary candidate for a future optional Apache-2.0 external log backend (no code copied). |
+| [VictoriaMetrics](https://github.com/VictoriaMetrics/VictoriaMetrics) | VictoriaMetrics | Apache-2.0 | Studied for low-footprint single-binary PromQL/MetricsQL storage and `/opentelemetry/api/v1/push` OTLP metrics ingestion as a future optional Apache-2.0 external metrics backend (no code copied). |
+| [Prometheus](https://github.com/prometheus/prometheus) | Prometheus Authors (CNCF) | Apache-2.0 | Studied for time-series metric modeling and native Prometheus 3 `--web.enable-otlp-receiver` (`/api/v1/otlp/v1/metrics`) OTLP export compatibility (no code copied). |
+| [Grafana](https://github.com/grafana/grafana) | Grafana Labs | AGPL-3.0-only *(core; select packages Apache-2.0/MIT)* | Studied for Explore workbench, histogram slicing, and dashboard panel layout models; evaluated and rejected for Core iframe embedding due to AGPL-3.0, Enterprise-only multi-tenant LBAC, and Magnesium UI parity (no code copied). |
+| [Grafana Loki](https://github.com/grafana/loki) | Grafana Labs | AGPL-3.0-only | Studied for stream-label vs. Loki 3 structured-metadata cardinality tradeoffs and `/otlp/v1/logs` ingestion; kept strictly as an optional external OTLP target (no code copied). |
+| [Grafana Tempo](https://github.com/grafana/tempo) | Grafana Labs | AGPL-3.0-only | Evaluated alongside LGTM for distributed OTLP trace storage; kept strictly optional/external via OTLP export (no code copied). |
+| [Grafana Alloy](https://github.com/grafana/alloy) | Grafana Labs | Apache-2.0 | Studied for edge collector vs. central push tradeoffs; rejected on thin hardware runners (`150–450 MB` RAM overhead) in favor of central Control capture over existing NATS streams (no code copied). |
+| [OpenObserve](https://github.com/openobserve/openobserve) | OpenObserve (ZincLabs) | AGPL-3.0-only *(core; select helpers Apache-2.0)* | Evaluated as a unified Rust/Parquet OTLP logs/metrics/traces engine; skipped for Core due to AGPL-3.0 relicensing and separate auth/UI, reachable via optional OTLP export (no code copied). |
+| [ClickHouse](https://github.com/ClickHouse/ClickHouse) | ClickHouse, Inc. | Apache-2.0 | Studied for columnar ZSTD/LZ4 log compression and sparse indexing at massive scale; too heavy in RAM for Core 3-service Compose, reachable via optional external OTLP pipelines (no code copied). |
+| [SigNoz](https://github.com/SigNoz/signoz) | SigNoz, Inc. | MIT *(core; proprietary `ee/` enterprise dirs)* | Evaluated as an OTel-native ClickHouse observability suite; rejected for Core due to `4 GB` min / `8–32+ GB` prod RAM footprint, reachable via optional OTLP export (no code copied). |
+| [DuckDB](https://github.com/duckdb/duckdb) & [Apache Parquet](https://parquet.apache.org/) | DuckDB Foundation; Apache Software Foundation | MIT (`DuckDB`); Apache-2.0 (`Parquet`) | Evaluated for cold columnar archival and analytical SQL over finished campaigns; unsuitable for live tailing due to small-file fragmentation, noted for future cold-archive export (no code copied). |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

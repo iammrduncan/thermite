@@ -26,13 +26,13 @@ const BASE_CONFIG: RunConfig = {
   gitPolicy: { onChampion: "none" },
 };
 
-test("migrateControlDb creates all 23 tables and is idempotent", async () => {
+test("migrateControlDb creates all 27 tables and is idempotent", async () => {
   const sql = await createTestPgSql();
   try {
     await migrateControlDb(sql);
     await migrateControlDb(sql);
 
-    assert.equal(CONTROL_TABLES.length, 23);
+    assert.equal(CONTROL_TABLES.length, 27);
     const rows = await sql<{ tablename: string }>`
       SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
     `;
@@ -40,6 +40,46 @@ test("migrateControlDb creates all 23 tables and is idempotent", async () => {
     for (const table of CONTROL_TABLES) {
       assert.ok(names.has(table), `expected table ${table} to exist`);
     }
+
+    // Verify 011_git_credentials additive column and 012_telemetry_logs generated columns work on PGlite.
+    const campCols = await sql<{ column_name: string }>`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'thermite_campaigns'
+    `;
+    assert.ok(
+      campCols.some((c) => c.column_name === "git_credential_id"),
+      "expected thermite_campaigns.git_credential_id column",
+    );
+
+    await sql`
+      INSERT INTO thermite_log_streams (id, source, started_at_ms, ended_at_ms, retained_until_ms)
+      VALUES (${"job:j-mig"}, ${"attempt_log"}, ${1000}, ${2000}, ${9000})
+    `;
+    await sql`
+      INSERT INTO thermite_log_chunks (
+        stream_id, source, stream, seq_start, seq_end, line_count, byte_count, start_ms, end_ms, body
+      ) VALUES (
+        ${"job:j-mig"}, ${"attempt_log"}, ${"stderr"}, ${1}, ${1}, ${1}, ${26}, ${1000}, ${1000}, ${"error: undefined symbol"}
+      )
+    `;
+    const [chunkHit] = await sql<{ id: string }>`
+      SELECT id::text FROM thermite_log_chunks WHERE tsv @@ plainto_tsquery('simple', 'undefined')
+    `;
+    assert.ok(chunkHit?.id, "expected generated tsv column to match FTS query");
+
+    await sql`
+      INSERT INTO thermite_llm_requests (
+        request_id, run_id, role, session_id, provider_id, model_id, api_shape,
+        started_at_ms, duration_ms, tokens_in, tokens_out, retained_until_ms
+      ) VALUES (
+        ${"req-mig-1"}, ${"run-1"}, ${"worker"}, ${"sess-1"}, ${"prv-1"}, ${"m-1"}, ${"openai_chat"},
+        ${1000}, ${250}, ${120}, ${45}, ${9000}
+      )
+    `;
+    const [llmRow] = await sql<{ total_tokens: number }>`
+      SELECT total_tokens FROM thermite_llm_requests WHERE request_id = ${"req-mig-1"}
+    `;
+    assert.equal(llmRow?.total_tokens, 165);
   } finally {
     await sql.end();
   }

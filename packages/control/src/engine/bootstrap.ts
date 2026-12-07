@@ -20,7 +20,9 @@ import {
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
+import { DEFAULT_AGENT_TRACE_TURN_MAX_BYTES, type LogLevel } from "@thermite/core/telemetry";
 import type { ControlRecord } from "../record/index.ts";
+import type { LogIngestWriter } from "../telemetry/index.ts";
 import { matchesEditablePaths, type WorktreeManager } from "../walls/index.ts";
 import {
   aggregateModelUsage,
@@ -115,6 +117,7 @@ export type BootstrapRepoSource = R<{
   repoId: string;
   src?: string;
   ref?: string;
+  gitCredentialId?: string | null;
 }>;
 
 export type TeacherBootstrapDeps = R<{
@@ -125,16 +128,20 @@ export type TeacherBootstrapDeps = R<{
   worktrees: WorktreeManager;
   resolveModel: ModelConfigResolver;
   scratchRoot: string;
-  getCampaignYaml: (
-    campaignId: string,
-  ) => Promise<R<{ yaml: string; repoUrl?: string | null }> | null>;
+  getCampaignYaml: (campaignId: string) => Promise<R<{
+    yaml: string;
+    repoUrl?: string | null;
+    gitCredentialId?: string | null;
+  }> | null>;
   resolveRepoSource?: (
     campaignId: string,
     manifest: CampaignManifest,
     repoUrl?: string | null,
+    gitCredentialId?: string | null,
   ) => Promise<BootstrapRepoSource | null>;
   publishLive?: (runId: string, payload: R<Obj>, channel?: string) => void;
   logBuffer?: BootstrapLogBuffer;
+  logIngestWriter?: LogIngestWriter;
   now?: () => number;
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
@@ -933,9 +940,96 @@ export async function runTeacherBootstrap(
   runId: string,
   signal?: AbortSignal,
 ): Promise<TeacherBootstrapResult> {
+  const now = deps.now ?? Date.now;
+  const bootStreamId = `boot:${runId}`;
+  const getCampaignId = () => deps.record.getState().runs[runId]?.campaignId ?? null;
+  let pendingDeltaKind: "text_delta" | "reasoning_delta" | null = null;
+  let pendingDeltaBuf = "";
+  let pendingDeltaAtMs = 0;
+  let bootOutcome: string | null = null;
+
+  const pushBootTrace = (text: string, level: LogLevel, atMs: number) => {
+    if (!deps.logIngestWriter || !text) return;
+    deps.logIngestWriter.push({
+      streamId: bootStreamId,
+      source: "agent_trace",
+      stream: "trace",
+      level,
+      runId,
+      campaignId: getCampaignId(),
+      laneId: "bootstrap",
+      text,
+      atMs,
+      maxBytes: DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
+      meta: { role: "teacher" },
+    });
+  };
+
+  const flushBootDelta = () => {
+    if (!pendingDeltaKind || !pendingDeltaBuf) {
+      pendingDeltaKind = null;
+      pendingDeltaBuf = "";
+      return;
+    }
+    const label = pendingDeltaKind === "reasoning_delta" ? "reasoning" : "text";
+    pushBootTrace(`[teacher:${label}] ${pendingDeltaBuf}`, "info", pendingDeltaAtMs || now());
+    pendingDeltaKind = null;
+    pendingDeltaBuf = "";
+    pendingDeltaAtMs = 0;
+  };
+
+  const recordBootEntry = (data: R<Obj>) => {
+    if (!deps.logIngestWriter) return;
+    const atMs = now();
+    const type = typeof data.type === "string" ? data.type : "";
+    if (isDeltaObj(data)) {
+      if (pendingDeltaKind && pendingDeltaKind !== data.type) {
+        flushBootDelta();
+      }
+      if (!pendingDeltaKind) {
+        pendingDeltaKind = data.type;
+        pendingDeltaAtMs = atMs;
+      }
+      pendingDeltaBuf += data.delta;
+      if (pendingDeltaBuf.length >= 4_096) {
+        flushBootDelta();
+      }
+      return;
+    }
+    flushBootDelta();
+    if (type === "bootstrap.stage") {
+      const stage = str(data.stage);
+      const msg = str(data.message);
+      pushBootTrace(`[bootstrap:${stage || "stage"}] ${msg || stage}`, "info", atMs);
+    } else if (type === "bootstrap.warning") {
+      pushBootTrace(`[bootstrap:warn] ${str(data.warning)}`, "warn", atMs);
+    } else if (type === "bootstrap.error") {
+      bootOutcome = "error";
+      pushBootTrace(`[bootstrap:error] ${str(data.error)}`, "error", atMs);
+    } else if (type === "bootstrap.ready") {
+      bootOutcome = "ready";
+      const prop = isObj(data.proposal) ? str(data.proposal.summary) : "";
+      pushBootTrace(`[bootstrap:ready] ${prop || "Proposal ready"}`, "info", atMs);
+    } else if (type === "tool_start") {
+      const name = str(data.name);
+      const preview = str(data.inputPreview);
+      pushBootTrace(`[teacher] tool_start ${name}${preview ? ` ${preview}` : ""}`, "info", atMs);
+    } else if (type === "tool_end") {
+      const name = str(data.name);
+      const isErr = Boolean(data.isError);
+      const preview = str(data.outputPreview);
+      pushBootTrace(
+        `[teacher] tool_end ${name}${isErr ? " (error)" : ""}${preview ? ` ${preview}` : ""}`,
+        isErr ? "error" : "info",
+        atMs,
+      );
+    }
+  };
+
   const emit = (data: R<Obj>, channel = "bootstrap") => {
     deps.publishLive?.(runId, data, channel);
     deps.logBuffer?.append(runId, { subject: `t.run.${runId}.live.${channel}`, data });
+    recordBootEntry(data);
   };
 
   let provenance: M.AttemptModelProvenance | undefined;
@@ -1006,7 +1100,12 @@ export async function runTeacherBootstrap(
     emit({ type: "bootstrap.stage", stage: "mirroring", message: "Mirroring repository..." });
     let repoSource: BootstrapRepoSource | null = null;
     if (deps.resolveRepoSource) {
-      repoSource = await deps.resolveRepoSource(run.campaignId, manifest, campaign.repoUrl);
+      repoSource = await deps.resolveRepoSource(
+        run.campaignId,
+        manifest,
+        campaign.repoUrl,
+        campaign.gitCredentialId,
+      );
     }
     if (!repoSource) {
       const src = str(campaign.repoUrl) || str(manifest.repo);
@@ -1017,10 +1116,16 @@ export async function runTeacherBootstrap(
         );
       }
       const hash = createHash("sha256").update(src).digest("hex").slice(0, 10);
-      repoSource = { repoId: `boot_${sanitizeId(run.campaignId, "cmp")}_${hash}`, src };
+      repoSource = {
+        repoId: `boot_${sanitizeId(run.campaignId, "cmp")}_${hash}`,
+        src,
+        ...(campaign.gitCredentialId ? { gitCredentialId: campaign.gitCredentialId } : {}),
+      };
     }
     if (repoSource.src) {
-      await deps.worktrees.ensureBareMirror(repoSource.repoId, repoSource.src);
+      await deps.worktrees.ensureBareMirror(repoSource.repoId, repoSource.src, {
+        gitCredentialId: repoSource.gitCredentialId ?? campaign.gitCredentialId ?? null,
+      });
     }
 
     const trialId = `boot_${sanitizeId(runId, "run")}_${attempt}_${randomBytes(3).toString("hex")}`;
@@ -1342,6 +1447,12 @@ export async function runTeacherBootstrap(
   } catch (err) {
     return await fail(errMsg(err));
   } finally {
+    flushBootDelta();
+    if (deps.logIngestWriter && bootOutcome) {
+      await deps.logIngestWriter
+        .markStreamOutcome(bootStreamId, bootOutcome, now())
+        .catch(() => {});
+    }
     if (zone) await zone.destroy().catch(() => undefined);
     if (wt) await wt.destroy().catch(() => undefined);
   }

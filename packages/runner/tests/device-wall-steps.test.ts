@@ -548,7 +548,7 @@ test("createRunnerWorker executes multi-step steps[] in one shared workspace + $
     assert.deepEqual(seenSpecs[0]?.groups, ["video"]);
     assert.equal(seenSpecs[0]?.limits.maxProcs, 2048);
     assert.equal(releasedDeviceCount, 1);
-    assert.ok(live.some((c) => c.data.includes("[step:goal_smoke]")));
+    assert.ok(live.some((c) => c.data.includes("[step:goal_smoke]") && c.stepId === "goal_smoke"));
     // Atomic finally cleanup removed jobDir
     assert.ok(seenSpecs[0]);
     assert.equal(existsSync(seenSpecs[0].workspaceDir), false);

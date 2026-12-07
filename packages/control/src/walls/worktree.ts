@@ -6,14 +6,25 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { isPathBlockedByRuntime } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
+import { validateSafeRepoUrl } from "@thermite/core/git";
 import type { CampaignRuntimeSpec } from "@thermite/core/machine";
+import { type GitAuthProvider, runGitWithAuth, scrubGitOutput } from "../git/exec.ts";
 import { isInsideRoot } from "./jail.ts";
 
 const execFileP = promisify(execFile);
 const ID_RE = /^[a-zA-Z0-9._-]+$/;
 type R<T> = Readonly<T>;
 type C1 = { editablePaths: readonly string[]; message: string };
-export type WorktreeManagerOptions = R<{ mirrorsDir: string; worktreesDir: string }>;
+export type WorktreeManagerOptions = R<{
+  mirrorsDir: string;
+  worktreesDir: string;
+  resolveAuth?: GitAuthProvider;
+  allowLoopback?: boolean;
+}>;
+export type EnsureBareMirrorOptions = R<{
+  gitCredentialId?: string | null;
+  allowLoopback?: boolean;
+}>;
 export type TrialWorktreeRequest = R<{ repoId: string; trialId: string; ref?: string }>;
 export type WorktreeDiffResult = R<{ changedFiles: string[]; patch: string; commitRef?: string }>;
 export type WorktreeValidateOptions = R<{
@@ -66,7 +77,8 @@ const git = async (args: readonly string[], cwd?: string, env?: R<Record<string,
   const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
   const onE = (err: unknown) => {
     const se = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
-    throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${se.trim() || String(err)}`);
+    const raw = se.trim() || (err instanceof Error ? err.message : String(err));
+    throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${scrubGitOutput(raw)}`);
   };
   return (await execFileP("git", [...GSAFE, ...args], o).catch(onE)).stdout;
 };
@@ -183,16 +195,31 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
   const gDir = (m: string, ...a: string[]) => git(["--git-dir", m, ...a]);
   const refs = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
   return {
-    async ensureBareMirror(repoId: string, src: string) {
+    async ensureBareMirror(repoId: string, src: string, mirrorOpts?: EnsureBareMirrorOptions) {
       checkId(repoId, "repoId");
-      if (!src || src.startsWith("-")) throw valE("Invalid git source");
+      const validated = validateSafeRepoUrl(src);
+      if (!validated.ok) throw valE(validated.error);
       await fs.mkdir(mDir, { recursive: true });
       const mirrorDir = path.resolve(mDir, `${repoId}.git`);
       if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const auth = opts.resolveAuth
+        ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId)
+        : null;
+      const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
       if ((await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) {
         await gDir(mirrorDir, "remote", "set-url", "origin", "--", src);
-        await gDir(mirrorDir, "fetch", "--prune", "origin", ...refs);
-      } else await git(["clone", "--bare", "--", src, mirrorDir]);
+        await runGitWithAuth(["--git-dir", mirrorDir, "fetch", "--prune", "origin", ...refs], {
+          remoteUrl: src,
+          auth,
+          allowLoopback,
+        });
+      } else {
+        await runGitWithAuth(["clone", "--bare", "--", src, mirrorDir], {
+          remoteUrl: src,
+          auth,
+          allowLoopback,
+        });
+      }
       return { repoId, mirrorDir };
     },
     async createTrialWorktree(req: TrialWorktreeRequest) {

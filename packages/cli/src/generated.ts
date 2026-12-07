@@ -76,7 +76,7 @@ export function buildGeneratedCommands(): readonly GeneratedCommand[] {
       .trim()
       .split(/\s+/);
     const parts = def.name.split(".");
-    const group = parts[0] ?? cli[0] ?? "core";
+    const group = (parts[0] ?? cli[0] ?? "core").replaceAll("_", "-");
     const subcommand = (parts.slice(1).join("-") || cli.slice(1).join("-")).replaceAll("_", "-");
     const canonicalPath = [group, subcommand];
     const seen = new Set<S>();
@@ -287,6 +287,73 @@ export function formatGeneratedOutput(cmd: GeneratedCommand, data: unknown, asJs
       };
     });
     return `${formatTable(rows, cols)}\n`;
+  }
+  if (
+    (cmd.def.name === "logs.query" || cmd.def.name === "attempts.logs") &&
+    isObj(data) &&
+    Array.isArray(data.entries)
+  ) {
+    const items = data.entries.filter(isObj);
+    if (!items.length) return "entries: (none)\n";
+    const rows = items.map((e) => {
+      const atMs = typeof e.atMs === "number" ? e.atMs : 0;
+      const iso = atMs > 0 ? new Date(atMs).toISOString().slice(11, 19) : "-";
+      const scope =
+        typeof e.modelId === "string" && e.source === "llm_request"
+          ? e.modelId
+          : typeof e.stepId === "string"
+            ? e.stepId
+            : typeof e.attemptId === "string"
+              ? e.attemptId.slice(0, 8)
+              : typeof e.runId === "string"
+                ? e.runId
+                : "system";
+      return {
+        time: iso,
+        source: String(e.source ?? "-"),
+        stream: String(e.stream ?? "-"),
+        level: String(e.level ?? "-"),
+        scope,
+        message: String(e.message ?? ""),
+      };
+    });
+    const cols =
+      cmd.def.name === "attempts.logs"
+        ? ["time", "stream", "level", "scope", "message"]
+        : ["time", "source", "stream", "scope", "message"];
+    const truncated =
+      (Array.isArray(data.truncatedStreams) && data.truncatedStreams.length > 0) ||
+      (Array.isArray(data.streams) &&
+        data.streams.some((st) => isObj(st) && st.truncated === true));
+    const note = truncated
+      ? "\nNote: one or more job log streams were truncated at the per-job byte cap.\n"
+      : "\n";
+    return `${formatTable(rows, cols)}${note}`;
+  }
+  if (cmd.def.name === "logs.context" && isObj(data) && Array.isArray(data.lines)) {
+    const items = data.lines.filter(isObj);
+    if (!items.length) return "lines: (none)\n";
+    const lines = items.map((e) => {
+      const mark = e.isTarget === true ? ">" : " ";
+      const atMs = typeof e.atMs === "number" ? e.atMs : 0;
+      const iso = atMs > 0 ? new Date(atMs).toISOString().slice(11, 19) : "-";
+      return `${mark} [${iso}] [${String(e.stream ?? "-")}] ${String(e.message ?? "")}`;
+    });
+    return `${lines.join("\n")}\n`;
+  }
+  if (cmd.def.name === "llm_requests.list" && isObj(data) && Array.isArray(data.requests)) {
+    const items = data.requests.filter(isObj);
+    if (!items.length) return "requests: (none)\n";
+    const rows = items.map((r) => ({
+      requestId: String(r.requestId ?? "-"),
+      model: String(r.modelId ?? "-"),
+      provider: String(r.providerId ?? "-"),
+      status: r.httpStatus === null || r.httpStatus === undefined ? "err" : String(r.httpStatus),
+      tokens: `${String(r.tokensIn ?? 0)}/${String(r.tokensOut ?? 0)}`,
+      latency: `${String(r.durationMs ?? 0)}ms`,
+      cost: typeof r.costUsd === "number" ? `$${r.costUsd.toFixed(4)}` : "-",
+    }));
+    return `${formatTable(rows, ["requestId", "model", "provider", "status", "tokens", "latency", "cost"])}\n`;
   }
   return formatOutput(data, false);
 }

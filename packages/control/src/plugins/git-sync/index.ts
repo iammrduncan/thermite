@@ -1,10 +1,19 @@
 import { readFileSync } from "node:fs";
 import { definePluginAction } from "@thermite/core/api";
-import { ThermiteError } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
+import { parseGitRemoteUrl } from "@thermite/core/git";
 import type { AttemptState, DomainEvent, RunState } from "@thermite/core/machine";
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
 import { parsePluginManifest } from "@thermite/core/plugin";
 import { z } from "zod";
+import {
+  extractAuthSecrets,
+  type GitAuthContext,
+  type GitAuthProvider,
+  type GitHttpsAuthContext,
+  scrubGitOutput,
+} from "../../git/exec.ts";
+import type { ResolveProviderHost } from "../../providers/ssrf.ts";
 import * as GT from "./gitea.ts";
 import * as G from "./github.ts";
 import * as GL from "./gitlab.ts";
@@ -23,9 +32,20 @@ type D1 = {
   getAttempt?(id: string): AttemptState | undefined;
   hasInvalidatedAttempt?(runId: string): boolean;
 };
+export type LiveGitSettings = R<{
+  mode?: "push" | "pr" | "tag" | "none";
+  remote?: string;
+}>;
 type D2 = {
   getBareRepoPath(run: RunState): string | null;
   getRemoteUrl?(run: RunState): string | null;
+  getGitCredentialId?(
+    run: RunState,
+  ): Promise<string | null | undefined> | string | null | undefined;
+  resolveAuth?: GitAuthProvider;
+  getGitSettings?: () => Promise<LiveGitSettings | null> | LiveGitSettings | null;
+  allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
 };
 type D3 = {
   dispatchEvent(ev: DomainEvent): Promise<unknown>;
@@ -42,6 +62,7 @@ export type SyncChampionInput = R<{
   attemptId?: string;
   commitRef?: string;
   metricDelta?: number;
+  gitCredentialId?: string;
 }>;
 export type SyncChampionResult = R<{ ok: boolean; ref?: string; prUrl?: string; error?: string }>;
 export type PullRunInput = R<{ runId: string; sinceCommit?: string; outputPath: string }>;
@@ -382,6 +403,63 @@ async function syncForgePr(
   return pr.prUrl;
 }
 
+async function resolvePrApiAuth(
+  resolveAuth: GitAuthProvider,
+  remoteUrl: string,
+  explicitCredId: string | null,
+): Promise<GitHttpsAuthContext | null> {
+  const parsed = parseGitRemoteUrl(remoteUrl);
+  if (!parsed || parsed.transport === "local") return null;
+
+  if (parsed.transport === "https") {
+    try {
+      const auth = await resolveAuth(remoteUrl, explicitCredId);
+      return auth?.kind === "https_pat" ? auth : null;
+    } catch (err) {
+      if (explicitCredId && isThermiteError(err) && err.code === "VALIDATION_ERROR") {
+        // Explicit credential may be an SSH key; try host-matched HTTPS PAT for forge API calls.
+        const fallback = await resolveAuth(remoteUrl, null).catch(() => null);
+        return fallback?.kind === "https_pat" ? fallback : null;
+      }
+      throw err;
+    }
+  }
+
+  // SSH remote: look up any HTTPS PAT credential matching the same host/repoPath for PR/MR APIs.
+  const httpsEquiv = `https://${parsed.host}/${parsed.repoPath}.git`;
+  const auth = await resolveAuth(httpsEquiv, null).catch(() => null);
+  return auth?.kind === "https_pat" ? auth : null;
+}
+
+function mergeCredentialSettings(
+  base: Readonly<Record<string, string>>,
+  prRemoteUrl: string,
+  auth: GitAuthContext | null,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...base };
+  if (!auth) return merged;
+  if (!merged.forge && auth.forge && auth.forge !== "generic") {
+    merged.forge = auth.forge;
+  }
+  const existingHosts = parseAllowedHosts(merged.allowedHosts);
+  if (auth.host && !existingHosts.includes(auth.host.toLowerCase())) {
+    if (existingHosts.length > 0) {
+      merged.allowedHosts = [...existingHosts, auth.host.toLowerCase()].join(",");
+    } else {
+      const defaults = new Set<string>(["github.com", "gitlab.com", "codeberg.org"]);
+      defaults.add(auth.host.toLowerCase());
+      merged.allowedHosts = [...defaults].join(",");
+    }
+  }
+  if (auth.apiBase) {
+    const forge = detectForgeHint(prRemoteUrl, merged, false);
+    if (forge === "github" && !merged.githubApiBase) merged.githubApiBase = auth.apiBase;
+    else if (forge === "gitlab" && !merged.gitlabApiBase) merged.gitlabApiBase = auth.apiBase;
+    else if (forge === "gitea" && !merged.giteaApiBase) merged.giteaApiBase = auth.apiBase;
+  }
+  return merged;
+}
+
 export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
   manifest: PluginManifest;
   setup: PluginSetup;
@@ -413,31 +491,88 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         const sha = await P.revCommit(bare, rawCommit);
         const branch = runBranch(run);
         const headRef = `refs/heads/${branch}`;
-        const mode = run.config.gitPolicy.onChampion;
+        const liveSettings = deps.getGitSettings ? await deps.getGitSettings() : null;
+        const policyMode = run.config.gitPolicy.onChampion;
+        const liveMode = liveSettings?.mode;
+        const mode =
+          policyMode !== "none"
+            ? policyMode
+            : liveMode === "push" || liveMode === "tag" || liveMode === "pr"
+              ? liveMode
+              : "none";
         if (mode === "none") {
           await P.gitDir(bare, ["update-ref", headRef, sha]);
           return finish(run.runId, attemptId, { ok: true, ref: headRef });
         }
-        const setting = assertSafeRemote((t.settings.remote || "origin").trim());
+        const pluginRemote = t.settings.remote?.trim() || "";
+        const liveRemote = liveSettings?.remote?.trim() || "";
+        const rawRemote =
+          pluginRemote && pluginRemote !== "origin"
+            ? pluginRemote
+            : liveRemote || pluginRemote || "origin";
+        const setting = assertSafeRemote(rawRemote);
         const rawDep = deps.getRemoteUrl?.(run)?.trim() || null;
         const depUrl = rawDep ? assertSafeRemote(rawDep) : null;
-        const rem = await resolveRemotes(bare, setting, depUrl, mode === "pr", t.settings);
+        const explicitCredId =
+          input.gitCredentialId ??
+          (deps.getGitCredentialId ? await deps.getGitCredentialId(run) : null) ??
+          null;
+
+        // Pre-read remote URL to resolve matched credentials before forge/host resolution.
+        const cfgUrl = await P.gitDir(bare, ["remote", "get-url", "--", setting]).then(
+          (s) => s.trim() || null,
+          () => null,
+        );
+        const prePrRemoteUrl = depUrl ?? cfgUrl ?? setting;
+        let apiAuth: GitHttpsAuthContext | null =
+          mode === "pr" && deps.resolveAuth
+            ? await resolvePrApiAuth(deps.resolveAuth, prePrRemoteUrl, explicitCredId)
+            : null;
+        if (apiAuth) redact.push(...extractAuthSecrets(apiAuth));
+
+        const effectiveSettings = mergeCredentialSettings(t.settings, prePrRemoteUrl, apiAuth);
+        const rem = await resolveRemotes(bare, setting, depUrl, mode === "pr", effectiveSettings);
         assertSafeRemote(rem.pushTarget);
+
+        let pushAuth: GitAuthContext | null = null;
+        if (deps.resolveAuth && !isLocal(rem.effectivePushUrl)) {
+          pushAuth = await deps.resolveAuth(rem.effectivePushUrl, explicitCredId);
+          if (pushAuth) {
+            redact.push(...extractAuthSecrets(pushAuth));
+            if (!apiAuth && pushAuth.kind === "https_pat") apiAuth = pushAuth;
+          }
+        }
+
         let forgeTok: string | null = null;
         if (mode === "pr") {
-          const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, t.settings);
+          const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, effectiveSettings);
           const meta = FORGE_META[forge];
           if (!isForgeRemoteValid(forge, rem.prRemoteUrl, rem.allowedHosts)) {
             throw valE(`Remote URL host is not allowed or not a ${meta.repoLabel} repository`);
           }
-          forgeTok = (await t.secrets.get(meta.secretKey))?.trim() || null;
+          forgeTok = apiAuth?.token || (await t.secrets.get(meta.secretKey))?.trim() || null;
           if (!forgeTok) {
+            if (pushAuth?.kind === "ssh_key") {
+              throw valE(
+                `PR/MR sync requires an HTTPS PAT credential for "${pushAuth.host}" (or plugin secret "${meta.secretKey}"); SSH keys can push branches but cannot call the ${meta.label} API`,
+              );
+            }
             throw valE(`Missing required secret "${meta.secretKey}" for ${meta.label} sync`);
           }
           redact.push(forgeTok);
         }
-        const env = await httpsAuthEnv(t, rem.effectivePushUrl, rem.forge, forgeTok, redact);
-        const pOpts = { env, redact };
+        const pOpts: P.GitExecOptions = pushAuth
+          ? {
+              auth: pushAuth,
+              remoteUrl: rem.effectivePushUrl,
+              allowLoopback: deps.allowLoopback,
+              resolveHost: deps.resolveHost,
+              redact,
+            }
+          : {
+              env: await httpsAuthEnv(t, rem.effectivePushUrl, rem.forge, forgeTok, redact),
+              redact,
+            };
         const defaultBranch = P.normalizeBranchRef(`thermite/${run.campaignId}/${run.runId}`);
         const isThermiteOwnedBranch = !run.config.gitPolicy.branch && branch === defaultBranch;
         const canForceLease =
@@ -505,7 +640,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         if (mode === "push") return finish(run.runId, attemptId, { ok: true, ref: headRef });
         const base = P.normalizeBranchRef(run.config.gitPolicy.base || "main", "base");
         const { title, body } = buildPr(run, attemptId, sha, att, input.metricDelta);
-        const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, t.settings);
+        const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, effectiveSettings);
         const prUrl = await syncForgePr(forge, {
           remoteUrl: rem.prRemoteUrl,
           head: branch,
@@ -514,7 +649,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
           body,
           token: forgeTok ?? "",
           allowedHosts: rem.allowedHosts,
-          settings: t.settings,
+          settings: effectiveSettings,
           fetch: deps.fetch,
         });
         return finish(run.runId, attemptId, { ok: true, ref: headRef, prUrl });
@@ -531,7 +666,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
           PRIVATE_HDR_RE,
           "PRIVATE-TOKEN: [redacted]",
         );
-        const error = P.scrubStrings(raw, [...redact, ...extra]);
+        const error = scrubGitOutput(raw, [...redact, ...extra]);
         return finish(run.runId, attemptId, { ok: false, error });
       }
     }

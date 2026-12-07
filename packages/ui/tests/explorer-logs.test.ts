@@ -1,0 +1,592 @@
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { after, before, describe, it } from "node:test";
+import type { ThermiteClient } from "@thermite/core/client";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer, type ViteDevServer } from "vite";
+import type * as AppMod from "../src/App.tsx";
+import type * as ApiMod from "../src/app/api.ts";
+import type * as ExplorerMod from "../src/app/ExplorerView.tsx";
+import type * as RunViewMod from "../src/app/RunView.tsx";
+
+const UI_ROOT = resolve(import.meta.dirname, "..");
+
+describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", () => {
+  let vite: ViteDevServer;
+  let appMod: typeof AppMod;
+  let apiMod: typeof ApiMod;
+  let explorerMod: typeof ExplorerMod;
+  let runViewMod: typeof RunViewMod;
+
+  before(async () => {
+    vite = await createServer({
+      root: UI_ROOT,
+      server: { middlewareMode: true, hmr: false, watch: null },
+      appType: "custom",
+      logLevel: "silent",
+      optimizeDeps: { noDiscovery: true },
+    });
+    appMod = (await vite.ssrLoadModule("/src/App.tsx")) as typeof AppMod;
+    apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof ApiMod;
+    explorerMod = (await vite.ssrLoadModule("/src/app/ExplorerView.tsx")) as typeof ExplorerMod;
+    runViewMod = (await vite.ssrLoadModule("/src/app/RunView.tsx")) as typeof RunViewMod;
+  });
+
+  after(async () => {
+    await vite?.close();
+  });
+
+  it("parses all 13 Explorer URL query params while preserving legacy ?run=... and Run ?attempt=... deep-links", () => {
+    const legacy = appMod.parseHash("#/explorer?run=run_legacy_1");
+    assert.equal(legacy.kind, "explorer");
+    if (legacy.kind === "explorer") {
+      assert.equal(legacy.runId, "run_legacy_1");
+      assert.equal(legacy.query.run, "run_legacy_1");
+    }
+
+    const full = appMod.parseHash(
+      "#/explorer?run=run_1&attempt=189575d6&job=job_9&step=goal_2&source=llm_request&stream=llm&level=warn&model=claude-sonnet-4&provider=anthropic&request=req_42&q=CUDA+error&from=1733558000000&to=1733559000000",
+    );
+    assert.equal(full.kind, "explorer");
+    if (full.kind === "explorer") {
+      assert.equal(full.runId, "run_1");
+      assert.deepEqual(full.query, {
+        run: "run_1",
+        attempt: "189575d6",
+        job: "job_9",
+        step: "goal_2",
+        source: "llm_request",
+        stream: "llm",
+        level: "warn",
+        model: "claude-sonnet-4",
+        provider: "anthropic",
+        request: "req_42",
+        q: "CUDA error",
+        from: "1733558000000",
+        to: "1733559000000",
+      });
+    }
+
+    const runAttempt = appMod.parseHash("#/runs/run_1?attempt=189575d6");
+    assert.equal(runAttempt.kind, "run");
+    if (runAttempt.kind === "run") {
+      assert.equal(runAttempt.runId, "run_1");
+      assert.equal(runAttempt.attemptId, "189575d6");
+    }
+  });
+
+  it("delegates all 6 telemetry client helpers through ThermiteClient.call and formats/parses SSE /v1/logs/live", async () => {
+    const calls: Array<{ name: string; input: unknown }> = [];
+    const mockClient = {
+      async call(name: string, input: unknown) {
+        calls.push({ name, input });
+        return { ok: true };
+      },
+      async callAction() {
+        return {};
+      },
+      async callPlugin() {
+        return {};
+      },
+    } as unknown as ThermiteClient;
+
+    await apiMod.queryLogs({ runId: "r1", exclude: ["stream:stdout"] }, mockClient);
+    await apiMod.getLogFacets({ runId: "r1", buckets: 24 }, mockClient);
+    await apiMod.getLogContext({ entryId: "chunk:1:0", before: 20, after: 20 }, mockClient);
+    await apiMod.getAttemptLogs({ runId: "r1", attemptId: "a1", stepId: "goal_2" }, mockClient);
+    await apiMod.listLlmRequests({ runId: "r1", errorsOnly: true }, mockClient);
+    await apiMod.getLlmRequest("req_99", mockClient);
+
+    assert.deepEqual(
+      calls.map((c) => c.name),
+      [
+        "logs.query",
+        "logs.facets",
+        "logs.context",
+        "attempts.logs",
+        "llm_requests.list",
+        "llm_requests.get",
+      ],
+    );
+    assert.deepEqual(calls[5]?.input, { requestId: "req_99" });
+
+    const liveUrl = apiMod.buildLogsLiveUrl({
+      sources: ["attempt_log", "llm_request"],
+      streams: ["stderr"],
+      runId: "r1",
+      attemptId: "a1",
+      modelId: "claude-sonnet-4",
+      q: "CUDA",
+    });
+    assert.equal(
+      liveUrl,
+      "/v1/logs/live?source=attempt_log&source=llm_request&stream=stderr&runId=r1&attemptId=a1&modelId=claude-sonnet-4&q=CUDA",
+    );
+
+    const sample = {
+      id: "chunk:1:0",
+      atMs: 1_733_558_400_000,
+      seq: 1,
+      source: "attempt_log",
+      stream: "stderr",
+      level: "error",
+      runId: "r1",
+      campaignId: "c1",
+      attemptId: "a1",
+      jobId: "j1",
+      stepId: "goal_2",
+      machineId: "m1",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: "fail",
+      message: "segfault",
+    };
+    assert.equal(apiMod.parseLogsLivePayload(JSON.stringify(sample)).length, 1);
+    assert.equal(apiMod.parseLogsLivePayload(JSON.stringify({ entry: sample })).length, 1);
+    assert.equal(apiMod.parseLogsLivePayload(JSON.stringify({ entries: [sample] })).length, 1);
+    assert.equal(apiMod.parseLogsLivePayload("not json").length, 0);
+  });
+
+  it("hydrates Explorer URL params, builds scoped LogsFilter queries, and matches SSE frames", () => {
+    const hydrated = explorerMod.hydrateExplorerQuery({
+      run: "run_triton",
+      attempt: "189575d6",
+      step: "goal_2",
+      source: "attempt_log",
+      stream: "stderr",
+      from: "1733558000000",
+      to: "1733558600000",
+      q: "CUDA",
+    });
+    assert.equal(hydrated.sourceTab, "attempt_log");
+    assert.equal(hydrated.timeRange, "custom");
+    assert.deepEqual(hydrated.customRangeMs, {
+      fromMs: 1_733_558_000_000,
+      toMs: 1_733_558_600_000,
+    });
+
+    const filter = explorerMod.buildLogsQueryParams({
+      sourceTab: hydrated.sourceTab,
+      chips: hydrated.chips,
+      queryText: `${hydrated.queryText} -stream:stdout model:claude-sonnet-4`,
+      timeRange: hydrated.timeRange,
+      customRangeMs: hydrated.customRangeMs,
+    });
+    assert.deepEqual(filter.sources, ["attempt_log"]);
+    assert.deepEqual(filter.streams, ["stderr"]);
+    assert.equal(filter.runId, "run_triton");
+    assert.equal(filter.attemptId, "189575d6");
+    assert.equal(filter.stepId, "goal_2");
+    assert.equal(filter.modelId, "claude-sonnet-4");
+    assert.deepEqual(filter.exclude, ["stream:stdout"]);
+    assert.equal(filter.q, "CUDA");
+    assert.equal(filter.fromMs, 1_733_558_000_000);
+    assert.equal(filter.toMs, 1_733_558_600_000);
+
+    // Scoped grant detection hides System source & audit stream
+    assert.equal(
+      explorerMod.isScopedGrant({
+        id: "g1",
+        label: "scoped",
+        principalKind: "operator_token",
+        capabilities: ["runs:read"],
+        scope: { runIds: ["run_triton"] },
+        grantedBy: "owner",
+      }),
+      true,
+    );
+    assert.equal(explorerMod.isScopedGrant(null), false);
+    assert.equal(explorerMod.SOURCE_TABS.length, 7);
+  });
+
+  it("renders 9-facet rail, 4-column stream table (strictly 1 selected left-border), Prompt/Response & Context ±20 inspectors with zero colored left borders on static callouts", () => {
+    const attemptEntry: ApiMod.LogEntry = {
+      id: "chunk:10:4",
+      atMs: 1_733_558_400_000,
+      seq: 42,
+      source: "attempt_log",
+      stream: "stderr",
+      level: "error",
+      runId: "run_triton",
+      campaignId: "cmp_1",
+      attemptId: "189575d6aabb",
+      jobId: "job_189575d6",
+      stepId: "goal_2",
+      machineId: "m_gpu_1",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: "fail",
+      message: "RuntimeError: CUDA illegal memory access (exit 134)",
+    };
+    const llmEntry: ApiMod.LogEntry = {
+      id: "llm:req_1",
+      atMs: 1_733_558_390_000,
+      seq: 41,
+      source: "llm_request",
+      stream: "llm",
+      level: "info",
+      runId: "run_triton",
+      campaignId: "cmp_1",
+      attemptId: "189575d6aabb",
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: "lane-0",
+      modelId: "claude-sonnet-4",
+      providerId: "anthropic",
+      requestId: "req_1",
+      outcome: "200",
+      message: "claude-sonnet-4 · 3.2k in / 640 out · 1.85s · $0.0142",
+      meta: { httpStatus: 200 },
+    };
+
+    const groups = explorerMod.buildFacetGroups(
+      {
+        source: [
+          { value: "attempt_log", count: 5 },
+          { value: "llm_request", count: 2 },
+          { value: "system_log", count: 3 },
+        ],
+        stream: [
+          { value: "stderr", count: 2 },
+          { value: "audit", count: 1 },
+        ],
+        level: [{ value: "error", count: 2 }],
+        runId: [{ value: "run_triton", count: 7 }],
+        attemptId: [{ value: "189575d6aabb", count: 7 }],
+        modelId: [{ value: "claude-sonnet-4", count: 2 }],
+        providerId: [{ value: "anthropic", count: 2 }],
+        stepId: [{ value: "goal_2", count: 2 }],
+        machineId: [{ value: "m_gpu_1", count: 5 }],
+        outcome: [{ value: "fail", count: 2 }],
+      },
+      new Map(),
+      new Map(),
+      false,
+    );
+    assert.equal(groups.length, 9);
+    assert.deepEqual(
+      groups.map((g) => g.label),
+      [
+        "Source",
+        "Stream / Level",
+        "Run",
+        "Attempt",
+        "Model",
+        "Provider",
+        "Step",
+        "Machine",
+        "Outcome",
+      ],
+    );
+
+    const facetHtml = renderToStaticMarkup(
+      createElement(explorerMod.FacetRailContent, {
+        groups,
+        chips: [{ key: "model", value: "claude-sonnet-4", exclude: false }],
+        collapsed: {},
+        onToggleGroup: () => {},
+        onToggleChip: () => {},
+        onClearChips: () => {},
+      }),
+    );
+    assert.doesNotMatch(facetHtml, /<input[^>]+type="checkbox"/);
+    assert.match(facetHtml, /claude-sonnet-4/);
+    assert.match(facetHtml, /anthropic/);
+
+    const tableHtml = renderToStaticMarkup(
+      createElement(explorerMod.ExplorerStreamTable, {
+        entries: [attemptEntry, llmEntry],
+        selectedId: attemptEntry.id,
+        density: "compact",
+        runsById: new Map(),
+        machinesById: new Map(),
+        onSelect: () => {},
+      }),
+    );
+    assert.match(tableHtml, /Time/);
+    assert.match(tableHtml, /Source/);
+    assert.match(tableHtml, /Scope \/ Step/);
+    assert.match(tableHtml, /Message/);
+    assert.match(tableHtml, /attempt·stderr/);
+    assert.match(tableHtml, /llm·200/);
+    // Strictly 1 selected row in desktop table + 1 in mobile cards = 2 left-border markers total (never on unselected rows)
+    const leftBorders = tableHtml.match(/shadow-\[inset_2px_0_0_var\(--brand-accent\)\]/g);
+    assert.equal(leftBorders?.length, 2);
+
+    const llmDetail: ApiMod.LlmRequestDetail = {
+      requestId: "req_1",
+      runId: "run_triton",
+      campaignId: "cmp_1",
+      attemptId: "189575d6aabb",
+      laneId: "lane-0",
+      role: "worker",
+      sessionId: "sess_1",
+      turnId: "turn_3",
+      providerId: "anthropic",
+      modelId: "claude-sonnet-4",
+      apiShape: "anthropic_messages",
+      purpose: "worker_turn",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: 1_733_558_390_000,
+      ttftMs: 420,
+      durationMs: 1850,
+      tokensIn: 3200,
+      tokensOut: 640,
+      totalTokens: 3840,
+      cacheReadTokens: 1200,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      costUsd: 0.0142,
+      stopReason: "tool_use",
+      errorMessage: null,
+      payloadMode: "truncated",
+      requestBytes: 70_000,
+      responseBytes: 2_400,
+      requestTruncated: true,
+      responseTruncated: false,
+      requestBody: {
+        system: "Optimize Triton kernel safely.",
+        messages: [{ role: "user", content: "Fix goal_2 illegal memory access." }],
+      },
+      responseBody: {
+        text: "I will guard the K-tile boundary.",
+        toolCalls: [{ name: "write_file", args: '{"path":"kernel.py"}' }],
+      },
+      retainedUntilMs: 1_734_768_000_000,
+    };
+
+    const llmPanelHtml = renderToStaticMarkup(
+      createElement(explorerMod.LlmPromptResponsePanel, {
+        entry: llmEntry,
+        detailEntry: { loading: false, data: llmDetail },
+      }),
+    );
+    assert.match(llmPanelHtml, /data-testid="llm-prompt-response-panel"/);
+    assert.match(
+      llmPanelHtml,
+      /Authorization &amp; API keys stripped before storage · Truncated at 64 KiB/,
+    );
+    assert.match(llmPanelHtml, /claude-sonnet-4/);
+    assert.match(llmPanelHtml, /420 ms/);
+    assert.match(llmPanelHtml, /1,850 ms/);
+    assert.match(llmPanelHtml, /3,200 in \/ 640 out \/ 1,200 cache read/);
+    assert.match(llmPanelHtml, /\$0\.014/);
+    assert.match(llmPanelHtml, /200 OK/);
+    assert.match(llmPanelHtml, /write_file/);
+    assert.match(llmPanelHtml, /I will guard the K-tile boundary\./);
+    assert.doesNotMatch(llmPanelHtml, /border-l-(?:needs|wrong|good|working|primary|brand-accent)/);
+
+    const ctxPanelHtml = renderToStaticMarkup(
+      createElement(explorerMod.LogContextPanel, {
+        entry: attemptEntry,
+        contextEntry: {
+          loading: false,
+          data: {
+            targetId: attemptEntry.id,
+            streamId: "stream_1",
+            truncated: true,
+            droppedBytes: 524_288,
+            retainedUntilMs: 1_734_768_000_000,
+            lines: [
+              {
+                ...attemptEntry,
+                id: "chunk:10:3",
+                seq: 41,
+                stream: "stdout",
+                level: "info",
+                message: "step goal_2 start",
+                isTarget: false,
+              },
+              { ...attemptEntry, isTarget: true },
+            ],
+          },
+        },
+      }),
+    );
+    assert.match(ctxPanelHtml, /data-testid="log-context-panel"/);
+    assert.match(ctxPanelHtml, /data-testid="log-context-truncated"/);
+    assert.match(ctxPanelHtml, /512 KiB omitted/);
+    assert.match(ctxPanelHtml, /CUDA illegal memory access/);
+    assert.doesNotMatch(ctxPanelHtml, /border-l-(?:needs|wrong|good|working|primary|brand-accent)/);
+
+    // Regression: switching from an LLM request row (`inspectorTab === "prompt_response"`) to a
+    // log tab must resolve to `"context"` and trigger `loadContext`, and `LogContextPanel` must
+    // render a loading indicator (not "No surrounding lines") while `contextEntry` is undefined.
+    assert.equal(explorerMod.resolveInspectorTab(false, "prompt_response"), "context");
+    assert.equal(explorerMod.resolveInspectorTab(true, "context"), "prompt_response");
+    assert.equal(explorerMod.resolveInspectorTab(false, "fields"), "fields");
+    assert.equal(explorerMod.resolveInspectorTab(true, "json"), "json");
+    assert.equal(
+      explorerMod.shouldLoadInspectorContext({
+        inspectorOpen: true,
+        selectedEntry: attemptEntry,
+        selectedRequestId: null,
+        rawInspectorTab: "prompt_response",
+      }),
+      true,
+    );
+    assert.equal(
+      explorerMod.shouldLoadInspectorContext({
+        inspectorOpen: true,
+        selectedEntry: attemptEntry,
+        selectedRequestId: null,
+        rawInspectorTab: "fields",
+      }),
+      false,
+    );
+
+    const ctxPendingHtml = renderToStaticMarkup(
+      createElement(explorerMod.LogContextPanel, {
+        entry: attemptEntry,
+        contextEntry: undefined,
+      }),
+    );
+    assert.match(ctxPendingHtml, /Loading surrounding context \(±20\)/);
+    assert.doesNotMatch(ctxPendingHtml, /No surrounding lines available/);
+
+    const llmPendingHtml = renderToStaticMarkup(
+      createElement(explorerMod.LlmPromptResponsePanel, {
+        entry: llmEntry,
+        detailEntry: undefined,
+      }),
+    );
+    assert.match(llmPendingHtml, /Loading scrubbed LLM prompt/);
+  });
+
+  it("renders AttemptDiffPanel Diff | Logs sub-tabs, clickable steps, truncated Logs banner, and Open in Explorer deep-link (Screen 2)", () => {
+    assert.equal(
+      runViewMod.buildAttemptExplorerHash("run_triton", "189575d6aabb"),
+      "#/explorer?run=run_triton&attempt=189575d6aabb&source=attempt_log",
+    );
+    assert.equal(
+      runViewMod.buildAttemptExplorerHash("run_triton", "189575d6aabb", "goal_2"),
+      "#/explorer?run=run_triton&attempt=189575d6aabb&source=attempt_log&step=goal_2",
+    );
+
+    const run = {
+      runId: "run_triton",
+      campaignId: "cmp_1",
+      mode: "goal",
+      status: "running",
+      live: true,
+      createdAt: "2026-12-07T00:00:00.000Z",
+      attemptsCount: 2,
+      promotedCount: 0,
+      heldCount: 0,
+      invalidCount: 1,
+      openNeedsCount: 0,
+      campaignRevision: 1,
+      judgeEpoch: 1,
+      hasRepository: true,
+      config: {},
+      infraCrashStreak: 0,
+      activeCampaignRevision: 1,
+    } as unknown as ApiMod.RunDetail;
+
+    const attempt = {
+      attemptId: "189575d6aabb",
+      runId: "run_triton",
+      laneId: "lane-0",
+      commitRef: "3333cccc4444",
+      summary: "tile K=64 kernel",
+      status: "judged",
+      promoted: false,
+      verdictOutcome: "invalid",
+      stepResults: [
+        { id: "build", kind: "build", outcome: "ok", durationMs: 3200 },
+        {
+          id: "goal_2",
+          kind: "goal",
+          outcome: "fail",
+          exitCode: 134,
+          durationMs: 1400,
+          error: "RuntimeError: CUDA illegal memory access",
+        },
+      ],
+      seq: 2,
+    } as unknown as ApiMod.AttemptSummary & { seq: number };
+
+    const logsHtml = renderToStaticMarkup(
+      createElement(runViewMod.AttemptDiffPanel, {
+        attempt,
+        run,
+        compareTo: "parent",
+        onChangeCompareTo: () => {},
+        diffEntry: undefined,
+        busy: false,
+        onRejudge: () => {},
+        onInvalidate: () => {},
+        onPromote: () => {},
+        initialSubTab: "logs",
+        initialStepFilter: "goal_2",
+        initialLogsState: {
+          loading: false,
+          data: {
+            runId: "run_triton",
+            attemptId: "189575d6aabb",
+            streams: [
+              {
+                streamId: "stream_1",
+                jobId: "job_189575d6",
+                source: "attempt_log",
+                machineId: "m_gpu_1",
+                outcome: "fail",
+                lineCount: 120,
+                totalBytes: 3_000_000,
+                keptBytes: 2_097_152,
+                droppedBytes: 902_848,
+                truncated: true,
+                retainedUntilMs: 1_734_768_000_000,
+              },
+            ],
+            entries: [
+              {
+                id: "chunk:10:4",
+                atMs: 1_733_558_400_000,
+                seq: 42,
+                source: "attempt_log",
+                stream: "stderr",
+                level: "error",
+                runId: "run_triton",
+                campaignId: "cmp_1",
+                attemptId: "189575d6aabb",
+                jobId: "job_189575d6",
+                stepId: "goal_2",
+                machineId: "m_gpu_1",
+                laneId: "lane-0",
+                modelId: null,
+                providerId: null,
+                requestId: null,
+                outcome: "fail",
+                message: "RuntimeError: CUDA illegal memory access (exit 134)",
+                truncated: true,
+              },
+            ],
+            nextCursor: null,
+            retentionDays: 14,
+            maxJobLogBytes: 2_097_152,
+          },
+        },
+      }),
+    );
+
+    assert.match(logsHtml, /Attempt detail view/);
+    assert.match(logsHtml, /data-testid="btn-open-attempt-in-explorer"/);
+    assert.match(logsHtml, /Open in Explorer/);
+    assert.match(logsHtml, /data-testid="attempt-step-btn-goal_2"/);
+    assert.match(logsHtml, /data-testid="step-error-goal_2"/);
+    assert.match(logsHtml, /data-testid="attempt-logs-panel"/);
+    assert.match(logsHtml, /data-testid="attempt-logs-truncated"/);
+    assert.match(logsHtml, /Job log truncated at 2 MiB per-job cap · Retention 14d/);
+    assert.match(logsHtml, /step:goal_2/);
+    assert.match(logsHtml, /RuntimeError: CUDA illegal memory access \(exit 134\)/);
+    assert.doesNotMatch(logsHtml, /border-l-(?:needs|wrong|good|working|primary|brand-accent)/);
+  });
+});

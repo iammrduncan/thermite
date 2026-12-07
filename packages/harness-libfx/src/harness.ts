@@ -4,6 +4,7 @@ import type * as P from "@thermite/core/plugin";
 import * as Fx from "libfx";
 import { createAnthropicMessagesFetch } from "./anthropic-shim.ts";
 import * as G from "./guards.ts";
+import { createLlmCaptureFetch, type LlmExchangeCallback } from "./llm-capture.ts";
 import { createSseUsageFetch, type ScannedSseUsage } from "./sse-usage.ts";
 import * as T from "./transport-errors.ts";
 
@@ -21,7 +22,13 @@ type O1 = {
   retryRandom?: () => number;
   onRetry?: (info: T.TransportRetryInfo) => void;
 };
-type O2 = { onLiveEvent?: LiveFn; runId?: string; scratchDir?: string };
+type O2 = {
+  onLiveEvent?: LiveFn;
+  onLlmExchange?: LlmExchangeCallback;
+  runId?: string;
+  campaignId?: string;
+  scratchDir?: string;
+};
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
 type Emit = (ev: P.HarnessEvent) => void;
 type Stop = Extract<P.HarnessEvent, { type: "turn_end" }>["stopReason"];
@@ -34,6 +41,8 @@ type S2 = {
   lastTransportError: unknown;
   modelCallEntered: boolean;
   onModelStepSuccess: (() => void) | null;
+  currentPurpose: Purpose;
+  turnId: string | null;
 };
 type SessionState = S1 & S2;
 const CONTINUE_AFTER_STREAM_ERROR_PROMPT =
@@ -121,13 +130,16 @@ function createHookHandler(
   return (ev: Fx.FxHookEvent) => {
     if (ev.type === "model.start") {
       const id = ev.data.modelCallId;
-      timings.set(id, { t0: ev.timestamp, out: null, p: purposeOf(ev.data.purpose) });
+      const p = purposeOf(ev.data.purpose);
+      st.currentPurpose = p;
+      timings.set(id, { t0: ev.timestamp, out: null, p });
     } else if (ev.type === "model.output_start") {
       const t = timings.get(ev.data.modelCallId);
       if (t && t.out === null) t.out = ev.timestamp;
     } else if (ev.type === "model.end") {
       const t = timings.get(ev.data.modelCallId);
       timings.delete(ev.data.modelCallId);
+      if (timings.size === 0) st.currentPurpose = "agent";
       const [s, n] = [st.scanned, ev.data.usage];
       const tokensIn = s?.tokensIn ?? n?.inputTokens ?? 0;
       const tokensOut = s?.tokensOut ?? n?.outputTokens ?? 0;
@@ -173,7 +185,11 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     lastTransportError: null,
     modelCallEntered: false,
     onModelStepSuccess: null,
+    currentPurpose: "agent",
+    turnId: null,
   };
+  let sessionId = spec.sessionId;
+  const defaultCostUsd = spec.provider.authKind === "local_http" ? 0 : null;
   const queued: { id: string; text: string }[] = [];
   const countTokens = (n: number) => {
     if (st.counted || n <= 0) return;
@@ -193,6 +209,25 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     const ms = g?.limits.stallMs;
     const onStall = (m: number) => g?.trigger("error", `Stream stalled after ${m}ms`);
     if (ms && ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
+    if (opts.onLlmExchange) {
+      tr = createLlmCaptureFetch(tr, {
+        onExchange: opts.onLlmExchange,
+        meta: () => ({
+          runId: opts.runId ?? sessionId,
+          ...(opts.campaignId !== undefined ? { campaignId: opts.campaignId } : {}),
+          ...(spec.attemptId !== undefined ? { attemptId: spec.attemptId } : {}),
+          ...(spec.laneId !== undefined ? { laneId: spec.laneId } : {}),
+          role: spec.role,
+          sessionId,
+          ...(st.turnId !== null ? { turnId: st.turnId } : {}),
+          providerId: spec.provider.id,
+          modelId: spec.model.id,
+          apiShape: spec.provider.apiShape,
+          purpose: st.currentPurpose,
+          defaultCostUsd,
+        }),
+      });
+    }
     const onProviderWait = (w: G.ProviderWaitInfo) => st.emit?.({ type: "provider_wait", ...w });
     const onRefused = (s: number, detail?: string) => g?.markRefused(s, detail);
     const onExhausted = (s: number, n: number) =>
@@ -247,7 +282,6 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     modelId: id,
     ...(ef ? { effort: ef } : {}),
   };
-  const defaultCostUsd = spec.provider.authKind === "local_http" ? 0 : null;
   const hooks = { onEvent: createHookHandler(st, countTokens, prov, defaultCostUsd) };
   const shared = { ...s1, fetch: guardedFetch, hooks, model };
   const subCreds = async (): Promise<Creds> => {
@@ -292,6 +326,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     random: opts.retryRandom,
   };
   const engine = await Fx.createFxEngine(engineOpts);
+  sessionId = engine.sessionId;
   const liveAttr: P.HarnessLiveAttribution = {
     sessionId: engine.sessionId,
     role: spec.role,
@@ -315,6 +350,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
           const g = G.createTurnGuardController(turnOpts?.limits, turnOpts?.signal);
           const getTriggered = () => g.triggered;
           [st.guard, st.emit, st.lastTransportError, st.modelCallEntered] = [g, emit, null, false];
+          st.turnId = turnOpts?.turnId ?? null;
           const pre = queued.splice(0).map((s) => s.text);
           const initialPrompt = pre.length ? [...pre, input].join("\n\n") : input;
           const pendingRetrySteers: string[] = [];
@@ -437,6 +473,8 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
             } finally {
               st.turn = st.guard = st.emit = st.onModelStepSuccess = st.lastTransportError = null;
               st.modelCallEntered = false;
+              st.turnId = null;
+              st.currentPurpose = "agent";
               g.dispose();
               await liveTail;
               if (open) chCtrl.close();

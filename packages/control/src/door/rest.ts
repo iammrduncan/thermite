@@ -3,12 +3,20 @@ import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
+import { matchGitCredential, validateSafeRepoUrl } from "@thermite/core/git";
 import type { PluginEndpointAuth, PluginHost, PluginSql } from "@thermite/core/plugin";
-import { type Capability, evaluatePolicy } from "@thermite/core/policy";
+import {
+  type Capability,
+  checkPolicyAccess,
+  evaluatePolicy,
+  type PolicyGrant,
+} from "@thermite/core/policy";
+import { type LogEntry, parseExcludeSpec, parseLogQuery } from "@thermite/core/telemetry";
 import { z } from "zod";
 import * as A from "../auth/index.ts";
 import type { ControlBus, LiveMessage, SubscriptionHandle } from "../bus/index.ts";
 import type { RunLiveBuffer } from "../engine/live-buffer.ts";
+import { type GitAuthContext, type GitCredentialStore, testGitConnection } from "../git/index.ts";
 import type { ProviderModelCache } from "../providers/cache.ts";
 import * as Prov from "../providers/index.ts";
 import {
@@ -17,6 +25,8 @@ import {
   type ResolveProviderHost,
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
+import type { ControlRecord } from "../record/index.ts";
+import type { LlmExchangeStore, LogIngestWriter } from "../telemetry/index.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
 
@@ -247,9 +257,45 @@ export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
   },
   {
     method: "GET",
+    path: "/v1/git/credentials",
+    bucket: "owner_session_credential",
+    reason: "List non-secret Git credential metadata.",
+  },
+  {
+    method: "POST",
+    path: "/v1/git/credentials",
+    bucket: "owner_session_credential",
+    reason: "Create sealed Git credential or Ed25519 deploy key.",
+  },
+  {
+    method: "PATCH",
+    path: "/v1/git/credentials/:credentialId",
+    bucket: "owner_session_credential",
+    reason: "Update Git credential metadata or rotate sealed secret.",
+  },
+  {
+    method: "DELETE",
+    path: "/v1/git/credentials/:credentialId",
+    bucket: "owner_session_credential",
+    reason: "Delete Git credential and sealed secret.",
+  },
+  {
+    method: "POST",
+    path: "/v1/git/credentials/test",
+    bucket: "owner_session_credential",
+    reason: "Probe Git repository connectivity with host-matched credentials.",
+  },
+  {
+    method: "GET",
     path: "/v1/runs/:runId/live",
     bucket: "transport",
     reason: "Long-lived SSE stream.",
+  },
+  {
+    method: "GET",
+    path: "/v1/logs/live",
+    bucket: "transport",
+    reason: "Long-lived unified log/event/LLM SSE live tail.",
   },
   {
     method: "POST",
@@ -282,6 +328,13 @@ type O2 = {
   portalDistDir?: S;
   providerStore?: Prov.ProviderStore;
   providerModelCache?: ProviderModelCache;
+  gitCredentialStore?: GitCredentialStore;
+  allowLoopbackGit?: boolean;
+  resolveGitHost?: ResolveProviderHost;
+  record?: ControlRecord;
+  logIngestWriter?: LogIngestWriter;
+  llmExchangeStore?: LlmExchangeStore;
+  subscribeLiveDomainEvents?: (listener: (entry: LogEntry) => void) => () => void;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
@@ -441,6 +494,222 @@ async function streamRunLive(
   }
   for (const m of pending) writeLive(m);
   pending.length = 0;
+  return true;
+}
+
+type LiveLogsFilter = Readonly<{
+  include: ReadonlyMap<S, ReadonlySet<S>>;
+  exclude: ReadonlyMap<S, ReadonlySet<S>>;
+  lowerTerms: readonly S[];
+  excludedTerms: readonly S[];
+}>;
+
+const LIVE_LOG_FIELD_ALIASES: ReadonlyArray<readonly [field: S, params: readonly S[]]> = [
+  ["source", ["source", "sources"]],
+  ["stream", ["stream", "streams"]],
+  ["level", ["level", "levels"]],
+  ["runId", ["runId", "run"]],
+  ["campaignId", ["campaignId", "campaign"]],
+  ["attemptId", ["attemptId", "attempt"]],
+  ["jobId", ["jobId", "job"]],
+  ["stepId", ["stepId", "step"]],
+  ["machineId", ["machineId", "machine"]],
+  ["laneId", ["laneId", "lane"]],
+  ["modelId", ["modelId", "model"]],
+  ["providerId", ["providerId", "provider"]],
+  ["outcome", ["outcome"]],
+];
+
+function parseLogsLiveFilter(sp: URLSearchParams): LiveLogsFilter {
+  const include = new Map<S, Set<S>>();
+  const exclude = new Map<S, Set<S>>();
+  const addVal = (map: Map<S, Set<S>>, key: S, value: S) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<S>();
+      map.set(key, set);
+    }
+    set.add(trimmed);
+  };
+  for (const [field, paramNames] of LIVE_LOG_FIELD_ALIASES) {
+    for (const pName of paramNames) {
+      for (const raw of sp.getAll(pName)) {
+        for (const piece of raw.split(",")) {
+          addVal(include, field, piece);
+        }
+      }
+    }
+  }
+  for (const rawEx of sp.getAll("exclude")) {
+    const spec = parseExcludeSpec(rawEx);
+    if (spec) addVal(exclude, spec.key, spec.value);
+  }
+  const lowerTerms: S[] = [];
+  const excludedTerms: S[] = [];
+  const rawQ = sp.get("q")?.trim();
+  if (rawQ) {
+    const parsed = parseLogQuery(rawQ);
+    for (const chip of parsed.chips) {
+      addVal(chip.negated ? exclude : include, chip.key, chip.value);
+    }
+    for (const term of parsed.terms) lowerTerms.push(term.toLowerCase());
+    for (const term of parsed.excludedTerms) excludedTerms.push(term.toLowerCase());
+  }
+  return { include, exclude, lowerTerms, excludedTerms };
+}
+
+function liveEntryFieldValue(entry: LogEntry, key: S): S | null {
+  switch (key) {
+    case "source":
+      return entry.source;
+    case "stream":
+      return entry.stream;
+    case "level":
+      return entry.level;
+    case "runId":
+      return entry.runId;
+    case "campaignId":
+      return entry.campaignId;
+    case "attemptId":
+      return entry.attemptId;
+    case "jobId":
+      return entry.jobId;
+    case "stepId":
+      return entry.stepId;
+    case "machineId":
+      return entry.machineId;
+    case "laneId":
+      return entry.laneId;
+    case "modelId":
+      return entry.modelId;
+    case "providerId":
+      return entry.providerId;
+    case "outcome":
+      return entry.outcome;
+    default:
+      return null;
+  }
+}
+
+function matchesLiveLogFilter(entry: LogEntry, filter: LiveLogsFilter): boolean {
+  for (const [key, allowed] of filter.include.entries()) {
+    const val = liveEntryFieldValue(entry, key);
+    if (!val || !allowed.has(val)) return false;
+  }
+  for (const [key, denied] of filter.exclude.entries()) {
+    const val = liveEntryFieldValue(entry, key);
+    if (val && denied.has(val)) return false;
+  }
+  if (filter.lowerTerms.length > 0 || filter.excludedTerms.length > 0) {
+    const hay =
+      `${entry.message} ${entry.stepId ?? ""} ${entry.modelId ?? ""} ${entry.providerId ?? ""} ${entry.jobId ?? ""} ${entry.attemptId ?? ""}`.toLowerCase();
+    for (const t of filter.lowerTerms) {
+      if (!hay.includes(t)) return false;
+    }
+    for (const t of filter.excludedTerms) {
+      if (hay.includes(t)) return false;
+    }
+  }
+  return true;
+}
+
+function isLiveEntryAuthorized(
+  entry: LogEntry,
+  grant: PolicyGrant,
+  nowMs: number,
+  record?: ControlRecord,
+  callerKind?: Api.DoorAuth["callerKind"],
+): boolean {
+  const gRuns = grant.scope?.runIds;
+  const gCamps = grant.scope?.campaignIds;
+  if (!gRuns && !gCamps) {
+    if (entry.stream === "audit") {
+      return checkPolicyAccess(grant, "settings:read", nowMs, {
+        ...(callerKind ? { callerKind } : {}),
+      }).ok;
+    }
+    return true;
+  }
+  if (entry.source === "system_log" || !entry.runId) return false;
+  if (gRuns && !gRuns.includes(entry.runId)) return false;
+  if (gCamps) {
+    const cid = entry.campaignId ?? record?.getState().runs[entry.runId]?.campaignId ?? null;
+    if (!cid || !gCamps.includes(cid)) return false;
+  }
+  return true;
+}
+
+function sanitizeLiveFrame(entry: LogEntry): LogEntry {
+  if (entry.source !== "llm_request" || !entry.meta) return entry;
+  if (!("requestBody" in entry.meta) && !("responseBody" in entry.meta)) return entry;
+  const { requestBody: _req, responseBody: _res, ...safeMeta } = entry.meta;
+  return { ...entry, meta: safeMeta };
+}
+
+function streamLogsLive(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: Readonly<{
+    grant: PolicyGrant;
+    callerKind?: Api.DoorAuth["callerKind"];
+    now: () => number;
+    filter: LiveLogsFilter;
+    record?: ControlRecord;
+    logIngestWriter?: LogIngestWriter;
+    llmExchangeStore?: LlmExchangeStore;
+    subscribeLiveDomainEvents?: (listener: (entry: LogEntry) => void) => () => void;
+  }>,
+): true {
+  let closed = false;
+  const unsubs: Array<() => void> = [];
+  const writeSse = (chunk: S) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    res.write(chunk);
+  };
+  const onFrame = (rawEntry: LogEntry) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    if (!isLiveEntryAuthorized(rawEntry, opts.grant, opts.now(), opts.record, opts.callerKind)) {
+      return;
+    }
+    if (!matchesLiveLogFilter(rawEntry, opts.filter)) return;
+    const safe = sanitizeLiveFrame(rawEntry);
+    writeSse(`event: log\ndata: ${JSON.stringify(safe)}\n\n`);
+  };
+  const ping = setInterval(() => {
+    writeSse(": ping\n\n");
+  }, 15_000);
+  ping.unref();
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(ping);
+    for (const unsub of unsubs) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors on already-closed streams.
+      }
+    }
+    unsubs.length = 0;
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
+
+  if (opts.logIngestWriter) unsubs.push(opts.logIngestWriter.subscribe(onFrame));
+  if (opts.llmExchangeStore) unsubs.push(opts.llmExchangeStore.subscribe(onFrame));
+  if (opts.subscribeLiveDomainEvents) unsubs.push(opts.subscribeLiveDomainEvents(onFrame));
+
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  res.flushHeaders?.();
+  writeSse(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
   return true;
 }
 export const flatHeaders = (req: IncomingMessage): StrMap =>
@@ -923,11 +1192,181 @@ export function createRestHandler(opts: RestHandlerOptions) {
         await recordAudit("providers.remove", "settings:write", auth);
         return send(200, { providerId, removed: true });
       }
+      if (key === "GET /v1/git/credentials") {
+        await requireOwnerSession(req, "Owner session required.");
+        const credentials = opts.gitCredentialStore
+          ? await opts.gitCredentialStore.listSummaries()
+          : [];
+        return send(200, { credentials }, { "cache-control": "no-store" });
+      }
+      if (key === "POST /v1/git/credentials") {
+        const auth = await requireOwnerSession(req, "Owner session required.");
+        if (!opts.gitCredentialStore) {
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        }
+        const parsed = Ptl.CREATE_GIT_CREDENTIAL_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid Git credential payload.", {
+            issues: parsed.error.issues,
+          });
+        }
+        const credential = await opts.gitCredentialStore.create(parsed.data);
+        await recordAudit("git.credentials_create", "settings:write", auth);
+        return send(201, { credential }, { "cache-control": "no-store" });
+      }
+      if (key === "POST /v1/git/credentials/test") {
+        const auth = await requireOwnerSession(req, "Owner session required.");
+        const parsed = Ptl.TEST_GIT_CREDENTIAL_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid Git credential test payload.", {
+            issues: parsed.error.issues,
+          });
+        }
+        const b = parsed.data;
+        const validated = validateSafeRepoUrl(b.repoUrl);
+        if (!validated.ok) {
+          throw new ThermiteError("VALIDATION_ERROR", validated.error);
+        }
+        const credId = optStr(b.credentialId);
+        const inlineToken = optStr(b.token);
+        const inlineKey =
+          typeof b.privateKey === "string" && b.privateKey.trim() ? b.privateKey : undefined;
+        let authCtx: GitAuthContext | null = null;
+        if (inlineToken || inlineKey) {
+          if (b.kind === "ssh_key" || inlineKey) {
+            if (!inlineKey) {
+              throw new ThermiteError(
+                "VALIDATION_ERROR",
+                "privateKey is required for SSH key test.",
+              );
+            }
+            authCtx = {
+              kind: "ssh_key",
+              host: validated.parsed.host,
+              forge: b.forge ?? null,
+              privateKey: inlineKey,
+              ...(b.passphrase ? { passphrase: b.passphrase } : {}),
+              ...(b.knownHosts ? { knownHosts: b.knownHosts } : {}),
+            };
+          } else {
+            const username =
+              optStr(b.username) ??
+              (b.forge === "gitlab" || validated.parsed.host === "gitlab.com"
+                ? "oauth2"
+                : "x-access-token");
+            authCtx = {
+              kind: "https_pat",
+              host: validated.parsed.host,
+              forge: b.forge ?? null,
+              username,
+              token: inlineToken ?? "",
+            };
+          }
+        } else if (credId) {
+          if (!opts.gitCredentialStore) {
+            throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+          }
+          const summary = await opts.gitCredentialStore.getSummary(credId);
+          if (!summary) {
+            throw new ThermiteError("NOT_FOUND", `Git credential "${credId}" not found.`);
+          }
+          const matched = matchGitCredential(validated.parsed, [summary], credId);
+          if (matched.error) {
+            throw new ThermiteError("VALIDATION_ERROR", matched.error);
+          }
+          authCtx = await opts.gitCredentialStore.resolveAuthById(credId);
+        } else if (opts.gitCredentialStore) {
+          authCtx = await opts.gitCredentialStore.resolveAuth(b.repoUrl, null);
+        }
+        const out = await testGitConnection(b.repoUrl, authCtx, {
+          allowLoopback: opts.allowLoopbackGit,
+          resolveHost: opts.resolveGitHost ?? opts.resolveProviderHost,
+        });
+        await recordAudit("git.credentials_test", "settings:write", auth);
+        return send(200, out, { "cache-control": "no-store" });
+      }
+      const updGitCred =
+        method === "PATCH" ? matchPath("/v1/git/credentials/:credentialId", p) : null;
+      if (updGitCred) {
+        const auth = await requireOwnerSession(req, "Owner session required.");
+        if (!opts.gitCredentialStore) {
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        }
+        const parsed = Ptl.UPDATE_GIT_CREDENTIAL_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid Git credential update payload.", {
+            issues: parsed.error.issues,
+          });
+        }
+        const credentialId = updGitCred.credentialId ?? "";
+        const credential = await opts.gitCredentialStore.update(credentialId, parsed.data);
+        await recordAudit("git.credentials_update", "settings:write", auth);
+        return send(200, { credential }, { "cache-control": "no-store" });
+      }
+      const delGitCred =
+        method === "DELETE" ? matchPath("/v1/git/credentials/:credentialId", p) : null;
+      if (delGitCred) {
+        const auth = await requireOwnerSession(req, "Owner session required.");
+        if (!opts.gitCredentialStore) {
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        }
+        const credentialId = delGitCred.credentialId ?? "";
+        await opts.gitCredentialStore.remove(credentialId);
+        await recordAudit("git.credentials_delete", "settings:write", auth);
+        return send(200, { deleted: true, id: credentialId }, { "cache-control": "no-store" });
+      }
       const liveMatch = method === "GET" ? matchPath("/v1/runs/:runId/live", p) : null;
       if (liveMatch) {
         const runId = liveMatch.runId ?? "";
         await requirePolicy(req, "runs:read", { runId });
         return await streamRunLive(req, res, runId, opts.bus, opts.liveBuffer);
+      }
+      if (key === "GET /v1/logs/live") {
+        const auth = await A.authenticateRequest(req, sql, authOpts());
+        const access = checkPolicyAccess(auth.grant, "runs:read", auth.nowMs, {
+          ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+        });
+        if (!access.ok) throw new ThermiteError(access.code, access.reason);
+        const filter = parseLogsLiveFilter(url.searchParams);
+        const grant = access.grant;
+        if (grant.scope?.runIds || grant.scope?.campaignIds) {
+          const reqRunIds = filter.include.get("runId");
+          if (reqRunIds) {
+            for (const rid of reqRunIds) {
+              const run = opts.record?.getState().runs[rid];
+              const dec = evaluatePolicy(
+                grant,
+                {
+                  capability: "runs:read",
+                  principalId: auth.principalId,
+                  ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+                  runId: rid,
+                  ...(run ? { campaignId: run.campaignId } : {}),
+                },
+                auth.nowMs,
+              );
+              if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
+            }
+          }
+          const reqCampIds = filter.include.get("campaignId");
+          if (reqCampIds && grant.scope.campaignIds) {
+            for (const cid of reqCampIds) {
+              if (!grant.scope.campaignIds.includes(cid)) {
+                throw new ThermiteError("FORBIDDEN", "Campaign out of scope.");
+              }
+            }
+          }
+        }
+        return streamLogsLive(req, res, {
+          grant,
+          callerKind: auth.callerKind,
+          now,
+          filter,
+          record: opts.record,
+          logIngestWriter: opts.logIngestWriter,
+          llmExchangeStore: opts.llmExchangeStore,
+          subscribeLiveDomainEvents: opts.subscribeLiveDomainEvents,
+        });
       }
       if (key === "POST /v1/machines/preflight") {
         const { t } = await peekJoin(sql, await readObj(req), now());

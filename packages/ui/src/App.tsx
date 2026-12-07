@@ -111,14 +111,56 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
   );
 }
 
-type Route =
+export interface ExplorerRouteQuery {
+  readonly run?: string;
+  readonly attempt?: string;
+  readonly job?: string;
+  readonly step?: string;
+  readonly source?: string;
+  readonly stream?: string;
+  readonly level?: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly request?: string;
+  readonly q?: string;
+  readonly from?: string;
+  readonly to?: string;
+}
+
+export type Route =
   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "profile" }
   | { kind: "machine"; machineId: string }
   | { kind: "campaigns"; isNew?: boolean }
-  | { kind: "explorer"; runId?: string }
+  | { kind: "explorer"; runId?: string; query: ExplorerRouteQuery }
   | { kind: "setup"; section?: string }
-  | { kind: "run"; runId: string; configSection?: string }
+  | { kind: "run"; runId: string; configSection?: string; attemptId?: string }
   | { kind: "plugin"; pluginId: string };
+
+const EXPLORER_QUERY_KEYS = [
+  "run",
+  "attempt",
+  "job",
+  "step",
+  "source",
+  "stream",
+  "level",
+  "model",
+  "provider",
+  "request",
+  "q",
+  "from",
+  "to",
+] as const;
+
+export function parseExplorerQuery(rawQuery: string): ExplorerRouteQuery {
+  const sp = new URLSearchParams(rawQuery);
+  const out: Record<string, string> = {};
+  for (const key of EXPLORER_QUERY_KEYS) {
+    const val = sp.get(key)?.trim();
+    if (val) out[key] = val;
+  }
+  return out as ExplorerRouteQuery;
+}
 
 function safeDecode(raw: string): string {
   try {
@@ -128,7 +170,7 @@ function safeDecode(raw: string): string {
   }
 }
 
-function parseHash(raw: string): Route {
+export function parseHash(raw: string): Route {
   const stripped = raw.replace(/^#\/?/, "");
   const hashCut = stripped.split("#", 1)[0] ?? "";
   const qIdx = hashCut.indexOf("?");
@@ -136,8 +178,10 @@ function parseHash(raw: string): Route {
   const query = qIdx >= 0 ? hashCut.slice(qIdx + 1) : "";
 
   if (path === "explorer") {
-    const run = new URLSearchParams(query).get("run")?.trim();
-    return run ? { kind: "explorer", runId: run } : { kind: "explorer" };
+    const parsed = parseExplorerQuery(query);
+    return parsed.run
+      ? { kind: "explorer", runId: parsed.run, query: parsed }
+      : { kind: "explorer", query: parsed };
   }
   if (path === "campaigns/new") {
     return { kind: "campaigns", isNew: true };
@@ -156,11 +200,14 @@ function parseHash(raw: string): Route {
     return seg ? { kind: "setup", section: safeDecode(seg) } : { kind: "setup" };
   }
   if (path.startsWith("runs/") && path.length > 5) {
-    const configSection = new URLSearchParams(query).get("config")?.trim() || undefined;
+    const sp = new URLSearchParams(query);
+    const configSection = sp.get("config")?.trim() || undefined;
+    const attemptId = sp.get("attempt")?.trim() || undefined;
     return {
       kind: "run",
       runId: safeDecode(path.slice(5)),
       ...(configSection ? { configSection } : {}),
+      ...(attemptId ? { attemptId } : {}),
     };
   }
   if (path.startsWith("plugins/") && path.length > 8) {
@@ -775,7 +822,13 @@ export function App() {
       )}
       {route.kind === "knowledge" && <KnowledgeView client={client} />}
       {route.kind === "explorer" && (
-        <ExplorerView client={client} initialRunId={route.runId} onNavigate={navigate} />
+        <ExplorerView
+          client={client}
+          initialRunId={route.runId}
+          initialQuery={route.query}
+          grant={authMe?.grant ?? null}
+          onNavigate={navigate}
+        />
       )}
       {route.kind === "campaigns" && (
         <CampaignsView client={client} onNavigate={navigate} isNew={route.isNew} />
@@ -786,6 +839,7 @@ export function App() {
           client={client}
           grant={authMe?.grant ?? null}
           initialConfigSection={route.configSection}
+          initialAttemptId={route.attemptId}
           onNavigate={navigate}
           onRunsChanged={syncSidebar}
         />

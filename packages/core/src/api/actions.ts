@@ -1,9 +1,35 @@
 import { z } from "zod";
 import { CAMPAIGN_MODE_RE, type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
+import {
+  FacetBucketSchema,
+  HistogramBucketSchema,
+  LlmPayloadCaptureModeSchema,
+  LlmRequestSummarySchema,
+  LogEntrySchema,
+  LogLevelSchema,
+  LogSourceSchema,
+  LogStreamSchema,
+  LogsFilterBase,
+  ObservabilitySettingsPatchSchema,
+  ObservabilitySettingsSchema,
+} from "../telemetry/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
 export type { ThemeMeta };
+export {
+  FacetBucketSchema,
+  HistogramBucketSchema,
+  LlmPayloadCaptureModeSchema,
+  LlmRequestSummarySchema,
+  LogEntrySchema,
+  LogLevelSchema,
+  LogSourceSchema,
+  LogStreamSchema,
+  LogsFilterBase,
+  ObservabilitySettingsPatchSchema,
+  ObservabilitySettingsSchema,
+};
 
 const s = z.string();
 const id = s.min(1);
@@ -1423,7 +1449,11 @@ const kgcO = o({ grant: KbGrant });
 const kgrI = o({ granteeCollection: id, targetCollection: id });
 const kgrO = o({ granteeCollection: s, targetCollection: s, revoked: lit(true) });
 const setI = o({ section: opt });
-const upI = o({ patch: rec });
+const upI = o({
+  patch: z.looseObject({
+    observability: ObservabilitySettingsPatchSchema.optional(),
+  }),
+});
 const setO = o({ settings: rec });
 const tlI = o({ includeRevoked: ob });
 const tlO = o({ grants: arr(Grant) });
@@ -1478,6 +1508,125 @@ const EvItem = o({
   payload: rec,
 });
 const evO = o({ events: arr(EvItem) });
+const logsQueryI = LogsFilterBase.extend({
+  order: e(["desc", "asc"]).default("desc"),
+  limit: z.number().int().min(1).max(500).default(100),
+  cursor: s.max(256).optional(),
+  includeHistogram: b.default(false),
+  buckets: z.number().int().min(6).max(60).default(24),
+});
+const logsQueryO = o({
+  entries: arr(LogEntrySchema),
+  nextCursor: s.nullable(),
+  totalMatched: nnInt.optional(),
+  truncatedStreams: arr(
+    o({
+      streamId: s,
+      jobId: s.nullable(),
+      keptBytes: nnInt,
+      droppedBytes: nnInt,
+      retainedUntilMs: z.number().int(),
+    }),
+  ).optional(),
+  histogram: arr(HistogramBucketSchema).optional(),
+  retentionDays: z.number().int().positive(),
+  maxJobLogBytes: z.number().int().positive(),
+  backend: e(["pg", "external"]),
+});
+const logsFacetsI = LogsFilterBase.extend({
+  buckets: z.number().int().min(6).max(60).default(24),
+  topN: z.number().int().min(1).max(50).default(12),
+});
+const logsFacetsO = o({
+  totalMatched: nnInt,
+  facets: o({
+    source: arr(FacetBucketSchema),
+    stream: arr(FacetBucketSchema),
+    level: arr(FacetBucketSchema),
+    runId: arr(FacetBucketSchema),
+    attemptId: arr(FacetBucketSchema),
+    modelId: arr(FacetBucketSchema),
+    providerId: arr(FacetBucketSchema),
+    stepId: arr(FacetBucketSchema),
+    machineId: arr(FacetBucketSchema),
+    outcome: arr(FacetBucketSchema),
+  }),
+  histogram: arr(HistogramBucketSchema),
+});
+const logsContextI = o({
+  entryId: s.min(1).max(128),
+  before: z.number().int().min(0).max(200).default(20),
+  after: z.number().int().min(0).max(200).default(20),
+});
+const logsContextO = o({
+  targetId: s,
+  streamId: s.nullable(),
+  truncated: b,
+  droppedBytes: nnInt,
+  retainedUntilMs: z.number().int().nullable(),
+  lines: arr(LogEntrySchema.extend({ isTarget: b })),
+});
+const attLogsI = o({
+  runId: id,
+  attemptId: id,
+  jobId: id.optional(),
+  stepId: id.optional(),
+  stream: e(["stdout", "stderr"]).optional(),
+  includeAgentTrace: b.default(false),
+  tailLines: z.number().int().min(1).max(1000).optional(),
+  limit: z.number().int().min(1).max(500).default(200),
+  cursor: s.max(256).optional(),
+});
+const attLogsO = o({
+  runId: s,
+  attemptId: s,
+  streams: arr(
+    o({
+      streamId: s,
+      jobId: s.nullable(),
+      source: LogSourceSchema,
+      machineId: s.nullable(),
+      outcome: s.nullable(),
+      lineCount: nnInt,
+      totalBytes: nnInt,
+      keptBytes: nnInt,
+      droppedBytes: nnInt,
+      truncated: b,
+      retainedUntilMs: z.number().int(),
+    }),
+  ),
+  entries: arr(LogEntrySchema),
+  nextCursor: s.nullable(),
+  retentionDays: z.number().int().positive(),
+  maxJobLogBytes: z.number().int().positive(),
+});
+const llmReqListI = o({
+  runId: s.min(1).max(128).optional(),
+  campaignId: s.min(1).max(128).optional(),
+  attemptId: s.min(1).max(128).optional(),
+  laneId: s.min(1).max(128).optional(),
+  role: s.min(1).max(32).optional(),
+  providerId: s.min(1).max(128).optional(),
+  modelId: s.min(1).max(128).optional(),
+  httpStatus: z.number().int().min(100).max(599).optional(),
+  errorsOnly: b.default(false),
+  fromMs: z.number().int().nonnegative().optional(),
+  toMs: z.number().int().nonnegative().optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+  cursor: s.max(256).optional(),
+});
+const llmReqListO = o({
+  requests: arr(LlmRequestSummarySchema),
+  nextCursor: s.nullable(),
+  captureLlmPayloads: LlmPayloadCaptureModeSchema,
+  maxLlmPayloadBytes: z.number().int().positive(),
+});
+const llmReqGetI = o({ requestId: s.min(1).max(128) });
+const llmReqGetO = LlmRequestSummarySchema.extend({
+  requestBody: rec.nullable(),
+  responseBody: rec.nullable(),
+  retainedUntilMs: z.number().int(),
+});
 const adI = o({
   runId: id,
   attemptId: id,
@@ -1654,7 +1803,67 @@ export const CORE_ACTIONS = [
   ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
   ro("campaigns.dry_run", "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.", dI, dO),
   act("campaigns.create", "POST /campaigns|runs:write|Create a campaign.", cI, cO),
-  ro("events.list", "GET /events|runs:read|Query persisted control domain events.", evI, evO),
+  mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
+    "events.list",
+    "GET /events|runs:read|Query persisted control domain events.",
+    evI,
+    evO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite logs query" },
+  })(
+    "logs.query",
+    "GET /logs|runs:read|Query unified logs, agent traces, LLM requests, events, and system records.",
+    logsQueryI,
+    logsQueryO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite logs facets" },
+  })(
+    "logs.facets",
+    "GET /logs/facets|runs:read|Aggregate facet counts and histogram buckets for unified log queries.",
+    logsFacetsI,
+    logsFacetsO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite logs context" },
+  })(
+    "logs.context",
+    "GET /logs/:entryId/context|runs:read|Fetch surrounding lines before and after a log entry.",
+    logsContextI,
+    logsContextO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite llm-requests list" },
+  })(
+    "llm_requests.list",
+    "GET /llm-requests|runs:read|List captured LLM request/response exchanges (metadata only).",
+    llmReqListI,
+    llmReqListO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite llm-requests get" },
+  })(
+    "llm_requests.get",
+    "GET /llm-requests/:requestId|runs:read|Fetch a captured LLM request/response exchange with scrubbed payloads.",
+    llmReqGetI,
+    llmReqGetO,
+  ),
   ro("runs.list", "GET /runs|runs:read|List campaign runs.", rlI, o({ runs: arr(Run) })),
   ro("runs.get", "GET /runs/:runId|runs:read|Get run details and config.", o({ runId: id }), rO),
   act("runs.start", `POST ${CP}/runs|runs:write|Start a campaign run.`, stI, stO),
@@ -1704,6 +1913,17 @@ export const CORE_ACTIONS = [
     `GET ${AP}/diff|runs:read|Inspect unified git diff for an attempt.`,
     adI,
     adO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite attempts logs" },
+  })(
+    "attempts.logs",
+    `GET ${AP}/logs|runs:read|Inspect durable stdout, stderr, and optional agent trace logs for an attempt.`,
+    attLogsI,
+    attLogsO,
   ),
   act("attempts.rejudge", `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`, aW, rjO),
   ds(

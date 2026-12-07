@@ -50,6 +50,7 @@ export * as grokSignIn from "libfx/grok";
 export * from "./anthropic-shim.ts";
 export * from "./guards.ts";
 export * from "./harness.ts";
+export * from "./llm-capture.ts";
 export * from "./pg-persistence.ts";
 export * from "./sse-usage.ts";
 export * from "./transport-errors.ts";

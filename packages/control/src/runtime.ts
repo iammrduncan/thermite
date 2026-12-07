@@ -50,6 +50,7 @@ import {
   sanitizeJobExcerpt,
 } from "@thermite/core/machine";
 import {
+  type AttributedHarnessEvent,
   createPluginHost,
   type HarnessPlugin,
   type MachineArtifactOpRequest,
@@ -62,6 +63,12 @@ import {
   type WallSelfTestReport,
 } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import {
+  DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
+  type LogLevel,
+  type ObservabilitySettings,
+  resolveObservabilitySettings,
+} from "@thermite/core/telemetry";
 import { createLibfxHarnessPlugin, createPgHarnessPersistence } from "@thermite/harness-libfx";
 import { createJoinToken } from "./auth/index.ts";
 import {
@@ -126,6 +133,7 @@ import {
   sleepWithAbort,
   type TransientRetryConfig,
 } from "./engine/index.ts";
+import { createGitCredentialStore } from "./git/index.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import {
   abortSlotTurns,
@@ -142,7 +150,11 @@ import {
   createTaskScope,
   type TaskScope,
 } from "./lib/task-scope.ts";
-import { createGitSyncPlugin, type GitSyncProvidedApi } from "./plugins/git-sync/index.ts";
+import {
+  createGitSyncPlugin,
+  type GitSyncProvidedApi,
+  type LiveGitSettings,
+} from "./plugins/git-sync/index.ts";
 import {
   derivePluginSlugFromSource,
   hasLocalPluginManifest,
@@ -188,6 +200,14 @@ import {
 import { createSecretsStore } from "./secrets.ts";
 import { type ControlServer, createControlServer } from "./server.ts";
 import {
+  createLlmExchangeStore,
+  createLogIngestWriter,
+  createTelemetryQueryStore,
+  type LlmExchangeStore,
+  type LogIngestWriter,
+  startTelemetryGcTask,
+} from "./telemetry/index.ts";
+import {
   createWallMicrosandboxPlugin,
   createWallOsPlugin,
   createWallToolsPlugin,
@@ -223,6 +243,7 @@ export type ControlRuntimeOptions = Readonly<{
   wall?: WallPlugin;
   fetch?: typeof fetch;
   resolveHost?: (host: string) => Promise<readonly string[]>;
+  allowLoopbackGit?: boolean;
   judgeOptions?: StatisticalJudgeOptions;
   connectRetries?: number;
   retryDelayMs?: number;
@@ -289,13 +310,19 @@ type PendingJob = {
   reject: (err: Error) => void;
   cleanup: () => void;
 };
-type CachedRepo = { repoId: string; bareRepoPath: string; remoteUrl: string | null };
+type CachedRepo = {
+  repoId: string;
+  bareRepoPath: string;
+  remoteUrl: string | null;
+  gitCredentialId?: string | null;
+};
 type CampaignRow = {
   campaign_id: string;
   name: string;
   mode: string;
   yaml: string;
   repo_url: string | null;
+  git_credential_id?: string | null;
 };
 
 const CONTROL_ACTOR: ActorRef = {
@@ -1199,6 +1226,8 @@ export async function bootControlRuntime(
   let server: ControlServer | null = null;
   let rootScopeRef: TaskScope | null = null;
   let realPluginHost: PluginHost | null = null;
+  let logIngestRef: LogIngestWriter | null = null;
+  let llmStoreRef: LlmExchangeStore | null = null;
   const loadedPluginOrder: string[] = [];
   const unloadAllPlugins = async () => {
     const host = realPluginHost;
@@ -1234,10 +1263,29 @@ export async function bootControlRuntime(
       0o644,
     );
 
-    // 5. Initialize secrets, provider store & live model TTL cache
+    // 5. Initialize secrets, provider store, Git credential store & live model TTL cache
     const secrets = await createSecretsStore(sql, secretKeyPath);
     const providerStore = createProviderStore(sql, secrets);
+    const gitCredentialStore = createGitCredentialStore(sql, secrets);
     const providerModelCache = createProviderModelCache(opts.fetch && { fetch: opts.fetch });
+    let observabilitySettings: ObservabilitySettings = resolveObservabilitySettings();
+    {
+      const [obsRow] = await sql<{ value: unknown }>`
+        SELECT value FROM thermite_settings WHERE section = 'observability'
+      `.catch(() => []);
+      if (obsRow) {
+        let parsed: unknown = obsRow.value;
+        if (typeof parsed === "string") {
+          try {
+            parsed = JSON.parse(parsed);
+          } catch {
+            parsed = undefined;
+          }
+        }
+        observabilitySettings = resolveObservabilitySettings(parsed);
+      }
+    }
+    const getObservabilitySettings = (): ObservabilitySettings => observabilitySettings;
 
     // 6. Connect NATS (bounded startup retry), reload synced users.conf, & provision JetStream streams
     let rawBus: ControlBus;
@@ -1284,6 +1332,25 @@ export async function bootControlRuntime(
     const clock = opts.clock ?? createSystemClock();
     const rootScope = createTaskScope({ label: "control-runtime", clock });
     rootScopeRef = rootScope;
+    const logIngestWriter = createLogIngestWriter({
+      sql,
+      getSettings: getObservabilitySettings,
+      now: () => clock.now(),
+      onDegraded: (msg) => log(msg),
+    });
+    logIngestRef = logIngestWriter;
+    const llmExchangeStore = createLlmExchangeStore({
+      sql,
+      getSettings: getObservabilitySettings,
+      now: () => clock.now(),
+      onDegraded: (msg) => log(msg),
+    });
+    llmStoreRef = llmExchangeStore;
+    const telemetryStore = createTelemetryQueryStore({
+      sql,
+      getSettings: getObservabilitySettings,
+      now: () => clock.now(),
+    });
     const coordinatorOwnedJobs = new Set<string>();
     const runScoreMetric = new Map<string, string>();
     const campaignScoreMetric = new Map<string, string>();
@@ -1316,7 +1383,13 @@ export async function bootControlRuntime(
     const bootOrphanCancelIds = new Set<string>();
     const cancelledJobMirror = new Map<string, number>();
     const hbWaiters = new Set<() => void>();
-    const worktrees = createWorktreeManager({ mirrorsDir: reposDir, worktreesDir });
+    const worktrees = createWorktreeManager({
+      mirrorsDir: reposDir,
+      worktreesDir,
+      resolveAuth: (repoUrl, explicitCredId) =>
+        gitCredentialStore.resolveAuth(repoUrl, explicitCredId),
+      ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
+    });
     let closed = false;
     let doorRef: DoorExecutor | null = null;
     let recordRef: ControlRecord | null = null;
@@ -2028,8 +2101,17 @@ export async function bootControlRuntime(
         const repoId = pinnedRepoId
           ? sanitizeId(pinnedRepoId, cid)
           : sanitizeId(m.name || cid, cid);
-        const mirrored = await worktrees.ensureBareMirror(repoId, remoteUrl);
-        const entry: CachedRepo = { repoId, bareRepoPath: mirrored.mirrorDir, remoteUrl };
+        const gitCredentialId = c?.git_credential_id ?? null;
+        const mirrored = await worktrees.ensureBareMirror(repoId, remoteUrl, {
+          gitCredentialId,
+          ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
+        });
+        const entry: CachedRepo = {
+          repoId,
+          bareRepoPath: mirrored.mirrorDir,
+          remoteUrl,
+          gitCredentialId,
+        };
         if (c) campaignRepos.set(c.campaign_id, entry);
         return entry;
       }
@@ -2091,6 +2173,135 @@ export async function bootControlRuntime(
       });
       return text || undefined;
     };
+    type HarnessDeltaBuf = {
+      kind: "text_delta" | "reasoning_delta";
+      text: string;
+      atMs: number;
+      runId: string;
+      campaignId: string | null;
+      attemptId: string | null;
+      laneId: string | null;
+      role: string;
+    };
+    const harnessDeltaBuffers = new Map<string, HarnessDeltaBuf>();
+    const pushHarnessTrace = (
+      sessionId: string,
+      info: {
+        runId: string;
+        campaignId: string | null;
+        attemptId: string | null;
+        laneId: string | null;
+        role: string;
+      },
+      text: string,
+      level: LogLevel,
+      atMs: number,
+    ) => {
+      if (!text) return;
+      logIngestWriter.push({
+        streamId: `session:${sessionId}`,
+        source: "agent_trace",
+        stream: "trace",
+        level,
+        runId: info.runId,
+        campaignId: info.campaignId,
+        attemptId: info.attemptId,
+        laneId: info.laneId,
+        text,
+        atMs,
+        maxBytes: DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
+        meta: { role: info.role, sessionId },
+      });
+    };
+    const flushHarnessDelta = (sessionId: string) => {
+      const buf = harnessDeltaBuffers.get(sessionId);
+      if (!buf) return;
+      harnessDeltaBuffers.delete(sessionId);
+      if (!buf.text) return;
+      const label = buf.kind === "reasoning_delta" ? "reasoning" : "text";
+      pushHarnessTrace(sessionId, buf, `[${buf.role}:${label}] ${buf.text}`, "info", buf.atMs);
+    };
+    const recordHarnessTraceEvent = (runId: string, ev: AttributedHarnessEvent) => {
+      const sessionId = ev.sessionId || `run-${runId}`;
+      const campaignId = recordRef?.getState().runs[runId]?.campaignId ?? null;
+      const info = {
+        runId,
+        campaignId,
+        attemptId: ev.attemptId ?? null,
+        laneId: ev.laneId ?? null,
+        role: ev.role,
+      };
+      const atMs = clock.now();
+      if (ev.type === "text_delta" || ev.type === "reasoning_delta") {
+        const cur = harnessDeltaBuffers.get(sessionId);
+        if (cur && cur.kind !== ev.type) {
+          flushHarnessDelta(sessionId);
+        }
+        const next = harnessDeltaBuffers.get(sessionId);
+        if (!next) {
+          harnessDeltaBuffers.set(sessionId, {
+            kind: ev.type,
+            text: ev.delta,
+            atMs,
+            ...info,
+          });
+        } else {
+          next.text += ev.delta;
+        }
+        if ((harnessDeltaBuffers.get(sessionId)?.text.length ?? 0) >= 4_096) {
+          flushHarnessDelta(sessionId);
+        }
+        return;
+      }
+      flushHarnessDelta(sessionId);
+      if (ev.type === "tool_start") {
+        const preview = ev.inputPreview ? ` ${ev.inputPreview}` : "";
+        pushHarnessTrace(
+          sessionId,
+          info,
+          `[${ev.role}] tool_start ${ev.name}${preview}`,
+          "info",
+          atMs,
+        );
+      } else if (ev.type === "tool_end") {
+        const errTag = ev.isError ? " (error)" : "";
+        const preview = ev.outputPreview ? ` ${ev.outputPreview}` : "";
+        pushHarnessTrace(
+          sessionId,
+          info,
+          `[${ev.role}] tool_end ${ev.name}${errTag}${preview}`,
+          ev.isError ? "error" : "info",
+          atMs,
+        );
+      } else if (ev.type === "compacted") {
+        const tok =
+          ev.tokensBefore !== undefined ? ` ${ev.tokensBefore}->${ev.tokensAfter ?? "?"} tok` : "";
+        const sum = ev.summary ? `: ${ev.summary}` : "";
+        pushHarnessTrace(sessionId, info, `[${ev.role}] compacted${tok}${sum}`, "info", atMs);
+      } else if (ev.type === "provider_wait") {
+        const until = ev.untilIso ? ` (until ${ev.untilIso})` : "";
+        pushHarnessTrace(
+          sessionId,
+          info,
+          `[${ev.role}] provider_wait ${ev.reason}${until}`.trim(),
+          "warn",
+          atMs,
+        );
+      } else if (ev.type === "turn_end") {
+        const errPart = ev.error ? ` error=${ev.error}` : "";
+        pushHarnessTrace(
+          sessionId,
+          info,
+          `[${ev.role}] turn_end stop=${ev.stopReason}${errPart}`,
+          ev.stopReason === "error" ? "error" : "info",
+          atMs,
+        );
+        void logIngestWriter
+          .markStreamOutcome(`session:${sessionId}`, ev.stopReason, atMs)
+          .catch(() => {});
+      }
+    };
+
     const makeHarness = (runId: string, forwardLiveEvents = true): HarnessPlugin => {
       if (opts.harness) {
         if (!forwardLiveEvents) return opts.harness;
@@ -2113,7 +2324,9 @@ export async function bootControlRuntime(
                 const inner = sess.runTurn(input, turnOpts);
                 return (async function* () {
                   for await (const ev of inner) {
-                    await emitRawLive(liveSubject, { ...ev, ...attr }).catch(() => {});
+                    const attributed = { ...ev, ...attr } as AttributedHarnessEvent;
+                    recordHarnessTraceEvent(runId, attributed);
+                    await emitRawLive(liveSubject, attributed).catch(() => {});
                     yield ev;
                   }
                 })();
@@ -2125,13 +2338,21 @@ export async function bootControlRuntime(
           },
         };
       }
+      const campaignId = recordRef?.getState().runs[runId]?.campaignId;
       const base = createLibfxHarnessPlugin({
         runId,
+        ...(campaignId ? { campaignId } : {}),
         scratchDir: join(scratchDir, sanitizeId(runId, "run")),
         fetch: opts.fetch,
+        onLlmExchange: (exchange) => {
+          llmExchangeStore.record(exchange);
+        },
         ...(forwardLiveEvents
           ? {
-              onLiveEvent: (subj, ev) => emitRawLive(subj, ev).catch(() => {}),
+              onLiveEvent: (subj, ev) => {
+                recordHarnessTraceEvent(runId, ev);
+                return emitRawLive(subj, ev).catch(() => {});
+              },
             }
           : {}),
       });
@@ -2174,15 +2395,29 @@ export async function bootControlRuntime(
           scratchRoot: scratchDir,
           getCampaignYaml: async (campaignId) => {
             const runSnap = rec.getState().runs[runId]?.campaignYaml;
-            const [row] = await sql<{ yaml: string; repo_url: string | null }>`
-              SELECT yaml, repo_url FROM thermite_campaigns WHERE campaign_id = ${campaignId}
+            const [row] = await sql<{
+              yaml: string;
+              repo_url: string | null;
+              git_credential_id: string | null;
+            }>`
+              SELECT yaml, repo_url, git_credential_id FROM thermite_campaigns WHERE campaign_id = ${campaignId}
             `;
             if (runSnap !== undefined) {
-              return { yaml: runSnap, repoUrl: row?.repo_url ?? null };
+              return {
+                yaml: runSnap,
+                repoUrl: row?.repo_url ?? null,
+                gitCredentialId: row?.git_credential_id ?? null,
+              };
             }
-            return row ? { yaml: String(row.yaml ?? ""), repoUrl: row.repo_url } : null;
+            return row
+              ? {
+                  yaml: String(row.yaml ?? ""),
+                  repoUrl: row.repo_url,
+                  gitCredentialId: row.git_credential_id ?? null,
+                }
+              : null;
           },
-          resolveRepoSource: async (campaignId, manifest, repoUrl) => {
+          resolveRepoSource: async (campaignId, manifest, repoUrl, gitCredentialId) => {
             const cached = await resolveRepo(
               {
                 campaign_id: campaignId,
@@ -2190,13 +2425,18 @@ export async function bootControlRuntime(
                 mode: manifest.mode,
                 yaml: "",
                 repo_url: repoUrl ?? null,
+                git_credential_id: gitCredentialId ?? null,
               },
               manifest,
             );
-            return cached ? { repoId: cached.repoId } : null;
+            return cached
+              ? { repoId: cached.repoId, gitCredentialId: cached.gitCredentialId ?? null }
+              : null;
           },
           publishLive,
           logBuffer: bootstrapLogBuffer,
+          logIngestWriter,
+          now: () => clock.now(),
           kbToolsForRole,
           kbBriefForRole,
         },
@@ -2269,7 +2509,7 @@ export async function bootControlRuntime(
       if (initialRun?.status !== "running") return;
 
       const [campaign] = await sql<CampaignRow>`
-        SELECT campaign_id, name, mode, yaml, repo_url
+        SELECT campaign_id, name, mode, yaml, repo_url, git_credential_id
         FROM thermite_campaigns WHERE campaign_id = ${initialRun.campaignId}
       `;
       if (!campaign && initialRun.campaignYaml === undefined) {
@@ -4813,7 +5053,7 @@ export async function bootControlRuntime(
           return;
         }
         const [campaign] = await sql<CampaignRow>`
-          SELECT campaign_id, name, mode, yaml, repo_url
+          SELECT campaign_id, name, mode, yaml, repo_url, git_credential_id
           FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
         `;
         const effectiveYaml =
@@ -5263,6 +5503,16 @@ export async function bootControlRuntime(
       secrets,
       providerStore,
       providerModelCache,
+      gitCredentialStore,
+      allowLoopbackGit: opts.allowLoopbackGit,
+      resolveGitHost: opts.resolveHost,
+      logIngestWriter,
+      llmExchangeStore,
+      telemetryStore,
+      getObservabilitySettings,
+      onObservabilitySettingsUpdated: (next) => {
+        observabilitySettings = next;
+      },
       pluginHost: pluginHostProxy,
       host,
       port,
@@ -5462,6 +5712,39 @@ export async function bootControlRuntime(
       }
       return null;
     };
+    const getLiveGitSettings = async (): Promise<LiveGitSettings | null> => {
+      const [row] = await sql<{ value: unknown }>`
+        SELECT value FROM thermite_settings WHERE section = 'git'
+      `.catch(() => []);
+      if (!row) return null;
+      let parsed: unknown = row.value;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          return null;
+        }
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed as Record<string, unknown>;
+      const rawMode = typeof rec.mode === "string" ? rec.mode.trim() : undefined;
+      const mode =
+        rawMode === "push" || rawMode === "pr" || rawMode === "tag" || rawMode === "none"
+          ? rawMode
+          : undefined;
+      const remote =
+        typeof rec.remote === "string" && rec.remote.trim() ? rec.remote.trim() : undefined;
+      return {
+        ...(mode !== undefined ? { mode } : {}),
+        ...(remote !== undefined ? { remote } : {}),
+      };
+    };
+    const getRunGitCredentialId = async (run: RunState): Promise<string | null> => {
+      const [row] = await sql<{ git_credential_id: string | null }>`
+        SELECT git_credential_id FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
+      `.catch(() => []);
+      return row?.git_credential_id ?? campaignRepos.get(run.campaignId)?.gitCredentialId ?? null;
+    };
     await pluginHost.load({
       ...createGitSyncPlugin({
         getRun: (id) => server?.record.getState().runs[id],
@@ -5476,6 +5759,12 @@ export async function bootControlRuntime(
         },
         getBareRepoPath: resolveBareRepoPath,
         getRemoteUrl: resolveRunRemoteUrl,
+        getGitCredentialId: getRunGitCredentialId,
+        resolveAuth: (repoUrl, explicitCredId) =>
+          gitCredentialStore.resolveAuth(repoUrl, explicitCredId),
+        getGitSettings: getLiveGitSettings,
+        ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
+        ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
         dispatchEvent: (ev) => {
           if (!server) throw new ThermiteError("INTERNAL", "Control server closed.");
           return server.record.dispatch(ev);
@@ -5605,7 +5894,7 @@ export async function bootControlRuntime(
     await revokeBootFinishedJobPrepTokens(server.record.getState(), pluginHost, clock.now());
 
     const existing = await sql<CampaignRow>`
-      SELECT campaign_id, name, mode, yaml, repo_url FROM thermite_campaigns
+      SELECT campaign_id, name, mode, yaml, repo_url, git_credential_id FROM thermite_campaigns
     `;
     for (const c of existing) {
       const p = parseCampaignYaml(String(c.yaml ?? ""));
@@ -5615,10 +5904,21 @@ export async function bootControlRuntime(
       const remoteUrl = c.repo_url?.trim() || p.manifest?.repo?.trim() || null;
       const slug = sanitizeId(p.manifest?.name || c.name || c.campaign_id, c.campaign_id);
       const bareRepoPath = join(reposDir, `${slug}.git`);
+      const gitCredentialId = c.git_credential_id ?? null;
       if (remoteUrl) {
-        campaignRepos.set(c.campaign_id, { repoId: slug, bareRepoPath, remoteUrl });
+        campaignRepos.set(c.campaign_id, {
+          repoId: slug,
+          bareRepoPath,
+          remoteUrl,
+          gitCredentialId,
+        });
       } else if (slug && existsSync(join(bareRepoPath, "HEAD"))) {
-        campaignRepos.set(c.campaign_id, { repoId: slug, bareRepoPath, remoteUrl: null });
+        campaignRepos.set(c.campaign_id, {
+          repoId: slug,
+          bareRepoPath,
+          remoteUrl: null,
+          gitCredentialId,
+        });
       }
     }
 
@@ -5641,6 +5941,22 @@ export async function bootControlRuntime(
         },
       },
     );
+    startTelemetryGcTask({
+      scope: rootScope,
+      sql,
+      getSettings: getObservabilitySettings,
+      getActiveRunningRunIds: () => {
+        const cur = server?.record.getState();
+        if (!cur) return [];
+        return Object.values(cur.runs)
+          .filter((r) => r.status === "running" || r.status === "bootstrapping")
+          .map((r) => r.runId);
+      },
+      now: () => clock.now(),
+      onError: (err) => {
+        if (!closed) log(`telemetry-gc error: ${errMsg(err)}`);
+      },
+    });
 
     if (opts.autoResumeRuns !== false) {
       for (const r of Object.values(server.record.getState().runs)) {
@@ -5693,8 +6009,11 @@ export async function bootControlRuntime(
           await effectRouter.drain();
           await Promise.allSettled([...pendingResumes]);
           pendingResumes.clear();
+          for (const sid of [...harnessDeltaBuffers.keys()]) flushHarnessDelta(sid);
           await unloadAllPlugins();
           await server?.close();
+          await logIngestWriter.close().catch(() => {});
+          await llmExchangeStore.close().catch(() => {});
           if (ownedBus) await ownedBus.close().catch(() => {});
           if (ownedSql) await ownedSql.end().catch(() => {});
         })();
@@ -5720,6 +6039,8 @@ export async function bootControlRuntime(
     await rootScopeRef?.close("boot_error").catch(() => {});
     await unloadAllPlugins().catch(() => {});
     if (server) await server.close().catch(() => {});
+    if (logIngestRef) await logIngestRef.close().catch(() => {});
+    if (llmStoreRef) await llmStoreRef.close().catch(() => {});
     if (ownedBus) await ownedBus.close().catch(() => {});
     if (ownedSql) await ownedSql.end().catch(() => {});
     throw err;

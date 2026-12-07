@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { ThermiteError } from "@thermite/core/errors";
+import { type GitAuthContext, runGitWithAuth, scrubGitOutput } from "../../git/exec.ts";
+import type { ResolveProviderHost } from "../../providers/ssrf.ts";
 
 type R<T> = Readonly<T>;
 const execFileP = promisify(execFile);
@@ -11,8 +13,6 @@ const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand
 const GIT_SAFE_ARGS = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reject ASCII control bytes in git refs
 const BAD_REF_RE = /[\x00-\x1f\x7f\s+~^:?*[\\]|@{|\.\.|\/\//;
-const AUTH_HDR_RE = /AUTHORIZATION:\s*\S+\s+\S+/gi;
-const URL_CRED_RE = /:\/\/[^/@\s]+@/g;
 const valE = (m: string) => new ThermiteError("VALIDATION_ERROR", m);
 const forbE = (m: string) => new ThermiteError("FORBIDDEN", m);
 const isEnoent = (e: unknown) => e instanceof Error && "code" in e && e.code === "ENOENT";
@@ -24,6 +24,10 @@ export type GitExecOptions = R<{
   cwd?: string;
   env?: R<Record<string, string>>;
   redact?: readonly string[];
+  auth?: GitAuthContext | null;
+  remoteUrl?: string;
+  allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
 }>;
 export type CreateIncrementalBundleOptions = R<B1 & { outputPath: string }>;
 export type IncrementalBundleResult = R<R1>;
@@ -31,14 +35,7 @@ export type ApplyIncrementalPullOptions = R<A1>;
 export type ApplyIncrementalPullResult = R<{ commit: string; branch: string }>;
 
 export function scrubStrings(text: string, secrets?: readonly string[]): string {
-  let out = text.replace(AUTH_HDR_RE, "AUTHORIZATION: [redacted]").replace(URL_CRED_RE, "://***@");
-  for (const s of secrets ?? []) {
-    if (!s) continue;
-    out = out.replaceAll(s, "[redacted]");
-    const enc = encodeURIComponent(s);
-    if (enc !== s) out = out.replaceAll(enc, "[redacted]");
-  }
-  return out;
+  return scrubGitOutput(text, secrets);
 }
 
 export function assertSafeRefName(raw: string, label = "ref"): string {
@@ -99,6 +96,18 @@ export async function confineOutputPath(rootDir: string, outputPath: string): Pr
 }
 
 export async function execGit(args: readonly string[], opts?: GitExecOptions): Promise<string> {
+  if (opts?.auth) {
+    const res = await runGitWithAuth(args, {
+      cwd: opts.cwd,
+      remoteUrl: opts.remoteUrl,
+      auth: opts.auth,
+      env: opts.env,
+      redact: opts.redact,
+      allowLoopback: opts.allowLoopback,
+      resolveHost: opts.resolveHost,
+    });
+    return res.stdout;
+  }
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...opts?.env };
   const o = { cwd: opts?.cwd, env, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 };
   try {

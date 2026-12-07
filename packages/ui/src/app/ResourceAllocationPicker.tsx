@@ -611,7 +611,7 @@ function NumericField({
         }
         setDraft(null);
       }}
-      className="h-7 w-20 bg-background px-2 text-right font-mono text-xs tabular-nums"
+      className="h-8 w-20 bg-background px-2 text-right font-mono text-base tabular-nums sm:h-7 sm:text-xs md:text-xs"
     />
   );
 }
@@ -1035,7 +1035,7 @@ function MachineAllocationCard({
                     aria-label={`GPU count on ${machine?.name ?? slice.machineId}`}
                     value={String(currentGpuCount)}
                     onChange={(e) => setGpuCount(Number(e.target.value))}
-                    className="w-full [&_select]:bg-background"
+                    className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
                   >
                     {gpuCounts.map((count) => (
                       <P.NativeSelectOption key={`gpu-opt-${count}`} value={String(count)}>
@@ -1611,7 +1611,7 @@ export function ResourceAllocationPicker({
             disabled={disabled}
             value={pinnedMachineId ?? ""}
             onChange={(e) => onMachineChange(e.target.value)}
-            className="w-full [&_select]:bg-background"
+            className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
           >
             <P.NativeSelectOption value="">Any matching machine (automatic)</P.NativeSelectOption>
             {onlineMachines.map((m) => {
@@ -1761,7 +1761,7 @@ export function ResourceAllocationPicker({
                   disabled={controlsDisabled}
                   value={String(currentGpuCount)}
                   onChange={(e) => setGpuCount(Number(e.target.value))}
-                  className="w-full [&_select]:bg-background"
+                  className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
                 >
                   {gpuCounts.map((count) => (
                     <P.NativeSelectOption key={`gpu-opt-${count}`} value={String(count)}>

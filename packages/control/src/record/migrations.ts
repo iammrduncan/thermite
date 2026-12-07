@@ -31,6 +31,10 @@ export const CONTROL_TABLES = [
   "kb_links",
   "kb_grants",
   "kb_run_scopes",
+  "thermite_git_credentials",
+  "thermite_log_streams",
+  "thermite_log_chunks",
+  "thermite_llm_requests",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -101,6 +105,34 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS display_name TEXT",
     "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS avatar_url TEXT",
     "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+  ]),
+  mig("011_git_credentials", "thermite_git_credentials", [
+    "CREATE TABLE IF NOT EXISTS thermite_git_credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, forge TEXT, host TEXT NOT NULL, path_prefix TEXT, username TEXT, ssh_public_key TEXT, fingerprint TEXT, known_hosts TEXT, api_base TEXT, is_default BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE INDEX IF NOT EXISTS idx_git_credentials_host ON thermite_git_credentials (host, kind)",
+    "ALTER TABLE thermite_campaigns ADD COLUMN IF NOT EXISTS git_credential_id TEXT REFERENCES thermite_git_credentials(id) ON DELETE SET NULL",
+  ]),
+  mig("012_telemetry_logs", "thermite_log_streams", [
+    "CREATE TABLE IF NOT EXISTS thermite_log_streams (id TEXT PRIMARY KEY, source TEXT NOT NULL, run_id TEXT, campaign_id TEXT, attempt_id TEXT, job_id TEXT, machine_id TEXT, lane_id TEXT, outcome TEXT, line_count INT NOT NULL DEFAULT 0, total_bytes BIGINT NOT NULL DEFAULT 0, kept_bytes BIGINT NOT NULL DEFAULT 0, dropped_bytes BIGINT NOT NULL DEFAULT 0, truncated BOOLEAN NOT NULL DEFAULT FALSE, started_at_ms BIGINT NOT NULL, ended_at_ms BIGINT NOT NULL, retained_until_ms BIGINT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_log_streams_run_attempt ON thermite_log_streams (run_id, attempt_id, started_at_ms DESC) WHERE attempt_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_streams_job ON thermite_log_streams (job_id) WHERE job_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_streams_retention ON thermite_log_streams (retained_until_ms ASC)",
+    "CREATE TABLE IF NOT EXISTS thermite_log_chunks (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, stream_id TEXT NOT NULL REFERENCES thermite_log_streams(id) ON DELETE CASCADE, source TEXT NOT NULL, stream TEXT NOT NULL, level TEXT NOT NULL DEFAULT 'info', run_id TEXT, campaign_id TEXT, attempt_id TEXT, job_id TEXT, step_id TEXT, machine_id TEXT, lane_id TEXT, seq_start BIGINT NOT NULL, seq_end BIGINT NOT NULL, line_count INT NOT NULL, byte_count INT NOT NULL, start_ms BIGINT NOT NULL, end_ms BIGINT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', body)) STORED, meta JSONB NOT NULL DEFAULT '{}'::jsonb)",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_run_attempt_ms ON thermite_log_chunks (run_id, attempt_id, start_ms DESC, id DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_campaign_ms ON thermite_log_chunks (campaign_id, start_ms DESC, id DESC) WHERE campaign_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_stream_seq ON thermite_log_chunks (stream_id, seq_start ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_job_seq ON thermite_log_chunks (job_id, seq_start ASC) WHERE job_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_source_ms ON thermite_log_chunks (source, start_ms DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_start_ms ON thermite_log_chunks (start_ms DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_log_chunks_tsv ON thermite_log_chunks USING gin (tsv)",
+    "CREATE TABLE IF NOT EXISTS thermite_llm_requests (request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, campaign_id TEXT, attempt_id TEXT, lane_id TEXT, role TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, api_shape TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT 'agent', retry_attempt INT NOT NULL DEFAULT 0, http_status INT, started_at_ms BIGINT NOT NULL, ttft_ms INT, duration_ms INT NOT NULL, tokens_in INT NOT NULL DEFAULT 0, tokens_out INT NOT NULL DEFAULT 0, total_tokens INT GENERATED ALWAYS AS (tokens_in + tokens_out) STORED, cache_read_tokens INT NOT NULL DEFAULT 0, cache_write_tokens INT NOT NULL DEFAULT 0, reasoning_tokens INT NOT NULL DEFAULT 0, cost_usd DOUBLE PRECISION, stop_reason TEXT, error_message TEXT, payload_mode TEXT NOT NULL DEFAULT 'truncated', request_bytes INT NOT NULL DEFAULT 0, response_bytes INT NOT NULL DEFAULT 0, request_truncated BOOLEAN NOT NULL DEFAULT FALSE, response_truncated BOOLEAN NOT NULL DEFAULT FALSE, request_body JSONB, response_body JSONB, retained_until_ms BIGINT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_run_ms ON thermite_llm_requests (run_id, started_at_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_campaign_ms ON thermite_llm_requests (campaign_id, started_at_ms DESC) WHERE campaign_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_attempt_ms ON thermite_llm_requests (attempt_id, started_at_ms DESC) WHERE attempt_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_model_ms ON thermite_llm_requests (model_id, started_at_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_started_ms ON thermite_llm_requests (started_at_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_requests_retention ON thermite_llm_requests (retained_until_ms ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_events_at ON thermite_events (at DESC, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_thermite_audit_at ON thermite_audit (at DESC, id DESC)",
   ]),
 ];
 

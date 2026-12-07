@@ -9,7 +9,15 @@ import {
   SearchIcon,
   SparklesIcon,
 } from "lucide-react";
-import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type MouseEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as Api from "./api.ts";
 import {
   CommandsAndScoreFields,
@@ -44,6 +52,302 @@ import {
 } from "./ResourceAllocationPicker.tsx";
 import { consumeCloneCampaignDraft } from "./run-config-errors.ts";
 import { RunList, useAsync } from "./ui.tsx";
+
+export type GitAuthChoice = "auto" | "none" | string;
+
+export type CampaignGitAuthState = Readonly<{
+  hasRepo: boolean;
+  repoUrl: string;
+  urlValid: boolean;
+  hasEmbeddedCredentials: boolean;
+  urlError: string | null;
+  parsed: Api.ParsedGitRemote | null;
+  mode: "auto" | "none" | "pinned";
+  pinnedCredentialId: string | null;
+  matchedCredential: Api.GitCredentialSummary | null;
+  matchError: string | null;
+  syncWarning: string | null;
+}>;
+
+export function resolvePinnedGitCredentialId(choice: GitAuthChoice): string | undefined {
+  const trimmed = choice.trim();
+  if (!trimmed || trimmed === "auto" || trimmed === "none") return undefined;
+  return trimmed;
+}
+
+export function extractRepoUrlFromYaml(yaml: string): string {
+  const match = /^\s*repo\s*:\s*(.+)$/m.exec(yaml);
+  if (!match?.[1]) return "";
+  let value = match[1].trim();
+  if (!value) return "";
+  if (
+    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+export function resolveCampaignGitAuth(
+  repoUrl: string,
+  credentials: readonly Api.GitCredentialSummary[],
+  choice: GitAuthChoice = "auto",
+  gitMode?: string,
+): CampaignGitAuthState {
+  const trimmed = repoUrl.trim();
+  if (!trimmed) {
+    return {
+      hasRepo: false,
+      repoUrl: "",
+      urlValid: true,
+      hasEmbeddedCredentials: false,
+      urlError: null,
+      parsed: null,
+      mode: "auto",
+      pinnedCredentialId: null,
+      matchedCredential: null,
+      matchError: null,
+      syncWarning: null,
+    };
+  }
+
+  const validation = Api.validateSafeRepoUrl(trimmed);
+  const rawParsed = Api.parseGitRemoteUrl(trimmed);
+  const mode: "auto" | "none" | "pinned" =
+    choice === "none" ? "none" : choice === "auto" || !choice.trim() ? "auto" : "pinned";
+
+  if (!validation.ok) {
+    return {
+      hasRepo: true,
+      repoUrl: trimmed,
+      urlValid: false,
+      hasEmbeddedCredentials: Boolean(rawParsed?.hasEmbeddedCredentials),
+      urlError: validation.error,
+      parsed: rawParsed,
+      mode,
+      pinnedCredentialId: mode === "pinned" ? choice.trim() : null,
+      matchedCredential: null,
+      matchError: null,
+      syncWarning: null,
+    };
+  }
+
+  const parsed = validation.parsed;
+  let matchedCredential: Api.GitCredentialSummary | null = null;
+  let matchError: string | null = null;
+  const pinnedCredentialId = mode === "pinned" ? choice.trim() : null;
+
+  if (mode === "auto") {
+    const res = Api.matchGitCredential(parsed, credentials);
+    matchedCredential = res.matched;
+    matchError = res.error ?? null;
+  } else if (mode === "pinned" && pinnedCredentialId) {
+    const res = Api.matchGitCredential(parsed, credentials, pinnedCredentialId);
+    matchedCredential = res.matched;
+    matchError = res.error ?? null;
+  }
+
+  let syncWarning: string | null = null;
+  if (parsed.transport !== "local" && gitMode && gitMode !== "none" && !matchError) {
+    if (!matchedCredential) {
+      syncWarning = `Champion sync (${gitMode}) has no matching Git credential for ${parsed.host}. Add one in Setup › Git & Sync or switch sync mode to None.`;
+    } else if (gitMode === "pr" && matchedCredential.kind === "ssh_key") {
+      syncWarning =
+        "Pull request sync requires an HTTPS PAT with forge API access; SSH deploy keys can push branches and tags only.";
+    }
+  }
+
+  return {
+    hasRepo: true,
+    repoUrl: trimmed,
+    urlValid: true,
+    hasEmbeddedCredentials: false,
+    urlError: null,
+    parsed,
+    mode,
+    pinnedCredentialId,
+    matchedCredential,
+    matchError,
+    syncWarning,
+  };
+}
+
+export function CampaignGitAuthRow({
+  id,
+  authState,
+  credentials,
+  choice,
+  onChangeChoice,
+  onNavigate,
+  disabled = false,
+}: {
+  id: string;
+  authState: CampaignGitAuthState;
+  credentials: readonly Api.GitCredentialSummary[];
+  choice: GitAuthChoice;
+  onChangeChoice: (next: GitAuthChoice) => void;
+  onNavigate: (hash: string) => void;
+  disabled?: boolean;
+}) {
+  if (!authState.hasRepo) return null;
+
+  const openGitSetup = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    onNavigate("#/setup/git");
+  };
+
+  if (!authState.urlValid) {
+    if (authState.hasEmbeddedCredentials) {
+      return (
+        <M.Callout
+          tone="wrong"
+          data-testid="repo-url-cred-error"
+          className="px-3 py-2"
+          action={
+            <M.TextLink
+              href="#/setup/git"
+              onClick={openGitSetup}
+              className="shrink-0 text-xs font-medium whitespace-nowrap"
+            >
+              Setup › Git &amp; Sync
+            </M.TextLink>
+          }
+        >
+          <span className="text-xs text-wrong">
+            {authState.urlError ??
+              "Repository URLs must not contain embedded credentials. Store your token in Setup › Git & Sync instead."}
+          </span>
+        </M.Callout>
+      );
+    }
+    return (
+      <div data-testid="repo-url-error">
+        <M.FormError>{authState.urlError ?? "Invalid repository URL."}</M.FormError>
+      </div>
+    );
+  }
+
+  const matched = authState.matchedCredential;
+  const matchedKindLabel = matched ? (matched.kind === "https_pat" ? "HTTPS PAT" : "SSH Key") : "";
+  const matchedScope = matched
+    ? matched.pathPrefix
+      ? `${matched.host}/${matched.pathPrefix}`
+      : matched.host
+    : "";
+
+  return (
+    <div
+      data-testid="campaign-git-auth-row"
+      className="flex min-w-0 flex-col gap-2 rounded-md border border-border bg-sidebar/40 px-3 py-2.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          <span className="font-semibold text-foreground">Git authentication</span>
+          {authState.matchError ? (
+            <M.Status tone="wrong">Mismatch</M.Status>
+          ) : matched ? (
+            <>
+              <M.Status tone="good">
+                {authState.mode === "pinned" ? "Pinned" : "Auto-matched"}: {matched.name}
+              </M.Status>
+              <P.Badge variant="outline" className="font-mono text-[10.5px]">
+                {matchedKindLabel}
+              </P.Badge>
+              <span className="truncate font-mono text-[11px] text-quiet">{matchedScope}</span>
+            </>
+          ) : (
+            <M.Status tone="none">
+              {authState.parsed?.transport === "local"
+                ? "Local repository"
+                : "Public / no credential"}
+            </M.Status>
+          )}
+        </div>
+        <M.TextLink href="#/setup/git" onClick={openGitSetup} className="shrink-0 text-xs">
+          Setup › Git &amp; Sync
+        </M.TextLink>
+      </div>
+
+      {authState.parsed?.transport !== "local" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <M.Select
+            id={id}
+            aria-label="Git authentication"
+            data-testid="select-git-credential"
+            value={choice}
+            disabled={disabled}
+            onChange={(e) => onChangeChoice(e.target.value)}
+            className="max-w-none flex-1 [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+          >
+            <P.NativeSelectOption value="auto">Auto-match by host</P.NativeSelectOption>
+            <P.NativeSelectOption value="none">None (public repo)</P.NativeSelectOption>
+            {credentials.map((c) => {
+              const scope = c.pathPrefix ? `${c.host}/${c.pathPrefix}` : c.host;
+              const kind = c.kind === "https_pat" ? "HTTPS PAT" : "SSH Key";
+              return (
+                <P.NativeSelectOption key={c.id} value={c.id}>
+                  {c.name} ({kind} · {scope})
+                </P.NativeSelectOption>
+              );
+            })}
+          </M.Select>
+        </div>
+      )}
+
+      {authState.matchError && (
+        <p data-testid="campaign-git-auth-error" className="text-xs text-wrong">
+          {authState.matchError}
+        </p>
+      )}
+      {!authState.matchError && authState.syncWarning && (
+        <p data-testid="campaign-git-auth-warning" className="text-xs text-needs">
+          {authState.syncWarning}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckResult }) {
+  const warnings = gitCheck.warnings ?? [];
+  const dotTone: M.Tone = !gitCheck.ok ? "wrong" : warnings.length > 0 ? "needs" : "good";
+  const matched = gitCheck.matchedCredential;
+  const matchedScope = matched
+    ? matched.pathPrefix
+      ? `${matched.host}/${matched.pathPrefix}`
+      : matched.host
+    : "";
+
+  return (
+    <>
+      <li data-testid="dry-run-git-check" className="flex items-start gap-2">
+        <M.Dot tone={dotTone} className="mt-1 size-1.5 shrink-0" />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className={gitCheck.ok ? "min-w-0 text-soft" : "min-w-0 text-wrong"}>
+            {gitCheck.summary}
+          </span>
+          {matched && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="font-medium text-foreground">{matched.name}</span>
+              <P.Badge variant="outline" className="font-mono text-[10px]">
+                {matched.kind === "https_pat" ? "HTTPS PAT" : "SSH Key"}
+              </P.Badge>
+              <span className="truncate font-mono text-quiet">{matchedScope}</span>
+            </div>
+          )}
+        </div>
+      </li>
+      {warnings.map((w) => (
+        <li key={w} data-testid="dry-run-git-warning" className="flex items-start gap-2">
+          <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />
+          <span className="min-w-0 text-needs">{w}</span>
+        </li>
+      ))}
+    </>
+  );
+}
 
 function buildDevicePoolOptions(
   machines: readonly Api.MachineSummary[],
@@ -91,6 +395,7 @@ export function CampaignsView({
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
   const [modelConfig, setModelConfig] = useState<Api.RunModelConfig>({});
+  const [gitAuthChoice, setGitAuthChoice] = useState<GitAuthChoice>("auto");
   const [knowledge, setKnowledge] = useState<KnowledgeDraft>(EMPTY_KNOWLEDGE);
   const [kbQuery, setKbQuery] = useState("");
   const [kbHits, setKbHits] = useState<readonly Api.KbHit[]>([]);
@@ -124,13 +429,14 @@ export function CampaignsView({
     const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
     setRawYamlMode(hasComplexSections);
     setClonedFromRunId(cloned.sourceRunId ?? "");
+    setGitAuthChoice("auto");
     setDryRun(null);
     setFormErr("");
   }, [isNew]);
 
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
   const compute = useAsync(async () => {
-    const [m, localHost, p, c, kbCols] = await Promise.all([
+    const [m, localHost, p, c, kbCols, gitCreds] = await Promise.all([
       client.call("machines.list", {}).catch(() => ({ machines: [] })),
       Api.getLocalHost().catch(() => null),
       Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
@@ -138,6 +444,7 @@ export function CampaignsView({
       client
         .call("kb.collections_list", {})
         .catch(() => ({ collections: [] as Api.KbCollection[] })),
+      Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
     ]);
     return {
       machines: m.machines,
@@ -145,6 +452,7 @@ export function CampaignsView({
       providers: p.providers,
       catalog: c.providers,
       collections: kbCols.collections,
+      gitCredentials: gitCreds.credentials,
     };
   });
 
@@ -173,7 +481,12 @@ export function CampaignsView({
 
   const patchDraft = (patch: Partial<StructuredDraft>) => {
     setDraft((p) => ({ ...p, ...patch }));
-    if (patch.device !== undefined || patch.runtime !== undefined) {
+    if (
+      patch.device !== undefined ||
+      patch.runtime !== undefined ||
+      patch.repoUrl !== undefined ||
+      patch.gitMode !== undefined
+    ) {
       setDryRun(null);
     }
   };
@@ -189,11 +502,22 @@ export function CampaignsView({
   const needsWall = modeReqs.wallPolicy !== "none";
   const supportsRuntime = modeReqs.supportsRuntimeConfig;
 
-  const [providers, catalog, kbCollections] = [
+  const [providers, catalog, kbCollections, gitCredentials] = [
     compute.data?.providers ?? [],
     compute.data?.catalog,
     compute.data?.collections ?? [],
+    compute.data?.gitCredentials ?? [],
   ];
+
+  const effectiveRepoUrl = useMemo(
+    () => draft.repoUrl.trim() || (rawYamlMode ? extractRepoUrlFromYaml(rawYaml) : ""),
+    [draft.repoUrl, rawYamlMode, rawYaml],
+  );
+
+  const gitAuth = useMemo(
+    () => resolveCampaignGitAuth(effectiveRepoUrl, gitCredentials, gitAuthChoice, draft.gitMode),
+    [effectiveRepoUrl, gitCredentials, gitAuthChoice, draft.gitMode],
+  );
 
   const matchedMachineArtifacts = useMemo(() => {
     if (!needsDevice) return [];
@@ -292,19 +616,29 @@ export function CampaignsView({
       setRawYaml(
         buildStructuredYaml(parsed, allocation, modelConfig, providers, catalog, knowledge),
       );
+      setGitAuthChoice("auto");
       setDryRun(null);
     });
 
-  const onDry = () =>
+  const onDry = () => {
+    if (gitAuth.hasRepo && !gitAuth.urlValid) {
+      setFormErr(gitAuth.urlError ?? "Invalid repository URL.");
+      return;
+    }
     act("dry", async () => {
       const attachedIds = Api.getMachineAllocations(allocation).map((m) => m.machineId);
+      const repo = effectiveRepoUrl;
+      const pinnedCredId = resolvePinnedGitCredentialId(gitAuthChoice);
       setDryRun(
         await client.call("campaigns.dry_run", {
           yaml: activeYaml,
           ...(attachedIds.length > 0 ? { machineIds: attachedIds } : {}),
+          ...(repo ? { repoUrl: repo } : {}),
+          ...(repo && pinnedCredId ? { gitCredentialId: pinnedCredId } : {}),
         }),
       );
     });
+  };
 
   const onCopyYaml = () => {
     void M.copyText(activeYaml).then((ok) => {
@@ -364,18 +698,28 @@ export function CampaignsView({
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (gitAuth.hasRepo && !gitAuth.urlValid) {
+      setFormErr(gitAuth.urlError ?? "Invalid repository URL.");
+      return;
+    }
+    if (gitAuth.matchError) {
+      setFormErr(gitAuth.matchError);
+      return;
+    }
     if (needsDevice && !poolValidation.ok) {
       setFormErr(poolValidation.errors[0] ?? "Attach matching compute before launching.");
       return;
     }
     act("create", async () => {
       const name = draft.name.trim();
-      const repo = draft.repoUrl.trim();
+      const repo = effectiveRepoUrl;
+      const pinnedCredId = resolvePinnedGitCredentialId(gitAuthChoice);
       const readableIds = knowledge.readableCollectionIds;
       const cmp = await client.call("campaigns.create", {
         name,
         yaml: activeYaml,
         ...(repo ? { repoUrl: repo } : {}),
+        ...(repo && pinnedCredId ? { gitCredentialId: pinnedCredId } : {}),
         ...(readableIds.length > 0 ? { readableCollectionIds: readableIds } : {}),
       });
       const resources = !needsDevice
@@ -409,13 +753,25 @@ export function CampaignsView({
   };
 
   const computeReady = !needsDevice || (!compute.loading && poolValidation.ok);
+  const repoAuthInvalid = gitAuth.hasRepo && (!gitAuth.urlValid || Boolean(gitAuth.matchError));
   const canCreate =
-    busy === null && Boolean(draft.name.trim() && activeYaml.trim()) && computeReady;
+    busy === null &&
+    Boolean(draft.name.trim() && activeYaml.trim()) &&
+    computeReady &&
+    !repoAuthInvalid;
   const dryErrors = dryRun?.errors ?? [];
+  const dryGitWarnings = dryRun?.gitCheck?.warnings ?? [];
   const dryWarnings = useMemo(() => {
     if (!dryRun) return [];
-    const seen = new Set(dryRun.warnings);
-    const merged = [...dryRun.warnings];
+    const gitWarnSet = new Set(dryRun.gitCheck?.warnings ?? []);
+    const seen = new Set<string>(gitWarnSet);
+    const merged: string[] = [];
+    for (const w of dryRun.warnings) {
+      if (!seen.has(w)) {
+        seen.add(w);
+        merged.push(w);
+      }
+    }
     for (const w of dryRun.runtimeWarnings ?? []) {
       if (!seen.has(w)) {
         seen.add(w);
@@ -424,6 +780,7 @@ export function CampaignsView({
     }
     return merged;
   }, [dryRun]);
+  const totalDryWarnings = dryWarnings.length + dryGitWarnings.length;
   const dryReadinessIssues = dryRun?.readiness?.issues ?? [];
   const dryStatus: { tone: M.StatusTone; label: string } =
     busy === "dry"
@@ -434,17 +791,19 @@ export function CampaignsView({
           ? { tone: "wrong", label: "Invalid" }
           : dryRun.modelCheck && !dryRun.modelCheck.ok
             ? { tone: "wrong", label: "Model error" }
-            : dryReadinessIssues.length > 0
-              ? {
-                  tone: "needs",
-                  label: `${dryReadinessIssues.length} readiness ${dryReadinessIssues.length === 1 ? "issue" : "issues"}`,
-                }
-              : dryWarnings.length === 0
-                ? { tone: "good", label: "Verified" }
-                : {
+            : dryRun.gitCheck && !dryRun.gitCheck.ok
+              ? { tone: "wrong", label: "Git auth error" }
+              : dryReadinessIssues.length > 0
+                ? {
                     tone: "needs",
-                    label: `${dryWarnings.length} warning${dryWarnings.length === 1 ? "" : "s"}`,
-                  };
+                    label: `${dryReadinessIssues.length} readiness ${dryReadinessIssues.length === 1 ? "issue" : "issues"}`,
+                  }
+                : totalDryWarnings === 0
+                  ? { tone: "good", label: "Verified" }
+                  : {
+                      tone: "needs",
+                      label: `${totalDryWarnings} warning${totalDryWarnings === 1 ? "" : "s"}`,
+                    };
 
   const kbSelectedCount =
     knowledge.readableCollectionIds.length +
@@ -527,7 +886,7 @@ export function CampaignsView({
                         placeholder="matmul-cpu"
                         value={draft.name}
                         onChange={(e) => patchDraft({ name: e.target.value })}
-                        className="max-w-none"
+                        className="max-w-none text-base sm:text-sm"
                       />
                     </div>
                     {needsDevice && (
@@ -543,7 +902,7 @@ export function CampaignsView({
                           data-testid="select-device-pool"
                           value={draft.device}
                           onChange={(e) => patchDraft({ device: e.target.value })}
-                          className="max-w-none"
+                          className="max-w-none [&_select]:text-base sm:[&_select]:text-sm"
                         >
                           {deviceOptions.map((o) => (
                             <P.NativeSelectOption key={o.value} value={o.value}>
@@ -567,8 +926,21 @@ export function CampaignsView({
                         id={`${id}-repo`}
                         placeholder="https://github.com/org/repo"
                         value={draft.repoUrl}
+                        aria-invalid={gitAuth.hasRepo && !gitAuth.urlValid}
                         onChange={(e) => patchDraft({ repoUrl: e.target.value })}
-                        className="max-w-none font-mono text-xs"
+                        className="max-w-none font-mono text-base sm:text-xs"
+                      />
+                      <CampaignGitAuthRow
+                        id={`${id}-git-auth`}
+                        authState={gitAuth}
+                        credentials={gitCredentials}
+                        choice={gitAuthChoice}
+                        disabled={busy !== null}
+                        onChangeChoice={(next) => {
+                          setGitAuthChoice(next);
+                          setDryRun(null);
+                        }}
+                        onNavigate={onNavigate}
                       />
                       <p className="text-xs text-quiet">
                         Leave empty to run against the bundled{" "}
@@ -596,7 +968,7 @@ export function CampaignsView({
                         }
                         value={draft.objective}
                         onChange={(e) => patchDraft({ objective: e.target.value })}
-                        className="max-w-none"
+                        className="max-w-none text-base sm:text-sm"
                       />
                     </div>
                   ) : (
@@ -614,7 +986,7 @@ export function CampaignsView({
                           placeholder="Investigate cache-oblivious matrix tiling strategies for modern CPUs"
                           value={draft.topic}
                           onChange={(e) => patchDraft({ topic: e.target.value })}
-                          className="max-w-none"
+                          className="max-w-none text-base sm:text-sm"
                         />
                       </div>
 
@@ -631,7 +1003,7 @@ export function CampaignsView({
                           placeholder="Which micro-kernel shapes minimize L1/L2 cache misses?"
                           value={draft.questions}
                           onChange={(e) => patchDraft({ questions: e.target.value })}
-                          className="max-w-none"
+                          className="max-w-none text-base sm:text-sm"
                         />
                       </div>
 
@@ -648,7 +1020,7 @@ export function CampaignsView({
                           placeholder="https://example.org/paper"
                           value={draft.seeds}
                           onChange={(e) => patchDraft({ seeds: e.target.value })}
-                          className="max-w-none font-mono text-xs"
+                          className="max-w-none font-mono text-base sm:text-xs"
                         />
                       </div>
                     </>
@@ -670,7 +1042,7 @@ export function CampaignsView({
                         placeholder="matmul-cpu"
                         value={draft.name}
                         onChange={(e) => patchDraft({ name: e.target.value })}
-                        className="max-w-none"
+                        className="max-w-none text-base sm:text-sm"
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
@@ -684,11 +1056,25 @@ export function CampaignsView({
                         id={`${id}-raw-repo`}
                         placeholder="https://github.com/org/repo"
                         value={draft.repoUrl}
+                        aria-invalid={gitAuth.hasRepo && !gitAuth.urlValid}
                         onChange={(e) => patchDraft({ repoUrl: e.target.value })}
-                        className="max-w-none font-mono text-xs"
+                        className="max-w-none font-mono text-base sm:text-xs"
                       />
                     </div>
                   </div>
+
+                  <CampaignGitAuthRow
+                    id={`${id}-raw-git-auth`}
+                    authState={gitAuth}
+                    credentials={gitCredentials}
+                    choice={gitAuthChoice}
+                    disabled={busy !== null}
+                    onChangeChoice={(next) => {
+                      setGitAuthChoice(next);
+                      setDryRun(null);
+                    }}
+                    onNavigate={onNavigate}
+                  />
 
                   <div className="flex flex-col gap-1.5">
                     <label
@@ -704,7 +1090,7 @@ export function CampaignsView({
                       value={rawYaml}
                       onChange={(e) => setRawYaml(e.target.value)}
                       placeholder="name: matmul-cpu"
-                      className="max-w-none font-mono text-xs leading-relaxed"
+                      className="max-w-none font-mono text-base leading-relaxed sm:text-xs"
                     />
                   </div>
                 </>
@@ -834,7 +1220,7 @@ export function CampaignsView({
                             runKbSearch();
                           }
                         }}
-                        className="h-8 max-w-none flex-1 text-xs"
+                        className="h-8 max-w-none flex-1 text-base sm:text-xs"
                       />
                       <M.Act
                         type="button"
@@ -909,7 +1295,7 @@ export function CampaignsView({
                       onChange={(e) =>
                         setKnowledge((prev) => ({ ...prev, briefingText: e.target.value }))
                       }
-                      className="max-w-none text-xs"
+                      className="max-w-none text-base sm:text-xs"
                     />
                   </div>
                 </div>
@@ -1043,7 +1429,7 @@ export function CampaignsView({
                           placeholder={draft.direction === "min" ? "e.g. 12.5" : "e.g. 1500"}
                           value={draft.goalTarget}
                           onChange={(e) => patchDraft({ goalTarget: e.target.value })}
-                          className="max-w-[240px] font-mono text-xs"
+                          className="max-w-[240px] font-mono text-base sm:text-xs"
                         />
                       </div>
                     )}
@@ -1126,7 +1512,7 @@ export function CampaignsView({
                         placeholder="thermite/champion"
                         value={draft.gitBranch}
                         onChange={(e) => patchDraft({ gitBranch: e.target.value })}
-                        className="max-w-none font-mono text-xs"
+                        className="max-w-none font-mono text-base sm:text-xs"
                       />
                     </div>
                     <p className="text-xs text-quiet">
@@ -1273,6 +1659,7 @@ export function CampaignsView({
                         </span>
                       </li>
                     )}
+                    {dryRun.gitCheck && <DryRunGitCheckItems gitCheck={dryRun.gitCheck} />}
                     {dryErrors.map((err) => (
                       <li key={err} className="flex items-start gap-2">
                         <M.Dot tone="wrong" className="mt-1 size-1.5 shrink-0" />
@@ -1299,7 +1686,9 @@ export function CampaignsView({
                 <div className="flex flex-wrap gap-2 pt-1">
                   <M.Act
                     type="button"
-                    disabled={busy !== null || !activeYaml.trim()}
+                    disabled={
+                      busy !== null || !activeYaml.trim() || (gitAuth.hasRepo && !gitAuth.urlValid)
+                    }
                     onClick={onDry}
                     className="flex-1"
                   >
