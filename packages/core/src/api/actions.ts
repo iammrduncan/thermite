@@ -7,6 +7,12 @@ import {
 import { CAMPAIGN_MODE_RE, type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
 import {
+  RegistryEntrySettingPatchSchema,
+  RegistryEntrySettingSchema,
+  SystemRegistriesSettingsPatchSchema,
+  SystemRegistriesSettingsSchema,
+} from "../registries.ts";
+import {
   FacetBucketSchema,
   HistogramBucketSchema,
   LlmPayloadCaptureModeSchema,
@@ -34,6 +40,10 @@ export {
   LogsFilterBase,
   ObservabilitySettingsPatchSchema,
   ObservabilitySettingsSchema,
+  RegistryEntrySettingPatchSchema,
+  RegistryEntrySettingSchema,
+  SystemRegistriesSettingsPatchSchema,
+  SystemRegistriesSettingsSchema,
 };
 
 const s = z.string();
@@ -2169,6 +2179,7 @@ const setI = o({ section: opt });
 const upI = o({
   patch: z.looseObject({
     observability: ObservabilitySettingsPatchSchema.optional(),
+    registries: SystemRegistriesSettingsPatchSchema.optional(),
   }),
 });
 const setO = o({ settings: rec });

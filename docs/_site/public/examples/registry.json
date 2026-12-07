@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-07T15:22:26Z",
+  "templates": [
+    {
+      "id": "matmul-cpu",
+      "name": "CPU Matrix Multiply",
+      "mode": "hill_climb",
+      "categories": ["CPU & Systems"],
+      "tags": ["cpu", "c", "optimization"],
+      "summary": "Zero-GPU starter hill-climb optimizing dense square matrix multiplication with deterministic correctness checks and paired wall-clock timing across visible and held-out sizes.",
+      "yamlUrl": "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
+      "sha256": "0aaa4a6fb936d526c27c7ae98050f98775eb0191318b65b45f04ab2538ce490b"
+    }
+  ]
+}

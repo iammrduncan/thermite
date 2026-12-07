@@ -190,6 +190,22 @@ export {
   validateGpuMilliShare,
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
+export type {
+  RegistryEntrySetting,
+  RegistryEntrySettingPatch,
+  SystemRegistriesSettings,
+  SystemRegistriesSettingsPatch,
+  SystemRegistryKey,
+} from "@thermite/core/registries";
+export {
+  countActiveSystemRegistries,
+  DEFAULT_SYSTEM_REGISTRIES,
+  isSystemRegistryActive,
+  isValidRegistryUrl,
+  mergeSystemRegistriesSettings,
+  resolveSystemRegistriesSettings,
+  SYSTEM_REGISTRY_KEYS,
+} from "@thermite/core/registries";
 export { MAX_KB_UPLOAD_BODY_BYTES };
 export const MAX_KB_UPLOAD_DECODED_BYTES = 10 * 1024 * 1024;
 export type {
@@ -909,6 +925,16 @@ export const revokeToken = (grantId: S, client: ThermiteClient = createAppClient
   client.call("tokens.revoke", { grantId });
 export const setPluginEnabled = (name: S, enabled: B) =>
   createAppClient().call("plugins.set_enabled", { name, enabled });
+export type SettingsResult = OutputOf<"settings.get">;
+export type UpdateSettingsInput = InputOf<"settings.update">;
+export const getSettings = (
+  section?: S,
+  client: ThermiteClient = createAppClient(),
+): Promise<SettingsResult> => client.call("settings.get", section !== undefined ? { section } : {});
+export const updateSettings = (
+  input: UpdateSettingsInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<SettingsResult> => client.call("settings.update", input);
 
 function normalizeIsoTimestamp(raw: unknown): S {
   if (typeof raw === "number" && Number.isFinite(raw)) {

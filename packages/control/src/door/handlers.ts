@@ -48,6 +48,15 @@ import {
   type PrincipalKind,
 } from "@thermite/core/policy";
 import {
+  DEFAULT_SYSTEM_REGISTRIES,
+  isValidRegistryUrl,
+  mergeSystemRegistriesSettings,
+  resolveSystemRegistriesSettings,
+  SYSTEM_REGISTRY_KEYS,
+  type SystemRegistriesSettings,
+  SystemRegistriesSettingsPatchSchema,
+} from "@thermite/core/registries";
+import {
   type ObservabilitySettings,
   ObservabilitySettingsPatchSchema,
   resolveObservabilitySettings,
@@ -1497,7 +1506,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const getSet = async (sec?: S) => {
     const rows = await q`SELECT section,value FROM thermite_settings ORDER BY section`;
     const f = sec ? rows.filter((x) => x.section === sec) : rows;
-    return { settings: Object.fromEntries(f.map((r) => [str(r.section), jp(r.value)])) };
+    const settings: Record<S, unknown> = Object.fromEntries(
+      f.map((r) => [str(r.section), jp(r.value)]),
+    );
+    if (!sec || sec === "registries") {
+      settings.registries = resolveSystemRegistriesSettings(settings.registries);
+    }
+    return { settings };
   };
   const ensureCampaignCollection = async (
     campaignId: S,
@@ -5714,6 +5729,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       let nextObs: ObservabilitySettings | null = null;
       let obsAuditScope: Record<S, unknown> | null = null;
+      let nextRegistries: SystemRegistriesSettings | null = null;
+      let regAuditScope: Record<S, unknown> | null = null;
       if (Object.hasOwn(patch, "observability") && patch.observability !== undefined) {
         const obsParsed = ObservabilitySettingsPatchSchema.safeParse(patch.observability);
         if (!obsParsed.success) {
@@ -5778,6 +5795,61 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           next: nextObs,
         };
       }
+      if (Object.hasOwn(patch, "registries") && patch.registries !== undefined) {
+        const regParsed = SystemRegistriesSettingsPatchSchema.safeParse(patch.registries);
+        if (!regParsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid system registries settings patch.", {
+            issues: regParsed.error.issues,
+          });
+        }
+        const regPatch = regParsed.data;
+        for (const key of SYSTEM_REGISTRY_KEYS) {
+          const patchedUrl = regPatch[key]?.url;
+          if (patchedUrl !== undefined) {
+            check(
+              isValidRegistryUrl(patchedUrl),
+              "VALIDATION_ERROR",
+              `Invalid registry URL for "${key}". Registry URLs must use http(s) without embedded credentials.`,
+            );
+          }
+        }
+        const [existingRegRow] = await q<{ value: unknown }>`
+          SELECT value FROM thermite_settings WHERE section = 'registries'
+        `;
+        const currentRegistries = resolveSystemRegistriesSettings(
+          existingRegRow ? jp<unknown>(existingRegRow.value) : undefined,
+        );
+        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+        if (isWebPaired) {
+          for (const key of SYSTEM_REGISTRY_KEYS) {
+            const patchedUrl = regPatch[key]?.url;
+            if (
+              patchedUrl !== undefined &&
+              patchedUrl !== DEFAULT_SYSTEM_REGISTRIES[key] &&
+              patchedUrl !== currentRegistries[key].url
+            ) {
+              fail(
+                "FORBIDDEN",
+                `Overriding registries.${key}.url with a custom URL is blocked via web pairing.`,
+              );
+            }
+          }
+        }
+        nextRegistries = mergeSystemRegistriesSettings(currentRegistries, regPatch);
+        for (const key of SYSTEM_REGISTRY_KEYS) {
+          check(
+            isValidRegistryUrl(nextRegistries[key].url),
+            "VALIDATION_ERROR",
+            `Invalid registry URL for "${key}".`,
+          );
+        }
+        regAuditScope = {
+          section: "registries",
+          changedFields: Object.keys(regPatch),
+          previous: currentRegistries,
+          next: nextRegistries,
+        };
+      }
       if (Object.hasOwn(patch, "theme")) {
         const rawTheme = patch.theme;
         check(
@@ -5811,7 +5883,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         }
       }
       for (const [k, v] of Object.entries(patch)) {
-        const valueToStore = k === "observability" && nextObs ? nextObs : v;
+        if (v === undefined) continue;
+        const valueToStore =
+          k === "observability" && nextObs
+            ? nextObs
+            : k === "registries" && nextRegistries
+              ? nextRegistries
+              : v;
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(valueToStore)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       }
       if (nextObs) {
@@ -5820,6 +5898,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (obsAuditScope) {
           await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.observability_update','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(obsAuditScope)}::jsonb)`;
         }
+      }
+      if (nextRegistries && regAuditScope) {
+        await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.registries_updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(regAuditScope)}::jsonb)`;
       }
       return getSet();
     },

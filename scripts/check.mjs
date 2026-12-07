@@ -46,6 +46,7 @@ const steps = [
   { name: "check:design", args: ["run", "check:design"] },
   { name: "check:boundaries", args: ["run", "check:boundaries"] },
   { name: "docs:check", args: ["run", "docs:generate", "--", "--check"] },
+  { name: "registries:check", args: ["run", "registries:generate", "--", "--check"] },
   { name: "test", args: ["test"] },
 ];
 

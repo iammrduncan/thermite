@@ -2937,9 +2937,383 @@ function AppearanceTab({
   );
 }
 
-function SystemTab() {
+const SYSTEM_REGISTRY_META: Readonly<
+  Record<Api.SystemRegistryKey, Readonly<{ label: string; subtitle: string }>>
+> = {
+  templates: { label: "Templates", subtitle: "Bundled examples/ fallback" },
+  plugins: { label: "Plugins", subtitle: "Local installed plugins/" },
+  updates: { label: "Updates", subtitle: "Release version check" },
+};
+
+type RegistryUrlDrafts = Record<Api.SystemRegistryKey, string>;
+
+function draftsFromRegistrySettings(settings: Api.SystemRegistriesSettings): RegistryUrlDrafts {
+  return {
+    templates: settings.templates.url,
+    plugins: settings.plugins.url,
+    updates: settings.updates.url,
+  };
+}
+
+export type SystemRegistriesCardProps = Readonly<{
+  settings: Api.SystemRegistriesSettings;
+  saving?: boolean;
+  error?: string;
+  notice?: string;
+  initialEditUrls?: boolean;
+  onSave: (patch: Api.SystemRegistriesSettingsPatch) => void | Promise<void>;
+}>;
+
+export function SystemRegistriesCard({
+  settings,
+  saving = false,
+  error = "",
+  notice = "",
+  initialEditUrls = false,
+  onSave,
+}: SystemRegistriesCardProps) {
+  const idPrefix = useId();
+  const [showUrls, setShowUrls] = useState(initialEditUrls);
+  const [urlDrafts, setUrlDrafts] = useState<RegistryUrlDrafts>(() =>
+    draftsFromRegistrySettings(settings),
+  );
+  const [urlErrors, setUrlErrors] = useState<Partial<Record<Api.SystemRegistryKey, string>>>({});
+
+  const templatesUrl = settings.templates.url;
+  const pluginsUrl = settings.plugins.url;
+  const updatesUrl = settings.updates.url;
+
+  useEffect(() => {
+    setUrlDrafts({ templates: templatesUrl, plugins: pluginsUrl, updates: updatesUrl });
+    setUrlErrors({});
+  }, [templatesUrl, pluginsUrl, updatesUrl]);
+
+  const activeCount = Api.countActiveSystemRegistries(settings);
+  const hasDirtyUrls = Api.SYSTEM_REGISTRY_KEYS.some(
+    (key) => urlDrafts[key].trim() !== settings[key].url,
+  );
+
+  const handleOfflineToggle = (checked: boolean) => {
+    void onSave({ offlineMode: checked });
+  };
+
+  const handleEntryToggle = (key: Api.SystemRegistryKey, checked: boolean) => {
+    void onSave({ [key]: { enabled: checked } });
+  };
+
+  const handleResetUrl = (key: Api.SystemRegistryKey) => {
+    const defaultUrl = Api.DEFAULT_SYSTEM_REGISTRIES[key];
+    setUrlDrafts((prev) => ({ ...prev, [key]: defaultUrl }));
+    setUrlErrors((prev) => ({ ...prev, [key]: "" }));
+    if (settings[key].url !== defaultUrl) {
+      void onSave({ [key]: { url: defaultUrl } });
+    }
+  };
+
+  const handleDiscardDrafts = () => {
+    setUrlDrafts(draftsFromRegistrySettings(settings));
+    setUrlErrors({});
+  };
+
+  const handleSaveUrls = (e: FormEvent) => {
+    e.preventDefault();
+    const nextErrors: Partial<Record<Api.SystemRegistryKey, string>> = {};
+    const patch: Partial<Record<Api.SystemRegistryKey, { url: string }>> = {};
+
+    for (const key of Api.SYSTEM_REGISTRY_KEYS) {
+      const trimmed = urlDrafts[key].trim();
+      if (trimmed === settings[key].url) continue;
+      if (!Api.isValidRegistryUrl(trimmed)) {
+        nextErrors[key] =
+          "Enter a valid http:// or https:// URL without embedded credentials or spaces.";
+        continue;
+      }
+      patch[key] = { url: trimmed };
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setUrlErrors(nextErrors);
+      return;
+    }
+    setUrlErrors({});
+    if (Object.keys(patch).length > 0) {
+      void onSave(patch);
+    }
+  };
+
+  const offlineSwitchId = `${idPrefix}-offline`;
+
+  return (
+    <section
+      aria-label="System Registries"
+      data-testid="system-registries-card"
+      className="flex min-w-0 flex-col gap-3"
+    >
+      {error && (
+        <M.Callout tone="wrong" className="py-2.5" data-testid="system-registries-error">
+          {error}
+        </M.Callout>
+      )}
+      {notice && !error && (
+        <M.Callout tone="good" className="py-2.5" data-testid="system-registries-notice">
+          {notice}
+        </M.Callout>
+      )}
+      <form
+        noValidate
+        onSubmit={handleSaveUrls}
+        className="overflow-hidden rounded-md border bg-card"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-foreground">System Registries</h3>
+            <P.Badge
+              variant="outline"
+              data-testid="system-registries-status-badge"
+              className={
+                settings.offlineMode
+                  ? "border-needs-edge bg-needs-card text-[11px] font-medium text-needs"
+                  : "text-[11px] font-medium text-soft"
+              }
+            >
+              {settings.offlineMode
+                ? "Offline · local only"
+                : `Online · ${activeCount}/${Api.SYSTEM_REGISTRY_KEYS.length} active`}
+            </P.Badge>
+          </div>
+          <P.Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="system-registries-edit-urls-btn"
+            aria-expanded={showUrls}
+            disabled={saving}
+            onClick={() => {
+              setShowUrls((open) => !open);
+              setUrlErrors({});
+            }}
+          >
+            {showUrls ? "Hide custom URLs" : "Edit custom URLs"}
+          </P.Button>
+        </div>
+
+        <div
+          data-testid="system-registries-offline-row"
+          className="flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 py-3"
+        >
+          <div className="min-w-0 flex-1">
+            <label
+              htmlFor={offlineSwitchId}
+              className="block cursor-pointer text-[13px] font-semibold text-foreground"
+            >
+              Fully offline mode (disable all external registry checks)
+            </label>
+            <p className="mt-0.5 text-xs leading-relaxed text-quiet">
+              Stops all outbound template, plugin, and update fetches. Thermite uses only locally
+              bundled templates and installed plugins.
+            </p>
+          </div>
+          <div className="shrink-0">
+            <P.Switch
+              id={offlineSwitchId}
+              data-testid="system-registries-offline-switch"
+              checked={settings.offlineMode}
+              disabled={saving}
+              onCheckedChange={handleOfflineToggle}
+              aria-label="Fully offline mode (disable all external registry checks)"
+            />
+          </div>
+        </div>
+
+        <ul aria-label="System registries" className="m-0 list-none divide-y p-0">
+          {Api.SYSTEM_REGISTRY_KEYS.map((key) => {
+            const meta = SYSTEM_REGISTRY_META[key];
+            const entry = settings[key];
+            const defaultUrl = Api.DEFAULT_SYSTEM_REGISTRIES[key];
+            const isCustom = entry.url !== defaultUrl;
+            const draftUrl = urlDrafts[key];
+            const hasAnyCustom = draftUrl.trim() !== defaultUrl || isCustom;
+            const effEnabled = Api.isSystemRegistryActive(settings, key);
+            const switchId = `${idPrefix}-switch-${key}`;
+            const urlInputId = `${idPrefix}-url-${key}`;
+            const rowErr = urlErrors[key] ?? "";
+            const statusTone: M.StatusTone = settings.offlineMode
+              ? "none"
+              : !entry.enabled
+                ? "none"
+                : isCustom
+                  ? "working"
+                  : "good";
+            const statusLabel = settings.offlineMode
+              ? "Offline"
+              : !entry.enabled
+                ? "Disabled"
+                : isCustom
+                  ? "Custom URL"
+                  : "Active";
+
+            return (
+              <li
+                key={key}
+                data-testid={`system-registry-row-${key}`}
+                className="flex flex-col gap-2.5 px-4 py-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div
+                    className={
+                      settings.offlineMode ? "min-w-0 flex-1 opacity-60" : "min-w-0 flex-1"
+                    }
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor={switchId}
+                        className={
+                          settings.offlineMode
+                            ? "text-[13px] font-semibold text-quiet"
+                            : "cursor-pointer text-[13px] font-semibold text-foreground"
+                        }
+                      >
+                        {meta.label}
+                      </label>
+                      {isCustom && (
+                        <P.Badge
+                          variant="outline"
+                          data-testid={`system-registry-custom-pill-${key}`}
+                          className="border-working-edge bg-working-tint text-[11px] font-medium text-working"
+                        >
+                          Custom mirror
+                        </P.Badge>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-xs text-quiet">{meta.subtitle}</div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3">
+                    <M.Status tone={statusTone}>{statusLabel}</M.Status>
+                    <P.Switch
+                      id={switchId}
+                      data-testid={`system-registry-switch-${key}`}
+                      checked={effEnabled}
+                      disabled={saving || settings.offlineMode}
+                      onCheckedChange={(checked) => handleEntryToggle(key, checked)}
+                      aria-label={`Enable ${meta.label} registry`}
+                    />
+                  </div>
+                </div>
+
+                {showUrls && (
+                  <div
+                    data-testid={`system-registry-url-panel-${key}`}
+                    className="flex flex-col gap-1.5 rounded-sm border bg-sidebar/50 p-2.5"
+                  >
+                    <label htmlFor={urlInputId} className="text-xs font-medium text-soft">
+                      Source URL (override with mirror / local)
+                    </label>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <M.TextInput
+                        id={urlInputId}
+                        type="url"
+                        inputMode="url"
+                        data-testid={`system-registry-url-input-${key}`}
+                        value={draftUrl}
+                        disabled={saving || !effEnabled}
+                        aria-invalid={Boolean(rowErr)}
+                        aria-label={`${meta.label} source URL`}
+                        placeholder={defaultUrl}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setUrlDrafts((prev) => ({ ...prev, [key]: nextVal }));
+                          if (urlErrors[key]) {
+                            setUrlErrors((prev) => ({ ...prev, [key]: "" }));
+                          }
+                        }}
+                        className="w-full max-w-none min-w-0 flex-1 font-mono text-base sm:text-xs md:text-xs"
+                      />
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        data-testid={`system-registry-reset-${key}`}
+                        disabled={saving || settings.offlineMode || !hasAnyCustom}
+                        onClick={() => handleResetUrl(key)}
+                        className="shrink-0 self-start sm:self-auto"
+                      >
+                        Reset
+                      </P.Button>
+                    </div>
+                    {rowErr && <M.FormError>{rowErr}</M.FormError>}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+
+        {showUrls && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-surface-header px-4 py-2.5">
+            <span className="min-w-0 flex-1 text-xs text-quiet">
+              Custom URLs must use http:// or https:// without embedded credentials.
+            </span>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {hasDirtyUrls && (
+                <P.Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={handleDiscardDrafts}
+                >
+                  Cancel
+                </P.Button>
+              )}
+              <P.Button
+                type="submit"
+                size="xs"
+                variant="default"
+                data-testid="system-registries-save-urls-btn"
+                disabled={saving || settings.offlineMode || !hasDirtyUrls}
+              >
+                {saving ? "Saving..." : "Save URLs"}
+              </P.Button>
+            </div>
+          </div>
+        )}
+      </form>
+    </section>
+  );
+}
+
+function SystemTab({ client }: { client: ThermiteClient }) {
   const view = useAsync(Api.getHealth);
+  const regView = useAsync(async () => {
+    const res = await Api.getSettings("registries", client);
+    return Api.resolveSystemRegistriesSettings(res.settings.registries);
+  });
+  const [savingRegs, setSavingRegs] = useState(false);
+  const [regErr, setRegErr] = useState("");
+  const [regNote, setRegNote] = useState("");
   const h = view.data;
+
+  const handleSaveRegistries = async (patch: Api.SystemRegistriesSettingsPatch) => {
+    setSavingRegs(true);
+    setRegErr("");
+    setRegNote("");
+    try {
+      await Api.updateSettings({ patch: { registries: patch } }, client);
+      await regView.refresh();
+      if (patch.offlineMode === true) {
+        setRegNote("Fully offline mode enabled. All external registry checks are paused.");
+      } else if (patch.offlineMode === false) {
+        setRegNote("Online registry checks re-enabled.");
+      } else {
+        setRegNote("Saved system registry settings.");
+      }
+    } catch (err) {
+      setRegErr(Api.errMsg(err));
+    } finally {
+      setSavingRegs(false);
+    }
+  };
+
   return (
     <>
       <M.Group title="Control health" about="Live server status and version.">
@@ -2974,6 +3348,20 @@ function SystemTab() {
           />
         )}
       </M.Group>
+      <P.Separator />
+      {regView.loading && !regView.data ? (
+        <M.Loading what="Loading system registries" />
+      ) : regView.error && !regView.data ? (
+        <M.Failure said={regView.error} again={() => void regView.reload()} />
+      ) : (
+        <SystemRegistriesCard
+          settings={regView.data ?? Api.resolveSystemRegistriesSettings()}
+          saving={savingRegs}
+          error={regErr}
+          notice={regNote}
+          onSave={handleSaveRegistries}
+        />
+      )}
       <P.Separator />
       <M.Group title="CLI maintenance" about="Host lifecycle commands for updates and backups.">
         <div className="flex flex-col gap-2">
@@ -3074,7 +3462,7 @@ export function SetupView({
           {...fb}
         />
       )}
-      {tab === "system" && <SystemTab />}
+      {tab === "system" && <SystemTab client={client} />}
       {activeSlot && (
         <Bridge.PluginErrorBoundary key={activeSlot.id} pluginName={activeSlot.pluginName}>
           <SetupSlotBody slot={activeSlot} client={client} onSelect={onSelect} />

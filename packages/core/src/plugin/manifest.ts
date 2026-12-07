@@ -12,6 +12,19 @@ const S2 = [
 const S3 = ["runtime.artifacts", "compute.machine.summary", "compute.machine.detail"] as const;
 export const PLUGIN_UI_SLOTS = [...S1, ...S2, ...S3] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];
+export const PLUGIN_CATEGORIES = [
+  "networking",
+  "knowledge",
+  "compute",
+  "device",
+  "artifacts",
+  "theme",
+  "judge",
+  "sync",
+  "transport",
+  "observability",
+] as const;
+export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number] | (string & {});
 export const PLUGIN_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const CAMPAIGN_MODE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 export const SEMVER_RE =
@@ -47,11 +60,18 @@ const optB = z.boolean().optional();
 const slug = z.string().regex(PLUGIN_NAME_RE);
 const ver = z.string().regex(SEMVER_RE);
 const badPath = /^(?:[/\\]|[A-Za-z]:)|\0|(?:^|[/\\])\.\.(?:[/\\]|$)/;
-const rel = s.refine((v) => !badPath.test(v)).optional();
+const relPath = s.refine((v) => !badPath.test(v));
+const rel = relPath.optional();
 const UI_ENTRY_RE = /^\/v1\/plugins\/[a-z][a-z0-9-]*\/[A-Za-z0-9._/-]+$/;
-const uiEntry = s
-  .refine((v) => UI_ENTRY_RE.test(v) && !v.includes("//") && !/(?:^|\/)\.\.(?:\/|$)/.test(v))
-  .optional();
+const uiEntryPath = s.refine(
+  (v) => UI_ENTRY_RE.test(v) && !v.includes("//") && !/(?:^|\/)\.\.(?:\/|$)/.test(v),
+);
+const uiEntry = uiEntryPath.optional();
+export const PluginUiSchema = z.object({
+  entry: z.union([uiEntryPath, relPath]).optional(),
+  slots: z.array(z.enum(PLUGIN_UI_SLOTS)).optional(),
+});
+export type PluginUi = z.infer<typeof PluginUiSchema>;
 const setting = z.object({ name: s, description: s, default: optS, secret: optB });
 const need = z.union([s, z.object({ optional: optB, range: s.optional() })]);
 const paths = { control: rel, runner: rel, page: rel, css: rel, migrations: rel, uiEntry };
@@ -59,6 +79,10 @@ const thermiteExt = z
   .object({
     minThermite: ver,
     ...paths,
+    category: z.string().trim().min(1).max(64).optional(),
+    provides: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+    defaultEnabled: optB,
+    ui: z.union([relPath, PluginUiSchema]).optional(),
     theme: ThemeMetaSchema.optional(),
     settings: z.array(setting).optional(),
     needs: z.record(slug, need).optional(),
@@ -71,8 +95,18 @@ const base = { name: slug, version: ver, description: s, license: s.optional() }
 const ext = z.object({ "com.usethermite": thermiteExt }).passthrough();
 export const PluginManifestSchema = z.object({ ...base, extensions: ext }).refine(
   (m) => {
-    const u = m.extensions["com.usethermite"].uiEntry;
-    return u === undefined || u.startsWith(`/v1/plugins/${m.name}/`);
+    const t = m.extensions["com.usethermite"];
+    const prefix = `/v1/plugins/${m.name}/`;
+    if (t.uiEntry !== undefined && !t.uiEntry.startsWith(prefix)) return false;
+    if (
+      typeof t.ui === "object" &&
+      t.ui.entry !== undefined &&
+      t.ui.entry.startsWith("/v1/plugins/") &&
+      !t.ui.entry.startsWith(prefix)
+    ) {
+      return false;
+    }
+    return true;
   },
   { message: "uiEntry must start with /v1/plugins/<plugin-name>/" },
 );

@@ -1,0 +1,19 @@
+name: matmul-cpu
+mode: hill_climb
+device: cpu
+objective: "Optimize the square matrix multiplication kernel in src/matmul.mjs to minimize wall-clock time_ms while preserving numerical accuracy across visible and held-out matrix sizes."
+editable_paths:
+  - src/matmul.mjs
+run: node bench.mjs --size {size} --out {out}/res.json
+check: node check.mjs {out}/res.json
+cases:
+  small: { size: 32 }
+  large: { size: 64 }
+  held: { size: 48, hidden: true }
+score:
+  metric: time_ms
+  direction: min
+  minEffect: 0.03
+git:
+  onChampion: none
+live: false

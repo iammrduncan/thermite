@@ -27,6 +27,7 @@
     "control": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/control/src/bin.ts",
     "runner": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts",
     "docs:generate": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/generate-api-docs.mjs",
+    "registries:generate": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/generate-registries.mjs",
     "check": "node scripts/check.mjs"
   },
   "devDependencies": {

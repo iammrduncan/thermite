@@ -20,6 +20,7 @@
     "./kb": "./src/kb/index.ts",
     "./git": "./src/git/index.ts",
     "./campaign": "./src/campaign/index.ts",
+    "./registries": "./src/registries.ts",
     "./telemetry": "./src/telemetry/index.ts"
   },
   "dependencies": {

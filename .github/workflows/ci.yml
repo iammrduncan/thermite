@@ -45,6 +45,8 @@ jobs:
         run: npm run check -- --all
       - name: Verify generated API/MCP/CLI reference is up to date
         run: node --experimental-strip-types scripts/generate-api-docs.mjs --check
+      - name: Verify public system registries are up to date
+        run: node --experimental-strip-types scripts/generate-registries.mjs --check
       - name: Shell syntax checks (setup.sh, deploy/thermite, join.sh)
         run: bash -n setup.sh deploy/thermite && sh -n join.sh
 
