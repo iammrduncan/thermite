@@ -531,8 +531,8 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
     ];
 
     const allManifests = [...pluginDirs, ...bundledManifests];
-    assert.equal(pluginDirs.length, 13);
-    assert.equal(allManifests.length, 15);
+    assert.equal(pluginDirs.length, 14);
+    assert.equal(allManifests.length, 16);
 
     for (const file of allManifests) {
       const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;

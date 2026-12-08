@@ -370,6 +370,12 @@ const RULES: readonly FieldRule[] = [
     (m) => m.score.maxBlocks ?? 4,
     "Updates maximum interleaved evaluation blocks.",
   ],
+  [
+    "extensions",
+    "scope",
+    (m) => optObj(m.extensions),
+    "Updates campaign plugin extension overrides.",
+  ],
   // Tier 1 — hot runtime config
   ["models", "runtime", effModels, "Updates model selection."],
   ["resources", "runtime", (m) => m.resources ?? null, "Updates compute allocation."],

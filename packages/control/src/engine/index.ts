@@ -1,4 +1,5 @@
 export * from "./advisors.ts";
+export * from "./agent-extensions.ts";
 export * from "./bootstrap.ts";
 export * from "./diagnostics.ts";
 export * from "./judge.ts";

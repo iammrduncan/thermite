@@ -4,7 +4,12 @@ import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { matchGitCredential, validateSafeRepoUrl } from "@thermite/core/git";
-import type { PluginEndpointAuth, PluginHost, PluginSql } from "@thermite/core/plugin";
+import type {
+  PluginEndpointAuth,
+  PluginHost,
+  PluginSql,
+  RouteAuthMeta,
+} from "@thermite/core/plugin";
 import {
   type Capability,
   checkPolicyAccess,
@@ -772,13 +777,27 @@ async function peekJoin(sql: PluginSql, b: Obj, nowMs: number) {
   const grant = { ...g1, ...g2, capabilities: ["compute:manage" as const] };
   return { t, auth: { principalId: g1.id, grant, nowMs } satisfies Api.DoorAuth };
 }
-export const isOwnerSessionAuth = (auth: Api.DoorAuth | null): boolean =>
-  Boolean(
-    auth?.grant &&
-      auth.grant.principalKind === "owner_session" &&
-      !auth.principalId.startsWith("token:") &&
-      (auth.grant.id.startsWith("session:") || auth.grant.id === "loopback-dev"),
-  );
+
+export { isDirectOwnerSessionAuth, isOwnerSessionAuth } from "@thermite/core/api";
+
+function toRouteAuthMeta(auth: Api.DoorAuth | null): RouteAuthMeta | undefined {
+  if (!auth) return undefined;
+  const role = auth.callerKind ?? auth.grant?.principalKind;
+  const authMethod = auth.principalId.startsWith("token:")
+    ? "bearer"
+    : auth.grant?.id === "loopback-dev"
+      ? "loopback"
+      : auth.grant?.id.startsWith("session:")
+        ? "owner_session"
+        : (auth.grant?.principalKind ?? "anonymous");
+  return {
+    principalId: auth.principalId,
+    ...(role !== undefined ? { role } : {}),
+    authMethod,
+    viaWebPairing: Boolean(auth.viaWebPairing),
+  };
+}
+
 export async function authorizePluginEndpoint(
   req: A.RequestLike,
   sql: PluginSql,
@@ -798,7 +817,14 @@ export async function authorizePluginEndpoint(
   if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Authentication required.");
   if (endpointAuth === "authenticated") return auth;
   if (endpointAuth === "owner") {
-    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", "Owner session required.");
+    if (!Api.isDirectOwnerSessionAuth(auth)) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        auth.viaWebPairing
+          ? "Direct owner session required (blocked via web pairing)."
+          : "Owner session required.",
+      );
+    }
     return auth;
   }
   const dec = evaluatePolicy(
@@ -855,7 +881,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
   const requireOwnerSession = async (req: IncomingMessage, message: S): Promise<Api.DoorAuth> => {
     const auth = await A.authenticateRequest(req, sql, authOpts());
     if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
-    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", message);
+    if (!Api.isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", message);
     return auth;
   };
   const recordAudit = async (action: S, capability: Capability, auth: Api.DoorAuth) => {
@@ -945,7 +971,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         }
         const ok = Boolean(auth?.grant);
         const profile =
-          isOwnerSessionAuth(auth) && auth?.grant
+          Api.isOwnerSessionAuth(auth) && auth?.grant
             ? auth.grant.grantedBy !== "loopback"
               ? await A.getOwnerProfile(sql, auth.grant.grantedBy)
               : await A.getFirstOwnerProfile(sql)
@@ -1455,7 +1481,16 @@ export function createRestHandler(opts: RestHandlerOptions) {
           };
           let out: Awaited<ReturnType<typeof ep.handler>>;
           try {
-            out = await ep.handler({ method, path: p, headers, query, body, signal });
+            const routeAuth = toRouteAuthMeta(pluginAuth);
+            out = await ep.handler({
+              method,
+              path: p,
+              headers,
+              query,
+              body,
+              signal,
+              ...(routeAuth ? { auth: routeAuth } : {}),
+            });
           } catch (handlerErr) {
             const errStatus = isThermiteError(handlerErr) ? handlerErr.status : 500;
             const errCode = isThermiteError(handlerErr) ? handlerErr.code : "INTERNAL";

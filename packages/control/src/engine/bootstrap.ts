@@ -25,6 +25,12 @@ import type { ControlRecord } from "../record/index.ts";
 import type { LogIngestWriter } from "../telemetry/index.ts";
 import { matchesEditablePaths, type WorktreeManager } from "../walls/index.ts";
 import {
+  appendExtensionPrompt,
+  type GetAgentExtensionApprovalsFn,
+  type IsOfflineModeFn,
+  resolveSessionAgentExtensions,
+} from "./agent-extensions.ts";
+import {
   aggregateModelUsage,
   type EngineKbBriefFn,
   type EngineKbToolsFn,
@@ -145,6 +151,8 @@ export type TeacherBootstrapDeps = R<{
   now?: () => number;
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
+  getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
+  isOfflineMode?: IsOfflineModeFn;
 }>;
 
 export type TeacherBootstrapResult =
@@ -485,6 +493,16 @@ export function renderBootstrappedCampaignYaml(
         lines.push("  briefing:");
         for (const b of kb.briefing) lines.push(`    - ${yamlFlowObj(b)}`);
       }
+    }
+  }
+
+  if (orig.extensions && Object.keys(orig.extensions).length) {
+    const entries = Object.entries(orig.extensions).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    lines.push("extensions:");
+    for (const [slug, cfg] of entries) {
+      lines.push(`  ${yamlScalar(slug)}: ${yamlFlowObj(cfg)}`);
     }
   }
 
@@ -1390,28 +1408,30 @@ export async function runTeacherBootstrap(
         artifacts: m.artifacts,
       })),
     };
-    const bootstrapExtensions = deps.pluginHost?.getBootstrapExtensions?.() ?? [];
-    const extPromptSections: string[] = [];
-    const extTools: P.HarnessTool[] = [];
-    const reservedToolNames = new Set([
-      ...tools.map((t) => t.name),
-      ...readOnlyKbTools.map((t) => t.name),
-    ]);
-    for (const ext of bootstrapExtensions) {
-      if (ext.getPromptSection) {
-        const sec = (await ext.getPromptSection(extCtx))?.trim();
-        if (sec) extPromptSections.push(sec);
-      }
-      if (ext.getTools) {
-        const rawExtTools = (await ext.getTools(extCtx)) ?? [];
-        for (const tool of rawExtTools) {
-          if (tool.writes !== false) continue;
-          if (reservedToolNames.has(tool.name)) continue;
-          reservedToolNames.add(tool.name);
-          extTools.push(tool);
-        }
-      }
-    }
+    const resolvedExt = await resolveSessionAgentExtensions({
+      pluginHost: deps.pluginHost,
+      runId,
+      campaignId: run.campaignId,
+      mode: manifest.mode,
+      role: "teacher",
+      stage: "bootstrap",
+      nowMs: now(),
+      device: manifest.device,
+      ...(campaign.repoUrl || manifest.repo ? { repoUrl: campaign.repoUrl ?? manifest.repo } : {}),
+      ...(manifest.objective || run.bootstrap?.objective
+        ? { objective: manifest.objective ?? run.bootstrap?.objective }
+        : {}),
+      ...(extCtx.machines ? { machines: extCtx.machines } : {}),
+      ...(manifest.extensions ? { campaignExtensions: manifest.extensions } : {}),
+      ...(deps.getAgentExtensionApprovals
+        ? { getAgentExtensionApprovals: deps.getAgentExtensionApprovals }
+        : {}),
+      ...(deps.isOfflineMode ? { isOfflineMode: deps.isOfflineMode } : {}),
+      additionalReservedToolNames: [
+        ...tools.map((t) => t.name),
+        ...readOnlyKbTools.map((t) => t.name),
+      ],
+    });
     const baseInstructions =
       manifest.mode === "goal"
         ? "You are Thermite's Teacher setting up a goal campaign from a plain-English objective. " +
@@ -1425,9 +1445,7 @@ export async function runTeacherBootstrap(
       matchedMachines,
       deviceHints,
     });
-    const prompt = extPromptSections.length
-      ? `${basePrompt}\n\n${extPromptSections.join("\n\n")}`
-      : basePrompt;
+    const prompt = appendExtensionPrompt(basePrompt, resolvedExt.promptMarkdown);
 
     const events: P.HarnessEvent[] = [];
     let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
@@ -1447,7 +1465,7 @@ export async function runTeacherBootstrap(
         credentials,
         ...(onCredentials ? { onCredentials } : {}),
         instructions,
-        tools: [...tools, ...readOnlyKbTools, ...extTools],
+        tools: [...tools, ...readOnlyKbTools, ...resolvedExt.allSessionTools],
         workspaceDir: activeZone.workspaceDir,
       });
       const turnOpts = signal ? { limits, signal } : { limits };
@@ -1496,11 +1514,29 @@ export async function runTeacherBootstrap(
     }
 
     let acceptedProposal = proposed as ProposedRaw;
-    if (acceptedProposal.runtime?.mounts?.length && bootstrapExtensions.length > 0) {
+    const mountNormalizers: Pick<P.AgentRoleExtension, "id" | "normalizeProposedMount">[] = [];
+    const seenNormalizerIds = new Set<string>();
+    for (const ext of deps.pluginHost?.getAgentExtensions?.() ?? []) {
+      if (
+        (ext.roles === undefined || ext.roles.includes("teacher")) &&
+        typeof ext.normalizeProposedMount === "function" &&
+        !seenNormalizerIds.has(ext.id)
+      ) {
+        seenNormalizerIds.add(ext.id);
+        mountNormalizers.push(ext);
+      }
+    }
+    for (const ext of deps.pluginHost?.getBootstrapExtensions?.() ?? []) {
+      if (typeof ext.normalizeProposedMount === "function" && !seenNormalizerIds.has(ext.id)) {
+        seenNormalizerIds.add(ext.id);
+        mountNormalizers.push(ext);
+      }
+    }
+    if (acceptedProposal.runtime?.mounts?.length && mountNormalizers.length > 0) {
       const normalizedMounts: M.CampaignRuntimeMount[] = [];
       for (const rawMount of acceptedProposal.runtime.mounts) {
         let curMount = rawMount;
-        for (const ext of bootstrapExtensions) {
+        for (const ext of mountNormalizers) {
           if (ext.normalizeProposedMount) {
             curMount = await ext.normalizeProposedMount(curMount, extCtx);
           }

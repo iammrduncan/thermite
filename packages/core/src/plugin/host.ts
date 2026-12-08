@@ -3,6 +3,13 @@ import { assertPluginCapability } from "../api/index.ts";
 import { ThermiteError, type ThermiteErrorCode } from "../errors.ts";
 import type { DomainEvent } from "../machine/index.ts";
 import { type Capability, CORE_CAPABILITIES, type PolicyGrant } from "../policy/index.ts";
+import {
+  type AgentExtensionContext,
+  type AgentRoleExtension,
+  type ResolveAgentExtensionsOptions,
+  type ResolvedAgentExtensions,
+  resolveAgentRoleExtensions,
+} from "./agent-extensions.ts";
 import { compareSemver, DEFAULT_PLUGIN_BREAKS, type PluginBreakRule, unfit } from "./fit.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type * as K from "./kb.ts";
@@ -41,6 +48,7 @@ type O2 = { callAction: CallFn; registerPluginActions?: RegFn };
 type O3 = {
   unregisterPluginActions?: (p: string) => void;
   verifyGrant?: VerG;
+  isOfflineMode?: () => Promise<boolean> | boolean;
   dispatchMachineArtifactOp?: (
     pluginName: string,
     req: T.MachineArtifactOpRequest,
@@ -170,6 +178,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     runtimeArtifactProviders: new Map<string, T.RuntimeArtifactProvider>(),
     artifactPrepTokenProviders: new Map<string, T.ArtifactPrepTokenProvider>(),
     bootstrapExtensions: new Map<string, T.BootstrapExtension>(),
+    agentExtensions: new Map<string, AgentRoleExtension>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -284,6 +293,23 @@ export function createPluginHost(opts: PluginHostOptions) {
         if (!extId) throw err("VALIDATION_ERROR", "BootstrapExtension id must be non-empty.");
         put(reg.bootstrapExtensions, extId, wrapBootstrapExtension(ext), "BootstrapExtension");
       },
+      registerAgentExtension: (ext) => {
+        const extId = ext.id?.trim();
+        if (!extId) throw err("VALIDATION_ERROR", "AgentRoleExtension id must be non-empty.");
+        if (ext.pluginName !== undefined && ext.pluginName !== name) {
+          throw err(
+            "FORBIDDEN",
+            `Plugin "${name}" cannot register AgentRoleExtension for plugin "${ext.pluginName}".`,
+          );
+        }
+        put(
+          reg.agentExtensions,
+          extId,
+          { ...ext, id: extId, pluginName: name },
+          "AgentRoleExtension",
+        );
+      },
+      isOfflineMode: async () => Boolean(await opts.isOfflineMode?.()),
       dispatchMachineArtifactOp: async (req) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
         if (!opts.dispatchMachineArtifactOp) {
@@ -365,5 +391,22 @@ export function createPluginHost(opts: PluginHostOptions) {
     getBootstrapExtensions: (): readonly T.BootstrapExtension[] => [
       ...reg.bootstrapExtensions.values(),
     ],
+    agentExtensions: reg.agentExtensions as ReadonlyMap<string, AgentRoleExtension>,
+    getAgentExtensions: (): readonly AgentRoleExtension[] => [...reg.agentExtensions.values()],
+    isOfflineMode: async (): Promise<boolean> => Boolean(await opts.isOfflineMode?.()),
+    resolveAgentExtensions: async (
+      ctx: Omit<AgentExtensionContext, "offlineMode"> & { readonly offlineMode?: boolean },
+      resolveOpts?: ResolveAgentExtensionsOptions,
+    ): Promise<ResolvedAgentExtensions> => {
+      const offlineMode =
+        ctx.offlineMode !== undefined ? ctx.offlineMode : Boolean(await opts.isOfflineMode?.());
+      const fullCtx: AgentExtensionContext = { ...ctx, offlineMode };
+      return resolveAgentRoleExtensions([...reg.agentExtensions.values()], fullCtx, {
+        ...resolveOpts,
+        bootstrapExtensions: resolveOpts?.bootstrapExtensions ?? [
+          ...reg.bootstrapExtensions.values(),
+        ],
+      });
+    },
   };
 }

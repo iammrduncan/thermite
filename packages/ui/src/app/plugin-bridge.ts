@@ -2,7 +2,12 @@ import * as parts from "@iammrduncan/magnesium/parts";
 import * as primitives from "@iammrduncan/magnesium/primitives";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
-import { PLUGIN_UI_SLOTS, type PluginUiSlot } from "@thermite/core/plugin";
+import {
+  type CampaignExtensionOverride,
+  type CampaignExtensions,
+  PLUGIN_UI_SLOTS,
+  type PluginUiSlot,
+} from "@thermite/core/plugin";
 import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom";
 import type * as Api from "./api.ts";
@@ -23,7 +28,9 @@ export type PluginTabSpec = {
   visible?: () => boolean;
   render: (ctx: PluginTabContext) => ReactNode;
 };
+export { type CampaignExtensionOverride, type CampaignExtensions, PLUGIN_UI_SLOTS };
 export type PluginSlotName = PluginUiSlot;
+export type CampaignExtensionsChangeHandler = (next: CampaignExtensions | null | undefined) => void;
 export type PluginRunSlotContext = Readonly<{
   run: Api.RunDetail;
   attempts: readonly Api.AttemptSummary[];
@@ -40,15 +47,64 @@ type SlotCbs = {
   runContext?: PluginRunSlotContext;
   surface?: RuntimeArtifactsSurface;
   mode?: string;
+  campaignMode?: string;
+  runId?: string;
   device?: string;
   machines?: readonly Api.MachineSummary[];
   runtime?: Partial<Api.CampaignRuntimeSpec>;
   onRuntimeChange?: (next: Partial<Api.CampaignRuntimeSpec>) => void;
+  extensions?: CampaignExtensions;
+  onChangeExtensions?: CampaignExtensionsChangeHandler;
+  /** Alias for `extensions` matching the Wave C plugin slot context contract. */
+  campaignExtensions?: CampaignExtensions;
+  /** Alias for `onChangeExtensions` matching the Wave C plugin slot context contract. */
+  onCampaignExtensionsChange?: CampaignExtensionsChangeHandler;
   disabled?: boolean;
   canEditJudge?: boolean;
   machine?: Api.MachineSummary;
 };
 export type PluginSlotContext = PluginTabContext & SlotCbs;
+
+/**
+ * Normalizes campaign plugin extension overrides so empty records or pure
+ * `{ inheritWorkspaceDefaults: true }` entries collapse to `undefined` (omitted from YAML).
+ */
+export function normalizeCampaignExtensions(
+  raw: CampaignExtensions | null | undefined,
+): CampaignExtensions | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: Record<string, CampaignExtensionOverride> = {};
+  for (const [slug, cfg] of Object.entries(raw)) {
+    if (!cfg || typeof cfg !== "object") continue;
+    const roleOverrides: Record<string, Record<string, boolean>> = {};
+    if (cfg.roleOverrides && typeof cfg.roleOverrides === "object") {
+      for (const [key, inner] of Object.entries(cfg.roleOverrides)) {
+        if (!inner || typeof inner !== "object") continue;
+        const boolEntries = Object.entries(inner).filter(([, v]) => typeof v === "boolean");
+        if (boolEntries.length > 0) {
+          roleOverrides[key] = Object.fromEntries(boolEntries);
+        }
+      }
+    }
+    const cleaned: CampaignExtensionOverride = {
+      ...(cfg.enabled !== undefined ? { enabled: cfg.enabled } : {}),
+      ...(cfg.inheritWorkspaceDefaults !== undefined
+        ? { inheritWorkspaceDefaults: cfg.inheritWorkspaceDefaults }
+        : {}),
+      ...(cfg.disabledIds && cfg.disabledIds.length > 0
+        ? { disabledIds: [...cfg.disabledIds] }
+        : {}),
+      ...(cfg.enabledIds && cfg.enabledIds.length > 0 ? { enabledIds: [...cfg.enabledIds] } : {}),
+      ...(Object.keys(roleOverrides).length > 0 ? { roleOverrides } : {}),
+    };
+    const keys = Object.keys(cleaned);
+    if (keys.length === 0 || (keys.length === 1 && cleaned.inheritWorkspaceDefaults === true)) {
+      continue;
+    }
+    out[slug] = cleaned;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 type SlotMeta = {
   slot: PluginSlotName;
   label?: string;
@@ -66,7 +122,7 @@ const ActEl = parts.Act as ComponentType<{
 }>;
 
 export class PluginErrorBoundary extends React.Component<
-  { pluginName: string; fallback?: ReactNode; children: ReactNode },
+  { pluginName: string; fallback?: ReactNode; children?: ReactNode },
   { error: string }
 > {
   override state = { error: "" };
@@ -257,6 +313,76 @@ export const usePluginSlots = (s: PluginSlotName) => {
   const snap = () => getSlots(s);
   return useSyncExternalStore(subscribe, snap, snap);
 };
+
+export type PluginSlotProps = Readonly<{
+  slot: PluginSlotName;
+  client: ThermiteClient;
+  className?: string;
+  testId?: string;
+  /** Optional node rendered before the slot container strictly when >= 1 plugin is registered. */
+  leading?: ReactNode;
+  /** Optional node rendered after the slot container strictly when >= 1 plugin is registered. */
+  trailing?: ReactNode;
+}> &
+  Omit<SlotCbs, "campaignExtensions" | "onCampaignExtensionsChange">;
+
+/**
+ * Renders every plugin registered on `slot` inside a `PluginErrorBoundary`.
+ * Guarantees strictly 0 DOM nodes (returns `null`) when no plugin is registered on the slot.
+ */
+export function PluginSlot(props: PluginSlotProps): ReactNode {
+  const slots = usePluginSlots(props.slot);
+  if (slots.length === 0) return null;
+
+  const {
+    slot: _slot,
+    client,
+    className,
+    testId,
+    leading,
+    trailing,
+    mode,
+    campaignMode,
+    extensions,
+    onChangeExtensions,
+    ...rest
+  } = props;
+  const effectiveMode = campaignMode ?? mode;
+
+  const children = slots.map((spec) =>
+    React.createElement(
+      PluginErrorBoundary,
+      { key: spec.id, pluginName: spec.pluginName },
+      spec.render({
+        client,
+        pluginId: spec.id,
+        ...rest,
+        ...(effectiveMode !== undefined
+          ? { mode: effectiveMode, campaignMode: effectiveMode }
+          : {}),
+        ...(extensions !== undefined ? { extensions, campaignExtensions: extensions } : {}),
+        ...(onChangeExtensions !== undefined
+          ? {
+              onChangeExtensions,
+              onCampaignExtensionsChange: onChangeExtensions,
+            }
+          : {}),
+      }),
+    ),
+  );
+
+  const body = React.createElement(
+    "div",
+    {
+      className: className ?? "flex flex-col gap-3",
+      ...(testId ? { "data-testid": testId } : {}),
+    },
+    ...children,
+  );
+
+  if (!leading && !trailing) return body;
+  return React.createElement(React.Fragment, null, leading ?? null, body, trailing ?? null);
+}
 export const readSetupTab = () => {
   const tab = nextSetup[0] ?? setupSeg(window.location.hash);
   if (nextSetup.length) queueMicrotask(() => void nextSetup.splice(0));

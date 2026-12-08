@@ -43,7 +43,7 @@ These invariants apply to every change. Most are enforced automatically by `npm 
 2. **UI-on-Top:**
    - `packages/ui` talks to Control through `@thermite/core/client` (`createThermiteClient`) for every action registered in `CORE_ACTIONS`. Never add raw `fetch` wrappers bypassing `CORE_ACTIONS`.
    - Domain rules, parsers, state reducers, and contracts live in `@thermite/core`, not inside React views.
-   - Respect the locked Core IA and the 11 named plugin UI slots in [docs/plan/v1/design-plan.md](docs/plan/v1/design-plan.md) (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `runtime.artifacts`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`, `compute.machine.summary`, `compute.machine.detail`).
+   - Respect the locked Core IA and the 12 named plugin UI slots in [docs/plan/v1/design-plan.md](docs/plan/v1/design-plan.md) (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `runtime.artifacts`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`, `compute.machine.summary`, `compute.machine.detail`, `campaign.advanced.section`).
 3. **Core + Plugins Separation:**
    - Default placement for optional capabilities is a plugin under `plugins/`. Core holds only what every run needs, what plugins plug into, or what Thermite needs to run (with bundled default-on `git-sync` on `PluginApi` per Decision #9).
    - Unused or disabled plugins cost `0` processes, `0` timers, `0` DB tables, and `0` UI bundle bytes. Plugin state lives strictly in `plugin_<name>` PostgreSQL schemas (`PluginSql`), never core migrations.

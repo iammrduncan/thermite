@@ -1,4 +1,5 @@
 export * from "./actions.ts";
+export * from "./auth.ts";
 export * from "./door.ts";
 export * from "./schema.ts";
 export * from "./types.ts";

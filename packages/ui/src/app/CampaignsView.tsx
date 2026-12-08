@@ -1,5 +1,15 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
+import {
+  applyCampaignManifestPatch,
+  type CampaignExtensions,
+  CampaignExtensionsSchema,
+  parseCampaignYaml,
+  parseSimpleYaml,
+  patchCampaignYamlTopLevel,
+  yamlFlowObj,
+  yamlScalar,
+} from "@thermite/core/campaign";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   CheckIcon,
@@ -61,7 +71,12 @@ import {
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { NewCampaignTemplateModal } from "./NewCampaignTemplateModal.tsx";
-import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
+import {
+  normalizeCampaignExtensions,
+  PluginErrorBoundary,
+  PluginSlot,
+  usePluginSlots,
+} from "./plugin-bridge.ts";
 import {
   clampResourceAllocation,
   defaultMultiMachineAllocation,
@@ -104,6 +119,51 @@ export function extractRepoUrlFromYaml(yaml: string): string {
     value = value.slice(1, -1).trim();
   }
   return value;
+}
+
+export function extractCampaignExtensionsFromYaml(yaml: string): CampaignExtensions | undefined {
+  if (!yaml.trim()) return undefined;
+  const parsed = parseCampaignYaml(yaml);
+  if (parsed.manifest?.extensions) {
+    return normalizeCampaignExtensions(parsed.manifest.extensions);
+  }
+  try {
+    const raw = parseSimpleYaml(yaml);
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.extensions) {
+      const checked = CampaignExtensionsSchema.safeParse(raw.extensions);
+      if (checked.success) return normalizeCampaignExtensions(checked.data);
+    }
+  } catch {
+    // Ignore incomplete raw YAML while editing.
+  }
+  return undefined;
+}
+
+export function applyExtensionsToCampaignYaml(
+  baseYaml: string,
+  rawExtensions: CampaignExtensions | null | undefined,
+): string {
+  const normalized = normalizeCampaignExtensions(rawExtensions);
+  if (!normalized && !/^\s*extensions\s*:/m.test(baseYaml)) {
+    return baseYaml;
+  }
+  const parsed = parseCampaignYaml(baseYaml);
+  if (parsed.manifest) {
+    const nextManifest = applyCampaignManifestPatch(parsed.manifest, {
+      extensions: normalized ?? null,
+    });
+    return patchCampaignYamlTopLevel(baseYaml, ["extensions"], nextManifest).trimEnd();
+  }
+  const cleanedBase = baseYaml.replace(/\r\n/g, "\n").trimEnd();
+  if (!normalized) return cleanedBase;
+  const checked = CampaignExtensionsSchema.safeParse(normalized);
+  if (!checked.success || Object.keys(checked.data).length === 0) return cleanedBase;
+  const entries = Object.entries(checked.data).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const extLines = [
+    "extensions:",
+    ...entries.map(([slug, cfg]) => `  ${yamlScalar(slug)}: ${yamlFlowObj(cfg)}`),
+  ];
+  return `${cleanedBase}\n${extLines.join("\n")}`;
 }
 
 export function resolveCampaignGitAuth(
@@ -1105,6 +1165,7 @@ export function CampaignsView({
   const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
   const [parallelism, setParallelism] = useState<Api.RunParallelismConfig | undefined>(undefined);
   const [modelConfig, setModelConfig] = useState<Api.RunModelConfig>({});
+  const [extensions, setExtensions] = useState<CampaignExtensions | undefined>(undefined);
   const [gitAuthChoice, setGitAuthChoice] = useState<GitAuthChoice>("auto");
   const [autoGitCheck, setAutoGitCheck] = useState<Api.GitCheckSummary | null>(null);
   const [autoGitProbing, setAutoGitProbing] = useState(false);
@@ -1139,6 +1200,7 @@ export function CampaignsView({
         setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
       }
       setParallelism(poolExtras.parallelism);
+      setExtensions(extractCampaignExtensionsFromYaml(cloned.yaml));
       setDraft(parsed);
       const updatedYaml =
         cloned.name && /^name\s*:/m.test(cloned.yaml)
@@ -1233,6 +1295,21 @@ export function CampaignsView({
     setModelConfig(next);
     setDryRun(null);
   };
+  const onExtensionsChange = (next: CampaignExtensions | null | undefined) => {
+    const normalized = normalizeCampaignExtensions(next);
+    if (normalized) {
+      const checked = CampaignExtensionsSchema.safeParse(normalized);
+      if (!checked.success) {
+        setFormErr(checked.error.issues.map((i) => i.message).join("; "));
+        return;
+      }
+      setExtensions(checked.data);
+    } else {
+      setExtensions(undefined);
+    }
+    setFormErr("");
+    setDryRun(null);
+  };
 
   const patchDraft = (patch: Partial<StructuredDraft>) => {
     setDraft((p) => ({ ...p, ...patch }));
@@ -1295,16 +1372,19 @@ export function CampaignsView({
 
   const generatedYaml = useMemo(
     () =>
-      buildStructuredYaml(
-        draft,
-        allocation,
-        modelConfig,
-        providers,
-        catalog,
-        knowledge,
-        parallelism,
+      applyExtensionsToCampaignYaml(
+        buildStructuredYaml(
+          draft,
+          allocation,
+          modelConfig,
+          providers,
+          catalog,
+          knowledge,
+          parallelism,
+        ),
+        extensions,
       ),
-    [draft, allocation, modelConfig, providers, catalog, knowledge, parallelism],
+    [draft, allocation, modelConfig, providers, catalog, knowledge, parallelism, extensions],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
 
@@ -1415,6 +1495,7 @@ export function CampaignsView({
         setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
       }
       if (poolExtras.parallelism !== undefined) setParallelism(poolExtras.parallelism);
+      setExtensions(extractCampaignExtensionsFromYaml(rawYaml));
       setDraft((prev) => parseYamlToStructured(rawYaml, prev));
       setRawYamlMode(false);
     }
@@ -1446,16 +1527,21 @@ export function CampaignsView({
           : {};
     allocTouched.current = false;
     setAllocation(nextAlloc);
+    const tplExtensions = extractCampaignExtensionsFromYaml(tpl.yaml);
+    setExtensions(tplExtensions);
     setDraft(parsed);
     setRawYaml(
-      buildStructuredYaml(
-        parsed,
-        nextAlloc,
-        modelConfig,
-        providers,
-        catalog,
-        knowledge,
-        parallelism,
+      applyExtensionsToCampaignYaml(
+        buildStructuredYaml(
+          parsed,
+          nextAlloc,
+          modelConfig,
+          providers,
+          catalog,
+          knowledge,
+          parallelism,
+        ),
+        tplExtensions,
       ),
     );
     setSelectedTemplateLabel(tpl.name);
@@ -1476,6 +1562,7 @@ export function CampaignsView({
           : {};
     allocTouched.current = false;
     setAllocation(nextAlloc);
+    setExtensions(undefined);
     setDraft(next);
     setRawYaml(
       buildStructuredYaml(next, nextAlloc, modelConfig, providers, catalog, knowledge, parallelism),
@@ -2544,6 +2631,21 @@ export function CampaignsView({
                         </span>
                       </M.Callout>
                     )}
+
+                    <PluginSlot
+                      slot="campaign.advanced.section"
+                      client={client}
+                      surface="create"
+                      campaignMode={draft.mode}
+                      device={draft.device}
+                      machines={compute.data?.machines ?? []}
+                      extensions={extensions}
+                      onChangeExtensions={onExtensionsChange}
+                      disabled={busy !== null}
+                      navigate={onNavigate}
+                      testId="campaign-advanced-section-slot"
+                      trailing={<P.Separator />}
+                    />
 
                     {draft.mode === "goal" && (
                       <>

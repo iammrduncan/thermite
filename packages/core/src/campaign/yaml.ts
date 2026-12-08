@@ -43,13 +43,22 @@ import {
   type RunKbConfig,
   type RunMode,
 } from "../machine/index.ts";
+import {
+  type CampaignExtensionOverride,
+  CampaignExtensionOverrideSchema,
+  type CampaignExtensions,
+  CampaignExtensionsSchema,
+} from "../plugin/agent-extensions.ts";
 import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
 
+export type { CampaignExtensionOverride, CampaignExtensions };
 export {
   ARTIFACT_DIGEST_RE,
   ARTIFACT_PROVIDER_ID_RE,
   CampaignBuildCacheInputSchema,
   CampaignBuildCacheSchema,
+  CampaignExtensionOverrideSchema,
+  CampaignExtensionsSchema,
   CampaignRuntimeInputSchema,
   CampaignRuntimeMountSchema,
   CampaignRuntimeSchema,
@@ -659,6 +668,7 @@ const M9 = {
   informationalMetrics: arr(MetricSpecS).optional(),
   guards: arr(GuardMetricS).optional(),
   knowledge: KnowledgeS.optional(),
+  extensions: CampaignExtensionsSchema.optional(),
 };
 const M_AL =
   "providerKind:provider_kind providerId:provider_id modelId:model_id modelId:model".split(" ");
@@ -964,6 +974,27 @@ const normKnowledge = (v: unknown): unknown => {
   if (k.briefing !== undefined) k.briefing = normBriefing(k.briefing);
   return k;
 };
+const normExtensionOverride = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const o1 = al(
+    v,
+    "inheritWorkspaceDefaults:inherit_workspace_defaults",
+    "disabledIds:disabled_ids",
+    "enabledIds:enabled_ids",
+    "roleOverrides:role_overrides",
+  );
+  delete o1.inherit_workspace_defaults;
+  delete o1.disabled_ids;
+  delete o1.enabled_ids;
+  delete o1.role_overrides;
+  return o1;
+};
+const normExtensions = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const out: Obj = {};
+  for (const [k, val] of Object.entries(v)) out[k] = normExtensionOverride(val);
+  return out;
+};
 const normManifest = (i: unknown) => {
   if (!isObj(i)) return i;
   const o1 = al(
@@ -1044,6 +1075,8 @@ const normManifest = (i: unknown) => {
     o1.informationalMetrics = o1.tertiaryMetrics;
   }
   if (o1.knowledge !== undefined) o1.knowledge = normKnowledge(o1.knowledge);
+  if (o1.extensions === null) delete o1.extensions;
+  else if (o1.extensions !== undefined) o1.extensions = normExtensions(o1.extensions);
   if (o1.model !== undefined) o1.model = normSpec(o1.model);
   if (o1.models !== undefined) o1.models = normModels(o1.models);
   return o1;

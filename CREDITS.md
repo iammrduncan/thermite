@@ -169,6 +169,16 @@ In-place verified plugin archive extraction (`packages/control/src/plugins/tar.t
 | [POSIX.1-2001 USTAR Archive Format](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html) (IEEE Std 1003.1) | IEEE & The Open Group | Standard format specification (studied only; no code copied) | 512-byte USTAR header layout, octal field framing, and header checksum rules implemented in Thermite's zero-dependency streaming tar/gzip plugin extractor with a strict typeflag allowlist (`"0"`, `"\0"`, `"5"` only) and pre-extraction SHA-256 verification. |
 | [Semantic Versioning 2.0.0 (`SemVer`)](https://semver.org/) | Tom Preston-Werner & contributors | CC BY 3.0 (specification studied only; no code copied) | Precedence and prerelease ordering rules implemented in Thermite's pure Sans-I/O `parseSemver`, `compareSemver`, `isVersionNewer`, `classifyRunnerVersion`, and Control prerelease-vs-stable release channel resolution. |
 
+### Thermite v1 Agent Role Extensions & Optional Skills / MCP Plugin (Specifications & Conventions Studied)
+
+Core's structural 5-role `AgentRoleExtension` seam (`packages/core/src/plugin/agent-extensions.ts`) and optional default-OFF `plugins/skills-mcp` plugin implement the following open protocol and archive specifications from scratch on Node.js 22 built-ins (`fetch`, `node:zlib`, `node:crypto`, `node:child_process`; zero SDK or third-party code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [Model Context Protocol (`MCP`) Specification](https://github.com/modelcontextprotocol/specification) & [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification) | Anthropic & MCP contributors; JSON-RPC Working Group | MIT (`MCP` specification); public specification (`JSON-RPC 2.0`; studied only, zero SDK copied) | Streamable-HTTP JSON-RPC 2.0 (`tools/list`, `tools/call`) and stdio transports, plus tool read-only/destructive annotations (`readOnlyHint`, `destructiveHint`) informing Core's Trust-Wall and `plugins/skills-mcp`'s fail-closed per-tool allowlists. |
+| [Agent Skills (`SKILL.md`) Package Format](https://agentskills.io/) & [`skills.sh`](https://skills.sh/) | Anthropic & Agent Skills contributors; Vercel Labs | Open specification / public catalog (studied only; no code copied) | Multi-file static UTF-8 `SKILL.md` + `references/`/`templates/`/`examples/`/`scripts/` package layout, with Thermite enforcing canonical manifest SHA-256 verification and strictly non-executable static text surfacing (`scripts/` never executed). |
+| [PKWARE ZIP AppNote (`.ZIP` File Format Specification)](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) & [DEFLATE (`RFC 1951`)](https://www.rfc-editor.org/rfc/rfc1951) | PKWARE, Inc.; The IETF | Standard format specifications (studied only; no code copied) | Central-directory and local-header parsing implemented from scratch over Node 22 `node:zlib` `inflateRaw` with strict `<= 512 KiB` decompression bounds, rejecting encrypted entries, symlinks, NUL/binary bytes, and path traversal on skill package uploads. |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

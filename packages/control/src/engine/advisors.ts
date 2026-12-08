@@ -4,6 +4,14 @@ import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
+  appendExtensionPrompt,
+  extractSafeManifestMeta,
+  type GetAgentExtensionApprovalsFn,
+  type GetCampaignExtensionsFn,
+  type IsOfflineModeFn,
+  resolveSessionAgentExtensions,
+} from "./agent-extensions.ts";
+import {
   type AdvisorEffect,
   type AdvisorHandler,
   type AdvisorOutput,
@@ -134,6 +142,9 @@ export type AdvisorRunnerDeps = R<{
   pluginHost?: P.PluginHost;
   getSystem1Config?: (run: M.RunState) => System1JudgeConfig | undefined;
   system1TimeoutMs?: number;
+  getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
+  isOfflineMode?: IsOfflineModeFn;
+  getCampaignExtensions?: GetCampaignExtensionsFn;
 }>;
 
 export type AdvisorRunner = R<{
@@ -935,8 +946,45 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     // Defense-in-depth: Auditor MUST NEVER receive kb_write (prevents leaking hidden evidence to worker-readable KB).
     const kbTools =
       kbRole === "auditor" ? rawKbTools.filter((t) => t.name !== "kb_write") : rawKbTools;
+    const extRole: P.AgentExtensionRole =
+      kbRole === "combiner"
+        ? "combiner"
+        : kbRole === "auditor"
+          ? "auditor"
+          : kbRole === "reviewer"
+            ? "reviewer"
+            : "teacher";
+    const extStage: P.AgentExtensionStage = kbRole === "combiner" ? "synthesis" : "advisor";
+    const meta = extractSafeManifestMeta(run.campaignYaml);
+    const campaignExtensions =
+      extRole === "combiner"
+        ? undefined
+        : (meta.extensions ?? (await deps.getCampaignExtensions?.(run)));
+    const resolvedExt = await resolveSessionAgentExtensions({
+      pluginHost: deps.pluginHost,
+      runId: run.runId,
+      campaignId: run.campaignId,
+      mode: run.mode,
+      role: extRole,
+      stage: extStage,
+      nowMs: now(),
+      ...(attemptId ? { attemptId } : {}),
+      ...(meta.device ? { device: meta.device } : {}),
+      ...(run.remoteUrl || meta.repoUrl ? { repoUrl: run.remoteUrl ?? meta.repoUrl } : {}),
+      ...(meta.objective ? { objective: meta.objective } : {}),
+      ...(campaignExtensions ? { campaignExtensions } : {}),
+      ...(deps.getAgentExtensionApprovals
+        ? { getAgentExtensionApprovals: deps.getAgentExtensionApprovals }
+        : {}),
+      ...(deps.isOfflineMode ? { isOfflineMode: deps.isOfflineMode } : {}),
+      additionalReservedToolNames: [
+        ...extraTools.map((t) => t.name),
+        ...kbTools.map((t) => t.name),
+      ],
+    });
     const baseInstr = roleInstructions(kbRole, run.mode);
-    const instructions = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
+    const instrWithKb = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
+    const instructions = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
     const events: P.HarnessEvent[] = [];
     let text = "";
     let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
@@ -958,7 +1006,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         credentials: config.credentials,
         ...(config.onCredentials ? { onCredentials: config.onCredentials } : {}),
         instructions,
-        tools: [...extraTools, ...kbTools],
+        tools: [...extraTools, ...kbTools, ...resolvedExt.allSessionTools],
       });
       deps.steering?.registerSession({
         runId: run.runId,

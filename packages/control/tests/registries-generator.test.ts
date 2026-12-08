@@ -93,7 +93,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /15 plugins \[2 bundled\]/);
+    assert.match(res.stdout, /16 plugins \[2 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -191,16 +191,16 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 15 plugins (13 external + 2 bundled git-sync/nats) preserving live minThermite and sorted by name", () => {
+  it("includes all 16 plugins (14 external + 2 bundled git-sync/nats) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 15);
+    assert.equal(pluginsReg.plugins.length, 16);
 
     const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
-    assert.equal(external.length, 13);
+    assert.equal(external.length, 14);
     assert.deepEqual(
       bundled.map((p) => p.name),
       ["git-sync", "nats"],

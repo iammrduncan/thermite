@@ -1,3 +1,4 @@
+export * from "./agent-extensions.ts";
 export * from "./fit.ts";
 export * from "./harness.ts";
 export * from "./host.ts";

@@ -9,7 +9,12 @@ const S2 = [
   "setup.section",
   "compute.add_machine",
 ] as const;
-const S3 = ["runtime.artifacts", "compute.machine.summary", "compute.machine.detail"] as const;
+const S3 = [
+  "runtime.artifacts",
+  "compute.machine.summary",
+  "compute.machine.detail",
+  "campaign.advanced.section",
+] as const;
 export const PLUGIN_UI_SLOTS = [...S1, ...S2, ...S3] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];
 export const PLUGIN_CATEGORIES = [
@@ -23,6 +28,7 @@ export const PLUGIN_CATEGORIES = [
   "sync",
   "transport",
   "observability",
+  "extensions",
 ] as const;
 export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number] | (string & {});
 export const PLUGIN_NAME_RE = /^[a-z][a-z0-9-]*$/;

@@ -96,7 +96,7 @@ Honoring the owner's standing layout order—static operational views at top, ev
 
 ### Bounded Plugin UI Slot Contract
 
-Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into eleven explicit domain-agnostic slots so extensions never shove clutter into arbitrary screens:
+Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into twelve explicit domain-agnostic slots so extensions never shove clutter into arbitrary screens:
 
 | Slot ID | Location | Cap / Layout Rule | Reference Plugins |
 | --- | --- | --- | --- |
@@ -107,10 +107,11 @@ Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client b
 | `run.summary.main` | Run Workspace › `Summary` main area | 1-of-1 exclusive per `campaignMode`, replacing `<M.StepChart>` inside shared `PluginErrorBoundary`; never stacks or adds a second side panel | Built-in `hill_climb` / `goal` / `research` (`order: 1000`), external `CampaignPlugin` overrides (`order: 100`) |
 | `runtime.artifacts` | Campaign creation (`M.Fold` collapsed by default), Bootstrap Confirm (`Proposed runtime`), and Run Config Sheet (Tier 3 Section 2) | Domain-agnostic artifact mount editor bound to `runtime.mounts[]`; `0` DOM nodes when no artifact plugin is enabled | `machinelearning-models`, future `artifact-s3` / `artifact-gcs` / `artifact-oci` / `artifact-wasm` |
 | `knowledge.toolbar` | Knowledge search bar trailing edge | Compact toggle or filter chip | `knowledge-semantic` (`Semantic HNSW` toggle), `knowledge-ingest-pdf` |
-| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl`, `machinelearning-models` |
+| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl`, `machinelearning-models`, `skills-mcp` |
 | `compute.add_machine` | `Compute › Add machine` dialog | Enrollment transport option inside existing dialog; never adds a separate machine screen | `p2p-webrtc`, `net-wireguard` |
 | `compute.machine.summary` | `Compute` Machine List (`#/compute`) cards | Compact 1-line summary readout per active plugin (zero multi-row tables on list cards) | `machinelearning-models`, future `artifact-s3` / `artifact-oci` |
 | `compute.machine.detail` | `Compute` Machine Detail (`#/compute/:machineId`) | Full per-machine plugin inventory table, scan status, and verify/prune/rescan controls inside the dedicated detail page | `machinelearning-models`, future `artifact-s3` / `artifact-oci` / `device-*` |
+| `campaign.advanced.section` | New Campaign `Advanced` fold (all 3 modes: Hill-Climb, Goal, Research) & Run Config Sheet `Advanced` fold | Domain-agnostic per-campaign plugin extension overrides bound to Tier 2 `CampaignManifest.extensions`; `0` DOM nodes when no plugin registers on this slot | `skills-mcp`, future agent-extension plugins |
 
 ### Seven-Screen Interaction Grammar (`mockups/_completed/v1-baseline-7-screens.html`)
 

@@ -15,7 +15,12 @@ import {
   type RuntimePrepareStatus,
   sanitizeJobError,
 } from "@thermite/core/machine";
-import type { PluginHost, PluginManifest, PluginSql } from "@thermite/core/plugin";
+import type {
+  AgentExtensionApprovalRecord,
+  PluginHost,
+  PluginManifest,
+  PluginSql,
+} from "@thermite/core/plugin";
 import {
   resolveSystemRegistriesSettings,
   type SystemRegistriesSettings,
@@ -54,6 +59,7 @@ import {
   type TestProviderInput,
   type TestProviderResult,
 } from "./door/index.ts";
+import { loadAgentExtensionApprovals } from "./engine/agent-extensions.ts";
 import { sanitizeJobStepResults } from "./engine/diagnostics.ts";
 import { RunLiveBuffer } from "./engine/live-buffer.ts";
 import {
@@ -113,6 +119,7 @@ type O5 = {
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
+  getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
@@ -153,6 +160,7 @@ type S3 = {
   pluginHost?: PluginHost;
   machineTransports: ReadonlyMap<S, S>;
   liveBuffer: RunLiveBuffer;
+  getAgentExtensionApprovals(): Promise<readonly AgentExtensionApprovalRecord[]>;
 };
 export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
 
@@ -991,9 +999,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       ...(opts.bundledRegistryPaths ? { bundledPaths: opts.bundledRegistryPaths } : {}),
       ...(opts.controlVersion ? { localVersion: opts.controlVersion } : {}),
     });
+  const getAgentExtensionApprovals =
+    opts.getAgentExtensionApprovals ?? (() => loadAgentExtensionApprovals(sql));
   const d1 = { record, sql, bus: doorBus, kb, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({
     ...d1,
+    getAgentExtensionApprovals,
     wsFallbackUrl,
     busCaPem,
     dataDir: opts.dataDir,
@@ -1081,6 +1092,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     pluginHost,
     machineTransports: mt,
     liveBuffer,
+    getAgentExtensionApprovals,
   };
   const close = async () => {
     for (const s of subs) s.unsubscribe();

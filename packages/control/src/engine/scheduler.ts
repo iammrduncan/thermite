@@ -19,6 +19,14 @@ import {
   snapshotWorktreeToRef,
   type WorktreeManager,
 } from "../walls/index.ts";
+import {
+  appendExtensionPrompt,
+  extractSafeManifestMeta,
+  type GetAgentExtensionApprovalsFn,
+  type GetCampaignExtensionsFn,
+  type IsOfflineModeFn,
+  resolveSessionAgentExtensions,
+} from "./agent-extensions.ts";
 import { sanitizeJobStepResults } from "./diagnostics.ts";
 import {
   type GoalCheckOutcome,
@@ -442,6 +450,9 @@ type D6 = {
   onRecordResearch?: (input: RecordResearchHookInput) => Promise<void> | void;
   readAttemptDiff?: (input: ReadAttemptDiffInput) => Promise<unknown>;
   readAttemptLogs?: (input: ReadAttemptLogsInput) => Promise<unknown>;
+  getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
+  isOfflineMode?: IsOfflineModeFn;
+  getCampaignExtensions?: GetCampaignExtensionsFn;
 };
 export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
@@ -473,6 +484,7 @@ type TrialBase = TB1 &
     visibleCases?: Strs;
     resourceLease?: M.ResourceLease;
     workerPreviewLease?: M.ResourceLease;
+    campaignExtensions?: P.CampaignExtensions;
   };
 type MS1 = {
   snapshotDir: string;
@@ -543,6 +555,7 @@ type RS3 = {
   turnSignal?: AbortSignal;
   runSignal?: AbortSignal;
   specOverride?: M.ModelSpec;
+  campaignExtensions?: P.CampaignExtensions;
 };
 export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & EpochProv & { judgeId?: string }>;
 export type ResearchLaneRequest = R<
@@ -558,6 +571,7 @@ export type ResearchLaneRequest = R<
     turnSignal?: AbortSignal;
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
+    campaignExtensions?: P.CampaignExtensions;
     shouldStop?: () => Promise<boolean> | boolean;
   } & EpochProv
 >;
@@ -575,6 +589,7 @@ export type ResearchSynthesisRequest = R<
     turnSignal?: AbortSignal;
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
+    campaignExtensions?: P.CampaignExtensions;
     judgeId?: string;
     handoff?: M.CampaignHandoffV1;
     commitFilesToRunRepo?: (
@@ -1887,6 +1902,46 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       usage: params.usage,
     });
   }
+  async function resolveTurnExtensions(params: {
+    run: M.RunState;
+    role: P.AgentExtensionRole;
+    stage: P.AgentExtensionStage;
+    laneId?: string;
+    attemptId?: string;
+    objective?: string;
+    explicitCampaignExtensions?: P.CampaignExtensions;
+    baseTools: readonly P.HarnessTool[];
+  }) {
+    const meta = extractSafeManifestMeta(params.run.campaignYaml);
+    const campaignExtensions =
+      params.explicitCampaignExtensions ??
+      meta.extensions ??
+      (await deps.getCampaignExtensions?.(params.run));
+    return await resolveSessionAgentExtensions({
+      pluginHost: deps.pluginHost,
+      runId: params.run.runId,
+      campaignId: params.run.campaignId,
+      mode: params.run.mode,
+      role: params.role,
+      stage: params.stage,
+      nowMs: now(),
+      ...(params.laneId !== undefined ? { laneId: params.laneId } : {}),
+      ...(params.attemptId !== undefined ? { attemptId: params.attemptId } : {}),
+      ...(meta.device ? { device: meta.device } : {}),
+      ...(params.run.remoteUrl || meta.repoUrl
+        ? { repoUrl: params.run.remoteUrl ?? meta.repoUrl }
+        : {}),
+      ...((params.objective ?? meta.objective)
+        ? { objective: params.objective ?? meta.objective }
+        : {}),
+      ...(campaignExtensions ? { campaignExtensions } : {}),
+      ...(deps.getAgentExtensionApprovals
+        ? { getAgentExtensionApprovals: deps.getAgentExtensionApprovals }
+        : {}),
+      ...(deps.isOfflineMode ? { isOfflineMode: deps.isOfflineMode } : {}),
+      additionalReservedToolNames: params.baseTools.map((t) => t.name),
+    });
+  }
   async function runTurn(t: TurnReq) {
     const { config, provenance } = await resolveModel(t);
     const { model, provider, credentials, onCredentials, limits } = config;
@@ -2375,8 +2430,25 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             },
           });
         }
+        const baseSessionTools = [
+          ...buildZoneTools(zone, allowedPaths, runtimeManifest),
+          ...extraTools,
+          ...kbTools,
+        ];
+        const workerExtRole: P.AgentExtensionRole =
+          run.mode === "research" ? "worker_research" : "worker_code";
+        const resolvedExt = await resolveTurnExtensions({
+          run,
+          role: workerExtRole,
+          stage: "turn",
+          laneId,
+          attemptId,
+          explicitCampaignExtensions: req.campaignExtensions,
+          baseTools: baseSessionTools,
+        });
         const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now(), allowedPaths);
-        const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+        const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+        const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
         const t1 = {
           runId,
           attemptId,
@@ -2386,11 +2458,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         };
         const t2 = { role: "worker" as const, instr, prompt: req.prompt };
         const t3 = {
-          tools: [
-            ...buildZoneTools(zone, allowedPaths, runtimeManifest),
-            ...extraTools,
-            ...kbTools,
-          ],
+          tools: [...baseSessionTools, ...resolvedExt.allSessionTools],
           ws: zone.workspaceDir,
         };
         turn = await runTurn({
@@ -3639,10 +3707,27 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       };
       const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
       const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+      const baseResearchTools = [
+        ...buildResearchTools(archived, collected),
+        roundTool,
+        ...(proposeQuestionTool ? [proposeQuestionTool] : []),
+        ...kbTools,
+      ];
+      const resolvedExt = await resolveTurnExtensions({
+        run: curRun,
+        role: "worker_research",
+        stage: "turn",
+        laneId: lane.laneId,
+        attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
+        objective: topic,
+        explicitCampaignExtensions: req.campaignExtensions,
+        baseTools: baseResearchTools,
+      });
       const baseInstr = buildTurnInstructions(req.instructions, curRun, lane.laneId, now());
       const stanceBlock = lane.stance ? `\n\nAssigned Perspective:\n${lane.stance}` : "";
       const thesisBlock = req.thesis?.trim() ? `\n\nWorking Thesis:\n${req.thesis.trim()}` : "";
-      const instr = `${baseInstr.trimEnd()}${thesisBlock}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
+      const instrWithKb = `${baseInstr.trimEnd()}${thesisBlock}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
+      const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
       const priorSummary = curHyp?.history.length
         ? `\n\nPrevious rounds for ${lane.hypothesisId}:\n${curHyp.history
             .slice(-5)
@@ -3664,12 +3749,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         role: "research",
         instr,
         prompt,
-        tools: [
-          ...buildResearchTools(archived, collected),
-          roundTool,
-          ...(proposeQuestionTool ? [proposeQuestionTool] : []),
-          ...kbTools,
-        ],
+        tools: [...baseResearchTools, ...resolvedExt.allSessionTools],
         turnSignal: req.turnSignal,
         runSignal: req.runSignal,
         ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -3831,6 +3911,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
     const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    const baseSynthTools = [...buildResearchTools(archived, synthesisCitations), ...kbTools];
+    const resolvedExt = await resolveTurnExtensions({
+      run,
+      role: "worker_research",
+      stage: "synthesis",
+      laneId,
+      attemptId: aid,
+      objective: topic,
+      explicitCampaignExtensions: req.campaignExtensions,
+      baseTools: baseSynthTools,
+    });
     const baseInstr = buildTurnInstructions(
       req.instructions ??
         `Synthesize verified findings across all research hypotheses for "${topic}" using verbatim quotes from archived sources.`,
@@ -3838,7 +3929,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       laneId,
       now(),
     );
-    const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+    const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+    const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
     const hypSummaryLines = Object.values(run.hypotheses).map((h) => {
       const last = h.history.at(-1);
       return `- ${h.hypothesisId} (${h.status}): ${last ? `${last.decision}/${last.certainty} — ${last.summary}` : "no rounds"}`;
@@ -3861,7 +3953,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       role: "research",
       instr,
       prompt,
-      tools: [...buildResearchTools(archived, synthesisCitations), ...kbTools],
+      tools: [...baseSynthTools, ...resolvedExt.allSessionTools],
       turnSignal: req.turnSignal,
       runSignal: req.runSignal,
       ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -4060,14 +4152,26 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
     const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    const baseSessionTools = [...buildResearchTools(archived, collected), ...kbTools];
+    const resolvedExt = await resolveTurnExtensions({
+      run,
+      role: "worker_research",
+      stage: "turn",
+      laneId,
+      attemptId: aid,
+      objective: topic,
+      explicitCampaignExtensions: req.campaignExtensions,
+      baseTools: baseSessionTools,
+    });
     const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
-    const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+    const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+    const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
     const t1 = { runId, attemptId: aid, laneId, sid: safeSid(runId, "research") };
     const t2 = { role: "research" as const, instr, prompt: req.prompt };
     const turn = await runTurn({
       ...t1,
       ...t2,
-      tools: [...buildResearchTools(archived, collected), ...kbTools],
+      tools: [...baseSessionTools, ...resolvedExt.allSessionTools],
       turnSignal: req.turnSignal,
       runSignal: req.runSignal,
       ...(req.specOverride ? { specOverride: req.specOverride } : {}),

@@ -74,6 +74,7 @@ const RENDER_ORDER = [
   "model",
   "models",
   "knowledge",
+  "extensions",
 ] as const;
 
 const flowList = (key: string, items?: readonly Readonly<Record<string, unknown>>[]) =>
@@ -266,6 +267,15 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
         out.push("  briefing:", ...kb.briefing.map((b) => `    - ${yamlFlowObj(b)}`));
       return out.length ? ["knowledge:", ...out] : [];
     }
+    case "extensions": {
+      const exts = m.extensions;
+      if (!exts || !Object.keys(exts).length) return [];
+      const entries = Object.entries(exts).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return [
+        "extensions:",
+        ...entries.map(([slug, cfg]) => `  ${yamlScalar(slug)}: ${yamlFlowObj(cfg)}`),
+      ];
+    }
     default:
       return [];
   }
@@ -404,6 +414,19 @@ export function applyCampaignManifestPatch(
     }
     if (Object.keys(kb).length) next.knowledge = kb;
     else delete next.knowledge;
+  }
+  if (patch.extensions !== undefined) {
+    if (patch.extensions === null || !Object.keys(patch.extensions).length) {
+      delete next.extensions;
+    } else {
+      const merged: Record<string, unknown> = { ...(current.extensions ?? {}) };
+      for (const [slug, cfg] of Object.entries(patch.extensions)) {
+        if (cfg === null) delete merged[slug];
+        else merged[slug] = cfg;
+      }
+      if (Object.keys(merged).length) next.extensions = merged;
+      else delete next.extensions;
+    }
   }
 
   const parsed = CampaignManifestSchema.safeParse(next);

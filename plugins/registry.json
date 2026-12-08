@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-07T15:22:26Z",
+  "generatedAt": "2026-12-08T11:18:50Z",
   "plugins": [
     {
       "name": "compute-k8s",
@@ -175,6 +175,20 @@
       "defaultEnabled": false,
       "uiSlots": ["setup.section", "compute.add_machine"],
       "repoPath": "plugins/p2p-webrtc"
+    },
+    {
+      "name": "skills-mcp",
+      "version": "1.0.0",
+      "description": "Optional default-OFF catalog of static multi-file skill packages, read-only MCP servers with per-tool allowlists, web search adapters, and role-gated agent access.",
+      "license": "Apache-2.0",
+      "bundled": false,
+      "category": "extensions",
+      "provides": ["agent-extension:skills-mcp", "skills-mcp:read", "skills-mcp:write"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["setup.section", "campaign.advanced.section"],
+      "repoPath": "plugins/skills-mcp"
     },
     {
       "name": "theme-dracula",

@@ -1,10 +1,12 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import type { CampaignManifestPatch } from "@thermite/core/api";
+import type { CampaignManifestPatch, InputOf } from "@thermite/core/api";
 import {
   applyCampaignManifestPatch,
   buildUnifiedDiff,
   type CampaignDiffClassification,
+  type CampaignExtensionOverride,
+  type CampaignExtensions,
   type CampaignManifest,
   classifyCampaignDiff,
   parseCampaignYaml,
@@ -57,7 +59,12 @@ import {
   STANDARD_DEVICE_POOLS,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
-import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
+import {
+  normalizeCampaignExtensions,
+  PluginErrorBoundary,
+  PluginSlot,
+  usePluginSlots,
+} from "./plugin-bridge.ts";
 import { FractionalPoolAllocator } from "./ResourceAllocationPicker.tsx";
 import {
   buildCloneCampaignPayload,
@@ -132,6 +139,71 @@ export type System1ConfigDraft = Readonly<{
   passThreshold: string;
   failThreshold: string;
 }>;
+
+export function buildCampaignExtensionsPatch(
+  prev: CampaignExtensions | undefined,
+  nextRaw: CampaignExtensions | null | undefined,
+): CampaignManifestPatch["extensions"] {
+  const normalized = normalizeCampaignExtensions(nextRaw);
+  if (!normalized) return null;
+  const out: Record<string, CampaignExtensionOverride | null> = {};
+  for (const slug of Object.keys(prev ?? {})) {
+    if (!(slug in normalized)) out[slug] = null;
+  }
+  for (const [slug, cfg] of Object.entries(normalized)) {
+    out[slug] = cfg;
+  }
+  return out;
+}
+
+export function isExtensionsOnlyDiff(
+  diffInfo: Pick<CampaignDiffClassification, "changed" | "changedFields"> | null | undefined,
+): boolean {
+  return Boolean(
+    diffInfo?.changed &&
+      diffInfo.changedFields.length > 0 &&
+      diffInfo.changedFields.every((f) => f === "extensions" || f.startsWith("extensions.")),
+  );
+}
+
+export function buildRunCampaignUpdateInput(
+  input: Readonly<{
+    runId: string;
+    editTab: EditTab;
+    workingYaml: string;
+    baseExtensions: CampaignExtensions | undefined;
+    nextExtensions: CampaignExtensions | undefined;
+    diffInfo: Pick<CampaignDiffClassification, "changed" | "changedFields"> | null;
+    expectedRevision: number;
+    applyMode: Api.ModelApplyMode;
+    reason?: string;
+    dryRun?: boolean;
+    confirmComparabilityBreak?: boolean;
+    calibrateAA?: boolean;
+    resume?: boolean;
+    resolveBlockingNeeds?: boolean;
+  }>,
+): InputOf<"runs.update_campaign"> {
+  const useExtensionsPatch = input.editTab === "structured" && isExtensionsOnlyDiff(input.diffInfo);
+  return {
+    runId: input.runId,
+    ...(useExtensionsPatch
+      ? {
+          patch: {
+            extensions: buildCampaignExtensionsPatch(input.baseExtensions, input.nextExtensions),
+          },
+        }
+      : { yaml: input.workingYaml }),
+    expectedRevision: input.expectedRevision,
+    applyMode: input.applyMode,
+    ...(input.dryRun ? { dryRun: true } : {}),
+    ...(input.confirmComparabilityBreak ? { confirmComparabilityBreak: true } : {}),
+    ...(input.calibrateAA ? { calibrateAA: true } : {}),
+    ...(input.resume ? { resume: true } : {}),
+    ...(input.resolveBlockingNeeds ? { resolveBlockingNeeds: true } : {}),
+    ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+  };
+}
 
 export function manifestToResearchQuestionDrafts(
   m: Pick<CampaignManifest, "questions" | "research">,
@@ -1123,6 +1195,15 @@ export function RunConfigSheet({
     [applyStructuredPatch],
   );
 
+  const handleExtensionsChange = useCallback(
+    (nextRaw: CampaignExtensions | null | undefined) => {
+      const currentExts = liveParsed?.manifest?.extensions ?? workingManifest?.extensions;
+      const extPatch = buildCampaignExtensionsPatch(currentExts, nextRaw);
+      applyStructuredPatch({ extensions: extPatch }, ["extensions"]);
+    },
+    [applyStructuredPatch, liveParsed?.manifest?.extensions, workingManifest?.extensions],
+  );
+
   const handleRevertImmutable = useCallback(() => {
     if (!baseManifest || !diffInfo?.immutableFields.length) return;
     const reverted = patchCampaignYamlTopLevel(workingYaml, diffInfo.immutableFields, baseManifest);
@@ -1199,14 +1280,22 @@ export function RunConfigSheet({
     setSaveErr("");
     setConflictErr("");
     try {
-      const preview = await client.call("runs.update_campaign", {
-        runId,
-        yaml: workingYaml,
-        expectedRevision: campaign.revision,
-        applyMode,
-        dryRun: true,
-        ...(reason.trim() ? { reason: reason.trim() } : {}),
-      });
+      const nextExtensions = (liveParsed?.manifest ?? workingManifest)?.extensions;
+      const preview = await client.call(
+        "runs.update_campaign",
+        buildRunCampaignUpdateInput({
+          runId,
+          editTab,
+          workingYaml,
+          baseExtensions: baseManifest?.extensions,
+          nextExtensions,
+          diffInfo,
+          expectedRevision: campaign.revision,
+          applyMode,
+          dryRun: true,
+          reason,
+        }),
+      );
       setDryRunPreview(preview);
       setConfirmJudgeBreak(false);
       setReviewStep(true);
@@ -1227,17 +1316,25 @@ export function RunConfigSheet({
     setSaveErr("");
     setConflictErr("");
     try {
-      const res = await client.call("runs.update_campaign", {
-        runId,
-        yaml: workingYaml,
-        expectedRevision: campaign.revision,
-        applyMode,
-        ...(needsJudgeConfirm ? { confirmComparabilityBreak: true } : {}),
-        ...(isTier3 && calibrateAA ? { calibrateAA: true } : {}),
-        ...(opts?.resume ? { resume: true } : {}),
-        ...(opts?.resolveBlockingNeeds ? { resolveBlockingNeeds: true } : {}),
-        ...(reason.trim() ? { reason: reason.trim() } : {}),
-      });
+      const nextExtensions = (liveParsed?.manifest ?? workingManifest)?.extensions;
+      const res = await client.call(
+        "runs.update_campaign",
+        buildRunCampaignUpdateInput({
+          runId,
+          editTab,
+          workingYaml,
+          baseExtensions: baseManifest?.extensions,
+          nextExtensions,
+          diffInfo,
+          expectedRevision: campaign.revision,
+          applyMode,
+          confirmComparabilityBreak: needsJudgeConfirm,
+          calibrateAA: isTier3 && calibrateAA,
+          resume: opts?.resume,
+          resolveBlockingNeeds: opts?.resolveBlockingNeeds,
+          reason,
+        }),
+      );
       onSaved(res, applyMode);
       onOpenChange(false);
     } catch (e) {
@@ -2530,6 +2627,22 @@ export function RunConfigSheet({
                           </M.Fold>
 
                           <M.Fold title="Advanced">
+                            <PluginSlot
+                              slot="campaign.advanced.section"
+                              client={client}
+                              surface="config"
+                              campaignMode={activeMode}
+                              runId={runId}
+                              device={activeManifest.device}
+                              machines={machines}
+                              extensions={activeManifest.extensions}
+                              onChangeExtensions={handleExtensionsChange}
+                              disabled={saving}
+                              canEditJudge={canEditJudge}
+                              navigate={onNavigate}
+                              testId="config-advanced-section-slot"
+                              trailing={<P.Separator />}
+                            />
                             <System1JudgeFields
                               idPrefix={`${id}-res-s1`}
                               draft={system1Draft}
@@ -2734,6 +2847,22 @@ export function RunConfigSheet({
                           )}
 
                           <M.Fold title="Advanced">
+                            <PluginSlot
+                              slot="campaign.advanced.section"
+                              client={client}
+                              surface="config"
+                              campaignMode={activeMode}
+                              runId={runId}
+                              device={activeManifest.device}
+                              machines={machines}
+                              extensions={activeManifest.extensions}
+                              onChangeExtensions={handleExtensionsChange}
+                              disabled={saving}
+                              canEditJudge={canEditJudge}
+                              navigate={onNavigate}
+                              testId="config-advanced-section-slot"
+                              trailing={<P.Separator />}
+                            />
                             <System1JudgeFields
                               idPrefix={`${id}-code-s1`}
                               draft={system1Draft}

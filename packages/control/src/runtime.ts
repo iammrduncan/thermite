@@ -73,7 +73,9 @@ import {
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 import {
+  type AgentExtensionApprovalRecord,
   type AttributedHarnessEvent,
+  type CampaignExtensions,
   createPluginHost,
   type HarnessPlugin,
   type MachineArtifactOpRequest,
@@ -143,6 +145,7 @@ import {
   type EngineKbRole,
   evaluateGoalSteps,
   evaluateGuards,
+  extractCampaignExtensions,
   fetchAndArchiveSeeds,
   formatModelSpecLabel,
   type HarnessModelConfig,
@@ -150,6 +153,8 @@ import {
   type JobRunner,
   type JobRunResult,
   type KbBridgeRole,
+  loadAgentExtensionApprovals,
+  loadOfflineMode,
   planResearchLanes,
   type ReadAttemptDiffInput,
   type ReadAttemptLogsInput,
@@ -320,6 +325,8 @@ export type ControlRuntimeHandle = Readonly<{
   wallProof: WallSelfTestReport;
   natsUsersConfigPath: string;
   pluginHost: PluginHost;
+  getAgentExtensionApprovals(): Promise<readonly AgentExtensionApprovalRecord[]>;
+  isOfflineMode(): Promise<boolean>;
   activeRunIds(): readonly string[];
   drainEffects(): Promise<void>;
   close(): Promise<void>;
@@ -1905,6 +1912,19 @@ export async function bootControlRuntime(
         return typeof val === "function" ? val.bind(realPluginHost) : val;
       },
     });
+    const isOfflineMode = () => loadOfflineMode(sql);
+    const getAgentExtensionApprovals = () => loadAgentExtensionApprovals(sql);
+    const getCampaignExtensions = async (
+      run: RunState,
+    ): Promise<CampaignExtensions | undefined> => {
+      if (run.campaignYaml !== undefined) {
+        return extractCampaignExtensions(run.campaignYaml);
+      }
+      const [row] = await sql<{ yaml: string }>`
+        SELECT yaml FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
+      `.catch(() => []);
+      return row?.yaml ? extractCampaignExtensions(String(row.yaml)) : undefined;
+    };
     let serverUrl = `http://${
       host === "0.0.0.0"
         ? "127.0.0.1"
@@ -3213,6 +3233,8 @@ export async function bootControlRuntime(
           now: () => clock.now(),
           kbToolsForRole,
           kbBriefForRole,
+          getAgentExtensionApprovals,
+          isOfflineMode,
         },
         runId,
         signal,
@@ -3404,6 +3426,9 @@ export async function bootControlRuntime(
         steering: steeringRegistry,
         pluginHost: realPluginHost ?? pluginHostProxy,
         getSystem1Config: getSystem1ConfigForRun,
+        getAgentExtensionApprovals,
+        isOfflineMode,
+        getCampaignExtensions,
         ...makeAdvisorExtras(rec),
       });
       const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
@@ -3499,6 +3524,9 @@ export async function bootControlRuntime(
         onRecordResearch,
         readAttemptDiff,
         readAttemptLogs,
+        getAgentExtensionApprovals,
+        isOfflineMode,
+        getCampaignExtensions,
         runSignal: signal,
         getTurnSignal: (rid: string, lid?: string) =>
           registerSlotTurn(runSlots.get(rid), lid)?.signal,
@@ -6660,6 +6688,9 @@ export async function bootControlRuntime(
           onRecordAdvisor,
           steering: steeringRegistry,
           pluginHost: realPluginHost ?? pluginHostProxy,
+          getAgentExtensionApprovals,
+          isOfflineMode,
+          getCampaignExtensions,
           getSystem1Config: (r) => {
             if (!r.campaignYaml) return undefined;
             try {
@@ -7037,6 +7068,9 @@ export async function bootControlRuntime(
           kbBriefForRole,
           steering: steeringRegistry,
           pluginHost: realPluginHost ?? pluginHostProxy,
+          getAgentExtensionApprovals,
+          isOfflineMode,
+          getCampaignExtensions,
           getSystem1Config: (r) => {
             if (!r.campaignYaml) return undefined;
             try {
@@ -7057,6 +7091,9 @@ export async function bootControlRuntime(
           now: () => clock.now(),
           modelConfig: resolveModel,
           onAdvisor: rejudgeAdvisorRunner.onAdvisor,
+          getAgentExtensionApprovals,
+          isOfflineMode,
+          getCampaignExtensions,
           scratchRoot: scratchDir,
           runSignal: signal,
           effectsManagedByRecord: true,
@@ -7355,6 +7392,7 @@ export async function bootControlRuntime(
       onObservabilitySettingsUpdated: (next) => {
         observabilitySettings = next;
       },
+      getAgentExtensionApprovals,
       pluginHost: pluginHostProxy,
       host,
       port,
@@ -7498,6 +7536,7 @@ export async function bootControlRuntime(
     const rawPluginHost = createPluginHost({
       thermiteVersion: THERMITE_VERSION.replace(/-.+$/, ""),
       localUrl: serverUrl,
+      isOfflineMode,
       verifyGrant: (g) => activeCallerGrants.has(g),
       callAction: async <N extends CoreActionName>(
         name: N,
@@ -7926,6 +7965,8 @@ export async function bootControlRuntime(
       wallProof,
       natsUsersConfigPath,
       pluginHost,
+      getAgentExtensionApprovals,
+      isOfflineMode,
       activeRunIds: () => [...runSlots.keys()],
       drainEffects: () => effectRouter.drain(),
       close,

@@ -5,6 +5,14 @@ import {
   WHOLE_GPU_MILLI_SHARE,
 } from "../machine/resources.ts";
 import {
+  type CampaignExtensionOverride,
+  CampaignExtensionOverrideSchema,
+  type CampaignExtensions,
+  type CampaignExtensionsPatch,
+  CampaignExtensionsPatchSchema,
+  CampaignExtensionsSchema,
+} from "../plugin/agent-extensions.ts";
+import {
   CAMPAIGN_MODE_RE,
   PLUGIN_NAME_RE,
   SEMVER_RE,
@@ -39,8 +47,18 @@ import {
 } from "../telemetry/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
-export type { ControlUpdateChannel, RunnerVersionStatus, ThemeMeta };
+export type {
+  CampaignExtensionOverride,
+  CampaignExtensions,
+  CampaignExtensionsPatch,
+  ControlUpdateChannel,
+  RunnerVersionStatus,
+  ThemeMeta,
+};
 export {
+  CampaignExtensionOverrideSchema,
+  CampaignExtensionsPatchSchema,
+  CampaignExtensionsSchema,
   ControlUpdateChannelSchema,
   FacetBucketSchema,
   HistogramBucketSchema,
@@ -1807,6 +1825,7 @@ export const CampaignManifestPatchSchema = o({
   })
     .strict()
     .optional(),
+  extensions: CampaignExtensionsPatchSchema.nullable().optional(),
 }).strict();
 export type CampaignManifestPatch = z.output<typeof CampaignManifestPatchSchema>;
 export const FieldDiffSchema = o({

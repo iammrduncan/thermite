@@ -513,12 +513,13 @@ describe("Machine storage/capability schemas, prepare_artifacts & CORE_ACTIONS p
   });
 });
 
-describe("Plugin SDK v2 contracts: ReadOnlyMount, RuntimeArtifactProvider v2, BootstrapExtension, artifact_op & 11 UI slots", () => {
-  it("expands PLUGIN_UI_SLOTS from 8 to 11 while keeping plugin-breaks.json empty", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 11);
+describe("Plugin SDK v2 contracts: ReadOnlyMount, RuntimeArtifactProvider v2, BootstrapExtension, artifact_op & 12 UI slots", () => {
+  it("expands PLUGIN_UI_SLOTS to 12 while keeping plugin-breaks.json empty", () => {
+    assert.equal(PLUGIN_UI_SLOTS.length, 12);
     assert.equal(PLUGIN_UI_SLOTS.includes("runtime.artifacts"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.summary"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.detail"), true);
+    assert.equal(PLUGIN_UI_SLOTS.includes("campaign.advanced.section"), true);
     assert.deepEqual(DEFAULT_PLUGIN_BREAKS, []);
 
     const parsed = parsePluginManifest(

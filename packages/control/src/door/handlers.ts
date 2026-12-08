@@ -10,6 +10,8 @@ import {
   createDoorExecutor,
   type DoorAuth,
   type DoorExecutor,
+  isDirectOwnerSessionAuth,
+  isOwnerSessionAuth,
   type JobStepResultOut,
   type PluginUpdateSource,
   type RegistrySource,
@@ -44,7 +46,16 @@ import { isThermiteError, ThermiteError, type ThermiteErrorCode } from "@thermit
 import { validateSafeRepoUrl } from "@thermite/core/git";
 import * as M from "@thermite/core/machine";
 import { isLoopbackHost, isValidSafeHttpsUrl } from "@thermite/core/net";
-import type { PluginHost, PluginManifest, PluginSql, ThemeMeta } from "@thermite/core/plugin";
+import {
+  AGENT_EXTENSION_APPROVALS_SETTING_KEY,
+  type AgentExtensionApprovalRecord,
+  AgentExtensionApprovalsListSchema,
+  type PluginHost,
+  type PluginManifest,
+  type PluginSql,
+  parseAgentExtensionApprovals,
+  type ThemeMeta,
+} from "@thermite/core/plugin";
 import {
   type ActorRef,
   type CoreCapability,
@@ -145,7 +156,6 @@ import {
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
 import * as LH from "./local-host.ts";
-import { isOwnerSessionAuth } from "./rest.ts";
 import * as RD from "./run-data.ts";
 
 type S = string;
@@ -227,6 +237,7 @@ type D3 = {
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
+  getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
   onRunCampaignUpdated?: OnRunCampaignUpdated;
@@ -1622,6 +1633,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     );
     if (!sec || sec === "registries") {
       settings.registries = resolveSystemRegistriesSettings(settings.registries);
+    }
+    if (!sec || sec === AGENT_EXTENSION_APPROVALS_SETTING_KEY) {
+      settings[AGENT_EXTENSION_APPROVALS_SETTING_KEY] = deps.getAgentExtensionApprovals
+        ? await deps.getAgentExtensionApprovals()
+        : parseAgentExtensionApprovals(settings[AGENT_EXTENSION_APPROVALS_SETTING_KEY]);
     }
     return { settings };
   };
@@ -6109,6 +6125,60 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       let obsAuditScope: Record<S, unknown> | null = null;
       let nextRegistries: SystemRegistriesSettings | null = null;
       let regAuditScope: Record<S, unknown> | null = null;
+      let nextApprovals: readonly AgentExtensionApprovalRecord[] | null = null;
+      let approvalsAuditScope: Record<S, unknown> | null = null;
+      if (Object.hasOwn(patch, AGENT_EXTENSION_APPROVALS_SETTING_KEY)) {
+        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+        if (!isDirectOwnerSessionAuth(auth) || isWebPaired) {
+          fail(
+            "FORBIDDEN",
+            isWebPaired
+              ? `Updating ${AGENT_EXTENSION_APPROVALS_SETTING_KEY} is blocked via web pairing.`
+              : `Updating ${AGENT_EXTENSION_APPROVALS_SETTING_KEY} requires a direct interactive owner session.`,
+          );
+        }
+        const rawApprovals = patch[AGENT_EXTENSION_APPROVALS_SETTING_KEY];
+        if (rawApprovals !== undefined) {
+          check(
+            Array.isArray(rawApprovals),
+            "VALIDATION_ERROR",
+            `Setting "${AGENT_EXTENSION_APPROVALS_SETTING_KEY}" must be an array of approval records.`,
+          );
+          const nowIso = iso(nowMs);
+          const stamped = (rawApprovals as readonly unknown[]).map((entry) => {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+            return {
+              ...(entry as Record<S, unknown>),
+              approvedBy: auth.principalId,
+              approvedAt: nowIso,
+            };
+          });
+          const parsedApprovals = AgentExtensionApprovalsListSchema.safeParse(stamped);
+          if (!parsedApprovals.success) {
+            throw new ThermiteError(
+              "VALIDATION_ERROR",
+              `Invalid ${AGENT_EXTENSION_APPROVALS_SETTING_KEY} settings patch.`,
+              { issues: parsedApprovals.error.issues },
+            );
+          }
+          const deduped = new Map<S, AgentExtensionApprovalRecord>();
+          for (const rec of parsedApprovals.data) {
+            const key = `${rec.pluginName}\0${rec.entryId}\0${rec.transport}\0${rec.targetHash}`;
+            deduped.set(key, rec);
+          }
+          nextApprovals = [...deduped.values()];
+          approvalsAuditScope = {
+            section: AGENT_EXTENSION_APPROVALS_SETTING_KEY,
+            count: nextApprovals.length,
+            entries: nextApprovals.map((e) => ({
+              pluginName: e.pluginName,
+              entryId: e.entryId,
+              transport: e.transport,
+              targetHash: e.targetHash,
+            })),
+          };
+        }
+      }
       if (Object.hasOwn(patch, "observability") && patch.observability !== undefined) {
         const obsParsed = ObservabilitySettingsPatchSchema.safeParse(patch.observability);
         if (!obsParsed.success) {
@@ -6269,7 +6339,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ? nextObs
             : k === "registries" && nextRegistries
               ? nextRegistries
-              : v;
+              : k === AGENT_EXTENSION_APPROVALS_SETTING_KEY && nextApprovals !== null
+                ? nextApprovals
+                : v;
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(valueToStore)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       }
       if (nextObs) {
@@ -6282,6 +6354,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       if (nextRegistries && regAuditScope) {
         registryClient.clearCache();
         await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.registries_updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(regAuditScope)}::jsonb)`;
+      }
+      if (nextApprovals !== null && approvalsAuditScope) {
+        await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'agent_extension_approvals.updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(approvalsAuditScope)}::jsonb)`;
       }
       return getSet();
     },

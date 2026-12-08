@@ -1,0 +1,22 @@
+{
+  "name": "skills-mcp",
+  "version": "1.0.0",
+  "description": "Optional default-OFF catalog of static multi-file skill packages, read-only MCP servers with per-tool allowlists, web search adapters, and role-gated agent access.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "category": "extensions",
+      "defaultEnabled": false,
+      "control": "./src/index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/skills-mcp/ui.js",
+      "ui": {
+        "entry": "./ui/client.mjs",
+        "slots": ["setup.section", "campaign.advanced.section"]
+      },
+      "uiSlots": ["setup.section", "campaign.advanced.section"],
+      "provides": ["agent-extension:skills-mcp", "skills-mcp:read", "skills-mcp:write"]
+    }
+  }
+}

@@ -21,6 +21,7 @@ import {
   type Verdict,
 } from "../machine/index.ts";
 import type { Capability, PolicyGrant } from "../policy/index.ts";
+import type { AgentRoleExtension } from "./agent-extensions.ts";
 import type { HarnessPlugin, HarnessTool } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
 import type { DeviceSocketMount, ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
@@ -44,9 +45,15 @@ type NumMap = R<Record<string, number>>;
 type Strs = readonly string[];
 type IdVer = R<{ id: string; version: string }>;
 type Cleanup = () => void | P<void>;
+export type RouteAuthMeta = R<{
+  principalId: string;
+  role?: string;
+  authMethod?: string;
+  viaWebPairing?: boolean;
+}>;
 type Rq1 = { method: string; path: string; headers: StrMap; query: StrMap };
-type RouteReq = Rq1 & { body?: unknown; signal: AbortSignal };
-type RouteRes = { status: number; headers?: StrMap; body?: unknown };
+export type RouteReq = Rq1 & { body?: unknown; signal: AbortSignal; auth?: RouteAuthMeta };
+export type RouteRes = { status: number; headers?: StrMap; body?: unknown };
 type Bytes = string | Uint8Array;
 type Sock1 = { send(d: Bytes): void; close(code?: number, reason?: string): void };
 type Sock = Sock1 & { onMessage(cb: (d: Bytes) => void): void; onClose(cb: () => void): void };
@@ -347,6 +354,8 @@ type A10 = {
   registerRuntimeArtifactProvider(p: RuntimeArtifactProvider): void;
   registerArtifactPrepTokenProvider(providerId: string, provider: ArtifactPrepTokenProvider): void;
   registerBootstrapExtension(ext: BootstrapExtension): void;
+  registerAgentExtension(ext: AgentRoleExtension): void;
+  isOfflineMode(): P<boolean>;
   dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;
 };
 type ApiCore = A1 & A2 & A3 & A4 & A5;
