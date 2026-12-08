@@ -115,9 +115,9 @@ export function formatUsageTooltip(usage: UsageTotals): string {
   return parts.join(" · ");
 }
 
-export function deltaTone(delta: number | undefined): M.Tone {
+export function deltaTone(delta: number | undefined, direction?: "min" | "max"): M.Tone {
   if (delta === undefined || !Number.isFinite(delta) || delta === 0) return "none";
-  return delta > 0 ? "good" : "wrong";
+  return (direction === "min" ? delta < 0 : delta > 0) ? "good" : "wrong";
 }
 
 export function formatRunSidebarWord(r: Api.RunSummary): string {
@@ -129,13 +129,25 @@ export function formatRunSidebarWord(r: Api.RunSummary): string {
     return `${r.goalSummary.met}/${r.goalSummary.total}`;
   }
   if (r.progressSummary && r.mode !== "hill_climb") {
-    const lead = r.progressSummary.split("·")[0]?.trim() || r.progressSummary;
-    return lead.length > 16 ? `${lead.slice(0, 15)}…` : lead;
+    const lead = (r.progressSummary.split("·")[0] ?? r.progressSummary).trim();
+    const fracMatch = /^(\d+)\s*\/\s*(\d+)\b/.exec(lead);
+    if (fracMatch) return `${fracMatch[1]}/${fracMatch[2]}`;
+    const hypMatch = /^(\d+)\s+hypothes(?:is|es)\b/i.exec(lead);
+    if (hypMatch) return `${hypMatch[1]} hyp`;
+    const qMatch = /^(\d+)\s+questions?\b/i.exec(lead);
+    if (qMatch) return `${qMatch[1]} q`;
+    const srcMatch = /^(\d+)\s+sources?\b/i.exec(lead);
+    if (srcMatch) return `${srcMatch[1]} src`;
+    const rndMatch = /^(\d+)\s+rounds?\b/i.exec(lead);
+    if (rndMatch) return `${rndMatch[1]} rnd`;
+    const attMatch = /^(\d+)\s+attempts?\b/i.exec(lead);
+    if (attMatch) return `${attMatch[1]} att`;
+    return lead.length > 8 ? `${lead.slice(0, 7)}…` : lead;
   }
   if ((r.attemptsCount ?? 0) > 0) {
     return `${r.promotedCount ?? 0}/${r.attemptsCount}`;
   }
-  if (r.openNeedsCount) return "blocked";
+  if (r.openNeedsCount) return r.status === "running" ? "review" : "blocked";
   if (r.status === "awaiting_confirmation") return "confirm";
   if (r.status === "bootstrapping") return "setup";
   return r.status.replace(/_/g, " ");
@@ -175,6 +187,19 @@ function objField(obj: Record<string, unknown>, key: string): Record<string, unk
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+function compactSummaryText(raw: string, maxLen = 120): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  // Avoid leaking raw JSON payload dumps in compact activity rows
+  if (
+    (cleaned.startsWith("{") && cleaned.endsWith("}")) ||
+    (cleaned.startsWith("[") && cleaned.endsWith("]"))
+  ) {
+    return "";
+  }
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
 export function eventTone(ev: Pick<Api.EventListItem, "type" | "payload">): M.Tone {
   const { type, payload } = ev;
   if (type === "attempt.promoted") return "good";
@@ -183,6 +208,7 @@ export function eventTone(ev: Pick<Api.EventListItem, "type" | "payload">): M.To
   }
   if (type === "need.opened") return "needs";
   if (type === "attempt.invalidated") return "wrong";
+  if (type === "attempt.aborted") return "needs";
   if (type === "attempt.judged") {
     const verdict = objField(payload, "verdict");
     const outcome = (verdict ? strField(verdict, "outcome") : "") || strField(payload, "outcome");
@@ -199,19 +225,22 @@ export function eventTone(ev: Pick<Api.EventListItem, "type" | "payload">): M.To
     if (kind === "clean") return "good";
     return "working";
   }
+  if (type === "advisor.failed" || type === "run.bootstrap_failed") return "wrong";
+  if (type === "audit.timed_out" || type === "teacher.timed_out") return "needs";
   if (type === "git.sync_finished") {
     return payload.ok === false ? "wrong" : "good";
   }
   if (type === "machine.wall_checked") {
     return payload.passed === false ? "wrong" : "good";
   }
-  if (type === "machine.enrolled") return "good";
+  if (type === "machine.enrolled" || type === "machine.version_updated") return "good";
   if (type === "machine.status_changed") {
     return Api.machineTone(strField(payload, "status"));
   }
   if (type === "run.status_changed") {
     return Api.runTone(strField(payload, "status"));
   }
+  if (type === "run.handoff_recorded" || type === "run.bootstrap_confirmed") return "good";
   if (type === "job.finished") {
     const outcome = strField(payload, "outcome");
     if (outcome === "ok") return "good";
@@ -226,11 +255,36 @@ export function eventTone(ev: Pick<Api.EventListItem, "type" | "payload">): M.To
     if (dec === "pivot" || dec === "inconclusive") return "needs";
     return "working";
   }
+  if (type === "research.question_proposed") return "needs";
+  if (type === "research.grade_updated") {
+    const grade = strField(payload, "grade");
+    if (grade === "verified" || grade === "thorough") return "good";
+    if (grade === "solid") return "working";
+    if (grade === "minimal") return "needs";
+    return "none";
+  }
+  if (type === "idea.completed") return "good";
+  if (type === "idea.dismissed") return "none";
   if (
     type === "run.created" ||
+    type === "run.frontier_updated" ||
+    type === "run.campaign_updated" ||
+    type === "run.directive_added" ||
+    type === "run.epoch_baseline_recorded" ||
+    type === "run.aa_calibrated" ||
+    type === "run.bootstrap_proposed" ||
+    type === "run.bootstrap_retry" ||
+    type === "run.runtime_prepare_updated" ||
     type === "job.dispatched" ||
     type === "attempt.submitted" ||
-    type === "attempt.rejudge_requested"
+    type === "attempt.rejudge_requested" ||
+    type === "research.wrap_up_requested" ||
+    type === "idea.enqueued" ||
+    type === "idea.updated" ||
+    type === "idea.claimed" ||
+    type === "idea.renewed" ||
+    type === "idea.released" ||
+    type === "teacher.triggered"
   ) {
     return "working";
   }
@@ -256,7 +310,9 @@ export function formatEventSummary(
       const verdict = objField(p, "verdict");
       const outcome =
         (verdict ? strField(verdict, "outcome") : "") || strField(p, "outcome") || "judged";
-      const summary = (verdict ? strField(verdict, "summary") : "") || strField(p, "summary");
+      const summary = compactSummaryText(
+        (verdict ? strField(verdict, "summary") : "") || strField(p, "summary"),
+      );
       const delta =
         (verdict ? numField(verdict, "metricDelta") : undefined) ?? numField(p, "metricDelta");
       const deltaPart = delta !== undefined ? ` (${formatDeltaPct(delta)})` : "";
@@ -264,25 +320,29 @@ export function formatEventSummary(
     }
     case "attempt.submitted": {
       const lane = strField(p, "laneId");
-      const summary = strField(p, "summary");
+      const summary = compactSummaryText(strField(p, "summary"));
       return `${prefix}${lane ? `${lane} submitted` : "Attempt submitted"}${summary ? `: ${summary}` : ""}`;
     }
+    case "attempt.aborted": {
+      const reason = compactSummaryText(strField(p, "reason"));
+      return `${prefix}Attempt aborted${reason ? `: ${reason}` : ""}`;
+    }
     case "attempt.invalidated": {
-      const reason = strField(p, "reason");
+      const reason = compactSummaryText(strField(p, "reason"));
       return `${prefix}Attempt invalidated${reason ? `: ${reason}` : ""}`;
     }
     case "attempt.rejudge_requested": {
-      const reason = strField(p, "reason");
+      const reason = compactSummaryText(strField(p, "reason"));
       return `${prefix}Rejudge requested${reason ? `: ${reason}` : ""}`;
     }
     case "need.opened": {
       const kind = strField(p, "kind");
-      const summary = strField(p, "summary");
+      const summary = compactSummaryText(strField(p, "summary"));
       return `${prefix}Decision opened${kind ? ` (${kind})` : ""}${summary ? `: ${summary}` : ""}`;
     }
     case "need.resolved": {
       const resolution = strField(p, "resolution");
-      const note = strField(p, "note");
+      const note = compactSummaryText(strField(p, "note"));
       return `${prefix}Decision ${resolution || "resolved"}${note ? ` — ${note}` : ""}`;
     }
     case "run.created": {
@@ -291,29 +351,85 @@ export function formatEventSummary(
     }
     case "run.status_changed": {
       const status = strField(p, "status");
-      const reason = strField(p, "reason");
+      const reason = compactSummaryText(strField(p, "reason"));
       return `${prefix}Run ${status || "updated"}${reason && reason !== status ? ` (${reason})` : ""}`;
     }
     case "run.config_updated":
       return `${prefix}Run configuration updated`;
+    case "run.campaign_updated": {
+      const rev = numField(p, "revision");
+      return `${prefix}Campaign config updated${rev !== undefined ? ` (rev ${rev})` : ""}`;
+    }
+    case "run.frontier_updated": {
+      const attId = strField(p, "attemptId");
+      return attId
+        ? `${prefix}Goal frontier pinned to ${shortId(attId, 12)}`
+        : `${prefix}Goal frontier reverted to baseline HEAD`;
+    }
+    case "run.directive_added": {
+      const d = objField(p, "directive");
+      const kind = (d ? strField(d, "kind") : "") || strField(p, "kind");
+      const instr = compactSummaryText(
+        (d ? strField(d, "instruction") : "") || strField(p, "instruction"),
+      );
+      return `${prefix}Steering ${kind || "directive"} added${instr ? `: ${instr}` : ""}`;
+    }
+    case "run.handoff_recorded": {
+      const ref = compactSummaryText(strField(p, "handoffRef"), 64);
+      return `${prefix}Handoff recorded${ref ? ` · ${ref}` : ""}`;
+    }
+    case "run.epoch_baseline_recorded": {
+      const epoch = numField(p, "judgeEpoch");
+      return `${prefix}Epoch${epoch !== undefined ? ` ${epoch}` : ""} baseline recorded`;
+    }
+    case "run.aa_calibrated":
+      return `${prefix}Baseline A/A noise calibrated`;
+    case "run.bootstrap_proposed":
+      return `${prefix}Teacher proposed campaign setup`;
+    case "run.bootstrap_confirmed":
+      return `${prefix}Campaign setup confirmed`;
+    case "run.bootstrap_failed": {
+      const err = compactSummaryText(strField(p, "error"));
+      return `${prefix}Setup bootstrap failed${err ? `: ${err}` : ""}`;
+    }
+    case "run.bootstrap_retry":
+      return `${prefix}Retrying setup bootstrap`;
+    case "run.runtime_prepare_updated": {
+      const stage = strField(p, "stage");
+      const status = strField(p, "status");
+      return `${prefix}Runtime prepare${stage ? ` (${stage})` : ""}${status ? `: ${status}` : ""}`;
+    }
     case "advisor.completed": {
       const role = strField(p, "role") || "advisor";
       const finding = objField(p, "finding");
-      const fSummary = finding ? strField(finding, "summary") : "";
+      const fSummary = compactSummaryText(finding ? strField(finding, "summary") : "");
       if (fSummary) return `${prefix}${role}: ${fSummary}`;
       const dirs = Array.isArray(p.directives) ? p.directives : [];
       if (dirs.length > 0 && dirs[0] && typeof dirs[0] === "object") {
         const first = dirs[0] as Record<string, unknown>;
-        const instr = strField(first, "instruction");
+        const instr = compactSummaryText(strField(first, "instruction"));
         const kind = strField(first, "kind");
         if (instr) return `${prefix}${role} added [${kind || "directive"}]: ${instr}`;
       }
       return `${prefix}Advisor (${role}) completed`;
     }
+    case "advisor.failed": {
+      const role = strField(p, "role") || "advisor";
+      const err = compactSummaryText(strField(p, "error"));
+      return `${prefix}Advisor (${role}) failed${err ? `: ${err}` : ""}`;
+    }
+    case "audit.timed_out":
+      return `${prefix}Audit verification timed out`;
+    case "teacher.triggered": {
+      const trigger = strField(p, "trigger");
+      return `${prefix}Teacher mentoring started${trigger ? ` (${trigger})` : ""}`;
+    }
+    case "teacher.timed_out":
+      return `${prefix}Teacher mentoring timed out`;
     case "git.sync_finished": {
       const ok = p.ok !== false;
       const ref = strField(p, "ref");
-      const err = strField(p, "error");
+      const err = compactSummaryText(strField(p, "error"));
       return ok
         ? `${prefix}Git sync pushed${ref ? ` to ${ref}` : ""}`
         : `${prefix}Git sync failed${err ? `: ${err}` : ""}`;
@@ -321,7 +437,7 @@ export function formatEventSummary(
     case "job.dispatched": {
       const kind = strField(p, "kind") || "job";
       const lane = strField(p, "laneId");
-      return `${prefix}Dispatched ${kind}${lane ? ` (${lane})` : ""}${ev.machineId ? ` -> ${ev.machineId}` : ""}`;
+      return `${prefix}Dispatched ${kind}${lane ? ` (${lane})` : ""}${ev.machineId ? ` → ${ev.machineId}` : ""}`;
     }
     case "job.finished": {
       const outcome = strField(p, "outcome") || "finished";
@@ -331,9 +447,13 @@ export function formatEventSummary(
       const wall = strField(p, "wallPlugin");
       return `Machine ${ev.machineId ?? ""} enrolled${wall ? ` (${wall})` : ""}`.trim();
     }
+    case "machine.version_updated": {
+      const ver = strField(p, "runnerVersion");
+      return `Machine ${ev.machineId ?? ""} runner updated${ver ? ` to v${ver}` : ""}`.trim();
+    }
     case "machine.wall_checked": {
       const passed = p.passed !== false;
-      const detail = strField(p, "detail");
+      const detail = compactSummaryText(strField(p, "detail"));
       return `Machine ${ev.machineId ?? ""} wall check ${passed ? "passed" : "failed"}${detail ? `: ${detail}` : ""}`.trim();
     }
     case "machine.status_changed": {
@@ -346,8 +466,57 @@ export function formatEventSummary(
     }
     case "research.round_recorded": {
       const dec = strField(p, "decision");
-      const summary = strField(p, "summary");
-      return `${prefix}Research round${dec ? ` (${dec})` : ""}${summary ? `: ${summary}` : ""}`;
+      const hyp = strField(p, "hypothesisId");
+      const summary = compactSummaryText(strField(p, "summary"));
+      return `${prefix}Research round${hyp ? ` ${hyp}` : ""}${dec ? ` (${dec})` : ""}${summary ? `: ${summary}` : ""}`;
+    }
+    case "research.question_proposed": {
+      const q = objField(p, "question");
+      const qId = q ? strField(q, "id") : strField(p, "questionId");
+      const qText = compactSummaryText((q ? strField(q, "text") : "") || strField(p, "summary"));
+      return `${prefix}Proposed question${qId ? ` (${qId})` : ""}${qText ? `: ${qText}` : ""}`;
+    }
+    case "research.grade_updated": {
+      const qId = strField(p, "questionId");
+      const grade = strField(p, "grade");
+      const rationale = compactSummaryText(strField(p, "rationale"));
+      const head = `Graded${qId ? ` ${qId}` : ""}${grade ? ` → ${capitalizeStatus(grade)}` : ""}`;
+      return `${prefix}${head}${rationale ? ` — ${rationale}` : ""}`;
+    }
+    case "research.wrap_up_requested":
+      return `${prefix}Research wrap-up requested`;
+    case "idea.enqueued": {
+      const idea = objField(p, "idea");
+      const title = compactSummaryText(
+        (idea ? strField(idea, "title") : "") || strField(p, "title"),
+      );
+      const pri = (idea ? strField(idea, "priority") : "") || strField(p, "priority");
+      return `${prefix}Idea queued${pri && pri !== "normal" ? ` [${pri}]` : ""}${title ? `: ${title}` : ""}`;
+    }
+    case "idea.updated": {
+      const title = compactSummaryText(strField(p, "title"));
+      const pri = strField(p, "priority");
+      return `${prefix}Idea updated${pri ? ` (${pri})` : ""}${title ? `: ${title}` : ""}`;
+    }
+    case "idea.claimed": {
+      const lane = strField(p, "laneId");
+      return `${prefix}Idea claimed${lane ? ` by ${lane}` : ""}`;
+    }
+    case "idea.renewed": {
+      const lane = strField(p, "laneId");
+      return `${prefix}Idea lease renewed${lane ? ` (${lane})` : ""}`;
+    }
+    case "idea.released": {
+      const reason = compactSummaryText(strField(p, "reason"));
+      return `${prefix}Idea released${reason ? `: ${reason}` : ""}`;
+    }
+    case "idea.completed": {
+      const outcome = strField(p, "outcome");
+      return `${prefix}Idea completed${outcome ? ` (${outcome})` : ""}`;
+    }
+    case "idea.dismissed": {
+      const reason = compactSummaryText(strField(p, "reason"));
+      return `${prefix}Idea dismissed${reason ? `: ${reason}` : ""}`;
     }
     case "usage.recorded": {
       const u = objField(p, "usage");
@@ -364,8 +533,10 @@ export function formatEventSummary(
       const who = strField(p, "laneId") || strField(p, "role");
       return `${prefix}Model usage${who ? ` (${who})` : ""}${summary ? ` · ${summary}` : ""}`;
     }
-    default:
-      return `${prefix}${ev.type}`;
+    default: {
+      const humanType = capitalizeStatus(ev.type.replace(/\./g, " "));
+      return `${prefix}${humanType}`;
+    }
   }
 }
 
@@ -446,7 +617,7 @@ type InpProps = {
 };
 
 export function FieldInput({ f, ph, req, rows, secret, min, ac, num, mono }: InpProps) {
-  const cls = mono ? "font-mono text-xs" : undefined;
+  const cls = mono ? "font-mono text-base sm:text-xs" : undefined;
   const on = (v: string) => f.onChange(num ? v.replace(/\D/g, "") : v);
   const el = secret ? (
     <M.SecretInput
@@ -583,8 +754,10 @@ export function RunList({
         ];
         const hasSparkline = Boolean(r.sparkline && r.sparkline.length >= 2);
         const sparkTone: M.Tone =
-          r.championDeltaPct !== undefined ? deltaTone(r.championDeltaPct) : "good";
-        const dTone = deltaTone(r.championDeltaPct);
+          r.championDeltaPct !== undefined
+            ? deltaTone(r.championDeltaPct, r.metricDirection)
+            : "good";
+        const dTone = deltaTone(r.championDeltaPct, r.metricDirection);
         const deltaTextClass =
           dTone === "good" ? "text-good" : dTone === "wrong" ? "text-wrong" : "text-foreground";
         const attempts = r.attemptsCount ?? 0;

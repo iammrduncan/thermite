@@ -297,8 +297,8 @@ export function formatDeviceMemorySpec(
       return `${Api.formatBytes(usedBytes)}${unitTag} used`;
     }
   }
-  if (isGpu && totalBytes && totalBytes > 0) {
-    return `${Api.formatBytes(totalBytes)} VRAM`;
+  if (totalBytes && totalBytes > 0) {
+    return `${Api.formatBytes(totalBytes)}${isGpu ? " VRAM" : " RAM"}`;
   }
   return "";
 }
@@ -1394,7 +1394,7 @@ export function ComputeView({
       <M.WorkbenchBar
         title="Compute"
         state={<M.Status tone={online ? "good" : "none"}>{online} online</M.Status>}
-        meta={poolHint}
+        meta={poolHint ? <span className="min-w-0 break-words">{poolHint}</span> : undefined}
         actions={
           <M.Act look="main" icon={PlusIcon} onClick={() => setOpen(true)}>
             Add machine
@@ -1411,6 +1411,7 @@ export function ComputeView({
             tabs={filterTabs}
             chosen={filter}
             onChoose={(next) => setFilter(next as ComputeFilter)}
+            className="max-md:gap-x-3.5 max-md:pr-4"
           />
         }
         end={
@@ -1504,11 +1505,7 @@ export function ComputeView({
               <div className="mx-auto max-w-[960px] px-4 py-8 md:px-5">
                 <M.Empty
                   art={<Thermy size="medium" />}
-                  action={
-                    <M.Act look="main" onClick={() => setOpen(true)}>
-                      Add machine
-                    </M.Act>
-                  }
+                  action={<M.Act onClick={() => setOpen(true)}>Add machine</M.Act>}
                 >
                   No compute machines enrolled yet. Mint a one-time join token to enroll a runner.
                 </M.Empty>
@@ -1786,50 +1783,71 @@ export function ComputeView({
                           </div>
 
                           {/* Col 4: Storage + inline compute.machine.summary */}
-                          <div className="col-span-2 flex min-w-0 flex-col gap-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:pl-0">
-                            <div className="truncate text-foreground">
-                              {cacheSummary
-                                ? `OCI ${cacheSummary}`
-                                : m.runtimeCapabilities?.artifactStorage === "runner_host"
-                                  ? "Host cache"
-                                  : m.runtimeCapabilities?.artifactStorage === "container_volume"
-                                    ? "Container volumes"
-                                    : "—"}
-                            </div>
-                            {summarySlots.length > 0 ? (
-                              <div
-                                data-testid={`machine-plugin-summary-${m.machineId}`}
-                                className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
-                              >
-                                {summarySlots.map((slot) => (
-                                  <div key={slot.id} className="min-w-0 truncate">
-                                    <PluginErrorBoundary pluginName={slot.pluginName}>
-                                      {slot.render({
-                                        client,
-                                        pluginId: slot.id,
-                                        machine: m,
-                                        navigate,
-                                        onRefresh,
-                                      })}
-                                    </PluginErrorBoundary>
-                                  </div>
-                                ))}
+                          {(() => {
+                            const storageLabel = cacheSummary
+                              ? `OCI ${cacheSummary}`
+                              : m.runtimeCapabilities?.artifactStorage === "runner_host"
+                                ? "Host cache"
+                                : m.runtimeCapabilities?.artifactStorage === "container_volume"
+                                  ? "Container volumes"
+                                  : "";
+                            return (
+                              <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                                {storageLabel ? (
+                                  <div className="truncate text-foreground">{storageLabel}</div>
+                                ) : (
+                                  <div className="hidden truncate text-foreground lg:block">—</div>
+                                )}
+                                {summarySlots.length > 0 ? (
+                                  <>
+                                    {storageLabel && (
+                                      <span aria-hidden="true" className="text-quiet lg:hidden">
+                                        ·
+                                      </span>
+                                    )}
+                                    <div
+                                      data-testid={`machine-plugin-summary-${m.machineId}`}
+                                      className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
+                                    >
+                                      {summarySlots.map((slot) => (
+                                        <div key={slot.id} className="min-w-0 truncate">
+                                          <PluginErrorBoundary pluginName={slot.pluginName}>
+                                            {slot.render({
+                                              client,
+                                              pluginId: slot.id,
+                                              machine: m,
+                                              navigate,
+                                              onRefresh,
+                                            })}
+                                          </PluginErrorBoundary>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    {storageLabel && (
+                                      <span aria-hidden="true" className="text-quiet lg:hidden">
+                                        ·
+                                      </span>
+                                    )}
+                                    <div
+                                      className="truncate text-quiet"
+                                      title={
+                                        availableArtifacts.length > 0
+                                          ? availableArtifacts.map((a) => a.name).join(", ")
+                                          : undefined
+                                      }
+                                    >
+                                      {availableArtifacts.length > 0
+                                        ? `Artifacts (${availableArtifacts.length})`
+                                        : "No artifacts"}
+                                    </div>
+                                  </>
+                                )}
                               </div>
-                            ) : (
-                              <div
-                                className="truncate text-quiet"
-                                title={
-                                  availableArtifacts.length > 0
-                                    ? availableArtifacts.map((a) => a.name).join(", ")
-                                    : undefined
-                                }
-                              >
-                                {availableArtifacts.length > 0
-                                  ? `Artifacts (${availableArtifacts.length})`
-                                  : "No artifacts"}
-                              </div>
-                            )}
-                          </div>
+                            );
+                          })()}
 
                           {/* Col 5: Activity + single overflow M.Menu */}
                           <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-2 lg:col-start-auto lg:row-start-auto">

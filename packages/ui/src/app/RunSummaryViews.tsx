@@ -8,7 +8,14 @@ import type {
   ResearchProgress,
 } from "@thermite/core/api";
 import type { ThermiteClient } from "@thermite/core/client";
-import { CheckIcon, CopyIcon, FileTextIcon, XIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  FileTextIcon,
+  RotateCcwIcon,
+  XIcon,
+} from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type * as Api from "./api.ts";
 import { type PluginRunSlotContext, registerSlot } from "./plugin-bridge.ts";
@@ -84,12 +91,18 @@ const CLOSE_CLS =
 const passGuard = (v: number, op: Api.GuardOp, t: number) =>
   op === "<" ? v < t : op === "<=" ? v <= t : op === ">" ? v > t : op === ">=" ? v >= t : v === t;
 
-function buildPoints(atts: readonly (Api.AttemptSummary & { seq: number })[], champId?: string) {
+function buildPoints(
+  atts: readonly (Api.AttemptSummary & { seq: number })[],
+  champId?: string,
+  direction?: "min" | "max",
+) {
   const out: M.StepChartPoint[] = [];
   for (const a of atts) {
     const value = a.candidatePrimary ?? a.baselinePrimary;
     if (value === undefined || !Number.isFinite(value)) continue;
-    let status: M.StepChartStatus = (a.metricDelta ?? 0) < 0 ? "regressed" : "neutral";
+    const isRegressed =
+      a.metricDelta !== undefined && (direction === "min" ? a.metricDelta > 0 : a.metricDelta < 0);
+    let status: M.StepChartStatus = isRegressed ? "regressed" : "neutral";
     if (a.attemptId === champId || a.promoted || a.status === "promoted") status = "promoted";
     else if (a.status === "held") status = "held";
     else if (a.status === "invalidated" || a.verdictOutcome === "invalid") status = "invalid";
@@ -267,8 +280,8 @@ export function HillClimbSummaryMain({
   const ep = selEp && selEp >= 1 && selEp <= maxEp ? selEp : (run.judgeEpoch ?? 1);
   const epAtts = maxEp > 1 ? chrono.filter((a) => (a.judgeEpoch ?? 1) === ep) : chrono;
   const points = useMemo(
-    () => buildPoints(epAtts, run.championAttemptId),
-    [epAtts, run.championAttemptId],
+    () => buildPoints(epAtts, run.championAttemptId, run.metricDirection),
+    [epAtts, run.championAttemptId, run.metricDirection],
   );
   const extras =
     epAtts.find((a) => a.attemptId === run.championAttemptId && a.extraMetrics)?.extraMetrics ??
@@ -320,7 +333,7 @@ export function HillClimbSummaryMain({
           title={maxEp > 1 ? `${baseTitle} · Epoch ${ep}` : baseTitle}
           headline={headline}
           delta={delta}
-          deltaTone={deltaTone(run.championDeltaPct)}
+          deltaTone={deltaTone(run.championDeltaPct, run.metricDirection)}
           baseline={isCur ? run.baselineMetric : undefined}
           unit={run.metricName}
           direction={run.metricDirection ?? "max"}
@@ -363,40 +376,169 @@ export function HillClimbSummaryMain({
 
 export function formatGoalVerifierType(
   g: Pick<GoalProgress, "reviewRequired">,
-  cfg?: Readonly<{ kind?: Api.GoalKind }>,
+  cfg?: Readonly<{ kind?: Api.GoalKind; judgeId?: string }>,
 ): string {
+  if (cfg?.judgeId) return "System-1";
   if (cfg?.kind === "llm") return "LLM judge";
   if (cfg?.kind === "hybrid") return "Hybrid";
   if (g.reviewRequired) return "Deterministic + review";
   return "Deterministic";
 }
 
-function readGoalMetaFromConfig(
-  config: Record<string, unknown> | undefined,
-): ReadonlyMap<string, Readonly<{ kind?: Api.GoalKind; hidden?: boolean }>> {
-  const out = new Map<string, Readonly<{ kind?: Api.GoalKind; hidden?: boolean }>>();
-  const raw = config?.goals;
-  if (!Array.isArray(raw)) return out;
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
-    if (!id) continue;
-    const kind =
-      rec.kind === "deterministic" || rec.kind === "llm" || rec.kind === "hybrid"
-        ? rec.kind
-        : undefined;
-    const hidden = rec.hidden === true ? true : undefined;
-    out.set(id, { ...(kind ? { kind } : {}), ...(hidden ? { hidden } : {}) });
-  }
-  return out;
+export interface GoalPipelineStep {
+  readonly id: "patch" | "building" | "verifying" | "judging";
+  readonly label: string;
+  readonly tone: M.Tone;
+  readonly detail: string;
 }
 
-export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
-  const { run, attempts, onSelectAttempt } = ctx;
+export function deriveGoalPipelineSteps(
+  input: Readonly<{
+    runStatus: string;
+    attemptsCount: number;
+    met: number;
+    total: number;
+    blockedCount: number;
+    buildingCount: number;
+    checkingCount: number;
+    measuringCount: number;
+    hasRev: boolean;
+    revPass: boolean;
+    revFail: boolean;
+    hasFrontier: boolean;
+  }>,
+): readonly GoalPipelineStep[] {
+  const patchStep: GoalPipelineStep =
+    input.attemptsCount > 0
+      ? { id: "patch", label: "Patch", tone: "good", detail: `${input.attemptsCount} submitted` }
+      : input.runStatus === "running"
+        ? { id: "patch", label: "Patch", tone: "working", detail: "Drafting diff" }
+        : { id: "patch", label: "Patch", tone: "none", detail: "Waiting" };
+
+  const buildStep: GoalPipelineStep =
+    input.blockedCount > 0
+      ? {
+          id: "building",
+          label: "Building",
+          tone: "wrong",
+          detail: `${input.blockedCount} blocked`,
+        }
+      : input.buildingCount > 0
+        ? {
+            id: "building",
+            label: "Building",
+            tone: "working",
+            detail: `${input.buildingCount} building`,
+          }
+        : input.attemptsCount > 0 || input.met > 0
+          ? { id: "building", label: "Building", tone: "good", detail: "Clean build" }
+          : { id: "building", label: "Building", tone: "none", detail: "Pending" };
+
+  const verifyActive = input.checkingCount + input.measuringCount;
+  const verifyStep: GoalPipelineStep =
+    verifyActive > 0
+      ? { id: "verifying", label: "Verifying", tone: "working", detail: `${verifyActive} running` }
+      : input.total > 0 && input.met === input.total
+        ? {
+            id: "verifying",
+            label: "Verifying",
+            tone: "good",
+            detail: `${input.met}/${input.total} met`,
+          }
+        : input.met > 0
+          ? {
+              id: "verifying",
+              label: "Verifying",
+              tone: "working",
+              detail: `${input.met}/${input.total} met`,
+            }
+          : input.blockedCount > 0
+            ? { id: "verifying", label: "Verifying", tone: "wrong", detail: "Blocked" }
+            : input.attemptsCount > 0 && input.total > 0
+              ? {
+                  id: "verifying",
+                  label: "Verifying",
+                  tone: "needs",
+                  detail: `0/${input.total} met`,
+                }
+              : { id: "verifying", label: "Verifying", tone: "none", detail: "Pending" };
+
+  const judgeStep: GoalPipelineStep = input.revFail
+    ? { id: "judging", label: "Judging", tone: "wrong", detail: "Review failed" }
+    : input.runStatus === "completed" || input.revPass
+      ? {
+          id: "judging",
+          label: "Judging",
+          tone: "good",
+          detail: input.revPass ? "Review clean" : "Completed",
+        }
+      : input.hasRev && input.total > 0 && input.met === input.total
+        ? { id: "judging", label: "Judging", tone: "needs", detail: "Awaiting review" }
+        : input.hasFrontier
+          ? { id: "judging", label: "Judging", tone: "good", detail: "Frontier pinned" }
+          : { id: "judging", label: "Judging", tone: "none", detail: "Pending" };
+
+  return [patchStep, buildStep, verifyStep, judgeStep];
+}
+
+function readGoalMetaFromConfig(config: Record<string, unknown> | undefined): {
+  goals: ReadonlyMap<string, Readonly<{ kind?: Api.GoalKind; hidden?: boolean; judgeId?: string }>>;
+  system1Mode?: string;
+} {
+  const goals = new Map<
+    string,
+    Readonly<{ kind?: Api.GoalKind; hidden?: boolean; judgeId?: string }>
+  >();
+  const raw = config?.goals;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+      if (!id) continue;
+      const kind =
+        rec.kind === "deterministic" || rec.kind === "llm" || rec.kind === "hybrid"
+          ? rec.kind
+          : undefined;
+      const hidden = rec.hidden === true ? true : undefined;
+      const rawJudgeId = rec.judgeId ?? rec.judge_id;
+      const judgeId =
+        typeof rawJudgeId === "string" && rawJudgeId.trim() ? rawJudgeId.trim() : undefined;
+      goals.set(id, {
+        ...(kind ? { kind } : {}),
+        ...(hidden ? { hidden } : {}),
+        ...(judgeId ? { judgeId } : {}),
+      });
+    }
+  }
+  const judgeObj =
+    config?.judge && typeof config.judge === "object" && !Array.isArray(config.judge)
+      ? (config.judge as Record<string, unknown>)
+      : undefined;
+  const s1Obj =
+    judgeObj?.system1 && typeof judgeObj.system1 === "object" && !Array.isArray(judgeObj.system1)
+      ? (judgeObj.system1 as Record<string, unknown>)
+      : undefined;
+  const system1Mode = typeof s1Obj?.mode === "string" ? s1Obj.mode : undefined;
+  return { goals, ...(system1Mode ? { system1Mode } : {}) };
+}
+
+export function GoalSummaryMain({
+  ctx,
+  client,
+}: {
+  ctx: PluginRunSlotContext;
+  client?: ThermiteClient;
+}) {
+  const { run, attempts, onSelectAttempt, onRefresh } = ctx;
   const [filter, setFilter] = useState<"all" | "remaining" | "met">("all");
+  const [reverting, setReverting] = useState(false);
+  const [frontierErr, setFrontierErr] = useState("");
   const goals = run.goals ?? [];
-  const goalConfigById = useMemo(() => readGoalMetaFromConfig(run.config), [run.config]);
+  const { goals: goalConfigById, system1Mode } = useMemo(
+    () => readGoalMetaFromConfig(run.config),
+    [run.config],
+  );
   const seqById = useMemo(() => new Map(attempts.map((a, i) => [a.attemptId, i + 1])), [attempts]);
   const attemptById = useMemo(() => new Map(attempts.map((a) => [a.attemptId, a])), [attempts]);
   const met = goals.length
@@ -482,9 +624,17 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
     const [dist, seq] = [goalDist(g), g.lastAttemptId ? seqById.get(g.lastAttemptId) : undefined];
     const cleanDetail = g.detail?.trim() || undefined;
     const isErrDetail = g.status === "failing" || g.status === "blocked_by_build";
-    const gExtra = g as GoalProgress & { kind?: Api.GoalKind; hidden?: boolean };
+    const gExtra = g as GoalProgress & { kind?: Api.GoalKind; hidden?: boolean; judgeId?: string };
     const cfgMeta = goalConfigById.get(g.id);
-    const verifierLabel = formatGoalVerifierType(g, { kind: gExtra.kind ?? cfgMeta?.kind });
+    const goalJudgeId = gExtra.judgeId ?? cfgMeta?.judgeId;
+    const verifierKind = gExtra.kind ?? cfgMeta?.kind;
+    const isSystem1Goal = Boolean(
+      goalJudgeId ||
+        (system1Mode &&
+          system1Mode !== "off" &&
+          (verifierKind === "llm" || verifierKind === "hybrid" || g.reviewRequired)),
+    );
+    const verifierLabel = formatGoalVerifierType(g, { kind: verifierKind, judgeId: goalJudgeId });
     const isHidden = Boolean(gExtra.hidden || cfgMeta?.hidden);
     const exceptionBadge = isHidden
       ? ({
@@ -524,6 +674,15 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
                 {g.id}
               </span>
               <span className="truncate text-[11.5px] font-normal text-quiet">{verifierLabel}</span>
+              {isSystem1Goal && (
+                <P.Badge
+                  variant="outline"
+                  data-testid={`goal-system1-badge-${g.id}`}
+                  className="h-4.5 border-working-edge bg-working-tint px-1.5 font-mono text-[10px] text-working"
+                >
+                  System-1
+                </P.Badge>
+              )}
               {exceptionBadge && (
                 <P.Badge
                   variant="outline"
@@ -614,6 +773,66 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
     ["remaining", `Remaining (${total - met})`],
     ["met", `Met (${met})`],
   ] as const;
+  const pipelineSteps = useMemo(
+    () =>
+      deriveGoalPipelineSteps({
+        runStatus: run.status,
+        attemptsCount: attempts.length,
+        met,
+        total,
+        blockedCount,
+        buildingCount,
+        checkingCount,
+        measuringCount,
+        hasRev,
+        revPass,
+        revFail,
+        hasFrontier: Boolean(frontierAttemptId),
+      }),
+    [
+      run.status,
+      attempts.length,
+      met,
+      total,
+      blockedCount,
+      buildingCount,
+      checkingCount,
+      measuringCount,
+      hasRev,
+      revPass,
+      revFail,
+      frontierAttemptId,
+    ],
+  );
+  const activePipelineStep =
+    pipelineSteps.find((s) => s.tone === "wrong") ??
+    pipelineSteps.find((s) => s.tone === "working") ??
+    pipelineSteps.find((s) => s.tone === "needs") ??
+    pipelineSteps[pipelineSteps.length - 1];
+  const canRevertFrontier = Boolean(
+    frontierAttemptId && run.status !== "completed" && run.status !== "closed",
+  );
+  const handleRevertFrontier = () => {
+    if (!client || !canRevertFrontier) return;
+    setReverting(true);
+    setFrontierErr("");
+    void client
+      .call("runs.set_frontier", {
+        runId: run.runId,
+        attemptId: null,
+        reason: "Reverted frontier to baseline HEAD",
+      })
+      .then(
+        () => {
+          onRefresh();
+        },
+        (e) => {
+          setFrontierErr(e instanceof Error ? e.message : String(e));
+        },
+      )
+      .finally(() => setReverting(false));
+  };
+
   return (
     <section
       aria-label="Goal progress and acceptance criteria"
@@ -654,18 +873,78 @@ export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
               </span>
             )}
           </div>
-          {frontierAttemptId && (
-            <M.Act
-              type="button"
-              data-testid="btn-inspect-frontier"
-              onClick={() => onSelectAttempt(frontierAttemptId)}
-              className="h-6 px-2 text-[11.5px]"
-            >
-              Inspect
-            </M.Act>
+          {(frontierAttemptId || canRevertFrontier) && (
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {frontierAttemptId && (
+                <M.Act
+                  type="button"
+                  data-testid="btn-inspect-frontier"
+                  onClick={() => onSelectAttempt(frontierAttemptId)}
+                  className="h-6 px-2 text-[11.5px]"
+                >
+                  Inspect
+                </M.Act>
+              )}
+              {canRevertFrontier && (
+                <M.Act
+                  type="button"
+                  icon={RotateCcwIcon}
+                  data-testid="btn-revert-frontier"
+                  disabled={reverting || !client}
+                  title="Revert Goal working base to baseline HEAD"
+                  onClick={handleRevertFrontier}
+                  className="h-6 px-2 text-[11.5px]"
+                >
+                  {reverting ? "Reverting…" : "Revert"}
+                </M.Act>
+              )}
+            </div>
           )}
         </div>
       )}
+      {frontierErr && (
+        <div className="border-b px-4 py-2">
+          <M.Wrong said={frontierErr} />
+        </div>
+      )}
+      <details data-testid="goal-pipeline-fold" className="group border-b bg-sidebar/30">
+        <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-soft outline-none select-none hover:bg-muted/40 focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <ChevronRightIcon
+              className="size-3.5 shrink-0 text-quiet transition-transform group-open:rotate-90"
+              aria-hidden="true"
+            />
+            <span className="font-semibold text-foreground">Pipeline</span>
+            <span className="truncate font-mono text-[11px] text-quiet">
+              Patch → Building → Verifying → Judging
+            </span>
+          </span>
+          {activePipelineStep && (
+            <M.Status tone={activePipelineStep.tone} className="font-mono text-[11px]">
+              {activePipelineStep.label}: {activePipelineStep.detail}
+            </M.Status>
+          )}
+        </summary>
+        <div
+          data-testid="goal-pipeline-steps"
+          className="grid grid-cols-2 gap-2 px-4 pb-3 sm:grid-cols-4"
+        >
+          {pipelineSteps.map((step, i) => (
+            <div
+              key={step.id}
+              data-testid={`goal-pipeline-step-${step.id}`}
+              className="flex min-w-0 flex-col gap-1 rounded-sm border border-border bg-background px-2.5 py-2"
+            >
+              <span className="font-mono text-[10.5px] font-semibold text-quiet">
+                {i + 1}. {step.label}
+              </span>
+              <M.Status tone={step.tone} className="truncate text-[11.5px]">
+                {step.detail}
+              </M.Status>
+            </div>
+          ))}
+        </div>
+      </details>
       {isDense && (
         <div
           data-testid="goal-filter-bar"
@@ -1256,7 +1535,7 @@ export function registerBuiltInRunSummaryViews(): void {
       render: (ctx) => (ctx.runContext ? render(ctx.runContext, ctx.client) : null),
     });
   reg("hill_climb", (ctx) => <HillClimbSummaryMain ctx={ctx} />);
-  reg("goal", (ctx) => <GoalSummaryMain ctx={ctx} />);
+  reg("goal", (ctx, client) => <GoalSummaryMain ctx={ctx} client={client} />);
   reg("research", (ctx, client) => <ResearchSummaryMain ctx={ctx} client={client} />);
 }
 

@@ -83,7 +83,7 @@ import {
   ResourceAllocationPicker,
 } from "./ResourceAllocationPicker.tsx";
 import { CLONE_DRAFT_STORAGE_KEY, consumeCloneCampaignDraft } from "./run-config-errors.ts";
-import { RunList, useAsync } from "./ui.tsx";
+import { RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
 
 export type GitAuthChoice = "auto" | "none" | string;
 
@@ -703,7 +703,7 @@ export function ResearchQuestionsEditor({
             Research questions ({items.length})
           </span>
           <span className="ml-2 text-[11px] text-quiet">
-            Graded by Reviewer: Unanswered -&gt; Verified
+            Graded by Reviewer: Unanswered → Verified
           </span>
         </div>
       </div>
@@ -1133,7 +1133,170 @@ function buildDevicePoolOptions(
   });
 }
 
+const CAMPAIGN_INDEX_MODES = [
+  { value: "all", label: "All" },
+  { value: "hill_climb", label: "Hill-Climb" },
+  { value: "goal", label: "Goal" },
+  { value: "research", label: "Research" },
+] as const;
+
+type CampaignIndexModeFilter = (typeof CAMPAIGN_INDEX_MODES)[number]["value"];
+
+export function filterCampaignIndexRuns(
+  runs: readonly Api.RunSummary[],
+  opts: Readonly<{ mode: CampaignIndexModeFilter; query: string }>,
+): Api.RunSummary[] {
+  const q = opts.query.trim().toLowerCase();
+  return sortRunsActiveFirst(runs).filter((r) => {
+    if (opts.mode !== "all" && r.mode !== opts.mode) return false;
+    if (!q) return true;
+    const hay = [r.campaignName ?? "", r.runId, r.mode, r.assignedMachineName ?? "", r.status]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+  const [modeFilter, setModeFilter] = useState<CampaignIndexModeFilter>("all");
+  const [query, setQuery] = useState("");
+  const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
+
+  const allRuns = runs.data ?? [];
+  const filteredRuns = useMemo(
+    () => filterCampaignIndexRuns(allRuns, { mode: modeFilter, query }),
+    [allRuns, modeFilter, query],
+  );
+  const activeRuns = useMemo(() => filteredRuns.filter(Api.isOpenRun), [filteredRuns]);
+  const pastRuns = useMemo(() => filteredRuns.filter((r) => !Api.isOpenRun(r)), [filteredRuns]);
+  const totalActiveCount = useMemo(() => allRuns.filter(Api.isOpenRun).length, [allRuns]);
+  const isFiltered = modeFilter !== "all" || query.trim().length > 0;
+
+  const barMeta = runs.data ? (
+    <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+      <span className="whitespace-nowrap">{totalActiveCount} active</span>
+      <span aria-hidden="true">·</span>
+      <span className="whitespace-nowrap">
+        {allRuns.length} {allRuns.length === 1 ? "run" : "runs"}
+      </span>
+    </span>
+  ) : (
+    "Loading campaigns"
+  );
+
+  return (
+    <M.Workbench>
+      <M.WorkbenchBar
+        title="Campaigns"
+        meta={barMeta}
+        actions={
+          <M.Act look="main" icon={PlusIcon} href="#/campaigns/new" className="h-8 px-3 text-xs">
+            New campaign
+          </M.Act>
+        }
+      />
+
+      <main data-testid="campaigns-index-view" className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex max-w-[1040px] flex-col gap-5 px-4 py-6 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="relative min-w-[200px] flex-1">
+              <SearchIcon
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
+                aria-hidden="true"
+              />
+              <M.TextInput
+                aria-label="Filter campaigns"
+                placeholder="Filter by campaign name, run ID, or machine..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="h-8 max-w-none pl-8 text-base sm:text-xs"
+              />
+            </div>
+            <M.Segmented
+              small
+              label="Filter campaigns by mode"
+              options={CAMPAIGN_INDEX_MODES}
+              chosen={modeFilter}
+              onChoose={setModeFilter}
+            />
+          </div>
+
+          {runs.loading && <M.Loading what="Loading campaigns" />}
+          {runs.error && <M.Failure said={runs.error} again={() => void runs.reload()} />}
+
+          {!runs.loading &&
+            !runs.error &&
+            (allRuns.length === 0 ? (
+              <RunList
+                runs={[]}
+                emptyText="No campaigns yet. Pick a starter template or start blank to launch your first run."
+                emptyAction={<M.Act href="#/campaigns/new">New campaign</M.Act>}
+              />
+            ) : filteredRuns.length === 0 ? (
+              <M.Callout
+                tone="neutral"
+                action={
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      setModeFilter("all");
+                      setQuery("");
+                    }}
+                  >
+                    Reset filters
+                  </P.Button>
+                }
+              >
+                <span className="text-xs text-soft">
+                  No runs match the current filter. Clear search or switch mode to view all{" "}
+                  {allRuns.length} runs.
+                </span>
+              </M.Callout>
+            ) : isFiltered ? (
+              <M.Section title="Matching runs" count={filteredRuns.length}>
+                <RunList runs={filteredRuns} emptyText="No matching runs." />
+              </M.Section>
+            ) : (
+              <>
+                {activeRuns.length > 0 && (
+                  <M.Section title="Active runs" count={activeRuns.length}>
+                    <RunList runs={activeRuns} emptyText="No active runs." />
+                  </M.Section>
+                )}
+                {pastRuns.length > 0 && (
+                  <M.Section
+                    title={activeRuns.length > 0 ? "Completed & closed" : "Recent runs"}
+                    count={pastRuns.length}
+                  >
+                    <RunList runs={pastRuns} emptyText="No completed runs." />
+                  </M.Section>
+                )}
+              </>
+            ))}
+        </div>
+      </main>
+    </M.Workbench>
+  );
+}
+
 export function CampaignsView({
+  client,
+  onNavigate,
+  isNew,
+}: {
+  client: ThermiteClient;
+  onNavigate: (hash: string) => void;
+  isNew?: boolean;
+}) {
+  if (!isNew) {
+    return <CampaignsIndexView client={client} />;
+  }
+  return <NewCampaignWorkbench client={client} onNavigate={onNavigate} isNew={isNew} />;
+}
+
+function NewCampaignWorkbench({
   client,
   onNavigate,
   isNew,
@@ -1370,11 +1533,16 @@ export function CampaignsView({
     return source.flatMap((m) => m.artifacts ?? []);
   }, [compute.data?.machines, draft.device, needsDevice]);
 
+  const effectiveDraftForYaml = useMemo<StructuredDraft>(
+    () => (draft.repoUrl.trim() ? draft : { ...draft, gitMode: "none" }),
+    [draft],
+  );
+
   const generatedYaml = useMemo(
     () =>
       applyExtensionsToCampaignYaml(
         buildStructuredYaml(
-          draft,
+          effectiveDraftForYaml,
           allocation,
           modelConfig,
           providers,
@@ -1384,7 +1552,16 @@ export function CampaignsView({
         ),
         extensions,
       ),
-    [draft, allocation, modelConfig, providers, catalog, knowledge, parallelism, extensions],
+    [
+      effectiveDraftForYaml,
+      allocation,
+      modelConfig,
+      providers,
+      catalog,
+      knowledge,
+      parallelism,
+      extensions,
+    ],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
 
@@ -1530,10 +1707,13 @@ export function CampaignsView({
     const tplExtensions = extractCampaignExtensionsFromYaml(tpl.yaml);
     setExtensions(tplExtensions);
     setDraft(parsed);
+    const parsedForYaml: StructuredDraft = parsed.repoUrl.trim()
+      ? parsed
+      : { ...parsed, gitMode: "none" };
     setRawYaml(
       applyExtensionsToCampaignYaml(
         buildStructuredYaml(
-          parsed,
+          parsedForYaml,
           nextAlloc,
           modelConfig,
           providers,
@@ -1564,8 +1744,17 @@ export function CampaignsView({
     setAllocation(nextAlloc);
     setExtensions(undefined);
     setDraft(next);
+    const nextForYaml: StructuredDraft = next.repoUrl.trim() ? next : { ...next, gitMode: "none" };
     setRawYaml(
-      buildStructuredYaml(next, nextAlloc, modelConfig, providers, catalog, knowledge, parallelism),
+      buildStructuredYaml(
+        nextForYaml,
+        nextAlloc,
+        modelConfig,
+        providers,
+        catalog,
+        knowledge,
+        parallelism,
+      ),
     );
     setSelectedTemplateLabel("");
     setClonedFromRunId("");
@@ -1785,6 +1974,7 @@ export function CampaignsView({
   return (
     <M.Workbench>
       <M.WorkbenchBar
+        crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
         title="New campaign"
         meta={
           selectedTemplateLabel
@@ -1816,8 +2006,8 @@ export function CampaignsView({
         onSelectTemplate={onSelectTemplate}
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-5 py-6">
+      <div data-testid="campaigns-create-view" className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-4 py-6 sm:px-5">
           {clonedFromRunId && (
             <M.Callout
               tone="info"
@@ -2279,7 +2469,13 @@ export function CampaignsView({
                       <M.TextInput
                         id={`${id}-raw-name`}
                         required
-                        placeholder="matmul-cpu"
+                        placeholder={
+                          draft.mode === "goal"
+                            ? "cuda-fp8-gemm"
+                            : draft.mode === "research"
+                              ? "kv-cache-quant-survey"
+                              : "matmul-cpu"
+                        }
                         value={draft.name}
                         onChange={(e) => patchDraft({ name: e.target.value })}
                         className="max-w-none text-base sm:text-sm"
@@ -2696,14 +2892,22 @@ export function CampaignsView({
                     <P.Separator />
 
                     {needsWall ? (
-                      <GitSyncFields
-                        idPrefix={id}
-                        mode={draft.gitMode}
-                        onModeChange={(gitMode) => patchDraft({ gitMode })}
-                        branch={draft.gitBranch}
-                        onBranchChange={(gitBranch) => patchDraft({ gitBranch })}
-                        disabled={busy !== null}
-                      />
+                      <div className="flex flex-col gap-2">
+                        <GitSyncFields
+                          idPrefix={id}
+                          mode={effectiveRepoUrl.trim() ? draft.gitMode : "none"}
+                          onModeChange={(gitMode) => patchDraft({ gitMode })}
+                          branch={draft.gitBranch}
+                          onBranchChange={(gitBranch) => patchDraft({ gitBranch })}
+                          disabled={busy !== null || !effectiveRepoUrl.trim()}
+                        />
+                        {!effectiveRepoUrl.trim() && (
+                          <p className="text-[11px] text-quiet">
+                            Repository URL is blank — champions stay in Control&apos;s managed
+                            internal repo (<span className="font-mono">onChampion: none</span>).
+                          </p>
+                        )}
+                      </div>
                     ) : (
                       <div className="flex flex-col gap-1.5">
                         <label
@@ -2821,23 +3025,10 @@ export function CampaignsView({
                   starting agents.
                 </p>
 
-                {!dryRun && (
+                {!dryRun && (autoGitCheck || autoGitProbing) && (
                   <ul className="flex flex-col gap-2 border-t pt-3 text-xs">
                     {autoGitCheck ? (
                       <DryRunGitCheckItems gitCheck={autoGitCheck} />
-                    ) : !effectiveRepoUrl.trim() ? (
-                      <li
-                        data-testid="preflight-aside-internal-repo"
-                        className="flex items-start gap-2"
-                      >
-                        <M.Dot tone="good" className="mt-1 size-1.5 shrink-0" />
-                        <span className="min-w-0 text-soft">
-                          <span className="font-semibold text-good">
-                            Ready · Auto Internal Repo
-                          </span>{" "}
-                          (zero external remote required)
-                        </span>
-                      </li>
                     ) : autoGitProbing ? (
                       <li className="flex items-start gap-2">
                         <M.Dot tone="working" className="mt-1 size-1.5 shrink-0" />
@@ -3022,17 +3213,6 @@ export function CampaignsView({
               </div>
             </aside>
           </form>
-
-          <M.Section title="Recent runs" count={runs.data?.length ?? 0}>
-            {runs.loading && <M.Loading what="Loading runs" />}
-            {runs.error && <M.Failure said={runs.error} again={() => void runs.reload()} />}
-            {!runs.loading && !runs.error && (
-              <RunList
-                runs={runs.data ?? []}
-                emptyText="No runs yet. Pick a starter template or start blank above to launch your first run."
-              />
-            )}
-          </M.Section>
         </div>
       </div>
     </M.Workbench>

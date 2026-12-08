@@ -508,8 +508,41 @@ export function formatCompactBytes(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
+export function formatAttemptFacetLabel(
+  attemptId: string,
+  runLabel?: string | null,
+): { display: string; sublabel?: string } {
+  const compactId =
+    attemptId.length <= 16 ? attemptId : `${attemptId.slice(0, 7)}…${attemptId.slice(-6)}`;
+  const trimmedRun = runLabel?.trim();
+  return trimmedRun ? { display: compactId, sublabel: trimmedRun } : { display: compactId };
+}
+
+export function buildSourceTabs(opts: {
+  facetsData: Api.LogsFacetsResult | null;
+  allSourceFacets?: Api.LogsFacetsResult | null;
+  sourceTab: SourceTabId;
+  scoped: boolean;
+  totalMatched?: number;
+}): readonly M.Tab[] {
+  const { facetsData, allSourceFacets, sourceTab, scoped, totalMatched } = opts;
+  const tabFacets = allSourceFacets ?? (sourceTab === "all" ? facetsData : null);
+  const sourceCounts = new Map<string, number>();
+  for (const b of tabFacets?.facets.source ?? facetsData?.facets.source ?? []) {
+    sourceCounts.set(b.value, b.count);
+  }
+  const allCount =
+    tabFacets?.totalMatched ??
+    (sourceTab === "all" ? (facetsData?.totalMatched ?? totalMatched) : undefined);
+  return SOURCE_TABS.filter((t) => !(scoped && t.id === "system_log")).map((t) => ({
+    id: t.id,
+    label: t.label,
+    count: t.id === "all" ? allCount : sourceCounts.get(t.id),
+  }));
+}
+
 function shortId(id: string): string {
-  return id.length > 10 ? id.slice(0, 8) : id;
+  return id.length <= 16 ? id : `${id.slice(0, 7)}…${id.slice(-6)}`;
 }
 
 function pad2(n: number): string {
@@ -895,22 +928,22 @@ export function LlmPromptResponsePanel({
   };
 
   return (
-    <div data-testid="llm-prompt-response-panel" className="flex flex-col gap-4">
+    <div data-testid="llm-prompt-response-panel" className="flex min-w-0 flex-col gap-4">
       <M.Callout
         tone={isTruncated ? "needs" : "neutral"}
         data-testid="llm-scrub-notice"
         className="px-3 py-2"
       >
-        <span className="text-xs">{scrubNotice}</span>
+        <span className="text-xs break-words">{scrubNotice}</span>
       </M.Callout>
 
-      <div className="border-b pb-3.5 text-xs">
+      <div className="min-w-0 border-b pb-3.5 text-xs">
         <M.Facts
           facts={[
             {
               label: "Model",
               value: (
-                <span className="font-mono font-semibold break-words text-foreground">
+                <span className="block min-w-0 font-mono font-semibold break-words [overflow-wrap:anywhere] text-foreground">
                   {detail.modelId}
                 </span>
               ),
@@ -918,9 +951,11 @@ export function LlmPromptResponsePanel({
             {
               label: "Provider",
               value: (
-                <span className="inline-flex flex-wrap items-baseline gap-x-1 font-mono break-words text-foreground">
-                  <span>{detail.providerId}</span>
-                  <span className="text-quiet [overflow-wrap:anywhere]">({detail.apiShape})</span>
+                <span className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1 font-mono break-words [overflow-wrap:anywhere] text-foreground">
+                  <span className="break-words [overflow-wrap:anywhere]">{detail.providerId}</span>
+                  <span className="text-quiet break-words [overflow-wrap:anywhere]">
+                    ({detail.apiShape})
+                  </span>
                 </span>
               ),
             },
@@ -939,7 +974,7 @@ export function LlmPromptResponsePanel({
             {
               label: "Tokens",
               value: (
-                <span className="font-mono tabular-nums">
+                <span className="font-mono break-words tabular-nums">
                   {fmtNum(detail.tokensIn)} in / {fmtNum(detail.tokensOut)} out /{" "}
                   {fmtNum(detail.cacheReadTokens)} cache read
                 </span>
@@ -956,7 +991,7 @@ export function LlmPromptResponsePanel({
             {
               label: "Run",
               value: (
-                <span className="font-mono [overflow-wrap:anywhere]">
+                <span className="block min-w-0 font-mono break-words [overflow-wrap:anywhere]">
                   {detail.runId || entry.runId || "—"}
                 </span>
               ),
@@ -972,7 +1007,7 @@ export function LlmPromptResponsePanel({
             {
               label: "Lane",
               value: (
-                <span className="font-mono">
+                <span className="block min-w-0 font-mono break-words [overflow-wrap:anywhere]">
                   {detail.laneId || "—"} · {detail.role}
                 </span>
               ),
@@ -1265,6 +1300,7 @@ interface FacetGroupDef {
     readonly key: string;
     readonly value: string;
     readonly display: string;
+    readonly sublabel?: string;
     readonly count: number;
     readonly tone: M.Tone;
   }[];
@@ -1275,6 +1311,7 @@ export function buildFacetGroups(
   runsById: ReadonlyMap<string, Api.RunSummary>,
   machinesById: ReadonlyMap<string, Api.MachineSummary>,
   scoped: boolean,
+  attemptRunById?: ReadonlyMap<string, string>,
 ): readonly FacetGroupDef[] {
   const f = facets ?? {
     source: [],
@@ -1344,13 +1381,19 @@ export function buildFacetGroups(
     {
       id: "attempt",
       label: "Attempt",
-      items: f.attemptId.map((b) => ({
-        key: "attempt",
-        value: b.value,
-        display: shortId(b.value),
-        count: b.count,
-        tone: "none",
-      })),
+      items: f.attemptId.map((b) => {
+        const runContext =
+          attemptRunById?.get(b.value) ?? (b.label && b.label !== b.value ? b.label : undefined);
+        const formatted = formatAttemptFacetLabel(b.value, runContext);
+        return {
+          key: "attempt",
+          value: b.value,
+          display: formatted.display,
+          ...(formatted.sublabel ? { sublabel: formatted.sublabel } : {}),
+          count: b.count,
+          tone: "none",
+        };
+      }),
     },
     {
       id: "model",
@@ -1515,7 +1558,7 @@ export function FacetRailContent({
                         <button
                           type="button"
                           aria-pressed={included}
-                          title={`${item.key}:${item.value} (${item.count})`}
+                          title={`${item.key}:${item.value}${item.sublabel ? ` · ${item.sublabel}` : ""} (${item.count})`}
                           onClick={() => onToggleChip(item.key, item.value, false)}
                           className={`flex min-w-0 flex-1 flex-col gap-1 rounded-sm px-1.5 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                             included
@@ -1543,6 +1586,11 @@ export function FacetRailContent({
                               {item.count}
                             </span>
                           </span>
+                          {item.sublabel && (
+                            <span className="truncate pl-5 text-[10px] text-quiet">
+                              {item.sublabel}
+                            </span>
+                          )}
                           <span className="block h-1 w-full overflow-hidden rounded-xs bg-muted">
                             <span
                               className={`block h-full rounded-xs ${barCls}`}
@@ -2400,9 +2448,11 @@ export function ExplorerView({
   const [maxJobLogBytes, setMaxJobLogBytes] = useState<number>(Api.DEFAULT_MAX_JOB_LOG_BYTES);
 
   const [facetsData, setFacetsData] = useState<Api.LogsFacetsResult | null>(null);
+  const [allSourceFacets, setAllSourceFacets] = useState<Api.LogsFacetsResult | null>(null);
   const [histogramBuckets, setHistogramBuckets] = useState<readonly Api.HistogramBucket[]>([]);
   const [runs, setRuns] = useState<Api.RunSummary[]>([]);
   const [machines, setMachines] = useState<Api.MachineSummary[]>([]);
+  const allSourceSigRef = useRef<string>("");
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -2576,6 +2626,23 @@ export function ExplorerView({
     };
   }, [histogramBuckets, selectedBucketRange]);
 
+  const sourceCountsFilter = useMemo(
+    () =>
+      buildLogsQueryParams({
+        sourceTab: "all",
+        chips,
+        queryText: debouncedQuery,
+        timeRange,
+        customRangeMs,
+      }),
+    [chips, debouncedQuery, timeRange, customRangeMs],
+  );
+
+  const sourceCountsSig = useMemo(
+    () => JSON.stringify({ chips, debouncedQuery, timeRange, customRangeMs }),
+    [chips, debouncedQuery, timeRange, customRangeMs],
+  );
+
   const baseFilter = useMemo(
     () =>
       buildLogsQueryParams({
@@ -2609,8 +2676,10 @@ export function ExplorerView({
       setError("");
 
       const needFacets = opts?.refreshFacets !== false;
+      const needAllSourceFacets =
+        needFacets && sourceTab !== "all" && allSourceSigRef.current !== sourceCountsSig;
       try {
-        const [queryRes, facetsRes] = await Promise.all([
+        const [queryRes, facetsRes, allSourceRes] = await Promise.all([
           Api.queryLogs(
             {
               ...queryFilter,
@@ -2625,6 +2694,11 @@ export function ExplorerView({
           needFacets
             ? Api.getLogFacets({ ...baseFilter, buckets: 24, topN: 12 }, client).catch(() => null)
             : Promise.resolve(null),
+          needAllSourceFacets
+            ? Api.getLogFacets({ ...sourceCountsFilter, buckets: 1, topN: 12 }, client).catch(
+                () => null,
+              )
+            : Promise.resolve(null),
         ]);
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
 
@@ -2638,8 +2712,16 @@ export function ExplorerView({
         if (facetsRes) {
           setFacetsData(facetsRes);
           setHistogramBuckets(facetsRes.histogram);
+          if (sourceTab === "all") {
+            setAllSourceFacets(facetsRes);
+            allSourceSigRef.current = sourceCountsSig;
+          }
         } else if (queryRes.histogram) {
           setHistogramBuckets(queryRes.histogram);
+        }
+        if (allSourceRes) {
+          setAllSourceFacets(allSourceRes);
+          allSourceSigRef.current = sourceCountsSig;
         }
         setLiveAdded(0);
       } catch (e) {
@@ -2652,7 +2734,7 @@ export function ExplorerView({
         }
       }
     },
-    [baseFilter, client, queryFilter, sortOrder],
+    [baseFilter, client, queryFilter, sortOrder, sourceCountsFilter, sourceCountsSig, sourceTab],
   );
 
   useEffect(() => {
@@ -2924,21 +3006,32 @@ export function ExplorerView({
     else setMobileFacetsOpen((open) => !open);
   };
 
-  const visibleSourceTabs = useMemo(() => {
-    const sourceCounts = new Map<string, number>();
-    for (const b of facetsData?.facets.source ?? []) {
-      sourceCounts.set(b.value, b.count);
+  const visibleSourceTabs = useMemo(
+    () =>
+      buildSourceTabs({
+        facetsData,
+        allSourceFacets,
+        sourceTab,
+        scoped,
+        totalMatched,
+      }),
+    [allSourceFacets, facetsData, scoped, sourceTab, totalMatched],
+  );
+
+  const attemptRunById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of entries) {
+      if (!entry.attemptId || !entry.runId || map.has(entry.attemptId)) continue;
+      const run = runsById.get(entry.runId);
+      map.set(entry.attemptId, run?.campaignName || entry.runId);
     }
-    return SOURCE_TABS.filter((t) => !(scoped && t.id === "system_log")).map((t) => ({
-      id: t.id,
-      label: t.label,
-      count: t.id === "all" ? (facetsData?.totalMatched ?? totalMatched) : sourceCounts.get(t.id),
-    }));
-  }, [facetsData, scoped, totalMatched]);
+    return map;
+  }, [entries, runsById]);
 
   const facetGroups = useMemo(
-    () => buildFacetGroups(facetsData?.facets ?? null, runsById, machinesById, scoped),
-    [facetsData, machinesById, runsById, scoped],
+    () =>
+      buildFacetGroups(facetsData?.facets ?? null, runsById, machinesById, scoped, attemptRunById),
+    [attemptRunById, facetsData, machinesById, runsById, scoped],
   );
 
   const mgHistogramBuckets = useMemo<M.HistogramBucket[]>(() => {
@@ -3017,17 +3110,17 @@ export function ExplorerView({
           details and surrounding context.
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {/* Inspector Header */}
-          <div className="flex flex-none flex-col gap-2 border-b bg-surface-header px-3.5 py-2.5">
-            <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-none flex-col gap-2 border-b bg-surface-header px-3.5 py-2.5">
+            <div className="flex min-w-0 items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-quiet">
                 {selectedEntry ? (
                   <>
                     <M.Status tone={entryTone(selectedEntry)}>
                       {formatSourceStream(selectedEntry)}
                     </M.Status>
-                    <span className="font-mono tabular-nums">
+                    <span className="font-mono break-all tabular-nums">
                       · {selectedRequestId ?? `#${selectedEntry.seq}`}
                     </span>
                     <span className="font-mono tabular-nums">· {fmtHMSms(selectedEntry.atMs)}</span>
@@ -3047,7 +3140,7 @@ export function ExplorerView({
               </P.Button>
             </div>
 
-            <div className="break-all font-mono text-xs font-semibold text-foreground">
+            <div className="min-w-0 break-words [overflow-wrap:anywhere] font-mono text-xs font-semibold text-foreground">
               {isLlmSelected
                 ? [
                     selectedEntry?.modelId ?? selectedLlmDetail?.data?.modelId ?? "LLM request",
@@ -3146,7 +3239,7 @@ export function ExplorerView({
           </div>
 
           {/* Inspector Tabs */}
-          <div className="flex-none border-b bg-background px-3.5">
+          <div className="no-scrollbar min-w-0 flex-none overflow-x-auto border-b bg-background px-3.5">
             <M.Tabs
               bare
               label="Inspector sections"
@@ -3158,15 +3251,15 @@ export function ExplorerView({
           </div>
 
           {/* Inspector Body */}
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto p-3.5">
             {!isLlmSelected && selectedEntry && (
-              <div className="border-b pb-3 text-xs">
+              <div className="min-w-0 border-b pb-3 text-xs">
                 <M.Facts
                   facts={[
                     {
                       label: "Run",
                       value: (
-                        <span className="font-mono [overflow-wrap:anywhere]">
+                        <span className="block min-w-0 font-mono break-words [overflow-wrap:anywhere]">
                           {selectedEntry.runId || "— (system)"}
                         </span>
                       ),
@@ -3190,7 +3283,7 @@ export function ExplorerView({
                     {
                       label: "Machine",
                       value: (
-                        <span className="font-mono">
+                        <span className="block min-w-0 font-mono break-words [overflow-wrap:anywhere]">
                           {selectedEntry.machineId
                             ? machinesById.get(selectedEntry.machineId)?.name ||
                               selectedEntry.machineId
@@ -3201,7 +3294,7 @@ export function ExplorerView({
                     {
                       label: "Step / Lane",
                       value: (
-                        <span className="font-mono">
+                        <span className="block min-w-0 font-mono break-words [overflow-wrap:anywhere]">
                           {selectedEntry.stepId || "—"} · {selectedEntry.laneId || "—"}
                         </span>
                       ),
@@ -3253,13 +3346,13 @@ export function ExplorerView({
             )}
 
             {resolvedInspectorTab === "fields" && selectedEntry && (
-              <div className="flex flex-col gap-2">
+              <div className="flex min-w-0 flex-col gap-2">
                 <p className="text-[11px] text-quiet">
                   Click <span className="font-mono font-semibold text-foreground">+</span> to
                   include or <span className="font-mono font-semibold text-wrong">-</span> to
                   exclude a field in the query bar.
                 </p>
-                <table className="w-full border-collapse text-xs">
+                <table className="w-full table-fixed border-collapse text-xs">
                   <tbody className="divide-y">
                     {selectedFields.map((field) => (
                       <tr key={`${field.key}:${field.value}`}>
@@ -3364,7 +3457,7 @@ export function ExplorerView({
                   const found = savedViews.find((v) => v.id === e.target.value);
                   if (found) applySavedView(found);
                 }}
-                className="w-44 [&_select]:text-base md:[&_select]:text-xs"
+                className="w-36 max-w-full sm:w-44 [&_select]:text-base md:[&_select]:text-xs"
               >
                 {customViews.length > 0 ? (
                   <>
@@ -3469,6 +3562,7 @@ export function ExplorerView({
 
       {/* 7 Unified Source Tabs Subbar */}
       <M.WorkbenchSubbar
+        className="max-lg:h-auto max-lg:min-h-0 max-lg:flex-col max-lg:items-stretch max-lg:gap-0 max-lg:overflow-x-visible max-lg:px-0 max-lg:[&>*:first-child]:w-full max-lg:[&>*:first-child]:min-w-0 max-lg:[&>*:first-child]:overflow-x-auto max-lg:[&>*:first-child]:border-b max-lg:[&>*:first-child]:px-4 max-lg:[&>*:last-child]:w-full max-lg:[&>*:last-child]:flex-wrap max-lg:[&>*:last-child]:px-4 max-lg:[&>*:last-child]:py-2"
         tabs={
           <M.Tabs
             bare
@@ -3479,6 +3573,7 @@ export function ExplorerView({
               setSourceTab(id as SourceTabId);
               setSelectedBucketRange(null);
             }}
+            className="max-lg:pr-4"
           />
         }
         actions={
@@ -3486,6 +3581,7 @@ export function ExplorerView({
             <P.Button
               variant={facetsButtonPressed ? "secondary" : "outline"}
               size="xs"
+              data-testid="explorer-facets-btn"
               onClick={handleToggleFacets}
               aria-pressed={facetsButtonPressed}
             >
@@ -3495,6 +3591,7 @@ export function ExplorerView({
             <P.Button
               variant={histogramOpen ? "secondary" : "outline"}
               size="xs"
+              data-testid="explorer-histogram-btn"
               onClick={handleToggleHistogram}
               aria-pressed={histogramOpen}
             >
@@ -3504,6 +3601,7 @@ export function ExplorerView({
             <P.Button
               variant={inspectorOpen ? "secondary" : "outline"}
               size="xs"
+              data-testid="explorer-inspector-btn"
               onClick={() => setInspectorOpen((open) => !open)}
               aria-pressed={inspectorOpen}
             >

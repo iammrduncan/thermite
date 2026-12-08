@@ -1584,7 +1584,7 @@ export function RunConfigSheet({
               <M.Wrong said={conflictErr}>
                 <M.Act
                   type="button"
-                  look="main"
+                  look="plain"
                   icon={RefreshCwIcon}
                   data-testid="config-reload-latest-btn"
                   onClick={() => void loadCampaign()}
@@ -1598,7 +1598,7 @@ export function RunConfigSheet({
 
           {/* Subbar Tabs */}
           {!loading && !loadErr && campaign && !reviewStep && (
-            <div className="flex flex-none items-center justify-between gap-2 border-b bg-background px-4 sm:px-5 [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[38px] [&_[role=tab]]:text-xs [&_[role=tablist]]:border-b-0">
+            <div className="flex flex-none flex-wrap items-center justify-between gap-2 overflow-x-auto border-b bg-background px-4 sm:px-5 [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[38px] [&_[role=tab]]:text-xs [&_[role=tablist]]:border-b-0">
               {isReadOnly ? (
                 <M.Tabs
                   bare
@@ -2100,7 +2100,7 @@ export function RunConfigSheet({
                   <>
                     {/* 1. Scope & Paths (Tier 2 — expanded) */}
                     <section className="flex flex-col gap-3.5 rounded-md border bg-card p-4">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="text-xs font-semibold text-foreground">
                           1. Scope &amp; Paths
                         </h3>
@@ -3356,7 +3356,7 @@ export function RunConfigSheet({
                         </M.Act>
                         <M.Act
                           type="button"
-                          look="main"
+                          look="plain"
                           icon={GitForkIcon}
                           onClick={() => handleCloneAsNew(workingYaml)}
                           className="h-7 px-2.5 text-xs"

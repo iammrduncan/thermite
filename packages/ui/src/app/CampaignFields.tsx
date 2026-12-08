@@ -228,10 +228,13 @@ export function GuardMetricListEditor({
   );
 }
 
-const GOAL_KIND_OPTIONS: readonly Readonly<{ value: Api.GoalKind; label: string }>[] = [
+type GoalJudgeOption = Api.GoalKind | "system1";
+
+const GOAL_KIND_OPTIONS: readonly Readonly<{ value: GoalJudgeOption; label: string }>[] = [
   { value: "deterministic", label: "Deterministic" },
   { value: "llm", label: "LLM Judge" },
   { value: "hybrid", label: "Hybrid" },
+  { value: "system1", label: "System-1" },
 ];
 
 export function GoalListEditor({
@@ -316,10 +319,13 @@ export function GoalListEditor({
           {items.map((g, idx) => {
             const optOpen = Boolean(expanded[g.key]);
             const judgeKind: Api.GoalKind = g.kind ?? (g.review ? "hybrid" : "deterministic");
+            const isSystem1 = Boolean(g.judgeId?.trim());
+            const judgeOption: GoalJudgeOption = isSystem1 ? "system1" : judgeKind;
             const completeThreshold = isCompleteGoalThreshold(g);
             const partialThreshold = hasPartialGoalThreshold(g);
             const hasWatchPaths = Boolean(g.watchPaths?.trim());
             const optionsCustomized =
+              isSystem1 ||
               judgeKind !== "deterministic" ||
               Boolean(g.hidden) ||
               hasWatchPaths ||
@@ -360,14 +366,24 @@ export function GoalListEditor({
                         Hidden
                       </P.Badge>
                     )}
-                    {judgeKind !== "deterministic" && (
+                    {isSystem1 ? (
                       <P.Badge
                         variant="outline"
                         data-testid={`${idPrefix}-kind-badge-${idx}`}
-                        className="shrink-0 font-mono text-[10px]"
+                        className="shrink-0 border-working-edge bg-working-tint font-mono text-[10px] text-working"
                       >
-                        {judgeKind === "llm" ? "LLM" : "Hybrid"}
+                        System-1
                       </P.Badge>
+                    ) : (
+                      judgeKind !== "deterministic" && (
+                        <P.Badge
+                          variant="outline"
+                          data-testid={`${idPrefix}-kind-badge-${idx}`}
+                          className="shrink-0 font-mono text-[10px]"
+                        >
+                          {judgeKind === "llm" ? "LLM" : "Hybrid"}
+                        </P.Badge>
+                      )
                     )}
                     {completeThreshold && (
                       <span className="shrink-0 rounded-sm border border-border bg-sidebar px-1.5 py-0.5 font-mono text-[10px] text-soft">
@@ -424,14 +440,23 @@ export function GoalListEditor({
                         <M.Select
                           id={`${idPrefix}-kind-${idx}`}
                           aria-label={`Goal judge type ${idx + 1}`}
-                          value={judgeKind}
+                          value={judgeOption}
                           disabled={disabled}
                           onChange={(e) => {
-                            const nextKind = e.target.value as Api.GoalKind;
-                            update(idx, {
-                              kind: nextKind,
-                              review: nextKind === "deterministic" ? false : g.review,
-                            });
+                            const nextOpt = e.target.value as GoalJudgeOption;
+                            if (nextOpt === "system1") {
+                              update(idx, {
+                                kind: "hybrid",
+                                judgeId: g.judgeId?.trim() || "decision-s1",
+                                review: false,
+                              });
+                            } else {
+                              update(idx, {
+                                kind: nextOpt,
+                                judgeId: undefined,
+                                review: nextOpt === "deterministic" ? false : g.review,
+                              });
+                            }
                           }}
                           className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
                         >
@@ -478,7 +503,33 @@ export function GoalListEditor({
                       </div>
                     </div>
 
-                    {(judgeKind === "llm" || judgeKind === "hybrid" || Boolean(g.rubric)) && (
+                    {isSystem1 && (
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor={`${idPrefix}-judge-id-${idx}`}
+                          className="text-[11px] font-semibold text-foreground"
+                        >
+                          System-1 judge ID{" "}
+                          <span className="font-mono font-normal text-quiet">
+                            (goals[].judgeId)
+                          </span>
+                        </label>
+                        <M.TextInput
+                          id={`${idPrefix}-judge-id-${idx}`}
+                          aria-label={`Goal System-1 judge ID ${idx + 1}`}
+                          placeholder="decision-s1"
+                          value={g.judgeId ?? ""}
+                          disabled={disabled}
+                          onChange={(e) => update(idx, { judgeId: e.target.value })}
+                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                        />
+                      </div>
+                    )}
+
+                    {(isSystem1 ||
+                      judgeKind === "llm" ||
+                      judgeKind === "hybrid" ||
+                      Boolean(g.rubric)) && (
                       <div className="flex flex-col gap-1">
                         <label
                           htmlFor={`${idPrefix}-rubric-${idx}`}

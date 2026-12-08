@@ -188,11 +188,20 @@ export function buildAutoBalancedPools(
   const targetMachines = eligible.length > 0 ? eligible : online;
   if (targetMachines.length === 0) return [];
 
+  if (!wantGpu) {
+    return targetMachines.map((m) => ({
+      poolId: `shared-${m.machineId}`,
+      role: "shared" as const,
+      machineId: m.machineId,
+      gpuShare: 0,
+    }));
+  }
+
   const gpuEntries: { machine: Api.MachineSummary; device: Api.DeviceInfo; isMig: boolean }[] = [];
   for (const m of targetMachines) {
     for (const d of m.devices) {
       if (!isGpuDevice(d)) continue;
-      if (wantGpu && !Api.deviceMatchesPool(d, poolTarget)) continue;
+      if (!Api.deviceMatchesPool(d, poolTarget)) continue;
       const isMig = Boolean(
         d.fractionalCapabilities?.migInstance || d.fractionalCapabilities?.modes.includes("mig"),
       );
@@ -1141,7 +1150,10 @@ function MachineHardwareSection({
   const pool = (targetDevice || "cpu").trim() || "cpu";
   const gpuPool = Api.isGpuDevicePool(pool);
   const isOnline = machine.status === "online";
-  const gpus = machine.devices.filter(isGpuDevice);
+  const hasAnyGpu = machine.devices.some(isGpuDevice);
+  const gpus = gpuPool
+    ? machine.devices.filter((d) => isGpuDevice(d) && Api.deviceMatchesPool(d, pool))
+    : [];
   const hwSummary = Api.formatMachineResources(Api.summarizeMachineResources(machine.devices));
   const cap = resolveMachineCapacity(machine, onlineCount, openRuns, pool);
   const controlsDisabled = disabled || !isOnline || cap.exhausted;
@@ -1331,9 +1343,13 @@ function MachineHardwareSection({
         </div>
       ) : (
         <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/40 p-2.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-soft">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-soft">
             <span className="font-mono font-semibold text-foreground">CPU pool</span>
-            <span className="text-quiet">No GPU devices probed on this host</span>
+            <span className="text-quiet">
+              {!gpuPool && hasAnyGpu
+                ? "CPU-targeted campaign (GPUs unused)"
+                : "No GPU devices probed on this host"}
+            </span>
           </div>
           <div className="w-full shrink-0 sm:w-36">
             <M.Select
@@ -1542,11 +1558,9 @@ export function ResourceAllocationPicker({
   const demand: Api.ExperimentDemand = useMemo(
     () => ({
       ...(effectiveParallelism.experimentDemand ?? {}),
-      ...(gpuPool || displayMachines.some((m) => m.devices.some(isGpuDevice))
-        ? { gpuShare }
-        : { gpuShare: 0 }),
+      ...(gpuPool ? { gpuShare } : { gpuShare: 0 }),
     }),
-    [effectiveParallelism.experimentDemand, gpuPool, displayMachines, gpuShare],
+    [effectiveParallelism.experimentDemand, gpuPool, gpuShare],
   );
 
   const slotMath = useMemo(
@@ -1735,12 +1749,13 @@ export function ResourceAllocationPicker({
         ? `${activeWorkers} active · ${queuedWorkers} queued`
         : `${activeWorkers} active · ${queuedWorkers} queued for worker slot`;
 
+  const showGpuSlotSummary = gpuPool && slotMath.totalGpus > 0;
   const slotMathText = isResearchMode
     ? "No GPU hardware pool required in Research mode"
-    : slotMath.totalGpus > 0
-      ? `${slotMath.totalGpus} ${slotMath.totalGpus === 1 ? "GPU" : "GPUs"} @ ${gpuShare}× → ${slotMath.workerSlots} worker + ${slotMath.judgeSlots} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
+    : showGpuSlotSummary
+      ? `${slotMath.totalGpus} ${slotMath.totalGpus === 1 ? "GPU" : "GPUs"} @ ${gpuShare}× → ${workerSlotsTotal} worker + ${judgeSlotsTotal} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
       : displayMachines.length > 0
-        ? `CPU pool → ${slotMath.workerSlots} worker + ${slotMath.judgeSlots} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
+        ? `CPU pool → ${workerSlotsTotal} worker + ${judgeSlotsTotal} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
         : "0 devices attached · 0 concurrent slots";
 
   const wPct =
@@ -1817,7 +1832,7 @@ export function ResourceAllocationPicker({
       </div>
 
       {/* Honest Probed Isolation Fallback Notice (UNISOLATED_GPU_SHARE) */}
-      {!isResearchMode && slotMath.unisolatedDevices.length > 0 && (
+      {!isResearchMode && gpuPool && slotMath.unisolatedDevices.length > 0 && (
         <M.Callout
           tone="needs"
           eyebrow="UNISOLATED_GPU_SHARE · cooperative time-slicing"
@@ -1862,7 +1877,7 @@ export function ResourceAllocationPicker({
         <div
           data-testid="pool-capacity-summary"
           className={
-            slotMath.lanePinnedGpus > 0
+            gpuPool && slotMath.lanePinnedGpus > 0
               ? "grid grid-cols-1 gap-2.5 sm:grid-cols-3"
               : "grid grid-cols-1 gap-2.5 sm:grid-cols-2"
           }
@@ -1884,7 +1899,7 @@ export function ResourceAllocationPicker({
               tone={queuedWorkers > 0 ? "needs" : "working"}
             />
             <span className="text-[11px] text-quiet">
-              {slotMath.totalGpus > 0
+              {showGpuSlotSummary
                 ? `${slotMath.workerGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
                 : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
             </span>
@@ -1907,13 +1922,13 @@ export function ResourceAllocationPicker({
               tone={judgeSlotsTotal === 0 ? "wrong" : "good"}
             />
             <span className="text-[11px] text-quiet">
-              {slotMath.totalGpus > 0
+              {showGpuSlotSummary
                 ? `${slotMath.judgeGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · Clean-room verifiers`
                 : "Clean-room verifiers (non-preemptive priority)"}
             </span>
           </div>
 
-          {slotMath.lanePinnedGpus > 0 && (
+          {gpuPool && slotMath.lanePinnedGpus > 0 && (
             <div className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border bg-background p-2.5">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <strong className="text-xs font-semibold text-foreground">Lane-Pinned</strong>
@@ -1970,7 +1985,7 @@ export function ResourceAllocationPicker({
               </div>
             </div>
 
-            {!isResearchMode && (
+            {!isResearchMode && gpuPool && (
               <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border bg-background p-3">
                 <div className="flex flex-col gap-1.5">
                   <div>
@@ -2003,6 +2018,7 @@ export function ResourceAllocationPicker({
 
           {/* Hill-Climb Opt-In Toggle for Shared Judge Timing */}
           {!isResearchMode &&
+            (gpuPool || effectiveParallelism.allowSharedJudgeTiming) &&
             (mode === "hill_climb" || effectiveParallelism.allowSharedJudgeTiming) && (
               <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2.5">
                 <div className="min-w-0">

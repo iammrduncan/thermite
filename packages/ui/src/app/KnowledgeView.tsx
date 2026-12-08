@@ -15,6 +15,7 @@ import {
   FlagIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderPlusIcon,
   LockIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
@@ -47,6 +48,164 @@ export type KbScopeSelection =
   | `col:${string}`;
 
 export type KbViewMode = "folder" | "doc";
+
+export type KbProducerFilter =
+  | "all"
+  | "owner"
+  | "teacher"
+  | "reviewer"
+  | "auditor"
+  | "worker"
+  | "records"
+  | "thermy";
+
+export const KB_PRODUCER_OPTIONS: readonly { value: KbProducerFilter; label: string }[] = [
+  { value: "all", label: "All producers" },
+  { value: "owner", label: "Owner" },
+  { value: "teacher", label: "Teacher" },
+  { value: "reviewer", label: "Reviewer" },
+  { value: "auditor", label: "Auditor" },
+  { value: "worker", label: "Worker" },
+  { value: "records", label: "Judge / Records" },
+  { value: "thermy", label: "Thermy / MCP" },
+];
+
+export function matchesKbProducer(
+  hit: Pick<Api.KbHit, "slot" | "virtual" | "path">,
+  producer: KbProducerFilter,
+): boolean {
+  if (producer === "all") return true;
+  const slot = (hit.slot ?? "").trim().toLowerCase();
+  switch (producer) {
+    case "owner":
+      return !isReadOnlyKbItem(hit) && (slot === "" || slot === "owner");
+    case "teacher":
+      return slot === "advisor:teacher" || slot === "teacher" || slot.startsWith("teacher:");
+    case "reviewer":
+      return slot === "advisor:reviewer" || slot === "reviewer" || slot.startsWith("reviewer:");
+    case "auditor":
+      return slot === "advisor:auditor" || slot === "auditor" || slot.startsWith("auditor:");
+    case "worker":
+      return slot === "worker" || slot.startsWith("worker:");
+    case "records":
+      return Boolean(isReadOnlyKbItem(hit) || slot === "records" || slot === "judge");
+    case "thermy":
+      return slot.includes("thermy") || slot.includes("mcp") || slot.includes("delegated");
+  }
+}
+
+export function getScopedTokensForCollection(
+  grants: readonly Api.PolicyGrant[],
+  collectionId: string,
+): readonly Api.PolicyGrant[] {
+  return grants.filter(
+    (g) => !g.revoked && Boolean(g.scope?.collectionIds?.includes(collectionId)),
+  );
+}
+
+export interface ReconciledKbCounts {
+  readonly byCollectionId: Readonly<Record<string, number>>;
+  readonly virtualByCollectionId: Readonly<Record<string, number>>;
+  readonly totalDocs: number;
+  readonly sharedDocs: number;
+  readonly privateDocs: number;
+  readonly campaignDocs: number;
+}
+
+export function reconcileKbCollectionCounts(opts: {
+  collections: readonly Api.KbCollection[];
+  runs?: readonly Pick<Api.RunSummary, "campaignId" | "attemptsCount">[];
+  hits?: readonly Pick<Api.KbHit, "collectionId" | "itemId" | "virtual" | "path">[];
+}): ReconciledKbCounts {
+  const virtualByRunCampaign = new Map<string, number>();
+  for (const r of opts.runs ?? []) {
+    if (!r.campaignId) continue;
+    const perRun = 1 + Math.max(0, r.attemptsCount ?? 0);
+    virtualByRunCampaign.set(r.campaignId, (virtualByRunCampaign.get(r.campaignId) ?? 0) + perRun);
+  }
+  const virtualHitIdsByCol = new Map<string, Set<string>>();
+  for (const h of opts.hits ?? []) {
+    if (!isReadOnlyKbItem(h)) continue;
+    let set = virtualHitIdsByCol.get(h.collectionId);
+    if (!set) {
+      set = new Set<string>();
+      virtualHitIdsByCol.set(h.collectionId, set);
+    }
+    set.add(h.itemId);
+  }
+
+  const byCollectionId: Record<string, number> = {};
+  const virtualByCollectionId: Record<string, number> = {};
+  let totalDocs = 0;
+  let sharedDocs = 0;
+  let privateDocs = 0;
+  let campaignDocs = 0;
+
+  for (const col of opts.collections) {
+    const stored = Math.max(0, col.itemCount ?? 0);
+    const fromRuns =
+      col.kind === "campaign" && col.campaignId
+        ? (virtualByRunCampaign.get(col.campaignId) ?? 0)
+        : 0;
+    const fromHits = virtualHitIdsByCol.get(col.collectionId)?.size ?? 0;
+    const virtualCount = Math.max(fromRuns, fromHits);
+    const effective = stored + virtualCount;
+    byCollectionId[col.collectionId] = effective;
+    virtualByCollectionId[col.collectionId] = virtualCount;
+    totalDocs += effective;
+    if (col.kind === "shared") sharedDocs += effective;
+    else if (col.kind === "private") privateDocs += effective;
+    else campaignDocs += effective;
+  }
+
+  return {
+    byCollectionId,
+    virtualByCollectionId,
+    totalDocs,
+    sharedDocs,
+    privateDocs,
+    campaignDocs,
+  };
+}
+
+export function formatKbHeaderMeta(opts: {
+  collections: readonly Api.KbCollection[];
+  scope: KbScopeSelection;
+  selectedCol: Api.KbCollection | null;
+  reconciled: ReconciledKbCounts;
+  filteredHitsCount?: number;
+  hasActiveFilter: boolean;
+}): string {
+  const { collections, scope, selectedCol, reconciled, filteredHitsCount, hasActiveFilter } = opts;
+  if (hasActiveFilter && filteredHitsCount !== undefined) {
+    const matchWord = filteredHitsCount === 1 ? "match" : "matches";
+    if (selectedCol) {
+      const total =
+        reconciled.byCollectionId[selectedCol.collectionId] ?? selectedCol.itemCount ?? 0;
+      return `${filteredHitsCount} ${matchWord} · ${total} ${total === 1 ? "doc" : "docs"}`;
+    }
+    return `${collections.length} ${collections.length === 1 ? "collection" : "collections"} · ${filteredHitsCount} ${matchWord}`;
+  }
+  if (selectedCol) {
+    const count = reconciled.byCollectionId[selectedCol.collectionId] ?? selectedCol.itemCount ?? 0;
+    const liveCount = reconciled.virtualByCollectionId[selectedCol.collectionId] ?? 0;
+    const base = `${count} ${count === 1 ? "doc" : "docs"}`;
+    return liveCount > 0 ? `${base} (${liveCount} live)` : base;
+  }
+  if (scope === "kind:shared") {
+    const n = collections.filter((c) => c.kind === "shared").length;
+    return `${n} ${n === 1 ? "collection" : "collections"} · ${reconciled.sharedDocs} ${reconciled.sharedDocs === 1 ? "doc" : "docs"}`;
+  }
+  if (scope === "kind:private") {
+    const n = collections.filter((c) => c.kind === "private").length;
+    return `${n} ${n === 1 ? "collection" : "collections"} · ${reconciled.privateDocs} ${reconciled.privateDocs === 1 ? "doc" : "docs"}`;
+  }
+  if (scope === "kind:campaign") {
+    const n = collections.filter((c) => c.kind === "campaign").length;
+    return `${n} ${n === 1 ? "collection" : "collections"} · ${reconciled.campaignDocs} ${reconciled.campaignDocs === 1 ? "doc" : "docs"}`;
+  }
+  return `${collections.length} ${collections.length === 1 ? "collection" : "collections"} · ${reconciled.totalDocs} ${reconciled.totalDocs === 1 ? "doc" : "docs"}`;
+}
 
 export interface KbTreeCacheEntry {
   readonly loading: boolean;
@@ -296,6 +455,7 @@ function renderScopeIcon(kind: Api.KbCollectionKind) {
 
 export interface KbTreeRailProps {
   collections: readonly Api.KbCollection[];
+  countsByCollectionId?: Readonly<Record<string, number>>;
   scope: KbScopeSelection;
   viewMode: KbViewMode;
   activeFolder: string;
@@ -316,6 +476,7 @@ export interface KbTreeRailProps {
 
 export function KbTreeRail({
   collections,
+  countsByCollectionId,
   scope,
   viewMode,
   activeFolder,
@@ -337,17 +498,21 @@ export function KbTreeRail({
     () => groupKbCollections(collections),
     [collections],
   );
+  const countOf = useCallback(
+    (c: Api.KbCollection) => countsByCollectionId?.[c.collectionId] ?? c.itemCount ?? 0,
+    [countsByCollectionId],
+  );
   const totalDocs = useMemo(
-    () => collections.reduce((acc, c) => acc + (c.itemCount ?? 0), 0),
-    [collections],
+    () => collections.reduce((acc, c) => acc + countOf(c), 0),
+    [collections, countOf],
   );
   const sharedDocs = useMemo(
-    () => shared.reduce((acc, c) => acc + (c.itemCount ?? 0), 0),
-    [shared],
+    () => shared.reduce((acc, c) => acc + countOf(c), 0),
+    [countOf, shared],
   );
   const privateDocs = useMemo(
-    () => privateCols.reduce((acc, c) => acc + (c.itemCount ?? 0), 0),
-    [privateCols],
+    () => privateCols.reduce((acc, c) => acc + countOf(c), 0),
+    [countOf, privateCols],
   );
 
   const renderFolderChildren = (colId: string, prefix: string, depth: number) => {
@@ -513,9 +678,13 @@ export function KbTreeRail({
                       auto
                     </span>
                   )}
-                  {col.itemCount !== undefined && (
-                    <span className="font-mono text-[10.5px] text-quiet tabular-nums">
-                      {col.itemCount}
+                  {(countsByCollectionId?.[col.collectionId] !== undefined ||
+                    col.itemCount !== undefined) && (
+                    <span
+                      data-testid={`kb-tree-col-count-${col.collectionId}`}
+                      className="font-mono text-[10.5px] text-quiet tabular-nums"
+                    >
+                      {countOf(col)}
                     </span>
                   )}
                 </button>
@@ -551,7 +720,12 @@ export function KbTreeRail({
         >
           <SearchIcon className="size-3.5 shrink-0 text-quiet" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate">All accessible KB</span>
-          <span className="font-mono text-[10.5px] text-quiet tabular-nums">{totalDocs}</span>
+          <span
+            data-testid="kb-quick-scope-all-count"
+            className="font-mono text-[10.5px] text-quiet tabular-nums"
+          >
+            {totalDocs}
+          </span>
         </button>
         <button
           type="button"
@@ -566,7 +740,12 @@ export function KbTreeRail({
         >
           <M.Dot tone="good" className="size-1.5" />
           <span className="min-w-0 flex-1 truncate">General (no campaign)</span>
-          <span className="font-mono text-[10.5px] text-quiet tabular-nums">{sharedDocs}</span>
+          <span
+            data-testid="kb-quick-scope-shared-count"
+            className="font-mono text-[10.5px] text-quiet tabular-nums"
+          >
+            {sharedDocs}
+          </span>
         </button>
         <button
           type="button"
@@ -581,7 +760,12 @@ export function KbTreeRail({
         >
           <M.Dot tone="needs" className="size-1.5" />
           <span className="min-w-0 flex-1 truncate">Private / Agents</span>
-          <span className="font-mono text-[10.5px] text-quiet tabular-nums">{privateDocs}</span>
+          <span
+            data-testid="kb-quick-scope-private-count"
+            className="font-mono text-[10.5px] text-quiet tabular-nums"
+          >
+            {privateDocs}
+          </span>
         </button>
       </div>
 
@@ -602,6 +786,7 @@ export interface KbAccessBarProps {
   allCollections: readonly Api.KbCollection[];
   reads: readonly Api.KbGrant[];
   readBy: readonly Api.KbGrant[];
+  scopedTokens?: readonly Api.PolicyGrant[];
   open: boolean;
   loading?: boolean;
   busy?: boolean;
@@ -620,6 +805,7 @@ export function KbAccessBar({
   allCollections,
   reads,
   readBy,
+  scopedTokens = [],
   open,
   loading = false,
   busy = false,
@@ -660,6 +846,23 @@ export function KbAccessBar({
               Private · Owner &amp; scoped tokens
             </strong>
             <span className="font-mono text-[11px] text-soft">Isolated from all campaigns</span>
+            {scopedTokens.length > 0 && (
+              <span
+                data-testid="kb-private-scoped-summary"
+                className="inline-flex flex-wrap items-center gap-1"
+              >
+                {scopedTokens.map((tok) => (
+                  <P.Badge
+                    key={tok.id}
+                    variant="outline"
+                    data-testid={`kb-private-token-chip-${tok.id}`}
+                    className="h-4.5 border-needs-edge bg-background/80 px-1.5 font-mono text-[10px] text-needs"
+                  >
+                    {tok.label}
+                  </P.Badge>
+                ))}
+              </span>
+            )}
           </div>
           <P.Button
             type="button"
@@ -677,17 +880,36 @@ export function KbAccessBar({
             data-testid="kb-access-panel"
             className="flex flex-wrap items-center justify-between gap-2.5 border-t border-needs-edge bg-background/70 px-3 py-2.5"
           >
-            <div className="flex min-w-0 flex-wrap items-center gap-2 text-soft">
-              <P.Badge variant="outline" className="font-mono text-[10.5px]">
-                Owner session
-              </P.Badge>
+            <div className="flex min-w-0 flex-1 flex-col gap-2 text-soft">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-foreground">Authorized principals:</span>
+                <P.Badge variant="outline" className="font-mono text-[10.5px]">
+                  Owner session
+                </P.Badge>
+                {scopedTokens.length > 0 ? (
+                  scopedTokens.map((tok) => (
+                    <P.Badge
+                      key={tok.id}
+                      variant="outline"
+                      data-testid={`kb-private-token-${tok.id}`}
+                      className="border-needs-edge bg-needs-tint font-mono text-[10.5px] text-needs"
+                    >
+                      {tok.label} ({tok.principalKind})
+                    </P.Badge>
+                  ))
+                ) : (
+                  <span className="font-mono text-[11px] text-quiet">
+                    No minted tokens scoped to this vault yet
+                  </span>
+                )}
+              </div>
               <span>
                 Campaign Workers, Teachers, Reviewers, and Auditors cannot read or write private
                 vaults. Mint immutable <code className="font-mono">PolicyScope.collectionIds</code>{" "}
                 tokens in Setup.
               </span>
             </div>
-            <P.Button asChild variant="outline" size="xs">
+            <P.Button asChild variant="outline" size="xs" className="shrink-0">
               <a data-testid="kb-link-policy-grants" href="#/setup/tokens">
                 <ExternalLinkIcon className="size-3" aria-hidden="true" />
                 Setup › Policy &amp; Grants
@@ -806,7 +1028,7 @@ export function KbAccessBar({
             <M.Loading what="Loading collection grants" />
           ) : (
             <>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                 <span className="font-semibold text-foreground">Reads via kb_grants:</span>
                 <P.Badge variant="outline" className="font-mono text-[10.5px]">
                   Own ({collection.name})
@@ -965,12 +1187,12 @@ export function KbDocumentPane({
       data-testid="kb-document-pane"
       className="flex min-w-0 flex-col gap-3.5 rounded-md border bg-card p-4"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2.5 border-b pb-3">
+      <div className="flex flex-col gap-2 border-b pb-3 sm:flex-row sm:items-start sm:justify-between sm:gap-2.5">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <nav
             aria-label="Document path breadcrumbs"
             data-testid="kb-breadcrumbs"
-            className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-xs text-quiet"
+            className="flex min-w-0 flex-wrap items-center gap-1 break-words font-mono text-xs text-quiet"
           >
             <button
               type="button"
@@ -1044,7 +1266,7 @@ export function KbDocumentPane({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
           {isVirtual && (
             <P.Badge
               variant="outline"
@@ -1274,6 +1496,154 @@ export function KbDocumentPane({
   );
 }
 
+export function KbSearchResultsSection({
+  hits,
+  colById,
+  activeQuery,
+  producer,
+  scopeChipLabel,
+  includeTranscripts,
+  viewMode,
+  effectiveItemId,
+  onSelectHit,
+}: {
+  hits: readonly Api.KbHit[] | null;
+  colById: ReadonlyMap<string, Api.KbCollection>;
+  activeQuery: string;
+  producer: KbProducerFilter;
+  scopeChipLabel: string;
+  includeTranscripts: boolean;
+  viewMode: KbViewMode;
+  effectiveItemId: string;
+  onSelectHit: (hit: Api.KbHit) => void;
+}) {
+  const hasActiveFilter = Boolean(activeQuery || producer !== "all");
+  const producerLabel =
+    KB_PRODUCER_OPTIONS.find((opt) => opt.value === producer)?.label ?? producer;
+
+  const listBody =
+    hits === null ? (
+      <div className="p-4">
+        <M.Loading what="Searching knowledge base" />
+      </div>
+    ) : hits.length === 0 ? (
+      <div className="p-4 text-xs text-quiet">
+        {activeQuery
+          ? `No matches for "${activeQuery}"${producer !== "all" ? ` from ${producerLabel}` : ""}.`
+          : producer !== "all"
+            ? `No documents produced by ${producerLabel} in this scope.`
+            : "No documents in this scope yet."}
+      </div>
+    ) : (
+      <div className="divide-y">
+        {hits.map((h) => {
+          const k = hitKey(h);
+          const isSel = viewMode === "doc" && effectiveItemId === h.itemId;
+          const hitCol = colById.get(h.collectionId);
+          const badge = hitCol ? formatKbScopeBadge(hitCol) : null;
+          return (
+            <button
+              key={k}
+              type="button"
+              aria-current={isSel ? "true" : undefined}
+              onClick={() => onSelectHit(h)}
+              className={`flex w-full cursor-pointer flex-col gap-1 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                isSel ? "bg-muted/60" : "bg-background"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {badge && (
+                    <P.Badge
+                      variant="outline"
+                      className={`h-4.5 px-1.5 font-mono text-[10px] ${badge.badgeClass}`}
+                    >
+                      {badge.label}
+                    </P.Badge>
+                  )}
+                  <strong className="break-words text-[13px] font-semibold text-foreground">
+                    {h.title}
+                  </strong>
+                  {h.path && (
+                    <span className="break-all font-mono text-[11px] text-quiet sm:break-words">
+                      {hitCol ? `${hitCol.name}/` : ""}
+                      {h.path}
+                    </span>
+                  )}
+                  {isReadOnlyKbItem(h) && (
+                    <P.Badge
+                      variant="outline"
+                      className="h-4.5 border-border bg-brand-accent-tint px-1.5 font-mono text-[9.5px] text-brand-accent"
+                    >
+                      live
+                    </P.Badge>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-quiet tabular-nums">
+                  {h.slot && <span>{h.slot}</span>}
+                  {(activeQuery || h.score > 0) && <span>{h.score.toFixed(3)}</span>}
+                </div>
+              </div>
+              {h.snippet && <p className="m-0 line-clamp-2 text-[12px] text-soft">{h.snippet}</p>}
+            </button>
+          );
+        })}
+      </div>
+    );
+
+  if (!hasActiveFilter) {
+    const countLabel = hits === null ? "…" : String(hits.length);
+    const scopeSuffix = scopeChipLabel ? ` · ${scopeChipLabel}` : "";
+    return (
+      <section
+        aria-label="Recent documents"
+        data-testid="kb-search-results"
+        data-recent-fold="true"
+        className="min-w-0"
+      >
+        <M.Fold title={`Recent documents (${countLabel})${scopeSuffix}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-quiet">
+            <span className="font-mono text-[11px]">
+              {scopeChipLabel || "All accessible KB"}
+              {!includeTranscripts ? " · transcripts excluded" : ""}
+            </span>
+          </div>
+          <div className="overflow-hidden rounded-md border bg-card">{listBody}</div>
+        </M.Fold>
+      </section>
+    );
+  }
+
+  const heading =
+    activeQuery && producer !== "all"
+      ? `Search results for "${activeQuery}" · ${producerLabel}`
+      : activeQuery
+        ? `Search results for "${activeQuery}"`
+        : `Documents by ${producerLabel}`;
+
+  return (
+    <section
+      aria-label="Search results"
+      data-testid="kb-search-results"
+      className="overflow-hidden rounded-md border bg-card"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <strong className="font-semibold text-foreground">{heading}</strong>
+          <P.Badge variant="outline" className="font-mono text-[10.5px] tabular-nums">
+            {hits ? `${hits.length} ${hits.length === 1 ? "hit" : "hits"}` : "…"}
+          </P.Badge>
+        </div>
+        <span className="font-mono text-[11px] text-quiet">
+          {scopeChipLabel || "All accessible KB"}
+          {!includeTranscripts ? " · transcripts excluded" : ""}
+        </span>
+      </div>
+      {listBody}
+    </section>
+  );
+}
+
 export function KnowledgeView({
   client,
   onNavigate,
@@ -1290,6 +1660,7 @@ export function KnowledgeView({
   const [includeGranted, setIncludeGranted] = useState(false);
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
+  const [producer, setProducer] = useState<KbProducerFilter>("all");
   const [includeTranscripts, setIncludeTranscripts] = useState(false);
 
   const [treeCollapsed, setTreeCollapsed] = useState(false);
@@ -1300,6 +1671,7 @@ export function KnowledgeView({
   const [accessOpen, setAccessOpen] = useState(false);
 
   const [hits, setHits] = useState<Api.KbHit[] | null>(null);
+  const [unscopedHits, setUnscopedHits] = useState<Api.KbHit[] | null>(null);
   const [selectedItemId, setSelectedItemId] = useState("");
   const [selectedHitKey, setSelectedHitKey] = useState("");
   const [sSt, setSSt] = useState({ busy: false, err: "" });
@@ -1331,13 +1703,15 @@ export function KnowledgeView({
     content: string;
   }>({ title: "", path: "", kind: "note", content: "" });
 
-  // Modals: new collection & new doc / upload
-  const [dlg, setDlg] = useState<"col" | "item" | null>(null);
+  // Modals: new collection, new folder, & new doc / upload
+  const [dlg, setDlg] = useState<"col" | "item" | "folder" | null>(null);
   const [itemModalTab, setItemModalTab] = useState<"write" | "upload">("write");
   const [dSt, setDSt] = useState({ busy: false, err: "" });
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
   const [uploadTitle, setUploadTitle] = useState("");
+  const [folderColId, setFolderColId] = useState("");
+  const [folderPathInput, setFolderPathInput] = useState("");
 
   const [colAutoGrant, setColAutoGrant] = useState(false);
 
@@ -1363,8 +1737,23 @@ export function KnowledgeView({
     content: "",
   });
 
-  const view = useAsync(async () => (await Api.listKbCollections({}, client)).collections);
-  const cols = view.data ?? [];
+  const view = useAsync(async () => {
+    const [colsRes, runsRes, tokensRes] = await Promise.all([
+      Api.listKbCollections({}, client),
+      client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
+      Api.listTokens({ includeRevoked: false }, client).catch(() => ({
+        grants: [] as Api.PolicyGrant[],
+      })),
+    ]);
+    return {
+      collections: colsRes.collections,
+      runs: runsRes.runs,
+      grants: tokensRes.grants,
+    };
+  });
+  const cols = view.data?.collections ?? [];
+  const runs = view.data?.runs ?? [];
+  const policyGrants = view.data?.grants ?? [];
   const colById = useMemo(() => new Map(cols.map((c) => [c.collectionId, c])), [cols]);
 
   const selectedCol = useMemo(
@@ -1425,11 +1814,15 @@ export function KnowledgeView({
             activeFolder: opts.nextFolder,
             includeGranted: opts.nextGranted,
             includeTranscripts: opts.nextTx,
+            limit: 100,
           }),
           client,
         );
         if (seq !== searchSeqRef.current) return;
         setHits(res.hits);
+        if (opts.nextScope === "all" && !trimmed && !opts.nextFolder) {
+          setUnscopedHits(res.hits);
+        }
         if (opts.preferItemId) {
           const hit = res.hits.find((h) => h.itemId === opts.preferItemId);
           setSelectedItemId(opts.preferItemId);
@@ -1463,18 +1856,29 @@ export function KnowledgeView({
     });
   }, [runSearch]);
 
+  const visibleHits = useMemo(() => {
+    if (hits === null) return null;
+    if (producer === "all") return hits;
+    return hits.filter((h) => matchesKbProducer(h, producer));
+  }, [hits, producer]);
+
   const activeHit = useMemo(() => {
-    if (!hits || hits.length === 0) return null;
+    const pool = visibleHits && visibleHits.length > 0 ? visibleHits : hits;
+    if (!pool || pool.length === 0) return null;
     if (selectedItemId) {
-      const byId = hits.find((h) => h.itemId === selectedItemId);
+      const byId =
+        pool.find((h) => h.itemId === selectedItemId) ??
+        hits?.find((h) => h.itemId === selectedItemId);
       if (byId) return byId;
     }
     if (selectedHitKey) {
-      const byKey = hits.find((h) => hitKey(h) === selectedHitKey);
+      const byKey =
+        pool.find((h) => hitKey(h) === selectedHitKey) ??
+        hits?.find((h) => hitKey(h) === selectedHitKey);
       if (byKey) return byKey;
     }
-    return hits[0] ?? null;
-  }, [hits, selectedHitKey, selectedItemId]);
+    return pool[0] ?? null;
+  }, [hits, selectedHitKey, selectedItemId, visibleHits]);
 
   const loadItemDetail = useCallback(
     async (itemId: string) => {
@@ -1816,13 +2220,25 @@ export function KnowledgeView({
       .finally(() => setGrantsSt((prev) => ({ ...prev, busy: false })));
   };
 
-  const openDialog = (next: "col" | "item" | null, defaultPath?: string) => {
+  const openDialog = (next: "col" | "item" | "folder" | null, defaultPath?: string) => {
     setDSt({ busy: false, err: "" });
     setUploadFile(null);
     setUploadTitle("");
     setUploadPath(defaultPath ?? "");
     if (next === "col") {
       setColAutoGrant(false);
+    }
+    if (next === "folder") {
+      const targetColId =
+        selectedCol?.collectionId || folderColId || itF.values.colId || cols[0]?.collectionId || "";
+      const basePrefix =
+        defaultPath !== undefined
+          ? defaultPath
+          : activeFolder && !Api.isAttemptLogPath(activeFolder)
+            ? `${activeFolder}/`
+            : "";
+      setFolderColId(targetColId);
+      setFolderPathInput(basePrefix);
     }
     if (next === "item") {
       const targetColId =
@@ -1837,6 +2253,59 @@ export function KnowledgeView({
       setItemModalTab("write");
     }
     setDlg(next);
+  };
+
+  const onCreateFolder = async (e: FormEvent) => {
+    e.preventDefault();
+    const targetColId = folderColId || selectedCol?.collectionId || cols[0]?.collectionId || "";
+    const cleanFolder = folderPathInput.trim().replace(/^\/+|\/+$/g, "");
+    if (!targetColId) {
+      setDSt({ busy: false, err: "Select a collection for this folder." });
+      return;
+    }
+    if (!cleanFolder) {
+      setDSt({ busy: false, err: "Enter a folder path (for example, lessons/cuda)." });
+      return;
+    }
+    const readmePath = `${cleanFolder}/README.md`;
+    const check = Api.validateKbPath(readmePath);
+    if (!check.ok) {
+      setDSt({ busy: false, err: check.error });
+      return;
+    }
+    if (Api.isAttemptLogPath(cleanFolder) || Api.isAttemptLogPath(check.path)) {
+      setDSt({
+        busy: false,
+        err: "attempt-log/ is a live read-only view and cannot accept new folders.",
+      });
+      return;
+    }
+    const folderName = cleanFolder.split("/").at(-1) ?? cleanFolder;
+    setDSt({ busy: true, err: "" });
+    try {
+      const created = await Api.writeKbItem(
+        {
+          collectionId: targetColId,
+          kind: "note",
+          title: `${folderName} index`,
+          path: check.path,
+          content: `# ${folderName}\n\nFolder created for organizing notes and findings.\n`,
+        },
+        client,
+      );
+      setDlg(null);
+      setFolderPathInput("");
+      expandAncestorsForPath(targetColId, created.path);
+      await Promise.all([
+        view.reload(),
+        refreshCollectionTrees(targetColId, [created.path], cleanFolder),
+      ]);
+      onSelectFolder(targetColId, cleanFolder);
+    } catch (er) {
+      setDSt({ busy: false, err: Api.errMsg(er) });
+    } finally {
+      setDSt((s) => ({ ...s, busy: false }));
+    }
   };
 
   const onCreateCol = (e: FormEvent) => {
@@ -2135,6 +2604,26 @@ export function KnowledgeView({
     return "";
   }, [activeFolder, scope, selectedCol]);
 
+  const reconciledCounts = useMemo(
+    () =>
+      reconcileKbCollectionCounts({
+        collections: cols,
+        runs,
+        hits: unscopedHits ?? hits ?? undefined,
+      }),
+    [cols, hits, runs, unscopedHits],
+  );
+
+  const selectedColScopedTokens = useMemo(
+    () =>
+      selectedCol?.kind === "private"
+        ? getScopedTokensForCollection(policyGrants, selectedCol.collectionId)
+        : [],
+    [policyGrants, selectedCol],
+  );
+
+  const hasActiveFilter = Boolean(activeQuery || producer !== "all");
+
   const headerTitle = selectedCol
     ? selectedCol.name
     : scope === "kind:shared"
@@ -2144,9 +2633,20 @@ export function KnowledgeView({
         : scope === "kind:campaign"
           ? "Campaign KBs"
           : "Knowledge";
-  const headerMeta = `${cols.length} ${cols.length === 1 ? "collection" : "collections"}${hits ? ` · ${hits.length} ${hits.length === 1 ? "doc" : "docs"}` : ""}`;
+  const headerMeta = useMemo(
+    () =>
+      formatKbHeaderMeta({
+        collections: cols,
+        scope,
+        selectedCol,
+        reconciled: reconciledCounts,
+        filteredHitsCount: visibleHits?.length,
+        hasActiveFilter,
+      }),
+    [cols, hasActiveFilter, reconciledCounts, scope, selectedCol, visibleHits?.length],
+  );
 
-  const showSearchResultsList = Boolean(activeQuery || !selectedCol || includeGranted);
+  const showSearchResultsList = Boolean(hasActiveFilter || !selectedCol || includeGranted);
   const currentFolderCache = selectedCol
     ? treeCache[treeCacheKey(selectedCol.collectionId, activeFolder)]
     : undefined;
@@ -2164,6 +2664,7 @@ export function KnowledgeView({
   const treeRailNode = (
     <KbTreeRail
       collections={cols}
+      countsByCollectionId={reconciledCounts.byCollectionId}
       scope={scope}
       viewMode={viewMode}
       activeFolder={activeFolder}
@@ -2220,6 +2721,15 @@ export function KnowledgeView({
               New collection
             </M.Act>
             <M.Act
+              icon={FolderPlusIcon}
+              disabled={!cols.length}
+              data-testid="kb-new-folder-btn"
+              onClick={() => openDialog("folder")}
+              className="h-8 px-2.5 text-xs"
+            >
+              New folder
+            </M.Act>
+            <M.Act
               look={editing ? "plain" : "main"}
               icon={UploadIcon}
               disabled={!cols.length}
@@ -2274,7 +2784,7 @@ export function KnowledgeView({
           </button>
         )}
 
-        <div className="relative min-w-[200px] flex-1">
+        <div className="relative min-w-[180px] flex-1">
           <SearchIcon
             className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
             aria-hidden="true"
@@ -2289,13 +2799,30 @@ export function KnowledgeView({
           />
         </div>
 
-        {query.trim() && (
+        <P.NativeSelect
+          aria-label="Filter by producer"
+          data-testid="kb-producer-filter"
+          value={producer}
+          onChange={(e) => setProducer(e.target.value as KbProducerFilter)}
+          className="w-auto min-w-[138px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+        >
+          {KB_PRODUCER_OPTIONS.map((opt) => (
+            <P.NativeSelectOption key={opt.value} value={opt.value}>
+              {opt.label}
+            </P.NativeSelectOption>
+          ))}
+        </P.NativeSelect>
+
+        {(query.trim() || producer !== "all") && (
           <P.Button
             type="button"
             variant="ghost"
             size="xs"
             disabled={sSt.busy}
-            onClick={onClearQuery}
+            onClick={() => {
+              setProducer("all");
+              onClearQuery();
+            }}
           >
             <XIcon className="size-3" aria-hidden="true" />
             Clear
@@ -2372,6 +2899,7 @@ export function KnowledgeView({
               allCollections={cols}
               reads={grantsSt.reads}
               readBy={grantsSt.readBy}
+              scopedTokens={selectedColScopedTokens}
               open={accessOpen}
               loading={grantsSt.loading}
               busy={grantsSt.busy}
@@ -2388,105 +2916,27 @@ export function KnowledgeView({
 
           {sSt.err && <M.Wrong said={sSt.err} />}
 
-          {/* Search results (shown strictly when searching, viewing multi-collection scope, or Include granted) */}
+          {/* Recent documents (collapsed by default) or expanded Search / Producer filter results */}
           {showSearchResultsList && (
-            <section
-              aria-label={activeQuery ? "Search results" : "Scoped documents"}
-              data-testid="kb-search-results"
-              className="overflow-hidden rounded-md border bg-card"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <strong className="font-semibold text-foreground">
-                    {activeQuery ? `Search results for "${activeQuery}"` : "Recent documents"}
-                  </strong>
-                  <P.Badge variant="outline" className="font-mono text-[10.5px] tabular-nums">
-                    {hits ? `${hits.length} ${hits.length === 1 ? "hit" : "hits"}` : "…"}
-                  </P.Badge>
-                </div>
-                <span className="font-mono text-[11px] text-quiet">
-                  {scopeChipLabel || "All accessible KB"}
-                  {!includeTranscripts ? " · transcripts excluded" : ""}
-                </span>
-              </div>
-
-              {hits === null ? (
-                <div className="p-4">
-                  <M.Loading what="Searching knowledge base" />
-                </div>
-              ) : hits.length === 0 ? (
-                <div className="p-4 text-xs text-quiet">
-                  {activeQuery
-                    ? `No matches for "${activeQuery}".`
-                    : "No documents in this scope yet."}
-                </div>
-              ) : (
-                <div className="divide-y">
-                  {hits.map((h) => {
-                    const k = hitKey(h);
-                    const isSel = viewMode === "doc" && effectiveItemId === h.itemId;
-                    const hitCol = colById.get(h.collectionId);
-                    const badge = hitCol ? formatKbScopeBadge(hitCol) : null;
-                    return (
-                      <button
-                        key={k}
-                        type="button"
-                        aria-current={isSel ? "true" : undefined}
-                        onClick={() => {
-                          setSelectedItemId(h.itemId);
-                          setSelectedHitKey(k);
-                          setViewMode("doc");
-                        }}
-                        className={`flex w-full cursor-pointer flex-col gap-1 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
-                          isSel ? "bg-muted/60" : "bg-background"
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            {badge && (
-                              <P.Badge
-                                variant="outline"
-                                className={`h-4.5 px-1.5 font-mono text-[10px] ${badge.badgeClass}`}
-                              >
-                                {badge.label}
-                              </P.Badge>
-                            )}
-                            <strong className="truncate text-[13px] font-semibold text-foreground">
-                              {h.title}
-                            </strong>
-                            {h.path && (
-                              <span className="truncate font-mono text-[11px] text-quiet">
-                                {hitCol ? `${hitCol.name}/` : ""}
-                                {h.path}
-                              </span>
-                            )}
-                            {isReadOnlyKbItem(h) && (
-                              <P.Badge
-                                variant="outline"
-                                className="h-4.5 border-border bg-brand-accent-tint px-1.5 font-mono text-[9.5px] text-brand-accent"
-                              >
-                                live
-                              </P.Badge>
-                            )}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-quiet tabular-nums">
-                            {h.slot && <span>{h.slot}</span>}
-                            {(activeQuery || h.score > 0) && <span>{h.score.toFixed(3)}</span>}
-                          </div>
-                        </div>
-                        {h.snippet && (
-                          <p className="m-0 line-clamp-2 text-[12px] text-soft">{h.snippet}</p>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+            <KbSearchResultsSection
+              hits={visibleHits}
+              colById={colById}
+              activeQuery={activeQuery}
+              producer={producer}
+              scopeChipLabel={scopeChipLabel}
+              includeTranscripts={includeTranscripts}
+              viewMode={viewMode}
+              effectiveItemId={effectiveItemId}
+              onSelectHit={(h) => {
+                setSelectedItemId(h.itemId);
+                setSelectedHitKey(hitKey(h));
+                setViewMode("doc");
+              }}
+            />
           )}
 
           {/* Folder Index View OR Direct Document Reader / Inline Editor */}
-          {selectedCol && viewMode === "folder" && !activeQuery ? (
+          {selectedCol && viewMode === "folder" && !hasActiveFilter ? (
             <section
               aria-label="Folder contents"
               data-testid="kb-folder-view"
@@ -2540,15 +2990,26 @@ export function KnowledgeView({
                     Live view · Read-only
                   </P.Badge>
                 ) : (
-                  <P.Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() => openDialog("item", activeFolder ? `${activeFolder}/` : "")}
-                  >
-                    <PlusIcon className="size-3" aria-hidden="true" />
-                    Doc here
-                  </P.Button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <P.Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => openDialog("folder", activeFolder ? `${activeFolder}/` : "")}
+                    >
+                      <FolderPlusIcon className="size-3" aria-hidden="true" />
+                      Folder
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => openDialog("item", activeFolder ? `${activeFolder}/` : "")}
+                    >
+                      <PlusIcon className="size-3" aria-hidden="true" />
+                      Doc here
+                    </P.Button>
+                  </div>
                 )}
               </div>
 
@@ -2765,6 +3226,59 @@ export function KnowledgeView({
             </M.Act>
             <M.Act look="main" type="submit" disabled={dSt.busy}>
               {dSt.busy ? "Creating..." : "Create collection"}
+            </M.Act>
+          </M.Acts>
+        </M.Form>
+      </M.ResponsiveDialog>
+
+      {/* + New Folder Modal */}
+      <M.ResponsiveDialog
+        open={dlg === "folder"}
+        onOpenChange={(o) => !o && openDialog(null)}
+        title="New knowledge folder"
+        description="Creates a folder path with a starter README.md index document."
+      >
+        <M.Form onSubmit={(e) => void onCreateFolder(e)}>
+          <M.Field
+            label="Collection"
+            help="Collection where this folder will be created."
+            htmlFor={`${id}-folder-col`}
+          >
+            <M.Select
+              id={`${id}-folder-col`}
+              value={folderColId}
+              onChange={(e) => setFolderColId(e.target.value)}
+              className="max-w-none [&_select]:text-base sm:[&_select]:text-sm"
+            >
+              {colOpts.map((o) => (
+                <P.NativeSelectOption key={o.value} value={o.value}>
+                  {o.label}
+                </P.NativeSelectOption>
+              ))}
+            </M.Select>
+          </M.Field>
+          <M.Field
+            label="Folder path"
+            help="Relative POSIX path such as lessons/cuda or references/papers (attempt-log/ is reserved)."
+            htmlFor={`${id}-folder-path`}
+          >
+            <M.TextInput
+              id={`${id}-folder-path`}
+              data-testid="kb-new-folder-input"
+              required
+              placeholder="lessons/cuda"
+              value={folderPathInput}
+              onChange={(e) => setFolderPathInput(e.target.value)}
+              className="max-w-none font-mono text-base sm:text-xs"
+            />
+          </M.Field>
+          {dSt.err && <M.FormError>{dSt.err}</M.FormError>}
+          <M.Acts>
+            <M.Act type="button" onClick={() => openDialog(null)}>
+              Cancel
+            </M.Act>
+            <M.Act look="main" type="submit" disabled={dSt.busy}>
+              {dSt.busy ? "Creating..." : "Create folder"}
             </M.Act>
           </M.Acts>
         </M.Form>

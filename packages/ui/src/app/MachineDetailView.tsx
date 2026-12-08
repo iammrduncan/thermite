@@ -94,20 +94,22 @@ export function MachineDevicesLedger({
           const memSpec = formatDeviceMemorySpec(tel?.memoryUsedBytes, d.memoryBytes, isGpu);
           const freeMemSpec = formatDeviceFreeMemory(tel);
           const extraCoresSpec =
-            !isGpu &&
-            cpuDeviceCount > 1 &&
-            d.cpuCores &&
-            d.cpuCores > 0 &&
-            !/\bcores?\b/i.test(modelName)
+            !isGpu && d.cpuCores && d.cpuCores > 0 && !/\bcores?\b/i.test(modelName)
               ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
               : "";
           const capsSpec = formatDeviceCapabilities(d);
           const probe = matchDeviceProbe(d, deviceProbes);
           const probeSummary = probe ? formatDeviceProbeSummary(probe) : "";
-          const primarySpecParts = [memSpec, extraCoresSpec].filter(Boolean);
+          const primarySpecParts = [extraCoresSpec, memSpec].filter(Boolean);
           const secondarySpecParts = [freeMemSpec, capsSpec].filter(Boolean);
           const isoBadge = getDeviceIsolationBadge(d, tel);
           const sliceLedgerText = formatDeviceSliceLedger(d, tel);
+          const hasSpecs = primarySpecParts.length > 0 || secondarySpecParts.length > 0;
+          const hasProbe = Boolean(probe && probeSummary);
+          const hasLoad =
+            tel?.utilizationPct !== undefined ||
+            tel?.temperatureC !== undefined ||
+            Boolean(sliceLedgerText);
           const deviceBusy =
             tel?.drained === false ||
             (tel?.allocatedMilliShare !== undefined && tel.allocatedMilliShare > 0) ||
@@ -153,7 +155,11 @@ export function MachineDevicesLedger({
                 )}
               </div>
 
-              <div className="col-span-2 flex min-w-0 flex-col gap-0.5 font-mono text-xs text-soft tabular-nums md:col-span-1">
+              <div
+                className={`${
+                  hasSpecs ? "flex" : "hidden md:flex"
+                } col-span-2 min-w-0 flex-col gap-0.5 font-mono text-xs text-soft tabular-nums md:col-span-1`}
+              >
                 {primarySpecParts.length > 0 ? (
                   <span className="break-words">{primarySpecParts.join(" · ")}</span>
                 ) : secondarySpecParts.length === 0 ? (
@@ -169,7 +175,9 @@ export function MachineDevicesLedger({
                 )}
               </div>
 
-              <div className="col-span-2 min-w-0 md:col-span-1">
+              <div
+                className={`${hasProbe ? "block" : "hidden md:block"} col-span-2 min-w-0 md:col-span-1`}
+              >
                 {probe && probeSummary ? (
                   <M.Status
                     tone={probe.ok ? "good" : "wrong"}
@@ -182,7 +190,11 @@ export function MachineDevicesLedger({
                 )}
               </div>
 
-              <div className="col-span-2 flex min-w-0 flex-col gap-1 md:col-span-1">
+              <div
+                className={`${
+                  hasLoad ? "flex" : "hidden md:flex"
+                } col-span-2 min-w-0 flex-col gap-1 md:col-span-1`}
+              >
                 <div className="flex flex-wrap items-center gap-2">
                   {tel?.utilizationPct !== undefined ? (
                     <M.UtilBar
@@ -710,14 +722,14 @@ export function MachineDetailView({
           </span>
         }
         actions={
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
             {machines.length > 1 && (
               <M.Select
                 aria-label="Switch machine"
                 data-testid="machine-switcher"
                 value={machine.machineId}
                 onChange={(e) => navigate(`#/compute/${encodeURIComponent(e.target.value)}`)}
-                className="w-auto min-w-[140px] max-w-[215px] [&_select]:h-9 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                className="w-auto min-w-0 max-w-[200px] sm:min-w-[140px] sm:max-w-[215px] [&_select]:h-9 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
               >
                 {machines.map((other) => (
                   <P.NativeSelectOption key={other.machineId} value={other.machineId}>

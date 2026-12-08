@@ -6,7 +6,6 @@ import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
   ArrowDownIcon,
-  ArrowRightIcon,
   ArrowUpIcon,
   BookOpenIcon,
   CheckIcon,
@@ -451,11 +450,90 @@ function formatAttemptBaseLabel(
   return includeHeadFallback ? "HEAD" : null;
 }
 
-function deltaColorClass(delta: number | undefined): string {
-  const t = deltaTone(delta);
+export function deltaColorClass(delta: number | undefined, direction?: "min" | "max"): string {
+  const t = deltaTone(delta, direction);
   if (t === "good") return "text-good";
   if (t === "wrong") return "text-wrong";
   return "text-quiet";
+}
+
+export type AttemptStatusFilter =
+  | "all"
+  | "frontier"
+  | "partial"
+  | "failed"
+  | "aborted"
+  | "promoted"
+  | "held"
+  | "regressed";
+
+const GOAL_ATTEMPT_FILTERS: readonly { value: AttemptStatusFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "frontier", label: "Frontier" },
+  { value: "partial", label: "Partial" },
+  { value: "failed", label: "Failed" },
+  { value: "aborted", label: "Aborted" },
+];
+
+const HILL_ATTEMPT_FILTERS: readonly { value: AttemptStatusFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "promoted", label: "Promoted" },
+  { value: "held", label: "Held" },
+  { value: "regressed", label: "Regressed" },
+  { value: "aborted", label: "Aborted" },
+];
+
+export function filterAttemptsByStatus<T extends Api.AttemptSummary>(
+  attempts: readonly T[],
+  filter: AttemptStatusFilter,
+  ctx?: Readonly<{
+    championAttemptId?: string;
+    frontierAttemptId?: string;
+    metricDirection?: "min" | "max";
+  }>,
+): T[] {
+  if (filter === "all") return [...attempts];
+  return attempts.filter((a) => {
+    const isFrontier = Boolean(
+      a.isFrontier || (ctx?.frontierAttemptId && a.attemptId === ctx.frontierAttemptId),
+    );
+    const isPromoted = Boolean(
+      a.promoted ||
+        a.status === "promoted" ||
+        (ctx?.championAttemptId && a.attemptId === ctx.championAttemptId),
+    );
+    if (filter === "frontier") return isFrontier || isPromoted;
+    if (filter === "promoted") return isPromoted;
+    if (filter === "held") return a.status === "held";
+    if (filter === "aborted") return a.status === "aborted";
+    if (filter === "partial") {
+      if (
+        a.frontierStage === "check_ok_partial_goals" ||
+        a.frontierStage === "build_ok_check_fail"
+      ) {
+        return true;
+      }
+      if (a.goalChecks && a.goalChecks.length > 0) {
+        const passed = a.goalChecks.filter((c) => c.passed).length;
+        return passed > 0 && passed < a.goalChecks.length;
+      }
+      return false;
+    }
+    if (filter === "regressed") {
+      if (a.verdictOutcome === "regress") return true;
+      return deltaTone(a.metricDelta, ctx?.metricDirection) === "wrong";
+    }
+    if (filter === "failed") {
+      return (
+        a.status === "invalidated" ||
+        a.status === "declined" ||
+        a.verdictOutcome === "fail" ||
+        a.verdictOutcome === "invalid" ||
+        a.frontierStage === "build_fail"
+      );
+    }
+    return true;
+  });
 }
 
 export function AttemptsGridCard({
@@ -465,6 +543,7 @@ export function AttemptsGridCard({
   frontierAttemptId,
   seqById,
   mode,
+  metricDirection,
   totalGoals,
   maxEpoch = 1,
   onSelect,
@@ -478,6 +557,7 @@ export function AttemptsGridCard({
   frontierAttemptId?: string;
   seqById?: ReadonlyMap<string, number>;
   mode?: string;
+  metricDirection?: "min" | "max";
   totalGoals?: number;
   maxEpoch?: number;
   onSelect: (attemptId: string) => void;
@@ -485,26 +565,65 @@ export function AttemptsGridCard({
   hint?: string;
   scrollable?: boolean;
 }) {
-  const distinctModels = new Set(attempts.map((a) => a.model?.modelId).filter(Boolean));
+  const [statusFilter, setStatusFilter] = useState<AttemptStatusFilter>("all");
   const resolvedSeqById = useMemo(
     () => seqById ?? new Map(attempts.map((a) => [a.attemptId, a.seq])),
     [attempts, seqById],
   );
   const isGoal = mode === "goal";
   const isHill = !mode || mode === "hill_climb";
+  const filterOptions = isGoal ? GOAL_ATTEMPT_FILTERS : HILL_ATTEMPT_FILTERS;
+  const visibleAttempts = useMemo(
+    () =>
+      filterAttemptsByStatus(attempts, statusFilter, {
+        championAttemptId,
+        frontierAttemptId,
+        metricDirection,
+      }),
+    [attempts, statusFilter, championAttemptId, frontierAttemptId, metricDirection],
+  );
+  const distinctModels = new Set(visibleAttempts.map((a) => a.model?.modelId).filter(Boolean));
   return (
     <section
       aria-label={title}
       className={`overflow-hidden rounded-md border bg-card ${scrollable ? "flex min-h-0 flex-col" : ""}`}
     >
       <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
-        <strong className="text-[13.5px] font-semibold text-foreground">{title}</strong>
-        <span className="text-xs text-quiet">{hint}</span>
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <strong className="text-[13.5px] font-semibold text-foreground">{title}</strong>
+          <span className="text-xs text-quiet">{hint}</span>
+        </div>
+        {attempts.length > 0 && (
+          <div data-testid="attempts-filter-bar" className="max-w-full">
+            <M.Segmented
+              small
+              label="Filter attempts by status"
+              options={filterOptions}
+              chosen={statusFilter}
+              onChoose={setStatusFilter}
+            />
+          </div>
+        )}
       </div>
 
       {!attempts.length ? (
         <div className="px-4 py-6 text-center text-xs text-quiet">
           No attempts recorded for this run yet.
+        </div>
+      ) : !visibleAttempts.length ? (
+        <div
+          data-testid="attempts-filter-empty"
+          className="flex flex-wrap items-center justify-center gap-2 px-4 py-6 text-center text-xs text-quiet"
+        >
+          <span>No attempts match this filter.</span>
+          <P.Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => setStatusFilter("all")}
+          >
+            Show all
+          </P.Button>
         </div>
       ) : (
         <div
@@ -529,7 +648,7 @@ export function AttemptsGridCard({
           </div>
 
           <div className="divide-y">
-            {attempts.map((a, idx) => {
+            {visibleAttempts.map((a, idx) => {
               const vis = attemptVisual(a, championAttemptId, mode);
               const selected = a.attemptId === selectedAttemptId;
               const isFrontier = Boolean(
@@ -537,7 +656,7 @@ export function AttemptsGridCard({
               );
               const goalPassed = a.goalChecks?.filter((c) => c.passed).length;
               const goalTot = a.goalChecks?.length;
-              const older = attempts[idx + 1];
+              const older = visibleAttempts[idx + 1];
               const curEpoch = a.judgeEpoch ?? 1;
               const olderEpoch = older?.judgeEpoch ?? 1;
               const showEpochDivider = maxEpoch > 1 && Boolean(older) && curEpoch !== olderEpoch;
@@ -578,7 +697,7 @@ export function AttemptsGridCard({
                 </span>
               ) : isHill || a.metricDelta !== undefined ? (
                 <span
-                  className={`font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
+                  className={`font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta, metricDirection)}`}
                 >
                   {formatDeltaPct(a.metricDelta)}
                 </span>
@@ -739,7 +858,60 @@ const NON_BLOCKING_NEED_KINDS: ReadonlySet<string> = new Set([
   "audit_timeout",
   "low_confidence",
   "research_oscillation",
+  "research_question_proposal",
 ]);
+
+/**
+ * Pure selection resolver unifying `#/runs/:id?attempt=<id>` deep-link selection and default
+ * attempt fallback so initial deep links are never clobbered by a second effect.
+ */
+export function resolveAttemptSelection(
+  input: Readonly<{
+    attempts: readonly Api.AttemptSummary[];
+    attemptsNewestFirst: readonly Api.AttemptSummary[];
+    currentSelectedId: string;
+    initialAttemptId?: string;
+    deepLinkAppliedKey: string;
+    runId: string;
+    championAttemptId?: string;
+  }>,
+): {
+  nextSelectedId: string | null;
+  applyDeepLinkKey: string | null;
+} {
+  if (!input.attempts.length) {
+    return {
+      nextSelectedId: input.currentSelectedId ? "" : null,
+      applyDeepLinkKey: null,
+    };
+  }
+  const target = input.initialAttemptId?.trim();
+  const key = target ? `${input.runId}:${target}` : "";
+  if (target && input.deepLinkAppliedKey !== key) {
+    const match =
+      input.attempts.find((a) => a.attemptId === target) ??
+      input.attempts.find((a) => a.attemptId.startsWith(target));
+    if (match) {
+      return { nextSelectedId: match.attemptId, applyDeepLinkKey: key };
+    }
+  }
+  if (
+    input.currentSelectedId &&
+    input.attempts.some((a) => a.attemptId === input.currentSelectedId)
+  ) {
+    return { nextSelectedId: null, applyDeepLinkKey: null };
+  }
+  const preferred =
+    (input.championAttemptId
+      ? input.attempts.find((a) => a.attemptId === input.championAttemptId)
+      : undefined) ??
+    input.attemptsNewestFirst.find((a) => a.status === "held") ??
+    input.attemptsNewestFirst[0];
+  return {
+    nextSelectedId: preferred ? preferred.attemptId : null,
+    applyDeepLinkKey: null,
+  };
+}
 
 /**
  * Classifies run header status when open Needs exist so non-blocking review Needs
@@ -1858,7 +2030,7 @@ export function AttemptDiffPanel({
           )}
           {attempt.metricDelta !== undefined && (
             <span
-              className={`text-xs font-semibold tabular-nums ${deltaColorClass(attempt.metricDelta)}`}
+              className={`text-xs font-semibold tabular-nums ${deltaColorClass(attempt.metricDelta, run.metricDirection)}`}
             >
               {formatDeltaPct(attempt.metricDelta)}
             </span>
@@ -2112,7 +2284,6 @@ export function AttemptDiffPanel({
           onClick={handleOpenInExplorer}
         >
           Open in Explorer
-          <ArrowRightIcon className="size-3" aria-hidden="true" />
         </P.Button>
       </div>
 
@@ -2379,7 +2550,7 @@ export function AttemptDiffPanel({
         </M.Act>
         {canPromote && (
           <M.Act
-            look="main"
+            look="plain"
             data-testid="btn-promote-attempt"
             onClick={() => onPromote(attempt)}
             className="h-7.5 px-2.5 text-xs"
@@ -2631,7 +2802,7 @@ export function IdeaQueuePanel({
                 Cancel
               </M.Act>
               <M.Act
-                look="main"
+                look="plain"
                 type="submit"
                 disabled={submitting || !title.trim()}
                 className="h-7.5 px-3 text-xs"
@@ -3493,7 +3664,7 @@ export function RunGitSyncPopoverPanel({
           <div className="flex items-center justify-end gap-1.5">
             <M.Act
               type="submit"
-              look="main"
+              look="plain"
               data-testid="btn-push-to-remote"
               disabled={!canWriteRun || pushBusy || !trimmedTarget || Boolean(targetError)}
               className="h-7 px-2.5 text-xs"
@@ -3524,6 +3695,23 @@ export function RunGitSyncPopoverPanel({
   );
 }
 
+function isDuplicateQuestionProposalSummary(summary: string, proposalText: string): boolean {
+  const s = summary.trim().toLowerCase();
+  const p = proposalText.trim().toLowerCase();
+  if (!s || !p) return false;
+  if (s === p || s.includes(p)) return true;
+  if (/^propos(?:e|ed)\s+(?:research\s+)?(?:question|hypothesis|claim)\b/.test(s)) {
+    const colonIdx = s.indexOf(":");
+    const body = (colonIdx >= 0 ? s.slice(colonIdx + 1) : s).trim();
+    const bodyWords = body.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+    if (bodyWords.length === 0) return true;
+    const pWords = new Set(p.split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+    const overlap = bodyWords.filter((w) => pWords.has(w)).length;
+    if (overlap / bodyWords.length >= 0.65) return true;
+  }
+  return false;
+}
+
 export function RunNeedCard({
   need,
   note,
@@ -3543,7 +3731,7 @@ export function RunNeedCard({
     isQuestionProposal &&
       proposal &&
       need.summary.trim() &&
-      need.summary.trim() !== proposal.text.trim(),
+      !isDuplicateQuestionProposalSummary(need.summary, proposal.text),
   );
   const questionBody =
     isQuestionProposal && proposal ? (
@@ -3599,7 +3787,7 @@ export function RunNeedCard({
       {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
         <M.Act
           key={actSpec.resolution}
-          look={actSpec.look === "plain" ? undefined : actSpec.look}
+          look={actSpec.look === "red" ? "red" : "plain"}
           disabled={busy}
           data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
           onClick={() => onResolve(actSpec.resolution)}
@@ -3906,46 +4094,50 @@ export function RunView({
     [chronologicalAttempts],
   );
 
-  // Support `#/runs/<runId>?attempt=<attemptId>` deep links from Explorer.
+  // Support `#/runs/<runId>?attempt=<attemptId>` deep links and default attempt selection
+  // in a single unified effect so deep links are never clobbered by fallback selection.
   useEffect(() => {
+    const res = resolveAttemptSelection({
+      attempts: chronologicalAttempts,
+      attemptsNewestFirst,
+      currentSelectedId: selectedAttemptId,
+      initialAttemptId,
+      deepLinkAppliedKey: attemptDeepLinkRef.current,
+      runId,
+      championAttemptId: run?.championAttemptId,
+    });
+    if (res.applyDeepLinkKey) {
+      attemptDeepLinkRef.current = res.applyDeepLinkKey;
+      if (res.nextSelectedId !== null) setSelectedAttemptId(res.nextSelectedId);
+      setTab("attempts");
+      setInspectorTab("diff");
+      setInspectorOpen(true);
+      return;
+    }
+    if (res.nextSelectedId !== null && res.nextSelectedId !== selectedAttemptId) {
+      setSelectedAttemptId(res.nextSelectedId);
+    }
+  }, [
+    chronologicalAttempts,
+    attemptsNewestFirst,
+    initialAttemptId,
+    runId,
+    run?.championAttemptId,
+    selectedAttemptId,
+  ]);
+
+  const selectedAttempt = useMemo(() => {
+    const byId = chronologicalAttempts.find((a) => a.attemptId === selectedAttemptId);
+    if (byId) return byId;
     const target = initialAttemptId?.trim();
-    if (!target || !chronologicalAttempts.length) return;
-    const key = `${runId}:${target}`;
-    if (attemptDeepLinkRef.current === key) return;
-    const match =
-      chronologicalAttempts.find((a) => a.attemptId === target) ??
-      chronologicalAttempts.find((a) => a.attemptId.startsWith(target));
-    if (!match) return;
-    attemptDeepLinkRef.current = key;
-    setSelectedAttemptId(match.attemptId);
-    setTab("attempts");
-    setInspectorTab("diff");
-    setInspectorOpen(true);
-  }, [chronologicalAttempts, initialAttemptId, runId]);
-
-  useEffect(() => {
-    if (!chronologicalAttempts.length) {
-      if (selectedAttemptId) setSelectedAttemptId("");
-      return;
+    if (target) {
+      const deepMatch =
+        chronologicalAttempts.find((a) => a.attemptId === target) ??
+        chronologicalAttempts.find((a) => a.attemptId.startsWith(target));
+      if (deepMatch) return deepMatch;
     }
-    if (selectedAttemptId && chronologicalAttempts.some((a) => a.attemptId === selectedAttemptId)) {
-      return;
-    }
-    const preferred =
-      (run?.championAttemptId
-        ? chronologicalAttempts.find((a) => a.attemptId === run.championAttemptId)
-        : undefined) ??
-      attemptsNewestFirst.find((a) => a.status === "held") ??
-      attemptsNewestFirst[0];
-    if (preferred) setSelectedAttemptId(preferred.attemptId);
-  }, [chronologicalAttempts, attemptsNewestFirst, run?.championAttemptId, selectedAttemptId]);
-
-  const selectedAttempt = useMemo(
-    () =>
-      chronologicalAttempts.find((a) => a.attemptId === selectedAttemptId) ??
-      attemptsNewestFirst[0],
-    [chronologicalAttempts, attemptsNewestFirst, selectedAttemptId],
-  );
+    return attemptsNewestFirst[0];
+  }, [chronologicalAttempts, attemptsNewestFirst, selectedAttemptId, initialAttemptId]);
 
   const loadDiff = useCallback(
     (attemptId: string, compareTo: Api.AttemptDiffCompareTo = "parent") => {
@@ -4791,7 +4983,7 @@ export function RunView({
     <div className="flex flex-col gap-3 text-xs">
       <p className="text-soft">No enabled provider in Setup. Connect one to resume agent turns.</p>
       <M.Act look="main" href="#/setup" className="h-8 text-xs">
-        Open Setup › Providers →
+        Open Setup › Providers
       </M.Act>
     </div>
   ) : (
@@ -5221,7 +5413,7 @@ export function RunView({
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               {(modelError.isAuth || !enabledProviders.length) && (
                 <M.Act look="main" href="#/setup" className={actSm}>
-                  Setup › Providers →
+                  Setup › Providers
                 </M.Act>
               )}
               {enabledProviders.length > 0 && (
@@ -5252,7 +5444,7 @@ export function RunView({
           <M.Wrong said={configError.summary}>
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <M.Act
-                look="main"
+                look={modelError ? "plain" : "main"}
                 data-testid="config-error-cta"
                 onClick={() => openConfigSheet(configError.focusSection)}
                 className={actSm}
@@ -5462,7 +5654,18 @@ export function RunView({
                 {tab === "live" ? (
                   rulesPopover
                 ) : (
-                  <M.Act look="main" onClick={openSteerInspector} className="h-7.5 px-2.5 text-xs">
+                  <M.Act
+                    look={
+                      (inspectorOpen && activeInspectorTab === "steer") ||
+                      modelOpen ||
+                      modelError ||
+                      (configError && !isBootstrapMode)
+                        ? "plain"
+                        : "main"
+                    }
+                    onClick={openSteerInspector}
+                    className="h-7.5 px-2.5 text-xs"
+                  >
                     Steer
                   </M.Act>
                 )}
@@ -5544,7 +5747,7 @@ export function RunView({
         {run?.live && (
           <M.Callout
             tone="good"
-            className={`${tab === "live" ? "hidden md:flex" : "flex"} px-3 py-1.5`}
+            className={`${tab === "live" ? "hidden md:flex" : "flex"} flex-nowrap items-center px-2.5 py-1 sm:px-3 sm:py-1.5`}
             action={
               <M.Act
                 icon={copiedKey === "live-url" ? CheckIcon : CopyIcon}
@@ -5554,14 +5757,22 @@ export function RunView({
                     `${window.location.origin}/v1/runs/${encodeURIComponent(runId)}/live`,
                   )
                 }
-                className="h-6.5 px-2 text-[11.5px]"
+                className="h-6 shrink-0 px-2 text-[11px] sm:h-6.5 sm:text-[11.5px]"
               >
-                {copiedKey === "live-url" ? "Copied live URL" : "Copy live URL"}
+                {copiedKey === "live-url" ? (
+                  "Copied"
+                ) : (
+                  <>
+                    <span className="sm:hidden">Copy URL</span>
+                    <span className="hidden sm:inline">Copy live URL</span>
+                  </>
+                )}
               </M.Act>
             }
           >
-            <span className="text-xs font-semibold text-good">
-              Broadcasting sanitized stream on{" "}
+            <span className="block min-w-0 truncate text-xs font-semibold text-good">
+              <span className="sm:hidden">Live </span>
+              <span className="hidden sm:inline">Broadcasting sanitized stream on </span>
               <span className="font-mono text-foreground">t.live.{runId}.&gt;</span>
             </span>
           </M.Callout>
@@ -5570,6 +5781,7 @@ export function RunView({
 
       {!isFocusedSetupScreen && (
         <M.WorkbenchSubbar
+          className="h-auto min-h-[42px] flex-wrap sm:h-[42px] sm:flex-nowrap"
           tabs={
             <M.Tabs
               bare
@@ -5849,11 +6061,12 @@ export function RunView({
                         : "Select row to inspect diff & verdict"
                     }
                     attempts={attemptsNewestFirst}
-                    selectedAttemptId={selectedAttempt?.attemptId}
+                    selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
                     championAttemptId={run.championAttemptId}
                     frontierAttemptId={run.goalFrontier?.frontierAttemptId}
                     seqById={attemptSeqById}
                     mode={run.mode}
+                    metricDirection={run.metricDirection}
                     totalGoals={run.goals?.length ?? run.goalSummary?.total}
                     maxEpoch={maxEpoch}
                     onSelect={selectAttemptForDiff}
@@ -5882,11 +6095,12 @@ export function RunView({
               <AttemptsGridCard
                 title={`All attempts (${chronologicalAttempts.length})`}
                 attempts={attemptsNewestFirst}
-                selectedAttemptId={selectedAttempt?.attemptId}
+                selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
                 championAttemptId={run.championAttemptId}
                 frontierAttemptId={run.goalFrontier?.frontierAttemptId}
                 seqById={attemptSeqById}
                 mode={run.mode}
+                metricDirection={run.metricDirection}
                 totalGoals={run.goals?.length ?? run.goalSummary?.total}
                 maxEpoch={maxEpoch}
                 scrollable
@@ -6098,11 +6312,12 @@ export function RunView({
                     title={`Promoted lineage (${promoted.length})`}
                     hint="Select row to open diff in Attempts"
                     attempts={[...promoted].reverse()}
-                    selectedAttemptId={selectedAttempt?.attemptId}
+                    selectedAttemptId={inspectorOpen ? selectedAttempt?.attemptId : undefined}
                     championAttemptId={run.championAttemptId}
                     frontierAttemptId={run.goalFrontier?.frontierAttemptId}
                     seqById={attemptSeqById}
                     mode={run.mode}
+                    metricDirection={run.metricDirection}
                     onSelect={(id) => {
                       selectAttemptForDiff(id);
                       setTab("attempts");

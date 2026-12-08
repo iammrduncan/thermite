@@ -130,9 +130,23 @@ export function HomeView({
   const enabledProviders = d?.providers.filter((p) => p.enabled).length ?? 0;
   const active = activeRuns.length;
   const open = d?.needs.length ?? 0;
-  const barMeta = d
-    ? `${active} active · ${onlineCount} ${onlineCount === 1 ? "machine" : "machines"}${open > 0 ? ` · ${open} waiting` : ""}`
-    : "Loading overview";
+  const barMeta = d ? (
+    <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+      <span className="whitespace-nowrap">{active} active</span>
+      <span aria-hidden="true">·</span>
+      <span className="whitespace-nowrap">
+        {onlineCount} {onlineCount === 1 ? "machine" : "machines"}
+      </span>
+      {open > 0 && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span className="whitespace-nowrap">{open} waiting</span>
+        </>
+      )}
+    </span>
+  ) : (
+    "Loading overview"
+  );
 
   return (
     <M.Workbench>
@@ -144,7 +158,7 @@ export function HomeView({
             <M.Act icon={PlusIcon} href="#/compute" className="h-8 px-3 text-xs">
               Add machine
             </M.Act>
-            <M.Act look="main" href="#/campaigns/new" className="h-8 px-3 text-xs">
+            <M.Act look="main" icon={PlusIcon} href="#/campaigns/new" className="h-8 px-3 text-xs">
               New campaign
             </M.Act>
           </>
@@ -329,7 +343,7 @@ export function HomeView({
                           {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
                             <M.Act
                               key={actSpec.resolution}
-                              look={actSpec.look === "plain" ? undefined : actSpec.look}
+                              look={actSpec.look === "red" ? "red" : "plain"}
                               disabled={busy}
                               data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
                               onClick={resolve(need, actSpec.resolution)}
@@ -356,19 +370,15 @@ export function HomeView({
                     )}
                   </div>
                   <M.TextLink href="#/campaigns" className="text-xs font-medium">
-                    View all →
+                    View all
                   </M.TextLink>
                 </div>
 
                 <RunList
                   runs={shownRuns}
                   blockedRunIds={blockedRunIds}
-                  emptyText="No runs yet. Create a campaign or launch the matmul-cpu sample."
-                  emptyAction={
-                    <M.Act look="main" href="#/campaigns/new">
-                      New campaign
-                    </M.Act>
-                  }
+                  emptyText="No runs yet. Create a campaign or pick a starter template."
+                  emptyAction={<M.Act href="#/campaigns/new">New campaign</M.Act>}
                 />
               </section>
 
@@ -378,7 +388,7 @@ export function HomeView({
                     Recent events
                   </h2>
                   <M.TextLink href="#/explorer" className="text-xs font-medium">
-                    Open Explorer →
+                    Open Explorer
                   </M.TextLink>
                 </div>
 

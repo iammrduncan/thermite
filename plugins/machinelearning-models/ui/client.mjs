@@ -922,7 +922,7 @@ function makeModelsWorkspace(rt) {
             value: machFilter,
             onChange: (e) => setMachFilter(e.target.value),
             className:
-              "w-auto min-w-[140px] max-w-[215px] shrink-0 [&_select]:h-7.5 [&_select]:text-base sm:[&_select]:text-xs",
+              "w-auto min-w-[140px] max-w-[200px] sm:max-w-[215px] shrink-0 [&_select]:h-7.5 [&_select]:text-base sm:[&_select]:text-xs",
           },
           h("option", { value: "all" }, "All machines"),
           ...machines.map((mc) =>

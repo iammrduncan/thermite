@@ -115,7 +115,7 @@ function normalizeTabId(raw: string | null): string {
   return raw;
 }
 
-function ProvidersTab({ setErr, setNote }: Feedback) {
+export function ProvidersTab({ setErr, setNote }: Feedback) {
   const [tests, setTests] = useState<Record<string, Api.ProviderTestResult>>({});
   const [testingId, setTestingId] = useState("");
   const [savingId, setSavingId] = useState("");
@@ -230,34 +230,42 @@ function ProvidersTab({ setErr, setNote }: Feedback) {
               const r = tests[p.id];
               const isEditingEp = editingEpId === p.id;
               return (
-                <div key={p.id} className="flex flex-col gap-2 px-4 py-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                <div
+                  key={p.id}
+                  data-testid={`provider-row-${p.id}`}
+                  className="flex flex-col gap-2.5 px-4 py-3"
+                >
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <span className="mt-0.5 shrink-0">
                         <ProviderMark entry={MP.providerMarkEntry(p, cat)} size={20} />
-                        <strong className="truncate text-[13.5px] font-semibold text-foreground">
-                          {p.name}
-                        </strong>
-                        <P.Badge variant="outline" className="font-mono text-[11px]">
-                          {p.kind}
-                        </P.Badge>
-                        <M.Status tone={p.hasSecret ? "good" : "none"}>
-                          {p.hasSecret ? "Key sealed" : "Keyless"}
-                        </M.Status>
-                        {list.length > 1 && p.isDefault && (
-                          <P.Badge
-                            variant="outline"
-                            className="border-brand-accent/40 text-[11px] text-brand-accent"
-                          >
-                            Workspace default
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <strong className="min-w-0 break-words text-[13.5px] font-semibold text-foreground">
+                            {p.name}
+                          </strong>
+                          <P.Badge variant="outline" className="font-mono text-[11px]">
+                            {p.kind}
                           </P.Badge>
+                          <M.Status tone={p.hasSecret ? "good" : "none"}>
+                            {p.hasSecret ? "Key sealed" : "Keyless"}
+                          </M.Status>
+                          {list.length > 1 && p.isDefault && (
+                            <P.Badge
+                              variant="outline"
+                              className="border-brand-accent/40 text-[11px] text-brand-accent"
+                            >
+                              Workspace default
+                            </P.Badge>
+                          )}
+                        </div>
+                        {p.baseUrl && (
+                          <div className="mt-0.5 truncate font-mono text-xs text-quiet">
+                            {p.baseUrl}
+                          </div>
                         )}
                       </div>
-                      {p.baseUrl && (
-                        <div className="mt-0.5 truncate font-mono text-xs text-quiet">
-                          {p.baseUrl}
-                        </div>
-                      )}
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       {list.length > 1 && !p.isDefault && (
@@ -322,12 +330,13 @@ function ProvidersTab({ setErr, setNote }: Feedback) {
                             if (epErr) setEpErr("");
                           }}
                           placeholder="https://api.example.com/v1"
-                          className="min-w-[220px] flex-1 font-mono text-xs"
+                          className="w-full min-w-0 max-w-none font-mono text-base sm:min-w-[220px] sm:flex-1 sm:text-xs"
                           disabled={savingEpId === p.id}
                         />
                         <P.Button
                           type="submit"
                           size="xs"
+                          variant="outline"
                           disabled={savingEpId === p.id || !epDraft.trim()}
                         >
                           {savingEpId === p.id ? "Saving..." : "Save"}
@@ -1045,6 +1054,7 @@ export function GitCredentialsPanel({
                       <P.Button
                         type="submit"
                         size="xs"
+                        variant="outline"
                         disabled={isTestBusy || !(testRepoUrls[cred.id] ?? "").trim()}
                       >
                         {isTestBusy ? "Testing..." : "Run ls-remote"}
@@ -1238,7 +1248,7 @@ export function GitCredentialsPanel({
                     {editErr && <M.FormError>{editErr}</M.FormError>}
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <P.Button type="submit" size="xs" disabled={isEditBusy}>
+                      <P.Button type="submit" size="xs" variant="outline" disabled={isEditBusy}>
                         {isEditBusy ? "Saving..." : "Save changes"}
                       </P.Button>
                       <P.Button
@@ -1584,7 +1594,7 @@ export function AddGitCredentialForm({
   );
 }
 
-function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
+export function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
   const f = useForm({ mode: "none" as GitMode, remote: "origin" });
   const [saving, setSaving] = useState(false);
   const [newlyGenerated, setNewlyGenerated] = useState<Api.GitCredentialSummary | null>(null);
@@ -1703,7 +1713,7 @@ function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedba
             />
           </M.Field>
           <M.Acts>
-            <M.Act look="main" type="submit" disabled={saving}>
+            <M.Act look="plain" type="submit" disabled={saving}>
               {saving ? "Saving..." : "Save Git settings"}
             </M.Act>
           </M.Acts>
@@ -2003,17 +2013,22 @@ export function PolicyTokensPanel({
 
   return (
     <div className="overflow-hidden rounded-md border bg-card" data-testid="policy-tokens-panel">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2.5">
-        <div className="min-w-0">
+      <div className="flex flex-col gap-2 border-b bg-surface-header px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+        <div className="min-w-0 flex-1">
           <strong className="block text-[13px] font-semibold text-foreground">
             Active API / MCP PolicyGrant tokens
           </strong>
-          <span className="text-xs text-quiet">
+          <span className="block text-xs text-quiet">
             Tokens are immutable once minted. Active secrets are never displayed again after
             creation.
           </span>
         </div>
-        <M.Act look="main" icon={PlusIcon} onClick={onCreateOpen}>
+        <M.Act
+          look="main"
+          icon={PlusIcon}
+          onClick={onCreateOpen}
+          className="shrink-0 self-start sm:self-auto"
+        >
           Create token
         </M.Act>
       </div>
@@ -2061,9 +2076,25 @@ export function PolicyTokensPanel({
                       {g.revoked ? "Revoked" : "Active"}
                     </M.Status>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-quiet">
-                    <span className="break-all font-mono text-[11px]">{capsText}</span>
-                    {g.expiresAt && <span>· expires {g.expiresAt}</span>}
+                  <div
+                    title={capsText}
+                    className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-quiet"
+                  >
+                    {g.capabilities.includes("*") ? (
+                      <span className="font-mono text-[11px] whitespace-nowrap">
+                        all capabilities (*)
+                      </span>
+                    ) : (
+                      g.capabilities.map((cap, idx) => (
+                        <span key={cap} className="font-mono text-[11px] whitespace-nowrap">
+                          {cap}
+                          {idx < g.capabilities.length - 1 ? "," : ""}
+                        </span>
+                      ))
+                    )}
+                    {g.expiresAt && (
+                      <span className="whitespace-nowrap">· expires {g.expiresAt}</span>
+                    )}
                   </div>
                   <div
                     data-testid={`policy-token-scope-${g.id}`}
@@ -2136,7 +2167,7 @@ export function PolicyTokensPanel({
   );
 }
 
-function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+export function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   const [dlg, setDlg] = useState({ open: false, busy: false, err: "", secret: "" });
   const view = useAsync(async () => {
     const [tokRes, kbRes] = await Promise.all([
@@ -2174,78 +2205,6 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
       title="Delegation & PolicyGrant tokens"
       about="Grant operators or external orchestrators scoped API/MCP autonomy and explicit private KB vault access while keeping internal run workers walled from the Door and Judge."
     >
-      {/* Role capability & KB isolation matrix matching View 5 */}
-      <div className="overflow-hidden rounded-md border bg-card" data-testid="policy-role-matrix">
-        <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet sm:hidden">
-          Swipe horizontally to compare all roles →
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[460px] border-collapse text-left text-[11.5px] sm:min-w-0">
-            <thead>
-              <tr className="border-b bg-surface-header text-[11px] font-semibold text-quiet">
-                <th scope="col" className="px-2.5 py-2 font-semibold">
-                  Profile
-                </th>
-                <th scope="col" className="px-2.5 py-2 font-semibold">
-                  Campaigns &amp; Compute
-                </th>
-                <th scope="col" className="px-2.5 py-2 font-semibold">
-                  KB &amp; Private Vaults
-                </th>
-                <th scope="col" className="px-2.5 py-2 font-semibold">
-                  Judge Isolation
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y text-foreground">
-              <tr>
-                <td className="px-2.5 py-2 font-semibold">owner</td>
-                <td className="px-2.5 py-2 text-good">Full</td>
-                <td className="px-2.5 py-2 text-good">Full (interactive session)</td>
-                <td className="px-2.5 py-2 text-soft">External to worker</td>
-              </tr>
-              <tr className="bg-surface-header">
-                <td className="px-2.5 py-2 font-mono font-semibold text-brand-accent">
-                  autonomous_delegate
-                </td>
-                <td className="px-2.5 py-2 text-good">Full API / MCP (no owner creds)</td>
-                <td className="px-2.5 py-2">
-                  <span className="font-mono">kb:read/write</span>{" "}
-                  <span className="text-quiet">(private via collectionIds)</span>
-                </td>
-                <td className="px-2.5 py-2 text-soft">External to worker</td>
-              </tr>
-              <tr>
-                <td className="px-2.5 py-2 font-semibold">operator</td>
-                <td className="px-2.5 py-2">
-                  <span className="text-good">Start / Steer / Compute</span>{" "}
-                  <span className="text-quiet">(escalates promote)</span>
-                </td>
-                <td className="px-2.5 py-2">
-                  <span className="font-mono">kb:read/write</span>{" "}
-                  <span className="text-quiet">(scoped)</span>
-                </td>
-                <td className="px-2.5 py-2 text-soft">External to worker</td>
-              </tr>
-              <tr>
-                <td className="px-2.5 py-2 font-semibold">viewer</td>
-                <td className="px-2.5 py-2 text-quiet">Read only</td>
-                <td className="px-2.5 py-2 text-quiet">
-                  <span className="font-mono">kb:read</span> (scoped)
-                </td>
-                <td className="px-2.5 py-2 text-soft">External to worker</td>
-              </tr>
-              <tr className="bg-surface-header/70">
-                <td className="px-2.5 py-2 font-mono font-semibold">run_worker / advisor</td>
-                <td className="px-2.5 py-2 text-wrong">403 Blocked</td>
-                <td className="px-2.5 py-2 text-wrong">Private vaults blocked</td>
-                <td className="px-2.5 py-2 font-semibold">Cannot read/write Judge</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       <PolicyTokensPanel
         grants={grants}
         collections={collections}
@@ -2255,6 +2214,80 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
         onCreateOpen={() => setOpen(true)}
         onRevoke={onRevoke}
       />
+
+      {/* Role capability & KB isolation matrix folded below Active tokens */}
+      <M.Fold title="Role capability & KB isolation matrix">
+        <div className="overflow-hidden rounded-md border bg-card" data-testid="policy-role-matrix">
+          <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet sm:hidden">
+            Swipe horizontally to compare all roles
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[460px] border-collapse text-left text-[11.5px] sm:min-w-0">
+              <thead>
+                <tr className="border-b bg-surface-header text-[11px] font-semibold text-quiet">
+                  <th scope="col" className="px-2.5 py-2 font-semibold">
+                    Profile
+                  </th>
+                  <th scope="col" className="px-2.5 py-2 font-semibold">
+                    Campaigns &amp; Compute
+                  </th>
+                  <th scope="col" className="px-2.5 py-2 font-semibold">
+                    KB &amp; Private Vaults
+                  </th>
+                  <th scope="col" className="px-2.5 py-2 font-semibold">
+                    Judge Isolation
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y text-foreground">
+                <tr>
+                  <td className="px-2.5 py-2 font-semibold">owner</td>
+                  <td className="px-2.5 py-2 text-good">Full</td>
+                  <td className="px-2.5 py-2 text-good">Full (interactive session)</td>
+                  <td className="px-2.5 py-2 text-soft">External to worker</td>
+                </tr>
+                <tr className="bg-surface-header">
+                  <td className="px-2.5 py-2 font-mono font-semibold text-brand-accent">
+                    autonomous_delegate
+                  </td>
+                  <td className="px-2.5 py-2 text-good">Full API / MCP (no owner creds)</td>
+                  <td className="px-2.5 py-2">
+                    <span className="font-mono">kb:read/write</span>{" "}
+                    <span className="text-quiet">(private via collectionIds)</span>
+                  </td>
+                  <td className="px-2.5 py-2 text-soft">External to worker</td>
+                </tr>
+                <tr>
+                  <td className="px-2.5 py-2 font-semibold">operator</td>
+                  <td className="px-2.5 py-2">
+                    <span className="text-good">Start / Steer / Compute</span>{" "}
+                    <span className="text-quiet">(escalates promote)</span>
+                  </td>
+                  <td className="px-2.5 py-2">
+                    <span className="font-mono">kb:read/write</span>{" "}
+                    <span className="text-quiet">(scoped)</span>
+                  </td>
+                  <td className="px-2.5 py-2 text-soft">External to worker</td>
+                </tr>
+                <tr>
+                  <td className="px-2.5 py-2 font-semibold">viewer</td>
+                  <td className="px-2.5 py-2 text-quiet">Read only</td>
+                  <td className="px-2.5 py-2 text-quiet">
+                    <span className="font-mono">kb:read</span> (scoped)
+                  </td>
+                  <td className="px-2.5 py-2 text-soft">External to worker</td>
+                </tr>
+                <tr className="bg-surface-header/70">
+                  <td className="px-2.5 py-2 font-mono font-semibold">run_worker / advisor</td>
+                  <td className="px-2.5 py-2 text-wrong">403 Blocked</td>
+                  <td className="px-2.5 py-2 text-wrong">Private vaults blocked</td>
+                  <td className="px-2.5 py-2 font-semibold">Cannot read/write Judge</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </M.Fold>
 
       <M.ResponsiveDialog
         open={dlg.open}

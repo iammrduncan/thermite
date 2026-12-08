@@ -76,7 +76,7 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
       createElement(campaignsMod.CampaignsView, {
         client: MOCK_CLIENT,
         onNavigate: () => {},
-        isNew: false,
+        isNew: true,
       }),
     );
     assert.match(campaignsEmptyHtml, /data-testid="fold-advanced"/);
@@ -180,7 +180,7 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
         createElement(campaignsMod.CampaignsView, {
           client: MOCK_CLIENT,
           onNavigate: () => {},
-          isNew: false,
+          isNew: true,
         }),
       );
       const advFoldIdx = campaignsPopulatedHtml.indexOf('data-testid="fold-advanced"');
