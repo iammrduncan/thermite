@@ -91,17 +91,12 @@ const CLOSE_CLS =
 const passGuard = (v: number, op: Api.GuardOp, t: number) =>
   op === "<" ? v < t : op === "<=" ? v <= t : op === ">" ? v > t : op === ">=" ? v >= t : v === t;
 
-function buildPoints(
-  atts: readonly (Api.AttemptSummary & { seq: number })[],
-  champId?: string,
-  direction?: "min" | "max",
-) {
+function buildPoints(atts: readonly (Api.AttemptSummary & { seq: number })[], champId?: string) {
   const out: M.StepChartPoint[] = [];
   for (const a of atts) {
     const value = a.candidatePrimary ?? a.baselinePrimary;
     if (value === undefined || !Number.isFinite(value)) continue;
-    const isRegressed =
-      a.metricDelta !== undefined && (direction === "min" ? a.metricDelta > 0 : a.metricDelta < 0);
+    const isRegressed = a.verdictOutcome === "regress" || (a.metricDelta ?? 0) < 0;
     let status: M.StepChartStatus = isRegressed ? "regressed" : "neutral";
     if (a.attemptId === champId || a.promoted || a.status === "promoted") status = "promoted";
     else if (a.status === "held") status = "held";
@@ -280,8 +275,8 @@ export function HillClimbSummaryMain({
   const ep = selEp && selEp >= 1 && selEp <= maxEp ? selEp : (run.judgeEpoch ?? 1);
   const epAtts = maxEp > 1 ? chrono.filter((a) => (a.judgeEpoch ?? 1) === ep) : chrono;
   const points = useMemo(
-    () => buildPoints(epAtts, run.championAttemptId, run.metricDirection),
-    [epAtts, run.championAttemptId, run.metricDirection],
+    () => buildPoints(epAtts, run.championAttemptId),
+    [epAtts, run.championAttemptId],
   );
   const extras =
     epAtts.find((a) => a.attemptId === run.championAttemptId && a.extraMetrics)?.extraMetrics ??
@@ -333,7 +328,7 @@ export function HillClimbSummaryMain({
           title={maxEp > 1 ? `${baseTitle} · Epoch ${ep}` : baseTitle}
           headline={headline}
           delta={delta}
-          deltaTone={deltaTone(run.championDeltaPct, run.metricDirection)}
+          deltaTone={deltaTone(run.championDeltaPct)}
           baseline={isCur ? run.baselineMetric : undefined}
           unit={run.metricName}
           direction={run.metricDirection ?? "max"}

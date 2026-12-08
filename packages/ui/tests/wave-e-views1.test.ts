@@ -102,8 +102,8 @@ function makeRunDetail(overrides: Partial<ApiMod.RunDetail> = {}): ApiMod.RunDet
     metricName: "time_ms",
     metricDirection: "min",
     baselineMetric: 18.4,
-    championMetric: 6.13,
-    championDeltaPct: -66.7,
+    championMetric: 7.12,
+    championDeltaPct: 61.3,
     attemptsCount: 16,
     promotedCount: 8,
     ...overrides,
@@ -232,47 +232,73 @@ describe("Wave E Stage 5a Part 1 — Home, Campaigns, RunView, RunSummaryViews, 
     assert.equal(defaultRes.applyDeepLinkKey, null);
   });
 
-  it("makes deltaTone and delta colors direction-aware across ui.tsx, RunSummaryViews, and RunView", () => {
-    // Minimization: negative delta is good, positive delta is wrong
-    assert.equal(uiMod.deltaTone(-66.7, "min"), "good");
-    assert.equal(uiMod.deltaTone(12.4, "min"), "wrong");
+  it("enforces Control's improvement-positive delta contract across ui.tsx, RunSummaryViews, and RunView", () => {
+    // Control always orients metricDelta and championDeltaPct as improvement-positive
+    // (+ = improvement, - = regression) for BOTH direction: "min" and direction: "max".
+    assert.equal(uiMod.deltaTone(61.3, "min"), "good");
+    assert.equal(uiMod.deltaTone(-9.0, "min"), "wrong");
     assert.equal(uiMod.deltaTone(0, "min"), "none");
     assert.equal(uiMod.deltaTone(undefined, "min"), "none");
     assert.equal(uiMod.deltaTone(Number.NaN, "min"), "none");
 
-    // Maximization / default: positive delta is good, negative delta is wrong
     assert.equal(uiMod.deltaTone(14.2, "max"), "good");
     assert.equal(uiMod.deltaTone(-8.5, "max"), "wrong");
     assert.equal(uiMod.deltaTone(14.2), "good");
     assert.equal(uiMod.deltaTone(-8.5), "wrong");
 
-    assert.equal(runViewMod.deltaColorClass(-66.7, "min"), "text-good");
-    assert.equal(runViewMod.deltaColorClass(12.4, "min"), "text-wrong");
+    assert.equal(runViewMod.deltaColorClass(61.3, "min"), "text-good");
+    assert.equal(runViewMod.deltaColorClass(-9.0, "min"), "text-wrong");
     assert.equal(runViewMod.deltaColorClass(14.2, "max"), "text-good");
     assert.equal(runViewMod.deltaColorClass(-8.5, "max"), "text-wrong");
 
-    // RunList renders text-good for negative delta when metricDirection === "min"
+    // RunList renders text-good for positive improvement delta on direction: "min"
+    // and keeps 8/16 promoted progress visible alongside championMetric & championDeltaPct.
     const runListHtml = renderToStaticMarkup(
       createElement(uiMod.RunList, {
-        runs: [makeRunDetail({ championDeltaPct: -66.7, metricDirection: "min" })],
+        runs: [
+          makeRunDetail({
+            championDeltaPct: 61.3,
+            championMetric: 7.12,
+            metricDirection: "min",
+            attemptsCount: 16,
+            promotedCount: 8,
+          }),
+          makeRunDetail({
+            runId: "run_regressed",
+            championDeltaPct: -9.0,
+            championMetric: 20.1,
+            metricDirection: "min",
+            attemptsCount: 4,
+            promotedCount: 0,
+          }),
+        ],
         emptyText: "none",
       }),
     );
-    assert.match(runListHtml, /text-good[^>]*>-66\.7%</);
-    assert.doesNotMatch(runListHtml, /text-wrong[^>]*>-66\.7%</);
+    assert.match(runListHtml, /text-good[^>]*>\+61\.3%</);
+    assert.doesNotMatch(runListHtml, /text-wrong[^>]*>\+61\.3%</);
+    assert.match(runListHtml, /8\/16 promoted/);
+    assert.match(runListHtml, /text-wrong[^>]*>-9\.0%</);
 
-    // HillClimbSummaryMain passes direction-aware deltaTone to StepChart
+    // HillClimbSummaryMain renders green +61.3% vs baseline and marks negative-delta attempts as regressed
     const hillHtml = renderToStaticMarkup(
       createElement(runSummaryMod.HillClimbSummaryMain, {
         ctx: {
-          run: makeRunDetail({ championDeltaPct: -66.7, metricDirection: "min" }),
+          run: makeRunDetail({ championDeltaPct: 61.3, metricDirection: "min" }),
           attempts: [
             makeAttempt({
               attemptId: "att_1",
-              candidatePrimary: 6.13,
-              metricDelta: -66.7,
+              candidatePrimary: 7.12,
+              metricDelta: 14.2,
               status: "promoted",
               promoted: true,
+            }),
+            makeAttempt({
+              attemptId: "att_2",
+              candidatePrimary: 20.06,
+              metricDelta: -9.0,
+              status: "judged",
+              promoted: false,
             }),
           ],
           openNeeds: [],
@@ -281,19 +307,41 @@ describe("Wave E Stage 5a Part 1 — Home, Campaigns, RunView, RunSummaryViews, 
         },
       }),
     );
-    assert.match(hillHtml, /text-good[^>]*>-66\.7% vs baseline/);
+    assert.match(hillHtml, /text-good[^>]*>\+61\.3% vs baseline/);
+    assert.match(hillHtml, /#2 \(#2\):[^<]*· regressed/);
+    assert.doesNotMatch(hillHtml, /#2 \(#2\):[^<]*· neutral/);
 
-    // AttemptsGridCard renders text-good for -42.5% when metricDirection === "min"
+    // AttemptsGridCard renders text-good for +14.2% and text-wrong for -9.0% when metricDirection === "min"
+    const hillAttempts = [
+      { ...makeAttempt({ attemptId: "att_imp", metricDelta: 14.2, promoted: true }), seq: 1 },
+      { ...makeAttempt({ attemptId: "att_reg", metricDelta: -9.0 }), seq: 2 },
+    ];
     const gridHtml = renderToStaticMarkup(
       createElement(runViewMod.AttemptsGridCard, {
-        attempts: [{ ...makeAttempt({ attemptId: "att_min", metricDelta: -42.5 }), seq: 1 }],
+        attempts: hillAttempts,
         mode: "hill_climb",
         metricDirection: "min",
         onSelect: () => {},
       }),
     );
-    assert.match(gridHtml, /text-good[^>]*>-42\.5%</);
-    assert.doesNotMatch(gridHtml, /text-wrong[^>]*>-42\.5%</);
+    assert.match(gridHtml, /text-good[^>]*>\+14\.2%</);
+    assert.doesNotMatch(gridHtml, /text-wrong[^>]*>\+14\.2%</);
+    assert.match(gridHtml, /text-wrong[^>]*>-9\.0%</);
+    assert.doesNotMatch(gridHtml, /text-good[^>]*>-9\.0%</);
+
+    // "Regressed" filter matches negative metricDelta (< 0) for BOTH direction: "min" and "max"
+    assert.deepEqual(
+      runViewMod
+        .filterAttemptsByStatus(hillAttempts, "regressed", { metricDirection: "min" })
+        .map((a) => a.attemptId),
+      ["att_reg"],
+    );
+    assert.deepEqual(
+      runViewMod
+        .filterAttemptsByStatus(hillAttempts, "regressed", { metricDirection: "max" })
+        .map((a) => a.attemptId),
+      ["att_reg"],
+    );
   });
 
   it("enforces max-1 primary CTA on HomeView & RunView, compacts sidebar/activity text, and polishes Goal/Attempts UX", () => {

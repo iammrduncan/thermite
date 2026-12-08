@@ -35,6 +35,7 @@ import {
   testProviderConnection,
   writeNatsConfigAtomic,
 } from "@thermite/control";
+import { THERMITE_VERSION } from "@thermite/core";
 import {
   assertSubjectToken,
   JETSTREAM_STREAMS,
@@ -49,6 +50,15 @@ import {
   createDashboardsPlugin,
   DASHBOARDS_PLUGIN_MANIFEST,
 } from "../packages/control/src/plugins/dashboards/src/index.ts";
+import {
+  createPluginSlugMutex,
+  derivePluginSlugFromSource,
+  loadPluginFromDisk,
+  PLUGIN_SLUG_STRICT_RE,
+  removePluginOverlay,
+  resolveEffectivePluginDir,
+  resolvePluginsDir,
+} from "../packages/control/src/plugins/loader.ts";
 
 /** @typedef {import("@thermite/core/api").DoorExecutor} DoorExecutor */
 /** @typedef {import("@thermite/core/plugin").PluginSql} PluginSql */
@@ -612,6 +622,26 @@ const loadDevDashboardsPlugin = async () => {
   };
 };
 
+const pluginsDir = resolvePluginsDir();
+const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards"]);
+const pluginMutex = createPluginSlugMutex();
+/** @param {string} source */
+const deriveBundledOrDiskSlug = (source) => {
+  const trimmed = source.trim();
+  if (trimmed.startsWith("bundled:")) {
+    const sub = trimmed.slice(8).trim();
+    return PLUGIN_SLUG_STRICT_RE.test(sub) ? sub : null;
+  }
+  return derivePluginSlugFromSource(trimmed);
+};
+/** @param {unknown} raw @returns {Record<string, unknown>} */
+const parsePluginRowSettings = (raw) =>
+  typeof raw === "string"
+    ? /** @type {Record<string, unknown>} */ (JSON.parse(raw))
+    : raw && typeof raw === "object" && !Array.isArray(raw)
+      ? /** @type {Record<string, unknown>} */ (raw)
+      : {};
+
 const ctl = await createControlServer({
   sql,
   bus,
@@ -620,6 +650,9 @@ const ctl = await createControlServer({
   port,
   now: clockNow,
   reposDir,
+  dataDir: tempDir,
+  pluginsDir,
+  pluginMutex,
   secretKeyPath: join(tempDir, "secret.key"),
   natsUrl: "nats://127.0.0.1:4222",
   natsUsersConfig: {
@@ -630,35 +663,99 @@ const ctl = await createControlServer({
   noAuthLoopback: false,
   bundledPluginManifests: [NATS_PLUGIN_MANIFEST, DASHBOARDS_PLUGIN_MANIFEST],
   corePluginSlugs: ["dashboards"],
-  onPluginInstall: async ({ source }) => {
-    const clean = source.trim();
-    if (clean === "nats" || clean === "bundled:nats" || clean === "@thermite/plugin-nats") {
+  onPluginInstall: async ({ source, settings }) => {
+    const slug = deriveBundledOrDiskSlug(source);
+    if (!slug) return null;
+    if (slug === "nats") {
       if (pluginHost.getPlugin("nats")) await pluginHost.unload("nats");
       return loadDevNatsPlugin();
     }
-    if (
-      clean === "dashboards" ||
-      clean === "bundled:dashboards" ||
-      clean === "@thermite/plugin-dashboards"
-    ) {
+    if (slug === "dashboards") {
       if (pluginHost.getPlugin("dashboards")) await pluginHost.unload("dashboards");
       return loadDevDashboardsPlugin();
     }
-    return null;
+    const effective = await resolveEffectivePluginDir(slug, {
+      pluginsDir,
+      dataDir: tempDir,
+      bundledSlugs: bundledPluginSlugs,
+    });
+    if (!effective) return null;
+    if (pluginHost.getPlugin(effective.manifest.name)) {
+      await pluginHost.unload(effective.manifest.name);
+    }
+    if (!secretsRef) throw new Error("Secrets store not ready.");
+    return loadPluginFromDisk({
+      pluginsDir: effective.pluginsRoot,
+      slug,
+      sql,
+      secrets: secretsRef,
+      pluginHost,
+      settings,
+      onLog: (msg) => console.log(msg),
+    });
   },
   onPluginUninstall: async (pluginName) => {
+    if (pluginName === "dashboards") {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        `Core plugin "${pluginName}" is required by Thermite and cannot be uninstalled.`,
+      );
+    }
     if (pluginHost.getPlugin(pluginName)) await pluginHost.unload(pluginName);
+    await removePluginOverlay(tempDir, pluginName);
   },
   onPluginSetEnabled: async (pluginName, enabled) => {
+    if (!enabled && pluginName === "dashboards") {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        `Core plugin "${pluginName}" is required by Thermite and cannot be disabled.`,
+      );
+    }
     if (!enabled) {
       if (pluginHost.getPlugin(pluginName)) await pluginHost.unload(pluginName);
       return;
     }
-    if (pluginName === "nats" && !pluginHost.getPlugin("nats")) {
+    if (pluginHost.getPlugin(pluginName)) return;
+    if (pluginName === "nats") {
       await loadDevNatsPlugin();
+      return;
     }
-    if (pluginName === "dashboards" && !pluginHost.getPlugin("dashboards")) {
+    if (pluginName === "dashboards") {
       await loadDevDashboardsPlugin();
+      return;
+    }
+    if (!secretsRef) throw new Error("Secrets store not ready.");
+    const rows = await sql`
+      SELECT source, version, settings FROM thermite_plugins WHERE name = ${pluginName}
+    `;
+    const row = rows[0];
+    if (!row) return;
+    const rawSettings = parsePluginRowSettings(row.settings);
+    const slug = PLUGIN_SLUG_STRICT_RE.test(pluginName)
+      ? pluginName
+      : derivePluginSlugFromSource(String(row.source ?? ""));
+    if (!slug) return;
+    const effective = await resolveEffectivePluginDir(slug, {
+      pluginsDir,
+      dataDir: tempDir,
+      bundledSlugs: bundledPluginSlugs,
+    });
+    if (!effective) return;
+    const loaded = await loadPluginFromDisk({
+      pluginsDir: effective.pluginsRoot,
+      slug,
+      sql,
+      secrets: secretsRef,
+      pluginHost,
+      settings: rawSettings,
+      onLog: (msg) => console.log(msg),
+    });
+    if (loaded.version !== String(row.version)) {
+      await sql`
+        UPDATE thermite_plugins
+        SET version = ${loaded.version}, description = ${loaded.description}
+        WHERE name = ${pluginName}
+      `;
     }
   },
   devDemoTokens: () => demoPayload,
@@ -717,6 +814,8 @@ const delBase = {
 };
 
 // 3. Enroll real local machine with real device-cpu probe + wall-container proof
+const DEV_LOCAL_RUNNER_VERSION = THERMITE_VERSION;
+const DEV_GPU_RUNNER_VERSION = "0.9.9";
 const cpuPlugin = createCpuDevicePlugin();
 const probedDevices = await cpuPlugin.probe();
 const jt = await ctl.door.execute(
@@ -733,6 +832,7 @@ const enrolled = await ctl.door.execute(
     name: "local-workstation",
     wallPlugin: "wall-container",
     wallVersion: "1.0.0",
+    runnerVersion: DEV_LOCAL_RUNNER_VERSION,
     devices: probedDevices.map((d) => ({
       ...d,
       capabilities: d.capabilities ? [...d.capabilities] : undefined,
@@ -808,6 +908,7 @@ const enrolledGpu = await ctl.door.execute(
     name: "gpu-node-a100",
     wallPlugin: "wall-container",
     wallVersion: "1.0.0",
+    runnerVersion: DEV_GPU_RUNNER_VERSION,
     devices: gpuDevices,
   },
   authAt(ownerBase),
@@ -848,6 +949,7 @@ await ctl.record.dispatch({
   type: "machine.heartbeat",
   machineId: enrolledGpu.machineId,
   bootId: "boot_dev_gpu_01",
+  runnerVersion: DEV_GPU_RUNNER_VERSION,
   devices: gpuTelemetry,
   activeJobs: [],
 });
@@ -1448,6 +1550,7 @@ await ctl.record.dispatch({
   type: "machine.heartbeat",
   machineId: enrolled.machineId,
   bootId: "boot_dev_cpu_01",
+  runnerVersion: DEV_LOCAL_RUNNER_VERSION,
   devices: cpuTelemetry,
   activeJobs: [],
 });
@@ -1455,6 +1558,7 @@ await ctl.record.dispatch({
   type: "machine.heartbeat",
   machineId: enrolledGpu.machineId,
   bootId: "boot_dev_gpu_01",
+  runnerVersion: DEV_GPU_RUNNER_VERSION,
   devices: gpuTelemetry,
   activeJobs: [],
 });

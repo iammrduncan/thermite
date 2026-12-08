@@ -115,9 +115,11 @@ export function formatUsageTooltip(usage: UsageTotals): string {
   return parts.join(" · ");
 }
 
-export function deltaTone(delta: number | undefined, direction?: "min" | "max"): M.Tone {
+// Control always orients metricDelta and championDeltaPct as improvement-positive
+// (+ = improvement, - = regression) for both "min" and "max" score directions.
+export function deltaTone(delta: number | undefined, _direction?: "min" | "max"): M.Tone {
   if (delta === undefined || !Number.isFinite(delta) || delta === 0) return "none";
-  return (direction === "min" ? delta < 0 : delta > 0) ? "good" : "wrong";
+  return delta > 0 ? "good" : "wrong";
 }
 
 export function formatRunSidebarWord(r: Api.RunSummary): string {
@@ -754,10 +756,8 @@ export function RunList({
         ];
         const hasSparkline = Boolean(r.sparkline && r.sparkline.length >= 2);
         const sparkTone: M.Tone =
-          r.championDeltaPct !== undefined
-            ? deltaTone(r.championDeltaPct, r.metricDirection)
-            : "good";
-        const dTone = deltaTone(r.championDeltaPct, r.metricDirection);
+          r.championDeltaPct !== undefined ? deltaTone(r.championDeltaPct) : "good";
+        const dTone = deltaTone(r.championDeltaPct);
         const deltaTextClass =
           dTone === "good" ? "text-good" : dTone === "wrong" ? "text-wrong" : "text-foreground";
         const attempts = r.attemptsCount ?? 0;
@@ -831,8 +831,15 @@ export function RunList({
                     <div className="font-mono text-xs text-quiet tabular-nums">
                       {r.championMetric !== undefined
                         ? formatMetricValue(r.championMetric, r.metricName)
-                        : `${attempts} ${attempts === 1 ? "attempt" : "attempts"}`}
+                        : attempts > 0
+                          ? `${promoted}/${attempts} promoted`
+                          : "0 attempts"}
                     </div>
+                    {r.championMetric !== undefined && attempts > 0 && (
+                      <div className="font-mono text-[11px] text-quiet tabular-nums">
+                        {promoted}/{attempts} promoted
+                      </div>
+                    )}
                   </>
                 ) : r.championMetric !== undefined ? (
                   <>

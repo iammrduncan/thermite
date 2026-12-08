@@ -450,8 +450,8 @@ function formatAttemptBaseLabel(
   return includeHeadFallback ? "HEAD" : null;
 }
 
-export function deltaColorClass(delta: number | undefined, direction?: "min" | "max"): string {
-  const t = deltaTone(delta, direction);
+export function deltaColorClass(delta: number | undefined, _direction?: "min" | "max"): string {
+  const t = deltaTone(delta);
   if (t === "good") return "text-good";
   if (t === "wrong") return "text-wrong";
   return "text-quiet";
@@ -521,7 +521,7 @@ export function filterAttemptsByStatus<T extends Api.AttemptSummary>(
     }
     if (filter === "regressed") {
       if (a.verdictOutcome === "regress") return true;
-      return deltaTone(a.metricDelta, ctx?.metricDirection) === "wrong";
+      return deltaTone(a.metricDelta) === "wrong";
     }
     if (filter === "failed") {
       return (
