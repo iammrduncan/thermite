@@ -9,8 +9,10 @@ import type { CoreCapability } from "../policy/index.ts";
 import {
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
+  SHA256_HEX_RE,
   SystemRegistriesSettingsPatchSchema,
   SystemRegistriesSettingsSchema,
+  TEMPLATE_ID_RE,
 } from "../registries.ts";
 import {
   FacetBucketSchema,
@@ -2462,6 +2464,51 @@ const lhCfgI = o({
 });
 const lhCfgO = o({ queued: lit(true), requestId: s, devices: ss.nullable() });
 const smO = o({ name: s, yaml: s });
+export const TemplateSourceSchema = e(["remote", "cache", "bundled"]);
+export type TemplateSource = z.output<typeof TemplateSourceSchema>;
+const tplId = s.regex(TEMPLATE_ID_RE, "Expected lowercase template slug");
+const tplSha256 = s.regex(SHA256_HEX_RE, "Expected 64-character lowercase hex SHA-256 digest");
+export const TemplateSummarySchema = o({
+  id: tplId,
+  name: id,
+  mode: Mode,
+  categories: arr(id),
+  tags: arr(id),
+  summary: id,
+  yamlUrl: id,
+  sha256: tplSha256,
+  device: opt,
+});
+export type TemplateSummary = z.output<typeof TemplateSummarySchema>;
+export const TemplateDetailSchema = TemplateSummarySchema.extend({
+  yaml: id,
+  source: TemplateSourceSchema,
+  offlineMode: b,
+  stale: ob,
+  cachedAt: opt,
+  warning: opt,
+});
+export type TemplateDetail = z.output<typeof TemplateDetailSchema>;
+const tplListI = o({
+  category: s.trim().max(64).optional(),
+  mode: Mode.optional(),
+  q: s.trim().max(200).optional(),
+  refresh: ob,
+});
+const tplListO = o({
+  templates: arr(TemplateSummarySchema),
+  categories: ss,
+  source: TemplateSourceSchema,
+  offlineMode: b,
+  stale: ob,
+  cachedAt: opt,
+  warning: opt,
+});
+const tplGetI = o({
+  templateId: tplId,
+  refresh: ob,
+});
+const tplGetO = TemplateDetailSchema;
 
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
@@ -2519,6 +2566,12 @@ const ro = mk({ idempotent: true, mcp: { readOnly: true } });
 const roNoStore = mk({
   idempotent: true,
   mcp: { readOnly: true },
+  http: { cacheControl: "no-store" },
+});
+const roNoStoreScoped = mk({
+  idempotent: true,
+  mcp: { readOnly: true },
+  deferScopeToHandler: true,
   http: { cacheControl: "no-store" },
 });
 const idem = mk({ idempotent: true });
@@ -2845,6 +2898,18 @@ export const CORE_ACTIONS = [
     "GET /samples/matmul-cpu|runs:read|Fetch bundled matmul-cpu starter campaign YAML.",
     o({}),
     smO,
+  ),
+  roNoStoreScoped(
+    "templates.list",
+    "GET /templates|runs:read|List curated campaign starter templates.",
+    tplListI,
+    tplListO,
+  ),
+  roNoStoreScoped(
+    "templates.get",
+    "GET /templates/:templateId|runs:read|Fetch a verified campaign starter template YAML by slug.",
+    tplGetI,
+    tplGetO,
   ),
 ] as const;
 

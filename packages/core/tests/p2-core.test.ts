@@ -1159,7 +1159,7 @@ parallelism: { worker_lanes: 2, judge_concurrency: 1 }
   });
 });
 
-describe("P2 Handoff v1, Plugin Seams (0 breaks) & CORE_ACTIONS === 76", () => {
+describe("P2 Handoff v1, Plugin Seams (0 breaks) & CORE_ACTIONS === 78", () => {
   it("validates handoff/campaign-output.v1.json and records run.handoff_recorded", () => {
     assert.equal(CAMPAIGN_HANDOFF_V1_PATH, "handoff/campaign-output.v1.json");
     const handoff = parseCampaignHandoffV1({
@@ -1221,8 +1221,8 @@ describe("P2 Handoff v1, Plugin Seams (0 breaks) & CORE_ACTIONS === 76", () => {
     assert.equal(s.runs.run_02?.handoffSummary, "Completed all 4 goals");
   });
 
-  it("keeps CORE_ACTIONS.length === 76, plugin-breaks.json === [], and validates enriched P2 action/plugin seams", async () => {
-    assert.equal(CORE_ACTIONS.length, 76);
+  it("keeps CORE_ACTIONS.length === 78, plugin-breaks.json === [], and validates enriched P2 action/plugin seams", async () => {
+    assert.equal(CORE_ACTIONS.length, 78);
 
     const breaksRaw = JSON.parse(
       readFileSync(new URL("../src/plugin/plugin-breaks.json", import.meta.url), "utf8"),

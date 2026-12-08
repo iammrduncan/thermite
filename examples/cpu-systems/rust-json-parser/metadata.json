@@ -1,0 +1,9 @@
+{
+  "id": "rust-json-parser",
+  "name": "Zero-Copy Rust JSON Parser",
+  "mode": "hill_climb",
+  "device": "cpu",
+  "categories": ["cpu-systems"],
+  "tags": ["rust", "cpu", "parser"],
+  "summary": "Maximize MB/s parse throughput while passing RFC 8259 conformance tests."
+}

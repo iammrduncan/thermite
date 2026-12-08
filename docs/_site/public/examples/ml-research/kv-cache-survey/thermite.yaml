@@ -1,0 +1,9 @@
+name: kv-cache-quant-survey
+mode: research
+objective: Compare sub-4-bit KV cache quantization schemes for long-context decoding latency and perplexity drift.
+thesis: Group-wise asymmetric 2-bit key quantization with residual FP8 sink tokens preserves >=99% recall at 128k context.
+questions:
+  - id: q_sink_tokens
+    text: How many FP8 attention sink tokens prevent perplexity collapse at 128k context?
+    kind: question
+    target_grade: thorough

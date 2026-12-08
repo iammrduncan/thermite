@@ -1,16 +1,76 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-07T15:22:26Z",
+  "generatedAt": "2026-12-08T08:57:44Z",
   "templates": [
     {
+      "id": "cuda-fp8-gemm",
+      "name": "FP8 CUDA GEMM Kernel",
+      "mode": "goal",
+      "categories": ["gpu-kernels"],
+      "tags": ["cuda", "fp8", "gemm"],
+      "summary": "Multi-goal kernel port: compile, unit tests, accuracy <= 1e-3, and >= 420 TFLOP/s target.",
+      "yamlUrl": "https://usethermite.com/examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
+      "sha256": "740dd3f404d547d295df84a60e5d126f6d6607bb1501120ef1bcff0fdaaaac7a"
+    },
+    {
+      "id": "kv-cache-survey",
+      "name": "KV Cache Quantization Survey",
+      "mode": "research",
+      "categories": ["ml-research"],
+      "tags": ["llm", "quantization", "survey"],
+      "summary": "Long-horizon literature and hypothesis run comparing sub-4-bit KV quantization schemes.",
+      "yamlUrl": "https://usethermite.com/examples/ml-research/kv-cache-survey/thermite.yaml",
+      "sha256": "042e6db312d66fac91084af83b25f04340fa70f8c954dd35188f019981bc6a23"
+    },
+    {
+      "id": "llvm-pass-goal",
+      "name": "LLVM Loop Vectorizer Pass",
+      "mode": "goal",
+      "categories": ["compilers"],
+      "tags": ["llvm", "ir", "vectorize"],
+      "summary": "Reach deterministic codegen and benchmark speedup goals across IR fixtures.",
+      "yamlUrl": "https://usethermite.com/examples/compilers/llvm-pass-goal/thermite.yaml",
+      "sha256": "124d50490d4a44f7223bebe537dc90da85739291d363e9e1bb80658cd7d4b372"
+    },
+    {
       "id": "matmul-cpu",
-      "name": "CPU Matrix Multiply",
+      "name": "Matrix Multiply (CPU)",
       "mode": "hill_climb",
-      "categories": ["CPU & Systems"],
-      "tags": ["cpu", "c", "optimization"],
-      "summary": "Zero-GPU starter hill-climb optimizing dense square matrix multiplication with deterministic correctness checks and paired wall-clock timing across visible and held-out sizes.",
+      "categories": ["cpu-systems"],
+      "tags": ["cpu", "c", "simd"],
+      "summary": "Optimize C GEMM inner loop for lower time_ms under a strict max_abs_err guard.",
       "yamlUrl": "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
-      "sha256": "0aaa4a6fb936d526c27c7ae98050f98775eb0191318b65b45f04ab2538ce490b"
+      "sha256": "4724df7ef59833802cb78608e1c281eebfb5fd9563a7e54274bcce0226373ec6"
+    },
+    {
+      "id": "rag-eval-synthesis",
+      "name": "Retrieval Reranking Study",
+      "mode": "research",
+      "categories": ["ml-research"],
+      "tags": ["retrieval", "rerank", "eval"],
+      "summary": "Structured hypothesis testing over hybrid BM25 + dense reranker recall trade-offs.",
+      "yamlUrl": "https://usethermite.com/examples/ml-research/rag-eval-synthesis/thermite.yaml",
+      "sha256": "504bf2460bd0ddcfad5f827bacf862d781f50eeb9801c312ae1fbbf77ba48035"
+    },
+    {
+      "id": "rust-json-parser",
+      "name": "Zero-Copy Rust JSON Parser",
+      "mode": "hill_climb",
+      "categories": ["cpu-systems"],
+      "tags": ["rust", "cpu", "parser"],
+      "summary": "Maximize MB/s parse throughput while passing RFC 8259 conformance tests.",
+      "yamlUrl": "https://usethermite.com/examples/cpu-systems/rust-json-parser/thermite.yaml",
+      "sha256": "41371a8fdb6bf82ff7a92cbb423005dc26ab02680ddda957fc64ff5c4b1d1372"
+    },
+    {
+      "id": "triton-flash-attn",
+      "name": "Triton FlashAttention",
+      "mode": "hill_climb",
+      "categories": ["gpu-kernels"],
+      "tags": ["triton", "cuda", "attention"],
+      "summary": "Reduce forward+backward kernel latency with numerical equivalence guard.",
+      "yamlUrl": "https://usethermite.com/examples/gpu-kernels/triton-flash-attn/thermite.yaml",
+      "sha256": "92a88eaf476cba4742286e859625f1c46883344d25058349ed76ced3f2a00a25"
     }
   ]
 }

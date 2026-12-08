@@ -1,4 +1,10 @@
-import { CORE_ACTIONS, type CoreActionName, type OutputOf } from "@thermite/core/api";
+import {
+  CORE_ACTIONS,
+  type CoreActionName,
+  type OutputOf,
+  type TemplateSource,
+  type TemplateSummary,
+} from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import {
   type GitCredentialSummary,
@@ -7,7 +13,7 @@ import {
 } from "@thermite/core/git";
 import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
 import type { IdeaState } from "@thermite/core/machine";
-import { mergeSystemRegistriesSettings } from "@thermite/core/registries";
+import { mergeSystemRegistriesSettings, TEMPLATE_ID_RE } from "@thermite/core/registries";
 import {
   buildLogHistogramBuckets,
   type FacetBucket,
@@ -408,6 +414,208 @@ function listTreeEntries(state: MockControlState, collectionId: string, prefixRa
     }));
 
   return [...folderEntries, ...files];
+}
+
+interface MockTemplateRecord extends TemplateSummary {
+  readonly yaml: string;
+}
+
+const MOCK_CURATED_TEMPLATES: readonly MockTemplateRecord[] = [
+  {
+    id: "cuda-fp8-gemm",
+    name: "FP8 CUDA GEMM Kernel",
+    mode: "goal",
+    categories: ["gpu-kernels"],
+    tags: ["cuda", "fp8", "gemm"],
+    summary:
+      "Multi-goal kernel port: compile, unit tests, accuracy <= 1e-3, and >= 420 TFLOP/s target.",
+    yamlUrl: "https://usethermite.com/examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
+    sha256: "740dd3f404d547d295df84a60e5d126f6d6607bb1501120ef1bcff0fdaaaac7a",
+    device: "cuda",
+    yaml: `name: cuda-fp8-gemm
+mode: goal
+device: cuda
+editable_paths:
+  - kernels/**
+  - include/**
+build: cmake --build build -j
+check: ctest --test-dir build --output-on-failure
+goals:
+  - id: g_compile
+    run: cmake --build build --target fp8_gemm
+  - id: g_accuracy
+    run: ./build/tests/test_accuracy --json
+    metric: max_rel_err
+    op: "<="
+    value: 0.001
+  - id: g_throughput
+    run: ./build/bench/bench_fp8 --json
+    metric: tflops
+    op: ">="
+    value: 420
+`,
+  },
+  {
+    id: "kv-cache-survey",
+    name: "KV Cache Quantization Survey",
+    mode: "research",
+    categories: ["ml-research"],
+    tags: ["llm", "quantization", "survey"],
+    summary:
+      "Long-horizon literature and hypothesis run comparing sub-4-bit KV quantization schemes.",
+    yamlUrl: "https://usethermite.com/examples/ml-research/kv-cache-survey/thermite.yaml",
+    sha256: "042e6db312d66fac91084af83b25f04340fa70f8c954dd35188f019981bc6a23",
+    yaml: `name: kv-cache-quant-survey
+mode: research
+objective: Compare sub-4-bit KV cache quantization schemes for long-context decoding latency and perplexity drift.
+thesis: Group-wise asymmetric 2-bit key quantization with residual FP8 sink tokens preserves >=99% recall at 128k context.
+questions:
+  - id: q_sink_tokens
+    text: How many FP8 attention sink tokens prevent perplexity collapse at 128k context?
+    kind: question
+    target_grade: thorough
+`,
+  },
+  {
+    id: "llvm-pass-goal",
+    name: "LLVM Loop Vectorizer Pass",
+    mode: "goal",
+    categories: ["compilers"],
+    tags: ["llvm", "ir", "vectorize"],
+    summary: "Reach deterministic codegen and benchmark speedup goals across IR fixtures.",
+    yamlUrl: "https://usethermite.com/examples/compilers/llvm-pass-goal/thermite.yaml",
+    sha256: "124d50490d4a44f7223bebe537dc90da85739291d363e9e1bb80658cd7d4b372",
+    device: "cpu",
+    yaml: `name: llvm-loop-vectorizer
+mode: goal
+device: cpu
+editable_paths:
+  - lib/Transforms/Vectorize/**
+build: ninja -C build opt
+goals:
+  - id: g_lit
+    run: llvm-lit build/test/Transforms/LoopVectorize
+  - id: g_speedup
+    run: ./scripts/bench_ir.py --json
+    metric: geomean_speedup
+    op: ">="
+    value: 1.15
+`,
+  },
+  {
+    id: "matmul-cpu",
+    name: "Matrix Multiply (CPU)",
+    mode: "hill_climb",
+    categories: ["cpu-systems"],
+    tags: ["cpu", "c", "simd"],
+    summary: "Optimize C GEMM inner loop for lower time_ms under a strict max_abs_err guard.",
+    yamlUrl: "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
+    sha256: "4724df7ef59833802cb78608e1c281eebfb5fd9563a7e54274bcce0226373ec6",
+    device: "cpu",
+    yaml: `name: matmul-cpu
+mode: hill_climb
+device: cpu
+editable_paths:
+  - src/matmul.c
+build: cc -O3 -march=native src/matmul.c -o build/matmul
+check: ./build/matmul --verify
+run: ./build/matmul --bench
+score:
+  metric: time_ms
+  direction: min
+  min_effect: 0.02
+guards:
+  - metric: max_abs_err
+    op: "<="
+    value: 1e-5
+`,
+  },
+  {
+    id: "rag-eval-synthesis",
+    name: "Retrieval Reranking Study",
+    mode: "research",
+    categories: ["ml-research"],
+    tags: ["retrieval", "rerank", "eval"],
+    summary: "Structured hypothesis testing over hybrid BM25 + dense reranker recall trade-offs.",
+    yamlUrl: "https://usethermite.com/examples/ml-research/rag-eval-synthesis/thermite.yaml",
+    sha256: "504bf2460bd0ddcfad5f827bacf862d781f50eeb9801c312ae1fbbf77ba48035",
+    yaml: `name: retrieval-reranking-study
+mode: research
+objective: Evaluate hybrid BM25 + dense reranker recall vs tail latency under strict p95 budgets.
+thesis: Reciprocal rank fusion with a 22M cross-encoder top-20 rerank beats pure dense retrieval by >=4% nDCG@10.
+questions:
+  - id: q_rrf_k
+    text: How sensitive is hybrid recall to the RRF k parameter on technical documentation corpora?
+    kind: hypothesis
+    target_grade: thorough
+`,
+  },
+  {
+    id: "rust-json-parser",
+    name: "Zero-Copy Rust JSON Parser",
+    mode: "hill_climb",
+    categories: ["cpu-systems"],
+    tags: ["rust", "cpu", "parser"],
+    summary: "Maximize MB/s parse throughput while passing RFC 8259 conformance tests.",
+    yamlUrl: "https://usethermite.com/examples/cpu-systems/rust-json-parser/thermite.yaml",
+    sha256: "41371a8fdb6bf82ff7a92cbb423005dc26ab02680ddda957fc64ff5c4b1d1372",
+    device: "cpu",
+    yaml: `name: rust-json-parser
+mode: hill_climb
+device: cpu
+editable_paths:
+  - src/parser.rs
+build: cargo build --release
+check: cargo test --release
+run: ./target/release/bench_json --json
+score:
+  metric: throughput_mbs
+  direction: max
+`,
+  },
+  {
+    id: "triton-flash-attn",
+    name: "Triton FlashAttention",
+    mode: "hill_climb",
+    categories: ["gpu-kernels"],
+    tags: ["triton", "cuda", "attention"],
+    summary: "Reduce forward+backward kernel latency with numerical equivalence guard.",
+    yamlUrl: "https://usethermite.com/examples/gpu-kernels/triton-flash-attn/thermite.yaml",
+    sha256: "92a88eaf476cba4742286e859625f1c46883344d25058349ed76ced3f2a00a25",
+    device: "cuda",
+    yaml: `name: triton-flash-attn
+mode: hill_climb
+device: cuda
+editable_paths:
+  - kernels/flash_attn.py
+check: pytest tests/test_flash_attn.py -q
+run: python bench/bench_flash.py --json
+score:
+  metric: latency_ms
+  direction: min
+`,
+  },
+];
+
+const MOCK_TEMPLATE_CATEGORIES: readonly string[] = [
+  ...new Set(MOCK_CURATED_TEMPLATES.flatMap((t) => t.categories)),
+].sort();
+
+function toTemplateSummary(record: MockTemplateRecord): TemplateSummary {
+  const { yaml: _yaml, ...summary } = record;
+  return summary;
+}
+
+function resolveMockTemplateSource(state: MockControlState): {
+  source: TemplateSource;
+  offlineMode: boolean;
+} {
+  const offlineMode = state.settings.registries.offlineMode;
+  const enabled = state.settings.registries.templates.enabled;
+  return {
+    source: offlineMode || !enabled ? "bundled" : "remote",
+    offlineMode,
+  };
 }
 
 function handleCoreAction(
@@ -1550,6 +1758,70 @@ function handleCoreAction(
 
     case "samples.matmul_cpu":
       return { body: { name: "matmul-cpu", yaml: MOCK_MATMUL_YAML } };
+
+    case "templates.list": {
+      const cat = str(input.category).trim().toLowerCase();
+      const mode = str(input.mode).trim();
+      const q = str(input.q).trim().toLowerCase();
+      const { source, offlineMode } = resolveMockTemplateSource(state);
+      const templates = MOCK_CURATED_TEMPLATES.filter((t) => {
+        if (cat && !t.categories.includes(cat)) return false;
+        if (mode && t.mode !== mode) return false;
+        if (q) {
+          const hay = [t.id, t.name, t.summary, t.mode, t.device ?? "", ...t.categories, ...t.tags]
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }).map(toTemplateSummary);
+      return {
+        body: {
+          templates,
+          categories: [...MOCK_TEMPLATE_CATEGORIES],
+          source,
+          offlineMode,
+          ...(source === "remote" ? { cachedAt: nowIso } : {}),
+        },
+      };
+    }
+
+    case "templates.get": {
+      const templateId = str(input.templateId).trim();
+      if (!TEMPLATE_ID_RE.test(templateId)) {
+        return {
+          status: 400,
+          body: {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: `Invalid template slug "${templateId}".`,
+            },
+          },
+        };
+      }
+      const found = MOCK_CURATED_TEMPLATES.find((t) => t.id === templateId);
+      if (!found) {
+        return {
+          status: 404,
+          body: {
+            error: {
+              code: "NOT_FOUND",
+              message: `Template "${templateId}" not found.`,
+            },
+          },
+        };
+      }
+      const { source, offlineMode } = resolveMockTemplateSource(state);
+      return {
+        body: {
+          ...toTemplateSummary(found),
+          yaml: found.yaml,
+          source,
+          offlineMode,
+          ...(source === "remote" ? { cachedAt: nowIso } : {}),
+        },
+      };
+    }
 
     default:
       return {

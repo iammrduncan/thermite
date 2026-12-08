@@ -1,0 +1,9 @@
+name: retrieval-reranking-study
+mode: research
+objective: Evaluate hybrid BM25 + dense reranker recall vs tail latency under strict p95 budgets.
+thesis: Reciprocal rank fusion with a 22M cross-encoder top-20 rerank beats pure dense retrieval by >=4% nDCG@10.
+questions:
+  - id: q_rrf_k
+    text: How sensitive is hybrid recall to the RRF k parameter on technical documentation corpora?
+    kind: hypothesis
+    target_grade: thorough

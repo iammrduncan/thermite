@@ -516,6 +516,12 @@ export type CampaignListItem = Readonly<{
   yaml: S;
   createdAt: S;
 }>;
+export type TemplateSource = OutputOf<"templates.list">["source"];
+export type TemplateSummary = OutputOf<"templates.list">["templates"][number];
+export type TemplateDetail = OutputOf<"templates.get">;
+export type ListTemplatesInput = InputOf<"templates.list">;
+export type ListTemplatesResult = OutputOf<"templates.list">;
+export type GetTemplateInput = InputOf<"templates.get">;
 export type EventListItem = Readonly<{
   seq: number;
   at: number;
@@ -706,6 +712,19 @@ export const pushRunToRemote = (
     ...(input.gitCredentialId?.trim() ? { gitCredentialId: input.gitCredentialId.trim() } : {}),
   });
 export const getMatmulSample = () => createAppClient().call("samples.matmul_cpu", {});
+export const listTemplates = (
+  input: ListTemplatesInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<ListTemplatesResult> => client.call("templates.list", input);
+export const getTemplate = (
+  templateId: S,
+  opts?: Readonly<{ refresh?: B }>,
+  client: ThermiteClient = createAppClient(),
+): Promise<TemplateDetail> =>
+  client.call("templates.get", {
+    templateId,
+    ...(opts?.refresh !== undefined ? { refresh: opts.refresh } : {}),
+  });
 export const getLocalHost = (): Promise<LocalHostStatus> =>
   createAppClient().call("machines.local_host_get", {});
 export const configureLocalHost = (

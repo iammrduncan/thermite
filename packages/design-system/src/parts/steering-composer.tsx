@@ -200,7 +200,7 @@ export function SteeringComposer({
                     aria-label={ariaLabel}
                     aria-invalid={error ? true : undefined}
                     data-testid="composer-textarea"
-                    className="max-h-[104px] min-h-0 overflow-y-auto px-0 py-0.5 text-base leading-[1.45] placeholder:text-quiet md:max-h-[168px] md:text-sm"
+                    className="max-h-[104px] min-h-0 overflow-y-auto px-0 py-0.5 text-base leading-[1.45] placeholder:text-quiet sm:text-sm md:max-h-[168px]"
                   />
                 </div>
 
@@ -217,7 +217,7 @@ export function SteeringComposer({
                         value={currentLane}
                         onChange={(event) => onLaneChange(event.target.value)}
                         disabled={locked}
-                        className="w-auto [&_select]:h-6.5 [&_select]:rounded-sm [&_select]:border-edge [&_select]:bg-background [&_select]:pr-7 [&_select]:pl-2 [&_select]:font-mono [&_select]:text-[11.5px] [&_select]:font-medium [&_select]:text-foreground dark:[&_select]:bg-background"
+                        className="w-auto [&_select]:h-8 [&_select]:rounded-sm [&_select]:border-edge [&_select]:bg-background [&_select]:pr-7 [&_select]:pl-2 [&_select]:font-mono [&_select]:text-base [&_select]:font-medium [&_select]:text-foreground sm:[&_select]:h-6.5 sm:[&_select]:text-xs dark:[&_select]:bg-background"
                       >
                         {laneOptions.map((lane) => (
                           <NativeSelectOption key={lane.id} value={lane.id}>

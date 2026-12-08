@@ -1,0 +1,9 @@
+{
+  "id": "kv-cache-survey",
+  "name": "KV Cache Quantization Survey",
+  "mode": "research",
+  "device": "auto",
+  "categories": ["ml-research"],
+  "tags": ["llm", "quantization", "survey"],
+  "summary": "Long-horizon literature and hypothesis run comparing sub-4-bit KV quantization schemes."
+}

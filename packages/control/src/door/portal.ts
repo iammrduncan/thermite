@@ -62,7 +62,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns events logs llm_requests runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
+  "auth system campaigns events logs llm_requests runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples templates".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -597,6 +597,7 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "plugins.install": { source: "demo/git-sync" },
   "plugins.set_enabled": { name: "p2p-webrtc", enabled: false },
   "terminal.input": { runId: "run_demo", laneId: "lane-1", data: "status\n" },
+  "templates.get": { templateId: "matmul-cpu" },
 };
 const HINTS: Readonly<Record<S, S>> = {
   campaignId: "cmp_demo",
@@ -614,6 +615,7 @@ const HINTS: Readonly<Record<S, S>> = {
   requestId: "req_demo",
   credentialId: "gcr_demo",
   pluginName: "git-sync",
+  templateId: "matmul-cpu",
   name: "p2p-webrtc",
   reason: "portal check",
   note: "approved",

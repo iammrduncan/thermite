@@ -17,6 +17,11 @@ import {
 } from "@thermite/core/machine";
 import type { PluginHost, PluginManifest, PluginSql } from "@thermite/core/plugin";
 import {
+  resolveSystemRegistriesSettings,
+  type SystemRegistriesSettings,
+  type SystemRegistryKey,
+} from "@thermite/core/registries";
+import {
   type LogEntry,
   type LogLevel,
   type LogSource,
@@ -61,6 +66,7 @@ import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
+import { createSystemRegistryClient, type SystemRegistryClient } from "./registries.ts";
 import { createSecretsStore, type SecretsStore } from "./secrets.ts";
 import {
   createLlmExchangeStore,
@@ -95,6 +101,12 @@ type O5 = {
   gitPreflightCache?: GitPreflightCache;
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
+  registryClient?: SystemRegistryClient;
+  registryFetch?: typeof fetch;
+  resolveRegistryHost?: ResolveProviderHost;
+  allowLoopbackRegistryForTests?: boolean;
+  registryRepoRoot?: S;
+  bundledRegistryPaths?: Readonly<Partial<Record<SystemRegistryKey, S | null>>>;
   logIngestWriter?: LogIngestWriter;
   llmExchangeStore?: LlmExchangeStore;
   telemetryStore?: TelemetryQueryStore;
@@ -130,6 +142,7 @@ type S3 = {
   providerStore?: ProviderStore;
   providerModelCache: ProviderModelCache;
   gitCredentialStore?: GitCredentialStore;
+  registryClient: SystemRegistryClient;
   logIngestWriter: LogIngestWriter;
   llmExchangeStore: LlmExchangeStore;
   telemetryStore: TelemetryQueryStore;
@@ -920,6 +933,35 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const wsHost =
     host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : urlHost;
   const wsFallbackUrl = opts.wsFallbackUrl?.trim() || `ws://${wsHost}:${port}${wsPath}`;
+  const loadRegistriesSettings = async (): Promise<SystemRegistriesSettings> => {
+    const [row] = await sql<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = 'registries'
+    `;
+    let raw: unknown;
+    if (row !== undefined) {
+      if (typeof row.value === "string") {
+        try {
+          raw = JSON.parse(row.value) as unknown;
+        } catch {
+          raw = undefined;
+        }
+      } else {
+        raw = row.value;
+      }
+    }
+    return resolveSystemRegistriesSettings(raw);
+  };
+  const registryClient =
+    opts.registryClient ??
+    createSystemRegistryClient({
+      getSettings: loadRegistriesSettings,
+      now,
+      ...(opts.registryFetch ? { fetch: opts.registryFetch } : {}),
+      ...(opts.resolveRegistryHost ? { resolveHost: opts.resolveRegistryHost } : {}),
+      allowLoopback: opts.allowLoopbackRegistryForTests === true,
+      ...(opts.registryRepoRoot ? { repoRoot: opts.registryRepoRoot } : {}),
+      ...(opts.bundledRegistryPaths ? { bundledPaths: opts.bundledRegistryPaths } : {}),
+    });
   const d1 = { record, sql, bus: doorBus, kb, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({
     ...d1,
@@ -935,6 +977,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     gitPreflightCache: opts.gitPreflightCache,
     allowLoopbackGit: opts.allowLoopbackGit,
     resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
+    registryClient,
+    allowLoopbackRegistryForTests: opts.allowLoopbackRegistryForTests === true,
     telemetryStore,
     getObservabilitySettings,
     onObservabilitySettingsUpdated,
@@ -995,6 +1039,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     providerStore,
     providerModelCache,
     gitCredentialStore,
+    registryClient,
     logIngestWriter,
     llmExchangeStore,
     telemetryStore,

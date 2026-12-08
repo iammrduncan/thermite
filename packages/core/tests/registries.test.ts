@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import {
   actionToJsonSchema,
   CORE_ACTIONS,
+  cliCommandPath,
+  compileMcpTools,
   countActiveSystemRegistries,
+  createDoorExecutor,
+  createGrantFromProfile,
   DEFAULT_PLUGIN_BREAKS,
   DEFAULT_REGISTRY_CACHE_TTL_MS,
   DEFAULT_SYSTEM_REGISTRIES,
@@ -14,6 +18,7 @@ import {
   isSystemRegistryActive,
   isThermiteError,
   isValidRegistryUrl,
+  mcpToolName,
   mergeSystemRegistriesSettings,
   PLUGIN_CATEGORIES,
   PluginManifestSchema,
@@ -29,7 +34,11 @@ import {
   SYSTEM_REGISTRY_KEYS,
   SystemRegistriesSettingsPatchSchema,
   SystemRegistriesSettingsSchema,
+  TEMPLATE_ID_RE,
+  TemplateDetailSchema,
   TemplateRegistryEntryV1Schema,
+  TemplateSourceSchema,
+  TemplateSummarySchema,
   TemplatesRegistryV1Schema,
 } from "../src/index.ts";
 import * as registriesSubpath from "../src/registries.ts";
@@ -526,8 +535,8 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
 });
 
 describe("settings.update patch.registries validation & CORE_ACTIONS count", () => {
-  it("keeps CORE_ACTIONS.length === 76 and validates patch.registries on settings.update", () => {
-    assert.equal(CORE_ACTIONS.length, 76);
+  it("keeps CORE_ACTIONS.length === 78 and validates patch.registries on settings.update", () => {
+    assert.equal(CORE_ACTIONS.length, 78);
 
     const updateAction = getCoreAction("settings.update");
     assert.equal(updateAction.http.method, "PATCH");
@@ -573,5 +582,145 @@ describe("settings.update patch.registries validation & CORE_ACTIONS count", () 
       }
     )?.patch?.properties;
     assert.ok(patchProps && "registries" in patchProps);
+  });
+
+  it("registers templates.list and templates.get (CORE_ACTIONS 78) with strict schemas, PolicyGrant scoping, and MCP/CLI parity", async () => {
+    const listDef = getCoreAction("templates.list");
+    assert.equal(listDef.http.method, "GET");
+    assert.equal(listDef.http.path, "/v1/templates");
+    assert.equal(listDef.http.cacheControl, "no-store");
+    assert.equal(listDef.capability, "runs:read");
+    assert.equal(listDef.idempotent, true);
+    assert.equal(listDef.mcp?.readOnly, true);
+    assert.equal(listDef.deferScopeToHandler, true);
+    assert.equal(mcpToolName(listDef), "templates_list");
+    assert.equal(cliCommandPath(listDef), "thermite templates list");
+
+    const getDef = getCoreAction("templates.get");
+    assert.equal(getDef.http.method, "GET");
+    assert.equal(getDef.http.path, "/v1/templates/:templateId");
+    assert.equal(getDef.http.cacheControl, "no-store");
+    assert.equal(getDef.capability, "runs:read");
+    assert.equal(getDef.idempotent, true);
+    assert.equal(getDef.mcp?.readOnly, true);
+    assert.equal(getDef.deferScopeToHandler, true);
+    assert.equal(mcpToolName(getDef), "templates_get");
+    assert.equal(cliCommandPath(getDef), "thermite templates get");
+
+    assert.equal(TEMPLATE_ID_RE.test("matmul-cpu"), true);
+    assert.equal(TEMPLATE_ID_RE.test("cuda-fp8-gemm"), true);
+    assert.equal(TEMPLATE_ID_RE.test("../escape"), false);
+    assert.equal(TEMPLATE_ID_RE.test("gpu/cuda"), false);
+    assert.equal(TEMPLATE_ID_RE.test("Upper"), false);
+
+    assert.equal(TemplateSourceSchema.parse("remote"), "remote");
+    assert.equal(TemplateSourceSchema.parse("cache"), "cache");
+    assert.equal(TemplateSourceSchema.parse("bundled"), "bundled");
+    assert.equal(TemplateSourceSchema.safeParse("unknown").success, false);
+
+    assert.equal(
+      listDef.input.safeParse({ category: "gpu-kernels", mode: "goal", q: "fp8", refresh: true })
+        .success,
+      true,
+    );
+    assert.equal(listDef.input.safeParse({}).success, true);
+    assert.equal(listDef.input.safeParse({ mode: "invalid_mode" }).success, false);
+
+    assert.equal(getDef.input.safeParse({ templateId: "cuda-fp8-gemm" }).success, true);
+    assert.equal(getDef.input.safeParse({ templateId: "../etc/passwd" }).success, false);
+    assert.equal(
+      getDef.input.safeParse({ templateId: "gpu-kernels/cuda-fp8-gemm" }).success,
+      false,
+    );
+
+    const summarySample = TemplateSummarySchema.parse({
+      id: "cuda-fp8-gemm",
+      name: "FP8 CUDA GEMM Kernel",
+      mode: "goal",
+      categories: ["gpu-kernels"],
+      tags: ["cuda", "fp8", "gemm"],
+      summary: "Multi-goal CUDA kernel port.",
+      yamlUrl: "https://usethermite.com/examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
+      sha256: VALID_SHA256,
+      device: "cuda",
+    });
+    const detailSample = TemplateDetailSchema.parse({
+      ...summarySample,
+      yaml: "name: cuda-fp8-gemm\nmode: goal\n",
+      source: "remote",
+      offlineMode: false,
+      stale: false,
+      cachedAt: "2026-12-08T00:00:00Z",
+    });
+    assert.equal(detailSample.id, "cuda-fp8-gemm");
+
+    const door = createDoorExecutor({
+      handlers: {
+        "templates.list": () => ({
+          templates: [summarySample],
+          categories: ["gpu-kernels"],
+          source: "bundled",
+          offlineMode: true,
+        }),
+        "templates.get": () => detailSample,
+      },
+    });
+    const nowMs = Date.parse("2026-12-08T09:00:00Z");
+    const runScopedViewer = createGrantFromProfile({
+      id: "g-scoped-viewer",
+      label: "Scoped Viewer",
+      profile: "viewer",
+      grantedBy: "owner-1",
+      scope: { runIds: ["run-1"] },
+    });
+    const colOnlyViewer = createGrantFromProfile({
+      id: "g-col-viewer",
+      label: "KB Only",
+      profile: "viewer",
+      grantedBy: "owner-1",
+      scope: { collectionIds: ["col-1"] },
+    });
+
+    const listed = await door.execute(
+      "templates.list",
+      {},
+      { grant: runScopedViewer, principalId: "viewer-1", nowMs },
+    );
+    assert.equal(listed.templates.length, 1);
+    assert.equal(listed.offlineMode, true);
+
+    const got = await door.execute(
+      "templates.get",
+      { templateId: "cuda-fp8-gemm" },
+      { grant: runScopedViewer, principalId: "viewer-1", nowMs },
+    );
+    assert.equal(got.id, "cuda-fp8-gemm");
+
+    await assert.rejects(
+      () =>
+        door.execute(
+          "templates.list",
+          {},
+          { grant: colOnlyViewer, principalId: "viewer-2", nowMs },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "templates.get",
+          { templateId: "cuda-fp8-gemm" },
+          { grant: runScopedViewer, principalId: "worker-1", callerKind: "run_worker", nowMs },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    const viewerTools = compileMcpTools(CORE_ACTIONS, runScopedViewer, nowMs).map((t) => t.name);
+    assert.equal(viewerTools.includes("templates_list"), true);
+    assert.equal(viewerTools.includes("templates_get"), true);
+    assert.deepEqual(
+      compileMcpTools(CORE_ACTIONS, runScopedViewer, nowMs, { callerKind: "run_worker" }),
+      [],
+    );
   });
 });

@@ -1,0 +1,9 @@
+{
+  "id": "cuda-fp8-gemm",
+  "name": "FP8 CUDA GEMM Kernel",
+  "mode": "goal",
+  "device": "cuda",
+  "categories": ["gpu-kernels"],
+  "tags": ["cuda", "fp8", "gemm"],
+  "summary": "Multi-goal kernel port: compile, unit tests, accuracy <= 1e-3, and >= 420 TFLOP/s target."
+}

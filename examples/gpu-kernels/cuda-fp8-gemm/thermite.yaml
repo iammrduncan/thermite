@@ -1,0 +1,21 @@
+name: cuda-fp8-gemm
+mode: goal
+device: cuda
+editable_paths:
+  - kernels/**
+  - include/**
+build: cmake --build build -j
+check: ctest --test-dir build --output-on-failure
+goals:
+  - id: g_compile
+    run: cmake --build build --target fp8_gemm
+  - id: g_accuracy
+    run: ./build/tests/test_accuracy --json
+    metric: max_rel_err
+    op: "<="
+    value: 0.001
+  - id: g_throughput
+    run: ./build/bench/bench_fp8 --json
+    metric: tflops
+    op: ">="
+    value: 420

@@ -1,0 +1,9 @@
+{
+  "id": "llvm-pass-goal",
+  "name": "LLVM Loop Vectorizer Pass",
+  "mode": "goal",
+  "device": "cpu",
+  "categories": ["compilers"],
+  "tags": ["llvm", "ir", "vectorize"],
+  "summary": "Reach deterministic codegen and benchmark speedup goals across IR fixtures."
+}

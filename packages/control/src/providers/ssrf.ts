@@ -1,6 +1,15 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 import { ThermiteError } from "@thermite/core/errors";
+import {
+  isBlockedHostName,
+  isIpLiteral,
+  isLoopbackHost,
+  isPublicIp,
+  isValidSafeHttpsUrl,
+  MAX_SAFE_URL_LENGTH,
+  normalizeHostname,
+} from "@thermite/core/net";
 
 type S = string;
 type R<T> = Readonly<T>;
@@ -11,7 +20,37 @@ export type SafeProviderFetchOptions = R<{
   fetch?: typeof fetch;
   resolveHost?: ResolveProviderHost;
 }>;
+export const DEFAULT_PUBLIC_FETCH_TIMEOUT_MS = 10_000;
+export const DEFAULT_PUBLIC_FETCH_MAX_REDIRECTS = 3;
+export const DEFAULT_PUBLIC_FETCH_MAX_BYTES = 2 * 1024 * 1024;
+export type SafePublicHttpsUrlOptions = R<{
+  allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
+}>;
+export type SafePublicFetchOptions = R<{
+  method?: "GET" | "HEAD";
+  headers?: R<Record<S, S>>;
+  fetch?: typeof fetch;
+  resolveHost?: ResolveProviderHost;
+  allowLoopback?: boolean;
+  maxRedirects?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}>;
+export type SafePublicFetchResult = R<{
+  response: Response;
+  finalUrl: S;
+  redirects: number;
+}>;
 const LOOP4 = /^127(?:\.\d{1,3}){3}$/;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS = [
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+] as const;
+const WHITESPACE_RE = /\s/;
 const META_HOSTS = new Set(
   "0.0.0.0 :: fd00:ec2::254 metadata.google.internal metadata.goog metadata instance-data instance-data.ec2.internal".split(
     " ",
@@ -131,4 +170,272 @@ export function createSafeProviderFetch(opts?: SafeProviderFetchOptions): typeof
     if (!dnsCheck.ok) throw new ThermiteError("INTERNAL", dnsCheck.error);
     return assertNoRedirectResponse(await baseFetch(safeUrl, { ...init, redirect: "manual" }));
   };
+}
+
+function hasAsciiControlChars(value: S): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function extractRawAuthority(rawUrl: S): S {
+  const sepIdx = rawUrl.indexOf("://");
+  if (sepIdx === -1) return "";
+  const rest = rawUrl.slice(sepIdx + 3);
+  const endIdx = rest.search(/[/?#]/);
+  return endIdx === -1 ? rest : rest.slice(0, endIdx);
+}
+
+/**
+ * Strict public-IP SSRF validation for outbound HTTPS URLs (registries, templates, plugin tarballs).
+ * Enforces `@thermite/core/net` `isValidSafeHttpsUrl` + `isPublicIp` on both literal hosts and
+ * every DNS-resolved address (blocking private RFC 1918, RFC 6598 CGNAT, loopback, link-local/IMDS,
+ * IPv6 ULA, documentation, benchmark, multicast, and reserved ranges).
+ *
+ * `allowLoopback: true` is strictly for isolated loopback test servers and permits only loopback
+ * hosts (still rejecting metadata/private/reserved IPs).
+ */
+export async function assertSafePublicHttpsUrl(
+  rawUrl: S,
+  opts?: SafePublicHttpsUrlOptions,
+): Promise<S> {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_SAFE_URL_LENGTH ||
+    WHITESPACE_RE.test(trimmed) ||
+    hasAsciiControlChars(trimmed)
+  ) {
+    throw bad(`Invalid URL "${trimmed}".`);
+  }
+  const rawAuth = extractRawAuthority(trimmed);
+  if (!rawAuth || rawAuth.includes("@") || rawAuth.includes("\\")) {
+    throw bad(`Invalid or disallowed URL authority "${trimmed}".`);
+  }
+  const parsed = URL.parse(trimmed);
+  if (!parsed) throw bad(`Invalid URL "${trimmed}".`);
+  if (parsed.username || parsed.password) {
+    throw bad("URL must not include embedded credentials.");
+  }
+
+  const host = normalizeHostname(parsed.hostname);
+  if (!host) throw bad("URL hostname is empty.");
+
+  const allowLoopback = opts?.allowLoopback === true;
+  const resolveHost = opts?.resolveHost ?? defaultResolveProviderHost;
+  const hostIsLoopback = isLoopbackHost(host);
+
+  if (hostIsLoopback) {
+    if (!allowLoopback) {
+      throw bad(`Blocked loopback host "${host}".`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw bad(`Disallowed URL scheme "${parsed.protocol}".`);
+    }
+    if (!isIpLiteral(host)) {
+      let addrs: readonly S[];
+      try {
+        addrs = await resolveHost(host);
+      } catch (err) {
+        throw new ThermiteError(
+          "INTERNAL",
+          err instanceof Error ? err.message : "DNS lookup failed.",
+        );
+      }
+      if (!addrs.length) {
+        throw new ThermiteError("INTERNAL", `DNS lookup returned no addresses for "${host}".`);
+      }
+      for (const ip of addrs) {
+        if (!isLoopbackHost(ip) && !isPublicIp(ip)) {
+          throw bad(`Blocked metadata/reserved or non-public IP "${ip}" for host "${host}".`);
+        }
+      }
+    }
+    return parsed.toString();
+  }
+
+  if (isIpLiteral(host)) {
+    if (!isPublicIp(host)) {
+      throw bad(`Blocked metadata/reserved or non-public IP "${host}".`);
+    }
+  } else if (isBlockedHostName(host)) {
+    throw bad(`Blocked metadata/reserved or internal host "${host}".`);
+  }
+
+  if (!isValidSafeHttpsUrl(trimmed)) {
+    throw bad(`Invalid or disallowed HTTPS URL "${trimmed}".`);
+  }
+
+  if (!isIpLiteral(host)) {
+    let addrs: readonly S[];
+    try {
+      addrs = await resolveHost(host);
+    } catch (err) {
+      throw new ThermiteError(
+        "INTERNAL",
+        err instanceof Error ? err.message : "DNS lookup failed.",
+      );
+    }
+    if (!addrs.length) {
+      throw new ThermiteError("INTERNAL", `DNS lookup returned no addresses for "${host}".`);
+    }
+    for (const ip of addrs) {
+      if (isLoopbackHost(ip)) {
+        throw bad(`Blocked loopback IP "${ip}" for host "${host}".`);
+      }
+      if (!isPublicIp(ip)) {
+        throw bad(`Blocked metadata/reserved or non-public IP "${ip}" for host "${host}".`);
+      }
+    }
+  }
+
+  return parsed.toString();
+}
+
+function buildPublicFetchSignal(timeoutMs: number, callerSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+}
+
+/**
+ * Performs an SSRF-hardened outbound public HTTPS fetch with a bounded manual redirect loop
+ * (`<= 3` hops for 301/302/303/307/308), re-running strict public-IP + DNS SSRF validation on
+ * every redirect hop and stripping sensitive headers (`Authorization`, `Proxy-Authorization`,
+ * `Cookie`, `X-Api-Key`) on redirect.
+ */
+export async function fetchSafePublicHttps(
+  rawUrl: S,
+  opts?: SafePublicFetchOptions,
+): Promise<SafePublicFetchResult> {
+  const baseFetch = opts?.fetch ?? globalThis.fetch;
+  const method = opts?.method ?? "GET";
+  const allowLoopback = opts?.allowLoopback === true;
+  const resolveHost = opts?.resolveHost ?? defaultResolveProviderHost;
+  const rawMaxRedirects = opts?.maxRedirects ?? DEFAULT_PUBLIC_FETCH_MAX_REDIRECTS;
+  const maxRedirects =
+    typeof rawMaxRedirects === "number" && Number.isFinite(rawMaxRedirects)
+      ? Math.min(Math.max(0, Math.trunc(rawMaxRedirects)), DEFAULT_PUBLIC_FETCH_MAX_REDIRECTS)
+      : DEFAULT_PUBLIC_FETCH_MAX_REDIRECTS;
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_PUBLIC_FETCH_TIMEOUT_MS;
+  const signal = buildPublicFetchSignal(timeoutMs, opts?.signal);
+
+  const reqHeaders = new Headers(opts?.headers);
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; ; hop += 1) {
+    let safeUrl: S;
+    try {
+      safeUrl = await assertSafePublicHttpsUrl(currentUrl, { allowLoopback, resolveHost });
+    } catch (err) {
+      if (hop > 0) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw bad(`Blocked redirect target "${currentUrl}": ${reason}`);
+      }
+      throw err;
+    }
+
+    const res = await baseFetch(safeUrl, {
+      method,
+      headers: Object.fromEntries(reqHeaders.entries()),
+      redirect: "manual",
+      signal,
+    });
+
+    if (res.type === "opaqueredirect") {
+      await res.body?.cancel().catch(() => undefined);
+      throw bad("Blocked redirect response (opaque).");
+    }
+
+    if (res.status === 304) {
+      return { response: res, finalUrl: safeUrl, redirects: hop };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => undefined);
+      if (!REDIRECT_STATUSES.has(res.status)) {
+        throw bad(`Blocked redirect response (${res.status}).`);
+      }
+      if (hop >= maxRedirects) {
+        throw bad(`Blocked redirect: exceeded maximum of ${maxRedirects} redirects.`);
+      }
+      const location = res.headers.get("location")?.trim();
+      if (!location) {
+        throw bad(`Blocked redirect response (${res.status}) without Location header.`);
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, safeUrl);
+      } catch {
+        throw bad(`Blocked redirect with invalid Location header "${location}".`);
+      }
+      for (const h of SENSITIVE_REDIRECT_HEADERS) {
+        reqHeaders.delete(h);
+      }
+      currentUrl = nextUrl.toString();
+      continue;
+    }
+
+    return { response: res, finalUrl: safeUrl, redirects: hop };
+  }
+}
+
+export async function readBoundedBytes(
+  res: Response,
+  maxBytes: number,
+  label = "Response",
+): Promise<Uint8Array> {
+  const contentLength = res.headers.get("content-length");
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw bad(`${label} exceeds maximum size (${maxBytes} bytes).`);
+    }
+  }
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw bad(`${label} exceeds maximum size (${maxBytes} bytes).`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw bad(`${label} exceeds maximum size (${maxBytes} bytes).`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+export async function readBoundedText(
+  res: Response,
+  maxBytes: number,
+  label = "Response",
+): Promise<S> {
+  const bytes = await readBoundedBytes(res, maxBytes, label);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }

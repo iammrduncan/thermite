@@ -1361,6 +1361,20 @@ for (const item of seededAttempts) {
     },
   });
 
+  if (item.outcome === "improve") {
+    fakeNow += 5_000;
+    await ctl.record.dispatch({
+      type: "advisor.completed",
+      runId: run.runId,
+      role: "auditor",
+      targetId: item.id,
+      finding: {
+        kind: "clean",
+        summary: `Auditor verified ${item.id} clean across editable paths and benchmark contract.`,
+      },
+    });
+  }
+
   if (item.promoted) {
     fakeNow += 10_000;
     await ctl.record.dispatch({

@@ -1,0 +1,9 @@
+{
+  "id": "rag-eval-synthesis",
+  "name": "Retrieval Reranking Study",
+  "mode": "research",
+  "device": "auto",
+  "categories": ["ml-research"],
+  "tags": ["retrieval", "rerank", "eval"],
+  "summary": "Structured hypothesis testing over hybrid BM25 + dense reranker recall trade-offs."
+}

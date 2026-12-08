@@ -1,3 +1,4 @@
+import { ChevronRightIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
 import { Input } from "../primitives/input.tsx";
@@ -55,7 +56,7 @@ export function Field({
 
 /** Shared form control overrides layered on top of stock primitives. */
 const FIELD_CONTROL =
-  "max-w-[480px] rounded-md border-edge bg-background px-2 text-sm text-foreground placeholder:text-quiet focus-visible:ring-2 focus-visible:ring-ring/40 aria-invalid:border-wrong dark:bg-background";
+  "max-w-[480px] rounded-md border-edge bg-background px-2 text-base sm:text-sm text-foreground placeholder:text-quiet focus-visible:ring-2 focus-visible:ring-ring/40 aria-invalid:border-wrong dark:bg-background";
 
 export function TextInput({ className, ...rest }: ComponentProps<typeof Input>) {
   return <Input className={cn(FIELD_CONTROL, "h-(--control-h)", className)} {...rest} />;
@@ -134,9 +135,13 @@ export function Segmented<T extends string>({
 /** A collapsible section closed by default, e.g. Advanced form options or example code. */
 export function Fold({ title = "Advanced", children }: { title?: string; children: ReactNode }) {
   return (
-    <details className="border-y">
-      <summary className="flex min-h-14 cursor-pointer list-none items-center font-semibold outline-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
-        {title}
+    <details className="group border-y">
+      <summary className="flex min-h-14 cursor-pointer list-none items-center gap-2 font-semibold outline-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
+        <ChevronRightIcon
+          className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-90"
+          aria-hidden="true"
+        />
+        <span>{title}</span>
       </summary>
       <div className="flex flex-col gap-4 pb-6 text-soft">{children}</div>
     </details>

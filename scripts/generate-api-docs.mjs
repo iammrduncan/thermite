@@ -35,6 +35,7 @@ const RESOURCE_ORDER = [
   "plugins",
   "terminal",
   "samples",
+  "templates",
 ];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */
@@ -88,9 +89,10 @@ const ERGONOMIC_CLI_COMMANDS = [
   {
     command: "init",
     usage:
-      "thermite init [--mode hill_climb|goal|research] [--name <name>] [--out <file>] [--force]",
+      "thermite init [--template <id>] [--mode hill_climb|goal|research] [--name <name>] [--out <file>] [--force]",
     layer: "CLI (`packages/cli`)",
-    summary: "Scaffold a minimal starter `thermite.yaml` campaign manifest.",
+    summary:
+      "Scaffold a starter `thermite.yaml` campaign manifest from a curated template (`--template <id>`) or minimal mode scaffold.",
   },
   {
     command: "run",

@@ -14,6 +14,8 @@ import {
   type RunArtifactSyncPreview,
   RunParallelismConfigSchema,
   resolveInstallUrls,
+  type TemplateSource,
+  type TemplateSummary,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
 import {
@@ -37,6 +39,7 @@ import {
 import { isThermiteError, ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import { validateSafeRepoUrl } from "@thermite/core/git";
 import * as M from "@thermite/core/machine";
+import { isLoopbackHost, isValidSafeHttpsUrl } from "@thermite/core/net";
 import type { PluginHost, PluginManifest, PluginSql, ThemeMeta } from "@thermite/core/plugin";
 import {
   type ActorRef,
@@ -49,12 +52,14 @@ import {
 } from "@thermite/core/policy";
 import {
   DEFAULT_SYSTEM_REGISTRIES,
+  isSystemRegistryActive,
   isValidRegistryUrl,
   mergeSystemRegistriesSettings,
   resolveSystemRegistriesSettings,
   SYSTEM_REGISTRY_KEYS,
   type SystemRegistriesSettings,
   SystemRegistriesSettingsPatchSchema,
+  TEMPLATE_ID_RE,
 } from "@thermite/core/registries";
 import {
   type ObservabilitySettings,
@@ -101,6 +106,11 @@ import type {
   UpdateProviderConfigInput,
 } from "../providers/store.ts";
 import type { ControlRecord } from "../record/index.ts";
+import {
+  createSystemRegistryClient,
+  extractTemplateDeviceFromYaml,
+  type SystemRegistryClient,
+} from "../registries.ts";
 import {
   computeRemainingResources,
   formatMachineResourcesSummary,
@@ -188,6 +198,8 @@ type D3 = {
   gitPreflightCache?: GitPreflightCache;
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
+  registryClient?: SystemRegistryClient;
+  allowLoopbackRegistryForTests?: boolean;
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
@@ -882,6 +894,27 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       deps.resolveProviderHost ? { resolveHost: deps.resolveProviderHost } : undefined,
     );
   const gitPreflightCache = deps.gitPreflightCache ?? createGitPreflightCache({ now: deps.now });
+  const loadRegistriesSettings = async (): Promise<SystemRegistriesSettings> => {
+    const [row] = await q<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = 'registries'
+    `;
+    return resolveSystemRegistriesSettings(row ? jp<unknown>(row.value) : undefined);
+  };
+  const registryClient =
+    deps.registryClient ??
+    createSystemRegistryClient({
+      getSettings: loadRegistriesSettings,
+      now: deps.now,
+      allowLoopback: deps.allowLoopbackRegistryForTests === true,
+    });
+  const isAllowedRegistrySettingUrl = (url: S): boolean => {
+    if (isValidSafeHttpsUrl(url)) return true;
+    if (deps.allowLoopbackRegistryForTests === true && isValidRegistryUrl(url)) {
+      const parsed = URL.parse(url);
+      if (parsed && isLoopbackHost(parsed.hostname)) return true;
+    }
+    return false;
+  };
   const loadProviders = async () => {
     if (!deps.providerStore) return null;
     const [list, explicit] = await Promise.all([
@@ -5803,45 +5836,47 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           });
         }
         const regPatch = regParsed.data;
+        const currentRegistries = await loadRegistriesSettings();
+        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+        const ownerSession = isOwnerSessionAuth(auth);
         for (const key of SYSTEM_REGISTRY_KEYS) {
           const patchedUrl = regPatch[key]?.url;
-          if (patchedUrl !== undefined) {
-            check(
-              isValidRegistryUrl(patchedUrl),
-              "VALIDATION_ERROR",
-              `Invalid registry URL for "${key}". Registry URLs must use http(s) without embedded credentials.`,
-            );
-          }
-        }
-        const [existingRegRow] = await q<{ value: unknown }>`
-          SELECT value FROM thermite_settings WHERE section = 'registries'
-        `;
-        const currentRegistries = resolveSystemRegistriesSettings(
-          existingRegRow ? jp<unknown>(existingRegRow.value) : undefined,
-        );
-        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
-        if (isWebPaired) {
-          for (const key of SYSTEM_REGISTRY_KEYS) {
-            const patchedUrl = regPatch[key]?.url;
-            if (
-              patchedUrl !== undefined &&
-              patchedUrl !== DEFAULT_SYSTEM_REGISTRIES[key] &&
-              patchedUrl !== currentRegistries[key].url
-            ) {
+          if (patchedUrl === undefined) continue;
+          const isCustomOverride =
+            patchedUrl !== DEFAULT_SYSTEM_REGISTRIES[key] &&
+            patchedUrl !== currentRegistries[key].url;
+          if (isCustomOverride) {
+            if (isWebPaired) {
               fail(
                 "FORBIDDEN",
                 `Overriding registries.${key}.url with a custom URL is blocked via web pairing.`,
               );
             }
+            if (!ownerSession) {
+              fail(
+                "FORBIDDEN",
+                `Overriding registries.${key}.url with a custom URL requires an interactive owner session.`,
+              );
+            }
           }
+          check(
+            isAllowedRegistrySettingUrl(patchedUrl),
+            "VALIDATION_ERROR",
+            `Invalid registry URL for "${key}". Registry URLs must be safe public HTTPS URLs without embedded credentials.`,
+          );
         }
         nextRegistries = mergeSystemRegistriesSettings(currentRegistries, regPatch);
         for (const key of SYSTEM_REGISTRY_KEYS) {
-          check(
-            isValidRegistryUrl(nextRegistries[key].url),
-            "VALIDATION_ERROR",
-            `Invalid registry URL for "${key}".`,
-          );
+          if (
+            nextRegistries[key].url !== DEFAULT_SYSTEM_REGISTRIES[key] &&
+            nextRegistries[key].url !== currentRegistries[key].url
+          ) {
+            check(
+              isAllowedRegistrySettingUrl(nextRegistries[key].url),
+              "VALIDATION_ERROR",
+              `Invalid registry URL for "${key}".`,
+            );
+          }
         }
         regAuditScope = {
           section: "registries",
@@ -5900,6 +5935,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         }
       }
       if (nextRegistries && regAuditScope) {
+        registryClient.clearCache();
         await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.registries_updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(regAuditScope)}::jsonb)`;
       }
       return getSet();
@@ -6174,6 +6210,132 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { runId, accepted: true as const, delivery };
     },
     "samples.matmul_cpu": () => ({ name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML }),
+    "templates.list": async ({ category, mode, q: searchQuery, refresh }) => {
+      const regSettings = await loadRegistriesSettings();
+      const isOffline = !isSystemRegistryActive(regSettings, "templates");
+      const fetched = await registryClient.getTemplates({
+        settings: regSettings,
+        forceRefresh: Boolean(refresh),
+      });
+      const rawEntries = (fetched.data?.templates ?? []).filter((entry) =>
+        TEMPLATE_ID_RE.test(entry.id),
+      );
+      const summaries: TemplateSummary[] = await Promise.all(
+        rawEntries.map(async (entry) => {
+          const device = await registryClient.resolveTemplateDevice(entry);
+          return {
+            id: entry.id,
+            name: entry.name,
+            mode: entry.mode,
+            categories: [...entry.categories],
+            tags: [...entry.tags],
+            summary: entry.summary,
+            yamlUrl: entry.yamlUrl,
+            sha256: entry.sha256,
+            ...(device ? { device } : {}),
+          };
+        }),
+      );
+      const categories = [...new Set(summaries.flatMap((t) => t.categories))].sort((a, b) =>
+        a.localeCompare(b),
+      );
+      const catFilter = category?.trim().toLowerCase();
+      const tokens = (searchQuery?.trim().toLowerCase() ?? "").split(/\s+/).filter(Boolean);
+      const filtered = summaries.filter((t) => {
+        if (catFilter && catFilter !== "all") {
+          if (!t.categories.some((c) => c.toLowerCase() === catFilter)) return false;
+        }
+        if (mode && t.mode !== mode) return false;
+        if (tokens.length > 0) {
+          const hay = [t.id, t.name, t.summary, t.mode, t.device ?? "", ...t.categories, ...t.tags]
+            .join(" ")
+            .toLowerCase();
+          if (!tokens.every((tok) => hay.includes(tok))) return false;
+        }
+        return true;
+      });
+      const source: TemplateSource = isOffline
+        ? "bundled"
+        : fetched.source === "remote"
+          ? fetched.cached && !fetched.revalidated
+            ? "cache"
+            : "remote"
+          : "bundled";
+      const stale = !isOffline && fetched.source !== "remote";
+      const warning = stale
+        ? (fetched.error ?? "Could not reach remote templates registry; using bundled templates.")
+        : undefined;
+      const cachedAt =
+        !isOffline && fetched.source === "remote" && fetched.fetchedAtMs !== undefined
+          ? iso(fetched.fetchedAtMs)
+          : undefined;
+      return {
+        templates: filtered,
+        categories,
+        source,
+        offlineMode: isOffline,
+        ...(stale ? { stale: true } : {}),
+        ...(cachedAt ? { cachedAt } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    },
+    "templates.get": async ({ templateId, refresh }) => {
+      check(
+        TEMPLATE_ID_RE.test(templateId),
+        "VALIDATION_ERROR",
+        `Invalid template id "${templateId}".`,
+      );
+      const regSettings = await loadRegistriesSettings();
+      const isOffline = !isSystemRegistryActive(regSettings, "templates");
+      const fetched = await registryClient.getTemplates({
+        settings: regSettings,
+        forceRefresh: Boolean(refresh),
+      });
+      const entry = must(
+        (fetched.data?.templates ?? []).find(
+          (t) => TEMPLATE_ID_RE.test(t.id) && t.id === templateId,
+        ),
+        `Template "${templateId}" not found.`,
+      );
+      const yamlRes = await registryClient.getTemplateYaml(entry, {
+        registrySource: fetched.source,
+        settings: regSettings,
+        forceRefresh: Boolean(refresh),
+      });
+      const device =
+        extractTemplateDeviceFromYaml(yamlRes.yaml, entry.mode) ??
+        (await registryClient.resolveTemplateDevice(entry));
+      const indexStale = !isOffline && fetched.source !== "remote";
+      const stale = indexStale || yamlRes.stale === true;
+      const warning =
+        yamlRes.warning ??
+        (indexStale
+          ? (fetched.error ?? "Could not reach remote templates registry; using bundled templates.")
+          : undefined);
+      const source: TemplateSource = isOffline ? "bundled" : yamlRes.source;
+      const cachedAtMs = yamlRes.fetchedAtMs ?? fetched.fetchedAtMs;
+      const cachedAt =
+        !isOffline && source !== "bundled" && cachedAtMs !== undefined
+          ? iso(cachedAtMs)
+          : undefined;
+      return {
+        id: entry.id,
+        name: entry.name,
+        mode: entry.mode,
+        categories: [...entry.categories],
+        tags: [...entry.tags],
+        summary: entry.summary,
+        yamlUrl: entry.yamlUrl,
+        sha256: yamlRes.sha256,
+        ...(device ? { device } : {}),
+        yaml: yamlRes.yaml,
+        source,
+        offlineMode: isOffline,
+        ...(stale ? { stale: true } : {}),
+        ...(cachedAt ? { cachedAt } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    },
   };
   door = createDoorExecutor({
     handlers,

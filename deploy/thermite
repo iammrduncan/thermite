@@ -1289,7 +1289,7 @@ find_node_cli_entry() {
 
 is_container_fallback_command() {
   case "${1:-}" in
-    init|run|pull|machine|machines|runs|campaigns|attempts|promotions|needs|kb|settings|tokens|plugins|plugin|providers|events|logs|llm-requests|ideas|git|terminal|status)
+    init|run|pull|machine|machines|runs|campaigns|templates|attempts|promotions|needs|kb|settings|tokens|plugins|plugin|providers|events|logs|llm-requests|ideas|git|terminal|status)
       return 0
       ;;
     *)

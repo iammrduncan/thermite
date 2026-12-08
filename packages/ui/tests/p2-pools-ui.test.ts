@@ -316,7 +316,7 @@ describe("P2 UI — api.ts, FractionalPoolAllocator, Compute Slice Ledger & RunC
     assert.match(html, /role="radio"[^>]*aria-checked="false"[^>]*>Custom pools</);
 
     // Advanced disclosure is collapsed by default (no `open` attribute on <details>)
-    assert.match(html, /<details class="border-y">/);
+    assert.match(html, /<details class="group border-y">/);
     assert.doesNotMatch(html, /<details[^>]*\sopen(?:=|\s|>)/);
     assert.match(html, /Advanced pool &amp; hardware allocation/);
 

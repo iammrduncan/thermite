@@ -1,0 +1,10 @@
+name: triton-flash-attn
+mode: hill_climb
+device: cuda
+editable_paths:
+  - kernels/flash_attn.py
+check: pytest tests/test_flash_attn.py -q
+run: python bench/bench_flash.py --json
+score:
+  metric: latency_ms
+  direction: min

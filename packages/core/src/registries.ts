@@ -13,6 +13,7 @@ export const DEFAULT_SYSTEM_REGISTRIES = Object.freeze({
 export const DEFAULT_REGISTRY_CACHE_TTL_MS = 15 * 60 * 1000;
 export const MAX_REGISTRY_URL_LENGTH = 2048;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9-]{0,127}$/;
 
 const WHITESPACE_RE = /\s/;
 const HTTP_SCHEME_RE = /^https?:\/\//i;

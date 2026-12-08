@@ -37,11 +37,11 @@ export function Thing({
 /** What a thing is, as at most six facts: a label and its value. */
 export function Facts({ facts }: { facts: { label: string; value: ReactNode }[] }) {
   return (
-    <dl className="grid max-w-[720px] grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-4 gap-y-2">
+    <dl className="grid max-w-[720px] grid-cols-[minmax(0,6.5rem)_minmax(0,1fr)] gap-x-3 gap-y-2 sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)] sm:gap-x-4">
       {facts.map((f) => (
         <div key={f.label} className="contents">
           <dt className="text-quiet">{f.label}</dt>
-          <dd className="min-w-0">{f.value}</dd>
+          <dd className="min-w-0 break-words">{f.value}</dd>
         </div>
       ))}
     </dl>

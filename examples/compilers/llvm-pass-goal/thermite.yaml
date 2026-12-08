@@ -1,0 +1,14 @@
+name: llvm-loop-vectorizer
+mode: goal
+device: cpu
+editable_paths:
+  - lib/Transforms/Vectorize/**
+build: ninja -C build opt
+goals:
+  - id: g_lit
+    run: llvm-lit build/test/Transforms/LoopVectorize
+  - id: g_speedup
+    run: ./scripts/bench_ir.py --json
+    metric: geomean_speedup
+    op: ">="
+    value: 1.15

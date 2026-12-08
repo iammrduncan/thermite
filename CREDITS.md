@@ -151,6 +151,15 @@ Core durable log/trace chunking, first-class scrubbed LLM request/response captu
 | [SigNoz](https://github.com/SigNoz/signoz) | SigNoz, Inc. | MIT *(core; proprietary `ee/` enterprise dirs)* | Evaluated as an OTel-native ClickHouse observability suite; rejected for Core due to `4 GB` min / `8–32+ GB` prod RAM footprint, reachable via optional OTLP export (no code copied). |
 | [DuckDB](https://github.com/duckdb/duckdb) & [Apache Parquet](https://parquet.apache.org/) | DuckDB Foundation; Apache Software Foundation | MIT (`DuckDB`); Apache-2.0 (`Parquet`) | Evaluated for cold columnar archival and analytical SQL over finished campaigns; unsuitable for live tailing due to small-file fragmentation, noted for future cold-archive export (no code copied). |
 
+### Thermite v1 Curated Quick-Start Templates & Picker UX (Prior Art Studied)
+
+The curated starter template catalog and modal picker (`NewCampaignTemplateModal` in `packages/ui`, `templates.{list,get}` in `packages/{core,control}`, `thermite init --template` in `packages/cli`, and `examples/`) drew on the following public template-picker UX patterns (studied for interaction layout only; zero code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [Miro Templates](https://miro.com/templates/) | Miro (RealtimeBoard, Inc.) | Proprietary (studied only; no code copied) | Studied for the two-pane template picker layout combining a pinned "Start blank" row, a left category and type filter rail, and live search inside a single modal dialog (no code copied). |
+| [CodeSandbox Templates](https://codesandbox.io/templates) & [GitHub Repository Templates](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template) | CodeSandbox; GitHub, Inc. | Proprietary (public UX/docs studied only; no code copied) | Studied for concise starter-catalog card metadata (mode, summary, tags) and one-click/CLI starter scaffolding (`thermite init --template`) without shipping dead upstream repository URLs (no code copied). |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
+  LayoutGridIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
@@ -41,7 +42,6 @@ import {
   INITIAL_DRAFT,
   isDefaultModel,
   type KnowledgeDraft,
-  MODE_OPTIONS,
   mergeRuntimeSlotIntoDraft,
   nextRowKey,
   parsePoolsAndParallelismFromYaml,
@@ -60,13 +60,14 @@ import {
   willDraftBootstrap,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
+import { NewCampaignTemplateModal } from "./NewCampaignTemplateModal.tsx";
 import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import {
   clampResourceAllocation,
   defaultMultiMachineAllocation,
   ResourceAllocationPicker,
 } from "./ResourceAllocationPicker.tsx";
-import { consumeCloneCampaignDraft } from "./run-config-errors.ts";
+import { CLONE_DRAFT_STORAGE_KEY, consumeCloneCampaignDraft } from "./run-config-errors.ts";
 import { RunList, useAsync } from "./ui.tsx";
 
 export type GitAuthChoice = "auto" | "none" | string;
@@ -1054,7 +1055,7 @@ function buildDevicePoolOptions(
   const online = machines.filter((m) => m.status === "online");
   const kinds = new Map<string, string>(STANDARD_DEVICE_POOLS.map((p) => [p.id, p.label]));
   const addDeviceKind = (d: Api.DeviceInfo) => {
-    const k = d.kind === "mps" || d.kind === "mlx" ? "metal" : d.kind;
+    const k = d.kind === "mlx" ? "metal" : d.kind;
     if (!kinds.has(k)) kinds.set(k, k);
   };
   for (const m of machines) for (const d of m.devices) addDeviceKind(d);
@@ -1083,13 +1084,23 @@ export function CampaignsView({
 }) {
   const id = useId();
   const artifactSlots = usePluginSlots("runtime.artifacts");
+  const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(() => {
+    if (!isNew) return false;
+    try {
+      return !window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
+    } catch {
+      return true;
+    }
+  });
+  const prevIsNewRef = useRef<boolean>(Boolean(isNew));
+  const [selectedTemplateLabel, setSelectedTemplateLabel] = useState<string>("");
   const [draft, setDraft] = useState<StructuredDraft>(INITIAL_DRAFT);
   const [rawYamlMode, setRawYamlMode] = useState(false);
   const [rawYaml, setRawYaml] = useState("");
   const [clonedFromRunId, setClonedFromRunId] = useState("");
   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
   const [formErr, setFormErr] = useState("");
-  const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
+  const [busy, setBusy] = useState<"dry" | "create" | null>(null);
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
   const [parallelism, setParallelism] = useState<Api.RunParallelismConfig | undefined>(undefined);
@@ -1113,32 +1124,43 @@ export function CampaignsView({
     [],
   );
 
-  // Hydrate pre-filled draft when navigated via "Clone as new run"
+  // Hydrate pre-filled draft when navigated via "Clone as new run", or open template modal on #/campaigns -> #/campaigns/new.
   useEffect(() => {
     const cloned = isNew === false ? null : consumeCloneCampaignDraft();
-    if (!cloned) return;
-    const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
-    if (cloned.name) parsed.name = cloned.name;
-    if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
-    const poolExtras = parsePoolsAndParallelismFromYaml(cloned.yaml);
-    if (poolExtras.pools) {
-      allocTouched.current = true;
-      setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
+    if (cloned) {
+      setTemplatePickerOpen(false);
+      setSelectedTemplateLabel("");
+      const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
+      if (cloned.name) parsed.name = cloned.name;
+      if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
+      const poolExtras = parsePoolsAndParallelismFromYaml(cloned.yaml);
+      if (poolExtras.pools) {
+        allocTouched.current = true;
+        setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
+      }
+      setParallelism(poolExtras.parallelism);
+      setDraft(parsed);
+      const updatedYaml =
+        cloned.name && /^name\s*:/m.test(cloned.yaml)
+          ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
+          : cloned.yaml;
+      setRawYaml(updatedYaml);
+      // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
+      const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
+      setRawYamlMode(hasComplexSections);
+      setClonedFromRunId(cloned.sourceRunId ?? "");
+      setGitAuthChoice("auto");
+      setDryRun(null);
+      setFormErr("");
+      prevIsNewRef.current = Boolean(isNew);
+      return;
     }
-    setParallelism(poolExtras.parallelism);
-    setDraft(parsed);
-    const updatedYaml =
-      cloned.name && /^name\s*:/m.test(cloned.yaml)
-        ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
-        : cloned.yaml;
-    setRawYaml(updatedYaml);
-    // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
-    const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
-    setRawYamlMode(hasComplexSections);
-    setClonedFromRunId(cloned.sourceRunId ?? "");
-    setGitAuthChoice("auto");
-    setDryRun(null);
-    setFormErr("");
+    if (isNew && !prevIsNewRef.current) {
+      setTemplatePickerOpen(true);
+    } else if (!isNew && prevIsNewRef.current) {
+      setTemplatePickerOpen(false);
+    }
+    prevIsNewRef.current = Boolean(isNew);
   }, [isNew]);
 
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
@@ -1167,13 +1189,24 @@ export function CampaignsView({
     if (!compute.data || runs.loading) return;
     const { machines, localHost, providers: ps, catalog: cat } = compute.data;
     const [fallback, currentRuns] = [localHost?.host?.devices, runs.data ?? []];
-    setAllocation((prev) =>
-      allocTouched.current
-        ? clampResourceAllocation(prev, machines, fallback, currentRuns, draft.device)
-        : defaultMultiMachineAllocation(machines, draft.device, currentRuns),
-    );
+    setAllocation((prev) => {
+      if (draft.mode === "research") return {};
+      if (!allocTouched.current) {
+        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
+      }
+      const attached = Api.getMachineAllocations(prev);
+      const byId = new Map(machines.map((m) => [m.machineId, m]));
+      const hasMatching = attached.some((s) => {
+        const m = byId.get(s.machineId);
+        return Boolean(m && m.status === "online" && Api.machineMatchesDevicePool(m, draft.device));
+      });
+      if (!hasMatching) {
+        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
+      }
+      return clampResourceAllocation(prev, machines, fallback, currentRuns, draft.device);
+    });
     if (!modelTouched.current) setModelConfig(MP.defaultRunModelConfig(ps, cat));
-  }, [compute.data, runs.data, runs.loading, draft.device]);
+  }, [compute.data, runs.data, runs.loading, draft.device, draft.mode]);
 
   const onAllocationChange = (next: Api.ResourceAllocation) => {
     allocTouched.current = true;
@@ -1387,7 +1420,7 @@ export function CampaignsView({
     }
   };
 
-  const act = (mode: "sample" | "dry" | "create", fn: () => Promise<void>) => {
+  const act = (mode: "dry" | "create", fn: () => Promise<void>) => {
     setBusy(mode);
     setFormErr("");
     void fn()
@@ -1395,30 +1428,68 @@ export function CampaignsView({
       .finally(() => setBusy(null));
   };
 
-  const onSample = () =>
-    act("sample", async () => {
-      const s = await Api.getMatmulSample();
-      const parsed = parseYamlToStructured(
-        s.yaml,
-        { ...INITIAL_DRAFT, name: s.name, live: draft.live },
-        { preserveLive: true },
-      );
-      parsed.name = parsed.name || s.name;
-      setDraft(parsed);
-      setRawYaml(
-        buildStructuredYaml(
-          parsed,
-          allocation,
-          modelConfig,
-          providers,
-          catalog,
-          knowledge,
-          parallelism,
-        ),
-      );
-      setGitAuthChoice("auto");
-      setDryRun(null);
-    });
+  const onSelectTemplate = (tpl: Api.TemplateDetail) => {
+    const parsed = parseYamlToStructured(
+      tpl.yaml,
+      {
+        ...INITIAL_DRAFT,
+        name: tpl.id,
+        live: draft.live,
+      },
+      { preserveLive: true },
+    );
+    const nextAlloc =
+      parsed.mode === "research"
+        ? {}
+        : compute.data
+          ? defaultMultiMachineAllocation(compute.data.machines, parsed.device, runs.data ?? [])
+          : {};
+    allocTouched.current = false;
+    setAllocation(nextAlloc);
+    setDraft(parsed);
+    setRawYaml(
+      buildStructuredYaml(
+        parsed,
+        nextAlloc,
+        modelConfig,
+        providers,
+        catalog,
+        knowledge,
+        parallelism,
+      ),
+    );
+    setSelectedTemplateLabel(tpl.name);
+    setClonedFromRunId("");
+    setGitAuthChoice("auto");
+    setDryRun(null);
+    setFormErr("");
+    setTemplatePickerOpen(false);
+  };
+
+  const onStartBlank = (mode: "goal" | "hill_climb" | "research") => {
+    const next = { ...INITIAL_DRAFT, mode, live: draft.live };
+    const nextAlloc =
+      mode === "research"
+        ? {}
+        : compute.data
+          ? defaultMultiMachineAllocation(compute.data.machines, next.device, runs.data ?? [])
+          : {};
+    allocTouched.current = false;
+    setAllocation(nextAlloc);
+    setDraft(next);
+    setRawYaml(
+      buildStructuredYaml(next, nextAlloc, modelConfig, providers, catalog, knowledge, parallelism),
+    );
+    setSelectedTemplateLabel("");
+    setClonedFromRunId("");
+    setDryRun(null);
+    setFormErr("");
+    setTemplatePickerOpen(false);
+  };
+
+  const onOpenTemplatePicker = () => {
+    setTemplatePickerOpen(true);
+  };
 
   const onDry = () => {
     if (gitAuth.hasRepo && !gitAuth.urlValid) {
@@ -1621,21 +1692,41 @@ export function CampaignsView({
     knowledge.briefingItemIds.length +
     (knowledge.briefingText.trim() ? 1 : 0);
 
+  const modeDisplayLabel =
+    draft.mode === "goal" ? "Goal" : draft.mode === "research" ? "Research" : "Hill-Climb";
+
   return (
     <M.Workbench>
       <M.WorkbenchBar
         title="New campaign"
-        meta="Configure objective, models, compute share, and knowledge"
+        meta={
+          selectedTemplateLabel
+            ? `${modeDisplayLabel} · Template: ${selectedTemplateLabel}`
+            : `${modeDisplayLabel} · Blank campaign`
+        }
         actions={
           <>
-            <M.Act disabled={busy !== null} onClick={onSample}>
-              {busy === "sample" ? "Loading sample..." : "Load matmul-cpu sample"}
+            <M.Act
+              disabled={busy !== null}
+              data-testid="campaigns-change-template-btn"
+              onClick={onOpenTemplatePicker}
+            >
+              <LayoutGridIcon className="size-3.5" aria-hidden="true" />
+              <span>Change type / template…</span>
             </M.Act>
             <M.Act look="plain" onClick={toggleRawMode}>
               {rawYamlMode ? "Structured form" : "Edit raw YAML"}
             </M.Act>
           </>
         }
+      />
+
+      <NewCampaignTemplateModal
+        open={templatePickerOpen}
+        onOpenChange={setTemplatePickerOpen}
+        client={client}
+        onStartBlank={onStartBlank}
+        onSelectTemplate={onSelectTemplate}
       />
 
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1668,19 +1759,6 @@ export function CampaignsView({
           >
             {/* Left main form card */}
             <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-semibold text-foreground">Campaign mode</span>
-                <M.Segmented
-                  label="Campaign mode"
-                  options={MODE_OPTIONS}
-                  chosen={draft.mode}
-                  onChoose={(mode) => {
-                    patchDraft({ mode });
-                    setDryRun(null);
-                  }}
-                />
-              </div>
-
               {!rawYamlMode ? (
                 <>
                   <div className={needsDevice ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : ""}>
@@ -1694,7 +1772,13 @@ export function CampaignsView({
                       <M.TextInput
                         id={`${id}-name`}
                         required
-                        placeholder="matmul-cpu"
+                        placeholder={
+                          draft.mode === "goal"
+                            ? "cuda-fp8-gemm"
+                            : draft.mode === "research"
+                              ? "kv-cache-quant-survey"
+                              : "matmul-cpu"
+                        }
                         value={draft.name}
                         onChange={(e) => patchDraft({ name: e.target.value })}
                         className="max-w-none text-base sm:text-sm"
@@ -2843,7 +2927,7 @@ export function CampaignsView({
             {!runs.loading && !runs.error && (
               <RunList
                 runs={runs.data ?? []}
-                emptyText="No runs yet. Load the matmul-cpu sample above to launch your first run."
+                emptyText="No runs yet. Pick a starter template or start blank above to launch your first run."
               />
             )}
           </M.Section>

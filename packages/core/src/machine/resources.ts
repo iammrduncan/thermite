@@ -1,4 +1,9 @@
-import type { ControlState, MachineState } from "./state.ts";
+import {
+  type ControlState,
+  canonicalDevicePool,
+  deviceMatchesPool,
+  type MachineState,
+} from "./state.ts";
 import type { DeviceInfo, RunMode } from "./types.ts";
 
 type R<X> = Readonly<X>;
@@ -161,31 +166,16 @@ export type HillClimbJudgeTimingGuardResult = R<{
 const MIB = 1024 * 1024;
 const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
 
-function canonPool(raw: string): string {
-  const p = raw.trim().toLowerCase();
-  if (p === "mps" || p === "mlx" || p === "metal") return "metal";
-  if (p === "vulkan" || p === "vulkan-gpu") return "vulkan";
-  return p;
-}
-
 function isGpuDevice(d: DeviceInfo): boolean {
-  const k = canonPool(d.kind);
+  const k = canonicalDevicePool(d.kind);
   return k !== "cpu" || (d.capabilities?.some((c) => c.trim().toLowerCase() === "gpu") ?? false);
-}
-
-function deviceMatchesTarget(d: DeviceInfo, pool: string): boolean {
-  const target = canonPool(pool);
-  if (!target) return false;
-  if (target === "gpu") return isGpuDevice(d);
-  if (canonPool(d.kind) === target) return true;
-  return (d.capabilities ?? []).some((c) => canonPool(c) === target);
 }
 
 function readMachineCpuAndRam(devices: readonly DeviceInfo[]): { cpuCores: number; ramMb: number } {
   let cpuCores = 0;
   let ramBytes = 0;
   for (const d of devices) {
-    if (canonPool(d.kind) !== "cpu") continue;
+    if (canonicalDevicePool(d.kind) !== "cpu") continue;
     if (typeof d.cpuCores === "number" && Number.isFinite(d.cpuCores) && d.cpuCores > 0) {
       cpuCores += d.cpuCores;
     } else {
@@ -328,7 +318,7 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
   );
 
   const poolTarget = input.devicePool?.trim() || undefined;
-  const targetIsGpu = poolTarget !== undefined && canonPool(poolTarget) !== "cpu";
+  const targetIsGpu = poolTarget !== undefined && canonicalDevicePool(poolTarget) !== "cpu";
   const hasExplicitGpuSpec =
     (pool.devices !== undefined && pool.devices.length > 0) ||
     (pool.gpuShare !== undefined && pool.gpuShare > 0) ||
@@ -476,7 +466,7 @@ export function computePoolSlots(input: PoolSlotComputationInput): PoolSlotCompu
               })
               .filter((d): d is DeviceInfo => d !== undefined)
           : machine.devices.filter((d) =>
-              poolTarget ? deviceMatchesTarget(d, poolTarget) : isGpuDevice(d),
+              poolTarget ? deviceMatchesPool(d, poolTarget) : isGpuDevice(d),
             )
         : [];
 

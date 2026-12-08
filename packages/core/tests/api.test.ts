@@ -756,6 +756,38 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       name: "matmul-cpu",
       yaml: "name: matmul-cpu\nmode: hill_climb\n",
     }),
+    "templates.list": () => ({
+      templates: [
+        {
+          id: "matmul-cpu",
+          name: "Matrix Multiply (CPU)",
+          mode: "hill_climb",
+          categories: ["cpu-systems"],
+          tags: ["cpu", "c", "simd"],
+          summary: "Optimize C GEMM inner loop for lower time_ms.",
+          yamlUrl: "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
+          sha256: "a".repeat(64),
+          device: "cpu",
+        },
+      ],
+      categories: ["cpu-systems"],
+      source: "bundled",
+      offlineMode: false,
+    }),
+    "templates.get": (i) => ({
+      id: i.templateId,
+      name: "Matrix Multiply (CPU)",
+      mode: "hill_climb",
+      categories: ["cpu-systems"],
+      tags: ["cpu", "c", "simd"],
+      summary: "Optimize C GEMM inner loop for lower time_ms.",
+      yamlUrl: `https://usethermite.com/examples/cpu-systems/${i.templateId}/thermite.yaml`,
+      sha256: "a".repeat(64),
+      device: "cpu",
+      yaml: `name: ${i.templateId}\nmode: hill_climb\n`,
+      source: "bundled",
+      offlineMode: false,
+    }),
   };
 }
 
@@ -867,11 +899,13 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "plugins.uninstall": { pluginName: "live-publish" },
   "terminal.input": { runId: "run-1", laneId: "lane-1", data: "status\n" },
   "samples.matmul_cpu": {},
+  "templates.list": { category: "cpu-systems", mode: "hill_climb", q: "matmul", refresh: false },
+  "templates.get": { templateId: "matmul-cpu", refresh: false },
 };
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 76);
+    assert.equal(CORE_ACTIONS.length, 78);
 
     const names = new Set<string>();
     const routes = new Set<string>();

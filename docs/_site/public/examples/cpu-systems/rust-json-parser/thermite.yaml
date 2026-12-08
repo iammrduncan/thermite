@@ -1,0 +1,11 @@
+name: rust-json-parser
+mode: hill_climb
+device: cpu
+editable_paths:
+  - src/parser.rs
+build: cargo build --release
+check: cargo test --release
+run: ./target/release/bench_json --json
+score:
+  metric: throughput_mbs
+  direction: max

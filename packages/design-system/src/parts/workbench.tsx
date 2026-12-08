@@ -46,7 +46,7 @@ export function WorkbenchBar({
       )}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 xl:flex-nowrap xl:gap-3">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 overflow-hidden xl:flex-nowrap">
+        <div className="flex min-w-0 basis-[200px] grow flex-wrap items-center gap-2 overflow-hidden xl:flex-nowrap">
           {crumbs && crumbs.length > 0 && (
             <nav
               aria-label="Breadcrumb"

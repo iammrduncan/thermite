@@ -587,11 +587,27 @@ export function patchRunModelConfig(
 const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
 const MIB = 1024 * 1024;
 
-function canonicalDevicePool(raw: string): string {
+/**
+ * Normalizes a device kind or pool token to its canonical hardware pool.
+ *
+ * Bare `"mps"` is intentionally NOT mapped to `"metal"` here because NVIDIA CUDA devices
+ * advertise `"mps"` (Multi-Process Service) in `capabilities`, while Apple Silicon devices
+ * report `kind: "metal"` (and `"mlx"`). NVIDIA `"mig"` / `"cuda-mps"` stay in `"cuda"`.
+ */
+export function canonicalDevicePool(raw: string): string {
   const p = raw.trim().toLowerCase();
-  if (p === "mps" || p === "mlx" || p === "metal") return "metal";
+  if (p === "mlx" || p === "metal") return "metal";
   if (p === "vulkan" || p === "vulkan-gpu") return "vulkan";
+  if (p === "mig" || p === "cuda-mps") return "cuda";
   return p;
+}
+
+function canonicalDeviceCapability(raw: string, deviceKind: string): string {
+  const c = raw.trim().toLowerCase();
+  if (c === "mps") return deviceKind === "metal" ? "metal" : "mps";
+  if (c === "mlx" || c === "metal") return "metal";
+  if (c === "vulkan" || c === "vulkan-gpu") return "vulkan";
+  return c;
 }
 
 export function isGpuDevicePool(pool: string): boolean {
@@ -600,17 +616,38 @@ export function isGpuDevicePool(pool: string): boolean {
 }
 
 export function deviceMatchesPool(device: T.DeviceInfo, pool: string): boolean {
-  const target = canonicalDevicePool(pool);
-  if (!target) return false;
-  const kind = canonicalDevicePool(device.kind);
+  const rawPool = pool.trim().toLowerCase();
+  if (!rawPool) return false;
+  const target = canonicalDevicePool(rawPool);
+  const rawKind = device.kind.trim().toLowerCase();
+  const kind = canonicalDevicePool(rawKind);
   if (target === "gpu") {
     return (
       kind !== "cpu" ||
       (device.capabilities?.some((c) => c.trim().toLowerCase() === "gpu") ?? false)
     );
   }
+  const caps = (device.capabilities ?? []).map((c) => canonicalDeviceCapability(c, kind));
+  // Campaign YAML may use `device: mps` for PyTorch Apple Metal, while NVIDIA CUDA devices
+  // advertise `"mps"` (Multi-Process Service) in capabilities / `mps_soft` fractional modes.
+  if (rawPool === "mps") {
+    if (kind === "metal") return true;
+    return (
+      caps.includes("mps") || (device.fractionalCapabilities?.modes.includes("mps_soft") ?? false)
+    );
+  }
+  // Explicit `"mig"` pool queries must match MIG-capable devices, not every plain CUDA GPU,
+  // even though a `kind: "mig"` device belongs to the `"cuda"` pool.
+  if (rawPool === "mig") {
+    return (
+      rawKind === "mig" ||
+      caps.includes("mig") ||
+      device.fractionalCapabilities?.migInstance === true ||
+      (device.fractionalCapabilities?.modes.includes("mig") ?? false)
+    );
+  }
   if (kind === target) return true;
-  return (device.capabilities ?? []).some((c) => canonicalDevicePool(c) === target);
+  return caps.includes(target);
 }
 
 export function machineMatchesDevicePool(
@@ -620,7 +657,7 @@ export function machineMatchesDevicePool(
   const target = canonicalDevicePool(pool);
   if (!target) return false;
   if (machine.devices.length === 0) return target === "cpu";
-  return machine.devices.some((d) => deviceMatchesPool(d, target));
+  return machine.devices.some((d) => deviceMatchesPool(d, pool));
 }
 
 export function getMachineAllocations(

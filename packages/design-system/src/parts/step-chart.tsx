@@ -280,7 +280,7 @@ export function StepChart({
                   x={pad.l - 8}
                   y={y + 3.5}
                   textAnchor="end"
-                  fill="var(--quiet)"
+                  fill="var(--muted-foreground)"
                   fontSize={11}
                   fontFamily="var(--mono-font)"
                 >
@@ -306,7 +306,7 @@ export function StepChart({
                 x={pad.l - 8}
                 y={baselineY + 3.5}
                 textAnchor="end"
-                fill="var(--quiet)"
+                fill="var(--muted-foreground)"
                 fontSize={11}
                 fontFamily="var(--mono-font)"
               >
@@ -316,7 +316,7 @@ export function StepChart({
                 x={W - pad.r}
                 y={baselineY - 4}
                 textAnchor="end"
-                fill="var(--quiet)"
+                fill="var(--muted-foreground)"
                 fontSize={10.5}
               >
                 baseline
@@ -450,9 +450,25 @@ export function StepChart({
             (() => {
               const px = sx(selectedPoint.seq);
               const py = sy(selectedPoint.value);
-              const onLeft = px > pad.l + plotW * 0.56;
-              const labelX = onLeft ? px - 10 : px + 10;
-              const labelY = Math.max(pad.t + 10, Math.min(bottomY - 6, py + 4));
+              const labelText = `${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`;
+              const estW = labelText.length * 6.8;
+              const onLeft = px > pad.l + plotW * 0.52;
+              const labelX = onLeft
+                ? Math.max(pad.l + estW, px - 10)
+                : Math.min(W - pad.r - estW, px + 10);
+              const x0 = onLeft ? labelX - estW : labelX;
+              const x1 = onLeft ? labelX : labelX + estW;
+              const candidates = [py - 12, py + 16, py - 24, pad.t + 12, bottomY - 5];
+              const overlapsPoint = (cyCand: number) =>
+                validPoints.some((pt) => {
+                  const opx = sx(pt.seq);
+                  const opy = sy(pt.value);
+                  return opx >= x0 - 8 && opx <= x1 + 8 && Math.abs(opy - (cyCand - 3)) < 14;
+                });
+              const inBounds = (cyCand: number) => cyCand >= pad.t + 10 && cyCand <= bottomY - 4;
+              const labelY =
+                candidates.find((c) => inBounds(c) && !overlapsPoint(c)) ??
+                Math.max(pad.t + 10, Math.min(bottomY - 6, py - 12));
               return (
                 <text
                   x={labelX}
@@ -467,7 +483,7 @@ export function StepChart({
                   fontFamily="var(--mono-font)"
                   className="pointer-events-none select-none"
                 >
-                  {`${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`}
+                  {labelText}
                 </text>
               );
             })()}
@@ -479,7 +495,7 @@ export function StepChart({
               x={sx(seq)}
               y={H - 7}
               textAnchor="middle"
-              fill="var(--quiet)"
+              fill="var(--muted-foreground)"
               fontSize={11}
               fontFamily="var(--mono-font)"
             >

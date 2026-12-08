@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { CORE_ACTIONS, type CoreActionName, getCoreAction } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
+import { createThermiteClient } from "@thermite/core/client";
+import { createServer } from "vite";
+import type * as TemplateModalMod from "../src/app/NewCampaignTemplateModal.tsx";
 import { createMockControlHandler } from "../src/mockup/mock-control.ts";
 import {
   BASELINE_TABS,
@@ -76,6 +80,10 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       ["tokens.list", "GET", "/v1/tokens"],
       ["plugins.list", "GET", "/v1/plugins"],
       ["samples.matmul_cpu", "GET", "/v1/samples/matmul-cpu"],
+      ["templates.list", "GET", "/v1/templates"],
+      ["templates.get", "GET", "/v1/templates/matmul-cpu"],
+      ["templates.get", "GET", "/v1/templates/cuda-fp8-gemm"],
+      ["templates.get", "GET", "/v1/templates/kv-cache-survey"],
     ];
 
     for (const [name, method, path, body] of readChecks) {
@@ -114,7 +122,7 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       }
     }
   }
-  assert.ok(CORE_ACTIONS.length >= 76);
+  assert.ok(CORE_ACTIONS.length >= 78);
 });
 
 test("real-app mockup harness supports interactive in-memory mutations, resets, and custom routeOverrides", async () => {
@@ -349,4 +357,127 @@ test("commit-pinned phase manifests resolve state-specific notes and apply clean
     encoding: "utf8",
   });
   assert.match(out, /mockup-patch check: ok/);
+});
+
+test("Wave A templates.{list,get} mock-control parity, ThermiteClient calls, and NewCampaignTemplateModal helpers", async () => {
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+  const client = createThermiteClient({
+    baseUrl: "http://mockup.local",
+    fetch: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const handled = await ctrl.handleRequest(url, init);
+      assert.ok(handled, `Expected mock handler response for ${url}`);
+      return new Response(JSON.stringify(handled.body), {
+        status: handled.status ?? 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const listed = await client.call("templates.list", {});
+  assertMatchesActionOutput("templates.list", listed);
+  assert.equal(listed.templates.length, 7);
+  assert.deepEqual(listed.categories, ["compilers", "cpu-systems", "gpu-kernels", "ml-research"]);
+  assert.equal(listed.source, "remote");
+  assert.equal(listed.offlineMode, false);
+
+  const canonicalIds = [
+    "cuda-fp8-gemm",
+    "kv-cache-survey",
+    "llvm-pass-goal",
+    "matmul-cpu",
+    "rag-eval-synthesis",
+    "rust-json-parser",
+    "triton-flash-attn",
+  ];
+  assert.deepEqual(listed.templates.map((t) => t.id).sort(), canonicalIds);
+
+  // Every canonical starter resolves via templates.get, validates strictly, and has zero fake repo URLs.
+  for (const templateId of canonicalIds) {
+    const detail = await client.call("templates.get", { templateId });
+    assertMatchesActionOutput("templates.get", detail);
+    assert.equal(detail.id, templateId);
+    assert.doesNotMatch(detail.yaml, /^\s*repo\s*:\s*https?:\/\//im);
+    const strict = parseCampaignYaml(detail.yaml, { strict: true });
+    assert.equal(strict.valid, true, `${templateId}: ${strict.errors.join("; ")}`);
+    assert.deepEqual(strict.errors, []);
+  }
+
+  // Server-side query filters on templates.list.
+  const gpuOnly = await client.call("templates.list", { category: "gpu-kernels" });
+  assert.deepEqual(gpuOnly.templates.map((t) => t.id).sort(), [
+    "cuda-fp8-gemm",
+    "triton-flash-attn",
+  ]);
+  const researchOnly = await client.call("templates.list", { mode: "research" });
+  assert.deepEqual(researchOnly.templates.map((t) => t.id).sort(), [
+    "kv-cache-survey",
+    "rag-eval-synthesis",
+  ]);
+  const searchLlvm = await client.call("templates.list", { q: "llvm" });
+  assert.deepEqual(
+    searchLlvm.templates.map((t) => t.id),
+    ["llvm-pass-goal"],
+  );
+
+  // Unknown slug returns 404; malformed slug returns 400.
+  const notFound = await callMock(ctrl, "GET", "/v1/templates/nonexistent-starter");
+  assert.equal(notFound.status, 404);
+  const badSlug = await callMock(ctrl, "GET", "/v1/templates/Bad_Slug!");
+  assert.equal(badSlug.status, 400);
+
+  // Toggling offlineMode flips source -> "bundled" and offlineMode -> true.
+  await client.call("settings.update", { patch: { registries: { offlineMode: true } } });
+  const offlineList = await client.call("templates.list", {});
+  assertMatchesActionOutput("templates.list", offlineList);
+  assert.equal(offlineList.source, "bundled");
+  assert.equal(offlineList.offlineMode, true);
+  const offlineDetail = await client.call("templates.get", { templateId: "matmul-cpu" });
+  assertMatchesActionOutput("templates.get", offlineDetail);
+  assert.equal(offlineDetail.source, "bundled");
+  assert.equal(offlineDetail.offlineMode, true);
+
+  // Verify NewCampaignTemplateModal helpers & Tenet #2 (zero raw fetch("/v1/...") calls).
+  const uiRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const modalSrc = readFileSync(resolve(uiRoot, "src/app/NewCampaignTemplateModal.tsx"), "utf8");
+  const campaignsSrc = readFileSync(resolve(uiRoot, "src/app/CampaignsView.tsx"), "utf8");
+  assert.doesNotMatch(modalSrc, /\bfetch\s*\(/, "NewCampaignTemplateModal must use ThermiteClient");
+  assert.doesNotMatch(campaignsSrc, /\bfetch\s*\(/, "CampaignsView must use ThermiteClient");
+  assert.match(modalSrc, /client\.call\(\s*"templates\.list"/);
+  assert.match(modalSrc, /client\.call\(\s*"templates\.get"/);
+  assert.doesNotMatch(modalSrc, /examples\/registry\.json/);
+  assert.doesNotMatch(campaignsSrc, /examples\/registry\.json/);
+  assert.doesNotMatch(campaignsSrc, /Load matmul-cpu sample/);
+  assert.doesNotMatch(campaignsSrc, /Campaign mode/);
+  assert.match(campaignsSrc, /Change type \/ template…/);
+
+  const vite = await createServer({
+    root: uiRoot,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: "custom",
+    logLevel: "silent",
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const modalMod = (await vite.ssrLoadModule(
+      "/src/app/NewCampaignTemplateModal.tsx",
+    )) as typeof TemplateModalMod;
+    assert.equal(modalMod.formatTemplateSourceStatus("remote", false).pill, "Remote");
+    assert.equal(modalMod.formatTemplateSourceStatus("cache", false).pill, "Cache");
+    assert.equal(modalMod.formatTemplateSourceStatus("bundled", false).pill, "Bundled");
+    assert.equal(modalMod.formatTemplateSourceStatus("bundled", true).pill, "Offline");
+    assert.equal(modalMod.formatTemplateSourceStatus("remote", true).pill, "Offline");
+    assert.equal(
+      modalMod.filterCuratedTemplates(listed.templates, {
+        category: "gpu-kernels",
+        mode: "goal",
+        query: "fp8",
+      }).length,
+      1,
+    );
+    assert.equal(modalMod.filterBlankStarters({ mode: "research", query: "" }).length, 1);
+  } finally {
+    await vite.close();
+  }
 });

@@ -31,6 +31,7 @@ const SHA256_B = "b".repeat(64);
 const ip4 = (a: number, b: number, c: number, d: number) => `${a}.${b}.${c}.${d}`;
 const IMDS_IP = ip4(169, 254, 169, 254);
 const ALT_LOOPBACK_IP = ip4(127, 10, 20, 30);
+const PUBLIC_IP = ip4(93, 184, 216, 34);
 
 const BUNDLED_TEMPLATES: TemplatesRegistryV1 = {
   schemaVersion: 1,
@@ -338,7 +339,7 @@ test("createSystemRegistryClient: offlineMode and per-registry disable execute 0
     const offlineClient = createSystemRegistryClient({
       settings: offlineSettings,
       fetch: mockFetch,
-      resolveHost: async () => ["203.0.113.10"],
+      resolveHost: async () => [PUBLIC_IP],
       bundledPaths: { templates: fx.templatesPath, plugins: fx.pluginsPath, updates: null },
     });
 
@@ -367,7 +368,7 @@ test("createSystemRegistryClient: offlineMode and per-registry disable execute 0
     const partialClient = createSystemRegistryClient({
       settings: partialSettings,
       fetch: mockFetch,
-      resolveHost: async () => ["203.0.113.10"],
+      resolveHost: async () => [PUBLIC_IP],
       bundledPaths: { templates: fx.templatesPath, plugins: fx.pluginsPath, updates: null },
     });
 
@@ -526,7 +527,7 @@ test("createSystemRegistryClient: enforces SSRF checks (metadata, loopback, DNS 
     assert.equal(isLoopbackRegistryHost("::1"), true);
     assert.equal(isLoopbackRegistryHost("[::1]"), true);
     assert.equal(isLoopbackRegistryHost("::ffff:127.0.0.1"), true);
-    assert.equal(isLoopbackRegistryHost("203.0.113.10"), false);
+    assert.equal(isLoopbackRegistryHost(PUBLIC_IP), false);
 
     const blockedUrls = [
       `http://${IMDS_IP}/latest/meta-data/`,
@@ -542,7 +543,7 @@ test("createSystemRegistryClient: enforces SSRF checks (metadata, loopback, DNS 
     ];
     for (const url of blockedUrls) {
       await assert.rejects(
-        () => assertSafeRegistryUrl(url, { resolveHost: async () => ["203.0.113.10"] }),
+        () => assertSafeRegistryUrl(url, { resolveHost: async () => [PUBLIC_IP] }),
         (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
         `Expected SSRF rejection for ${url}`,
       );
@@ -571,7 +572,7 @@ test("createSystemRegistryClient: enforces SSRF checks (metadata, loopback, DNS 
         fetchCalls += 1;
         return new Response("should not execute", { status: 200 });
       },
-      resolveHost: async (host) => (host === "rebind.example.com" ? [IMDS_IP] : ["203.0.113.10"]),
+      resolveHost: async (host) => (host === "rebind.example.com" ? [IMDS_IP] : [PUBLIC_IP]),
       bundledPaths: { templates: fx.templatesPath, plugins: fx.pluginsPath, updates: null },
     });
 
@@ -614,7 +615,7 @@ test("createSystemRegistryClient: falls back gracefully to bundled JSON on HTTP 
     let behavior: "http500" | "network" | "redirect" | "badJson" | "badSchema" = "http500";
 
     const client = createSystemRegistryClient({
-      resolveHost: async () => ["203.0.113.10"],
+      resolveHost: async () => [PUBLIC_IP],
       bundledPaths: { templates: fx.templatesPath, plugins: fx.pluginsPath, updates: null },
       fetch: async () => {
         if (behavior === "http500") {

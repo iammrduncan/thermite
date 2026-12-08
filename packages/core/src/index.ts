@@ -13,6 +13,7 @@ export * from "./errors.ts";
 export * from "./git/index.ts";
 export * from "./kb/index.ts";
 export * from "./machine/index.ts";
+export * from "./net/index.ts";
 export * from "./plugin/index.ts";
 export * from "./policy/index.ts";
 export * from "./registries.ts";

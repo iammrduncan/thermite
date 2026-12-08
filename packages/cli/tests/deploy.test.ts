@@ -3192,3 +3192,12 @@ test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("deploy/thermite includes templates in container fallback CLI passthrough groups", async () => {
+  const script = await readFile(repoFile("deploy/thermite"), "utf8");
+  assert.match(
+    script,
+    /is_container_fallback_command\(\)\s*\{[\s\S]*\|templates\|[\s\S]*return 0/,
+    "deploy/thermite must list templates in is_container_fallback_command",
+  );
+});

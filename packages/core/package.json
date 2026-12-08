@@ -21,7 +21,8 @@
     "./git": "./src/git/index.ts",
     "./campaign": "./src/campaign/index.ts",
     "./registries": "./src/registries.ts",
-    "./telemetry": "./src/telemetry/index.ts"
+    "./telemetry": "./src/telemetry/index.ts",
+    "./net": "./src/net/index.ts"
   },
   "dependencies": {
     "zod": "4.6.7"

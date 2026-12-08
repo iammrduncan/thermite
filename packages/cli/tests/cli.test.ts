@@ -143,7 +143,9 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
   const initHelp = await invokeCli(["init", "--help"]);
   assert.equal(initHelp.code, 0);
   assert.ok(
-    initHelp.stdout.includes("--mode") && initHelp.stdout.includes("hill_climb|goal|research"),
+    initHelp.stdout.includes("--mode") &&
+      initHelp.stdout.includes("hill_climb|goal|research") &&
+      initHelp.stdout.includes("--template"),
   );
 
   const joinHelp = await invokeCli(["join", "--help"]);
@@ -3315,6 +3317,168 @@ test("CLI P2: init --mode goal multi-goal scaffold and remote Smart-HTTP pull (-
     const composeLogs = await invokeCli(["logs", "control", "--dry-run", "--json"], { cwd: dir });
     assert.equal(composeLogs.code, 0, composeLogs.stderr);
     assert.equal((composeLogs.json as { action: string }).action, "logs");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI Wave A: thermite init --template (online client, offline bundled fallback, overwrite guard, invalid IDs, --json)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-init-tpl-"));
+  try {
+    const remoteYaml = [
+      "name: cuda-fp8-gemm",
+      "mode: goal",
+      "device: cuda",
+      "editable_paths:",
+      "  - kernels/**",
+      "build: cmake --build build -j",
+      "goals:",
+      "  - id: g_compile",
+      "    run: cmake --build build --target fp8_gemm",
+      "",
+    ].join("\n");
+
+    const seenUrls: string[] = [];
+    const onlineFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.endsWith("/v1/templates/cuda-fp8-gemm")) {
+        return new Response(
+          JSON.stringify({
+            id: "cuda-fp8-gemm",
+            name: "FP8 CUDA GEMM Kernel",
+            mode: "goal",
+            categories: ["gpu-kernels"],
+            tags: ["cuda", "fp8", "gemm"],
+            summary: "Multi-goal CUDA kernel starter.",
+            yamlUrl: "https://usethermite.com/examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
+            sha256: "740dd3f404d547d295df84a60e5d126f6d6607bb1501120ef1bcff0fdaaaac7a",
+            device: "cuda",
+            yaml: remoteYaml,
+            source: "remote",
+            offlineMode: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          error: { code: "NOT_FOUND", message: 'Template "missing-one" not found.' },
+        }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    // 1. Online via Control client (`templates.get`) + `--json` + default `thermite.yaml` path
+    const onlineRes = await invokeCli(["init", "--template", "cuda-fp8-gemm", "--json"], {
+      cwd: dir,
+      env: { THERMITE_URL: "http://127.0.0.1:8800" },
+      fetch: onlineFetch,
+    });
+    assert.equal(onlineRes.code, 0, onlineRes.stderr);
+    assert.equal(seenUrls.at(-1), "http://127.0.0.1:8800/v1/templates/cuda-fp8-gemm");
+    assert.deepEqual(onlineRes.json, {
+      path: join(dir, "thermite.yaml"),
+      name: "cuda-fp8-gemm",
+      mode: "goal",
+      template: "cuda-fp8-gemm",
+      source: "remote",
+      overwritten: false,
+    });
+    const writtenOnline = await readFile(join(dir, "thermite.yaml"), "utf8");
+    assert.equal(parseCampaignYaml(writtenOnline, { strict: true }).valid, true);
+    assert.match(writtenOnline, /name: cuda-fp8-gemm/);
+
+    // 2. No-overwrite guard without `--force`, then `--force` + `--name` override
+    const noForce = await invokeCli(["init", "--template", "cuda-fp8-gemm"], {
+      cwd: dir,
+      env: { THERMITE_URL: "http://127.0.0.1:8800" },
+      fetch: onlineFetch,
+    });
+    assert.equal(noForce.code, 1);
+    assert.match(noForce.stderr, /File exists/i);
+
+    const forced = await invokeCli(
+      ["init", "--template", "cuda-fp8-gemm", "--name", "my-hopper-gemm", "--force", "--json"],
+      {
+        cwd: dir,
+        env: { THERMITE_URL: "http://127.0.0.1:8800" },
+        fetch: onlineFetch,
+      },
+    );
+    assert.equal(forced.code, 0, forced.stderr);
+    assert.equal((forced.json as { name: string; overwritten: boolean }).name, "my-hopper-gemm");
+    assert.equal((forced.json as { overwritten: boolean }).overwritten, true);
+    const writtenCustom = await readFile(join(dir, "thermite.yaml"), "utf8");
+    assert.match(writtenCustom, /^name: my-hopper-gemm$/m);
+    assert.equal(parseCampaignYaml(writtenCustom, { strict: true }).valid, true);
+
+    // 3. Offline fallback to bundled `examples/registry.json` with SHA-256 verification
+    const offlineFetch: typeof fetch = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:8800");
+    };
+    const offlineOut = join(dir, "offline-research.yaml");
+    const offlineRes = await invokeCli(
+      ["init", "--template", "kv-cache-survey", "--out", offlineOut, "--json"],
+      {
+        cwd: dir,
+        env: {},
+        fetch: offlineFetch,
+      },
+    );
+    assert.equal(offlineRes.code, 0, offlineRes.stderr);
+    assert.deepEqual(offlineRes.json, {
+      path: offlineOut,
+      name: "kv-cache-quant-survey",
+      mode: "research",
+      template: "kv-cache-survey",
+      source: "bundled",
+      overwritten: false,
+    });
+    const offlineYaml = await readFile(offlineOut, "utf8");
+    const strictOffline = parseCampaignYaml(offlineYaml, { strict: true });
+    assert.equal(strictOffline.valid, true, strictOffline.errors.join("; "));
+    assert.deepEqual(strictOffline.errors, []);
+
+    // 4. Online 404 NOT_FOUND and offline unknown template ID both fail cleanly (exit 1)
+    const missingOnline = await invokeCli(
+      ["init", "--template", "missing-one", "--out", join(dir, "m1.yaml")],
+      {
+        cwd: dir,
+        env: { THERMITE_URL: "http://127.0.0.1:8800" },
+        fetch: onlineFetch,
+      },
+    );
+    assert.equal(missingOnline.code, 1);
+    assert.match(missingOnline.stderr, /not found/i);
+    assert.equal(existsSync(join(dir, "m1.yaml")), false);
+
+    const missingOffline = await invokeCli(
+      ["init", "--template", "does-not-exist", "--out", join(dir, "m2.yaml")],
+      {
+        cwd: dir,
+        env: {},
+        fetch: offlineFetch,
+      },
+    );
+    assert.equal(missingOffline.code, 1);
+    assert.match(missingOffline.stderr, /Unknown template "does-not-exist"/);
+    assert.match(missingOffline.stderr, /matmul-cpu/);
+    assert.equal(existsSync(join(dir, "m2.yaml")), false);
+
+    // 5. Validation errors (exit 2): malformed template slug or combining --template with --mode
+    const badSlug = await invokeCli(["init", "--template", "../escape"], {
+      cwd: dir,
+      env: {},
+      fetch: offlineFetch,
+    });
+    assert.equal(badSlug.code, 2);
+    const conflictMode = await invokeCli(["init", "--template", "matmul-cpu", "--mode", "goal"], {
+      cwd: dir,
+      env: {},
+      fetch: offlineFetch,
+    });
+    assert.equal(conflictMode.code, 2);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

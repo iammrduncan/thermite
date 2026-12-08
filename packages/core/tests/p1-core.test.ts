@@ -1373,7 +1373,7 @@ describe("P1.4 Targetable Goals, ReDoS-Proof matchSafeGlob, selectGoalsForAttemp
   });
 });
 
-describe("P1.5 Multi-Scope Hierarchical KB, Path/Query/RRF, kb:read/write & 76 CORE_ACTIONS (REQ-096)", () => {
+describe("P1.5 Multi-Scope Hierarchical KB, Path/Query/RRF, kb:read/write & 78 CORE_ACTIONS (REQ-096)", () => {
   it("validates pure POSIX KB paths without node:path", () => {
     assert.equal(ATTEMPT_LOG_PREFIX, "attempt-log");
     assert.equal(MAX_KB_PATH_LEN, 512);
@@ -1448,8 +1448,8 @@ describe("P1.5 Multi-Scope Hierarchical KB, Path/Query/RRF, kb:read/write & 76 C
     assert.equal(virt?.snippet, "attempt log summary");
   });
 
-  it("enforces kb:read/kb:write, Door fail-closed collectionIds on deferred non-KB actions, and 76 CORE_ACTIONS contracts", async () => {
-    assert.equal(CORE_ACTIONS.length, 76);
+  it("enforces kb:read/kb:write, Door fail-closed collectionIds on deferred non-KB actions, and 78 CORE_ACTIONS contracts", async () => {
+    assert.equal(CORE_ACTIONS.length, 78);
     assert.equal(THERMITE_HEADERS.idea, "Thermite-Idea");
     assert.ok(CORE_CAPABILITIES.includes("kb:read"));
     assert.ok(CORE_CAPABILITIES.includes("kb:write"));

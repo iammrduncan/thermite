@@ -7,6 +7,7 @@ import {
 } from "../src/api/index.ts";
 import {
   type ComputeMachineRef,
+  canonicalDevicePool,
   createInitialState,
   deviceMatchesPool,
   getAllocationForMachine,
@@ -398,6 +399,144 @@ describe("shared device pool matching & multi-machine validation", () => {
     assert.equal(machineMatchesDevicePool(metalMachine, "mps"), true);
     assert.equal(machineMatchesDevicePool(cpuMachine, "mps"), false);
     assert.equal(machineMatchesDevicePool(vulkanMachine, "vulkan-gpu"), true);
+  });
+
+  it("separates NVIDIA CUDA mps/mig from Apple metal while keeping CUDA capability matching intact (GAP-X07)", () => {
+    assert.equal(canonicalDevicePool("metal"), "metal");
+    assert.equal(canonicalDevicePool("mlx"), "metal");
+    assert.equal(canonicalDevicePool("cuda"), "cuda");
+    assert.equal(canonicalDevicePool("mig"), "cuda");
+    assert.equal(canonicalDevicePool("cuda-mps"), "cuda");
+    assert.equal(canonicalDevicePool("vulkan-gpu"), "vulkan");
+    assert.notEqual(canonicalDevicePool("mps"), "metal");
+
+    const cudaMpsDev = {
+      id: "cuda-0",
+      kind: "cuda",
+      name: "NVIDIA A100 80GB (MPS)",
+      memoryBytes: 80 * GiB,
+      capabilities: ["cuda", "gpu", "mps", "driver:570.124.06"],
+      fractionalCapabilities: {
+        supported: true,
+        modes: ["exclusive", "mps_soft", "unisolated_time_slice"] as const,
+        mpsPipeDir: "/tmp/nvidia-mps",
+      },
+    };
+    const cudaMpsSoftOnlyDev = {
+      id: "cuda-1",
+      kind: "cuda",
+      name: "NVIDIA A100 80GB",
+      memoryBytes: 80 * GiB,
+      capabilities: ["cuda", "gpu"],
+      fractionalCapabilities: {
+        supported: true,
+        modes: ["exclusive", "mps_soft"] as const,
+        mpsPipeDir: "/tmp/nvidia-mps",
+      },
+    };
+    const cudaMigDev = {
+      id: "cuda-0:mig-0",
+      kind: "cuda",
+      name: "NVIDIA H100 [MIG 1g.10gb]",
+      memoryBytes: 10 * GiB,
+      capabilities: ["cuda", "gpu", "mig", "mig:1g.10gb"],
+      fractionalCapabilities: {
+        supported: true,
+        modes: ["mig", "exclusive"] as const,
+        migInstance: true,
+      },
+    };
+    const legacyMigKindDev = {
+      id: "mig-0",
+      kind: "mig",
+      name: "NVIDIA MIG Slice",
+      memoryBytes: 10 * GiB,
+      capabilities: ["cuda", "mig"],
+    };
+    const cudaPlainDev = {
+      id: "cuda-2",
+      kind: "cuda",
+      name: "NVIDIA RTX 4090",
+      memoryBytes: 24 * GiB,
+      capabilities: ["cuda", "gpu", "sm_89"],
+    };
+
+    // NVIDIA CUDA MPS must stay in "cuda" and NEVER match Apple "metal" / "mlx".
+    assert.equal(deviceMatchesPool(cudaMpsDev, "cuda"), true);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "gpu"), true);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "metal"), false);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "mlx"), false);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "mig"), false);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "cpu"), false);
+    // CUDA "mps" and driver capability matching stay intact.
+    assert.equal(deviceMatchesPool(cudaMpsDev, "mps"), true);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "cuda-mps"), true);
+    assert.equal(deviceMatchesPool(cudaMpsDev, "driver:570.124.06"), true);
+    assert.equal(deviceMatchesPool(cudaMpsSoftOnlyDev, "mps"), true);
+    assert.equal(deviceMatchesPool(cudaMpsSoftOnlyDev, "metal"), false);
+
+    // NVIDIA MIG stays in "cuda", matches "mig", never matches "metal" or "mps".
+    assert.equal(deviceMatchesPool(cudaMigDev, "cuda"), true);
+    assert.equal(deviceMatchesPool(cudaMigDev, "mig"), true);
+    assert.equal(deviceMatchesPool(cudaMigDev, "mig:1g.10gb"), true);
+    assert.equal(deviceMatchesPool(cudaMigDev, "metal"), false);
+    assert.equal(deviceMatchesPool(cudaMigDev, "mps"), false);
+    assert.equal(deviceMatchesPool(legacyMigKindDev, "cuda"), true);
+    assert.equal(deviceMatchesPool(legacyMigKindDev, "mig"), true);
+    assert.equal(deviceMatchesPool(legacyMigKindDev, "metal"), false);
+
+    // Plain CUDA matches "cuda" and "sm_89", not "mps", "mig", or "metal".
+    assert.equal(deviceMatchesPool(cudaPlainDev, "cuda"), true);
+    assert.equal(deviceMatchesPool(cudaPlainDev, "sm_89"), true);
+    assert.equal(deviceMatchesPool(cudaPlainDev, "mps"), false);
+    assert.equal(deviceMatchesPool(cudaPlainDev, "mig"), false);
+    assert.equal(deviceMatchesPool(cudaPlainDev, "metal"), false);
+
+    // Apple Metal still accepts "metal", "mlx", and PyTorch "mps", never "cuda" or "mig".
+    const metalDev = metalMachine.devices[1];
+    assert.ok(metalDev);
+    assert.equal(deviceMatchesPool(metalDev, "metal"), true);
+    assert.equal(deviceMatchesPool(metalDev, "mlx"), true);
+    assert.equal(deviceMatchesPool(metalDev, "mps"), true);
+    assert.equal(deviceMatchesPool(metalDev, "cuda"), false);
+    assert.equal(deviceMatchesPool(metalDev, "mig"), false);
+
+    const cudaMpsMachine: ComputeMachineRef = {
+      machineId: "m-a100-mps",
+      name: "gpu-a100",
+      status: "online",
+      wallPassed: true,
+      devices: [cudaMpsDev],
+    };
+    const cudaPlainMachine: ComputeMachineRef = {
+      machineId: "m-4090",
+      name: "gpu-4090",
+      status: "online",
+      wallPassed: true,
+      devices: [cudaPlainDev],
+    };
+    assert.equal(machineMatchesDevicePool(cudaMpsMachine, "cuda"), true);
+    assert.equal(machineMatchesDevicePool(cudaMpsMachine, "metal"), false);
+    assert.equal(machineMatchesDevicePool(cudaMpsMachine, "mlx"), false);
+    assert.equal(machineMatchesDevicePool(cudaMpsMachine, "mps"), true);
+    assert.equal(machineMatchesDevicePool(cudaPlainMachine, "mig"), false);
+    assert.equal(machineMatchesDevicePool(cudaPlainMachine, "mps"), false);
+
+    const metalOnCudaOnly = validateComputePoolMatch({
+      mode: "hill_climb",
+      device: "metal",
+      machines: [cudaMpsMachine],
+    });
+    assert.equal(metalOnCudaOnly.ok, false);
+    assert.deepEqual(metalOnCudaOnly.matchedMachineIds, []);
+
+    const cudaOnCudaMps = validateComputePoolMatch({
+      mode: "hill_climb",
+      device: "cuda",
+      machines: [cudaMpsMachine, metalMachine],
+    });
+    assert.equal(cudaOnCudaMps.ok, true);
+    assert.deepEqual(cudaOnCudaMps.matchedMachineIds, ["m-a100-mps"]);
   });
 
   it("extracts allocations for both legacy flat machineId and machines[]", () => {

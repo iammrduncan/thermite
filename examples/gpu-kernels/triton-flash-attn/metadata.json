@@ -1,0 +1,9 @@
+{
+  "id": "triton-flash-attn",
+  "name": "Triton FlashAttention",
+  "mode": "hill_climb",
+  "device": "cuda",
+  "categories": ["gpu-kernels"],
+  "tags": ["triton", "cuda", "attention"],
+  "summary": "Reduce forward+backward kernel latency with numerical equivalence guard."
+}

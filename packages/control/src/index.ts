@@ -14,6 +14,7 @@ export * from "./plugins/git-sync/index.ts";
 export * from "./plugins/nats/index.ts";
 export * from "./providers/index.ts";
 export * from "./record/index.ts";
+export * from "./registries.ts";
 export * from "./resources.ts";
 export * from "./runtime.ts";
 export * from "./secrets.ts";

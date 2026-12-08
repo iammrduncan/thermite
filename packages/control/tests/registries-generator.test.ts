@@ -92,6 +92,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
       `Expected --check to pass.\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
     );
     assert.match(res.stdout, /generate-registries: up to date/);
+    assert.match(res.stdout, /7 templates/);
     assert.match(res.stdout, /15 plugins \[2 bundled\]/);
   });
 
@@ -124,35 +125,53 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
   });
 
-  it("validates starter matmul-cpu template, synced YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
+  it("validates all 7 canonical starter templates, synced YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
     const templatesReg = TemplatesRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "examples/registry.json"), "utf8")),
     );
     assert.equal(templatesReg.schemaVersion, 1);
+    assert.equal(templatesReg.templates.length, 7);
+    const expectedIds = [
+      "cuda-fp8-gemm",
+      "kv-cache-survey",
+      "llvm-pass-goal",
+      "matmul-cpu",
+      "rag-eval-synthesis",
+      "rust-json-parser",
+      "triton-flash-attn",
+    ];
+    assert.deepEqual(
+      templatesReg.templates.map((t) => t.id),
+      expectedIds,
+    );
     const matmul = templatesReg.templates.find((t) => t.id === "matmul-cpu");
     assert.ok(matmul, "Expected matmul-cpu starter template in examples/registry.json");
     assert.equal(matmul.mode, "hill_climb");
-    assert.deepEqual(matmul.categories, ["CPU & Systems"]);
-    assert.deepEqual(matmul.tags, ["cpu", "c", "optimization"]);
+    assert.deepEqual(matmul.categories, ["cpu-systems"]);
+    assert.deepEqual(matmul.tags, ["cpu", "c", "simd"]);
     assert.equal(
       matmul.yamlUrl,
       "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
     );
 
-    const srcYamlBytes = readFileSync(
-      join(REPO_ROOT, "examples/cpu-systems/matmul-cpu/thermite.yaml"),
-    );
-    const siteYamlBytes = readFileSync(
-      join(REPO_ROOT, "docs/_site/public/examples/cpu-systems/matmul-cpu/thermite.yaml"),
-    );
-    assert.equal(srcYamlBytes.equals(siteYamlBytes), true);
-    const expectedSha = createHash("sha256").update(srcYamlBytes).digest("hex");
-    assert.equal(matmul.sha256, expectedSha);
-
-    const parsedYaml = parseCampaignYaml(srcYamlBytes.toString("utf8"), { strict: true });
-    assert.equal(parsedYaml.valid, true, parsedYaml.errors.join("; "));
-    assert.equal(parsedYaml.mode, "hill_climb");
-    assert.deepEqual(parsedYaml.errors, []);
+    for (const tpl of templatesReg.templates) {
+      const cat = tpl.categories[0];
+      assert.ok(cat, `Expected at least one category for template "${tpl.id}"`);
+      const relYaml = `examples/${cat}/${tpl.id}/thermite.yaml`;
+      const srcYamlBytes = readFileSync(join(REPO_ROOT, relYaml));
+      const siteYamlBytes = readFileSync(join(REPO_ROOT, "docs/_site/public", relYaml));
+      assert.equal(
+        srcYamlBytes.equals(siteYamlBytes),
+        true,
+        `Site YAML mirror must match source bytes for ${tpl.id}`,
+      );
+      const expectedSha = createHash("sha256").update(srcYamlBytes).digest("hex");
+      assert.equal(tpl.sha256, expectedSha, `SHA-256 mismatch for ${tpl.id}`);
+      const parsedYaml = parseCampaignYaml(srcYamlBytes.toString("utf8"), { strict: true });
+      assert.equal(parsedYaml.valid, true, `${tpl.id}: ${parsedYaml.errors.join("; ")}`);
+      assert.equal(parsedYaml.mode, tpl.mode, `Mode mismatch for ${tpl.id}`);
+      assert.deepEqual(parsedYaml.errors, []);
+    }
 
     const forbiddenTags = new Set([
       "remote_push",

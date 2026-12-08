@@ -1,13 +1,17 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import type * as Api from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
 import type { ReasoningEffort } from "@thermite/core/machine";
+import { TEMPLATE_ID_RE, TemplatesRegistryV1Schema } from "@thermite/core/registries";
 import { type LogEntry, LogEntrySchema } from "@thermite/core/telemetry";
 import { detectHostHardware, loadRunnerPluginModule } from "@thermite/runner";
 import {
@@ -103,6 +107,121 @@ function extractYamlName(yaml: S): S | undefined {
   const q = (raw[0] === '"' && raw.at(-1) === '"') || (raw[0] === "'" && raw.at(-1) === "'");
   return (q ? raw.slice(1, -1).trim() : raw) || undefined;
 }
+function replaceYamlName(yaml: S, name: S): S {
+  const rendered = /^[A-Za-z0-9._-]+$/.test(name) ? name : JSON.stringify(name);
+  if (/^\s*name\s*:/m.test(yaml)) {
+    return yaml.replace(/^(\s*name\s*:).*$/m, `$1 ${rendered}`);
+  }
+  return `name: ${rendered}\n${yaml}`;
+}
+function resolveBundledExamplesDir(ctx: CliContext): S | null {
+  const candidates = [
+    ctx.io.env.THERMITE_EXAMPLES_DIR?.trim()
+      ? resolve(ctx.io.cwd, ctx.io.env.THERMITE_EXAMPLES_DIR.trim())
+      : "",
+    resolve(dirname(fileURLToPath(import.meta.url)), "../../..", "examples"),
+    resolve(ctx.io.cwd, "examples"),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "registry.json"))) return dir;
+  }
+  return null;
+}
+async function loadBundledTemplate(
+  templateId: S,
+  ctx: CliContext,
+): Promise<Readonly<{ yaml: S; mode: Mode; templateId: S; source: "bundled" }>> {
+  const examplesDir = resolveBundledExamplesDir(ctx);
+  if (!examplesDir) {
+    throw new Err.ThermiteError(
+      "NOT_FOUND",
+      `Control is unreachable and bundled starter templates could not be located.`,
+    );
+  }
+  const rawReg = await readFile(join(examplesDir, "registry.json"), "utf8");
+  const parsedReg = TemplatesRegistryV1Schema.safeParse(JSON.parse(rawReg));
+  if (!parsedReg.success) {
+    throw new Err.ThermiteError("INTERNAL", "Bundled template registry is malformed.");
+  }
+  const entry = parsedReg.data.templates.find((t) => t.id === templateId);
+  if (!entry) {
+    const avail = parsedReg.data.templates
+      .map((t) => t.id)
+      .sort()
+      .join(", ");
+    throw new Err.ThermiteError(
+      "NOT_FOUND",
+      `Unknown template "${templateId}". Available templates: ${avail || "(none)"}.`,
+    );
+  }
+  const rootPrefix = `${resolve(examplesDir)}${sep}`;
+  let yamlPath: S | null = null;
+  for (const cat of entry.categories) {
+    if (!TEMPLATE_ID_RE.test(cat) || !TEMPLATE_ID_RE.test(entry.id)) continue;
+    const candidate = resolve(examplesDir, cat, entry.id, "thermite.yaml");
+    if (candidate.startsWith(rootPrefix) && existsSync(candidate)) {
+      yamlPath = candidate;
+      break;
+    }
+  }
+  if (!yamlPath) {
+    throw new Err.ThermiteError(
+      "NOT_FOUND",
+      `Bundled YAML for template "${templateId}" was not found.`,
+    );
+  }
+  const yaml = await readFile(yamlPath, "utf8");
+  const digest = createHash("sha256").update(yaml, "utf8").digest("hex");
+  if (digest !== entry.sha256) {
+    throw new Err.ThermiteError(
+      "INTERNAL",
+      `Integrity check failed for bundled template "${templateId}" (SHA-256 mismatch).`,
+    );
+  }
+  return { yaml, mode: entry.mode, templateId: entry.id, source: "bundled" };
+}
+async function resolveTemplateYaml(
+  templateId: S,
+  ctx: CliContext,
+): Promise<Readonly<{ yaml: S; mode: Mode; templateId: S; source: Api.TemplateSource }>> {
+  const timedFetch: typeof fetch = async (input, init) => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 3_000);
+    timer.unref();
+    const upstream = init?.signal;
+    const onAbort = () => ac.abort();
+    if (upstream?.aborted) ac.abort();
+    else upstream?.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await ctx.io.fetch(input, { ...init, signal: ac.signal });
+    } finally {
+      clearTimeout(timer);
+      upstream?.removeEventListener("abort", onAbort);
+    }
+  };
+  try {
+    const client = createThermiteClient({
+      baseUrl: ctx.baseUrl,
+      token: ctx.token,
+      fetch: timedFetch,
+    });
+    const detail = await client.call("templates.get", { templateId });
+    return {
+      yaml: detail.yaml,
+      mode: detail.mode,
+      templateId: detail.id,
+      source: detail.source,
+    };
+  } catch (err) {
+    if (Err.isThermiteError(err)) {
+      if (err.code === "NOT_FOUND" || err.code === "VALIDATION_ERROR") throw err;
+      if ((err.code === "UNAUTHORIZED" || err.code === "FORBIDDEN") && ctx.token) {
+        throw err;
+      }
+    }
+    return loadBundledTemplate(templateId, ctx);
+  }
+}
 async function fetchJson(ctx: CliContext, url: S, init: RequestInit, label: S): Promise<V> {
   const res = await ctx.io.fetch(url, init);
   const text = await res.text();
@@ -193,11 +312,48 @@ function makeLifecycle([action, hdr, extra]: readonly [Life, S, S]): ErgonomicCo
 }
 const initCmd: Fn = async (v, _p, ctx) => {
   const { cwd } = ctx.io;
+  const outPath = resolve(cwd, String(v.out ?? "thermite.yaml"));
+  const overwritten = existsSync(outPath);
+
+  if (v.template !== undefined) {
+    const rawTpl = String(v.template).trim();
+    if (!rawTpl || !TEMPLATE_ID_RE.test(rawTpl)) {
+      usageErr(`Invalid --template "${rawTpl}" (expected lowercase slug like "matmul-cpu").`);
+    }
+    if (v.mode !== undefined) {
+      usageErr('Cannot combine "--template" with "--mode".');
+    }
+    const customName =
+      v.name !== undefined
+        ? String(v.name).trim() || usageErr("Campaign --name must not be empty.")
+        : undefined;
+    if (overwritten && v.force !== true) throw new Error(`File exists: ${outPath} (use --force).`);
+    const resolved = await resolveTemplateYaml(rawTpl, ctx);
+    const finalYaml = customName ? replaceYamlName(resolved.yaml, customName) : resolved.yaml;
+    const check = parseCampaignYaml(finalYaml);
+    if (!check.valid) {
+      throw new Error(
+        `Template "${resolved.templateId}" produced invalid campaign YAML: ${check.errors.join("; ")}`,
+      );
+    }
+    const name = customName ?? extractYamlName(finalYaml) ?? resolved.templateId;
+    await mkdir(dirname(outPath), { recursive: true });
+    await writeFile(outPath, finalYaml, "utf8");
+    return {
+      data: {
+        path: outPath,
+        name,
+        mode: resolved.mode,
+        template: resolved.templateId,
+        source: resolved.source,
+        overwritten,
+      },
+    };
+  }
+
   const mode = (v.mode as Mode | undefined) ?? "hill_climb";
   const def = basename(cwd).replace(/[^A-Za-z0-9._-]/g, "-") || "campaign";
   const name = String(v.name ?? def).trim() || usageErr("Campaign --name must not be empty.");
-  const outPath = resolve(cwd, String(v.out ?? "thermite.yaml"));
-  const overwritten = existsSync(outPath);
   if (overwritten && v.force !== true) throw new Error(`File exists: ${outPath} (use --force).`);
   await mkdir(dirname(outPath), { recursive: true });
   await writeFile(outPath, renderTemplate(mode, name), "utf8");
@@ -1020,7 +1176,12 @@ const logsTailCmd: Fn = async (v, _pos, ctx) => {
 };
 
 const ROWS: readonly DefRow[] = [
-  ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
+  [
+    "init||Scaffold thermite.yaml.",
+    "mode:hill_climb|goal|research template name out force:b",
+    0,
+    initCmd,
+  ],
   [
     "run|[file]|Dry-run or start campaign.",
     "name repoUrl dryRun:b live:b machineIds:a provider model effort:default|off|low|medium|high|xhigh",

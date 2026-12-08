@@ -1,7 +1,9 @@
 {
   "id": "matmul-cpu",
-  "name": "CPU Matrix Multiply",
-  "categories": ["CPU & Systems"],
-  "tags": ["cpu", "c", "optimization"],
-  "summary": "Zero-GPU starter hill-climb optimizing dense square matrix multiplication with deterministic correctness checks and paired wall-clock timing across visible and held-out sizes."
+  "name": "Matrix Multiply (CPU)",
+  "mode": "hill_climb",
+  "device": "cpu",
+  "categories": ["cpu-systems"],
+  "tags": ["cpu", "c", "simd"],
+  "summary": "Optimize C GEMM inner loop for lower time_ms under a strict max_abs_err guard."
 }
