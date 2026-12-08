@@ -3,7 +3,7 @@
   "title": "v1 Mockup Parity (Waves A–E)",
   "summary": "Real inline patches for curated templates (Wave A), inline plugin/Control/runner updates (Wave B), optional Skills & MCP (Wave C), Explorer Saved Views & streaming export + bundled default-ON Dashboards plugin in side nav (Wave D), and Magnesium/UI parity fixes (Wave E).",
   "phaseDoc": "docs/plan/v1/phases/v1-mockup-parity.md",
-  "baseCommit": "b1329b941082c50a1f2daf3161ba73ff7a14fd40",
+  "baseCommit": "7002a8d0cfcec163a8aa9ce2d8aaf9501b9260a9",
   "defaultScenario": "active-lab",
   "tabs": [
     {
@@ -58,51 +58,19 @@
   "notes": [
     {
       "paths": ["#/campaigns/new", "#/campaigns"],
-      "when": { "offline": "on" },
-      "title": "Curated Template Picker & Campaigns (Offline Mode)",
-      "wave": "Wave A + Wave C",
-      "req": "REQ-101 · REQ-103",
-      "surface": "packages/ui/src/app/CampaignsView.tsx (inline ui.patch)",
-      "slots": ["Core IA: Campaigns", "campaign.advanced.section (Wave C)"],
-      "whatChanges": "Offline mode ON: CampaignsView opens NewCampaignTemplateModal strictly over bundled examples/registry.json (7 curated starters, 0 outbound fetches). Removes the redundant Campaign mode switcher from the New campaign form (type & template are chosen in the modal and shown in the header with 'Change type / template…').",
-      "why": "Every campaign starts from a fast visual picker without adding a 6th core nav item; offline/air-gapped deployments still get all 7 bundled starters with zero outbound network calls.",
-      "checks": [
-        "Filter by category rail, mode segmented control, or instant search inside the real CampaignsView modal.",
-        "Pick a template (e.g. FP8 CUDA GEMM Kernel) and verify the real CampaignsView form & live YAML aside update.",
-        "Expand the Advanced fold (with new rotating M.Fold chevron) to check the conditional Skills & MCP override card."
-      ],
-      "openQuestion": "Confirm 7 bundled starters + live git.preflight (zero static Git-mode tags on template cards)."
-    },
-    {
-      "paths": ["#/campaigns/new", "#/campaigns"],
       "title": "Curated Template Picker & Campaigns Authoring",
       "wave": "Wave A + Wave C + Wave E",
       "req": "REQ-101 · REQ-103 · REQ-105",
       "surface": "packages/ui/src/app/CampaignsView.tsx (inline ui.patch)",
       "slots": ["Core IA: Campaigns", "campaign.advanced.section (Wave C)"],
-      "whatChanges": "Patched inline in CampaignsView.tsx: launches Miro-style NewCampaignTemplateModal (Categories + Campaign Type left rail, 3 Start blank cards, 7 curated starters), removes the redundant Campaign mode switcher from the New campaign form (form is pre-populated for the selected type/template, shown in the header alongside 'Change type / template…'), and adds rotating chevrons on M.Fold sections.",
-      "why": "Replaces single-sample bootstrapping with cross-mode starters (Goal, Hill-Climb, Research) while keeping live git.preflight as the single source of truth for Git sync posture.",
+      "whatChanges": "Patched inline in CampaignsView.tsx: launches NewCampaignTemplateModal (Categories + Campaign Type left rail, 3 Start blank cards, and 7 bundled starters across GPU Kernels, CPU Systems, ML Research, and Compilers), removes the redundant Campaign mode switcher from the New campaign form (selected type & template appear in the header alongside 'Change type / template…'), automatically reconciles attached machines to match the selected template's device pool, and mounts the conditional Skills & MCP override card inside the Advanced fold across all 3 campaign modes.",
+      "why": "Every campaign starts from a fast visual picker with cross-mode starters (Hill-Climb, Goal, Research) without adding a 6th core nav item, while live git preflight remains the single source of truth for Git sync posture and bundled starters keep working in Fully offline mode.",
       "checks": [
-        "Click Use template on FP8 CUDA GEMM Kernel or KV Cache Quantization Survey and watch the real form populate.",
-        "Click Change template… in the Campaigns WorkbenchBar to re-open the picker.",
-        "Toggle Skills ON/OFF in the top bar and inspect the Advanced fold."
+        "Click Use template on FP8 CUDA GEMM Kernel and verify gpu-node-a attaches automatically with 0 preflight errors and an enabled Launch campaign button.",
+        "Click Change type / template… in the Campaigns WorkbenchBar to re-open the picker, or pick KV Cache Quantization Survey (Research) and expand Advanced to inspect the Skills & MCP override card.",
+        "Disable skills-mcp in Setup › Plugins and return here to confirm the Skills & MCP section unmounts completely (0 DOM)."
       ],
       "openQuestion": "Confirm 7 bundled starters + live git.preflight (zero static Git-mode tags on template cards)."
-    },
-    {
-      "paths": ["#/setup/plugins"],
-      "when": { "offline": "on" },
-      "title": "Inline Plugin Updates — Offline Mode (0 Fetches)",
-      "wave": "Wave B",
-      "req": "REQ-102",
-      "surface": "packages/ui/src/app/SetupView.tsx · PluginsTab (inline ui.patch)",
-      "slots": ["Core IA: Setup › Plugins"],
-      "whatChanges": "Offline mode ON: Setup › Plugins renders a calm inline offline notice above Installed plugins and suppresses external registry update checks (0 outbound fetches). Every installed plugin row stays clean and usable locally.",
-      "why": "Air-gapped labs must never make surprise outbound fetches or show broken update badges when Fully offline mode is enabled.",
-      "checks": [
-        "Verify the inline offline notice appears right inside Setup › Plugins (no modal).",
-        "Toggle Offline -> OFF in the top bar and watch inline Update all (3) + per-row Update to vX.Y.Z buttons appear."
-      ]
     },
     {
       "paths": ["#/setup/plugins"],
@@ -111,29 +79,14 @@
       "req": "REQ-102",
       "surface": "packages/ui/src/app/SetupView.tsx · PluginsTab (inline ui.patch)",
       "slots": ["Core IA: Setup › Plugins"],
-      "whatChanges": "Patched inline inside SetupView.tsx's real PluginsTab: shows a calm '3 plugin updates available' callout with an inline 'Update all (3)' button above Installed plugins, plus inline 'vX.Y.Z available' status, release note, and 'Update to vX.Y.Z' button on each out-of-date row (p2p-webrtc, knowledge-semantic, machinelearning-models). Multi-file ESM plugins honestly display 'Restart recommended' after upgrading.",
-      "why": "Operators manage plugins in one place — updates belong directly on the real plugin rows rather than a separate page or popup dialog, writing atomically into writable $THERMITE_DATA_DIR/plugins/<slug>.",
+      "whatChanges": "Patched inline inside SetupView.tsx's real PluginsTab: shows a calm '3 plugin updates available' callout with a secondary 'Update all (3)' button (keeping 'Install plugin' as the sole primary CTA), plus inline 'vX.Y.Z available' status, release note, and responsive 'Update to vX.Y.Z' controls on each out-of-date row (p2p-webrtc, knowledge-semantic, machinelearning-models). Multi-file plugins honestly display 'Restart recommended' after upgrading, Dashboards carries a non-disableable Core badge, and enabling Setup › System › Fully offline mode swaps the update callout for a calm inline offline notice with 0 outbound fetches.",
+      "why": "Operators manage plugins in one place — updates belong directly on the real plugin rows rather than a separate page or popup dialog, and air-gapped labs must see a clear offline state without broken update badges.",
       "checks": [
-        "Click Update to v1.1.0 directly on the p2p-webrtc row and verify inline version bump + honest 'Restart recommended' status.",
-        "Click Update all (2) to upgrade remaining plugins inline.",
-        "Toggle Offline ON in the top bar to verify 0-fetch offline behavior."
+        "Click Update to v1.1.0 directly on the p2p-webrtc row and verify inline version bump + honest 'Restart recommended' status (and verify responsive wrapping at 390px).",
+        "Click Update all (2) to upgrade remaining plugins inline, and verify Dashboards shows a Core badge with no Disable or Uninstall buttons.",
+        "Enable Fully offline mode in Setup › System and return here to verify the inline offline notice replaces remote update actions."
       ],
-      "openQuestion": "Confirm writable $THERMITE_DATA_DIR/plugins/<slug> overlay + zero-dep streaming Node zlib/USTAR extractor."
-    },
-    {
-      "paths": ["#/setup/skills-mcp"],
-      "when": { "skillsMcp": "off" },
-      "title": "Skills & MCP Disabled (0 Tabs · 0 UI Bytes)",
-      "wave": "Wave C",
-      "req": "REQ-103",
-      "surface": "plugins/skills-mcp · SetupView.tsx › setup.section",
-      "slots": ["setup.section", "campaign.advanced.section"],
-      "whatChanges": "Skills toggle is OFF: plugins/skills-mcp is completely unmounted from SetupView's real left nav rail and CampaignsView's Advanced fold (0 tabs, 0 processes, 0 timers, 0 DB tables, 0 UI bytes per Tenet #3).",
-      "why": "Default-OFF optional plugins must leave zero UI chrome or runtime cost when disabled.",
-      "checks": [
-        "Confirm 'Skills & MCP' does NOT appear in the Setup left tab rail.",
-        "Toggle Skills -> ON in the top bar and watch 'Skills & MCP' mount live inside Setup."
-      ]
+      "openQuestion": "Confirm writable data-dir plugin overlay + zero-dep streaming Node zlib/USTAR extractor."
     },
     {
       "paths": ["#/setup/skills-mcp"],
@@ -142,42 +95,27 @@
       "req": "REQ-103",
       "surface": "plugins/skills-mcp · SetupView.tsx › setup.section",
       "slots": ["setup.section", "campaign.advanced.section"],
-      "whatChanges": "Mounted live into SetupView's setup.section slot with a clean 3-section IA: (1) Skills — multi-file skill packages (SKILL.md + references/templates/scripts) with a dedicated + Add skill modal and expandable file list; (2) MCP Servers — separate list with dedicated + Add MCP server modal (Remote HTTP vs Local Stdio) and expandable per-tool active/inactive toggles; (3) Agent Access Matrix — clean Agent Role × Skill/MCP checkbox grid inheriting into Campaigns › Advanced.",
-      "why": "Skills and MCP servers are distinct concepts and belong in separate forms/lists. Operators need to see multi-file skill packages, toggle individual MCP tools on/off, and assign defaults cleanly in one role matrix without clutter.",
+      "whatChanges": "Mounted live into SetupView's setup.section slot with a clean 3-section IA: (1) Skills — multi-file skill packages (SKILL.md + references/templates/scripts) with a dedicated + Add skill modal and expandable file list; (2) MCP Servers — separate list with dedicated + Add MCP server modal (Remote HTTP vs Local Stdio), responsive mobile wrapping, and expandable per-tool active/inactive toggles; (3) Agent Access Matrix — Agent Role × Skill/MCP checkbox grid inheriting into Campaigns › Advanced.",
+      "why": "Skills and MCP servers are distinct concepts and belong in separate forms/lists. Keeping skills-mcp as an optional default-OFF plugin guarantees 0 tabs, 0 processes, 0 timers, 0 DB tables, and 0 UI bytes when disabled.",
       "checks": [
         "Click Files (N) on any skill to inspect its package files, and open + Add skill (dedicated to skill packages, not MCP).",
         "Click Tools (2/3) on an MCP server to toggle individual tools on/off, and open + Add MCP server (Remote HTTP vs Local Stdio).",
-        "Use the Agent Access Matrix at the bottom to toggle default roles per Skill or MCP server (locked icons mark Core Trust-Wall boundaries)."
+        "Use the Agent Access Matrix at the bottom to toggle default roles per Skill or MCP server, then disable skills-mcp in Setup › Plugins to verify the tab unmounts cleanly."
       ],
       "openQuestion": "Confirm 12th domain-agnostic UI slot campaign.advanced.section and default-OFF plugins/skills-mcp."
     },
     {
       "paths": ["#/setup/system"],
-      "when": { "offline": "on" },
-      "title": "Control Updates — Offline Mode",
+      "title": "Inline Control Updates & Offline Mode in Setup › System",
       "wave": "Wave B",
       "req": "REQ-102",
       "surface": "packages/ui/src/app/SetupView.tsx · SystemTab (inline ui.patch)",
       "slots": ["Core IA: Setup › System"],
-      "whatChanges": "Offline mode ON: Setup › System shows only Control's local version with external release checks paused (0 outbound calls). Runner versions and upgrade commands live strictly on Compute.",
-      "why": "One home, one word: Setup › System owns Control health & Control release status; Compute owns enrolled runner versions & drift.",
-      "checks": [
-        "Confirm Setup › System shows only Control status (no runner table here).",
-        "Toggle Offline -> OFF to see the Control v1.0.0-alpha.1 update callout appear inline."
-      ]
-    },
-    {
-      "paths": ["#/setup/system"],
-      "title": "Inline Control Updates in Setup › System",
-      "wave": "Wave B",
-      "req": "REQ-102",
-      "surface": "packages/ui/src/app/SetupView.tsx · SystemTab (inline ui.patch)",
-      "slots": ["Core IA: Setup › System"],
-      "whatChanges": "Patched inline inside SetupView.tsx's real SystemTab: adds a focused 'Control updates' group right beneath Control health showing Control version vs releases.json and copyable 'thermite update'. Runner versions and join.sh --upgrade live strictly on the Compute machine list & MachineDetail.",
-      "why": "One home, one word: keeps Setup › System focused strictly on Control while Compute owns runner fleet versions and upgrades.",
+      "whatChanges": "Patched inline inside SetupView.tsx's real SystemTab: adds a focused 'Control updates' group right beneath Control health showing the current Control version, newer release status, and copyable 'thermite update'. Toggling 'Fully offline mode' under System Registries persists live across Control updates and Setup › Plugins (0 outbound fetches when offline). Runner versions and join.sh --upgrade live strictly on Compute.",
+      "why": "One home, one word: keeps Setup › System focused strictly on Control health, registries, and Control releases while Compute owns runner fleet versions and upgrades.",
       "checks": [
         "Verify only Control version & update status appear here (runner drift lives on tab 5. Compute).",
-        "Toggle Offline ON to verify remote Control release check pauses cleanly."
+        "Toggle Fully offline mode ON and back OFF under System Registries and confirm the Offline/Online badge, registry switches, Control updates callout, and Setup › Plugins notice all update in lockstep."
       ]
     },
     {
@@ -187,11 +125,11 @@
       "req": "REQ-105",
       "surface": "packages/ui/src/app/SetupView.tsx · TokensTab (inline ui.patch)",
       "slots": ["Core IA: Setup › Policy & Grants"],
-      "whatChanges": "Patched inline in TokensTab: moves Active tokens + '+ Create token' directly to the top above the fold and collapses the 5-row Role capability & KB isolation matrix into an M.Fold (with Wave E's rotating disclosure chevron) below.",
+      "whatChanges": "Patched inline in TokensTab: moves Active tokens + '+ Create token' directly to the top above the fold, prevents capability tags from splitting mid-word on 390px viewports, and collapses the 5-row Role capability & KB isolation matrix into an M.Fold (with Wave E's rotating disclosure chevron) below.",
       "why": "Operators visit Policy & Grants to mint or revoke tokens first, not scroll past a static 5-row reference table every time.",
       "checks": [
         "Confirm Active tokens and + Create token appear immediately at the top.",
-        "Click the folded 'Role capability & KB isolation matrix' row and verify the chevron rotates cleanly."
+        "Click the folded 'Role capability & KB isolation matrix' row and verify the chevron rotates cleanly and capability tags wrap cleanly at 390px."
       ]
     },
     {
@@ -216,12 +154,12 @@
       "req": "REQ-104 / REQ-089 · REQ-105",
       "surface": "packages/ui/src/app/ExplorerView.tsx (inline ui.patch)",
       "slots": ["Core IA: Explorer"],
-      "whatChanges": "Patched inline in ExplorerView.tsx: keeps Explorer laser-focused on Logs & Events (Dashboards now live in their own bundled default-ON plugin in the side nav), adds Saved Views + Save View right in the WorkbenchBar, flattens the right Inspector (eliminating box-inside-a-box cards on System & Messages / Tool Calls / Assistant Response and removing decorative arrows), and upgrades Export to streaming JSONL/CSV + Git frontier clone link.",
-      "why": "Separating Dashboards into its own bundled nav.item plugin keeps Explorer fast and focused on log/event triage while removing visual box-in-box clutter in the inspector.",
+      "whatChanges": "Patched inline in ExplorerView.tsx: keeps Explorer laser-focused on Logs & Events (Dashboards live in their own Core plugin in the side nav), populates the 24-bucket Activity over time histogram with recent activity, adds Saved Views (including Errors & warnings via level:error,warn) + Save View in the WorkbenchBar, flattens the right Inspector (no box-inside-a-box cards and responsive wrapping at 390px), and upgrades Export to streaming JSONL/CSV with an Include LLM payloads switch, spreadsheet formula neutralization, and Git frontier clone link.",
+      "why": "Separating Dashboards into its own Core nav.item plugin keeps Explorer fast and focused on log/event triage while removing visual box-in-box clutter in the inspector.",
       "checks": [
-        "Click an LLM request row and verify System & Messages, Tool Calls, and Assistant Response render flat without nested boxes.",
-        "Switch Saved views or click the bookmark button to save the current filter as a named view.",
-        "Click Export to inspect the JSONL/CSV streaming export + Git clone dialog."
+        "Verify the Activity over time histogram shows real bars, then switch Saved views (Errors & warnings, LLM requests & spend) or save a new named view.",
+        "Click an LLM request row and verify System & Messages, Tool Calls, and Assistant Response render flat without nested boxes (and without clipping at 390px).",
+        "Click Export to inspect the JSONL/CSV streaming export, Include LLM payloads switch, and Git clone dialog."
       ]
     },
     {
@@ -231,14 +169,14 @@
       "req": "REQ-104 / REQ-089",
       "surface": "plugins/dashboards · nav.item (#/plugins/dashboards)",
       "slots": ["nav.item"],
-      "whatChanges": "Dashboards ships as a Core plugin (always enabled; cannot be disabled or uninstalled in Setup › Plugins), mounting directly in the left sidebar via the locked nav.item slot separate from Explorer. Includes Built-in read-only starters (Token & LLM Request Analytics with Last 20 LLM Requests content preview, Run Reliability & Failure Triage, Compute & GPU Utilization) + custom dashboards, All dashboards directory, Duplicate & edit, + New dashboard, Edit mode (drag-and-drop & ←/→ rearrange, ⅓ | ½ | Full resize, + Add widget & Edit widget modal supporting both Explorer query tables via logs.query with saved view/query/row limit/sort/columns/content preview AND aggregated rollups via analytics.query, Save changes, Save as…, Delete), and click-to-drill-down directly into Explorer (including opening individual LLM request payloads).",
-      "why": "Dashboards shouldn't be buried inside Explorer: making it a Core plugin gives it first-class presence in the side nav using the existing nav.item slot while keeping dashboard tables (plugin_dashboards) and chart.js cleanly isolated on PluginApi.",
+      "whatChanges": "Dashboards ships as a Core plugin (always enabled; cannot be disabled or uninstalled in Setup › Plugins), mounting directly in the left sidebar via the locked nav.item slot separate from Explorer. Includes 3 Built-in read-only starters (Token & LLM Request Analytics with Last 20 LLM Requests content preview, Run Reliability & Failure Triage, Compute & GPU Utilization) + custom dashboards, All dashboards directory, Duplicate & edit, + New dashboard, Edit mode (drag-and-drop & ←/→ rearrange, ⅓ | ½ | Full resize, + Add widget & Edit widget modal supporting both Explorer query tables with saved view/query/row limit/sort/columns/content preview AND aggregated rollups, Save changes, Save as…, Delete), and click-to-drill-down directly into Explorer (including opening any LLM request row's full payload).",
+      "why": "Dashboards shouldn't be buried inside Explorer: making it a Core plugin gives it first-class presence in the side nav using the existing nav.item slot while keeping dashboard tables and chart.js cleanly isolated on PluginApi.",
       "checks": [
         "Confirm Dashboards appears directly in the left sidebar separate from Explorer, and shows a Core badge (with no Disable/Uninstall buttons) in Setup › Plugins.",
-        "Open All dashboards (4), click Duplicate & edit on a Built-in starter (or open CUDA Port — Watchlist -> Edit), rearrange widgets, resize ⅓/½/Full, + Add widget (test Table -> Explorer query rows vs Aggregated rollup), Edit a widget, Save changes, and Save as….",
+        "Open All dashboards (4), click Duplicate & edit on a Built-in starter (or open CUDA Port — Watchlist -> Edit), rearrange widgets, resize ⅓/½/Full, + Add widget (test Table -> Explorer query rows with Sort: Slowest first vs Aggregated rollup), Edit a widget, Save changes, and Save as….",
         "Click any row in Last 20 LLM Requests to open its full Prompt / Response payload directly in Explorer."
       ],
-      "openQuestion": "Confirm Core plugins/dashboards (plugin_dashboards schema + chart.js@^4.6.2 strictly inside the plugin bundle, non-disableable/non-uninstallable)."
+      "openQuestion": "Confirm Core bundled dashboards plugin (plugin_dashboards schema + chart.js@^4.6.2 strictly inside the plugin bundle, non-disableable/non-uninstallable)."
     },
     {
       "paths": ["#/", "#/home"],
@@ -251,8 +189,35 @@
       "why": "Fixing root causes once in Magnesium parts + HomeView keeps visual hierarchy calm across Desktop/Mobile and Light/Dark without one-off overrides.",
       "checks": [
         "Confirm '+ New campaign' is the only orange primary button on Home (NeedCard Approve / Add to research are neutral).",
-        "Click into matmul-cpu in Dark mode and verify StepChart axis labels are clearly legible.",
+        "Click into matmul-cpu in Dark mode and verify StepChart axis labels are clearly legible and lower-is-better deltas render green.",
         "Switch Viewport to 390 and confirm WorkbenchBar titles wrap cleanly with 0px overflow."
+      ]
+    },
+    {
+      "pathPrefix": "#/runs",
+      "title": "Run Detail — Dark StepChart & Direction-Aware Metric Deltas",
+      "wave": "Wave E",
+      "req": "REQ-105",
+      "surface": "packages/design-system/src/parts/step-chart.tsx · RunView.tsx · RunSummaryViews.tsx (inline ui.patch)",
+      "slots": ["Core IA: Run detail"],
+      "whatChanges": "Patched inline across StepChart and Run views: fixes Dark-mode StepChart axis/grid legibility (GAP-X02), places the best-point annotation cleanly without colliding with neighboring points at 390px, and evaluates metric delta color against metric direction so lower-is-better improvements (like -66.7% time_ms) render green.",
+      "why": "Operators read the run progression chart and delta badges at a glance in both Light and Dark themes on desktop and mobile.",
+      "checks": [
+        "Inspect the matmul-cpu StepChart in Dark mode at 1440px and 390px: verify axis labels are legible and the best-point label clears point #1 cleanly.",
+        "Confirm lower-is-better negative deltas (-66.7% vs baseline, -0.7%) render in green rather than red."
+      ]
+    },
+    {
+      "paths": ["#/knowledge"],
+      "title": "Knowledge — Responsive Mobile Document Header",
+      "wave": "Wave E",
+      "req": "REQ-105",
+      "surface": "packages/ui/src/app/KnowledgeView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Knowledge"],
+      "whatChanges": "Patched inline in KnowledgeView.tsx: stacks the document action bar (Copy URI, Edit / Move, Delete) cleanly beneath the breadcrumb and metadata on narrow 390px viewports instead of crushing the title into a single-word column.",
+      "why": "Knowledge articles need readable paths and metadata on mobile without horizontal overflow or crushed headings.",
+      "checks": [
+        "Switch Viewport to 390 on Knowledge and confirm the breadcrumb, metadata line, and action buttons wrap cleanly with 0px horizontal overflow."
       ]
     }
   ]

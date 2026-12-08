@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { CORE_ACTIONS, type CoreActionName, getCoreAction } from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createMockControlHandler } from "../src/mockup/mock-control.ts";
 import {
   BASELINE_TABS,
@@ -15,7 +16,7 @@ import {
   resolvePhaseTabId,
   serializeToggleValues,
 } from "../src/mockup/phase-types.ts";
-import { MOCKUP_SCENARIOS } from "../src/mockup/scenarios.ts";
+import { MOCK_MATMUL_YAML, MOCKUP_SCENARIOS } from "../src/mockup/scenarios.ts";
 
 async function callMock(
   ctrl: ReturnType<typeof createMockControlHandler>,
@@ -100,6 +101,10 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
         ["kb.item_get", "GET", "/v1/kb/items/attempt-log%3Aatt_cuda_05"],
         ["logs.context", "GET", "/v1/logs/log_01/context"],
         ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_01"],
+        ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_02"],
+        ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_03"],
+        ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_04"],
+        ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_05"],
         ["providers.models", "GET", "/v1/providers/prov_anthropic/models"],
       ];
       for (const [name, method, path] of runDetailChecks) {
@@ -156,12 +161,71 @@ test("real-app mockup harness supports interactive in-memory mutations, resets, 
   });
   assertMatchesActionOutput("runs.set_frontier", frontier.body);
 
-  // Offline mode toggle via settings.update.
+  // Offline mode toggle via settings.update + section-scoped settings.get round-trip.
   const updatedSettings = await callMock(ctrl, "PATCH", "/v1/settings", {
     patch: { registries: { offlineMode: true } },
   });
   assertMatchesActionOutput("settings.update", updatedSettings.body);
   assert.equal(ctrl.getState().settings.registries.offlineMode, true);
+  const regSectionOn = await callMock(ctrl, "GET", "/v1/settings?section=registries");
+  assertMatchesActionOutput("settings.get", regSectionOn.body);
+  assert.equal(
+    (regSectionOn.body as { settings: { registries: { offlineMode: boolean } } }).settings
+      .registries.offlineMode,
+    true,
+  );
+  const updatedOff = await callMock(ctrl, "PATCH", "/v1/settings", {
+    patch: { registries: { offlineMode: false, templates: { enabled: false } } },
+  });
+  assertMatchesActionOutput("settings.update", updatedOff.body);
+  const regSectionOff = await callMock(ctrl, "GET", "/v1/settings?section=registries");
+  assert.equal(
+    (regSectionOff.body as { settings: { registries: { offlineMode: boolean } } }).settings
+      .registries.offlineMode,
+    false,
+  );
+  assert.equal(
+    (
+      regSectionOff.body as {
+        settings: { registries: { templates: { enabled: boolean } } };
+      }
+    ).settings.registries.templates.enabled,
+    false,
+  );
+
+  // Explorer logs.query honors key:value chips, comma-separated levels, streams, models, machines, sort, and relative histogram.
+  const errWarnLogs = await callMock(ctrl, "GET", "/v1/logs?q=level%3Aerror%2Cwarn");
+  assertMatchesActionOutput("logs.query", errWarnLogs.body);
+  const errWarnEntries = (
+    errWarnLogs.body as { entries: { level: string }[]; histogram: { total: number }[] }
+  ).entries;
+  assert.ok(errWarnEntries.length >= 2);
+  assert.ok(errWarnEntries.every((e) => e.level === "error" || e.level === "warn"));
+  assert.ok(
+    (errWarnLogs.body as { histogram: { total: number }[] }).histogram.some((b) => b.total > 0),
+  );
+
+  const slowestLlm = await callMock(
+    ctrl,
+    "GET",
+    "/v1/logs?q=source%3Allm_request&sort=duration&limit=5",
+  );
+  assertMatchesActionOutput("logs.query", slowestLlm.body);
+  const slowestEntries = (slowestLlm.body as { entries: { requestId: string | null }[] }).entries;
+  assert.equal(slowestEntries.length, 5);
+  assert.equal(slowestEntries[0]?.requestId, "llm_req_02");
+
+  const gpuMachineLogs = await callMock(
+    ctrl,
+    "GET",
+    "/v1/logs?machineId=m_gpu_a&streams=stderr&attemptId=att_cuda_06",
+  );
+  assertMatchesActionOutput("logs.query", gpuMachineLogs.body);
+  assert.ok((gpuMachineLogs.body as { entries: unknown[] }).entries.length >= 1);
+
+  const strictMatmul = parseCampaignYaml(MOCK_MATMUL_YAML, { strict: true });
+  assert.equal(strictMatmul.valid, true, strictMatmul.errors.join("; "));
+  assert.deepEqual(strictMatmul.errors, []);
 
   // KB write + update + delete.
   const written = await callMock(ctrl, "POST", "/v1/kb/collections/col_shared_general/items", {

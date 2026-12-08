@@ -12,6 +12,9 @@ import {
   buildLogHistogramBuckets,
   type FacetBucket,
   type LlmRequestSummary,
+  type LogEntry,
+  parseExcludeSpec,
+  parseLogQuery,
 } from "@thermite/core/telemetry";
 import {
   createMockState,
@@ -146,6 +149,182 @@ function strArr(v: unknown): string[] {
   if (Array.isArray(v)) return v.filter((x): x is string => typeof x === "string" && x.length > 0);
   if (typeof v === "string" && v.length > 0) return [v];
   return [];
+}
+
+function splitTokens(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const cleaned = part.trim();
+      if (cleaned) out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function logFieldValue(entry: LogEntry, key: string): string | null {
+  switch (key) {
+    case "source":
+      return entry.source;
+    case "stream":
+      return entry.stream;
+    case "level":
+      return entry.level;
+    case "runId":
+      return entry.runId;
+    case "campaignId":
+      return entry.campaignId;
+    case "attemptId":
+      return entry.attemptId;
+    case "jobId":
+      return entry.jobId;
+    case "stepId":
+      return entry.stepId;
+    case "machineId":
+      return entry.machineId;
+    case "laneId":
+      return entry.laneId;
+    case "modelId":
+      return entry.modelId;
+    case "providerId":
+      return entry.providerId;
+    case "requestId":
+      return entry.requestId;
+    case "outcome":
+      return entry.outcome;
+    default:
+      return null;
+  }
+}
+
+function filterMockLogs(state: MockControlState, input: Record<string, unknown>): LogEntry[] {
+  const sources = new Set(splitTokens(strArr(input.sources)));
+  const streams = new Set(splitTokens(strArr(input.streams)));
+  const levels = new Set(splitTokens(strArr(input.levels)));
+  const exactFilters = new Map<string, Set<string>>();
+  const addExact = (key: string, rawVal: string) => {
+    const vals = splitTokens([rawVal]);
+    if (!vals.length) return;
+    if (key === "source") {
+      for (const v of vals) sources.add(v);
+      return;
+    }
+    if (key === "stream") {
+      for (const v of vals) streams.add(v);
+      return;
+    }
+    if (key === "level") {
+      for (const v of vals) levels.add(v);
+      return;
+    }
+    const existing = exactFilters.get(key) ?? new Set<string>();
+    for (const v of vals) existing.add(v);
+    exactFilters.set(key, existing);
+  };
+
+  for (const key of [
+    "runId",
+    "campaignId",
+    "attemptId",
+    "jobId",
+    "stepId",
+    "machineId",
+    "laneId",
+    "modelId",
+    "providerId",
+    "requestId",
+    "outcome",
+  ] as const) {
+    const val = str(input[key]).trim();
+    if (val) addExact(key, val);
+  }
+
+  const excludes: { key: string; values: string[] }[] = [];
+  for (const raw of strArr(input.exclude)) {
+    const spec = parseExcludeSpec(raw);
+    if (spec) {
+      excludes.push({
+        key: spec.key,
+        values: splitTokens([spec.value]).map((v) => v.toLowerCase()),
+      });
+    }
+  }
+
+  const parsedQ = parseLogQuery(str(input.q));
+  for (const chip of parsedQ.include) {
+    addExact(chip.key, chip.value);
+  }
+  for (const chip of parsedQ.exclude) {
+    excludes.push({
+      key: chip.key,
+      values: splitTokens([chip.value]).map((v) => v.toLowerCase()),
+    });
+  }
+
+  const fromMs =
+    typeof input.fromMs === "number" && Number.isFinite(input.fromMs) ? input.fromMs : undefined;
+  const toMs =
+    typeof input.toMs === "number" && Number.isFinite(input.toMs) ? input.toMs : undefined;
+
+  const matched = state.logs.filter((e) => {
+    if (fromMs !== undefined && e.atMs < fromMs) return false;
+    if (toMs !== undefined && e.atMs > toMs) return false;
+    if (sources.size > 0 && !sources.has(e.source)) return false;
+    if (streams.size > 0 && !streams.has(e.stream)) return false;
+    if (levels.size > 0 && !levels.has(e.level)) return false;
+
+    for (const [key, allowed] of exactFilters.entries()) {
+      const actual = logFieldValue(e, key);
+      if (!actual) return false;
+      const ok = [...allowed].some((want) =>
+        key === "attemptId" ? actual.startsWith(want) : actual === want,
+      );
+      if (!ok) return false;
+    }
+
+    for (const ex of excludes) {
+      const actual = logFieldValue(e, ex.key);
+      if (actual && ex.values.includes(actual.toLowerCase())) return false;
+    }
+
+    if (parsedQ.terms.length > 0 || parsedQ.excludedTerms.length > 0) {
+      const hay = [
+        e.message,
+        e.runId ?? "",
+        e.attemptId ?? "",
+        e.stepId ?? "",
+        e.modelId ?? "",
+        e.providerId ?? "",
+        e.machineId ?? "",
+        e.outcome ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      for (const term of parsedQ.terms) {
+        if (!hay.includes(term.toLowerCase())) return false;
+      }
+      for (const neg of parsedQ.excludedTerms) {
+        if (hay.includes(neg.toLowerCase())) return false;
+      }
+    }
+
+    return true;
+  });
+
+  const durationByReq = new Map(state.llmRequests.map((r) => [r.requestId, r.durationMs]));
+  const sortMode = str(input.sort);
+  const order = str(input.order, "desc");
+  matched.sort((a, b) => {
+    if (sortMode === "duration") {
+      const da = a.requestId ? (durationByReq.get(a.requestId) ?? 0) : 0;
+      const db = b.requestId ? (durationByReq.get(b.requestId) ?? 0) : 0;
+      if (db !== da) return db - da;
+    }
+    if (order === "asc") return a.atMs - b.atMs || a.seq - b.seq;
+    return b.atMs - a.atMs || b.seq - a.seq;
+  });
+
+  return matched;
 }
 
 function countFacets(values: readonly (string | undefined | null)[]): FacetBucket[] {
@@ -1094,25 +1273,30 @@ function handleCoreAction(
     }
 
     case "logs.query": {
-      const q = str(input.q).toLowerCase();
-      const sources = strArr(input.sources);
-      const levels = strArr(input.levels);
-      const runId = str(input.runId);
-      const entries = state.logs.filter((e) => {
-        if (runId && e.runId !== runId) return false;
-        if (sources.length && !sources.includes(e.source)) return false;
-        if (levels.length && !levels.includes(e.level)) return false;
-        if (q && !e.message.toLowerCase().includes(q)) return false;
-        return true;
-      });
+      const matched = filterMockLogs(state, input);
+      const limit =
+        typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+          ? Math.floor(input.limit)
+          : 100;
+      const entries = matched.slice(0, limit);
+      const buckets =
+        typeof input.buckets === "number" && Number.isFinite(input.buckets)
+          ? Math.floor(input.buckets)
+          : 24;
+      const histFrom =
+        typeof input.fromMs === "number" && Number.isFinite(input.fromMs)
+          ? input.fromMs
+          : nowMs - 3_600_000;
+      const histTo =
+        typeof input.toMs === "number" && Number.isFinite(input.toMs) ? input.toMs : nowMs;
       return {
         body: {
           entries,
           nextCursor: null,
-          totalMatched: entries.length,
+          totalMatched: matched.length,
           histogram: buildLogHistogramBuckets(
-            entries.map((e) => ({ atMs: e.atMs, level: e.level, stream: e.stream })),
-            { fromMs: nowMs - 3_600_000, toMs: nowMs, buckets: 24 },
+            matched.map((e) => ({ atMs: e.atMs, level: e.level, stream: e.stream })),
+            { fromMs: histFrom, toMs: histTo, buckets },
           ),
           retentionDays: state.settings.observability.retentionDays,
           maxJobLogBytes: state.settings.observability.maxJobLogBytes,
@@ -1122,7 +1306,17 @@ function handleCoreAction(
     }
 
     case "logs.facets": {
-      const entries = state.logs;
+      const entries = filterMockLogs(state, input);
+      const buckets =
+        typeof input.buckets === "number" && Number.isFinite(input.buckets)
+          ? Math.floor(input.buckets)
+          : 24;
+      const histFrom =
+        typeof input.fromMs === "number" && Number.isFinite(input.fromMs)
+          ? input.fromMs
+          : nowMs - 3_600_000;
+      const histTo =
+        typeof input.toMs === "number" && Number.isFinite(input.toMs) ? input.toMs : nowMs;
       return {
         body: {
           totalMatched: entries.length,
@@ -1140,7 +1334,7 @@ function handleCoreAction(
           },
           histogram: buildLogHistogramBuckets(
             entries.map((e) => ({ atMs: e.atMs, level: e.level, stream: e.stream })),
-            { fromMs: nowMs - 3_600_000, toMs: nowMs, buckets: 24 },
+            { fromMs: histFrom, toMs: histTo, buckets },
           ),
         },
       };
@@ -1190,10 +1384,9 @@ function handleCoreAction(
       if (section && section in state.settings) {
         return {
           body: {
-            settings: state.settings[section as keyof MockControlState["settings"]] as Record<
-              string,
-              unknown
-            >,
+            settings: {
+              [section]: state.settings[section as keyof MockControlState["settings"]],
+            },
           },
         };
       }
@@ -1535,8 +1728,8 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
 
 export function createMockControlHandler(options: MockControlOptions = {}): MockControlController {
   let scenario: MockupScenarioId = options.scenario ?? "active-lab";
-  let state = createMockState(scenario);
   const now = options.now ?? (() => Date.now());
+  let state = createMockState(scenario, now());
   let overrides: readonly MockRouteOverride[] = options.routeOverrides ?? [];
 
   return {
@@ -1544,7 +1737,7 @@ export function createMockControlHandler(options: MockControlOptions = {}): Mock
     getScenario: () => scenario,
     reset: (nextScenario) => {
       scenario = nextScenario ?? scenario;
-      state = createMockState(scenario);
+      state = createMockState(scenario, now());
     },
     setRouteOverrides: (next) => {
       overrides = next;

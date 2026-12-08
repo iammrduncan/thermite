@@ -88,6 +88,7 @@ export interface MockupPhaseRuntimeContext {
   readonly toggles: Readonly<Record<string, string>>;
   readonly scenario: MockupScenarioId;
   readonly controller: MockControlController;
+  readonly resetSeq?: number;
 }
 
 export interface MockupPhaseMockModule {
@@ -95,6 +96,7 @@ export interface MockupPhaseMockModule {
     toggles: Readonly<Record<string, string>>,
   ) => readonly MockRouteOverride[];
   readonly installRuntime?: (ctx: MockupPhaseRuntimeContext) => (() => void) | undefined;
+  readonly resetRuntime?: (ctx: MockupPhaseRuntimeContext) => void;
 }
 
 export const BASELINE_PHASE_ID = "baseline" as const;

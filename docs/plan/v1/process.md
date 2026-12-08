@@ -28,8 +28,8 @@ Match rigor to blast radius. Never bury a bug fix in feature ceremony, and never
 | --- | --- | --- | --- | --- |
 | **`Fix`** | Bug, crash, race condition, broken link, or regression (e.g., NATS reconnect leak, wrong HTTP error code, clipped mobile row). | Failing repro test first + root cause in PR/commit message. No phase doc, no mockup. | None (owner reviews diff). | Repro test passes + `< 2 min` checks + browser look if visual. |
 | **`Change`** | Small UX, copy, CLI flag, or behavior tweak to an existing `REQ-NNN` capability (e.g., adding a sort option to Attempts, clarifying an error sentence). | Short issue/PR brief citing existing `REQ-NNN` + real-app mockup preview (`npm run ui:mockup`) if visible. | Owner OK on brief & preview. | Updated unit/contract tests + `< 2 min` checks + browser look if visual. |
-| **`Feature / Plugin`** | Any new capability, plugin, `ActionDef`, `PluginApi` hook, DB table, setting, or UI surface (e.g., `distill-jsonl`, `harness-claude`, `live-publish`). | Single phase doc copied from [`phases/_template.md`](phases/_template.md) + real-app UI prototype on `mockup/<slug>` (`npm run ui:mockup`) if visual. | **Gate 5 hard stop:** explicit owner sign-off on phase doc + mockup + open calls. | Full Gate 6 bar: Sans-I/O / contract / conformance tests, browser inspection, docs, honest close-out. |
-| **`Phase / Architecture`** | Multi-goal foundation, core reducer/bus/storage/isolation redesign, or breaking `PluginApi` change (e.g., Goal 0 spikes, Goal 6 PG 18 KB). | Phase doc + empirical spike(s) & reproducible benchmark(s) + real-app UI prototype on `mockup/<slug>` if visual. | **Gate 5 hard stop:** `/grill-me` session locking every open call in [`decisions.md`](decisions.md) before Goal 1 / M1 code. | Benchmark gates + full Gate 6 bar + CI real PG 18 / NATS / compose smoke. |
+| **`Feature / Plugin`** | Any new capability, plugin, `ActionDef`, `PluginApi` hook, DB table, setting, or UI surface (e.g., `distill-jsonl`, `harness-claude`, `live-publish`). | Single phase doc copied from [`phases/_template.md`](phases/_template.md) + commit-pinned real-app UI prototype in `docs/plan/v1/mockups/<slug>/` (`npm run ui:mockup`) if visual. | **Gate 5 hard stop:** explicit owner sign-off on phase doc + mockup + open calls. | Full Gate 6 bar: Sans-I/O / contract / conformance tests, browser inspection, docs, honest close-out. |
+| **`Phase / Architecture`** | Multi-goal foundation, core reducer/bus/storage/isolation redesign, or breaking `PluginApi` change (e.g., Goal 0 spikes, Goal 6 PG 18 KB). | Phase doc + empirical spike(s) & reproducible benchmark(s) + commit-pinned real-app UI prototype in `docs/plan/v1/mockups/<slug>/` if visual. | **Gate 5 hard stop:** `/grill-me` session locking every open call in [`decisions.md`](decisions.md) before Goal 1 / M1 code. | Benchmark gates + full Gate 6 bar + CI real PG 18 / NATS / compose smoke. |
 
 **Automatic promotion rule:** A `Fix` or `Change` promotes to **`Feature / Plugin`** immediately if the change adds any of:
 - a new `ActionDef` or `PolicyGrant` capability;
@@ -109,7 +109,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 ### Gate 5 — Owner Review & `/grill-me` Sign-Off (Hard Stop-Line)
 - **Zero production code before sign-off.** Hand the owner a short Gate 5 package containing:
   1. the phase doc (`docs/plan/v1/phases/<slug>.md`) with `Core or plugin`, `core/api` actions, LOC bound, and `Not in this phase`;
-  2. the real-app mockup preview (`mockup/<slug>` branch via `npm run ui:mockup` — or standalone HTML only for external non-app surfaces — verified at `1440px` & `390px`, light & dark) if visible;
+  2. the commit-pinned real-app mockup preview (`docs/plan/v1/mockups/<slug>/` via `npm run ui:mockup` — or standalone HTML only for external non-app surfaces — verified at `1440px` & `390px`, light & dark) if visible;
   3. numbered **Open questions**, each with a recommended default.
 - Run `/grill-me` for `Phase / Architecture` work and any `Feature / Plugin` with open product, UX, or policy calls.
 - Record the owner's answers and sign-off date in the phase doc's **Owner Sign-Off** block (and in [`decisions.md`](decisions.md) when product-wide). Implementation starts only after this box is ticked.
@@ -175,8 +175,9 @@ docs/plan/v1/
 ├── process.md               # This workflow & anti-slop governance
 ├── design-plan.md           # IA rules & Magnesium visual direction
 ├── mockups/
-│   ├── <slug>.html          # Standalone mockups strictly for external non-app surfaces (in-app prototypes use `mockup/<slug>` + `npm run ui:mockup`)
-│   └── _completed/          # Archived standalone mockups from completed phases
+│   ├── <slug>/              # Commit-pinned real-app patch mockup (`mockup.json`, `ui.patch`, optional `mock.tsx`; previewed via `npm run ui:mockup`)
+│   ├── <slug>.html          # Standalone mockups strictly for external non-app surfaces
+│   └── _completed/          # Archived commit-pinned mockup folders (`_completed/<slug>/`) & standalone mockups from completed phases
 └── phases/
     ├── _template.md         # Copy for every new Feature / Plugin or Phase
     ├── <slug>.md            # Active phase (Draft → In Review → Approved → Building)
@@ -195,4 +196,4 @@ docs/plan/v1/
    ```text
    /goal Complete docs/plan/v1/phases/<slug>.md, reread the doc before wrapping up
    ```
-5. Complete owner **Human checks**, record **What the build changed**, update `requirements.md`, and `git mv` the phase doc to `phases/_completed/<slug>.md` (and its Gate 4 mockup to `mockups/_completed/<slug>.html`).
+5. Complete owner **Human checks**, record **What the build changed**, update `requirements.md`, and `git mv` the phase doc to `phases/_completed/<slug>.md` (and its Gate 4 mockup to `mockups/_completed/<slug>/`, or `mockups/_completed/<slug>.html` for external non-app surfaces).

@@ -348,16 +348,16 @@ export function MockupShell({
     }
   }, [routeHash]);
 
-  // Install active phase mock API overrides + real plugin slots whenever toggles/scenario change.
+  // Install active phase mock API overrides + real plugin slots whenever toggles/scenario/reset change.
   useEffect(() => {
     const overrides = phaseMock.createRouteOverrides?.(toggles) ?? [];
     controller.setRouteOverrides(overrides);
-    const cleanup = phaseMock.installRuntime?.({ toggles, scenario, controller });
+    const cleanup = phaseMock.installRuntime?.({ toggles, scenario, controller, resetSeq });
     return () => {
       cleanup?.();
       controller.setRouteOverrides([]);
     };
-  }, [controller, phaseMock, scenario, toggles]);
+  }, [controller, phaseMock, resetSeq, scenario, toggles]);
 
   useEffect(() => {
     const onHash = () => setRouteHash(window.location.hash || "#/");
@@ -446,6 +446,7 @@ export function MockupShell({
     (next: MockupScenarioId) => {
       controller.reset(next);
       controller.setRouteOverrides(phaseMock.createRouteOverrides?.(toggles) ?? []);
+      phaseMock.resetRuntime?.({ toggles, scenario: next, controller });
       setScenario(next);
       setEmbedSeedHash(routeHash);
       setResetSeq((n) => n + 1);
@@ -456,6 +457,7 @@ export function MockupShell({
   const handleReset = useCallback(() => {
     controller.reset(scenario);
     controller.setRouteOverrides(phaseMock.createRouteOverrides?.(toggles) ?? []);
+    phaseMock.resetRuntime?.({ toggles, scenario, controller });
     setEmbedSeedHash(routeHash);
     setResetSeq((n) => n + 1);
   }, [controller, phaseMock, routeHash, scenario, toggles]);
@@ -465,7 +467,6 @@ export function MockupShell({
       applyDocumentTheme(next);
       setTheme(next);
       setEmbedSeedHash(routeHash);
-      setResetSeq((n) => n + 1);
     },
     [routeHash],
   );
@@ -525,7 +526,7 @@ export function MockupShell({
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-background text-foreground">
       {!barHidden ? (
-        <div className="relative z-40 shrink-0">
+        <div className="pointer-events-auto relative z-[60] shrink-0">
           <header
             data-testid="mockup-preview-bar"
             role="toolbar"
@@ -698,7 +699,7 @@ export function MockupShell({
           ) : null}
         </div>
       ) : (
-        <div className="fixed bottom-3 left-3 z-50">
+        <div className="pointer-events-auto fixed bottom-3 left-3 z-[60]">
           <M.Act
             type="button"
             look="plain"

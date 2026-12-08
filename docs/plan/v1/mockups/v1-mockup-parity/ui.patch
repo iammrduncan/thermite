@@ -33,30 +33,26 @@ index 33bb845..48c9e11 100644
        </summary>
        <div className="flex flex-col gap-4 pb-6 text-soft">{children}</div>
      </details>
-diff --git a/packages/design-system/src/parts/histogram.tsx b/packages/design-system/src/parts/histogram.tsx
-index 4634a55..a80d549 100644
---- a/packages/design-system/src/parts/histogram.tsx
-+++ b/packages/design-system/src/parts/histogram.tsx
-@@ -209,7 +209,7 @@ export function Histogram({
-       })()
-     : null;
- 
--  const gridTicks = [0, yMid, maxTotal];
-+  const gridTicks = maxTotal <= 1 ? [0, maxTotal] : [0, yMid, maxTotal];
-   const xLabelIdxs = axisIndices(buckets.length);
- 
-   const indexFromClientX = (clientX: number): number => {
-@@ -390,7 +390,7 @@ export function Histogram({
-       <div className="flex items-stretch gap-1.5">
-         <div className="flex w-6 flex-none flex-col justify-between py-0.5 text-right font-mono text-[10px] text-quiet tabular-nums select-none">
-           <span>{maxTotal}</span>
--          <span>{yMid}</span>
-+          {maxTotal > 1 ? <span>{yMid}</span> : null}
-           <span>0</span>
+diff --git a/packages/design-system/src/parts/lists.tsx b/packages/design-system/src/parts/lists.tsx
+index 3f1e72e..98decc2 100644
+--- a/packages/design-system/src/parts/lists.tsx
++++ b/packages/design-system/src/parts/lists.tsx
+@@ -37,11 +37,11 @@ export function Thing({
+ /** What a thing is, as at most six facts: a label and its value. */
+ export function Facts({ facts }: { facts: { label: string; value: ReactNode }[] }) {
+   return (
+-    <dl className="grid max-w-[720px] grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-4 gap-y-2">
++    <dl className="grid max-w-[720px] grid-cols-[minmax(0,6.5rem)_minmax(0,1fr)] gap-x-3 gap-y-2 sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)] sm:gap-x-4">
+       {facts.map((f) => (
+         <div key={f.label} className="contents">
+           <dt className="text-quiet">{f.label}</dt>
+-          <dd className="min-w-0">{f.value}</dd>
++          <dd className="min-w-0 break-words">{f.value}</dd>
          </div>
- 
+       ))}
+     </dl>
 diff --git a/packages/design-system/src/parts/step-chart.tsx b/packages/design-system/src/parts/step-chart.tsx
-index f57e98b..e6fb425 100644
+index f57e98b..0685db7 100644
 --- a/packages/design-system/src/parts/step-chart.tsx
 +++ b/packages/design-system/src/parts/step-chart.tsx
 @@ -280,7 +280,7 @@ export function StepChart({
@@ -86,7 +82,45 @@ index f57e98b..e6fb425 100644
                  fontSize={10.5}
                >
                  baseline
-@@ -479,7 +479,7 @@ export function StepChart({
+@@ -450,9 +450,25 @@ export function StepChart({
+             (() => {
+               const px = sx(selectedPoint.seq);
+               const py = sy(selectedPoint.value);
+-              const onLeft = px > pad.l + plotW * 0.56;
+-              const labelX = onLeft ? px - 10 : px + 10;
+-              const labelY = Math.max(pad.t + 10, Math.min(bottomY - 6, py + 4));
++              const labelText = `${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`;
++              const estW = labelText.length * 6.8;
++              const onLeft = px > pad.l + plotW * 0.52;
++              const labelX = onLeft
++                ? Math.max(pad.l + estW, px - 10)
++                : Math.min(W - pad.r - estW, px + 10);
++              const x0 = onLeft ? labelX - estW : labelX;
++              const x1 = onLeft ? labelX : labelX + estW;
++              const candidates = [py - 12, py + 16, py - 24, pad.t + 12, bottomY - 5];
++              const overlapsPoint = (cyCand: number) =>
++                validPoints.some((pt) => {
++                  const opx = sx(pt.seq);
++                  const opy = sy(pt.value);
++                  return opx >= x0 - 8 && opx <= x1 + 8 && Math.abs(opy - (cyCand - 3)) < 14;
++                });
++              const inBounds = (cyCand: number) => cyCand >= pad.t + 10 && cyCand <= bottomY - 4;
++              const labelY =
++                candidates.find((c) => inBounds(c) && !overlapsPoint(c)) ??
++                Math.max(pad.t + 10, Math.min(bottomY - 6, py - 12));
+               return (
+                 <text
+                   x={labelX}
+@@ -467,7 +483,7 @@ export function StepChart({
+                   fontFamily="var(--mono-font)"
+                   className="pointer-events-none select-none"
+                 >
+-                  {`${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`}
++                  {labelText}
+                 </text>
+               );
+             })()}
+@@ -479,7 +495,7 @@ export function StepChart({
                x={sx(seq)}
                y={H - 7}
                textAnchor="middle"
@@ -109,7 +143,7 @@ index 4125879..d3f59e0 100644
              <nav
                aria-label="Breadcrumb"
 diff --git a/packages/ui/src/app/CampaignsView.tsx b/packages/ui/src/app/CampaignsView.tsx
-index a25282c..edbe408 100644
+index a25282c..c1d1150 100644
 --- a/packages/ui/src/app/CampaignsView.tsx
 +++ b/packages/ui/src/app/CampaignsView.tsx
 @@ -2,13 +2,17 @@ import * as M from "@iammrduncan/magnesium/parts";
@@ -130,7 +164,24 @@ index a25282c..edbe408 100644
    XIcon,
  } from "lucide-react";
  import {
-@@ -1072,6 +1076,394 @@ function buildDevicePoolOptions(
+@@ -41,7 +45,6 @@ import {
+   INITIAL_DRAFT,
+   isDefaultModel,
+   type KnowledgeDraft,
+-  MODE_OPTIONS,
+   mergeRuntimeSlotIntoDraft,
+   nextRowKey,
+   parsePoolsAndParallelismFromYaml,
+@@ -1054,7 +1057,7 @@ function buildDevicePoolOptions(
+   const online = machines.filter((m) => m.status === "online");
+   const kinds = new Map<string, string>(STANDARD_DEVICE_POOLS.map((p) => [p.id, p.label]));
+   const addDeviceKind = (d: Api.DeviceInfo) => {
+-    const k = d.kind === "mps" || d.kind === "mlx" ? "metal" : d.kind;
++    const k = d.kind === "mlx" ? "metal" : d.kind;
+     if (!kinds.has(k)) kinds.set(k, k);
+   };
+   for (const m of machines) for (const d of m.devices) addDeviceKind(d);
+@@ -1072,6 +1075,398 @@ function buildDevicePoolOptions(
    });
  }
  
@@ -271,6 +322,10 @@ index a25282c..edbe408 100644
 +    <P.Dialog open={open} onOpenChange={onOpenChange}>
 +      <P.DialogContent
 +        data-testid="new-campaign-template-modal"
++        onOpenAutoFocus={(e) => {
++          e.preventDefault();
++          (e.currentTarget as HTMLElement).focus({ preventScroll: true });
++        }}
 +        className="flex h-[min(86dvh,720px)] w-[min(94vw,60rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[960px]"
 +      >
 +        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header px-5 py-3.5 pr-12">
@@ -280,7 +335,7 @@ index a25282c..edbe408 100644
 +            </P.DialogTitle>
 +            <P.DialogDescription className="text-xs text-muted-foreground">
 +              Start from scratch or pick a starter template
-+              {offlineMode ? " · Offline mode (bundled examples/registry.json)" : "."}
++              {offlineMode ? " · Offline mode (bundled starter templates)" : "."}
 +            </P.DialogDescription>
 +          </div>
 +        </div>
@@ -303,7 +358,7 @@ index a25282c..edbe408 100644
 +                    type="button"
 +                    aria-pressed={selected}
 +                    onClick={() => setCategory(cat.id)}
-+                    className={`flex shrink-0 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap transition-colors md:w-full ${
++                    className={`flex shrink-0 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring md:w-full ${
 +                      selected
 +                        ? "bg-muted font-semibold text-foreground md:shadow-[inset_2px_0_0_var(--brand-accent)]"
 +                        : "text-soft hover:bg-muted/50 hover:text-foreground"
@@ -330,7 +385,7 @@ index a25282c..edbe408 100644
 +                    type="button"
 +                    aria-pressed={selected}
 +                    onClick={() => setMode(m.id)}
-+                    className={`flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap transition-colors ${
++                    className={`flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
 +                      selected
 +                        ? "bg-muted font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
 +                        : "text-soft hover:bg-muted/50 hover:text-foreground"
@@ -441,7 +496,7 @@ index a25282c..edbe408 100644
 +                    {category === "all" ? "Standard templates" : activeCatLabel}
 +                  </h3>
 +                  <span className="font-mono text-[11px] text-muted-foreground">
-+                    examples/ registry
++                    Bundled starters
 +                  </span>
 +                </div>
 +
@@ -525,11 +580,13 @@ index a25282c..edbe408 100644
  export function CampaignsView({
    client,
    onNavigate,
-@@ -1083,6 +1475,16 @@ export function CampaignsView({
+@@ -1083,6 +1478,18 @@ export function CampaignsView({
  }) {
    const id = useId();
    const artifactSlots = usePluginSlots("runtime.artifacts");
++  const advancedSlots = usePluginSlots("campaign.advanced.section");
 +  const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(Boolean(isNew));
++  const prevIsNewRef = useRef<boolean>(Boolean(isNew));
 +  const [selectedTemplateLabel, setSelectedTemplateLabel] = useState<string>("");
 +  const templatesView = useAsync(async () => {
 +    const res = await fetch("/v1/templates");
@@ -542,7 +599,102 @@ index a25282c..edbe408 100644
    const [draft, setDraft] = useState<StructuredDraft>(INITIAL_DRAFT);
    const [rawYamlMode, setRawYamlMode] = useState(false);
    const [rawYaml, setRawYaml] = useState("");
-@@ -1395,30 +1797,52 @@ export function CampaignsView({
+@@ -1113,32 +1520,40 @@ export function CampaignsView({
+     [],
+   );
+ 
+-  // Hydrate pre-filled draft when navigated via "Clone as new run"
++  // Hydrate pre-filled draft when navigated via "Clone as new run", or re-open template modal on #/campaigns -> #/campaigns/new.
+   useEffect(() => {
+     const cloned = isNew === false ? null : consumeCloneCampaignDraft();
+-    if (!cloned) return;
+-    const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
+-    if (cloned.name) parsed.name = cloned.name;
+-    if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
+-    const poolExtras = parsePoolsAndParallelismFromYaml(cloned.yaml);
+-    if (poolExtras.pools) {
+-      allocTouched.current = true;
+-      setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
++    if (cloned) {
++      setTemplatePickerOpen(false);
++      const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
++      if (cloned.name) parsed.name = cloned.name;
++      if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
++      const poolExtras = parsePoolsAndParallelismFromYaml(cloned.yaml);
++      if (poolExtras.pools) {
++        allocTouched.current = true;
++        setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
++      }
++      setParallelism(poolExtras.parallelism);
++      setDraft(parsed);
++      const updatedYaml =
++        cloned.name && /^name\s*:/m.test(cloned.yaml)
++          ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
++          : cloned.yaml;
++      setRawYaml(updatedYaml);
++      // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
++      const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
++      setRawYamlMode(hasComplexSections);
++      setClonedFromRunId(cloned.sourceRunId ?? "");
++      setGitAuthChoice("auto");
++      setDryRun(null);
++      setFormErr("");
++      prevIsNewRef.current = Boolean(isNew);
++      return;
+     }
+-    setParallelism(poolExtras.parallelism);
+-    setDraft(parsed);
+-    const updatedYaml =
+-      cloned.name && /^name\s*:/m.test(cloned.yaml)
+-        ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
+-        : cloned.yaml;
+-    setRawYaml(updatedYaml);
+-    // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
+-    const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
+-    setRawYamlMode(hasComplexSections);
+-    setClonedFromRunId(cloned.sourceRunId ?? "");
+-    setGitAuthChoice("auto");
+-    setDryRun(null);
+-    setFormErr("");
++    if (isNew && !prevIsNewRef.current) {
++      setTemplatePickerOpen(true);
++    }
++    prevIsNewRef.current = Boolean(isNew);
+   }, [isNew]);
+ 
+   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
+@@ -1167,13 +1582,24 @@ export function CampaignsView({
+     if (!compute.data || runs.loading) return;
+     const { machines, localHost, providers: ps, catalog: cat } = compute.data;
+     const [fallback, currentRuns] = [localHost?.host?.devices, runs.data ?? []];
+-    setAllocation((prev) =>
+-      allocTouched.current
+-        ? clampResourceAllocation(prev, machines, fallback, currentRuns, draft.device)
+-        : defaultMultiMachineAllocation(machines, draft.device, currentRuns),
+-    );
++    setAllocation((prev) => {
++      if (draft.mode === "research") return {};
++      if (!allocTouched.current) {
++        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
++      }
++      const attached = Api.getMachineAllocations(prev);
++      const byId = new Map(machines.map((m) => [m.machineId, m]));
++      const hasMatching = attached.some((s) => {
++        const m = byId.get(s.machineId);
++        return Boolean(m && m.status === "online" && Api.machineMatchesDevicePool(m, draft.device));
++      });
++      if (!hasMatching) {
++        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
++      }
++      return clampResourceAllocation(prev, machines, fallback, currentRuns, draft.device);
++    });
+     if (!modelTouched.current) setModelConfig(MP.defaultRunModelConfig(ps, cat));
+-  }, [compute.data, runs.data, runs.loading, draft.device]);
++  }, [compute.data, runs.data, runs.loading, draft.device, draft.mode]);
+ 
+   const onAllocationChange = (next: Api.ResourceAllocation) => {
+     allocTouched.current = true;
+@@ -1395,30 +1821,64 @@ export function CampaignsView({
        .finally(() => setBusy(null));
    };
  
@@ -573,14 +725,26 @@ index a25282c..edbe408 100644
 +  const onSelectTemplate = (tpl: CuratedTemplateSummary) => {
 +    const parsed = parseYamlToStructured(
 +      tpl.yaml,
-+      { ...INITIAL_DRAFT, name: tpl.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"), live: draft.live },
++      {
++        ...INITIAL_DRAFT,
++        name: tpl.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
++        live: draft.live,
++      },
 +      { preserveLive: true },
 +    );
++    const nextAlloc =
++      parsed.mode === "research"
++        ? {}
++        : compute.data
++          ? defaultMultiMachineAllocation(compute.data.machines, parsed.device, runs.data ?? [])
++          : {};
++    allocTouched.current = false;
++    setAllocation(nextAlloc);
 +    setDraft(parsed);
 +    setRawYaml(
 +      buildStructuredYaml(
 +        parsed,
-+        allocation,
++        nextAlloc,
 +        modelConfig,
 +        providers,
 +        catalog,
@@ -596,17 +760,17 @@ index a25282c..edbe408 100644
 +
 +  const onStartBlank = (mode: "goal" | "hill_climb" | "research") => {
 +    const next = { ...INITIAL_DRAFT, mode, live: draft.live };
++    const nextAlloc =
++      mode === "research"
++        ? {}
++        : compute.data
++          ? defaultMultiMachineAllocation(compute.data.machines, next.device, runs.data ?? [])
++          : {};
++    allocTouched.current = false;
++    setAllocation(nextAlloc);
 +    setDraft(next);
 +    setRawYaml(
-+      buildStructuredYaml(
-+        next,
-+        allocation,
-+        modelConfig,
-+        providers,
-+        catalog,
-+        knowledge,
-+        parallelism,
-+      ),
++      buildStructuredYaml(next, nextAlloc, modelConfig, providers, catalog, knowledge, parallelism),
 +    );
 +    setSelectedTemplateLabel("");
 +    setDryRun(null);
@@ -619,7 +783,7 @@ index a25282c..edbe408 100644
  
    const onDry = () => {
      if (gitAuth.hasRepo && !gitAuth.urlValid) {
-@@ -1621,15 +2045,27 @@ export function CampaignsView({
+@@ -1621,15 +2081,27 @@ export function CampaignsView({
      knowledge.briefingItemIds.length +
      (knowledge.briefingText.trim() ? 1 : 0);
  
@@ -650,7 +814,7 @@ index a25282c..edbe408 100644
              </M.Act>
              <M.Act look="plain" onClick={toggleRawMode}>
                {rawYamlMode ? "Structured form" : "Edit raw YAML"}
-@@ -1638,6 +2074,15 @@ export function CampaignsView({
+@@ -1638,6 +2110,15 @@ export function CampaignsView({
          }
        />
  
@@ -666,7 +830,7 @@ index a25282c..edbe408 100644
        <div className="min-h-0 flex-1 overflow-y-auto">
          <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-5 py-6">
            {clonedFromRunId && (
-@@ -1668,19 +2113,6 @@ export function CampaignsView({
+@@ -1668,19 +2149,6 @@ export function CampaignsView({
            >
              {/* Left main form card */}
              <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
@@ -686,7 +850,7 @@ index a25282c..edbe408 100644
                {!rawYamlMode ? (
                  <>
                    <div className={needsDevice ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : ""}>
-@@ -1694,7 +2126,13 @@ export function CampaignsView({
+@@ -1694,7 +2162,13 @@ export function CampaignsView({
                        <M.TextInput
                          id={`${id}-name`}
                          required
@@ -701,25 +865,57 @@ index a25282c..edbe408 100644
                          value={draft.name}
                          onChange={(e) => patchDraft({ name: e.target.value })}
                          className="max-w-none text-base sm:text-sm"
+@@ -2461,6 +2935,31 @@ export function CampaignsView({
+                       </M.Callout>
+                     )}
+ 
++                    {advancedSlots.length > 0 && (
++                      <>
++                        <div
++                          className="flex flex-col gap-3"
++                          data-testid="campaign-advanced-section-slot"
++                        >
++                          {advancedSlots.map((slot) => (
++                            <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
++                              {slot.render({
++                                client,
++                                pluginId: slot.id,
++                                surface: "create",
++                                mode: draft.mode,
++                                device: draft.device,
++                                machines: compute.data?.machines ?? [],
++                                disabled: busy !== null,
++                                navigate: onNavigate,
++                              })}
++                            </PluginErrorBoundary>
++                          ))}
++                        </div>
++                        <P.Separator />
++                      </>
++                    )}
++
+                     {draft.mode === "goal" && (
+                       <>
+                         <GuardMetricListEditor
 diff --git a/packages/ui/src/app/ComputeView.tsx b/packages/ui/src/app/ComputeView.tsx
-index e4bb32d..855fb95 100644
+index e4bb32d..5766a73 100644
 --- a/packages/ui/src/app/ComputeView.tsx
 +++ b/packages/ui/src/app/ComputeView.tsx
-@@ -78,11 +78,11 @@ function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolea
+@@ -78,11 +78,9 @@ function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolea
    if (filter === "mlx") {
      return m.devices.some((d) => {
        const k = d.kind.toLowerCase();
 +      if (k === "cuda") return false;
        return (
 -        k === "mps" ||
-         k === "metal" ||
-         k === "mlx" ||
+-        k === "metal" ||
+-        k === "mlx" ||
 -        Boolean(d.capabilities?.some((c) => /metal|mps|mlx/i.test(c)))
-+        Boolean(d.capabilities?.some((c) => /metal|mlx/i.test(c)))
++        k === "metal" || k === "mlx" || Boolean(d.capabilities?.some((c) => /metal|mlx/i.test(c)))
        );
      });
    }
-@@ -1069,6 +1069,27 @@ export function ComputeView({
+@@ -1069,6 +1067,27 @@ export function ComputeView({
    client: ThermiteClient;
    onNavigate?: (hash: string) => void;
  }) {
@@ -747,13 +943,17 @@ index e4bb32d..855fb95 100644
    const id = useId();
    const [actErr, setActErr] = useState("");
    const [busyId, setBusyId] = useState("");
-@@ -1481,6 +1502,31 @@ export function ComputeView({
+@@ -1481,6 +1500,36 @@ export function ComputeView({
                </div>
              ) : (
                <div data-testid="compute-machine-list">
 +                {outdatedRunners.length > 0 && runnerUpdatesView.data && (
 +                  <div className="border-b bg-background px-4 py-3 md:px-5">
-+                    <M.Callout tone="needs" data-testid="compute-runner-updates-banner" className="py-2.5">
++                    <M.Callout
++                      tone="needs"
++                      data-testid="compute-runner-updates-banner"
++                      className="py-2.5"
++                    >
 +                      <div className="flex flex-col gap-2 text-xs text-foreground">
 +                        <span>
 +                          <strong>
@@ -761,7 +961,8 @@ index e4bb32d..855fb95 100644
 +                            {outdatedRunners.length === 1 ? "runner" : "runners"} outdated
 +                          </strong>{" "}
 +                          <span className="text-soft">
-+                            ({outdatedRunners.map((r) => `${r.name} v${r.runnerVersion}`).join(", ")}{" "}
++                            (
++                            {outdatedRunners.map((r) => `${r.name} v${r.runnerVersion}`).join(", ")}{" "}
 +                            vs Control v{runnerUpdatesView.data.control.current}). Upgrade without
 +                            re-enrolling:
 +                          </span>
@@ -779,7 +980,7 @@ index e4bb32d..855fb95 100644
                  <div
                    aria-hidden="true"
                    className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
-@@ -1519,6 +1565,7 @@ export function ComputeView({
+@@ -1519,6 +1568,7 @@ export function ComputeView({
                        machineSummary.cpuCores,
                      );
                      const runtimeSubline = formatRuntimeSubline(m);
@@ -787,7 +988,7 @@ index e4bb32d..855fb95 100644
                      const availableArtifacts = (m.artifacts ?? []).filter((a) => a.available);
                      const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
                      const hasContainerEngine = Boolean(
-@@ -1693,6 +1740,41 @@ export function ComputeView({
+@@ -1693,6 +1743,41 @@ export function ComputeView({
                                  </span>
                                </>
                              )}
@@ -830,7 +1031,7 @@ index e4bb32d..855fb95 100644
  
                            {/* Col 4: Storage + inline compute.machine.summary */}
 diff --git a/packages/ui/src/app/ExplorerView.tsx b/packages/ui/src/app/ExplorerView.tsx
-index 061fc0a..40995e9 100644
+index 061fc0a..8223723 100644
 --- a/packages/ui/src/app/ExplorerView.tsx
 +++ b/packages/ui/src/app/ExplorerView.tsx
 @@ -2,8 +2,8 @@ import * as M from "@iammrduncan/magnesium/parts";
@@ -843,7 +1044,33 @@ index 061fc0a..40995e9 100644
    CheckIcon,
    ChevronDownIcon,
    ChevronRightIcon,
-@@ -868,7 +868,7 @@ export function LlmPromptResponsePanel({
+@@ -311,13 +311,22 @@ export function buildLogsQueryParams(opts: {
+     }
+     switch (norm) {
+       case "source":
+-        if (VALID_SOURCES.has(value)) sources.add(value as Api.LogSource);
++        for (const part of value.split(",")) {
++          const t = part.trim();
++          if (VALID_SOURCES.has(t)) sources.add(t as Api.LogSource);
++        }
+         break;
+       case "stream":
+-        if (VALID_STREAMS.has(value)) streams.add(value as Api.LogStream);
++        for (const part of value.split(",")) {
++          const t = part.trim();
++          if (VALID_STREAMS.has(t)) streams.add(t as Api.LogStream);
++        }
+         break;
+       case "level":
+-        if (VALID_LEVELS.has(value)) levels.add(value as Api.LogLevel);
++        for (const part of value.split(",")) {
++          const t = part.trim();
++          if (VALID_LEVELS.has(t)) levels.add(t as Api.LogLevel);
++        }
+         break;
+       case "runId":
+         runId = value;
+@@ -868,7 +877,7 @@ export function LlmPromptResponsePanel({
    };
  
    return (
@@ -852,7 +1079,7 @@ index 061fc0a..40995e9 100644
        <M.Callout
          tone={isTruncated ? "needs" : "neutral"}
          data-testid="llm-scrub-notice"
-@@ -877,7 +877,7 @@ export function LlmPromptResponsePanel({
+@@ -877,20 +886,23 @@ export function LlmPromptResponsePanel({
          <span className="text-xs">{scrubNotice}</span>
        </M.Callout>
  
@@ -861,7 +1088,37 @@ index 061fc0a..40995e9 100644
          <M.Facts
            facts={[
              {
-@@ -949,97 +949,95 @@ export function LlmPromptResponsePanel({
+               label: "Model",
+               value: (
+-                <span className="font-mono font-semibold text-foreground">{detail.modelId}</span>
++                <span className="font-mono font-semibold break-words text-foreground">
++                  {detail.modelId}
++                </span>
+               ),
+             },
+             {
+               label: "Provider",
+               value: (
+-                <span className="font-mono text-foreground">
+-                  {detail.providerId} <span className="text-quiet">({detail.apiShape})</span>
++                <span className="inline-flex flex-wrap items-baseline gap-x-1 font-mono break-words text-foreground">
++                  <span>{detail.providerId}</span>
++                  <span className="text-quiet [overflow-wrap:anywhere]">({detail.apiShape})</span>
+                 </span>
+               ),
+             },
+@@ -926,7 +938,9 @@ export function LlmPromptResponsePanel({
+             {
+               label: "Run",
+               value: (
+-                <span className="font-mono break-all">{detail.runId || entry.runId || "—"}</span>
++                <span className="font-mono [overflow-wrap:anywhere]">
++                  {detail.runId || entry.runId || "—"}
++                </span>
+               ),
+             },
+             {
+@@ -949,97 +963,95 @@ export function LlmPromptResponsePanel({
          />
        </div>
  
@@ -1018,7 +1275,7 @@ index 061fc0a..40995e9 100644
            <span>{isErrorResponse ? "Provider Error Body" : "Assistant Response"}</span>
            <div className="flex items-center gap-2">
              <span className="font-mono font-normal text-quiet tabular-nums">
-@@ -1062,13 +1060,13 @@ export function LlmPromptResponsePanel({
+@@ -1062,13 +1074,13 @@ export function LlmPromptResponsePanel({
            </div>
          </div>
          <pre
@@ -1034,7 +1291,7 @@ index 061fc0a..40995e9 100644
      </div>
    );
  }
-@@ -1146,8 +1144,8 @@ export function LogContextPanel({
+@@ -1146,8 +1158,8 @@ export function LogContextPanel({
          </M.Callout>
        )}
  
@@ -1045,21 +1302,21 @@ index 061fc0a..40995e9 100644
            <span className="min-w-0 truncate font-mono font-semibold text-foreground">
              Context (±20) · {entry.jobId || ctx?.streamId || entry.source}
            </span>
-@@ -1183,11 +1181,11 @@ export function LogContextPanel({
+@@ -1183,11 +1195,9 @@ export function LogContextPanel({
          </div>
  
          {lines.length === 0 ? (
 -          <div className="p-3 text-xs text-quiet">
-+          <div className="text-xs text-quiet">
-             No surrounding lines available for this entry.
-           </div>
+-            No surrounding lines available for this entry.
+-          </div>
++          <div className="text-xs text-quiet">No surrounding lines available for this entry.</div>
          ) : (
 -          <div className="max-h-[420px] divide-y overflow-auto bg-background font-mono text-[11px]">
 +          <div className="max-h-[420px] divide-y overflow-auto rounded-md border bg-background font-mono text-[11px]">
              {lines.map((line) => {
                const isErr = line.stream === "stderr" || line.level === "error";
                const isWarn = !isErr && line.level === "warn";
-@@ -1656,6 +1654,9 @@ export function ExplorerStreamTable({
+@@ -1656,6 +1666,9 @@ export function ExplorerStreamTable({
                    data-testid={`log-row-${entry.id}`}
                    aria-selected={isSelected}
                    tabIndex={0}
@@ -1069,7 +1326,17 @@ index 061fc0a..40995e9 100644
                    onClick={() => onSelect(entry)}
                    onKeyDown={(e) => {
                      if (e.key === "Enter" || e.key === " ") {
-@@ -1783,16 +1784,34 @@ function ExportLogsDialog({
+@@ -1779,22 +1792,57 @@ export function ExplorerStreamTable({
+   );
+ }
+ 
++function csvCell(raw: unknown): string {
++  const s = String(raw ?? "");
++  const safe = /^[\t\r]|^[ ]*[=+\-@]/.test(s) ? `'${s}` : s;
++  return `"${safe.replaceAll('"', '""')}"`;
++}
++
+ function ExportLogsDialog({
    open,
    onOpenChange,
    entries,
@@ -1081,39 +1348,54 @@ index 061fc0a..40995e9 100644
 +  selectedRunId?: string;
  }) {
 -  const [format, setFormat] = useState<"ndjson" | "json">("ndjson");
++  const payloadsSwitchId = useId();
 +  const [format, setFormat] = useState<"jsonl" | "csv">("jsonl");
++  const [includePayloads, setIncludePayloads] = useState(false);
    const [copied, setCopied] = useState(false);
 +  const [streamedNote, setStreamedNote] = useState("");
  
    const payload = useMemo(() => {
 -    if (format === "json") return JSON.stringify(entries, null, 2);
+-    return entries.map((e) => JSON.stringify(e)).join("\n");
+-  }, [entries, format]);
 +    if (format === "csv") {
-+      const header = "id,atMs,source,stream,level,runId,attemptId,message";
++      const header = includePayloads
++        ? "id,atMs,source,stream,level,runId,attemptId,requestId,message"
++        : "id,atMs,source,stream,level,runId,attemptId,message";
 +      const rows = entries.map((e) =>
 +        [
-+          e.id,
-+          e.atMs,
-+          e.source,
-+          e.stream,
-+          e.level,
-+          e.runId ?? "",
-+          e.attemptId ?? "",
-+          `"${String(e.message ?? "").replaceAll('"', '""')}"`,
++          csvCell(e.id),
++          csvCell(e.atMs),
++          csvCell(e.source),
++          csvCell(e.stream),
++          csvCell(e.level),
++          csvCell(e.runId ?? ""),
++          csvCell(e.attemptId ?? ""),
++          ...(includePayloads ? [csvCell(e.requestId ?? "")] : []),
++          csvCell(e.message ?? ""),
 +        ].join(","),
 +      );
 +      return [header, ...rows].join("\n");
 +    }
-     return entries.map((e) => JSON.stringify(e)).join("\n");
-   }, [entries, format]);
++    return entries
++      .map((e) =>
++        JSON.stringify(
++          includePayloads && e.source === "llm_request" ? { ...e, includeLlmPayloads: true } : e,
++        ),
++      )
++      .join("\n");
++  }, [entries, format, includePayloads]);
  
-@@ -1805,48 +1824,69 @@ function ExportLogsDialog({
+   const handleCopy = () => {
+     void M.copyText(payload).then((ok) => {
+@@ -1805,48 +1853,92 @@ function ExportLogsDialog({
    };
  
    const handleDownload = () => {
 -    const ext = format === "json" ? "json" : "ndjson";
 -    const mime = format === "json" ? "application/json" : "application/x-ndjson";
 +    setStreamedNote(
-+      `Streamed ${entries.length} matched ${entries.length === 1 ? "row" : "rows"} via POST /v1/explorer/export (${format.toUpperCase()}, 500-row batches, PolicyGrant SQL scoped).`,
++      `Exported ${entries.length} ${entries.length === 1 ? "entry" : "entries"} as ${format.toUpperCase()}${includePayloads ? " (including LLM payloads)" : ""}.`,
 +    );
 +    const mime = format === "csv" ? "text/csv" : "application/x-ndjson";
      const blob = new Blob([`${payload}\n`], { type: `${mime};charset=utf-8` });
@@ -1168,6 +1450,29 @@ index 061fc0a..40995e9 100644
 -          {payload.length > 8000
 -            ? "\n… (preview truncated; full export downloads all entries)"
 -            : ""}
++        <div className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2 text-xs">
++          <div className="min-w-0">
++            <label
++              htmlFor={payloadsSwitchId}
++              className="cursor-pointer font-medium text-foreground select-none"
++            >
++              Include LLM payloads
++            </label>
++            <div className="text-[11px] text-quiet">
++              Attach scrubbed prompt and response bodies when payload capture is enabled.
++            </div>
++          </div>
++          <P.Switch
++            id={payloadsSwitchId}
++            data-testid="export-include-llm-payloads"
++            size="sm"
++            checked={includePayloads}
++            onCheckedChange={(checked) => {
++              setIncludePayloads(checked);
++              setStreamedNote("");
++            }}
++          />
++        </div>
 +        <pre className="m-0 max-h-52 overflow-auto rounded-md border bg-sidebar p-3 font-mono text-[11px] leading-relaxed text-soft">
 +          {entries.length === 0 ? "(no matching entries)" : payload.slice(0, 8000)}
 +          {payload.length > 8000 ? "\n… (preview truncated)" : ""}
@@ -1191,7 +1496,7 @@ index 061fc0a..40995e9 100644
          <div className="flex justify-end gap-2">
            <P.Button
              variant="outline"
-@@ -1862,13 +1902,13 @@ function ExportLogsDialog({
+@@ -1862,13 +1954,13 @@ function ExportLogsDialog({
              ) : (
                <>
                  <CopyIcon className="size-3.5" aria-hidden="true" />
@@ -1207,7 +1512,7 @@ index 061fc0a..40995e9 100644
            </P.Button>
          </div>
        </div>
-@@ -1876,6 +1916,33 @@ function ExportLogsDialog({
+@@ -1876,6 +1968,39 @@ function ExportLogsDialog({
    );
  }
  
@@ -1221,7 +1526,13 @@ index 061fc0a..40995e9 100644
 +
 +const INITIAL_SAVED_VIEWS: readonly ExplorerSavedView[] = [
 +  { id: "default", label: "All activity (default)", query: "", level: "all", builtin: true },
-+  { id: "errors-24h", label: "Errors & warnings", query: "", level: "error", builtin: true },
++  {
++    id: "errors-24h",
++    label: "Errors & warnings",
++    query: "level:error,warn",
++    level: "all",
++    builtin: true,
++  },
 +  {
 +    id: "llm-spend",
 +    label: "LLM requests & spend",
@@ -1241,7 +1552,7 @@ index 061fc0a..40995e9 100644
  export function ExplorerView({
    client,
    initialRunId,
-@@ -1906,6 +1973,10 @@ export function ExplorerView({
+@@ -1906,6 +2031,10 @@ export function ExplorerView({
    const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("open");
    const [liveAdded, setLiveAdded] = useState(0);
    const [exportOpen, setExportOpen] = useState(false);
@@ -1252,7 +1563,7 @@ index 061fc0a..40995e9 100644
  
    const [entries, setEntries] = useState<Api.LogEntry[]>([]);
    const [nextCursor, setNextCursor] = useState<string | null>(null);
-@@ -2554,7 +2625,6 @@ export function ExplorerView({
+@@ -2554,7 +2683,6 @@ export function ExplorerView({
                      }}
                    >
                      Attempt Diff
@@ -1260,7 +1571,7 @@ index 061fc0a..40995e9 100644
                    </P.Button>
                  )}
                {(selectedEntry?.attemptId ?? selectedLlmDetail?.data?.attemptId) && (
-@@ -2603,7 +2673,6 @@ export function ExplorerView({
+@@ -2603,7 +2731,6 @@ export function ExplorerView({
                    }}
                  >
                    Machine
@@ -1268,7 +1579,7 @@ index 061fc0a..40995e9 100644
                  </P.Button>
                )}
              </div>
-@@ -2624,7 +2693,7 @@ export function ExplorerView({
+@@ -2624,7 +2751,7 @@ export function ExplorerView({
            {/* Inspector Body */}
            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
              {!isLlmSelected && selectedEntry && (
@@ -1277,7 +1588,7 @@ index 061fc0a..40995e9 100644
                  <M.Facts
                    facts={[
                      {
-@@ -2818,6 +2887,45 @@ export function ExplorerView({
+@@ -2818,6 +2945,52 @@ export function ExplorerView({
          }
          actions={
            <>
@@ -1292,8 +1603,15 @@ index 061fc0a..40995e9 100644
 +                  setSavedViewId(nextId);
 +                  const found = savedViews.find((v) => v.id === nextId);
 +                  if (found) {
++                    setSourceTab("all");
++                    setSelectedBucketRange(null);
++                    setChips(
++                      found.level !== "all"
++                        ? [{ key: "level", value: found.level, exclude: false }]
++                        : [],
++                    );
 +                    setQueryText(found.query);
-+                    setSingleQuickFilter("level", found.level);
++                    setDebouncedQuery(found.query);
 +                  }
 +                }}
 +                className="w-40 [&_select]:text-base md:[&_select]:text-xs"
@@ -1323,7 +1641,7 @@ index 061fc0a..40995e9 100644
              <div className="inline-flex h-7 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs text-soft">
                <P.Switch
                  id={liveSwitchId}
-@@ -3266,7 +3374,72 @@ export function ExplorerView({
+@@ -3266,7 +3439,73 @@ export function ExplorerView({
        </P.Sheet>
  
        {/* Export Dialog */}
@@ -1348,9 +1666,10 @@ index 061fc0a..40995e9 100644
 +            const label = saveViewName.trim();
 +            if (!label) return;
 +            const id = `view-${Date.now()}`;
-+            const chipQuery = chips
-+              .map((c) => `${c.exclude ? "-" : ""}${c.key}:${c.value}`)
-+              .join(" ");
++            const chipQuery = [
++              ...(sourceTab !== "all" ? [`source:${sourceTab}`] : []),
++              ...chips.map((c) => `${c.exclude ? "-" : ""}${c.key}:${c.value}`),
++            ].join(" ");
 +            const fullQuery = [chipQuery, queryText.trim()].filter(Boolean).join(" ");
 +            setSavedViews((prev) => [
 +              ...prev,
@@ -1358,7 +1677,7 @@ index 061fc0a..40995e9 100644
 +                id,
 +                label,
 +                query: fullQuery,
-+                level: activeLevelQuick === "all" ? "all" : (activeLevelQuick as Api.LogLevel),
++                level: "all",
 +              },
 +            ]);
 +            setSavedViewId(id);
@@ -1428,8 +1747,30 @@ index e083c82..494c050 100644
                    </M.TextLink>
                  </div>
  
+diff --git a/packages/ui/src/app/KnowledgeView.tsx b/packages/ui/src/app/KnowledgeView.tsx
+index 3ef34e2..b3494e3 100644
+--- a/packages/ui/src/app/KnowledgeView.tsx
++++ b/packages/ui/src/app/KnowledgeView.tsx
+@@ -965,7 +965,7 @@ export function KbDocumentPane({
+       data-testid="kb-document-pane"
+       className="flex min-w-0 flex-col gap-3.5 rounded-md border bg-card p-4"
+     >
+-      <div className="flex flex-wrap items-start justify-between gap-2.5 border-b pb-3">
++      <div className="flex flex-col gap-2 border-b pb-3 sm:flex-row sm:items-start sm:justify-between sm:gap-2.5">
+         <div className="flex min-w-0 flex-1 flex-col gap-1">
+           <nav
+             aria-label="Document path breadcrumbs"
+@@ -1044,7 +1044,7 @@ export function KbDocumentPane({
+           </div>
+         </div>
+ 
+-        <div className="flex flex-wrap items-center gap-1.5">
++        <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+           {isVirtual && (
+             <P.Badge
+               variant="outline"
 diff --git a/packages/ui/src/app/MachineDetailView.tsx b/packages/ui/src/app/MachineDetailView.tsx
-index 8074bbb..9f9b8d4 100644
+index 8074bbb..96bd61b 100644
 --- a/packages/ui/src/app/MachineDetailView.tsx
 +++ b/packages/ui/src/app/MachineDetailView.tsx
 @@ -288,6 +288,26 @@ export function MachineDetailView({
@@ -1507,7 +1848,7 @@ index 8074bbb..9f9b8d4 100644
            </span>
          }
          actions={
-@@ -735,6 +789,33 @@ export function MachineDetailView({
+@@ -735,6 +789,30 @@ export function MachineDetailView({
                <span className="text-xs font-medium text-good">{notice}</span>
              </M.Callout>
            )}
@@ -1522,18 +1863,15 @@ index 8074bbb..9f9b8d4 100644
 +                  <span>
 +                    <strong>
 +                      Runner v{runnerUpdate.runnerVersion}{" "}
-+                      {runnerUpdate.status === "incompatible" ? "is incompatible with" : "is behind"}{" "}
++                      {runnerUpdate.status === "incompatible"
++                        ? "is incompatible with"
++                        : "is behind"}{" "}
 +                      Control v{runnerUpdate.controlVersion}
 +                    </strong>{" "}
-+                    <span className="text-soft">
-+                      — upgrade this runner without re-enrolling:
-+                    </span>
++                    <span className="text-soft">— upgrade this runner without re-enrolling:</span>
 +                  </span>
 +                  <div className="rounded-sm border bg-background px-2.5 py-1.5">
-+                    <M.CopyId
-+                      id={runnerUpdate.upgradeCommand}
-+                      label="runner upgrade command"
-+                    />
++                    <M.CopyId id={runnerUpdate.upgradeCommand} label="runner upgrade command" />
 +                  </div>
 +                </div>
 +              </M.Callout>
@@ -1541,8 +1879,117 @@ index 8074bbb..9f9b8d4 100644
  
            {/* Section 1: Hardware & Devices */}
            <section
+diff --git a/packages/ui/src/app/RunSummaryViews.tsx b/packages/ui/src/app/RunSummaryViews.tsx
+index acd2e30..99b6422 100644
+--- a/packages/ui/src/app/RunSummaryViews.tsx
++++ b/packages/ui/src/app/RunSummaryViews.tsx
+@@ -84,12 +84,18 @@ const CLOSE_CLS =
+ const passGuard = (v: number, op: Api.GuardOp, t: number) =>
+   op === "<" ? v < t : op === "<=" ? v <= t : op === ">" ? v > t : op === ">=" ? v >= t : v === t;
+ 
+-function buildPoints(atts: readonly (Api.AttemptSummary & { seq: number })[], champId?: string) {
++function buildPoints(
++  atts: readonly (Api.AttemptSummary & { seq: number })[],
++  champId?: string,
++  direction?: "min" | "max",
++) {
+   const out: M.StepChartPoint[] = [];
+   for (const a of atts) {
+     const value = a.candidatePrimary ?? a.baselinePrimary;
+     if (value === undefined || !Number.isFinite(value)) continue;
+-    let status: M.StepChartStatus = (a.metricDelta ?? 0) < 0 ? "regressed" : "neutral";
++    const isRegressed =
++      a.metricDelta !== undefined && (direction === "min" ? a.metricDelta > 0 : a.metricDelta < 0);
++    let status: M.StepChartStatus = isRegressed ? "regressed" : "neutral";
+     if (a.attemptId === champId || a.promoted || a.status === "promoted") status = "promoted";
+     else if (a.status === "held") status = "held";
+     else if (a.status === "invalidated" || a.verdictOutcome === "invalid") status = "invalid";
+@@ -267,8 +273,8 @@ export function HillClimbSummaryMain({
+   const ep = selEp && selEp >= 1 && selEp <= maxEp ? selEp : (run.judgeEpoch ?? 1);
+   const epAtts = maxEp > 1 ? chrono.filter((a) => (a.judgeEpoch ?? 1) === ep) : chrono;
+   const points = useMemo(
+-    () => buildPoints(epAtts, run.championAttemptId),
+-    [epAtts, run.championAttemptId],
++    () => buildPoints(epAtts, run.championAttemptId, run.metricDirection),
++    [epAtts, run.championAttemptId, run.metricDirection],
+   );
+   const extras =
+     epAtts.find((a) => a.attemptId === run.championAttemptId && a.extraMetrics)?.extraMetrics ??
+@@ -320,7 +326,7 @@ export function HillClimbSummaryMain({
+           title={maxEp > 1 ? `${baseTitle} · Epoch ${ep}` : baseTitle}
+           headline={headline}
+           delta={delta}
+-          deltaTone={deltaTone(run.championDeltaPct)}
++          deltaTone={deltaTone(run.championDeltaPct, run.metricDirection)}
+           baseline={isCur ? run.baselineMetric : undefined}
+           unit={run.metricName}
+           direction={run.metricDirection ?? "max"}
+diff --git a/packages/ui/src/app/RunView.tsx b/packages/ui/src/app/RunView.tsx
+index fa4fb87..3ea3096 100644
+--- a/packages/ui/src/app/RunView.tsx
++++ b/packages/ui/src/app/RunView.tsx
+@@ -451,8 +451,8 @@ function formatAttemptBaseLabel(
+   return includeHeadFallback ? "HEAD" : null;
+ }
+ 
+-function deltaColorClass(delta: number | undefined): string {
+-  const t = deltaTone(delta);
++function deltaColorClass(delta: number | undefined, direction?: "min" | "max"): string {
++  const t = deltaTone(delta, direction);
+   if (t === "good") return "text-good";
+   if (t === "wrong") return "text-wrong";
+   return "text-quiet";
+@@ -465,6 +465,7 @@ export function AttemptsGridCard({
+   frontierAttemptId,
+   seqById,
+   mode,
++  metricDirection,
+   totalGoals,
+   maxEpoch = 1,
+   onSelect,
+@@ -478,6 +479,7 @@ export function AttemptsGridCard({
+   frontierAttemptId?: string;
+   seqById?: ReadonlyMap<string, number>;
+   mode?: string;
++  metricDirection?: "min" | "max";
+   totalGoals?: number;
+   maxEpoch?: number;
+   onSelect: (attemptId: string) => void;
+@@ -578,7 +580,7 @@ export function AttemptsGridCard({
+                 </span>
+               ) : isHill || a.metricDelta !== undefined ? (
+                 <span
+-                  className={`font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
++                  className={`font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta, metricDirection)}`}
+                 >
+                   {formatDeltaPct(a.metricDelta)}
+                 </span>
+@@ -5854,6 +5856,7 @@ export function RunView({
+                     frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                     seqById={attemptSeqById}
+                     mode={run.mode}
++                    metricDirection={run.metricDirection}
+                     totalGoals={run.goals?.length ?? run.goalSummary?.total}
+                     maxEpoch={maxEpoch}
+                     onSelect={selectAttemptForDiff}
+@@ -5887,6 +5890,7 @@ export function RunView({
+                 frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                 seqById={attemptSeqById}
+                 mode={run.mode}
++                metricDirection={run.metricDirection}
+                 totalGoals={run.goals?.length ?? run.goalSummary?.total}
+                 maxEpoch={maxEpoch}
+                 scrollable
+@@ -6103,6 +6107,7 @@ export function RunView({
+                     frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                     seqById={attemptSeqById}
+                     mode={run.mode}
++                    metricDirection={run.metricDirection}
+                     onSelect={(id) => {
+                       selectAttemptForDiff(id);
+                       setTab("attempts");
 diff --git a/packages/ui/src/app/SetupView.tsx b/packages/ui/src/app/SetupView.tsx
-index 82dea17..1efa20a 100644
+index 82dea17..95bf1df 100644
 --- a/packages/ui/src/app/SetupView.tsx
 +++ b/packages/ui/src/app/SetupView.tsx
 @@ -4,6 +4,7 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
@@ -1564,7 +2011,43 @@ index 82dea17..1efa20a 100644
  } from "lucide-react";
  import { type FormEvent, useEffect, useId, useRef, useState } from "react";
  import { Mark } from "../brand/index.ts";
-@@ -2171,78 +2174,6 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+@@ -2031,9 +2034,6 @@ export function PolicyTokensPanel({
+       ) : (
+         <div className="divide-y">
+           {grants.map((g) => {
+-            const capsText = g.capabilities.includes("*")
+-              ? "all capabilities (*)"
+-              : g.capabilities.join(", ");
+             const campaignIds = g.scope?.campaignIds ?? [];
+             const runIds = g.scope?.runIds ?? [];
+             const collectionIds = g.scope?.collectionIds ?? [];
+@@ -2058,9 +2058,22 @@ export function PolicyTokensPanel({
+                       {g.revoked ? "Revoked" : "Active"}
+                     </M.Status>
+                   </div>
+-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-quiet">
+-                    <span className="break-all font-mono text-[11px]">{capsText}</span>
+-                    {g.expiresAt && <span>· expires {g.expiresAt}</span>}
++                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-quiet">
++                    {g.capabilities.includes("*") ? (
++                      <span className="font-mono text-[11px] whitespace-nowrap">
++                        all capabilities (*)
++                      </span>
++                    ) : (
++                      g.capabilities.map((cap, idx) => (
++                        <span key={cap} className="font-mono text-[11px] whitespace-nowrap">
++                          {cap}
++                          {idx < g.capabilities.length - 1 ? "," : ""}
++                        </span>
++                      ))
++                    )}
++                    {g.expiresAt && (
++                      <span className="whitespace-nowrap">· expires {g.expiresAt}</span>
++                    )}
+                   </div>
+                   <div
+                     data-testid={`policy-token-scope-${g.id}`}
+@@ -2171,78 +2184,6 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
        title="Delegation & PolicyGrant tokens"
        about="Grant operators or external orchestrators scoped API/MCP autonomy and explicit private KB vault access while keeping internal run workers walled from the Door and Judge."
      >
@@ -1643,7 +2126,7 @@ index 82dea17..1efa20a 100644
        <PolicyTokensPanel
          grants={grants}
          collections={collections}
-@@ -2253,6 +2184,79 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+@@ -2253,6 +2194,79 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
          onRevoke={onRevoke}
        />
  
@@ -1723,7 +2206,7 @@ index 82dea17..1efa20a 100644
        <M.ResponsiveDialog
          open={dlg.open}
          onOpenChange={setOpen}
-@@ -2289,6 +2293,14 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+@@ -2289,6 +2303,14 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
    );
  }
  
@@ -1738,7 +2221,7 @@ index 82dea17..1efa20a 100644
  function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
    const f = useForm({ source: "" });
    const [busy, setBusy] = useState(false);
-@@ -2297,26 +2309,113 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+@@ -2297,26 +2319,111 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
    const [togglingName, setTogglingName] = useState("");
    const [uninstallingName, setUninstallingName] = useState("");
    const [applyingThemeName, setApplyingThemeName] = useState("");
@@ -1748,11 +2231,13 @@ index 82dea17..1efa20a 100644
    const uiTabs = Bridge.usePluginTabs();
    const view = useAsync(async () => {
 -    const [listRes, settingsRes] = await Promise.all([
-+    const [listRes, rawPluginsRes, settingsRes, regRes] = await Promise.all([
++    const [listRes, updatesRes, settingsRes, regRes] = await Promise.all([
        client.call("plugins.list", {}),
-+      fetch("/v1/plugins")
++      fetch("/v1/system/updates")
 +        .then((r) => (r.ok ? r.json() : null))
-+        .catch(() => null) as Promise<{ plugins?: readonly PluginWithUpdateMeta[] } | null>,
++        .catch(() => null) as Promise<{
++        plugins?: Record<string, Partial<PluginWithUpdateMeta>>;
++      } | null>,
        client
          .call("settings.get", { section: "theme" })
          .catch(() => ({ settings: {} as Record<string, unknown> })),
@@ -1761,14 +2246,12 @@ index 82dea17..1efa20a 100644
 +      })),
      ]);
 +    const regs = Api.resolveSystemRegistriesSettings(regRes.settings.registries);
-+    const metaByName = new Map(
-+      (rawPluginsRes?.plugins ?? []).map((p) => [p.name, p] as const),
-+    );
++    const metaByName = updatesRes?.plugins ?? {};
      return {
        ...listRes,
 +      plugins: listRes.plugins.map((p) => ({
 +        ...p,
-+        ...metaByName.get(p.name),
++        ...(metaByName[p.name] ?? {}),
 +      })),
        activeTheme: readActiveThemePlugin(settingsRes.settings),
 +      offlineMode: regs.offlineMode,
@@ -1806,7 +2289,7 @@ index 82dea17..1efa20a 100644
 +        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
 +        setNote(
 +          body.restartRecommended
-+            ? `Updated ${body.name} to v${body.version} (restart recommended for multi-file ESM).`
++            ? `Updated ${body.name} to v${body.version} (restart Control to finish applying).`
 +            : `Updated ${body.name} to v${body.version}.`,
 +        );
 +      })
@@ -1843,9 +2326,7 @@ index 82dea17..1efa20a 100644
 +        }
 +        await view.reload();
 +        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
-+        setNote(
-+          `Updated ${results.length} plugin${results.length === 1 ? "" : "s"} into $THERMITE_DATA_DIR/plugins/.`,
-+        );
++        setNote(`Updated ${results.length} plugin${results.length === 1 ? "" : "s"}.`);
 +      })
 +      .catch((e) => setErr(Api.errMsg(e)))
 +      .finally(() => setUpdatingAll(false));
@@ -1854,7 +2335,7 @@ index 82dea17..1efa20a 100644
    const installFromSource = (source: string, fromForm: boolean) => {
      const trimmed = source.trim();
      if (!trimmed) return;
-@@ -2442,6 +2541,46 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+@@ -2442,6 +2549,45 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
              </M.Act>
            </M.Acts>
          </M.Form>
@@ -1877,8 +2358,10 @@ index 82dea17..1efa20a 100644
 +              <P.Button
 +                type="button"
 +                size="xs"
++                variant="outline"
 +                disabled={updatingAll || Boolean(updatingName)}
 +                onClick={onUpdateAll}
++                className="border-needs-edge text-needs hover:bg-needs-tint hover:text-needs"
 +              >
 +                <ArrowUpCircleIcon className="size-3.5" aria-hidden="true" />
 +                {updatingAll ? "Updating..." : `Update all (${outdatedPlugins.length})`}
@@ -1890,10 +2373,7 @@ index 82dea17..1efa20a 100644
 +                {outdatedPlugins.length} plugin{" "}
 +                {outdatedPlugins.length === 1 ? "update" : "updates"} available
 +              </strong>{" "}
-+              <span className="text-soft">
-+                — SHA-256 verified atomic overlay upgrade into{" "}
-+                <code className="font-mono">$THERMITE_DATA_DIR/plugins/</code>.
-+              </span>
++              <span className="text-soft">— verified in-place upgrades are ready to install.</span>
 +            </div>
 +          </M.Callout>
 +        ) : null}
@@ -1901,12 +2381,13 @@ index 82dea17..1efa20a 100644
          {view.loading ? (
            <M.Loading what="Loading plugins" />
          ) : view.error ? (
-@@ -2454,12 +2593,16 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+@@ -2454,13 +2600,18 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                const isToggling = togglingName === p.name;
                const isRemoving = uninstallingName === p.name;
                const isApplying = applyingThemeName === p.name;
 -              const rowBusy = isToggling || isRemoving || isApplying;
-+              const isUpdating = updatingName === p.name || (updatingAll && Boolean(p.updateAvailable));
++              const isUpdating =
++                updatingName === p.name || (updatingAll && Boolean(p.updateAvailable));
 +              const rowBusy = isToggling || isRemoving || isApplying || isUpdating;
                const isTheme = Boolean(p.theme || p.cssEntry);
                const isActiveTheme = isTheme && p.enabled && activeTheme === p.name;
@@ -1915,11 +2396,13 @@ index 82dea17..1efa20a 100644
                return (
                  <div
                    key={p.name}
+-                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
 +                  data-testid={`plugin-row-${p.name}`}
-                   className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
++                  className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
                  >
                    <div className="flex min-w-0 flex-1 items-start gap-3">
-@@ -2470,6 +2613,14 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+                     <M.PluginIcon iconKey={`com.usethermite/${p.name}`} size={32} />
+@@ -2470,6 +2621,12 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                            {p.name}
                          </strong>
                          <span className="font-mono text-xs text-quiet">v{p.version}</span>
@@ -1928,13 +2411,11 @@ index 82dea17..1efa20a 100644
 +                            v{p.latestVersion} available
 +                          </M.Status>
 +                        )}
-+                        {needsRestart && (
-+                          <M.Status tone="needs">Restart recommended</M.Status>
-+                        )}
++                        {needsRestart && <M.Status tone="needs">Restart recommended</M.Status>}
                          <M.Status tone={p.enabled ? "good" : "none"}>
                            {p.enabled ? "Enabled" : "Disabled"}
                          </M.Status>
-@@ -2486,16 +2637,43 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+@@ -2486,16 +2643,43 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                              Active
                            </P.Badge>
                          )}
@@ -1962,7 +2443,8 @@ index 82dea17..1efa20a 100644
 +                      )}
                      </div>
                    </div>
-                   <div className="flex shrink-0 items-center gap-1.5">
+-                  <div className="flex shrink-0 items-center gap-1.5">
++                  <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
 +                    {hasUpdate && (
 +                      <P.Button
 +                        type="button"
@@ -1980,7 +2462,7 @@ index 82dea17..1efa20a 100644
                      {isTheme && p.enabled && !isActiveTheme && (
                        <P.Button
                          type="button"
-@@ -2507,31 +2685,35 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
+@@ -2507,31 +2691,35 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                          {isApplying ? "Applying..." : "Apply"}
                        </P.Button>
                      )}
@@ -2041,7 +2523,7 @@ index 82dea17..1efa20a 100644
                    </div>
                  </div>
                );
-@@ -3282,12 +3464,29 @@ export function SystemRegistriesCard({
+@@ -3282,12 +3470,29 @@ export function SystemRegistriesCard({
    );
  }
  
@@ -2071,7 +2553,7 @@ index 82dea17..1efa20a 100644
    const [savingRegs, setSavingRegs] = useState(false);
    const [regErr, setRegErr] = useState("");
    const [regNote, setRegNote] = useState("");
-@@ -3299,7 +3498,7 @@ function SystemTab({ client }: { client: ThermiteClient }) {
+@@ -3299,7 +3504,7 @@ function SystemTab({ client }: { client: ThermiteClient }) {
      setRegNote("");
      try {
        await Api.updateSettings({ patch: { registries: patch } }, client);
@@ -2080,7 +2562,7 @@ index 82dea17..1efa20a 100644
        if (patch.offlineMode === true) {
          setRegNote("Fully offline mode enabled. All external registry checks are paused.");
        } else if (patch.offlineMode === false) {
-@@ -3349,6 +3548,47 @@ function SystemTab({ client }: { client: ThermiteClient }) {
+@@ -3349,6 +3554,47 @@ function SystemTab({ client }: { client: ThermiteClient }) {
          )}
        </M.Group>
        <P.Separator />
@@ -2088,7 +2570,7 @@ index 82dea17..1efa20a 100644
 +        <>
 +          <M.Group
 +            title="Control updates"
-+            about="Release status for this Control service against releases.json."
++            about="Release status and upgrade command for this Control service."
 +          >
 +            <div className="flex flex-col gap-3" data-testid="system-updates-card">
 +              {updatesView.data.offlineMode ? (
@@ -2128,3 +2610,67 @@ index 82dea17..1efa20a 100644
        {regView.loading && !regView.data ? (
          <M.Loading what="Loading system registries" />
        ) : regView.error && !regView.data ? (
+@@ -3436,7 +3682,7 @@ export function SetupView({
+       activeId={tab}
+       onSelect={onSelect}
+       error={error}
+-      size={activeSlot?.width ?? "default"}
++      size={tab === "plugins" ? "wide" : (activeSlot?.width ?? "default")}
+       header={
+         <M.WorkbenchBar
+           title="Setup"
+diff --git a/packages/ui/src/app/plugin-bridge.ts b/packages/ui/src/app/plugin-bridge.ts
+index 2e0a7de..d509b2b 100644
+--- a/packages/ui/src/app/plugin-bridge.ts
++++ b/packages/ui/src/app/plugin-bridge.ts
+@@ -23,7 +23,11 @@ export type PluginTabSpec = {
+   visible?: () => boolean;
+   render: (ctx: PluginTabContext) => ReactNode;
+ };
+-export type PluginSlotName = PluginUiSlot;
++export type PluginSlotName = PluginUiSlot | "campaign.advanced.section";
++const ALL_PLUGIN_UI_SLOTS: readonly PluginSlotName[] = [
++  ...PLUGIN_UI_SLOTS,
++  "campaign.advanced.section",
++];
+ export type PluginRunSlotContext = Readonly<{
+   run: Api.RunDetail;
+   attempts: readonly Api.AttemptSummary[];
+@@ -140,7 +144,7 @@ const emit = () => {
+     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
+   );
+   slotSnaps = { "": all };
+-  for (const k of PLUGIN_UI_SLOTS) {
++  for (const k of ALL_PLUGIN_UI_SLOTS) {
+     slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
+   }
+   for (const fn of listeners) fn();
+diff --git a/packages/ui/src/app/ui.tsx b/packages/ui/src/app/ui.tsx
+index 4c58930..e45d073 100644
+--- a/packages/ui/src/app/ui.tsx
++++ b/packages/ui/src/app/ui.tsx
+@@ -115,9 +115,9 @@ export function formatUsageTooltip(usage: UsageTotals): string {
+   return parts.join(" · ");
+ }
+ 
+-export function deltaTone(delta: number | undefined): M.Tone {
++export function deltaTone(delta: number | undefined, direction?: "min" | "max"): M.Tone {
+   if (delta === undefined || !Number.isFinite(delta) || delta === 0) return "none";
+-  return delta > 0 ? "good" : "wrong";
++  return (direction === "min" ? delta < 0 : delta > 0) ? "good" : "wrong";
+ }
+ 
+ export function formatRunSidebarWord(r: Api.RunSummary): string {
+@@ -583,8 +583,10 @@ export function RunList({
+         ];
+         const hasSparkline = Boolean(r.sparkline && r.sparkline.length >= 2);
+         const sparkTone: M.Tone =
+-          r.championDeltaPct !== undefined ? deltaTone(r.championDeltaPct) : "good";
+-        const dTone = deltaTone(r.championDeltaPct);
++          r.championDeltaPct !== undefined
++            ? deltaTone(r.championDeltaPct, r.metricDirection)
++            : "good";
++        const dTone = deltaTone(r.championDeltaPct, r.metricDirection);
+         const deltaTextClass =
+           dTone === "good" ? "text-good" : dTone === "wrong" ? "text-wrong" : "text-foreground";
+         const attempts = r.attemptsCount ?? 0;

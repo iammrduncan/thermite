@@ -40,7 +40,7 @@ interface TemplateSeed {
 
 const CURATED_TEMPLATES: readonly TemplateSeed[] = [
   {
-    id: "cpu-systems/matmul-cpu",
+    id: "matmul-cpu",
     name: "Matrix Multiply (CPU)",
     mode: "hill_climb",
     category: "cpu-systems",
@@ -58,7 +58,7 @@ check: ./build/matmul --verify
 run: ./build/matmul --bench
 score:
   metric: time_ms
-  direction: lower
+  direction: min
   min_effect: 0.02
 guards:
   - metric: max_abs_err
@@ -67,7 +67,7 @@ guards:
 `,
   },
   {
-    id: "gpu-kernels/cuda-fp8-gemm",
+    id: "cuda-fp8-gemm",
     name: "FP8 CUDA GEMM Kernel",
     mode: "goal",
     category: "gpu-kernels",
@@ -100,7 +100,7 @@ goals:
 `,
   },
   {
-    id: "ml-research/kv-cache-survey",
+    id: "kv-cache-survey",
     name: "KV Cache Quantization Survey",
     mode: "research",
     category: "ml-research",
@@ -121,7 +121,7 @@ questions:
 `,
   },
   {
-    id: "gpu-kernels/triton-flash-attn",
+    id: "triton-flash-attn",
     name: "Triton FlashAttention",
     mode: "hill_climb",
     category: "gpu-kernels",
@@ -138,11 +138,11 @@ check: pytest tests/test_flash_attn.py -q
 run: python bench/bench_flash.py --json
 score:
   metric: latency_ms
-  direction: lower
+  direction: min
 `,
   },
   {
-    id: "cpu-systems/rust-json-parser",
+    id: "rust-json-parser",
     name: "Zero-Copy Rust JSON Parser",
     mode: "hill_climb",
     category: "cpu-systems",
@@ -160,11 +160,11 @@ check: cargo test --release
 run: ./target/release/bench_json --json
 score:
   metric: throughput_mbs
-  direction: higher
+  direction: max
 `,
   },
   {
-    id: "compilers/llvm-pass-goal",
+    id: "llvm-pass-goal",
     name: "LLVM Loop Vectorizer Pass",
     mode: "goal",
     category: "compilers",
@@ -189,7 +189,7 @@ goals:
 `,
   },
   {
-    id: "ml-research/rag-eval-synthesis",
+    id: "rag-eval-synthesis",
     name: "Retrieval Reranking Study",
     mode: "research",
     category: "ml-research",
@@ -449,9 +449,7 @@ const INITIAL_STORE: SkillsMcpStoreState = {
 let sharedStore: SkillsMcpStoreState = INITIAL_STORE;
 const storeListeners = new Set<() => void>();
 
-function updateSkillsMcpStore(
-  updater: (prev: SkillsMcpStoreState) => SkillsMcpStoreState,
-) {
+function updateSkillsMcpStore(updater: (prev: SkillsMcpStoreState) => SkillsMcpStoreState) {
   sharedStore = updater(sharedStore);
   for (const fn of storeListeners) fn();
 }
@@ -890,7 +888,7 @@ function SkillsMcpSetupSection() {
               const expanded = Boolean(expandedSkills[skill.id]);
               return (
                 <div key={skill.id} data-testid={`skill-item-${skill.id}`}>
-                  <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs">
+                  <div className="flex flex-col gap-2.5 px-4 py-3 text-xs sm:flex-row sm:items-start sm:justify-between sm:gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <strong className="font-mono text-[13px] font-semibold text-foreground">
@@ -901,9 +899,11 @@ function SkillsMcpSetupSection() {
                         </span>
                       </div>
                       <p className="mt-0.5 text-muted-foreground">{skill.description}</p>
-                      <div className="mt-0.5 font-mono text-[10.5px] text-quiet">{skill.source}</div>
+                      <div className="mt-0.5 font-mono text-[10.5px] break-all text-quiet">
+                        {skill.source}
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                       <P.Button
                         type="button"
                         size="xs"
@@ -1003,7 +1003,7 @@ function SkillsMcpSetupSection() {
               const pausedOffline = offline && server.transport === "http";
               return (
                 <div key={server.id} data-testid={`mcp-item-${server.id}`}>
-                  <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs">
+                  <div className="flex flex-col gap-2.5 px-4 py-3 text-xs sm:flex-row sm:items-start sm:justify-between sm:gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <PlugIcon className="size-3.5 text-quiet" aria-hidden="true" />
@@ -1023,7 +1023,7 @@ function SkillsMcpSetupSection() {
                             : `${activeTools}/${server.tools.length} tools active`}
                         </M.Status>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-quiet">
+                      <div className="mt-1 font-mono text-[11px] break-all text-quiet sm:truncate">
                         {server.endpoint}
                       </div>
                       {testedMcp[server.id] && (
@@ -1033,7 +1033,7 @@ function SkillsMcpSetupSection() {
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                       <P.Button
                         type="button"
                         size="xs"
@@ -1317,7 +1317,9 @@ function SkillsMcpCampaignOverrideCard() {
       .map((m) => {
         const roles = AGENT_ROLES.filter((r) => effectiveMcp(m, r.id)).map((r) => r.label);
         const activeTools = m.tools.filter((t) => t.enabled).length;
-        return roles.length > 0 ? `${m.name} [${activeTools}/${m.tools.length} tools] (${roles.join(", ")})` : null;
+        return roles.length > 0
+          ? `${m.name} [${activeTools}/${m.tools.length} tools] (${roles.join(", ")})`
+          : null;
       })
       .filter(Boolean),
   ];
@@ -1437,7 +1439,6 @@ function SkillsMcpCampaignOverrideCard() {
   );
 }
 
-
 // ── Bundled Core Plugin: Dashboards (nav.item · #/plugins/dashboards) ─────────
 
 type DashboardWidgetSpan = 4 | 6 | 12;
@@ -1463,7 +1464,7 @@ const DASHBOARD_SAVED_VIEW_PRESETS: readonly {
 }[] = [
   { id: "custom", label: "Custom query", query: "" },
   { id: "llm-spend", label: "LLM requests & spend", query: "source:llm_request" },
-  { id: "errors-24h", label: "Errors & warnings", query: "stream:stderr OR level:error" },
+  { id: "errors-24h", label: "Errors & warnings", query: "level:error,warn" },
   { id: "cuda-builds", label: "CUDA compile failures", query: "warp_tile" },
   { id: "all", label: "All activity", query: "" },
 ];
@@ -1491,7 +1492,7 @@ function formatWidgetSubtitle(w: ExplorerDashboardWidget): string {
     const limit = w.rowLimit ?? 20;
     const sortLabel =
       w.rowSort === "oldest" ? "oldest" : w.rowSort === "slowest" ? "slowest" : "newest";
-    return `logs.query · ${q} · limit ${limit} (${sortLabel})`;
+    return `Explorer query · ${q} · limit ${limit} (${sortLabel})`;
   }
   return `${w.dataset} · ${w.agg}(${w.metric})${w.groupBy !== "none" ? ` by ${w.groupBy}` : ""}`;
 }
@@ -1669,7 +1670,7 @@ const INITIAL_DASHBOARDS: readonly ExplorerDashboard[] = [
         span: 12,
         tableMode: "query",
         savedViewId: "errors-24h",
-        explorerQuery: "stream:stderr OR level:error",
+        explorerQuery: "level:error,warn",
         rowLimit: 20,
         rowSort: "newest",
         columns: ["time", "source", "run", "content"],
@@ -1831,7 +1832,15 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
       const isErrQuery = q.includes("stderr") || q.includes("error") || q.includes("warp_tile");
       const isAllQuery = !q.trim();
 
-      const rawRows = isErrQuery
+      const rawRows: readonly {
+        readonly time: string;
+        readonly source: string;
+        readonly run: string;
+        readonly metrics: string;
+        readonly content: string;
+        readonly durationMs?: number;
+        readonly drill: { readonly key: string; readonly value: string };
+      }[] = isErrQuery
         ? [
             {
               time: "17:51:00",
@@ -1839,14 +1848,17 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
               run: "cuda-kernel-port",
               metrics: "exit 1",
               content: "bench_fp8: measured 404.8 TFLOP/s (target >= 420.0 TFLOP/s)",
+              durationMs: 12_900,
               drill: { key: "stream", value: "stderr" },
             },
             {
               time: "17:44:12",
               source: "attempt·stderr",
               run: "cuda-kernel-port",
-              metrics: "nvcc warn",
-              content: "kernels/fp8_gemm.cu(184): register spill 24 bytes in epilogue warp_tile",
+              metrics: "nvcc error",
+              content:
+                "kernels/fp8_gemm.cu(184): error: register spill 24 bytes in epilogue warp_tile",
+              durationMs: 4_300,
               drill: { key: "run", value: "run_goal_cuda" },
             },
             {
@@ -1855,6 +1867,7 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
               run: "matmul-cpu",
               metrics: "warn",
               content: "cc: vectorization hint ignored on fallback loop (-O3 -march=native)",
+              durationMs: 1_200,
               drill: { key: "run", value: "run_hc_matmul" },
             },
           ]
@@ -1866,6 +1879,7 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
                 run: "cuda-kernel-port",
                 metrics: "g_throughput",
                 content: "bench_fp8: measured 404.8 TFLOP/s (target >= 420.0 TFLOP/s)",
+                durationMs: 12_900,
                 drill: { key: "run", value: "run_goal_cuda" },
               },
               {
@@ -1874,6 +1888,7 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
                 run: "matmul-cpu",
                 metrics: "6.120 ms",
                 content: "bench: time_ms=6.120 max_abs_err=2.1e-7 (promoted champion)",
+                durationMs: 14_200,
                 drill: { key: "run", value: "run_hc_matmul" },
               },
               {
@@ -1881,46 +1896,71 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
                 source: "claude-sonnet-4-6",
                 run: "cuda-kernel-port",
                 metrics: "14.4k tok · 2.41s",
-                content: "Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128",
+                content:
+                  "Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128",
+                durationMs: 2_410,
                 drill: { key: "request", value: "llm_req_01" },
               },
             ]
           : [
               {
-                time: "17:45:00",
+                time: "17:47:00",
                 source: "claude-sonnet-4-6",
                 run: "cuda-kernel-port",
                 metrics: "14.4k tok · 2,410 ms",
-                content: "USER: Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128 stores.",
+                content:
+                  "USER: Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128 stores.",
+                durationMs: 2_410,
                 drill: { key: "request", value: "llm_req_01" },
               },
               {
-                time: "17:42:18",
-                source: "gpt-4.1",
-                run: "kv-cache-quant",
-                metrics: "19.1k tok · 1,850 ms",
-                content: "TEACHER: Compare 2-bit asymmetric key quantization with FP8 attention sinks across 128k context lengths.",
-                drill: { key: "model", value: "gpt-4.1" },
+                time: "17:39:18",
+                source: "gpt-5.2",
+                run: "kv-cache-quant-survey",
+                metrics: "19.1k tok · 3,180 ms",
+                content:
+                  "TEACHER: Compare 2-bit asymmetric key quantization with FP8 attention sinks across 128k context lengths.",
+                durationMs: 3_180,
+                drill: { key: "request", value: "llm_req_02" },
               },
               {
-                time: "17:39:04",
+                time: "17:34:04",
                 source: "claude-sonnet-4-6",
                 run: "matmul-cpu",
                 metrics: "11.2k tok · 1,420 ms",
-                content: "USER: Unroll 4x8 AVX2 micro-kernel and prefetch next B panel → Reduced time_ms from 6.84 to 6.12.",
-                drill: { key: "model", value: "claude-sonnet-4-6" },
+                content:
+                  "USER: Unroll 8x8 AVX/NEON micro-kernel and add L1 prefetch → Reduced time_ms from 6.80 to 6.12.",
+                durationMs: 1_420,
+                drill: { key: "request", value: "llm_req_03" },
               },
               {
-                time: "17:34:51",
-                source: "llama-3.3-70b",
+                time: "17:28:12",
+                source: "claude-opus-4-6",
+                run: "cuda-kernel-port",
+                metrics: "20.2k tok · 2,890 ms",
+                content:
+                  "REVIEWER: Confirmed 128B swizzle removes bank conflicts and holds max_rel_err <= 4.2e-4.",
+                durationMs: 2_890,
+                drill: { key: "request", value: "llm_req_04" },
+              },
+              {
+                time: "17:21:51",
+                source: "qwen3-coder-32b",
                 run: "matmul-cpu",
                 metrics: "6.4k tok · 610 ms",
-                content: "AUDITOR: Checked diff against editable_paths and benchmark harness integrity — clean.",
-                drill: { key: "source", value: "llm_request" },
+                content:
+                  "AUDITOR: Checked diff against editable_paths and benchmark harness integrity — clean.",
+                durationMs: 610,
+                drill: { key: "request", value: "llm_req_05" },
               },
             ];
 
-      const ordered = w.rowSort === "oldest" ? [...rawRows].reverse() : rawRows;
+      const ordered =
+        w.rowSort === "oldest"
+          ? [...rawRows].reverse()
+          : w.rowSort === "slowest"
+            ? [...rawRows].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0))
+            : rawRows;
       const headerMap: Record<TableColumnId, string> = {
         time: "Time",
         source: isErrQuery ? "Source" : "Model / Source",
@@ -1975,12 +2015,12 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
             drill: { key: "model", value: "claude-sonnet-4-6" },
           },
           {
-            cells: ["gpt-4.1", "89", "195k", "$2.31", "1,850 ms"],
-            drill: { key: "model", value: "gpt-4.1" },
+            cells: ["gpt-5.2", "89", "195k", "$2.31", "3,180 ms"],
+            drill: { key: "model", value: "gpt-5.2" },
           },
           {
-            cells: ["llama-3.3-70b", "39", "55k", "$0.00", "610 ms"],
-            drill: { key: "model", value: "llama-3.3-70b" },
+            cells: ["qwen3-coder-32b", "39", "55k", "$0.00", "610 ms"],
+            drill: { key: "model", value: "qwen3-coder-32b" },
           },
         ],
       },
@@ -2035,7 +2075,7 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
           label: "kv-cache-quant-survey",
           value: "2 questions active",
           pct: 48,
-          drill: { key: "run", value: "run_res_kv" },
+          drill: { key: "run", value: "run_res_attention" },
         },
       ],
     };
@@ -2057,9 +2097,24 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
       headline: "242 domain events",
       subtext: "Click a row to filter Logs & Events",
       bars: [
-        { label: "attempt.completed", value: "118", pct: 82, drill: { key: "source", value: "domain_event" } },
-        { label: "run.frontier_updated", value: "11", pct: 38, drill: { key: "source", value: "domain_event" } },
-        { label: "teacher.triggered", value: "6", pct: 20, drill: { key: "source", value: "domain_event" } },
+        {
+          label: "attempt.completed",
+          value: "118",
+          pct: 82,
+          drill: { key: "source", value: "domain_event" },
+        },
+        {
+          label: "run.frontier_updated",
+          value: "11",
+          pct: 38,
+          drill: { key: "source", value: "domain_event" },
+        },
+        {
+          label: "teacher.triggered",
+          value: "6",
+          pct: 20,
+          drill: { key: "source", value: "domain_event" },
+        },
       ],
     };
   }
@@ -2068,9 +2123,24 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
       headline: "$5.57 total",
       subtext: "Click a role bar to filter LLM requests",
       bars: [
-        { label: "worker", value: "$3.82 (69%)", pct: 80, drill: { key: "source", value: "llm_request" } },
-        { label: "teacher", value: "$1.41 (25%)", pct: 42, drill: { key: "source", value: "llm_request" } },
-        { label: "auditor", value: "$0.34 (6%)", pct: 14, drill: { key: "source", value: "llm_request" } },
+        {
+          label: "worker",
+          value: "$3.82 (69%)",
+          pct: 80,
+          drill: { key: "source", value: "llm_request" },
+        },
+        {
+          label: "teacher",
+          value: "$1.41 (25%)",
+          pct: 42,
+          drill: { key: "source", value: "llm_request" },
+        },
+        {
+          label: "auditor",
+          value: "$0.34 (6%)",
+          pct: 14,
+          drill: { key: "source", value: "llm_request" },
+        },
       ],
     };
   }
@@ -2085,26 +2155,22 @@ function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
         drill: { key: "model", value: "claude-sonnet-4-6" },
       },
       {
-        label: "gpt-4.1",
+        label: "gpt-5.2",
         value: "$2.31 · 195k tok",
         pct: 54,
-        drill: { key: "model", value: "gpt-4.1" },
+        drill: { key: "model", value: "gpt-5.2" },
       },
       {
-        label: "llama.cpp (local)",
+        label: "qwen3-coder-32b (local)",
         value: "$0.00 · 55k tok",
         pct: 16,
-        drill: { key: "model", value: "llama-3.3-70b" },
+        drill: { key: "model", value: "qwen3-coder-32b" },
       },
     ],
   };
 }
 
-function DashboardLineChart({
-  series,
-}: {
-  series: NonNullable<ResolvedWidgetData["series"]>;
-}) {
+function DashboardLineChart({ series }: { series: NonNullable<ResolvedWidgetData["series"]> }) {
   const allVals = [...series.primary, ...(series.secondary ?? [])];
   const maxVal = Math.max(1, ...allVals);
   const minVal = Math.min(0, ...allVals);
@@ -2220,12 +2286,13 @@ function DashboardWidgetBody({
                 </div>
               </>
             );
-            return clickable && b.drill ? (
+            const drill = b.drill;
+            return clickable && drill ? (
               <button
                 key={b.label}
                 type="button"
-                onClick={() => onDrillDown?.(b.drill!.key, b.drill!.value)}
-                title={`Filter Logs & Events by ${b.drill.key}:${b.drill.value}`}
+                onClick={() => onDrillDown?.(drill.key, drill.value)}
+                title={`Filter Logs & Events by ${drill.key}:${drill.value}`}
                 className="block w-full space-y-1 rounded-xs p-0.5 text-left transition-colors hover:bg-muted/60"
               >
                 {inner}
@@ -2254,42 +2321,45 @@ function DashboardWidgetBody({
               </tr>
             </thead>
             <tbody className="divide-y font-mono text-[11px]">
-              {data.table.rows.map((row, idx) => (
-                <tr
-                  // biome-ignore lint/suspicious/noArrayIndexKey: static telemetry rows
-                  key={idx}
-                  onClick={
-                    interactive && row.drill && onDrillDown
-                      ? () => onDrillDown(row.drill!.key, row.drill!.value)
-                      : undefined
-                  }
-                  className={
-                    interactive && row.drill
-                      ? "cursor-pointer transition-colors hover:bg-muted/50"
-                      : undefined
-                  }
-                >
-                  {row.cells.map((cell, ci) => {
-                    const isContentCol = data.table?.headers[ci] === "Content preview";
-                    return (
-                      <td
-                        // biome-ignore lint/suspicious/noArrayIndexKey: table columns
-                        key={ci}
-                        title={isContentCol ? cell : undefined}
-                        className={`py-1.5 pr-3 first:pl-0 last:pr-0 ${
-                          isContentCol
-                            ? "max-w-[380px] truncate font-sans text-foreground"
-                            : ci === 0
-                              ? "font-semibold whitespace-nowrap text-foreground"
-                              : "whitespace-nowrap text-soft tabular-nums"
-                        }`}
-                      >
-                        {cell}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
+              {data.table.rows.map((row, idx) => {
+                const drill = row.drill;
+                return (
+                  <tr
+                    // biome-ignore lint/suspicious/noArrayIndexKey: static telemetry rows
+                    key={idx}
+                    onClick={
+                      interactive && drill && onDrillDown
+                        ? () => onDrillDown(drill.key, drill.value)
+                        : undefined
+                    }
+                    className={
+                      interactive && drill
+                        ? "cursor-pointer transition-colors hover:bg-muted/50"
+                        : undefined
+                    }
+                  >
+                    {row.cells.map((cell, ci) => {
+                      const isContentCol = data.table?.headers[ci] === "Content preview";
+                      return (
+                        <td
+                          // biome-ignore lint/suspicious/noArrayIndexKey: table columns
+                          key={ci}
+                          title={isContentCol ? cell : undefined}
+                          className={`py-1.5 pr-3 first:pl-0 last:pr-0 ${
+                            isContentCol
+                              ? "max-w-[380px] truncate font-sans text-foreground"
+                              : ci === 0
+                                ? "font-semibold whitespace-nowrap text-foreground"
+                                : "whitespace-nowrap text-soft tabular-nums"
+                          }`}
+                        >
+                          {cell}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -2315,12 +2385,8 @@ function WidgetBuilderDialog({
   const [dataset, setDataset] = useState<DashboardDataset>(
     initialWidget?.dataset ?? "llm_requests",
   );
-  const [chartType, setChartType] = useState<DashboardChartType>(
-    initialWidget?.chartType ?? "bar",
-  );
-  const [tableMode, setTableMode] = useState<TableSourceMode>(
-    initialWidget?.tableMode ?? "query",
-  );
+  const [chartType, setChartType] = useState<DashboardChartType>(initialWidget?.chartType ?? "bar");
+  const [tableMode, setTableMode] = useState<TableSourceMode>(initialWidget?.tableMode ?? "query");
   const [savedViewId, setSavedViewId] = useState(initialWidget?.savedViewId ?? "llm-spend");
   const [explorerQuery, setExplorerQuery] = useState(
     initialWidget?.explorerQuery ?? "source:llm_request",
@@ -2368,9 +2434,7 @@ function WidgetBuilderDialog({
       if (prev.includes(col)) {
         return prev.length > 1 ? prev.filter((c) => c !== col) : prev;
       }
-      return TABLE_COLUMN_OPTIONS.map((o) => o.id).filter(
-        (id) => id === col || prev.includes(id),
-      );
+      return TABLE_COLUMN_OPTIONS.map((o) => o.id).filter((id) => id === col || prev.includes(id));
     });
   };
 
@@ -2429,9 +2493,7 @@ function WidgetBuilderDialog({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder={
-                isExplorerQueryTable
-                  ? "e.g. Last 20 LLM Requests"
-                  : "e.g. Token Spend by Model"
+                isExplorerQueryTable ? "e.g. Last 20 LLM Requests" : "e.g. Token Spend by Model"
               }
               className="h-8 text-base sm:text-xs"
             />
@@ -2534,9 +2596,7 @@ function WidgetBuilderDialog({
                     data-testid="widget-builder-row-limit"
                     size="sm"
                     value={String(rowLimit)}
-                    onChange={(e) =>
-                      setRowLimit(Number(e.target.value) as 10 | 20 | 50 | 100)
-                    }
+                    onChange={(e) => setRowLimit(Number(e.target.value) as 10 | 20 | 50 | 100)}
                     className="w-full [&_select]:text-base sm:[&_select]:text-xs"
                   >
                     <P.NativeSelectOption value="10">Last 10 rows</P.NativeSelectOption>
@@ -2578,19 +2638,25 @@ function WidgetBuilderDialog({
               <div className="flex flex-col gap-1.5 sm:col-span-2">
                 <span className="text-xs font-medium text-foreground">Columns</span>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                  {TABLE_COLUMN_OPTIONS.map((col) => (
-                    <label
-                      key={col.id}
-                      className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-foreground"
-                    >
-                      <P.Checkbox
-                        data-testid={`widget-col-${col.id}`}
-                        checked={columns.includes(col.id)}
-                        onCheckedChange={() => toggleColumn(col.id)}
-                      />
-                      <span>{col.label}</span>
-                    </label>
-                  ))}
+                  {TABLE_COLUMN_OPTIONS.map((col) => {
+                    const colInputId = `wb-col-${col.id}`;
+                    return (
+                      <div key={col.id} className="inline-flex items-center gap-1.5 text-xs">
+                        <P.Checkbox
+                          id={colInputId}
+                          data-testid={`widget-col-${col.id}`}
+                          checked={columns.includes(col.id)}
+                          onCheckedChange={() => toggleColumn(col.id)}
+                        />
+                        <label
+                          htmlFor={colInputId}
+                          className="cursor-pointer text-foreground select-none"
+                        >
+                          {col.label}
+                        </label>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </>
@@ -2598,7 +2664,10 @@ function WidgetBuilderDialog({
             <>
               {chartType === "table" && (
                 <div className="flex flex-col gap-1 sm:col-span-2">
-                  <label htmlFor="wb-dataset-rollup" className="text-xs font-medium text-foreground">
+                  <label
+                    htmlFor="wb-dataset-rollup"
+                    className="text-xs font-medium text-foreground"
+                  >
                     Dataset
                   </label>
                   <P.NativeSelect
@@ -2613,7 +2682,9 @@ function WidgetBuilderDialog({
                     <P.NativeSelectOption value="attempts">Attempts</P.NativeSelectOption>
                     <P.NativeSelectOption value="logs">Logs</P.NativeSelectOption>
                     <P.NativeSelectOption value="events">Domain events</P.NativeSelectOption>
-                    <P.NativeSelectOption value="machines">Machines &amp; GPUs</P.NativeSelectOption>
+                    <P.NativeSelectOption value="machines">
+                      Machines &amp; GPUs
+                    </P.NativeSelectOption>
                   </P.NativeSelect>
                 </div>
               )}
@@ -2744,7 +2815,11 @@ function SaveDashboardDialog({
     e.preventDefault();
     const clean = name.trim();
     if (!clean) return;
-    onConfirm({ name: clean, description: description.trim(), blank: mode === "new" && startBlank });
+    onConfirm({
+      name: clean,
+      description: description.trim(),
+      blank: mode === "new" && startBlank,
+    });
     onOpenChange(false);
   };
 
@@ -2955,12 +3030,7 @@ function DashboardsDirectoryDialog({
         {renderGroup("Built-in starters", builtins)}
         {renderGroup("Custom dashboards", customs)}
         <div className="flex justify-end gap-2 pt-1">
-          <P.Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => onOpenChange(false)}
-          >
+          <P.Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
             Close
           </P.Button>
           <P.Button
@@ -3090,7 +3160,9 @@ function ExplorerDashboardsInline({
   const handleSaveWidget = (nextWidget: ExplorerDashboardWidget) => {
     setDraftWidgets((prev) => {
       const exists = prev.some((w) => w.id === nextWidget.id);
-      return exists ? prev.map((w) => (w.id === nextWidget.id ? nextWidget : w)) : [...prev, nextWidget];
+      return exists
+        ? prev.map((w) => (w.id === nextWidget.id ? nextWidget : w))
+        : [...prev, nextWidget];
     });
   };
 
@@ -3137,7 +3209,9 @@ function ExplorerDashboardsInline({
     setDraftDesc(created.description);
     setDraftWidgets(created.widgets);
     setIsEditing(blank);
-    setStatusNotice(blank ? `Created "${created.name}". Add widgets below.` : `Saved copy "${created.name}".`);
+    setStatusNotice(
+      blank ? `Created "${created.name}". Add widgets below.` : `Saved copy "${created.name}".`,
+    );
   };
 
   const builtins = dashboards.filter((d) => d.builtin);
@@ -3164,23 +3238,23 @@ function ExplorerDashboardsInline({
               onSelectDashboard(e.target.value);
               setStatusNotice("");
             }}
-            className="w-60 max-w-full [&_select]:text-base md:[&_select]:text-xs"
+            className="w-72 max-w-full [&_select]:pr-8 [&_select]:text-base md:[&_select]:text-xs"
           >
-            <optgroup label="Built-in starters">
+            <P.NativeSelectOptGroup label="Built-in starters">
               {builtins.map((d) => (
                 <P.NativeSelectOption key={d.id} value={d.id}>
                   {d.name}
                 </P.NativeSelectOption>
               ))}
-            </optgroup>
+            </P.NativeSelectOptGroup>
             {customs.length > 0 && (
-              <optgroup label="Custom dashboards">
+              <P.NativeSelectOptGroup label="Custom dashboards">
                 {customs.map((d) => (
                   <P.NativeSelectOption key={d.id} value={d.id}>
                     {d.name}
                   </P.NativeSelectOption>
                 ))}
-              </optgroup>
+              </P.NativeSelectOptGroup>
             )}
           </P.NativeSelect>
 
@@ -3188,6 +3262,7 @@ function ExplorerDashboardsInline({
             type="button"
             variant="outline"
             size="xs"
+            disabled={isEditing}
             data-testid="dashboards-directory-btn"
             onClick={() => setDirectoryOpen(true)}
           >
@@ -3378,9 +3453,7 @@ function ExplorerDashboardsInline({
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-foreground">{active.name}</h2>
-                {active.description && (
-                  <p className="text-xs text-quiet">{active.description}</p>
-                )}
+                {active.description && <p className="text-xs text-quiet">{active.description}</p>}
               </div>
               <span className="font-mono text-[11px] text-quiet">
                 {widgets.length} {widgets.length === 1 ? "widget" : "widgets"}
@@ -3417,6 +3490,7 @@ function ExplorerDashboardsInline({
                 return (
                   <section
                     key={w.id}
+                    aria-label={w.title}
                     data-testid={`dashboard-widget-${w.id}`}
                     draggable={isEditing}
                     onDragStart={() => {
@@ -3571,6 +3645,7 @@ function ExplorerDashboardsInline({
         dashboards={dashboards}
         activeId={active.id}
         onSelect={(id) => {
+          setIsEditing(false);
           onSelectDashboard(id);
           setStatusNotice("");
         }}
@@ -3611,11 +3686,13 @@ interface DashboardsStoreState {
   readonly timeRange: string;
 }
 
-let sharedDashboardsState: DashboardsStoreState = {
+const DEFAULT_DASHBOARDS_STATE: DashboardsStoreState = {
   dashboards: INITIAL_DASHBOARDS,
-  activeDashboardId: INITIAL_DASHBOARDS[0]!.id,
+  activeDashboardId: INITIAL_DASHBOARDS[0]?.id ?? "dash-llm-analytics",
   timeRange: "24h",
 };
+
+let sharedDashboardsState: DashboardsStoreState = DEFAULT_DASHBOARDS_STATE;
 const dashboardsListeners = new Set<() => void>();
 
 function updateDashboardsStore(updater: (prev: DashboardsStoreState) => DashboardsStoreState) {
@@ -3750,11 +3827,28 @@ function mountSkillsMcpSlots() {
   registerSlot({
     id: "skills-mcp-campaign-override",
     pluginName: "skills-mcp",
-    slot: "runtime.artifacts",
+    slot: "campaign.advanced.section",
     order: 80,
     render: () => <SkillsMcpCampaignOverrideCard />,
   });
 }
+
+function resetModuleStores(offlineMode: boolean) {
+  sharedStore = INITIAL_STORE;
+  for (const fn of storeListeners) fn();
+  sharedDashboardsState = DEFAULT_DASHBOARDS_STATE;
+  for (const fn of dashboardsListeners) fn();
+  setLiveOfflineMode(offlineMode);
+}
+
+const SKILLS_MCP_CATALOG_ENTRY = {
+  name: "skills-mcp",
+  version: "1.0.0",
+  description:
+    "Optional multi-file skill packages, MCP servers with per-tool allowlists, and agent role access matrix.",
+  source: "skills-mcp",
+  installed: false,
+};
 
 export const phaseMock: MockupPhaseMockModule = {
   createRouteOverrides: () => {
@@ -3788,16 +3882,12 @@ export const phaseMock: MockupPhaseMockModule = {
 
       // Sync real Setup > System > Fully offline mode edits into liveOfflineMode store
       (ctx) => {
-        if (
-          (ctx.method === "PATCH" || ctx.method === "POST") &&
-          ctx.pathname === "/v1/settings"
-        ) {
+        if ((ctx.method === "PATCH" || ctx.method === "POST") && ctx.pathname === "/v1/settings") {
           const body = (ctx.body ?? {}) as {
             patch?: { registries?: { offlineMode?: boolean } };
             registries?: { offlineMode?: boolean };
           };
-          const nextOffline =
-            body.patch?.registries?.offlineMode ?? body.registries?.offlineMode;
+          const nextOffline = body.patch?.registries?.offlineMode ?? body.registries?.offlineMode;
           if (typeof nextOffline === "boolean") {
             setLiveOfflineMode(nextOffline);
           }
@@ -3857,7 +3947,12 @@ export const phaseMock: MockupPhaseMockModule = {
               : []),
           ].filter((item) => !plugins.some((p) => p.name === item.name));
 
-          return { body: { plugins: [...extra, ...plugins], available: ctx.state.availablePlugins } };
+          const available = [
+            ...(!skillsMcpInstalled ? [SKILLS_MCP_CATALOG_ENTRY] : []),
+            ...ctx.state.availablePlugins.filter((a) => a.name !== "skills-mcp"),
+          ];
+
+          return { body: { plugins: [...extra, ...plugins], available } };
         }
         return null;
       },
@@ -3881,8 +3976,22 @@ export const phaseMock: MockupPhaseMockModule = {
         return null;
       },
 
-      // Optional skills-mcp enable/disable/uninstall live-mounts or unmounts its slots
+      // Optional skills-mcp install/enable/disable/uninstall live-mounts or unmounts its slots
       (ctx) => {
+        if (ctx.method === "POST" && ctx.pathname === "/v1/plugins/install") {
+          const body = (ctx.body ?? {}) as { source?: string };
+          const slug = String(body.source ?? "")
+            .trim()
+            .replace(/^@thermite\/plugin-/, "")
+            .toLowerCase();
+          if (slug === "skills-mcp") {
+            skillsMcpInstalled = true;
+            skillsMcpEnabled = true;
+            mountSkillsMcpSlots();
+            return { body: { name: "skills-mcp", version: "1.0.0", installed: true } };
+          }
+          return null;
+        }
         if (ctx.method === "PATCH" && ctx.pathname === "/v1/plugins/skills-mcp") {
           const body = (ctx.body ?? {}) as { enabled?: boolean };
           skillsMcpEnabled = body.enabled !== false;
@@ -3899,11 +4008,23 @@ export const phaseMock: MockupPhaseMockModule = {
         return null;
       },
 
-      // Wave B: interactive POST /v1/plugins/:name/update
+      // Wave B: interactive POST /v1/plugins/:name/update (409 when Fully offline mode is enabled)
       (ctx) => {
         const m = /^\/v1\/plugins\/([^/]+)\/update$/.exec(ctx.pathname);
         if (ctx.method === "POST" && m?.[1]) {
           const name = decodeURIComponent(m[1]);
+          if (readOffline(ctx)) {
+            return {
+              status: 409,
+              body: {
+                error: {
+                  code: "CONFLICT",
+                  message:
+                    "Remote plugin updates are unavailable while Fully offline mode is enabled.",
+                },
+              },
+            };
+          }
           const meta = PLUGIN_UPDATE_CATALOG[name];
           const nextVer = meta?.latestVersion ?? "1.0.1";
           upgradedVersions.set(name, nextVer);
@@ -3918,7 +4039,7 @@ export const phaseMock: MockupPhaseMockModule = {
         return null;
       },
 
-      // Wave B: GET /v1/system/updates (Control + runner drift, respecting real offline mode)
+      // Wave B: GET /v1/system/updates (Control + runner drift + plugin update/core metadata)
       (ctx) => {
         if (ctx.method === "GET" && ctx.pathname === "/v1/system/updates") {
           const offline = readOffline(ctx);
@@ -3931,6 +4052,34 @@ export const phaseMock: MockupPhaseMockModule = {
               status: outdated ? "outdated" : "current",
             };
           });
+          const plugins: Record<
+            string,
+            {
+              core?: boolean;
+              updateAvailable: boolean;
+              latestVersion?: string;
+              updateSummary?: string;
+              multiFile?: boolean;
+            }
+          > = {
+            dashboards: { core: true, updateAvailable: false },
+          };
+          for (const p of ctx.state.plugins) {
+            const upgraded = upgradedVersions.get(p.name);
+            const currentVer = upgraded ?? p.version;
+            const meta = PLUGIN_UPDATE_CATALOG[p.name];
+            const updateAvailable = !offline && Boolean(meta && currentVer !== meta.latestVersion);
+            plugins[p.name] = {
+              updateAvailable,
+              ...(updateAvailable && meta
+                ? {
+                    latestVersion: meta.latestVersion,
+                    updateSummary: meta.updateSummary,
+                    multiFile: meta.multiFile,
+                  }
+                : {}),
+            };
+          }
           return {
             body: {
               offlineMode: offline,
@@ -3940,6 +4089,7 @@ export const phaseMock: MockupPhaseMockModule = {
                 updateAvailable: !offline,
               },
               runners,
+              plugins,
               upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
             },
           };
@@ -3949,8 +4099,16 @@ export const phaseMock: MockupPhaseMockModule = {
     ];
   },
 
-  installRuntime: () => {
+  resetRuntime: (ctx) => {
+    const initialOffline = Boolean(ctx.controller.getState().settings.registries.offlineMode);
+    resetModuleStores(initialOffline);
+    mountSkillsMcpSlots();
+  },
+
+  installRuntime: (ctx) => {
     const disposers: (() => void)[] = [];
+    const initialOffline = Boolean(ctx.controller.getState().settings.registries.offlineMode);
+    resetModuleStores(initialOffline);
 
     // Wave D: mount core Dashboards plugin directly in the real sidebar (nav.item -> #/plugins/dashboards).
     disposers.push(

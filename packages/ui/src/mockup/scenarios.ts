@@ -51,7 +51,7 @@ check: ./build/matmul --verify
 run: ./build/matmul --bench
 score:
   metric: time_ms
-  direction: lower
+  direction: min
   min_effect: 0.02
 guards:
   - metric: max_abs_err
@@ -175,9 +175,7 @@ export interface MockControlState {
   nextSeq: number;
 }
 
-const BASE_TS = Date.parse("2026-12-07T18:00:00.000Z");
-const isoOffset = (minsAgo: number) => new Date(BASE_TS - minsAgo * 60_000).toISOString();
-const msOffset = (minsAgo: number) => BASE_TS - minsAgo * 60_000;
+type OffsetIsoFn = (minsAgo: number) => string;
 
 function defaultProviderCatalog(): MockProviderCatalog[] {
   return [
@@ -306,7 +304,7 @@ function defaultSettings(): MockControlState["settings"] {
   };
 }
 
-function buildMachines(degradedGpu = false): MockMachine[] {
+function buildMachines(degradedGpu = false, isoOffset: OffsetIsoFn): MockMachine[] {
   return [
     {
       machineId: "m_gpu_a",
@@ -580,7 +578,14 @@ function buildMachines(degradedGpu = false): MockMachine[] {
   ];
 }
 
-export function createMockState(scenario: MockupScenarioId = "active-lab"): MockControlState {
+export function createMockState(
+  scenario: MockupScenarioId = "active-lab",
+  nowMs = Date.now(),
+): MockControlState {
+  const baseTs = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+  const isoOffset: OffsetIsoFn = (minsAgo: number) =>
+    new Date(baseTs - minsAgo * 60_000).toISOString();
+  const msOffset = (minsAgo: number) => baseTs - minsAgo * 60_000;
   const { plugins, available } = defaultPlugins();
   const owner = {
     ownerId: "owner_demo",
@@ -1148,8 +1153,8 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
   const logs: LogEntry[] = [
     {
       id: "log_01",
-      atMs: msOffset(9),
-      seq: 1,
+      atMs: msOffset(6),
+      seq: 10,
       source: "attempt_log",
       stream: "stderr",
       level: isAttention ? "error" : "warn",
@@ -1170,8 +1175,8 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
     },
     {
       id: "log_02",
-      atMs: msOffset(12),
-      seq: 2,
+      atMs: msOffset(10),
+      seq: 9,
       source: "attempt_log",
       stream: "stdout",
       level: "info",
@@ -1190,8 +1195,8 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
     },
     {
       id: "log_03",
-      atMs: msOffset(15),
-      seq: 3,
+      atMs: msOffset(13),
+      seq: 8,
       source: "llm_request",
       stream: "llm",
       level: "info",
@@ -1207,6 +1212,146 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
       requestId: "llm_req_01",
       outcome: null,
       message: "POST /v1/messages 200 (2,410ms · 12,480 in / 1,890 out · $0.068)",
+    },
+    {
+      id: "log_04",
+      atMs: msOffset(17),
+      seq: 7,
+      source: "attempt_log",
+      stream: "stderr",
+      level: "error",
+      runId: "run_goal_cuda",
+      campaignId: "camp_goal_cuda",
+      attemptId: "att_cuda_06",
+      jobId: "job_cuda_09",
+      stepId: "build",
+      machineId: "m_gpu_a",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: "invalid",
+      message: "kernels/fp8_gemm.cu(184): error: register spill 24 bytes in epilogue warp_tile",
+    },
+    {
+      id: "log_05",
+      atMs: msOffset(21),
+      seq: 6,
+      source: "llm_request",
+      stream: "llm",
+      level: "info",
+      runId: "run_res_attention",
+      campaignId: "camp_res_attention",
+      attemptId: null,
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: "hyp-0",
+      modelId: "gpt-5.2",
+      providerId: "prov_openai",
+      requestId: "llm_req_02",
+      outcome: null,
+      message: "POST /v1/responses 200 (3,180ms · 16,420 in / 2,680 out · $0.094)",
+    },
+    {
+      id: "log_06",
+      atMs: msOffset(26),
+      seq: 5,
+      source: "llm_request",
+      stream: "llm",
+      level: "info",
+      runId: "run_hc_matmul",
+      campaignId: "camp_hc_matmul",
+      attemptId: "att_hc_16",
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: "lane-0",
+      modelId: "claude-sonnet-4-6",
+      providerId: "prov_anthropic",
+      requestId: "llm_req_03",
+      outcome: null,
+      message: "POST /v1/messages 200 (1,420ms · 9,840 in / 1,360 out · $0.051)",
+    },
+    {
+      id: "log_07",
+      atMs: msOffset(32),
+      seq: 4,
+      source: "llm_request",
+      stream: "llm",
+      level: "info",
+      runId: "run_goal_cuda",
+      campaignId: "camp_goal_cuda",
+      attemptId: "att_cuda_05",
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: "lane-0",
+      modelId: "claude-opus-4-6",
+      providerId: "prov_anthropic",
+      requestId: "llm_req_04",
+      outcome: null,
+      message: "POST /v1/messages 200 (2,890ms · 18,100 in / 2,120 out · $0.142)",
+    },
+    {
+      id: "log_08",
+      atMs: msOffset(39),
+      seq: 3,
+      source: "llm_request",
+      stream: "llm",
+      level: "info",
+      runId: "run_hc_matmul",
+      campaignId: "camp_hc_matmul",
+      attemptId: "att_hc_15",
+      jobId: null,
+      stepId: null,
+      machineId: null,
+      laneId: "lane-0",
+      modelId: "qwen3-coder-32b",
+      providerId: "prov_local",
+      requestId: "llm_req_05",
+      outcome: null,
+      message: "POST /v1/chat/completions 200 (610ms · 5,620 in / 780 out · $0.000)",
+    },
+    {
+      id: "log_09",
+      atMs: msOffset(44),
+      seq: 2,
+      source: "domain_event",
+      stream: "event",
+      level: "info",
+      runId: "run_goal_cuda",
+      campaignId: "camp_goal_cuda",
+      attemptId: "att_cuda_05",
+      jobId: null,
+      stepId: null,
+      machineId: "m_gpu_a",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: "hold",
+      message: "run.frontier_updated: frontier att_cuda_05 (3/4 goals met)",
+    },
+    {
+      id: "log_10",
+      atMs: msOffset(49),
+      seq: 1,
+      source: "prepare_log",
+      stream: "stderr",
+      level: "warn",
+      runId: "run_hc_matmul",
+      campaignId: "camp_hc_matmul",
+      attemptId: "att_hc_15",
+      jobId: "job_hc_15",
+      stepId: "build",
+      machineId: "m_gpu_b",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: null,
+      message: "cc: vectorization hint ignored on fallback loop (-O3 -march=native)",
     },
   ];
 
@@ -1226,7 +1371,7 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
       purpose: "worker_turn",
       retryAttempt: 0,
       httpStatus: 200,
-      startedAtMs: msOffset(15),
+      startedAtMs: msOffset(13),
       ttftMs: 420,
       durationMs: 2_410,
       tokensIn: 12_480,
@@ -1253,6 +1398,216 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
         stop_reason: "tool_use",
         content: [
           { type: "text", text: "Spotted 24-byte spill in epilogue; vectorizing STG.128 stores." },
+        ],
+      },
+      retainedUntilMs: msOffset(-20_160),
+    },
+    {
+      requestId: "llm_req_02",
+      runId: "run_res_attention",
+      campaignId: "camp_res_attention",
+      attemptId: null,
+      laneId: "hyp-0",
+      role: "teacher",
+      sessionId: "sess_res_hyp0",
+      turnId: "turn_02",
+      providerId: "prov_openai",
+      modelId: "gpt-5.2",
+      apiShape: "openai_responses",
+      purpose: "teacher_synthesis",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: msOffset(21),
+      ttftMs: 540,
+      durationMs: 3_180,
+      tokensIn: 16_420,
+      tokensOut: 2_680,
+      totalTokens: 19_100,
+      cacheReadTokens: 9_800,
+      cacheWriteTokens: 1_400,
+      reasoningTokens: 620,
+      costUsd: 0.094,
+      stopReason: "end_turn",
+      errorMessage: null,
+      payloadMode: "truncated",
+      requestBytes: 2_310,
+      responseBytes: 1_480,
+      requestTruncated: false,
+      responseTruncated: false,
+      requestBody: {
+        model: "gpt-5.2",
+        messages: [
+          {
+            role: "user",
+            content:
+              "Compare 2-bit asymmetric key quantization with FP8 attention sinks across 128k context lengths.",
+          },
+        ],
+      },
+      responseBody: {
+        stop_reason: "end_turn",
+        content: [
+          {
+            type: "text",
+            text: "Keeping 4-8 FP8 sink tokens holds perplexity drift <= 0.12 across Llama-3 and Qwen-3 128k evaluations.",
+          },
+        ],
+      },
+      retainedUntilMs: msOffset(-20_160),
+    },
+    {
+      requestId: "llm_req_03",
+      runId: "run_hc_matmul",
+      campaignId: "camp_hc_matmul",
+      attemptId: "att_hc_16",
+      laneId: "lane-0",
+      role: "worker",
+      sessionId: "sess_hc_lane0",
+      turnId: "turn_16",
+      providerId: "prov_anthropic",
+      modelId: "claude-sonnet-4-6",
+      apiShape: "anthropic_messages",
+      purpose: "worker_turn",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: msOffset(26),
+      ttftMs: 310,
+      durationMs: 1_420,
+      tokensIn: 9_840,
+      tokensOut: 1_360,
+      totalTokens: 11_200,
+      cacheReadTokens: 6_400,
+      cacheWriteTokens: 820,
+      reasoningTokens: 0,
+      costUsd: 0.051,
+      stopReason: "tool_use",
+      errorMessage: null,
+      payloadMode: "truncated",
+      requestBytes: 1_520,
+      responseBytes: 790,
+      requestTruncated: false,
+      responseTruncated: false,
+      requestBody: {
+        model: "claude-sonnet-4-6",
+        messages: [
+          {
+            role: "user",
+            content: "Unroll 8x8 AVX/NEON micro-kernel in src/matmul.c and add L1 prefetch.",
+          },
+        ],
+      },
+      responseBody: {
+        stop_reason: "tool_use",
+        content: [
+          {
+            type: "text",
+            text: "Added __builtin_prefetch(B + 64, 0, 3) inside gemm_tile; reduced time_ms from 6.80 to 6.12.",
+          },
+        ],
+      },
+      retainedUntilMs: msOffset(-20_160),
+    },
+    {
+      requestId: "llm_req_04",
+      runId: "run_goal_cuda",
+      campaignId: "camp_goal_cuda",
+      attemptId: "att_cuda_05",
+      laneId: "lane-0",
+      role: "reviewer",
+      sessionId: "sess_cuda_review",
+      turnId: "turn_01",
+      providerId: "prov_anthropic",
+      modelId: "claude-opus-4-6",
+      apiShape: "anthropic_messages",
+      purpose: "reviewer_check",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: msOffset(32),
+      ttftMs: 610,
+      durationMs: 2_890,
+      tokensIn: 18_100,
+      tokensOut: 2_120,
+      totalTokens: 20_220,
+      cacheReadTokens: 11_200,
+      cacheWriteTokens: 960,
+      reasoningTokens: 480,
+      costUsd: 0.142,
+      stopReason: "end_turn",
+      errorMessage: null,
+      payloadMode: "truncated",
+      requestBytes: 2_760,
+      responseBytes: 1_340,
+      requestTruncated: false,
+      responseTruncated: false,
+      requestBody: {
+        model: "claude-opus-4-6",
+        messages: [
+          {
+            role: "user",
+            content:
+              "Review SWIZZLE_128B shared-memory layout diff on att_cuda_05 for bank conflicts.",
+          },
+        ],
+      },
+      responseBody: {
+        stop_reason: "end_turn",
+        content: [
+          {
+            type: "text",
+            text: "Confirmed 128B swizzle removes bank conflicts and preserves max_rel_err <= 4.2e-4.",
+          },
+        ],
+      },
+      retainedUntilMs: msOffset(-20_160),
+    },
+    {
+      requestId: "llm_req_05",
+      runId: "run_hc_matmul",
+      campaignId: "camp_hc_matmul",
+      attemptId: "att_hc_15",
+      laneId: "lane-0",
+      role: "auditor",
+      sessionId: "sess_hc_audit",
+      turnId: "turn_01",
+      providerId: "prov_local",
+      modelId: "qwen3-coder-32b",
+      apiShape: "openai_chat",
+      purpose: "auditor_check",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: msOffset(39),
+      ttftMs: 145,
+      durationMs: 610,
+      tokensIn: 5_620,
+      tokensOut: 780,
+      totalTokens: 6_400,
+      cacheReadTokens: 2_100,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      costUsd: 0,
+      stopReason: "stop",
+      errorMessage: null,
+      payloadMode: "truncated",
+      requestBytes: 980,
+      responseBytes: 510,
+      requestTruncated: false,
+      responseTruncated: false,
+      requestBody: {
+        model: "qwen3-coder-32b",
+        messages: [
+          {
+            role: "user",
+            content: "Audit att_hc_15 diff against editable_paths and benchmark harness integrity.",
+          },
+        ],
+      },
+      responseBody: {
+        stop_reason: "stop",
+        content: [
+          {
+            type: "text",
+            text: "Checked diff against editable_paths (src/matmul.c only) and benchmark harness integrity — clean.",
+          },
         ],
       },
       retainedUntilMs: msOffset(-20_160),
@@ -1424,7 +1779,7 @@ export function createMockState(scenario: MockupScenarioId = "active-lab"): Mock
         },
       },
     ],
-    machines: buildMachines(isAttention),
+    machines: buildMachines(isAttention, isoOffset),
     kbCollections: [
       {
         collectionId: "col_cuda_port",
