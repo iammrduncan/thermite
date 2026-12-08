@@ -1,4 +1,4 @@
-import type { HistogramBucket, LogLevel, LogStream } from "./types.ts";
+import { type HistogramBucket, LOG_LEVELS, type LogLevel, type LogStream } from "./types.ts";
 
 export type LogQueryChip = Readonly<{
   key: string;
@@ -57,10 +57,27 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CHIP_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,31}$/;
+const ALLOWED_LOG_LEVELS: ReadonlySet<string> = new Set<string>(LOG_LEVELS);
 
 export function normalizeLogFilterKey(rawKey: string): string {
   const lower = rawKey.trim().toLowerCase();
   return KEY_ALIASES[lower] ?? lower;
+}
+
+/**
+ * Splits a comma-separated `level:` filter value (e.g. `"error,warn"`) into deduplicated
+ * allowlisted `LogLevel` values. Invalid tokens are rejected (no arbitrary boolean `OR`).
+ */
+export function parseLevelFilterValues(rawVal: string): LogLevel[] {
+  const out: LogLevel[] = [];
+  for (const part of rawVal.split(",")) {
+    const normalized = part.trim().toLowerCase();
+    if (!normalized) continue;
+    if (ALLOWED_LOG_LEVELS.has(normalized) && !out.includes(normalized as LogLevel)) {
+      out.push(normalized as LogLevel);
+    }
+  }
+  return out;
 }
 
 function unquote(raw: string): string {
@@ -164,16 +181,25 @@ export function parseLogQuery(q: string): ParsedLogQuery {
         const val = unquote(rawValPart).trim();
         if (val) {
           const rawKey = rawKeyPart.toLowerCase();
-          const chip: LogQueryChip = {
-            key: normalizeLogFilterKey(rawKey),
-            rawKey,
-            value: val,
-            negated,
-          };
-          chips.push(chip);
-          if (negated) exclude.push(chip);
-          else include.push(chip);
-          continue;
+          const key = normalizeLogFilterKey(rawKey);
+          if (key === "level") {
+            const levels = parseLevelFilterValues(val);
+            if (levels.length > 0) {
+              for (const lvl of levels) {
+                const chip: LogQueryChip = { key, rawKey, value: lvl, negated };
+                chips.push(chip);
+                if (negated) exclude.push(chip);
+                else include.push(chip);
+              }
+              continue;
+            }
+          } else {
+            const chip: LogQueryChip = { key, rawKey, value: val, negated };
+            chips.push(chip);
+            if (negated) exclude.push(chip);
+            else include.push(chip);
+            continue;
+          }
         }
       }
     }

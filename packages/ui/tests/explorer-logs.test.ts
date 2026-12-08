@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { ThermiteClient } from "@thermite/core/client";
@@ -8,6 +9,7 @@ import { createServer, type ViteDevServer } from "vite";
 import type * as AppMod from "../src/App.tsx";
 import type * as ApiMod from "../src/app/api.ts";
 import type * as ExplorerMod from "../src/app/ExplorerView.tsx";
+import type * as PluginBridgeMod from "../src/app/plugin-bridge.ts";
 import type * as RunViewMod from "../src/app/RunView.tsx";
 
 const UI_ROOT = resolve(import.meta.dirname, "..");
@@ -17,6 +19,7 @@ describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", ()
   let appMod: typeof AppMod;
   let apiMod: typeof ApiMod;
   let explorerMod: typeof ExplorerMod;
+  let pluginBridgeMod: typeof PluginBridgeMod;
   let runViewMod: typeof RunViewMod;
 
   before(async () => {
@@ -30,6 +33,9 @@ describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", ()
     appMod = (await vite.ssrLoadModule("/src/App.tsx")) as typeof AppMod;
     apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof ApiMod;
     explorerMod = (await vite.ssrLoadModule("/src/app/ExplorerView.tsx")) as typeof ExplorerMod;
+    pluginBridgeMod = (await vite.ssrLoadModule(
+      "/src/app/plugin-bridge.ts",
+    )) as typeof PluginBridgeMod;
     runViewMod = (await vite.ssrLoadModule("/src/app/RunView.tsx")) as typeof RunViewMod;
   });
 
@@ -659,5 +665,186 @@ describe("Explorer all-logs & Attempt Inspector Logs UI contracts (REQ-088)", ()
     assert.match(html, /Idea enqueued: sample payload 0/);
     assert.match(html, /Frontier updated: sample payload 7/);
     assert.match(html, /Teacher timed out: sample payload 10/);
+  });
+
+  it("Wave D: parses 14 Explorer query keys (view only, no mode/dashboard), plugin route query, Saved Views helpers, lazy loadCharts, and streaming ExportLogsDialog", async () => {
+    // 1. EXPLORER_QUERY_KEYS = 14 (adds `view`, ignores `mode` and `dashboard`).
+    const withView = appMod.parseHash(
+      "#/explorer?view=builtin-errors-warnings&mode=dashboards&dashboard=foo&level=error,warn",
+    );
+    assert.equal(withView.kind, "explorer");
+    if (withView.kind === "explorer") {
+      assert.equal(withView.query.view, "builtin-errors-warnings");
+      assert.equal(withView.query.level, "error,warn");
+      assert.equal("mode" in withView.query, false);
+      assert.equal("dashboard" in withView.query, false);
+    }
+
+    // 2. Plugin route parses optional query string (`#/plugins/dashboards?dashboard=<id>`).
+    const dashRoute = appMod.parseHash(
+      "#/plugins/dashboards?dashboard=builtin-token-llm-analytics",
+    );
+    assert.deepEqual(dashRoute, {
+      kind: "plugin",
+      pluginId: "dashboards",
+      query: "dashboard=builtin-token-llm-analytics",
+    });
+    const barePluginRoute = appMod.parseHash("#/plugins/dashboards");
+    assert.deepEqual(barePluginRoute, { kind: "plugin", pluginId: "dashboards" });
+
+    // 3. Lazy loadCharts function exists on plugin-bridge and resolves @iammrduncan/magnesium/charts.
+    assert.equal(typeof pluginBridgeMod.loadCharts, "function");
+    const chartsMod = await pluginBridgeMod.loadCharts();
+    assert.equal(typeof chartsMod.Chart, "function");
+    assert.equal(typeof chartsMod.buildChartConfig, "function");
+
+    // 4. Typed Wave D API wrappers use client.call(...) and exportExplorerLogs hits POST /v1/explorer/export.
+    const calls: Array<{ name: string; input: unknown }> = [];
+    const mockClient = {
+      async call(name: string, input: unknown) {
+        calls.push({ name, input });
+        return { ok: true };
+      },
+      async callAction() {
+        return {};
+      },
+      async callPlugin() {
+        return {};
+      },
+    } as unknown as ThermiteClient;
+
+    await apiMod.listExplorerViews({}, mockClient);
+    await apiMod.saveExplorerView(
+      { name: "Errors", description: "", querySpec: { levels: ["error"] } },
+      mockClient,
+    );
+    await apiMod.deleteExplorerView("view_1", mockClient);
+    await apiMod.runAnalyticsQuery(
+      {
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        groupBy: [],
+        filters: [],
+        orderBy: [],
+        limit: 50,
+      },
+      mockClient,
+    );
+    assert.deepEqual(
+      calls.map((c) => c.name),
+      ["explorer.views_list", "explorer.views_save", "explorer.views_delete", "analytics.query"],
+    );
+
+    let seenExportUrl = "";
+    let seenExportBody = "";
+    const exportRes = await apiMod.exportExplorerLogs(
+      { format: "jsonl", runId: "run_1", includePayloads: true },
+      {
+        fetch: async (url, init) => {
+          seenExportUrl = String(url);
+          seenExportBody = String(init?.body ?? "");
+          const trailer = JSON.stringify({
+            _thermiteExportNotice: "truncated",
+            reason: "max_rows",
+            rowsWritten: 50_000,
+            bytesWritten: 1024,
+            nextCursor: "c1",
+          });
+          return new Response(`{"id":"1"}\n${trailer}\n`, {
+            status: 200,
+            headers: {
+              "content-type": "application/x-ndjson; charset=utf-8",
+              "content-disposition": 'attachment; filename="thermite-logs.jsonl"',
+              "x-thermite-export-max-rows": "50000",
+              "x-thermite-export-max-bytes": "104857600",
+            },
+          });
+        },
+      },
+    );
+    assert.equal(seenExportUrl, "/v1/explorer/export");
+    assert.match(seenExportBody, /"includePayloads":true/);
+    assert.equal(exportRes.filename, "thermite-logs.jsonl");
+    assert.equal(exportRes.truncated, true);
+    assert.equal(exportRes.truncationNotice?.reason, "max_rows");
+
+    // 5. Saved views: built-in Errors & warnings uses valid comma-separated level:error,warn (no OR),
+    //    applying resets prior chips/sourceTab, and saving never duplicates `level:`.
+    const builtinErr = explorerMod.BUILTIN_EXPLORER_VIEWS.find(
+      (v) => v.name === "Errors & warnings",
+    );
+    assert.ok(builtinErr);
+    assert.equal(builtinErr.querySpec.q, "level:error,warn");
+    assert.doesNotMatch(builtinErr.querySpec.q ?? "", /\bOR\b/);
+
+    const applied = explorerMod.explorerViewToState(builtinErr.querySpec);
+    assert.equal(applied.sourceTab, "all");
+    assert.deepEqual(applied.chips, [{ key: "level", value: "error,warn", exclude: false }]);
+    assert.equal(applied.queryText, "");
+
+    const savedSpec = explorerMod.explorerStateToViewQuerySpec({
+      sourceTab: "all",
+      chips: [{ key: "level", value: "error,warn", exclude: false }],
+      queryText: "level:error timeout",
+      timeRange: "24h",
+      sortOrder: "desc",
+    });
+    assert.deepEqual(savedSpec.levels, ["error", "warn"]);
+    assert.equal(savedSpec.q, "timeout");
+    assert.doesNotMatch(savedSpec.q ?? "", /level:/);
+
+    // 6. Source check: ExplorerView.tsx has ZERO raw fetch() calls and zero raw POST /v1/explorer/export jargon.
+    const explorerSrc = readFileSync(resolve(UI_ROOT, "src/app/ExplorerView.tsx"), "utf8");
+    assert.doesNotMatch(explorerSrc, /\bfetch\s*\(/, "ExplorerView must not call raw fetch()");
+    assert.doesNotMatch(
+      explorerSrc,
+      /ArrowRightIcon/,
+      "ExplorerView Inspector must have zero decorative arrows",
+    );
+    assert.doesNotMatch(
+      explorerSrc,
+      /POST \/v1\/explorer\/export/,
+      "Export UI must use plain user-facing copy",
+    );
+
+    // 7. ExportLogsDialog helper builds Plane 1 Git clone URL and payload cleanly.
+    const sampleEntry: ApiMod.LogEntry = {
+      id: "log:1",
+      atMs: 1_733_558_400_000,
+      seq: 1,
+      source: "attempt_log",
+      stream: "stderr",
+      level: "error",
+      runId: "run_wave_d",
+      campaignId: "cmp_1",
+      attemptId: "att_1",
+      jobId: "job_1",
+      stepId: "check",
+      machineId: "m1",
+      laneId: "lane-0",
+      modelId: null,
+      providerId: null,
+      requestId: null,
+      outcome: "fail",
+      message: "=cmd|' /C calc'!A0",
+    };
+    const reqPayload = explorerMod.buildExportRequestPayload({
+      format: "csv",
+      filter: { runId: "run_wave_d", levels: ["error", "warn"] },
+      order: "desc",
+      includePayloads: true,
+    });
+    assert.deepEqual(reqPayload, {
+      format: "csv",
+      runId: "run_wave_d",
+      levels: ["error", "warn"],
+      order: "desc",
+      includePayloads: true,
+    });
+    assert.equal(explorerMod.resolveExportGitRunId({}, undefined, [sampleEntry]), "run_wave_d");
+    assert.equal(
+      apiMod.buildPlane1GitCloneUrl("http://127.0.0.1:8800", "run_wave_d"),
+      "http://127.0.0.1:8800/git/runs/run_wave_d.git",
+    );
   });
 });

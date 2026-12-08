@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-08T11:18:50Z",
+  "generatedAt": "2026-12-08T12:09:48Z",
   "plugins": [
     {
       "name": "compute-k8s",
@@ -43,6 +43,21 @@
       "defaultEnabled": false,
       "uiSlots": [],
       "repoPath": "plugins/compute-ssh"
+    },
+    {
+      "name": "dashboards",
+      "version": "1.0.0",
+      "description": "Core telemetry dashboards with protected starters, lazy Chart.js visualizations, dual-mode Explorer query & analytics rollup tables, and 12-column custom layouts.",
+      "license": "Apache-2.0",
+      "bundled": true,
+      "core": true,
+      "category": "observability",
+      "provides": ["dashboards:read", "dashboards:write"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": true,
+      "uiSlots": ["nav.item"],
+      "repoPath": "packages/control/src/plugins/dashboards"
     },
     {
       "name": "device-rocm",

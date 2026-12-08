@@ -1,3 +1,6 @@
 @import "@iammrduncan/magnesium/theme/base.css";
 @import "@iammrduncan/magnesium/theme/thermite.css";
 @import "@iammrduncan/magnesium/theme/chat.css";
+
+/* Core bundled Dashboards plugin UI grid/drag utility safelist (`packages/control/src/plugins/dashboards/ui/client.mjs`). */
+@source inline("md:grid-cols-12 md:col-span-4 md:col-span-6 md:col-span-12 cursor-grab cursor-grabbing active:cursor-grabbing bg-brand-accent-tint/20");

@@ -45,6 +45,10 @@ import {
 import { ThermiteError } from "@thermite/core/errors";
 import { createPluginHost } from "@thermite/core/plugin";
 import { createCpuDevicePlugin } from "@thermite/runner";
+import {
+  createDashboardsPlugin,
+  DASHBOARDS_PLUGIN_MANIFEST,
+} from "../packages/control/src/plugins/dashboards/src/index.ts";
 
 /** @typedef {import("@thermite/core/api").DoorExecutor} DoorExecutor */
 /** @typedef {import("@thermite/core/plugin").PluginSql} PluginSql */
@@ -591,6 +595,22 @@ const loadDevNatsPlugin = async () => {
     description: natsPlugin.manifest.description,
   };
 };
+const loadDevDashboardsPlugin = async () => {
+  if (!secretsRef) throw new Error("Secrets store not ready.");
+  const dashboardsPlugin = createDashboardsPlugin();
+  const pluginSql = await createPluginSql(sql, dashboardsPlugin.manifest.name);
+  await pluginHost.load({
+    manifest: dashboardsPlugin.manifest,
+    setup: dashboardsPlugin.setup,
+    sql: pluginSql,
+    secrets: secretsRef.forPlugin(dashboardsPlugin.manifest.name),
+  });
+  return {
+    name: dashboardsPlugin.manifest.name,
+    version: dashboardsPlugin.manifest.version,
+    description: dashboardsPlugin.manifest.description,
+  };
+};
 
 const ctl = await createControlServer({
   sql,
@@ -608,12 +628,21 @@ const ctl = await createControlServer({
     systemPubKey: sysPubKey,
   },
   noAuthLoopback: false,
-  bundledPluginManifests: [NATS_PLUGIN_MANIFEST],
+  bundledPluginManifests: [NATS_PLUGIN_MANIFEST, DASHBOARDS_PLUGIN_MANIFEST],
+  corePluginSlugs: ["dashboards"],
   onPluginInstall: async ({ source }) => {
     const clean = source.trim();
     if (clean === "nats" || clean === "bundled:nats" || clean === "@thermite/plugin-nats") {
       if (pluginHost.getPlugin("nats")) await pluginHost.unload("nats");
       return loadDevNatsPlugin();
+    }
+    if (
+      clean === "dashboards" ||
+      clean === "bundled:dashboards" ||
+      clean === "@thermite/plugin-dashboards"
+    ) {
+      if (pluginHost.getPlugin("dashboards")) await pluginHost.unload("dashboards");
+      return loadDevDashboardsPlugin();
     }
     return null;
   },
@@ -627,6 +656,9 @@ const ctl = await createControlServer({
     }
     if (pluginName === "nats" && !pluginHost.getPlugin("nats")) {
       await loadDevNatsPlugin();
+    }
+    if (pluginName === "dashboards" && !pluginHost.getPlugin("dashboards")) {
+      await loadDevDashboardsPlugin();
     }
   },
   devDemoTokens: () => demoPayload,
@@ -1917,6 +1949,432 @@ await ctl.record.dispatch({
     "Propose research hypothesis q4: Does FP8 E4M3 KV-cache quantization outperform INT4 at 128k context?",
 });
 
+// Seed Wave D telemetry: 60-minute metric rollups, multi-run logs/warnings, LLM exchanges, and Explorer Saved Views
+{
+  const waveNowMs = Date.now();
+  const extraLogs = [
+    {
+      streamId: `job:job:${goalRun.runId}:att_goal_seed_01:measure`,
+      source: /** @type {const} */ ("attempt_log"),
+      stream: /** @type {const} */ ("stdout"),
+      level: /** @type {const} */ ("info"),
+      runId: goalRun.runId,
+      campaignId: goalCampaign.campaignId,
+      attemptId: "att_goal_seed_01",
+      jobId: `job:${goalRun.runId}:att_goal_seed_01:measure`,
+      stepId: "check",
+      machineId: enrolled.machineId,
+      laneId: "lane-1",
+      text: "[step:check] g_correctness PASS · g_odd_shapes PASS\n[step:measure] ms_per_iter=7.12 (target <= 6.50)",
+      atMs: waveNowMs - 42 * 60_000,
+      outcome: "fail",
+    },
+    {
+      streamId: `job:job:${goalRun.runId}:att_goal_seed_01:measure`,
+      source: /** @type {const} */ ("attempt_log"),
+      stream: /** @type {const} */ ("stderr"),
+      level: /** @type {const} */ ("warn"),
+      runId: goalRun.runId,
+      campaignId: goalCampaign.campaignId,
+      attemptId: "att_goal_seed_01",
+      jobId: `job:${goalRun.runId}:att_goal_seed_01:measure`,
+      stepId: "measure",
+      machineId: enrolled.machineId,
+      laneId: "lane-1",
+      text: "[step:measure] threshold missed: ms_per_iter=7.12 > 6.50 (+9.5% above goal ceiling)",
+      atMs: waveNowMs - 41 * 60_000,
+      outcome: "fail",
+    },
+    {
+      streamId: `job:job:${researchRun.runId}:prep_gpu:01`,
+      source: /** @type {const} */ ("prepare_log"),
+      stream: /** @type {const} */ ("stderr"),
+      level: /** @type {const} */ ("warn"),
+      runId: researchRun.runId,
+      campaignId: researchCampaign.campaignId,
+      jobId: `job:${researchRun.runId}:prep_gpu:01`,
+      machineId: enrolledGpu.machineId,
+      laneId: "prepare-runtime",
+      text: "[prepare_runtime] cache miss on cuBLAS workspace autotune; warming MIG 3g.40gb slice",
+      atMs: waveNowMs - 34 * 60_000,
+      outcome: "ok",
+    },
+    {
+      streamId: `job:job:${run.runId}:att_seed_11:measure`,
+      source: /** @type {const} */ ("attempt_log"),
+      stream: /** @type {const} */ ("stderr"),
+      level: /** @type {const} */ ("warn"),
+      runId: run.runId,
+      campaignId: campaign.campaignId,
+      attemptId: "att_seed_11",
+      jobId: `job:${run.runId}:att_seed_11:measure`,
+      stepId: "measure",
+      machineId: enrolled.machineId,
+      laneId: "lane-2",
+      text: "[step:measure] thermal variance warning: CPU clock dipped 4% during block 3/4; re-running paired block",
+      atMs: waveNowMs - 19 * 60_000,
+      outcome: "ok",
+    },
+    {
+      streamId: `job:job:${researchRun.runId}:q2_bench`,
+      source: /** @type {const} */ ("attempt_log"),
+      stream: /** @type {const} */ ("stdout"),
+      level: /** @type {const} */ ("info"),
+      runId: researchRun.runId,
+      campaignId: researchCampaign.campaignId,
+      jobId: `job:${researchRun.runId}:q2_bench`,
+      stepId: "measure",
+      machineId: enrolledGpu.machineId,
+      laneId: "lane-1",
+      text: "[step:measure] INT4 fused dequant kernel: 2.61x HBM bandwidth reduction at 64k context (recall 99.3%)",
+      atMs: waveNowMs - 11 * 60_000,
+      outcome: "ok",
+    },
+    {
+      streamId: `job:health:${enrolledGpu.machineId}:seed`,
+      source: /** @type {const} */ ("system_log"),
+      stream: /** @type {const} */ ("stderr"),
+      level: /** @type {const} */ ("error"),
+      runId: null,
+      campaignId: null,
+      jobId: `health:${enrolledGpu.machineId}:seed`,
+      machineId: enrolledGpu.machineId,
+      text: "runner.nvml_throttle_warning: cuda-1 reached 78C power cap; reduced boost clock for 12s",
+      atMs: waveNowMs - 6 * 60_000,
+      outcome: "warn",
+    },
+  ];
+  for (const entry of extraLogs) {
+    ctl.logIngestWriter.push({
+      streamId: entry.streamId,
+      source: entry.source,
+      stream: entry.stream,
+      level: entry.level,
+      runId: entry.runId,
+      campaignId: entry.campaignId,
+      ...(entry.attemptId ? { attemptId: entry.attemptId } : {}),
+      jobId: entry.jobId,
+      ...(entry.stepId ? { stepId: entry.stepId } : {}),
+      machineId: entry.machineId,
+      ...(entry.laneId ? { laneId: entry.laneId } : {}),
+      text: entry.text,
+      atMs: entry.atMs,
+    });
+    await ctl.logIngestWriter.markStreamOutcome(entry.streamId, entry.outcome, entry.atMs + 1_500);
+  }
+
+  const extraLlmExchanges = [
+    {
+      requestId: "req_seed_wave_d_01",
+      runId: run.runId,
+      campaignId: campaign.campaignId,
+      attemptId: "att_seed_13",
+      laneId: "lane-1",
+      role: "worker",
+      sessionId: "sess_att_seed_13",
+      turnId: "turn_13_1",
+      providerId: "anthropic",
+      modelId: "claude-sonnet-4",
+      apiShape: "anthropic_messages",
+      purpose: "agent",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: waveNowMs - 48 * 60_000,
+      ttftMs: 390,
+      durationMs: 2_610,
+      tokensIn: 21_400,
+      tokensOut: 3_120,
+      cacheReadTokens: 14_200,
+      cacheWriteTokens: 1_180,
+      reasoningTokens: 890,
+      costUsd: 0.0492,
+      stopReason: "tool_use",
+      errorMessage: null,
+      requestBody: {
+        system: "Optimize matmul inner tile loop for L1d residency.",
+        messages: [
+          { role: "user", content: "Inspect current 2x2 blocking and propose wider tile." },
+        ],
+      },
+      responseBody: {
+        text: "Blocking 4x4 into registers eliminates half the store-forwarding stalls.",
+      },
+    },
+    {
+      requestId: "req_seed_wave_d_02",
+      runId: goalRun.runId,
+      campaignId: goalCampaign.campaignId,
+      attemptId: "att_goal_seed_01",
+      laneId: "lane-1",
+      role: "worker",
+      sessionId: "sess_goal_01",
+      turnId: "turn_goal_1",
+      providerId: "openai",
+      modelId: "gpt-5.4",
+      apiShape: "openai_responses",
+      purpose: "agent",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: waveNowMs - 39 * 60_000,
+      ttftMs: 340,
+      durationMs: 3_420,
+      tokensIn: 24_800,
+      tokensOut: 3_640,
+      cacheReadTokens: 16_100,
+      cacheWriteTokens: 1_400,
+      reasoningTokens: 1_120,
+      costUsd: 0.0615,
+      stopReason: "end_turn",
+      errorMessage: null,
+      requestBody: {
+        system: "Meet g_correctness, g_odd_shapes, and g_throughput <= 6.5 ms.",
+        messages: [{ role: "user", content: "Fix odd tail indexing without hurting throughput." }],
+      },
+      responseBody: {
+        text: "Guarded remainder rows/columns cleanly; both correctness suites pass, throughput at 7.12 ms.",
+      },
+    },
+    {
+      requestId: "req_seed_wave_d_03",
+      runId: researchRun.runId,
+      campaignId: researchCampaign.campaignId,
+      attemptId: null,
+      laneId: "lane-1",
+      role: "worker",
+      sessionId: "sess_research_q1",
+      turnId: "turn_q1_2",
+      providerId: "anthropic",
+      modelId: "claude-sonnet-4-5",
+      apiShape: "anthropic_messages",
+      purpose: "agent",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: waveNowMs - 29 * 60_000,
+      ttftMs: 460,
+      durationMs: 4_180,
+      tokensIn: 31_200,
+      tokensOut: 4_950,
+      cacheReadTokens: 22_800,
+      cacheWriteTokens: 1_900,
+      reasoningTokens: 1_640,
+      costUsd: 0.0842,
+      stopReason: "end_turn",
+      errorMessage: null,
+      requestBody: {
+        system: "Synthesize KV-cache quantization ablation findings with strict citation hygiene.",
+        messages: [
+          {
+            role: "user",
+            content: "Compare per-channel INT4 recall with 4 FP16 sink tokens at 64k context.",
+          },
+        ],
+      },
+      responseBody: {
+        text: "Per-channel INT4 with 4 preserved sink tokens holds 99.3% needle recall across 64k context.",
+      },
+    },
+    {
+      requestId: "req_seed_wave_d_04",
+      runId: researchRun.runId,
+      campaignId: researchCampaign.campaignId,
+      attemptId: null,
+      laneId: "lane-2",
+      role: "advisor",
+      sessionId: "sess_research_q2",
+      turnId: "turn_q2_retry",
+      providerId: "anthropic",
+      modelId: "claude-sonnet-4-5",
+      apiShape: "anthropic_messages",
+      purpose: "advisor",
+      retryAttempt: 1,
+      httpStatus: 429,
+      startedAtMs: waveNowMs - 17 * 60_000,
+      ttftMs: null,
+      durationMs: 820,
+      tokensIn: 14_200,
+      tokensOut: 0,
+      cacheReadTokens: 9_800,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      costUsd: 0.0112,
+      stopReason: "error",
+      errorMessage: "HTTP 429 rate limit exceeded; retried after 1200ms backoff",
+      requestBody: {
+        system: "Review hypothesis q2 HBM bandwidth measurements.",
+        messages: [{ role: "user", content: "Audit warp-tiled dequant kernel benchmarks." }],
+      },
+      responseBody: { error: "rate_limit_exceeded" },
+    },
+    {
+      requestId: "req_seed_wave_d_05",
+      runId: run.runId,
+      campaignId: campaign.campaignId,
+      attemptId: "att_seed_15",
+      laneId: "lane-1",
+      role: "advisor",
+      sessionId: "sess_auditor_15",
+      turnId: "turn_auditor_15",
+      providerId: "openai",
+      modelId: "gpt-5.4",
+      apiShape: "openai_responses",
+      purpose: "advisor",
+      retryAttempt: 0,
+      httpStatus: 200,
+      startedAtMs: waveNowMs - 8 * 60_000,
+      ttftMs: 290,
+      durationMs: 2_190,
+      tokensIn: 18_600,
+      tokensOut: 1_840,
+      cacheReadTokens: 13_400,
+      cacheWriteTokens: 640,
+      reasoningTokens: 710,
+      costUsd: 0.0418,
+      stopReason: "end_turn",
+      errorMessage: null,
+      requestBody: {
+        system: "Audit candidate diff against editable_paths and benchmark contract.",
+        messages: [{ role: "user", content: "Verify att_seed_15 scratch panel alignment." }],
+      },
+      responseBody: {
+        text: "Clean: only kernel.mjs modified, deterministic buffer reuse, zero hidden state.",
+      },
+    },
+  ];
+  for (const ex of extraLlmExchanges) {
+    ctl.llmExchangeStore.record(ex);
+    ctl.metricRollupWriter.recordLlmExchange({
+      runId: ex.runId,
+      campaignId: ex.campaignId,
+      startedAtMs: ex.startedAtMs,
+      tokensIn: ex.tokensIn,
+      tokensOut: ex.tokensOut,
+      costUsd: ex.costUsd,
+      durationMs: ex.durationMs,
+    });
+  }
+  ctl.metricRollupWriter.recordLlmExchange({
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    startedAtMs: seedEndMs - 25 * 60_000,
+    tokensIn: 16_200,
+    tokensOut: 2_210,
+    costUsd: 0.0351,
+    durationMs: 2_840,
+  });
+  ctl.metricRollupWriter.recordLlmExchange({
+    runId: run.runId,
+    campaignId: campaign.campaignId,
+    startedAtMs: seedEndMs - 74_000,
+    tokensIn: 27_400,
+    tokensOut: 4_080,
+    costUsd: 0.0684,
+    durationMs: 3_120,
+  });
+
+  for (const item of seededAttempts) {
+    ctl.metricRollupWriter.recordAttempt({
+      runId: run.runId,
+      campaignId: campaign.campaignId,
+      atMs: seedEndMs - item.minsAgo * 60_000,
+    });
+  }
+  ctl.metricRollupWriter.recordAttempt({
+    runId: goalRun.runId,
+    campaignId: goalCampaign.campaignId,
+    atMs: waveNowMs - 42 * 60_000,
+  });
+
+  // 12 five-minute rollup points across the last 60 minutes for Compute & GPU Utilization
+  const gpuUtilCurve = [64, 71, 78, 84, 89, 92, 86, 81, 88, 94, 90, 85];
+  const cpuUtilCurve = [42, 48, 55, 61, 58, 72, 68, 54, 63, 76, 70, 62];
+  for (let idx = 0; idx < gpuUtilCurve.length; idx += 1) {
+    const sampleAtMs = waveNowMs - (gpuUtilCurve.length - 1 - idx) * 5 * 60_000;
+    const gpuUtil = gpuUtilCurve[idx] ?? 80;
+    const cpuUtil = cpuUtilCurve[idx] ?? 55;
+    ctl.metricRollupWriter.recordMachineHeartbeat({
+      machineId: enrolledGpu.machineId,
+      atMs: sampleAtMs,
+      activeJobsCount: gpuUtil >= 85 ? 3 : 2,
+      devices: [
+        {
+          id: "cuda-0:mig-0",
+          drained: false,
+          utilizationPct: gpuUtil,
+          memoryUsedBytes: Math.round((24 + (gpuUtil - 60) * 0.3) * 1024 * 1024 * 1024),
+          temperatureC: Math.round(56 + (gpuUtil - 60) * 0.45),
+        },
+        {
+          id: "cuda-1",
+          drained: false,
+          utilizationPct: Math.max(45, gpuUtil - 9),
+          memoryUsedBytes: Math.round((46 + (gpuUtil - 60) * 0.4) * 1024 * 1024 * 1024),
+          temperatureC: Math.round(60 + (gpuUtil - 60) * 0.48),
+        },
+      ],
+    });
+    ctl.metricRollupWriter.recordMachineHeartbeat({
+      machineId: enrolled.machineId,
+      atMs: sampleAtMs,
+      activeJobsCount: cpuUtil >= 65 ? 2 : 1,
+      devices: [],
+    });
+    ctl.metricRollupWriter.record({
+      atMs: sampleAtMs,
+      metric: "cpu_util_pct",
+      scopeKey: `${enrolled.machineId}:cpu-0`,
+      machineId: enrolled.machineId,
+      value: cpuUtil,
+    });
+    ctl.metricRollupWriter.record({
+      atMs: sampleAtMs,
+      metric: "mem_util_pct",
+      scopeKey: `${enrolled.machineId}:cpu-0`,
+      machineId: enrolled.machineId,
+      value: Math.round(44 + idx * 1.4),
+    });
+  }
+
+  await Promise.all([
+    ctl.logIngestWriter.flush(),
+    ctl.llmExchangeStore.flush(),
+    ctl.metricRollupWriter.flush(),
+  ]);
+
+  const seededExplorerViews = [
+    {
+      id: "view_errors_warnings",
+      name: "Errors & warnings",
+      description: "Non-info log lines, check failures, and rate-limit warnings across all runs.",
+      querySpec: { q: "level:error,warn", window: /** @type {const} */ ("24h") },
+    },
+    {
+      id: "view_llm_spend",
+      name: "LLM requests & spend",
+      description: "Slowest and highest-token model exchanges with prompt & response previews.",
+      querySpec: {
+        sources: [/** @type {const} */ ("llm_request")],
+        sort: /** @type {const} */ ("duration"),
+        order: /** @type {const} */ ("desc"),
+        window: /** @type {const} */ ("24h"),
+      },
+    },
+    {
+      id: "view_matmul_stderr",
+      name: "matmul-cpu stderr triage",
+      description: "Stderr output from the matmul-cpu-demo optimization run.",
+      scopeRunIds: [run.runId],
+      querySpec: {
+        runId: run.runId,
+        q: "stream:stderr",
+        window: /** @type {const} */ ("24h"),
+      },
+    },
+  ];
+  for (const view of seededExplorerViews) {
+    await ctl.door.execute("explorer.views_save", view, ownerSessionAuth);
+  }
+}
+
 const col = await ctl.door.execute(
   "kb.collection_create",
   {
@@ -1988,8 +2446,12 @@ const devNats = await loadDevNatsPlugin();
 await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
   VALUES (${devNats.name},${devNats.version},${devNats.description},${"bundled:nats"},'{}'::jsonb,TRUE)
   ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+const devDashboards = await loadDevDashboardsPlugin();
+await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+  VALUES (${devDashboards.name},${devDashboards.version},${devDashboards.description},${"bundled:dashboards"},'{}'::jsonb,TRUE)
+  ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
 await sql`INSERT INTO thermite_settings (section, value, updated_at)
-  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats"], bundledSeededSlugs: ["nats"] })}::jsonb, NOW())
+  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards"], bundledSeededSlugs: ["nats", "dashboards"] })}::jsonb, NOW())
   ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`;
 
 const judgeCalibration = await registerDefaultJudge(pluginHost, {
@@ -2088,7 +2550,7 @@ ${buildNote}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)
   Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")}; playground test stubbed)
   Control Wall       : ${wallNote}
-  Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (actions: ${gitSyncActionNames})
+  Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (${gitSyncActionNames}), ${devNats.name}@${devNats.version}, ${devDashboards.name}@${devDashboards.version} (Core)
   Statistical Judge  : ${judgeCalibration.judgePlugin}@${judgeCalibration.judgeVersion} (A/A calibrated)
   Knowledge Engine   : PG 18 FTS + pg_trgm (8 kb_* tables, O(1) short-circuit)
 Press Ctrl+C to stop and clean up temporary state.

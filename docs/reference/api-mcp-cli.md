@@ -9,10 +9,10 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.0` |
-| Core actions (`CORE_ACTIONS`) | **80** |
-| MCP tool coverage | **80 / 80 (100%)** |
-| Special non-MCP endpoints | **30** |
-| First-class ergonomic CLI commands | **19** |
+| Core actions (`CORE_ACTIONS`) | **84** |
+| MCP tool coverage | **84 / 84 (100%)** |
+| Special non-MCP endpoints | **31** |
+| First-class ergonomic CLI commands | **20** |
 
 ## Policy Profile Coverage Matrix
 
@@ -20,15 +20,15 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 | Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **35 / 80** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **66 / 80** | 83% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **74 / 80** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **80 / 80** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 80** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 80** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **37 / 84** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **70 / 84** | 83% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **78 / 84** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **84 / 84** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 84** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 84** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (80 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (84 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -112,10 +112,14 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 | `templates.list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `templates.get` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `system.updates` | `settings:read` | Yes | Yes | Yes | Yes | — | — |
+| `explorer.views_list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `explorer.views_save` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `explorer.views_delete` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `analytics.query` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 
 </details>
 
-## Core Actions (80)
+## Core Actions (84)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -270,6 +274,20 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`system.updates`**<br>Check Control release, runner version drift, and plugin updates. | `GET /v1/system/updates` | `system_updates` | `thermite system updates` | `settings:read`<br>read-only | `refresh` (boolean, optional) |
 
+### `explorer` (3)
+
+| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
+| --- | --- | --- | --- | --- | --- |
+| **`explorer.views_list`**<br>List persisted Explorer saved views. | `GET /v1/explorer/views` | `explorer_views_list` | `thermite explorer views` | `runs:read`<br>read-only | `runId` (string, optional)<br>`campaignId` (string, optional) |
+| **`explorer.views_save`**<br>Create or update a persisted Explorer saved view. | `POST /v1/explorer/views` | `explorer_views_save` | `thermite explorer view-save` | `runs:write`<br>idempotent | `id` (string, optional)<br>`name` (string, required)<br>`description` (string, optional, default `""`)<br>`scopeRunIds` (string[] \| null, optional)<br>`scopeCampaignIds` (string[] \| null, optional)<br>`querySpec` (object, required) |
+| **`explorer.views_delete`**<br>Delete a persisted Explorer saved view. | `DELETE /v1/explorer/views/:viewId` | `explorer_views_delete` | `thermite explorer view-delete` | `runs:write`<br>idempotent, destructive | `viewId` (string, required) |
+
+### `analytics` (1)
+
+| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
+| --- | --- | --- | --- | --- | --- |
+| **`analytics.query`**<br>Run an allowlisted parameterized analytics aggregation query. | `POST /v1/analytics/query` | `analytics_query` | `thermite analytics query` | `runs:read`<br>read-only | `dataset` (`llm_requests` \| `logs` \| `attempts` \| `events` \| `machines`, required)<br>`measures` (object[], required)<br>`groupBy` (`model` \| `provider` \| `run_id` \| `campaign_id` \| `lane_id` \| `role` \| `machine_id` \| `source` \| `stream` \| `level` \| `outcome` \| `status` \| `step_id`[], optional, default `[]`)<br>`timeBucketSec` (integer, optional)<br>`filters` (object[], optional, default `[]`)<br>`timeRange` (`15m` \| `1h` \| `6h` \| `24h` \| `7d` \| `14d` \| `30d` \| `90d`, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`orderBy` (object[], optional, default `[]`)<br>`limit` (integer, optional, default `100`) |
+
 ### `ideas` (4)
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
@@ -290,13 +308,13 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
-| **`logs.query`**<br>Query unified logs, agent traces, LLM requests, events, and system records. | `GET /v1/logs` | `logs_query` | `thermite logs query` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`order` (`desc` \| `asc`, optional, default `"desc"`)<br>`limit` (integer, optional, default `100`)<br>`cursor` (string, optional)<br>`includeHistogram` (boolean, optional, default `false`)<br>`buckets` (integer, optional, default `24`) |
+| **`logs.query`**<br>Query unified logs, agent traces, LLM requests, events, and system records. | `GET /v1/logs` | `logs_query` | `thermite logs query` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`order` (`desc` \| `asc`, optional, default `"desc"`)<br>`sort` (`time` \| `duration`, optional)<br>`limit` (integer, optional, default `100`)<br>`cursor` (string, optional)<br>`includeHistogram` (boolean, optional, default `false`)<br>`buckets` (integer, optional, default `24`)<br>`includeContentPreview` (boolean, optional) |
 | **`logs.facets`**<br>Aggregate facet counts and histogram buckets for unified log queries. | `GET /v1/logs/facets` | `logs_facets` | `thermite logs facets` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`buckets` (integer, optional, default `24`)<br>`topN` (integer, optional, default `12`) |
 | **`logs.context`**<br>Fetch surrounding lines before and after a log entry. | `GET /v1/logs/:entryId/context` | `logs_context` | `thermite logs context` | `runs:read`<br>read-only | `entryId` (string, required)<br>`before` (integer, optional, default `20`)<br>`after` (integer, optional, default `20`) |
 
-## Special Non-MCP Endpoints (30)
+## Special Non-MCP Endpoints (31)
 
-The Control server exposes 30 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 31 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -312,6 +330,7 @@ The Control server exposes 30 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `POST /v1/machines/preflight`<br>(`machines.preflight`) | `machines` | `join_token` | Non-destructively check a runner join token before enrollment. | Pre-enrollment runner bootstrap check using a one-time join token before any PolicyGrant exists. |
 | `GET /v1/runs/:runId/live`<br>(`runs.live`) | `runs` | `runs:read` | Stream live run events over Server-Sent Events (SSE). | Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool. |
 | `GET /v1/logs/live`<br>(`logs.live`) | `runs` | `runs:read` | Stream live scrubbed logs, traces, events, and LLM metadata over Server-Sent Events (SSE). | Long-lived unified SSE live tail filtered by PolicyGrant scope, not an RPC MCP tool. |
+| `POST /v1/explorer/export`<br>(`explorer.export`) | `runs` | `runs:read` | Stream filtered Explorer logs, events, and optional LLM payloads as JSONL or CSV. | Streaming Plane 2 NDJSON/CSV download bounded at 50,000 rows and 100 MiB with PolicyGrant scoping and Plane 1 Git clone cross-links, not an RPC MCP tool. |
 | `GET /v1/git/credentials`<br>(`git.credentials_list`) | `settings` | `session_cookie` | List non-secret Git credential summaries configured on Control. | Owner browser session route returning host/prefix metadata and public keys outside MCP; raw secrets are never returned. |
 | `POST /v1/git/credentials`<br>(`git.credentials_create`) | `settings` | `session_cookie` | Create a sealed Git HTTPS PAT, pasted SSH key, or generated Ed25519 deploy key. | Owner browser session route sealing Git credentials into Control's encrypted secrets store outside MCP. |
 | `PATCH /v1/git/credentials/:credentialId`<br>(`git.credentials_update`) | `settings` | `session_cookie` | Update Git credential metadata or rotate its sealed secret. | Owner browser session route mutating or rotating sealed Git credentials outside MCP. |
@@ -331,9 +350,9 @@ The Control server exposes 30 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `GET/POST /git/runs/:runId.git/*`<br>(`runs.git`) | `runs` | `runs:read` | Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository. | Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403). |
 | `WS /nats`<br>(`system.nats`) | `system` | `nats_nkey` | WebSocket fallback tunnel proxying runner NATS/JetStream frames. | Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action. |
 
-## First-Class Ergonomic CLI Commands (19)
+## First-Class Ergonomic CLI Commands (20)
 
-In addition to auto-generating commands for all 80 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 84 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |
@@ -342,6 +361,7 @@ In addition to auto-generating commands for all 80 Core actions, the `thermite` 
 | **`thermite edit`** | `thermite edit <runId> [--yaml <file\|->] [--editable-paths <glob,...>] [--apply-mode next_attempt\|apply_now] [--confirm-comparability-break] [--calibrate-aa] [--resume] [--resolve-blocking-needs] [--dry-run] [--reason <text>] [--json]` | CLI (`packages/cli`) | Inspect and edit a run's per-run campaign manifest in place (interactive `$VISUAL`/`$EDITOR` with `--dry-run` diff preview, or non-interactive flags/stdin with `expectedRevision` CAS and paused-run recovery). |
 | **`thermite status`** | `thermite status [--json] [--url <url>] [--token <tok>]` | CLI / Host | Show Control health, active runs, open needs, and enrolled compute machines (host wrapper forwards `--json`/`--url`/`--token` to Node CLI). |
 | **`thermite pull`** | `thermite pull <runId> [--since <commit>] [--out <file.bundle>]` | CLI (`packages/cli`) | Fetch an incremental Git bundle of champion commits from Control's `git-sync` mirror. |
+| **`thermite explorer export`** | `thermite explorer export [--format jsonl\|csv] [--query <q>] [--run <runId>] [--since <ms\|iso>] [--until <ms\|iso>] [--include-payloads] [--out <file>] [--json]` | CLI (`packages/cli`) | Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (up to 50,000 rows / 100 MiB) to stdout or `--out`. |
 | **`thermite machine token`** | `thermite machine token --label <label> [--ttl <seconds>]` | CLI (`packages/cli`) | Mint a single-use runner join token and print the copyable `thermite join` command. |
 | **`thermite join`** | `thermite join [<controlUrl> --token <tok> \| --pair <tok>] [--name <label>] [--wall container\|host] [--devices <id>] [--via auto\|direct\|tailscale\|wireguard\|webrtc] [--config-dir <dir>] [--skip-service]` | CLI (`packages/cli`) | Run preflight, probe hardware devices, mint a local Ed25519 NKey, enroll a runner (directly or via P2P pairing, respecting `--wall`, `--devices`, and `--via`), and write its OS service file. |
 | **`thermite pair`** | `thermite pair [<pairToken>] [--name <label>] [--wall container\|host] [--devices <id>] [--via auto\|direct\|tailscale\|wireguard\|webrtc] [--config-dir <dir>] [--skip-service]` | CLI (`packages/cli`) | Pair a compute runner with Control via P2P (`p2p-webrtc` / `net-wireguard`) using a pairing token. |

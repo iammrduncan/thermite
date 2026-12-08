@@ -80,6 +80,18 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       ["logs.query", "GET", "/v1/logs?limit=50"],
       ["logs.facets", "GET", "/v1/logs/facets"],
       ["llm_requests.list", "GET", "/v1/llm-requests"],
+      ["explorer.views_list", "GET", "/v1/explorer/views"],
+      [
+        "analytics.query",
+        "POST",
+        "/v1/analytics/query",
+        {
+          dataset: "llm_requests",
+          measures: [{ agg: "count", alias: "requests" }],
+          groupBy: ["model"],
+          timeRange: "24h",
+        },
+      ],
       ["settings.get", "GET", "/v1/settings"],
       ["providers.list", "GET", "/v1/providers"],
       ["providers.catalog", "GET", "/v1/providers/catalog"],
@@ -131,7 +143,7 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       }
     }
   }
-  assert.ok(CORE_ACTIONS.length >= 80);
+  assert.ok(CORE_ACTIONS.length >= 84);
 });
 
 test("real-app mockup harness supports interactive in-memory mutations, resets, and custom routeOverrides", async () => {
@@ -571,15 +583,10 @@ test("Wave B plugins.{list,update}, system.updates, runnerVersion mock-control p
   const badSlugUp = await callMock(ctrl, "POST", "/v1/plugins/Bad_Slug!/update", {});
   assert.equal(badSlugUp.status, 400);
 
-  // Core plugin refuses update (409) and disable/uninstall (403).
-  ctrl.getState().plugins.unshift({
-    name: "dashboards",
-    version: "1.0.0",
-    description: "Built-in telemetry dashboards.",
-    enabled: true,
-    core: true,
-    bundled: true,
-  });
+  // Core dashboards plugin is present by default and refuses update (409) and disable/uninstall (403).
+  const dashboardsPlug = afterList.plugins.find((p) => p.name === "dashboards");
+  assert.equal(dashboardsPlug?.core, true);
+  assert.equal(dashboardsPlug?.bundled, true);
   const coreUpdate = await callMock(ctrl, "POST", "/v1/plugins/dashboards/update", {});
   assert.equal(coreUpdate.status, 409);
   const coreDisable = await callMock(ctrl, "PATCH", "/v1/plugins/dashboards", { enabled: false });
@@ -879,4 +886,129 @@ test("Wave B plugins.{list,update}, system.updates, runnerVersion mock-control p
   } finally {
     await vite.close();
   }
+});
+
+test("Wave D explorer.views_*, analytics.query, POST /v1/explorer/export, and Core dashboards mock-control parity", async () => {
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+  const client = createThermiteClient({
+    baseUrl: "http://mockup.local",
+    fetch: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const handled = await ctrl.handleRequest(url, init);
+      assert.ok(handled, `Expected mock handler response for ${url}`);
+      const contentType = handled.headers?.["content-type"] ?? "application/json";
+      const payload =
+        typeof handled.body === "string" && !contentType.includes("application/json")
+          ? handled.body
+          : JSON.stringify(handled.body);
+      return new Response(payload, {
+        status: handled.status ?? 200,
+        headers: { "content-type": contentType, ...handled.headers },
+      });
+    },
+  });
+
+  // 1. explorer.views_list / save / delete validate against CORE_ACTIONS Zod schemas.
+  const listed = await client.call("explorer.views_list", {});
+  assertMatchesActionOutput("explorer.views_list", listed);
+  assert.ok(listed.views.some((v) => v.name === "Errors & warnings"));
+  const errView = listed.views.find((v) => v.name === "Errors & warnings");
+  assert.equal(errView?.querySpec.q, "level:error,warn");
+  assert.doesNotMatch(errView?.querySpec.q ?? "", /\bOR\b/);
+
+  const saved = await client.call("explorer.views_save", {
+    name: "Slowest LLM calls",
+    description: "Top slow requests",
+    querySpec: { sources: ["llm_request"], sort: "duration", order: "desc" },
+  });
+  assertMatchesActionOutput("explorer.views_save", saved);
+  assert.equal(saved.view.name, "Slowest LLM calls");
+
+  const deleted = await client.call("explorer.views_delete", { viewId: saved.view.id });
+  assertMatchesActionOutput("explorer.views_delete", deleted);
+  assert.equal(deleted.deleted, true);
+
+  // Builtin views reject delete & overwrite (403).
+  const delBuiltin = await callMock(ctrl, "DELETE", "/v1/explorer/views/builtin-errors-warnings");
+  assert.equal(delBuiltin.status, 403);
+
+  // 2. analytics.query validates across all 5 datasets.
+  for (const spec of [
+    {
+      dataset: "llm_requests" as const,
+      measures: [
+        { agg: "sum" as const, field: "total_tokens", alias: "tokens" },
+        { agg: "p95" as const, field: "duration_ms", alias: "p95_ms" },
+      ],
+      groupBy: ["model" as const],
+      timeBucketSec: 300,
+      timeRange: "24h" as const,
+    },
+    {
+      dataset: "logs" as const,
+      measures: [{ agg: "count" as const, alias: "lines" }],
+      groupBy: ["level" as const],
+      timeRange: "24h" as const,
+    },
+    {
+      dataset: "attempts" as const,
+      measures: [{ agg: "count" as const, alias: "attempts" }],
+      groupBy: ["outcome" as const],
+      timeRange: "24h" as const,
+    },
+    {
+      dataset: "events" as const,
+      measures: [{ agg: "count" as const, alias: "events" }],
+      groupBy: ["source" as const],
+      timeRange: "24h" as const,
+    },
+    {
+      dataset: "machines" as const,
+      measures: [{ agg: "avg" as const, field: "val_avg", alias: "gpu_avg" }],
+      groupBy: ["machine_id" as const],
+      timeRange: "24h" as const,
+    },
+  ]) {
+    const res = await client.call("analytics.query", spec);
+    assertMatchesActionOutput("analytics.query", res);
+    assert.equal(res.dataset, spec.dataset);
+    assert.ok(res.rows.length >= 1, `Expected rows for dataset ${spec.dataset}`);
+  }
+
+  // 3. logs.query supports includeContentPreview & durationMs.
+  const previewRes = await client.call("logs.query", {
+    sources: ["llm_request"],
+    sort: "duration",
+    includeContentPreview: true,
+    limit: 5,
+  });
+  assertMatchesActionOutput("logs.query", previewRes);
+  assert.ok(previewRes.entries.length >= 1);
+  assert.equal(typeof previewRes.entries[0]?.durationMs, "number");
+
+  // 4. POST /v1/explorer/export streams JSONL and CSV with Plane 1 gitClonePath.
+  const jsonlRes = await callMock(ctrl, "POST", "/v1/explorer/export", {
+    format: "jsonl",
+    includePayloads: true,
+  });
+  assert.equal(jsonlRes.status, 200);
+  assert.match(String(jsonlRes.headers?.["content-type"]), /application\/x-ndjson/);
+  assert.equal(jsonlRes.headers?.["x-thermite-export-max-rows"], "50000");
+  assert.match(String(jsonlRes.body), /\/git\/runs\/run_/);
+
+  const csvRes = await callMock(ctrl, "POST", "/v1/explorer/export", {
+    format: "csv",
+    includePayloads: false,
+  });
+  assert.equal(csvRes.status, 200);
+  assert.match(String(csvRes.headers?.["content-type"]), /text\/csv/);
+  assert.match(String(csvRes.body), /^id,atMs,seq,source,/);
+
+  // 5. plugins.list includes core:true dashboards plugin.
+  const plugs = await client.call("plugins.list", {});
+  assertMatchesActionOutput("plugins.list", plugs);
+  const dash = plugs.plugins.find((p) => p.name === "dashboards");
+  assert.equal(dash?.core, true);
+  assert.equal(dash?.enabled, true);
 });

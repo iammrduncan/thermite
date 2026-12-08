@@ -27,11 +27,27 @@ import type { KbPathValidationResult } from "@thermite/core/kb";
 import type { DeviceInfo, NeedResolution, ResourceAllocation } from "@thermite/core/machine";
 import type { PolicyGrant as CorePolicyGrant, PolicyScope } from "@thermite/core/policy";
 import {
+  type AnalyticsQueryInput,
+  type AnalyticsQueryOutput,
+  type AnalyticsRow,
   buildLogHistogramBuckets,
+  buildPlane1GitClonePath,
+  buildPlane1GitCloneUrl,
+  CSV_FORMULA_TRIGGER_RE,
   DEFAULT_LLM_PAYLOAD_BYTES,
   DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_MAX_JOB_LOG_BYTES,
+  EXPORT_FORMATS,
+  type ExplorerExportRequest,
+  type ExplorerExportTruncationNotice,
+  ExplorerExportTruncationNoticeSchema,
+  type ExplorerView,
+  type ExplorerViewQuerySpec,
+  type ExplorerViewSaveInput,
+  type ExportFormat,
   type FacetBucket,
+  formatCsvCell,
+  formatCsvRow,
   type HistogramBucket,
   type LlmPayloadCaptureMode,
   type LlmRequestSummary,
@@ -42,13 +58,17 @@ import {
   LogEntrySchema,
   type LogLevel,
   type LogQueryChip,
+  type LogSort,
   type LogSource,
   type LogStream,
   type LogsFilter,
+  MAX_EXPORT_BYTES,
+  MAX_EXPORT_ROWS,
   normalizeLogFilterKey,
   type ParsedExcludeSpec,
   type ParsedLogQuery,
   parseExcludeSpec,
+  parseLevelFilterValues,
   parseLogQuery,
 } from "@thermite/core/telemetry";
 
@@ -213,8 +233,17 @@ export {
 export { MAX_KB_UPLOAD_BODY_BYTES };
 export const MAX_KB_UPLOAD_DECODED_BYTES = 10 * 1024 * 1024;
 export type {
+  AnalyticsQueryInput,
+  AnalyticsQueryOutput,
+  AnalyticsRow,
   CampaignRuntimeInput,
   DeviceInfo,
+  ExplorerExportRequest,
+  ExplorerExportTruncationNotice,
+  ExplorerView,
+  ExplorerViewQuerySpec,
+  ExplorerViewSaveInput,
+  ExportFormat,
   FacetBucket,
   GitCheckMatchedCredential,
   GitCheckResult,
@@ -232,6 +261,7 @@ export type {
   LogEntry,
   LogLevel,
   LogQueryChip,
+  LogSort,
   LogSource,
   LogStream,
   LogsFilter,
@@ -247,14 +277,23 @@ export type {
 };
 export {
   buildLogHistogramBuckets,
+  buildPlane1GitClonePath,
+  buildPlane1GitCloneUrl,
+  CSV_FORMULA_TRIGGER_RE,
   DEFAULT_LLM_PAYLOAD_BYTES,
   DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_MAX_JOB_LOG_BYTES,
+  EXPORT_FORMATS,
+  formatCsvCell,
+  formatCsvRow,
   LOG_LEVELS,
   LOG_SOURCES,
   LOG_STREAMS,
+  MAX_EXPORT_BYTES,
+  MAX_EXPORT_ROWS,
   normalizeLogFilterKey,
   parseExcludeSpec,
+  parseLevelFilterValues,
   parseLogQuery,
 };
 
@@ -555,6 +594,27 @@ export type AttemptsLogsResult = OutputOf<"attempts.logs">;
 export type LlmRequestsListInput = InputOf<"llm_requests.list">;
 export type LlmRequestsListResult = OutputOf<"llm_requests.list">;
 export type LlmRequestDetail = OutputOf<"llm_requests.get">;
+export type ListExplorerViewsInput = InputOf<"explorer.views_list">;
+export type ListExplorerViewsResult = OutputOf<"explorer.views_list">;
+export type SaveExplorerViewInput = InputOf<"explorer.views_save">;
+export type SaveExplorerViewResult = OutputOf<"explorer.views_save">;
+export type DeleteExplorerViewInput = InputOf<"explorer.views_delete">;
+export type DeleteExplorerViewResult = OutputOf<"explorer.views_delete">;
+export type RunAnalyticsQueryInput = InputOf<"analytics.query">;
+export type RunAnalyticsQueryResult = OutputOf<"analytics.query">;
+export type ExportExplorerLogsInput = Partial<ExplorerExportRequest> & {
+  readonly format: ExportFormat;
+};
+export type ExportExplorerLogsResult = Readonly<{
+  blob: Blob;
+  filename: S;
+  contentType: S;
+  bytesWritten: number;
+  truncated: B;
+  truncationNotice?: ExplorerExportTruncationNotice;
+  maxRows: number;
+  maxBytes: number;
+}>;
 export interface LogsLiveParams {
   readonly sources?: readonly LogSource[];
   readonly streams?: readonly LogStream[];
@@ -802,6 +862,104 @@ export const getLlmRequest = (
   requestId: S,
   client: ThermiteClient = createAppClient(),
 ): Promise<LlmRequestDetail> => client.call("llm_requests.get", { requestId });
+export const listExplorerViews = (
+  input: ListExplorerViewsInput = {},
+  client: ThermiteClient = createAppClient(),
+): Promise<ListExplorerViewsResult> => client.call("explorer.views_list", input);
+export const saveExplorerView = (
+  input: SaveExplorerViewInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<SaveExplorerViewResult> => client.call("explorer.views_save", input);
+export const deleteExplorerView = (
+  viewId: S,
+  client: ThermiteClient = createAppClient(),
+): Promise<DeleteExplorerViewResult> => client.call("explorer.views_delete", { viewId });
+export const runAnalyticsQuery = (
+  input: RunAnalyticsQueryInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<RunAnalyticsQueryResult> => client.call("analytics.query", input);
+
+function parseDownloadFilename(header: S | null, fallback: S): S {
+  if (!header) return fallback;
+  const match = /filename\*?=(?:UTF-8''|"([^"]+)"|([^;\s]+))/i.exec(header);
+  const raw = (match?.[1] ?? match?.[2] ?? "").trim();
+  const clean = raw.replace(/[^a-zA-Z0-9._-]/g, "");
+  return clean || fallback;
+}
+
+/**
+ * Streams a scrubbed JSONL or CSV export from the explicitly allowlisted streaming route
+ * `POST /v1/explorer/export` (up to 50,000 rows / 100 MiB, scoped to the active grant).
+ */
+export async function exportExplorerLogs(
+  input: ExportExplorerLogsInput,
+  opts?: Readonly<{ signal?: AbortSignal; fetch?: typeof fetch }>,
+): Promise<ExportExplorerLogsResult> {
+  const fetchFn = opts?.fetch ?? fetch;
+  const accept = input.format === "csv" ? "text/csv" : "application/x-ndjson";
+  const res = await fetchFn("/v1/explorer/export", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      accept,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(input),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { message: text };
+      }
+    }
+    const r = data && typeof data === "object" ? (data as Record<S, unknown>) : {};
+    const inner = r.error && typeof r.error === "object" ? (r.error as Record<S, unknown>) : r;
+    throw new Error(
+      typeof inner.message === "string" && inner.message ? inner.message : `HTTP ${res.status}`,
+    );
+  }
+  const blob = await res.blob();
+  const contentType = res.headers.get("content-type") ?? `${accept}; charset=utf-8`;
+  const filename = parseDownloadFilename(
+    res.headers.get("content-disposition"),
+    `thermite-explorer-export.${input.format}`,
+  );
+  const maxRowsHdr = Number(res.headers.get("x-thermite-export-max-rows") ?? "");
+  const maxBytesHdr = Number(res.headers.get("x-thermite-export-max-bytes") ?? "");
+  const maxRows = Number.isFinite(maxRowsHdr) && maxRowsHdr > 0 ? maxRowsHdr : MAX_EXPORT_ROWS;
+  const maxBytes = Number.isFinite(maxBytesHdr) && maxBytesHdr > 0 ? maxBytesHdr : MAX_EXPORT_BYTES;
+
+  let truncationNotice: ExplorerExportTruncationNotice | undefined;
+  if (input.format === "jsonl" && blob.size > 0) {
+    const tailText = await blob.slice(Math.max(0, blob.size - 1024)).text();
+    const lines = tailText.trimEnd().split(/\r?\n/);
+    const lastLine = lines.at(-1)?.trim();
+    if (lastLine?.includes("_thermiteExportNotice")) {
+      try {
+        const parsed = ExplorerExportTruncationNoticeSchema.safeParse(JSON.parse(lastLine));
+        if (parsed.success) truncationNotice = parsed.data;
+      } catch {
+        // Tail slice was not a JSONL truncation trailer.
+      }
+    }
+  }
+
+  return {
+    blob,
+    filename,
+    contentType,
+    bytesWritten: blob.size,
+    truncated: Boolean(truncationNotice),
+    ...(truncationNotice ? { truncationNotice } : {}),
+    maxRows,
+    maxBytes,
+  };
+}
 export const getAttemptDiff = (
   runId: S,
   attemptId: S,

@@ -25,12 +25,25 @@ import {
   TEMPLATE_ID_RE,
 } from "@thermite/core/registries";
 import {
+  AnalyticsQueryInputSchema,
+  type AnalyticsRow,
   buildLogHistogramBuckets,
+  buildPlane1GitClonePath,
+  EXPLORER_EXPORT_CSV_COLUMNS,
+  EXPLORER_EXPORT_CSV_COLUMNS_WITH_PAYLOADS,
+  ExplorerExportRequestSchema,
+  ExplorerViewSaveInputSchema,
   type FacetBucket,
+  formatCsvRow,
   type LlmRequestSummary,
   type LogEntry,
+  MAX_EXPORT_BYTES,
+  MAX_EXPORT_ROWS,
+  MAX_LOG_CONTENT_PREVIEW_CHARS,
   parseExcludeSpec,
   parseLogQuery,
+  resolveAnalyticsTimeRange,
+  resolveEffectiveTimeBucketSec,
 } from "@thermite/core/telemetry";
 import {
   createMockState,
@@ -729,6 +742,275 @@ function withCacheBustUiEntry(uiEntry: string | undefined, version: string): str
   if (!uiEntry) return undefined;
   const base = uiEntry.split("?")[0] ?? uiEntry;
   return `${base}?v=${encodeURIComponent(version)}`;
+}
+
+function computePercentile(sorted: readonly number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  if (sorted.length === 1) return sorted[0] ?? null;
+  const idx = p * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const loVal = sorted[lo] ?? 0;
+  const hiVal = sorted[hi] ?? loVal;
+  return lo === hi ? loVal : loVal + (hiVal - loVal) * (idx - lo);
+}
+
+function runMockAnalyticsQuery(
+  state: MockControlState,
+  rawInput: Record<string, unknown>,
+  nowMs: number,
+): MockRouteResult {
+  const parsed = AnalyticsQueryInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: {
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Invalid analytics query spec.",
+          details: parsed.error.issues,
+        },
+      },
+    };
+  }
+  const spec = parsed.data;
+  const { fromMs, toMs } = resolveAnalyticsTimeRange(spec, nowMs);
+  const effectiveBucketSec = resolveEffectiveTimeBucketSec(fromMs, toMs, spec.timeBucketSec);
+
+  type RawItem = {
+    readonly atMs: number;
+    readonly dims: Readonly<Record<string, string | null>>;
+    readonly nums: Readonly<Record<string, number | null>>;
+  };
+
+  const rawItems: RawItem[] = [];
+  if (spec.dataset === "llm_requests") {
+    for (const r of state.llmRequests) {
+      if (r.startedAtMs < fromMs || r.startedAtMs > toMs) continue;
+      rawItems.push({
+        atMs: r.startedAtMs,
+        dims: {
+          model: r.modelId,
+          provider: r.providerId,
+          run_id: r.runId,
+          campaign_id: r.campaignId,
+          lane_id: r.laneId,
+          role: r.role,
+          status: r.httpStatus !== null ? String(r.httpStatus) : null,
+          outcome: r.stopReason,
+        },
+        nums: {
+          total_tokens: r.totalTokens,
+          tokens_in: r.tokensIn,
+          tokens_out: r.tokensOut,
+          cache_read_tokens: r.cacheReadTokens,
+          cache_write_tokens: r.cacheWriteTokens,
+          reasoning_tokens: r.reasoningTokens,
+          cost_usd: r.costUsd,
+          duration_ms: r.durationMs,
+          ttft_ms: r.ttftMs,
+          request_bytes: r.requestBytes,
+          response_bytes: r.responseBytes,
+        },
+      });
+    }
+  } else if (spec.dataset === "logs") {
+    for (const l of state.logs) {
+      if (l.atMs < fromMs || l.atMs > toMs) continue;
+      rawItems.push({
+        atMs: l.atMs,
+        dims: {
+          source: l.source,
+          stream: l.stream,
+          level: l.level,
+          run_id: l.runId,
+          campaign_id: l.campaignId,
+          lane_id: l.laneId,
+          machine_id: l.machineId,
+          step_id: l.stepId,
+        },
+        nums: {
+          line_count: 1,
+          byte_count: l.message.length,
+        },
+      });
+    }
+  } else if (spec.dataset === "attempts") {
+    for (const [runId, list] of Object.entries(state.attemptsByRun)) {
+      const run = state.runs[runId];
+      for (const a of list) {
+        const atMs = Date.parse(a.createdAt ?? "") || nowMs;
+        if (atMs < fromMs || atMs > toMs) continue;
+        rawItems.push({
+          atMs,
+          dims: {
+            run_id: runId,
+            campaign_id: run?.campaignId ?? null,
+            lane_id: a.laneId ?? null,
+            model: a.model?.modelId ?? null,
+            provider: a.model?.providerId ?? null,
+            outcome: a.verdictOutcome ?? null,
+            status: a.status,
+          },
+          nums: {
+            primary_metric: typeof a.candidatePrimary === "number" ? a.candidatePrimary : null,
+            score: typeof a.candidatePrimary === "number" ? a.candidatePrimary : null,
+            metric_delta: typeof a.metricDelta === "number" ? a.metricDelta : null,
+            tokens_in: typeof a.usage?.inputTokens === "number" ? a.usage.inputTokens : null,
+            tokens_out: typeof a.usage?.outputTokens === "number" ? a.usage.outputTokens : null,
+            cost_usd: typeof a.usage?.costUsd === "number" ? a.usage.costUsd : null,
+          },
+        });
+      }
+    }
+  } else if (spec.dataset === "events") {
+    for (const ev of state.events) {
+      if (ev.at < fromMs || ev.at > toMs) continue;
+      const run = ev.runId ? state.runs[ev.runId] : undefined;
+      rawItems.push({
+        atMs: ev.at,
+        dims: {
+          source: ev.type,
+          run_id: ev.runId,
+          campaign_id: run?.campaignId ?? null,
+          machine_id: ev.machineId,
+          outcome: typeof ev.payload.outcome === "string" ? ev.payload.outcome : null,
+          status: null,
+        },
+        nums: {},
+      });
+    }
+  } else if (spec.dataset === "machines") {
+    for (const m of state.machines) {
+      rawItems.push({
+        atMs: nowMs,
+        dims: {
+          machine_id: m.machineId,
+          source: "gpu_util_pct",
+          run_id: null,
+          campaign_id: null,
+          status: m.status,
+        },
+        nums: {
+          val_avg: m.status === "online" ? 72 : 0,
+          val_max: m.status === "online" ? 91 : 0,
+          val_min: m.status === "online" ? 45 : 0,
+          val_sum: m.status === "online" ? 72 : 0,
+          sample_count: 1,
+        },
+      });
+    }
+  }
+
+  const filtered = rawItems.filter((item) => {
+    for (const f of spec.filters) {
+      const rawVal = f.field in item.dims ? item.dims[f.field] : item.nums[f.field];
+      if (f.op === "eq") {
+        if (String(rawVal ?? "") !== String(f.value)) return false;
+      } else if (f.op === "neq") {
+        if (String(rawVal ?? "") === String(f.value)) return false;
+      } else if (f.op === "in") {
+        const arr = Array.isArray(f.value) ? f.value : [];
+        if (rawVal === null || rawVal === undefined || !arr.includes(String(rawVal))) return false;
+      } else if (f.op === "not_in") {
+        const arr = Array.isArray(f.value) ? f.value : [];
+        if (rawVal !== null && rawVal !== undefined && arr.includes(String(rawVal))) return false;
+      } else if (f.op === "gte") {
+        if (typeof rawVal !== "number" || typeof f.value !== "number" || rawVal < f.value)
+          return false;
+      } else if (f.op === "lte") {
+        if (typeof rawVal !== "number" || typeof f.value !== "number" || rawVal > f.value)
+          return false;
+      } else if (f.op === "contains") {
+        if (
+          typeof rawVal !== "string" ||
+          typeof f.value !== "string" ||
+          !rawVal.toLowerCase().includes(f.value.toLowerCase())
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+
+  const groups = new Map<
+    string,
+    { bucketMs: number | null; dims: (string | null)[]; items: RawItem[] }
+  >();
+  for (const item of filtered) {
+    const bucketMs =
+      effectiveBucketSec !== null
+        ? Math.floor(item.atMs / (effectiveBucketSec * 1000)) * (effectiveBucketSec * 1000)
+        : null;
+    const dims = spec.groupBy.map((d) => item.dims[d] ?? null);
+    const key = JSON.stringify([bucketMs, ...dims]);
+    const existing = groups.get(key);
+    if (existing) existing.items.push(item);
+    else groups.set(key, { bucketMs, dims, items: [item] });
+  }
+
+  const rows: AnalyticsRow[] = [];
+  for (const grp of groups.values()) {
+    const row: Record<string, string | number | null> = {};
+    if (effectiveBucketSec !== null) row.bucket_ms = grp.bucketMs;
+    for (let i = 0; i < spec.groupBy.length; i += 1) {
+      const dim = spec.groupBy[i];
+      if (dim) row[dim] = grp.dims[i] ?? null;
+    }
+    for (const m of spec.measures) {
+      if (m.agg === "count" && !m.field) {
+        row[m.alias] = grp.items.length;
+        continue;
+      }
+      const nums = grp.items
+        .map((it) => (m.field ? it.nums[m.field] : null))
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+      if (m.agg === "count") row[m.alias] = nums.length;
+      else if (nums.length === 0) row[m.alias] = null;
+      else if (m.agg === "sum") row[m.alias] = nums.reduce((a, b) => a + b, 0);
+      else if (m.agg === "avg") row[m.alias] = nums.reduce((a, b) => a + b, 0) / nums.length;
+      else if (m.agg === "min") row[m.alias] = Math.min(...nums);
+      else if (m.agg === "max") row[m.alias] = Math.max(...nums);
+      else {
+        const sorted = [...nums].sort((a, b) => a - b);
+        row[m.alias] = computePercentile(sorted, m.agg === "p50" ? 0.5 : 0.95);
+      }
+    }
+    rows.push(row);
+  }
+
+  if (spec.orderBy.length > 0) {
+    rows.sort((a, b) => {
+      for (const ord of spec.orderBy) {
+        const va = a[ord.field];
+        const vb = b[ord.field];
+        if (va === vb) continue;
+        if (va === null || va === undefined) return 1;
+        if (vb === null || vb === undefined) return -1;
+        const cmp =
+          typeof va === "number" && typeof vb === "number"
+            ? va - vb
+            : String(va).localeCompare(String(vb));
+        if (cmp !== 0) return ord.dir === "asc" ? cmp : -cmp;
+      }
+      return 0;
+    });
+  } else if (effectiveBucketSec !== null) {
+    rows.sort((a, b) => Number(a.bucket_ms ?? 0) - Number(b.bucket_ms ?? 0));
+  }
+
+  const truncated = rows.length > spec.limit;
+  return {
+    body: {
+      dataset: spec.dataset,
+      effectiveBucketSec,
+      fromMs,
+      toMs,
+      rows: truncated ? rows.slice(0, spec.limit) : rows,
+      truncated,
+    },
+  };
 }
 
 function handleCoreAction(
@@ -1599,7 +1881,26 @@ function handleCoreAction(
         typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
           ? Math.floor(input.limit)
           : 100;
-      const entries = matched.slice(0, limit);
+      const includePreview =
+        input.includeContentPreview === true &&
+        state.settings.observability.captureLlmPayloads !== "metadata_only";
+      const reqById = new Map(state.llmRequests.map((r) => [r.requestId, r]));
+      const entries = matched.slice(0, limit).map((e) => {
+        const req = e.requestId ? reqById.get(e.requestId) : undefined;
+        let contentPreview: string | null | undefined;
+        if (includePreview) {
+          const respText =
+            req?.responseBody && typeof req.responseBody.text === "string"
+              ? req.responseBody.text
+              : null;
+          contentPreview = respText ? respText.slice(0, MAX_LOG_CONTENT_PREVIEW_CHARS) : null;
+        }
+        return {
+          ...e,
+          ...(req ? { durationMs: req.durationMs } : {}),
+          ...(includePreview ? { contentPreview: contentPreview ?? null } : {}),
+        };
+      });
       const buckets =
         typeof input.buckets === "number" && Number.isFinite(input.buckets)
           ? Math.floor(input.buckets)
@@ -1625,6 +1926,95 @@ function handleCoreAction(
         },
       };
     }
+
+    case "explorer.views_list": {
+      const filterRunId = str(input.runId).trim();
+      const filterCampaignId = str(input.campaignId).trim();
+      const views = state.explorerViews.filter((v) => {
+        if (filterRunId && v.scopeRunIds && !v.scopeRunIds.includes(filterRunId)) return false;
+        if (
+          filterCampaignId &&
+          v.scopeCampaignIds &&
+          !v.scopeCampaignIds.includes(filterCampaignId)
+        )
+          return false;
+        return true;
+      });
+      return { body: { views } };
+    }
+
+    case "explorer.views_save": {
+      const parsed = ExplorerViewSaveInputSchema.safeParse(input);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: "Invalid Explorer saved view payload.",
+              details: parsed.error.issues,
+            },
+          },
+        };
+      }
+      const data = parsed.data;
+      const id = data.id ?? nextId("view");
+      const existingIdx = state.explorerViews.findIndex((v) => v.id === id);
+      const existing = existingIdx >= 0 ? state.explorerViews[existingIdx] : undefined;
+      if (existing?.builtin) {
+        return {
+          status: 403,
+          body: {
+            error: {
+              code: "FORBIDDEN",
+              message: `Built-in Explorer view "${existing.name}" cannot be overwritten.`,
+            },
+          },
+        };
+      }
+      const saved = {
+        id,
+        name: data.name,
+        description: data.description,
+        builtin: false,
+        scopeRunIds: data.scopeRunIds ?? null,
+        scopeCampaignIds: data.scopeCampaignIds ?? null,
+        querySpec: data.querySpec,
+        createdBy: existing?.createdBy ?? state.owner.ownerId,
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      if (existingIdx >= 0) state.explorerViews[existingIdx] = saved;
+      else state.explorerViews.push(saved);
+      return { body: { view: saved } };
+    }
+
+    case "explorer.views_delete": {
+      const viewId = str(input.viewId).trim();
+      const existing = state.explorerViews.find((v) => v.id === viewId);
+      if (!existing) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Saved view "${viewId}" not found.` } },
+        };
+      }
+      if (existing.builtin) {
+        return {
+          status: 403,
+          body: {
+            error: {
+              code: "FORBIDDEN",
+              message: `Built-in Explorer view "${existing.name}" cannot be deleted.`,
+            },
+          },
+        };
+      }
+      state.explorerViews = state.explorerViews.filter((v) => v.id !== viewId);
+      return { body: { viewId, deleted: true } };
+    }
+
+    case "analytics.query":
+      return runMockAnalyticsQuery(state, input, nowMs);
 
     case "logs.facets": {
       const entries = filterMockLogs(state, input);
@@ -2308,6 +2698,122 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
       body: { ok: true, branch: str(b.branch, "thermite/frontier"), commit: "a82f4e1" },
     };
   }
+  if (method === "POST" && pathname === "/v1/explorer/export") {
+    const parsed = ExplorerExportRequestSchema.safeParse(b);
+    if (!parsed.success) {
+      return {
+        status: 400,
+        body: {
+          error: {
+            code: "VALIDATION_ERROR",
+            message: "Invalid explorer export request.",
+            details: parsed.error.issues,
+          },
+        },
+      };
+    }
+    const req = parsed.data;
+    const filterInput: Record<string, unknown> = {
+      ...(req.sources ? { sources: req.sources } : req.source ? { sources: [req.source] } : {}),
+      ...(req.streams ? { streams: req.streams } : req.stream ? { streams: [req.stream] } : {}),
+      ...(req.levels ? { levels: req.levels } : req.level ? { levels: [req.level] } : {}),
+      ...(req.runId ? { runId: req.runId } : {}),
+      ...(req.campaignId ? { campaignId: req.campaignId } : {}),
+      ...(req.attemptId ? { attemptId: req.attemptId } : {}),
+      ...(req.jobId ? { jobId: req.jobId } : {}),
+      ...(req.stepId ? { stepId: req.stepId } : {}),
+      ...(req.machineId ? { machineId: req.machineId } : {}),
+      ...(req.laneId ? { laneId: req.laneId } : {}),
+      ...(req.modelId ? { modelId: req.modelId } : {}),
+      ...(req.providerId ? { providerId: req.providerId } : {}),
+      ...(req.outcome ? { outcome: req.outcome } : {}),
+      ...(req.exclude ? { exclude: req.exclude } : {}),
+      ...((req.query ?? req.q) ? { q: req.query ?? req.q } : {}),
+      ...((req.sinceMs ?? req.fromMs) ? { fromMs: req.sinceMs ?? req.fromMs } : {}),
+      ...((req.untilMs ?? req.toMs) ? { toMs: req.untilMs ?? req.toMs } : {}),
+      order: req.order,
+    };
+    const matched = filterMockLogs(state, filterInput).slice(0, req.maxRows);
+    const reqById = new Map(state.llmRequests.map((r) => [r.requestId, r]));
+    const capturePayloads =
+      req.includePayloads && state.settings.observability.captureLlmPayloads !== "metadata_only";
+
+    let text: string;
+    let contentType: string;
+    if (req.format === "csv") {
+      contentType = "text/csv; charset=utf-8";
+      const cols = req.includePayloads
+        ? EXPLORER_EXPORT_CSV_COLUMNS_WITH_PAYLOADS
+        : EXPLORER_EXPORT_CSV_COLUMNS;
+      const lines = [formatCsvRow(cols)];
+      for (const e of matched) {
+        const llm = e.requestId ? reqById.get(e.requestId) : undefined;
+        const clonePath = e.runId ? buildPlane1GitClonePath(e.runId) : "";
+        const base = [
+          e.id,
+          e.atMs,
+          e.seq,
+          e.source,
+          e.stream,
+          e.level,
+          e.runId ?? "",
+          e.campaignId ?? "",
+          e.attemptId ?? "",
+          e.jobId ?? "",
+          e.stepId ?? "",
+          e.machineId ?? "",
+          e.laneId ?? "",
+          e.modelId ?? "",
+          e.providerId ?? "",
+          e.requestId ?? "",
+          e.outcome ?? "",
+          llm?.durationMs ?? "",
+          e.message,
+          clonePath,
+        ];
+        if (req.includePayloads) {
+          base.push(
+            capturePayloads && llm?.requestBody ? JSON.stringify(llm.requestBody) : "",
+            capturePayloads && llm?.responseBody ? JSON.stringify(llm.responseBody) : "",
+          );
+        }
+        lines.push(formatCsvRow(base));
+      }
+      text = lines.join("");
+    } else {
+      contentType = "application/x-ndjson; charset=utf-8";
+      text = matched
+        .map((e) => {
+          const llm = e.requestId ? reqById.get(e.requestId) : undefined;
+          const row: Record<string, unknown> = {
+            ...e,
+            ...(llm ? { durationMs: llm.durationMs } : {}),
+            ...(e.runId ? { gitClonePath: buildPlane1GitClonePath(e.runId) } : {}),
+            ...(req.includePayloads
+              ? {
+                  requestBody: capturePayloads ? (llm?.requestBody ?? null) : null,
+                  responseBody: capturePayloads ? (llm?.responseBody ?? null) : null,
+                }
+              : {}),
+          };
+          return JSON.stringify(row);
+        })
+        .join("\n")
+        .concat(matched.length > 0 ? "\n" : "");
+    }
+    return {
+      status: 200,
+      body: text,
+      headers: {
+        "content-type": contentType,
+        "content-disposition": `attachment; filename="thermite-explorer-export.${req.format}"`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-thermite-export-max-rows": String(MAX_EXPORT_ROWS),
+        "x-thermite-export-max-bytes": String(MAX_EXPORT_BYTES),
+      },
+    };
+  }
   return null;
 }
 
@@ -2442,9 +2948,16 @@ export function installMockControlRuntime(options: MockControlOptions = {}): Moc
     const handled = await controller.handleRequest(rawUrl, init);
     if (handled) {
       const status = handled.status ?? 200;
-      return new Response(handled.body !== undefined ? JSON.stringify(handled.body) : "", {
+      const contentType = handled.headers?.["content-type"] ?? "application/json";
+      const payload =
+        handled.body === undefined
+          ? ""
+          : typeof handled.body === "string" && !contentType.includes("application/json")
+            ? handled.body
+            : JSON.stringify(handled.body);
+      return new Response(payload, {
         status,
-        headers: { "content-type": "application/json", ...handled.headers },
+        headers: { "content-type": contentType, ...handled.headers },
       });
     }
     return origFetch(input, init);

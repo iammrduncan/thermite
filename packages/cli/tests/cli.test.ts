@@ -1667,12 +1667,17 @@ test("CLI dynamic plugin action discovery, direct & `plugin` dispatch, ERGONOMIC
 });
 
 test("CLI edit command & generated runs get-campaign / update-campaign: flags, dry-run, Tier 3, errors, and interactive $EDITOR", async () => {
-  // 1. ERGONOMIC_CLI_COMMANDS includes `edit` and `logs tail` (19 CLI entries; 20th total with host `apply`)
+  // 1. ERGONOMIC_CLI_COMMANDS includes `edit`, `logs tail`, and `explorer export` (20 CLI entries)
   //    and generated commands include `runs get-campaign` / `runs update-campaign`.
   const ergNames = new Set(ERGONOMIC_CLI_COMMANDS.map((c) => c.command));
   assert.equal(ergNames.has("edit"), true, "ERGONOMIC_CLI_COMMANDS must include edit");
   assert.equal(ergNames.has("logs tail"), true, "ERGONOMIC_CLI_COMMANDS must include logs tail");
-  assert.equal(ERGONOMIC_CLI_COMMANDS.length, 19);
+  assert.equal(
+    ergNames.has("explorer export"),
+    true,
+    "ERGONOMIC_CLI_COMMANDS must include explorer export",
+  );
+  assert.equal(ERGONOMIC_CLI_COMMANDS.length, 20);
 
   const generated = buildGeneratedCommands();
   const genPaths = new Set(generated.map((c) => c.canonicalPath.join(" ")));
@@ -3483,6 +3488,229 @@ test("CLI Wave A: thermite init --template (online client, offline bundled fallb
       fetch: offlineFetch,
     });
     assert.equal(conflictMode.code, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI Wave D: thermite explorer export (streaming stdout JSONL, --out CSV + --json, truncation trailer, validation & 403 redaction)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-exp-export-"));
+  try {
+    // 1. `thermite explorer --help` lists generated views subcommands AND ergonomic `export`.
+    const grpHelp = await invokeCli(["explorer", "--help"], { cwd: dir, env: {} });
+    assert.equal(grpHelp.code, 0, grpHelp.stderr);
+    assert.match(grpHelp.stdout, /\bexport\b/);
+    assert.match(grpHelp.stdout, /\bviews\b/);
+
+    const expHelp = await invokeCli(["explorer", "export", "--help"], { cwd: dir, env: {} });
+    assert.equal(expHelp.code, 0, expHelp.stderr);
+    for (const flag of [
+      "--format",
+      "--query",
+      "--run",
+      "--since",
+      "--until",
+      "--include-payloads",
+      "--out",
+    ]) {
+      assert.ok(expHelp.stdout.includes(flag), `explorer export --help missing ${flag}`);
+    }
+
+    // 2. Streaming JSONL to stdout with --query, --run, --since, --until, --include-payloads.
+    const seen: Array<{
+      url: string;
+      method: string;
+      headers: Headers;
+      body: Record<string, unknown>;
+    }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seen.push({ url, method: init?.method ?? "GET", headers, body });
+
+      if (body.runId === "run_forbidden") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "FORBIDDEN",
+              message: "Out-of-scope run for token thm_tok_secret_exp_99",
+            },
+          }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      const encoder = new TextEncoder();
+      if (body.format === "csv") {
+        const chunks = [
+          encoder.encode("id,atMs,source,message\r\n"),
+          encoder.encode('log_1,1733558400000,attempt_log,"\'=SUM(A1)"\r\n'),
+        ];
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(c);
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/csv; charset=utf-8" },
+        });
+      }
+
+      const lines = [
+        `${JSON.stringify({ id: "log_1", source: "llm_request", runId: body.runId ?? "run_1" })}\n`,
+        ...(body.query === "truncated_case"
+          ? [
+              `${JSON.stringify({
+                _thermiteExportNotice: "truncated",
+                reason: "max_rows",
+                rowsWritten: 50_000,
+                bytesWritten: 2048,
+                nextCursor: "cur_next",
+              })}\n`,
+            ]
+          : []),
+      ];
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const l of lines) controller.enqueue(encoder.encode(l));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/x-ndjson; charset=utf-8" },
+      });
+    };
+
+    const stdoutRes = await invokeCli(
+      [
+        "explorer",
+        "export",
+        "--format",
+        "jsonl",
+        "--query",
+        "level:error,warn",
+        "--run",
+        "run_wave_d",
+        "--since",
+        "1733550000000",
+        "--until",
+        "2026-12-08T12:00:00Z",
+        "--include-payloads",
+      ],
+      {
+        cwd: dir,
+        env: { THERMITE_URL: "http://127.0.0.1:8800", THERMITE_TOKEN: "thm_tok_secret_exp_99" },
+        fetch: mockFetch,
+      },
+    );
+    assert.equal(stdoutRes.code, 0, stdoutRes.stderr);
+    assert.equal(seen[0]?.url, "http://127.0.0.1:8800/v1/explorer/export");
+    assert.equal(seen[0]?.method, "POST");
+    assert.equal(seen[0]?.headers.get("authorization"), "Bearer thm_tok_secret_exp_99");
+    assert.equal(seen[0]?.body.format, "jsonl");
+    assert.equal(seen[0]?.body.query, "level:error,warn");
+    assert.equal(seen[0]?.body.runId, "run_wave_d");
+    assert.equal(seen[0]?.body.sinceMs, 1_733_550_000_000);
+    assert.equal(seen[0]?.body.untilMs, Date.parse("2026-12-08T12:00:00Z"));
+    assert.equal(seen[0]?.body.includePayloads, true);
+    assert.match(stdoutRes.stdout, /"id":"log_1"/);
+
+    // 3. Streaming CSV to --out with --json returns structured metadata.
+    const csvOut = join(dir, "exports", "logs.csv");
+    const csvRes = await invokeCli(
+      ["explorer", "export", "--format", "csv", "--out", csvOut, "--json"],
+      {
+        cwd: dir,
+        env: { THERMITE_URL: "http://127.0.0.1:8800" },
+        fetch: mockFetch,
+      },
+    );
+    assert.equal(csvRes.code, 0, csvRes.stderr);
+    const csvMeta = csvRes.json as {
+      outPath: string;
+      format: string;
+      bytesWritten: number;
+      truncated: boolean;
+    };
+    assert.equal(csvMeta.outPath, csvOut);
+    assert.equal(csvMeta.format, "csv");
+    assert.equal(csvMeta.truncated, false);
+    assert.ok(csvMeta.bytesWritten > 0);
+    const csvDisk = await readFile(csvOut, "utf8");
+    assert.match(csvDisk, /^id,atMs,source,message\r\n/);
+    assert.match(csvDisk, /'=SUM\(A1\)/);
+
+    // 4. Streaming JSONL to --out detects truncation notice trailer.
+    const truncOut = join(dir, "exports", "trunc.jsonl");
+    const truncRes = await invokeCli(
+      [
+        "explorer",
+        "export",
+        "--format",
+        "jsonl",
+        "--query",
+        "truncated_case",
+        "--since",
+        "24h",
+        "--out",
+        truncOut,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { THERMITE_URL: "http://127.0.0.1:8800" },
+        fetch: mockFetch,
+      },
+    );
+    assert.equal(truncRes.code, 0, truncRes.stderr);
+    const truncMeta = truncRes.json as { truncated: boolean; notice?: { reason: string } };
+    assert.equal(truncMeta.truncated, true);
+    assert.equal(truncMeta.notice?.reason, "max_rows");
+
+    // 5. Validation errors exit 2; 403 exits 1 with token redaction.
+    assert.equal(
+      (
+        await invokeCli(["explorer", "export", "--format", "xml"], {
+          cwd: dir,
+          env: {},
+          fetch: mockFetch,
+        })
+      ).code,
+      2,
+    );
+    assert.equal(
+      (
+        await invokeCli(["explorer", "export", "--since", "2000", "--until", "1000"], {
+          cwd: dir,
+          env: {},
+          fetch: mockFetch,
+        })
+      ).code,
+      2,
+    );
+    assert.equal(
+      (
+        await invokeCli(["explorer", "export", "--since", "not-a-date"], {
+          cwd: dir,
+          env: {},
+          fetch: mockFetch,
+        })
+      ).code,
+      2,
+    );
+
+    const forbRes = await invokeCli(["explorer", "export", "--run", "run_forbidden"], {
+      cwd: dir,
+      env: { THERMITE_URL: "http://127.0.0.1:8800", THERMITE_TOKEN: "thm_tok_secret_exp_99" },
+      fetch: mockFetch,
+    });
+    assert.equal(forbRes.code, 1);
+    assert.equal(forbRes.stderr.includes("thm_tok_secret_exp_99"), false);
+    assert.match(forbRes.stderr, /\[redacted\]/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

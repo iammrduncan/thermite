@@ -213,6 +213,7 @@ export const PluginRegistryEntryV1Schema = z.object({
   description: z.string().min(1),
   license: z.string().min(1).optional(),
   bundled: z.boolean(),
+  core: z.boolean().optional(),
   category: z.string().min(1).optional(),
   provides: z.array(z.string().min(1)),
   needs: z.array(z.string().min(1)),

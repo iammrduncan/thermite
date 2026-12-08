@@ -173,8 +173,15 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "compute:read",
       "settings:read",
       "kb:read",
+      "dashboards:read",
     ]);
-    for (const cap of ["runs:read", "compute:read", "settings:read", "kb:read"] as const) {
+    for (const cap of [
+      "runs:read",
+      "compute:read",
+      "settings:read",
+      "kb:read",
+      "dashboards:read",
+    ] as const) {
       assert.equal(check(viewer, cap).ok, true, `viewer should allow ${cap}`);
     }
     for (const cap of [
@@ -187,6 +194,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "compute:manage",
       "settings:write",
       "kb:write",
+      "dashboards:write",
       "terminal:input",
       "plugins:manage",
       "tokens:manage",
@@ -208,6 +216,8 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "settings:read",
       "kb:read",
       "kb:write",
+      "dashboards:read",
+      "dashboards:write",
       "distill:export",
     ] as const) {
       assert.equal(check(operator, cap).ok, true, `operator should allow ${cap}`);
@@ -248,6 +258,8 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "live:toggle",
       "distill:export",
       "git-sync:sync_now",
+      "dashboards:read",
+      "dashboards:write",
     ] as const) {
       const res = check(delegate, cap);
       assert.equal(res.ok, true, `autonomous_delegate should allow ${cap}`);
@@ -506,8 +518,15 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       evaluatePolicy(colOnly, { capability: "kb:read", principalId: "p-1" }, NOW).ok,
       false,
     );
-    // FAIL-CLOSED: collection-only token MUST be denied non-KB runs/compute/settings capabilities!
-    for (const cap of ["runs:read", "runs:write", "compute:read", "settings:read"] as const) {
+    // FAIL-CLOSED: collection-only token MUST be denied non-KB runs/compute/settings/dashboards capabilities!
+    for (const cap of [
+      "runs:read",
+      "runs:write",
+      "compute:read",
+      "settings:read",
+      "dashboards:read",
+      "dashboards:write",
+    ] as const) {
       const res = evaluatePolicy(
         colOnly,
         { capability: cap, runId: "run-1", campaignId: "camp-1", principalId: "p-1" },

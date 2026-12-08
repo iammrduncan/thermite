@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { once } from "node:events";
+import { createWriteStream, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -12,7 +13,14 @@ import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
 import type { ReasoningEffort } from "@thermite/core/machine";
 import { TEMPLATE_ID_RE, TemplatesRegistryV1Schema } from "@thermite/core/registries";
-import { type LogEntry, LogEntrySchema } from "@thermite/core/telemetry";
+import {
+  type ExplorerExportTruncationNotice,
+  ExplorerExportTruncationNoticeSchema,
+  type ExportFormat,
+  type LogEntry,
+  LogEntrySchema,
+  MAX_EXPORT_ROWS,
+} from "@thermite/core/telemetry";
 import { detectHostHardware, loadRunnerPluginModule } from "@thermite/runner";
 import {
   type CliContext,
@@ -1175,6 +1183,239 @@ const logsTailCmd: Fn = async (v, _pos, ctx) => {
   }
 };
 
+const RELATIVE_TIME_RE = /^(\d+)(s|m|h|d)$/i;
+
+function parseCliTimestampMs(raw: S, flagName: S, nowMs: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) usageErr(`Flag "--${flagName}" must not be empty.`);
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < 0) {
+      usageErr(`Invalid epoch timestamp "${raw}" for "--${flagName}".`);
+    }
+    return num;
+  }
+  const rel = RELATIVE_TIME_RE.exec(trimmed);
+  if (rel?.[1] && rel[2]) {
+    const amount = Number(rel[1]);
+    const unit = rel[2].toLowerCase();
+    const mult =
+      unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
+    return Math.max(0, Math.floor(nowMs - amount * mult));
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    usageErr(
+      `Invalid timestamp "${raw}" for "--${flagName}" (use epoch ms, ISO-8601 date, or relative duration like 1h/24h/7d).`,
+    );
+  }
+  return Math.floor(parsed);
+}
+
+function detectTruncationNotice(tailText: S): ExplorerExportTruncationNotice | undefined {
+  const lines = tailText.trimEnd().split(/\r?\n/);
+  const last = lines.at(-1)?.trim();
+  if (!last?.includes("_thermiteExportNotice")) return undefined;
+  try {
+    const parsed = ExplorerExportTruncationNoticeSchema.safeParse(JSON.parse(last));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const EXPLORER_EXPORT_FLG =
+  "format:jsonl|csv query q run runId campaign campaignId savedViewId since until order:desc|asc maxRows:i includePayloads:b out";
+
+const explorerExportCmd: Fn = async (v, _pos, ctx) => {
+  const format = ((v.format as ExportFormat | undefined) ?? "jsonl") as ExportFormat;
+  const query =
+    typeof v.query === "string" ? v.query.trim() : typeof v.q === "string" ? v.q.trim() : undefined;
+  const runId =
+    typeof v.run === "string"
+      ? v.run.trim()
+      : typeof v.runId === "string"
+        ? v.runId.trim()
+        : undefined;
+  const campaignId =
+    typeof v.campaign === "string"
+      ? v.campaign.trim()
+      : typeof v.campaignId === "string"
+        ? v.campaignId.trim()
+        : undefined;
+  const savedViewId = typeof v.savedViewId === "string" ? v.savedViewId.trim() : undefined;
+  const nowMs = Date.now();
+  const sinceMs =
+    typeof v.since === "string" ? parseCliTimestampMs(v.since, "since", nowMs) : undefined;
+  const untilMs =
+    typeof v.until === "string" ? parseCliTimestampMs(v.until, "until", nowMs) : undefined;
+  if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+    usageErr('Flag "--until" must be greater than or equal to "--since".');
+  }
+  const maxRows = v.maxRows as number | undefined;
+  if (maxRows !== undefined && (maxRows < 1 || maxRows > MAX_EXPORT_ROWS)) {
+    usageErr(`Flag "--max-rows" must be between 1 and ${MAX_EXPORT_ROWS}.`);
+  }
+  const order = (v.order as "desc" | "asc" | undefined) ?? "desc";
+  const includePayloads = v.includePayloads === true;
+  const rawOut = typeof v.out === "string" ? v.out.trim() : undefined;
+  if (v.out !== undefined && !rawOut) usageErr('Flag "--out" must not be empty.');
+  const outPath = rawOut ? resolve(ctx.io.cwd, rawOut) : undefined;
+
+  const payload: Record<S, unknown> = {
+    format,
+    order,
+    includePayloads,
+    ...(query ? { query } : {}),
+    ...(runId ? { runId } : {}),
+    ...(campaignId ? { campaignId } : {}),
+    ...(savedViewId ? { savedViewId } : {}),
+    ...(sinceMs !== undefined ? { sinceMs } : {}),
+    ...(untilMs !== undefined ? { untilMs } : {}),
+    ...(maxRows !== undefined ? { maxRows } : {}),
+  };
+
+  const url = `${ctx.baseUrl}/v1/explorer/export`;
+  const headers: Record<S, S> = {
+    accept: format === "csv" ? "text/csv" : "application/x-ndjson",
+    "content-type": "application/json",
+  };
+  if (ctx.token) headers.authorization = `Bearer ${ctx.token}`;
+
+  const ac = new AbortController();
+  const abort = () => {
+    if (!ac.signal.aborted) ac.abort();
+  };
+  const extSig = ctx.io.signal;
+  if (extSig?.aborted) ac.abort();
+  else extSig?.addEventListener("abort", abort, { once: true });
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+
+  let bytesWritten = 0;
+  let tailUtf8 = "";
+  const appendTail = (chunkText: S) => {
+    tailUtf8 = (tailUtf8 + chunkText).slice(-1024);
+  };
+
+  try {
+    const res = await ctx.io.fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let body: unknown = {};
+      try {
+        if (text) body = JSON.parse(text);
+      } catch {
+        body = { message: text };
+      }
+      const err = isObj(body) && isObj(body.error) ? body.error : isObj(body) ? body : {};
+      const hit = Object.entries(Err.ERROR_HTTP_STATUS).find(([, n]) => n === res.status)?.[0];
+      const fb: EC = res.status === 422 ? "VALIDATION_ERROR" : ((hit as EC) ?? "INTERNAL");
+      const code = Err.isThermiteErrorCode(err.code) ? err.code : fb;
+      const em = typeof err.message === "string" && err.message ? err.message : "";
+      throw new Err.ThermiteError(code, em || `HTTP ${res.status} (explorer.export).`, err.details);
+    }
+
+    const reader = res.body?.getReader();
+    const decoder = new TextDecoder("utf-8");
+
+    if (outPath) {
+      await mkdir(dirname(outPath), { recursive: true });
+      const ws = createWriteStream(outPath);
+      try {
+        if (reader) {
+          while (!ac.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            bytesWritten += value.byteLength;
+            if (format === "jsonl") appendTail(decoder.decode(value, { stream: true }));
+            if (!ws.write(value)) await once(ws, "drain");
+          }
+          if (format === "jsonl") appendTail(decoder.decode());
+        } else {
+          const text = await res.text();
+          bytesWritten = Buffer.byteLength(text, "utf8");
+          if (format === "jsonl") appendTail(text);
+          if (text && !ws.write(text, "utf8")) await once(ws, "drain");
+        }
+        ws.end();
+        await once(ws, "finish");
+      } catch (err) {
+        ws.destroy();
+        await reader?.cancel().catch(() => undefined);
+        throw err;
+      }
+      const notice = format === "jsonl" ? detectTruncationNotice(tailUtf8) : undefined;
+      const truncated = Boolean(notice);
+      const data = {
+        outPath,
+        format,
+        bytesWritten,
+        includePayloads,
+        truncated,
+        ...(notice ? { notice } : {}),
+      };
+      const text = truncated
+        ? `Exported ${format.toUpperCase()} to ${outPath} (${bytesWritten} bytes; truncated: ${notice?.reason}).\n`
+        : `Exported ${format.toUpperCase()} to ${outPath} (${bytesWritten} bytes).\n`;
+      return { data, text };
+    }
+
+    if (reader) {
+      try {
+        while (!ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) {
+            const rest = decoder.decode();
+            if (rest) {
+              ctx.io.stdout(rest);
+              if (format === "jsonl") appendTail(rest);
+            }
+            break;
+          }
+          if (!value || value.byteLength === 0) continue;
+          bytesWritten += value.byteLength;
+          const chunkStr = decoder.decode(value, { stream: true });
+          if (chunkStr) {
+            ctx.io.stdout(chunkStr);
+            if (format === "jsonl") appendTail(chunkStr);
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    } else {
+      const text = await res.text();
+      bytesWritten = Buffer.byteLength(text, "utf8");
+      if (text) {
+        ctx.io.stdout(text);
+        if (format === "jsonl") appendTail(text);
+      }
+    }
+    const notice = format === "jsonl" ? detectTruncationNotice(tailUtf8) : undefined;
+    return {
+      data: {
+        format,
+        bytesWritten,
+        includePayloads,
+        truncated: Boolean(notice),
+        ...(notice ? { notice } : {}),
+      },
+      streamed: true,
+    };
+  } finally {
+    extSig?.removeEventListener("abort", abort);
+    process.off("SIGINT", abort);
+    process.off("SIGTERM", abort);
+  }
+};
+
 const ROWS: readonly DefRow[] = [
   [
     "init||Scaffold thermite.yaml.",
@@ -1201,6 +1442,12 @@ const ROWS: readonly DefRow[] = [
     LOGS_TAIL_FLG,
     0,
     logsTailCmd,
+  ],
+  [
+    "explorer export||Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV.",
+    EXPLORER_EXPORT_FLG,
+    0,
+    explorerExportCmd,
   ],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
   ["detect-devices||Probe local host hardware devices.", "", 0, detectDevicesCmd],

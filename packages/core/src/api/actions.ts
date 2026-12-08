@@ -33,17 +33,25 @@ import {
   TEMPLATE_ID_RE,
 } from "../registries.ts";
 import {
+  AnalyticsQueryInputSchema,
+  AnalyticsQueryOutputSchema,
+  EXPLORER_VIEW_ID_RE,
+  ExplorerViewQuerySpecSchema,
+  ExplorerViewSaveInputSchema,
+  ExplorerViewSchema,
   FacetBucketSchema,
   HistogramBucketSchema,
   LlmPayloadCaptureModeSchema,
   LlmRequestSummarySchema,
   LogEntrySchema,
   LogLevelSchema,
+  LogSortSchema,
   LogSourceSchema,
   LogStreamSchema,
   LogsFilterBase,
   ObservabilitySettingsPatchSchema,
   ObservabilitySettingsSchema,
+  QuerySpecSchema,
 } from "../telemetry/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
@@ -56,21 +64,28 @@ export type {
   ThemeMeta,
 };
 export {
+  AnalyticsQueryInputSchema,
+  AnalyticsQueryOutputSchema,
   CampaignExtensionOverrideSchema,
   CampaignExtensionsPatchSchema,
   CampaignExtensionsSchema,
   ControlUpdateChannelSchema,
+  ExplorerViewQuerySpecSchema,
+  ExplorerViewSaveInputSchema,
+  ExplorerViewSchema,
   FacetBucketSchema,
   HistogramBucketSchema,
   LlmPayloadCaptureModeSchema,
   LlmRequestSummarySchema,
   LogEntrySchema,
   LogLevelSchema,
+  LogSortSchema,
   LogSourceSchema,
   LogStreamSchema,
   LogsFilterBase,
   ObservabilitySettingsPatchSchema,
   ObservabilitySettingsSchema,
+  QuerySpecSchema,
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
   RunnerVersionStatusSchema,
@@ -2331,10 +2346,12 @@ const EvItem = o({
 const evO = o({ events: arr(EvItem) });
 const logsQueryI = LogsFilterBase.extend({
   order: e(["desc", "asc"]).default("desc"),
+  sort: LogSortSchema.optional(),
   limit: z.number().int().min(1).max(500).default(100),
   cursor: s.max(256).optional(),
   includeHistogram: b.default(false),
   buckets: z.number().int().min(6).max(60).default(24),
+  includeContentPreview: ob,
 });
 const logsQueryO = o({
   entries: arr(LogEntrySchema),
@@ -2447,6 +2464,24 @@ const llmReqGetO = LlmRequestSummarySchema.extend({
   requestBody: rec.nullable(),
   responseBody: rec.nullable(),
   retainedUntilMs: z.number().int(),
+});
+const expViewsListI = o({
+  runId: s.min(1).max(128).optional(),
+  campaignId: s.min(1).max(128).optional(),
+});
+const expViewsListO = o({
+  views: arr(ExplorerViewSchema),
+});
+const expViewsSaveI = ExplorerViewSaveInputSchema;
+const expViewsSaveO = o({
+  view: ExplorerViewSchema,
+});
+const expViewsDeleteI = o({
+  viewId: s.regex(EXPLORER_VIEW_ID_RE),
+});
+const expViewsDeleteO = o({
+  viewId: s,
+  deleted: lit(true),
 });
 const adI = o({
   runId: id,
@@ -3074,6 +3109,49 @@ export const CORE_ACTIONS = [
     "GET /system/updates|settings:read|Check Control release, runner version drift, and plugin updates.",
     sysUpI,
     SystemUpdatesOutputSchema,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite explorer views" },
+  })(
+    "explorer.views_list",
+    "GET /explorer/views|runs:read|List persisted Explorer saved views.",
+    expViewsListI,
+    expViewsListO,
+  ),
+  mk({
+    idempotent: true,
+    deferScopeToHandler: true,
+    cli: { path: "thermite explorer view-save" },
+  })(
+    "explorer.views_save",
+    "POST /explorer/views|runs:write|Create or update a persisted Explorer saved view.",
+    expViewsSaveI,
+    expViewsSaveO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { destructive: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite explorer view-delete" },
+  })(
+    "explorer.views_delete",
+    "DELETE /explorer/views/:viewId|runs:write|Delete a persisted Explorer saved view.",
+    expViewsDeleteI,
+    expViewsDeleteO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+    cli: { path: "thermite analytics query" },
+  })(
+    "analytics.query",
+    "POST /analytics/query|runs:read|Run an allowlisted parameterized analytics aggregation query.",
+    AnalyticsQueryInputSchema,
+    AnalyticsQueryOutputSchema,
   ),
 ] as const;
 

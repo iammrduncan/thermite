@@ -11,29 +11,28 @@ import {
   type LogEntry,
   type LogHistogramPoint,
   type LogLevel,
+  type LogSort,
   type LogSource,
   type LogStream,
+  MAX_LOG_CONTENT_PREVIEW_CHARS,
   MAX_LOG_ENTRY_MESSAGE_BYTES,
   type ObservabilitySettings,
   parseExcludeSpec,
+  parseLevelFilterValues,
   parseLogQuery,
   resolveObservabilitySettings,
   scrubLogText,
   sliceUtf8HeadTail,
 } from "@thermite/core/telemetry";
 import { deriveLlmLogLevel, formatLlmSummaryMessage } from "./llm-store.ts";
+import {
+  isEmptyScope,
+  isRowAuthorized,
+  pushScopeClause,
+  type TelemetryScopeContext,
+} from "./scope.ts";
 
-export type TelemetryScopeContext =
-  | Readonly<{
-      unrestricted: true;
-      allowAudit: boolean;
-    }>
-  | Readonly<{
-      unrestricted: false;
-      allowedRunIds: readonly string[];
-      allowedCampaignIds: readonly string[];
-      allowAudit: false;
-    }>;
+export type { TelemetryScopeContext } from "./scope.ts";
 
 export type ScopedLookupResult<T> =
   | Readonly<{ status: "ok"; data: T }>
@@ -80,7 +79,13 @@ export type TelemetryQueryStore = Readonly<{
 }>;
 
 type Row = Record<string, unknown>;
-type SortKey = { atMs: number; seq: number; id: string };
+type SortKey = {
+  atMs: number;
+  seq: number;
+  id: string;
+  durationMs?: number | null;
+  sort?: LogSort;
+};
 
 type NormalizedFilter = {
   impossible: boolean;
@@ -267,50 +272,6 @@ function escapeLike(s: string): string {
   return s.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
-function isEmptyScope(scopeCtx: TelemetryScopeContext): boolean {
-  return (
-    !scopeCtx.unrestricted &&
-    scopeCtx.allowedRunIds.length === 0 &&
-    scopeCtx.allowedCampaignIds.length === 0
-  );
-}
-
-function isRowAuthorized(
-  scopeCtx: TelemetryScopeContext,
-  row: { runId: string | null; campaignId: string | null; source?: string },
-): boolean {
-  if (scopeCtx.unrestricted) return true;
-  if (row.source === "system_log") return false;
-  if (!row.runId) return false;
-  if (scopeCtx.allowedRunIds.includes(row.runId)) return true;
-  if (row.campaignId && scopeCtx.allowedCampaignIds.includes(row.campaignId)) return true;
-  return false;
-}
-
-function pushScopeClause(
-  where: string[],
-  params: unknown[],
-  scopeCtx: TelemetryScopeContext,
-  runExpr: string,
-  campaignExpr: string,
-  requireNonNullRun = true,
-): boolean {
-  if (scopeCtx.unrestricted) return true;
-  if (isEmptyScope(scopeCtx)) return false;
-  const orParts: string[] = [];
-  if (scopeCtx.allowedRunIds.length > 0) {
-    const p = params.push([...scopeCtx.allowedRunIds]);
-    orParts.push(`${runExpr} = ANY($${p}::text[])`);
-  }
-  if (scopeCtx.allowedCampaignIds.length > 0) {
-    const p = params.push([...scopeCtx.allowedCampaignIds]);
-    orParts.push(`${campaignExpr} = ANY($${p}::text[])`);
-  }
-  const nullGuard = requireNonNullRun ? `${runExpr} IS NOT NULL AND ` : "";
-  where.push(`${nullGuard}(${orParts.join(" OR ")})`);
-  return true;
-}
-
 function addIncludeConstraint(
   map: Map<string, Set<string>>,
   key: string,
@@ -365,7 +326,15 @@ function normalizeFilter(
   }
   for (const spec of input.exclude ?? []) {
     const p = parseExcludeSpec(spec);
-    if (p) addExcludeConstraint(exclude, p.key, p.value);
+    if (!p) continue;
+    if (p.key === "level") {
+      const levels = parseLevelFilterValues(p.value);
+      if (levels.length > 0) {
+        for (const lvl of levels) addExcludeConstraint(exclude, p.key, lvl);
+        continue;
+      }
+    }
+    addExcludeConstraint(exclude, p.key, p.value);
   }
 
   // Merge explicit filter parameters (intersected with `q` chips if both given).
@@ -486,17 +455,39 @@ function compareOrder(a: SortKey, b: SortKey, order: "desc" | "asc"): number {
   return order === "desc" ? compareDesc(a, b) : -compareDesc(a, b);
 }
 
+function compareEntries(a: SortKey, b: SortKey, sort: LogSort, order: "desc" | "asc"): number {
+  if (sort === "duration") {
+    const aDur =
+      typeof a.durationMs === "number" && Number.isFinite(a.durationMs) ? a.durationMs : null;
+    const bDur =
+      typeof b.durationMs === "number" && Number.isFinite(b.durationMs) ? b.durationMs : null;
+    if (aDur !== null && bDur === null) return -1;
+    if (aDur === null && bDur !== null) return 1;
+    if (aDur !== null && bDur !== null && aDur !== bDur) {
+      return order === "asc" ? aDur - bDur : bDur - aDur;
+    }
+  }
+  return compareOrder(a, b, order);
+}
+
 function encodeCursor(obj: Record<string, unknown>): string {
   return Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
 }
 
-function decodeLogCursor(raw: string | undefined): SortKey | null {
+function decodeLogCursor(raw: string | undefined, expectedSort: LogSort = "time"): SortKey | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<
       string,
       unknown
     >;
+    const cursorSort: LogSort = parsed.sort === "duration" ? "duration" : "time";
+    if (cursorSort !== expectedSort) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "Log pagination cursor sort does not match query.",
+      );
+    }
     if (
       typeof parsed.atMs === "number" &&
       Number.isSafeInteger(parsed.atMs) &&
@@ -505,9 +496,25 @@ function decodeLogCursor(raw: string | undefined): SortKey | null {
       typeof parsed.id === "string" &&
       parsed.id.length > 0
     ) {
-      return { atMs: parsed.atMs, seq: parsed.seq, id: parsed.id };
+      const durationMs =
+        parsed.durationMs === undefined || parsed.durationMs === null
+          ? null
+          : typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs)
+            ? parsed.durationMs
+            : undefined;
+      if (durationMs === undefined) {
+        throw new ThermiteError("VALIDATION_ERROR", "Invalid log pagination cursor.");
+      }
+      return {
+        atMs: parsed.atMs,
+        seq: parsed.seq,
+        id: parsed.id,
+        sort: cursorSort,
+        ...(cursorSort === "duration" ? { durationMs } : {}),
+      };
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof ThermiteError) throw err;
     // Fall through to typed validation error.
   }
   throw new ThermiteError("VALIDATION_ERROR", "Invalid log pagination cursor.");
@@ -577,7 +584,122 @@ function mapLlmSummary(r: LlmRow): LlmRequestSummary {
   };
 }
 
-function llmRowToLogEntry(r: LlmRow): LogEntry {
+function extractMessageText(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) {
+    const parts: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string") {
+        parts.push(item);
+      } else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.text === "string") parts.push(rec.text);
+        else if (typeof rec.content === "string") parts.push(rec.content);
+      }
+    }
+    return parts.join(" ");
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.text === "string") return rec.text;
+    if (typeof rec.content === "string") return rec.content;
+  }
+  return "";
+}
+
+function cleanPreviewText(raw: string): string {
+  return raw.replaceAll("\0", "").replace(/\s+/g, " ").trim();
+}
+
+function clampPreview(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(0, Math.max(0, maxChars));
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Extracts a bounded (`<= 240` chars) pre-scrubbed snippet from scrubbed LLM request/response JSONB.
+ */
+export function extractLlmContentPreview(
+  rawRequestBody: unknown,
+  rawResponseBody: unknown,
+): string | null {
+  const reqObj = asNullableRecord(rawRequestBody);
+  const resObj = asNullableRecord(rawResponseBody);
+
+  let promptSnippet = "";
+  if (reqObj) {
+    if (Array.isArray(reqObj.messages) && reqObj.messages.length > 0) {
+      for (let i = reqObj.messages.length - 1; i >= 0; i -= 1) {
+        const msg = reqObj.messages[i];
+        if (!msg || typeof msg !== "object") continue;
+        const m = msg as Record<string, unknown>;
+        if (m.role === "user") {
+          const t = cleanPreviewText(extractMessageText(m.content ?? m.text));
+          if (t) {
+            promptSnippet = t;
+            break;
+          }
+        }
+      }
+      if (!promptSnippet) {
+        for (let i = reqObj.messages.length - 1; i >= 0; i -= 1) {
+          const msg = reqObj.messages[i];
+          if (!msg || typeof msg !== "object") continue;
+          const m = msg as Record<string, unknown>;
+          const t = cleanPreviewText(extractMessageText(m.content ?? m.text));
+          if (t) {
+            promptSnippet = t;
+            break;
+          }
+        }
+      }
+    }
+    if (!promptSnippet) {
+      promptSnippet = cleanPreviewText(
+        extractMessageText(reqObj.prompt ?? reqObj.input ?? reqObj.system),
+      );
+    }
+  }
+
+  let replySnippet = "";
+  if (resObj) {
+    replySnippet = cleanPreviewText(
+      extractMessageText(resObj.text ?? resObj.content ?? resObj.reasoning ?? resObj.error),
+    );
+    if (!replySnippet && Array.isArray(resObj.toolCalls) && resObj.toolCalls.length > 0) {
+      const names = resObj.toolCalls
+        .map((tc) =>
+          tc && typeof tc === "object" && typeof (tc as Record<string, unknown>).name === "string"
+            ? String((tc as Record<string, unknown>).name)
+            : "",
+        )
+        .filter(Boolean);
+      if (names.length > 0) {
+        replySnippet = `tools: ${names.join(", ")}`;
+      }
+    }
+  }
+
+  let combined = "";
+  if (promptSnippet && replySnippet) {
+    combined = `${clampPreview(promptSnippet, 100)} → ${clampPreview(replySnippet, 134)}`;
+  } else if (replySnippet) {
+    combined = replySnippet;
+  } else if (promptSnippet) {
+    combined = promptSnippet;
+  }
+
+  if (!combined) return null;
+  const scrubbed = cleanPreviewText(scrubLogText(combined));
+  if (!scrubbed) return null;
+  return clampPreview(scrubbed, MAX_LOG_CONTENT_PREVIEW_CHARS);
+}
+
+function llmRowToLogEntry(
+  r: LlmRow,
+  previewOpts?: Readonly<{ includeContentPreview: boolean; allowPreview: boolean }>,
+): LogEntry {
   const s = mapLlmSummary(r);
   const level = deriveLlmLogLevel(s.httpStatus, s.errorMessage);
   const outcome = s.stopReason ?? (s.httpStatus !== null ? String(s.httpStatus) : "error");
@@ -595,6 +717,12 @@ function llmRowToLogEntry(r: LlmRow): LogEntry {
     stopReason: s.stopReason,
     errorMessage: s.errorMessage,
   });
+  const contentPreview =
+    previewOpts?.includeContentPreview === true
+      ? previewOpts.allowPreview && s.payloadMode !== "metadata_only"
+        ? extractLlmContentPreview(r.request_body, r.response_body)
+        : null
+      : undefined;
 
   return {
     id: `llm:${s.requestId}`,
@@ -615,6 +743,8 @@ function llmRowToLogEntry(r: LlmRow): LogEntry {
     requestId: s.requestId,
     outcome,
     message,
+    durationMs: s.durationMs,
+    ...(contentPreview !== undefined ? { contentPreview } : {}),
     ...(s.requestTruncated || s.responseTruncated ? { truncated: true } : {}),
     meta: {
       role: s.role,
@@ -1095,10 +1225,21 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
   async function fetchLlmEntries(
     filter: NormalizedFilter,
     scopeCtx: TelemetryScopeContext,
-    qOpts: { order: "desc" | "asc"; limit: number; cursor: SortKey | null },
+    qOpts: {
+      order: "desc" | "asc";
+      sort?: LogSort;
+      limit: number;
+      cursor: SortKey | null;
+      includeContentPreview?: boolean;
+      allowPreview?: boolean;
+    },
   ): Promise<LogEntry[]> {
     if (!filter.sources.has("llm_request")) return [];
     if (!matchesDim("llm", filter.streams ?? undefined, filter.exclude.get("stream"))) return [];
+    const sort: LogSort = qOpts.sort ?? "time";
+    // When sorting by duration (NULLS LAST) and cursor already reached the null-duration tail,
+    // all LLM rows (which have non-null duration_ms) have already been emitted.
+    if (sort === "duration" && qOpts.cursor && qOpts.cursor.durationMs === null) return [];
     for (const chunkOnlyKey of ["jobId", "stepId", "machineId"]) {
       const inc = filter.include.get(chunkOnlyKey);
       if (inc && inc.size > 0) return [];
@@ -1107,6 +1248,32 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
     const where: string[] = [];
     const params: unknown[] = [];
     if (!pushScopeClause(where, params, scopeCtx, "run_id", "campaign_id", false)) return [];
+
+    // Push derived LogLevel filters down to SQL so multi-value `level:error,warn` stays accurate
+    // even when thousands of `info` LLM rows sit ahead of errors.
+    const llmLevelSql: Readonly<Record<string, string>> = {
+      error:
+        "(http_status IS NULL OR http_status >= 500 OR (http_status <> 429 AND error_message IS NOT NULL))",
+      warn: "(http_status = 429 OR (http_status >= 400 AND http_status < 500 AND error_message IS NULL))",
+      info: "(http_status IS NOT NULL AND http_status < 400 AND error_message IS NULL)",
+      debug: "(FALSE)",
+    };
+    if (filter.levels && filter.levels.size > 0) {
+      const parts: string[] = [];
+      for (const lvl of filter.levels) {
+        const expr = llmLevelSql[lvl];
+        if (expr) parts.push(expr);
+      }
+      if (parts.length === 0) return [];
+      where.push(`(${parts.join(" OR ")})`);
+    }
+    const excLevels = filter.exclude.get("level");
+    if (excLevels && excLevels.size > 0) {
+      for (const lvl of excLevels) {
+        const expr = llmLevelSql[lvl];
+        if (expr && expr !== "(FALSE)") where.push(`NOT ${expr}`);
+      }
+    }
 
     pushDimSql(where, params, "run_id", filter.include.get("runId"), filter.exclude.get("runId"));
     pushDimSql(
@@ -1162,10 +1329,37 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       where.push(`started_at_ms <= $${p}::bigint`);
     }
     if (qOpts.cursor) {
-      const p = params.push(qOpts.cursor.atMs);
-      where.push(
-        qOpts.order === "asc" ? `started_at_ms >= $${p}::bigint` : `started_at_ms <= $${p}::bigint`,
-      );
+      if (sort === "duration" && typeof qOpts.cursor.durationMs === "number") {
+        const pDur = params.push(qOpts.cursor.durationMs);
+        where.push(
+          qOpts.order === "asc" ? `duration_ms >= $${pDur}::int` : `duration_ms <= $${pDur}::int`,
+        );
+      } else if (
+        sort === "time" &&
+        filter.sources.size === 1 &&
+        qOpts.cursor.id.startsWith("llm:")
+      ) {
+        const curReqId = qOpts.cursor.id.slice(4);
+        const pAt = params.push(qOpts.cursor.atMs);
+        const pSeq = params.push(qOpts.cursor.seq);
+        const pId = params.push(curReqId);
+        if (qOpts.order === "asc") {
+          where.push(
+            `(started_at_ms > $${pAt}::bigint OR (started_at_ms = $${pAt}::bigint AND (retry_attempt > $${pSeq}::int OR (retry_attempt = $${pSeq}::int AND request_id > $${pId}))))`,
+          );
+        } else {
+          where.push(
+            `(started_at_ms < $${pAt}::bigint OR (started_at_ms = $${pAt}::bigint AND (retry_attempt < $${pSeq}::int OR (retry_attempt = $${pSeq}::int AND request_id < $${pId}))))`,
+          );
+        }
+      } else {
+        const p = params.push(qOpts.cursor.atMs);
+        where.push(
+          qOpts.order === "asc"
+            ? `started_at_ms >= $${p}::bigint`
+            : `started_at_ms <= $${p}::bigint`,
+        );
+      }
     }
     for (const t of filter.terms) {
       const p = params.push(`%${escapeLike(t)}%`);
@@ -1176,21 +1370,33 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const orderSql =
-      qOpts.order === "asc"
-        ? "started_at_ms ASC, request_id ASC"
-        : "started_at_ms DESC, request_id DESC";
+      sort === "duration"
+        ? qOpts.order === "asc"
+          ? "duration_ms ASC NULLS LAST, started_at_ms ASC, request_id ASC"
+          : "duration_ms DESC NULLS LAST, started_at_ms DESC, request_id DESC"
+        : qOpts.order === "asc"
+          ? "started_at_ms ASC, request_id ASC"
+          : "started_at_ms DESC, request_id DESC";
     const fetchCap = Math.min(50_000, Math.max(qOpts.limit * 4, 250));
     const pLim = params.push(fetchCap);
+    const selectCols =
+      qOpts.includeContentPreview === true && qOpts.allowPreview === true
+        ? `${LLM_SUMMARY_COLUMNS}, request_body, response_body`
+        : LLM_SUMMARY_COLUMNS;
 
     const rows = await qSql<LlmRow>(
       sql,
-      `SELECT ${LLM_SUMMARY_COLUMNS} FROM thermite_llm_requests ${whereSql} ORDER BY ${orderSql} LIMIT $${pLim}`,
+      `SELECT ${selectCols} FROM thermite_llm_requests ${whereSql} ORDER BY ${orderSql} LIMIT $${pLim}`,
       params,
     );
 
+    const previewOpts =
+      qOpts.includeContentPreview === true
+        ? { includeContentPreview: true, allowPreview: qOpts.allowPreview === true }
+        : undefined;
     const out: LogEntry[] = [];
     for (const r of rows) {
-      const entry = llmRowToLogEntry(r);
+      const entry = llmRowToLogEntry(r, previewOpts);
       const statusStr = r.http_status !== null ? String(r.http_status) : "error";
       const llmSearchText = `${entry.message} ${r.request_id} ${r.session_id}`;
       if (!matchesText(llmSearchText, filter.lowerTerms, filter.excludedTerms)) continue;
@@ -1202,7 +1408,7 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       ) {
         continue;
       }
-      if (qOpts.cursor && compareOrder(qOpts.cursor, entry, qOpts.order) >= 0) continue;
+      if (qOpts.cursor && compareEntries(qOpts.cursor, entry, sort, qOpts.order) >= 0) continue;
       out.push(entry);
     }
     return out;
@@ -1374,9 +1580,15 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
   ): Promise<LogsQueryOutput> {
     const settings = getSettings();
     const order = input.order ?? "desc";
+    const sort: LogSort = input.sort ?? "time";
+    const includeContentPreview = input.includeContentPreview === true;
+    const allowPreview =
+      includeContentPreview &&
+      settings.captureLlmPayloads !== "metadata_only" &&
+      scopeCtx.viaWebPairing !== true;
     const limit = Math.max(1, Math.min(500, Math.floor(input.limit ?? 100)));
     const buckets = Math.max(6, Math.min(60, Math.floor(input.buckets ?? 24)));
-    const cursor = decodeLogCursor(input.cursor);
+    const cursor = decodeLogCursor(input.cursor, sort);
     const filter = normalizeFilter(input, scopeCtx);
 
     if (filter.impossible) {
@@ -1398,11 +1610,23 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
         ? Math.max((limit + 1) * 4, 500)
         : Math.max(limit + 1, 200);
 
+    // Non-duration sources (chunks, events, audit) sort after LLM rows (`NULLS LAST`) when
+    // `sort === "duration"`; apply their time cursor only once pagination enters the null-duration tail.
+    const nonDurationCursor =
+      sort === "duration" && cursor && cursor.durationMs !== null ? null : cursor;
+
     const [chunkRows, llmEntries, eventEntries, auditEntries] = await Promise.all([
-      fetchChunkRows(filter, scopeCtx, { order, chunkLimit, cursor }),
-      fetchLlmEntries(filter, scopeCtx, { order, limit: limit + 1, cursor }),
-      fetchEventEntries(filter, scopeCtx, { order, limit: limit + 1, cursor }),
-      fetchAuditEntries(filter, scopeCtx, { order, limit: limit + 1, cursor }),
+      fetchChunkRows(filter, scopeCtx, { order, chunkLimit, cursor: nonDurationCursor }),
+      fetchLlmEntries(filter, scopeCtx, {
+        order,
+        sort,
+        limit: limit + 1,
+        cursor,
+        includeContentPreview,
+        allowPreview,
+      }),
+      fetchEventEntries(filter, scopeCtx, { order, limit: limit + 1, cursor: nonDurationCursor }),
+      fetchAuditEntries(filter, scopeCtx, { order, limit: limit + 1, cursor: nonDurationCursor }),
     ]);
 
     const truncatedMap = new Map<
@@ -1432,19 +1656,28 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
         if (filter.fromMs !== undefined && entry.atMs < filter.fromMs) continue;
         if (filter.toMs !== undefined && entry.atMs > filter.toMs) continue;
         if (!matchesText(entry.message, filter.lowerTerms, filter.excludedTerms)) continue;
-        if (cursor && compareOrder(cursor, entry, order) >= 0) continue;
+        if (nonDurationCursor && compareOrder(nonDurationCursor, entry, order) >= 0) continue;
         chunkEntries.push(entry);
       }
     }
 
     const combined = [...chunkEntries, ...llmEntries, ...eventEntries, ...auditEntries];
-    combined.sort((a, b) => compareOrder(a, b, order));
+    combined.sort((a, b) => compareEntries(a, b, sort, order));
 
     const hasMore = combined.length > limit;
     const page = hasMore ? combined.slice(0, limit) : combined;
     const last = page[page.length - 1];
     const nextCursor =
-      hasMore && last ? encodeCursor({ atMs: last.atMs, seq: last.seq, id: last.id }) : null;
+      hasMore && last
+        ? encodeCursor({
+            ...(sort === "duration"
+              ? { sort: "duration", durationMs: last.durationMs ?? null }
+              : {}),
+            atMs: last.atMs,
+            seq: last.seq,
+            id: last.id,
+          })
+        : null;
 
     const histogram = input.includeHistogram
       ? buildHistogramFromPoints(

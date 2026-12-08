@@ -1,10 +1,23 @@
 import type { Capability, PolicyGrant, PolicyProfileName, PrincipalKind } from "./types.ts";
 
-const VIEWER: readonly Capability[] = ["runs:read", "compute:read", "settings:read", "kb:read"];
+const VIEWER: readonly Capability[] = [
+  "runs:read",
+  "compute:read",
+  "settings:read",
+  "kb:read",
+  "dashboards:read",
+];
 
 export const POLICY_PROFILES: Readonly<Record<PolicyProfileName, readonly Capability[]>> = {
   viewer: VIEWER,
-  operator: [...VIEWER, "runs:write", "attempts:rejudge", "compute:manage", "kb:write"],
+  operator: [
+    ...VIEWER,
+    "runs:write",
+    "attempts:rejudge",
+    "compute:manage",
+    "kb:write",
+    "dashboards:write",
+  ],
   autonomous_delegate: [
     "runs:*",
     "attempts:*",

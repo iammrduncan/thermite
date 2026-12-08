@@ -219,12 +219,16 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
     }
     const grp = g.rest.length === 1 ? g.rest[0] : undefined;
     const gCmds = grp ? groups.get(grp) : undefined;
+    const extraErg = grp
+      ? E.ERGONOMIC_COMMANDS.filter((c) => c.path.length === 2 && c.path[0] === grp)
+      : [];
     const mTok =
       grp === "machine" ? E.ERGONOMIC_COMMANDS.find((c) => c.path[0] === grp) : undefined;
-    if ((gCmds && grp) || mTok) {
-      const subs = (gCmds ?? [])
-        .map((c) => `  ${c.subcommand.padEnd(22)} ${c.def.summary}`)
-        .join("\n");
+    if ((gCmds && grp) || extraErg.length > 0 || mTok) {
+      const subs = [
+        ...(gCmds ?? []).map((c) => `  ${c.subcommand.padEnd(22)} ${c.def.summary}`),
+        ...extraErg.map((c) => `  ${(c.path[1] ?? "").padEnd(22)} ${c.summary}`),
+      ].join("\n");
       const h = `Usage: thermite ${grp} <subcommand>\n\nSubcommands:\n${subs}\n`;
       const text = mTok ? E.renderErgonomicHelp(mTok) : h;
       if (g.help) return ok(text);

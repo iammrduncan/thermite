@@ -37,6 +37,8 @@ const RESOURCE_ORDER = [
   "samples",
   "templates",
   "system",
+  "explorer",
+  "analytics",
 ];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */
@@ -124,6 +126,14 @@ const ERGONOMIC_CLI_COMMANDS = [
     layer: "CLI (`packages/cli`)",
     summary:
       "Fetch an incremental Git bundle of champion commits from Control's `git-sync` mirror.",
+  },
+  {
+    command: "explorer export",
+    usage:
+      "thermite explorer export [--format jsonl|csv] [--query <q>] [--run <runId>] [--since <ms|iso>] [--until <ms|iso>] [--include-payloads] [--out <file>] [--json]",
+    layer: "CLI (`packages/cli`)",
+    summary:
+      "Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (up to 50,000 rows / 100 MiB) to stdout or `--out`.",
   },
   {
     command: "machine token",

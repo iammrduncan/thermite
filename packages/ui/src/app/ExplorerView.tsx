@@ -2,8 +2,8 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
-  ArrowRightIcon,
   BarChart3Icon,
+  BookmarkPlusIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -13,6 +13,7 @@ import {
   PanelRightIcon,
   RefreshCwIcon,
   SearchIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import {
@@ -36,8 +37,8 @@ export interface ExplorerViewProps {
 }
 
 export type SourceTabId = "all" | Api.LogSource;
-export type TimeRangeId = "15m" | "1h" | "6h" | "24h" | "7d" | "14d" | "all" | "custom";
-export type SortOrder = "desc" | "asc";
+export type TimeRangeId = "15m" | "1h" | "6h" | "24h" | "7d" | "14d" | "30d" | "all" | "custom";
+export type SortOrder = "desc" | "asc" | "duration";
 export type Density = "compact" | "detailed";
 export type InspectorTabId = "prompt_response" | "context" | "fields" | "json";
 
@@ -54,6 +55,7 @@ export interface HydratedExplorerState {
   readonly timeRange: TimeRangeId;
   readonly customRangeMs: Readonly<{ fromMs?: number; toMs?: number }> | null;
   readonly selectedRequestId: string | null;
+  readonly selectedViewId: string | null;
 }
 
 export interface LlmDetailCacheEntry {
@@ -70,7 +72,6 @@ export interface LogContextCacheEntry {
 
 const VALID_SOURCES = new Set<string>(Api.LOG_SOURCES);
 const VALID_STREAMS = new Set<string>(Api.LOG_STREAMS);
-const VALID_LEVELS = new Set<string>(Api.LOG_LEVELS);
 
 export const SOURCE_TABS: readonly { id: SourceTabId; label: string }[] = [
   { id: "all", label: "All" },
@@ -107,6 +108,7 @@ const TIME_RANGE_OPTIONS: readonly { value: Exclude<TimeRangeId, "custom">; labe
   { value: "24h", label: "Last 24h" },
   { value: "7d", label: "Last 7d" },
   { value: "14d", label: "Last 14d" },
+  { value: "30d", label: "Last 30d" },
   { value: "all", label: "All time" },
 ];
 
@@ -117,6 +119,7 @@ const TIME_RANGE_MS: Record<Exclude<TimeRangeId, "all" | "custom">, number> = {
   "24h": 24 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
   "14d": 14 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
 };
 
 const DENSITY_OPTIONS: readonly { value: Density; label: string }[] = [
@@ -214,8 +217,11 @@ export function hydrateExplorerQuery(
   if (query?.stream && VALID_STREAMS.has(query.stream)) {
     pushChip("stream", query.stream);
   }
-  if (query?.level && VALID_LEVELS.has(query.level)) {
-    pushChip("level", query.level);
+  if (query?.level) {
+    const parsedLevels = Api.parseLevelFilterValues(query.level);
+    if (parsedLevels.length > 0) {
+      pushChip("level", parsedLevels.join(","));
+    }
   }
   pushChip("model", query?.model);
   pushChip("provider", query?.provider);
@@ -241,6 +247,7 @@ export function hydrateExplorerQuery(
         }
       : null,
     selectedRequestId,
+    selectedViewId: query?.view?.trim() || null,
   };
 }
 
@@ -305,19 +312,39 @@ export function buildLogsQueryParams(opts: {
   const applyChip = (rawKey: string, value: string, isExclude: boolean) => {
     const norm = Api.normalizeLogFilterKey(rawKey);
     if (isExclude) {
-      const spec = `${canonicalChipKey(rawKey)}:${value}`;
-      if (exclude.length < 20 && !exclude.includes(spec)) exclude.push(spec);
+      const ck = canonicalChipKey(rawKey);
+      const parts =
+        norm === "level"
+          ? Api.parseLevelFilterValues(value)
+          : norm === "source" || norm === "stream"
+            ? value
+                .split(",")
+                .map((p) => p.trim())
+                .filter(Boolean)
+            : [value];
+      for (const part of parts) {
+        const spec = `${ck}:${part}`;
+        if (exclude.length < 20 && !exclude.includes(spec)) exclude.push(spec);
+      }
       return;
     }
     switch (norm) {
       case "source":
-        if (VALID_SOURCES.has(value)) sources.add(value as Api.LogSource);
+        for (const part of value.split(",")) {
+          const t = part.trim();
+          if (VALID_SOURCES.has(t)) sources.add(t as Api.LogSource);
+        }
         break;
       case "stream":
-        if (VALID_STREAMS.has(value)) streams.add(value as Api.LogStream);
+        for (const part of value.split(",")) {
+          const t = part.trim();
+          if (VALID_STREAMS.has(t)) streams.add(t as Api.LogStream);
+        }
         break;
       case "level":
-        if (VALID_LEVELS.has(value)) levels.add(value as Api.LogLevel);
+        for (const lv of Api.parseLevelFilterValues(value)) {
+          levels.add(lv);
+        }
         break;
       case "runId":
         runId = value;
@@ -868,7 +895,7 @@ export function LlmPromptResponsePanel({
   };
 
   return (
-    <div data-testid="llm-prompt-response-panel" className="flex flex-col gap-3">
+    <div data-testid="llm-prompt-response-panel" className="flex flex-col gap-4">
       <M.Callout
         tone={isTruncated ? "needs" : "neutral"}
         data-testid="llm-scrub-notice"
@@ -877,20 +904,23 @@ export function LlmPromptResponsePanel({
         <span className="text-xs">{scrubNotice}</span>
       </M.Callout>
 
-      <div className="rounded-md border bg-card p-3 text-xs">
+      <div className="border-b pb-3.5 text-xs">
         <M.Facts
           facts={[
             {
               label: "Model",
               value: (
-                <span className="font-mono font-semibold text-foreground">{detail.modelId}</span>
+                <span className="font-mono font-semibold break-words text-foreground">
+                  {detail.modelId}
+                </span>
               ),
             },
             {
               label: "Provider",
               value: (
-                <span className="font-mono text-foreground">
-                  {detail.providerId} <span className="text-quiet">({detail.apiShape})</span>
+                <span className="inline-flex flex-wrap items-baseline gap-x-1 font-mono break-words text-foreground">
+                  <span>{detail.providerId}</span>
+                  <span className="text-quiet [overflow-wrap:anywhere]">({detail.apiShape})</span>
                 </span>
               ),
             },
@@ -926,7 +956,9 @@ export function LlmPromptResponsePanel({
             {
               label: "Run",
               value: (
-                <span className="font-mono break-all">{detail.runId || entry.runId || "—"}</span>
+                <span className="font-mono [overflow-wrap:anywhere]">
+                  {detail.runId || entry.runId || "—"}
+                </span>
               ),
             },
             {
@@ -949,97 +981,95 @@ export function LlmPromptResponsePanel({
         />
       </div>
 
-      {/* System & Messages */}
-      <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-foreground">
+      {/* System & Messages — single flat hairline container (no box inside a box) */}
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
           <span>System &amp; Messages</span>
           <span className="font-mono font-normal text-quiet tabular-nums">
             {formatCompactBytes(detail.requestBytes)}
             {detail.requestTruncated ? " · truncated" : ""}
           </span>
         </div>
-        <div className="flex flex-col gap-2 p-3">
-          {detail.payloadMode === "metadata_only" ? (
-            <p className="text-xs text-quiet">
-              Request payload omitted (<code>captureLlmPayloads: metadata_only</code>).
-            </p>
-          ) : !systemText && messages.length === 0 ? (
-            <p className="text-xs text-quiet">No request messages recorded.</p>
-          ) : (
-            <>
-              {systemText && (
-                <div className="overflow-hidden rounded-sm border bg-sidebar">
-                  <div className="border-b px-2.5 py-1 font-mono text-[10.5px] font-semibold uppercase text-quiet">
-                    system
-                  </div>
-                  <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[11px] leading-relaxed text-soft">
-                    {systemText}
-                  </pre>
+        {detail.payloadMode === "metadata_only" ? (
+          <p className="text-xs text-quiet">
+            Request payload omitted (<code>captureLlmPayloads: metadata_only</code>).
+          </p>
+        ) : !systemText && messages.length === 0 ? (
+          <p className="text-xs text-quiet">No request messages recorded.</p>
+        ) : (
+          <div className="divide-y overflow-hidden rounded-md border bg-background">
+            {systemText && (
+              <div className="bg-sidebar/40 px-3 py-2">
+                <div className="mb-1 font-mono text-[10px] font-semibold uppercase tracking-wide text-quiet">
+                  system
                 </div>
-              )}
-              {messages.map((msg, idx) => (
-                <div
-                  // biome-ignore lint/suspicious/noArrayIndexKey: ordered prompt message list
-                  key={`${msg.role}-${idx}`}
-                  className="overflow-hidden rounded-sm border bg-background"
-                >
-                  <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-2.5 py-1 font-mono text-[10.5px]">
-                    <span className="font-semibold uppercase text-foreground">{msg.role}</span>
-                    {msg.meta && <span className="truncate text-quiet">{msg.meta}</span>}
-                  </div>
-                  <pre className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
-                    {msg.text}
-                  </pre>
+                <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-soft">
+                  {systemText}
+                </pre>
+              </div>
+            )}
+            {messages.map((msg, idx) => (
+              <div
+                // biome-ignore lint/suspicious/noArrayIndexKey: ordered prompt message list
+                key={`${msg.role}-${idx}`}
+                className="px-3 py-2"
+              >
+                <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[10px]">
+                  <span className="font-semibold uppercase tracking-wide text-quiet">
+                    {msg.role}
+                  </span>
+                  {msg.meta && <span className="truncate text-quiet">{msg.meta}</span>}
                 </div>
-              ))}
-            </>
-          )}
-        </div>
-      </div>
+                <pre className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground">
+                  {msg.text}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Tool Calls */}
-      <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-foreground">
+      <section className="flex flex-col gap-2 border-t pt-3.5">
+        <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
           <span>Tool Calls ({toolCalls.length})</span>
           <span className="font-mono font-normal text-quiet">{detail.stopReason || "—"}</span>
         </div>
-        <div className="flex flex-col gap-2 p-3">
-          {toolCalls.length === 0 ? (
-            <span className="font-mono text-[11px] text-quiet">
-              None ({detail.stopReason || "end_turn"})
-            </span>
-          ) : (
-            toolCalls.map((tc, idx) => (
+        {toolCalls.length === 0 ? (
+          <span className="font-mono text-[11px] text-quiet">
+            None ({detail.stopReason || "end_turn"})
+          </span>
+        ) : (
+          <div className="divide-y overflow-hidden rounded-md border bg-background font-mono text-[11px]">
+            {toolCalls.map((tc, idx) => (
               <div
                 // biome-ignore lint/suspicious/noArrayIndexKey: ordered tool call emissions
                 key={`${tc.name}-${idx}`}
-                className="rounded-sm border bg-sidebar px-2.5 py-2 font-mono text-[11px]"
+                className="px-3 py-2"
               >
                 <div className="mb-1 font-semibold text-brand-accent">{tc.name}</div>
                 <pre className="m-0 max-h-40 overflow-auto whitespace-pre-wrap break-words text-soft">
                   {tc.args || "{}"}
                 </pre>
               </div>
-            ))
-          )}
-        </div>
-      </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Optional Reasoning */}
       {reasoning && (
-        <div className="overflow-hidden rounded-md border bg-card">
-          <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-foreground">
-            Reasoning
-          </div>
-          <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-soft">
+        <section className="flex flex-col gap-2 border-t pt-3.5">
+          <div className="text-[11.5px] font-semibold text-foreground">Reasoning</div>
+          <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-sidebar/40 px-3 py-2 font-mono text-[11px] leading-relaxed text-soft">
             {reasoning}
           </pre>
-        </div>
+        </section>
       )}
 
       {/* Assistant Response / Provider Error */}
-      <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-foreground">
+      <section className="flex flex-col gap-2 border-t pt-3.5">
+        <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
           <span>{isErrorResponse ? "Provider Error Body" : "Assistant Response"}</span>
           <div className="flex items-center gap-2">
             <span className="font-mono font-normal text-quiet tabular-nums">
@@ -1062,13 +1092,13 @@ export function LlmPromptResponsePanel({
           </div>
         </div>
         <pre
-          className={`m-0 max-h-64 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed ${
+          className={`m-0 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-sidebar/40 px-3 py-2 font-mono text-[11px] leading-relaxed ${
             isErrorResponse ? "text-wrong" : "text-foreground"
           }`}
         >
           {responseDisplay}
         </pre>
-      </div>
+      </section>
     </div>
   );
 }
@@ -1146,8 +1176,8 @@ export function LogContextPanel({
         </M.Callout>
       )}
 
-      <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px]">
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2 text-[11.5px]">
           <span className="min-w-0 truncate font-mono font-semibold text-foreground">
             Context (±20) · {entry.jobId || ctx?.streamId || entry.source}
           </span>
@@ -1183,11 +1213,9 @@ export function LogContextPanel({
         </div>
 
         {lines.length === 0 ? (
-          <div className="p-3 text-xs text-quiet">
-            No surrounding lines available for this entry.
-          </div>
+          <div className="text-xs text-quiet">No surrounding lines available for this entry.</div>
         ) : (
-          <div className="max-h-[420px] divide-y overflow-auto bg-background font-mono text-[11px]">
+          <div className="max-h-[420px] divide-y overflow-auto rounded-md border bg-background font-mono text-[11px]">
             {lines.map((line) => {
               const isErr = line.stream === "stderr" || line.level === "error";
               const isWarn = !isErr && line.level === "warn";
@@ -1656,6 +1684,9 @@ export function ExplorerStreamTable({
                   data-testid={`log-row-${entry.id}`}
                   aria-selected={isSelected}
                   tabIndex={0}
+                  onMouseDown={(e) => {
+                    if (e.button === 0) e.preventDefault();
+                  }}
                   onClick={() => onSelect(entry)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -1779,80 +1810,505 @@ export function ExplorerStreamTable({
   );
 }
 
-function ExportLogsDialog({
+export interface ExplorerSavedViewItem {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly querySpec: Api.ExplorerViewQuerySpec;
+  readonly builtin: boolean;
+  readonly persisted: boolean;
+}
+
+const DEFAULT_EXPLORER_VIEW: ExplorerSavedViewItem = {
+  id: "default",
+  name: "All activity (default)",
+  description: "All logs, LLM requests, traces, prepare logs, events, and system entries.",
+  querySpec: {},
+  builtin: true,
+  persisted: false,
+};
+
+export const BUILTIN_EXPLORER_VIEWS: readonly ExplorerSavedViewItem[] = [
+  DEFAULT_EXPLORER_VIEW,
+  {
+    id: "builtin-errors-warnings",
+    name: "Errors & warnings",
+    description: "Error and warning entries across all sources.",
+    querySpec: { q: "level:error,warn" },
+    builtin: true,
+    persisted: false,
+  },
+  {
+    id: "builtin-llm-requests",
+    name: "LLM requests & spend",
+    description: "All LLM request/response records with token and latency telemetry.",
+    querySpec: { sources: ["llm_request"] },
+    builtin: true,
+    persisted: false,
+  },
+];
+
+export function mergeExplorerViews(
+  persisted: readonly Api.ExplorerView[],
+): readonly ExplorerSavedViewItem[] {
+  const persistedIds = new Set(persisted.map((v) => v.id));
+  const persistedNames = new Set(persisted.map((v) => v.name.trim().toLowerCase()));
+  const out: ExplorerSavedViewItem[] = [DEFAULT_EXPLORER_VIEW];
+  for (const preset of BUILTIN_EXPLORER_VIEWS.slice(1)) {
+    if (persistedIds.has(preset.id) || persistedNames.has(preset.name.trim().toLowerCase())) {
+      continue;
+    }
+    out.push(preset);
+  }
+  for (const view of persisted) {
+    out.push({
+      id: view.id,
+      name: view.name,
+      description: view.description,
+      querySpec: view.querySpec,
+      builtin: Boolean(view.builtin),
+      persisted: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Converts current Explorer filter state into a canonical, deduplicated `ExplorerViewQuerySpec`.
+ * Structured chips (e.g. `level:error,warn`, `source:llm_request`) are normalized into typed fields
+ * so saving a view never duplicates `level:` or other filter keys.
+ */
+export function explorerStateToViewQuerySpec(opts: {
+  sourceTab: SourceTabId;
+  chips: readonly FilterChip[];
+  queryText: string;
+  timeRange: TimeRangeId;
+  sortOrder: SortOrder;
+}): Api.ExplorerViewQuerySpec {
+  const normalized = buildLogsQueryParams({
+    sourceTab: opts.sourceTab,
+    chips: opts.chips,
+    queryText: opts.queryText,
+    timeRange: "all",
+  });
+  const spec: Api.ExplorerViewQuerySpec = {
+    ...(normalized.sources?.length ? { sources: normalized.sources } : {}),
+    ...(normalized.streams?.length ? { streams: normalized.streams } : {}),
+    ...(normalized.levels?.length ? { levels: normalized.levels } : {}),
+    ...(normalized.runId ? { runId: normalized.runId } : {}),
+    ...(normalized.campaignId ? { campaignId: normalized.campaignId } : {}),
+    ...(normalized.attemptId ? { attemptId: normalized.attemptId } : {}),
+    ...(normalized.jobId ? { jobId: normalized.jobId } : {}),
+    ...(normalized.stepId ? { stepId: normalized.stepId } : {}),
+    ...(normalized.machineId ? { machineId: normalized.machineId } : {}),
+    ...(normalized.laneId ? { laneId: normalized.laneId } : {}),
+    ...(normalized.modelId ? { modelId: normalized.modelId } : {}),
+    ...(normalized.providerId ? { providerId: normalized.providerId } : {}),
+    ...(normalized.outcome ? { outcome: normalized.outcome } : {}),
+    ...(normalized.exclude?.length ? { exclude: normalized.exclude } : {}),
+    ...(normalized.q ? { q: normalized.q } : {}),
+    ...(opts.timeRange !== "all" && opts.timeRange !== "custom" ? { window: opts.timeRange } : {}),
+    ...(opts.sortOrder === "duration"
+      ? { sort: "duration", order: "desc" }
+      : { sort: "time", order: opts.sortOrder }),
+  };
+  return spec;
+}
+
+export interface AppliedExplorerViewState {
+  readonly sourceTab: SourceTabId;
+  readonly chips: FilterChip[];
+  readonly queryText: string;
+  readonly timeRange: TimeRangeId | null;
+  readonly sortOrder: SortOrder | null;
+}
+
+/**
+ * Projects a saved view's `ExplorerViewQuerySpec` into clean Explorer state, resetting prior
+ * source tabs/chips and keeping comma-separated `level:error,warn` without duplicate chips.
+ */
+export function explorerViewToState(spec: Api.ExplorerViewQuerySpec): AppliedExplorerViewState {
+  const sources = new Set<Api.LogSource>(spec.sources ?? []);
+  const streams = new Set<Api.LogStream>(spec.streams ?? []);
+  const levels = new Set<Api.LogLevel>(spec.levels ?? []);
+  const scalar: Record<string, string | undefined> = {
+    run: spec.runId,
+    campaign: spec.campaignId,
+    attempt: spec.attemptId,
+    job: spec.jobId,
+    step: spec.stepId,
+    machine: spec.machineId,
+    lane: spec.laneId,
+    model: spec.modelId,
+    provider: spec.providerId,
+    outcome: spec.outcome,
+  };
+  const excludes: FilterChip[] = [];
+  const pushExclude = (key: string, value: string) => {
+    const ck = canonicalChipKey(key);
+    const v = value.trim();
+    if (!ck || !v) return;
+    if (!excludes.some((c) => c.key === ck && c.value.toLowerCase() === v.toLowerCase())) {
+      excludes.push({ key: ck, value: v, exclude: true });
+    }
+  };
+  for (const rawEx of spec.exclude ?? []) {
+    const parsedEx = Api.parseExcludeSpec(rawEx);
+    if (parsedEx) pushExclude(parsedEx.key, parsedEx.value);
+  }
+
+  let freeText = "";
+  if (spec.q?.trim()) {
+    const parsedQ = Api.parseLogQuery(spec.q.trim());
+    for (const chip of parsedQ.include) {
+      if (chip.key === "source") {
+        for (const p of chip.value.split(",")) {
+          const t = p.trim();
+          if (VALID_SOURCES.has(t)) sources.add(t as Api.LogSource);
+        }
+      } else if (chip.key === "stream") {
+        for (const p of chip.value.split(",")) {
+          const t = p.trim();
+          if (VALID_STREAMS.has(t)) streams.add(t as Api.LogStream);
+        }
+      } else if (chip.key === "level") {
+        for (const lv of Api.parseLevelFilterValues(chip.value)) levels.add(lv);
+      } else {
+        const ck = canonicalChipKey(chip.key);
+        if (ck in scalar) scalar[ck] = chip.value;
+      }
+    }
+    for (const chip of parsedQ.exclude) {
+      pushExclude(chip.key, chip.value);
+    }
+    freeText = [parsedQ.freeText, ...parsedQ.excludedTerms.map((t) => `-${t}`)]
+      .filter(Boolean)
+      .join(" ");
+  }
+
+  let sourceTab: SourceTabId = "all";
+  const chips: FilterChip[] = [];
+  const srcList = [...sources];
+  if (srcList.length === 1 && srcList[0]) {
+    sourceTab = srcList[0];
+  } else if (srcList.length > 1) {
+    chips.push({ key: "source", value: srcList.join(","), exclude: false });
+  }
+  const streamList = [...streams];
+  if (streamList.length > 0) {
+    chips.push({ key: "stream", value: streamList.join(","), exclude: false });
+  }
+  const levelList = [...levels];
+  if (levelList.length > 0) {
+    chips.push({ key: "level", value: levelList.join(","), exclude: false });
+  }
+  for (const [k, v] of Object.entries(scalar)) {
+    if (v?.trim()) chips.push({ key: k, value: v.trim(), exclude: false });
+  }
+  chips.push(...excludes);
+
+  const timeRange: TimeRangeId | null = spec.window ? spec.window : null;
+  const sortOrder: SortOrder | null =
+    spec.sort === "duration" ? "duration" : spec.order ? spec.order : null;
+
+  return {
+    sourceTab,
+    chips,
+    queryText: freeText,
+    timeRange,
+    sortOrder,
+  };
+}
+
+export function resolveExportGitRunId(
+  filter: Api.LogsFilter,
+  selectedRunId: string | undefined,
+  entries: readonly Api.LogEntry[],
+): string | null {
+  if (filter.runId?.trim()) return filter.runId.trim();
+  if (selectedRunId?.trim()) return selectedRunId.trim();
+  for (const e of entries) {
+    if (e.runId?.trim()) return e.runId.trim();
+  }
+  return null;
+}
+
+export function buildExportRequestPayload(opts: {
+  format: Api.ExportFormat;
+  filter: Api.LogsFilter;
+  order: "desc" | "asc";
+  includePayloads: boolean;
+}): Api.ExportExplorerLogsInput {
+  const { filter } = opts;
+  return {
+    format: opts.format,
+    ...(filter.sources?.length ? { sources: [...filter.sources] } : {}),
+    ...(filter.streams?.length ? { streams: [...filter.streams] } : {}),
+    ...(filter.levels?.length ? { levels: [...filter.levels] } : {}),
+    ...(filter.runId ? { runId: filter.runId } : {}),
+    ...(filter.campaignId ? { campaignId: filter.campaignId } : {}),
+    ...(filter.attemptId ? { attemptId: filter.attemptId } : {}),
+    ...(filter.jobId ? { jobId: filter.jobId } : {}),
+    ...(filter.stepId ? { stepId: filter.stepId } : {}),
+    ...(filter.machineId ? { machineId: filter.machineId } : {}),
+    ...(filter.laneId ? { laneId: filter.laneId } : {}),
+    ...(filter.modelId ? { modelId: filter.modelId } : {}),
+    ...(filter.providerId ? { providerId: filter.providerId } : {}),
+    ...(filter.outcome ? { outcome: filter.outcome } : {}),
+    ...(filter.exclude?.length ? { exclude: [...filter.exclude] } : {}),
+    ...(filter.q ? { q: filter.q } : {}),
+    ...(filter.fromMs !== undefined ? { fromMs: filter.fromMs } : {}),
+    ...(filter.toMs !== undefined ? { toMs: filter.toMs } : {}),
+    order: opts.order,
+    includePayloads: opts.includePayloads,
+  };
+}
+
+function resolveBrowserControlOrigin(explicitBaseUrl?: string): string {
+  const candidate =
+    explicitBaseUrl?.trim() ||
+    (typeof window !== "undefined" &&
+    window.location.origin &&
+    window.location.origin !== "null" &&
+    /^https?:\/\//i.test(window.location.origin)
+      ? window.location.origin
+      : "http://127.0.0.1:8800");
+  return candidate;
+}
+
+export function ExportLogsDialog({
   open,
   onOpenChange,
   entries,
+  queryFilter,
+  sortOrder = "desc",
+  totalMatched,
+  selectedRunId,
+  baseUrl,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   entries: readonly Api.LogEntry[];
+  queryFilter: Api.LogsFilter;
+  sortOrder?: SortOrder;
+  totalMatched?: number;
+  selectedRunId?: string;
+  baseUrl?: string;
 }) {
-  const [format, setFormat] = useState<"ndjson" | "json">("ndjson");
+  const payloadsSwitchId = useId();
+  const [format, setFormat] = useState<Api.ExportFormat>("jsonl");
+  const [includePayloads, setIncludePayloads] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [exportError, setExportError] = useState("");
 
-  const payload = useMemo(() => {
-    if (format === "json") return JSON.stringify(entries, null, 2);
-    return entries.map((e) => JSON.stringify(e)).join("\n");
-  }, [entries, format]);
+  const samplePayload = useMemo(() => {
+    const sample = entries.slice(0, 25);
+    if (format === "csv") {
+      const cols = includePayloads
+        ? [
+            "id",
+            "atMs",
+            "source",
+            "stream",
+            "level",
+            "runId",
+            "attemptId",
+            "requestId",
+            "message",
+            "gitClonePath",
+          ]
+        : [
+            "id",
+            "atMs",
+            "source",
+            "stream",
+            "level",
+            "runId",
+            "attemptId",
+            "message",
+            "gitClonePath",
+          ];
+      const header = Api.formatCsvRow(cols);
+      const rows = sample.map((e) => {
+        const clonePath = e.runId ? Api.buildPlane1GitClonePath(e.runId) : "";
+        return Api.formatCsvRow([
+          e.id,
+          e.atMs,
+          e.source,
+          e.stream,
+          e.level,
+          e.runId ?? "",
+          e.attemptId ?? "",
+          ...(includePayloads ? [e.requestId ?? ""] : []),
+          e.message ?? "",
+          clonePath,
+        ]);
+      });
+      return `${header}${rows.join("")}`.trimEnd();
+    }
+    return sample
+      .map((e) =>
+        JSON.stringify({
+          ...e,
+          ...(e.runId ? { gitClonePath: Api.buildPlane1GitClonePath(e.runId) } : {}),
+        }),
+      )
+      .join("\n");
+  }, [entries, format, includePayloads]);
 
   const handleCopy = () => {
-    void M.copyText(payload).then((ok) => {
+    void M.copyText(samplePayload).then((ok) => {
       if (!ok) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     });
   };
 
-  const handleDownload = () => {
-    const ext = format === "json" ? "json" : "ndjson";
-    const mime = format === "json" ? "application/json" : "application/x-ndjson";
-    const blob = new Blob([`${payload}\n`], { type: `${mime};charset=utf-8` });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `thermite-logs.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  const handleStreamDownload = async () => {
+    setExporting(true);
+    setExportError("");
+    setStatusMessage("");
+    try {
+      const reqBody = buildExportRequestPayload({
+        format,
+        filter: queryFilter,
+        order: sortOrder === "asc" ? "asc" : "desc",
+        includePayloads,
+      });
+      const res = await Api.exportExplorerLogs(reqBody);
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      const sizeLabel = formatCompactBytes(res.bytesWritten);
+      const fmtLabel = format.toUpperCase();
+      setStatusMessage(
+        res.truncated
+          ? `Downloaded ${fmtLabel} export (${sizeLabel}; reached the ${fmtNum(res.maxRows)}-row / ${formatCompactBytes(res.maxBytes)} export cap).`
+          : `Downloaded ${fmtLabel} export (${sizeLabel})${includePayloads ? " with scrubbed LLM payloads" : ""}.`,
+      );
+    } catch (err) {
+      setExportError(Api.errMsg(err));
+    } finally {
+      setExporting(false);
+    }
   };
+
+  const gitRunId = resolveExportGitRunId(queryFilter, selectedRunId, entries);
+  const plane1CloneCmd = useMemo(() => {
+    if (!gitRunId) return null;
+    try {
+      const url = Api.buildPlane1GitCloneUrl(resolveBrowserControlOrigin(baseUrl), gitRunId);
+      return `git clone ${url}`;
+    } catch {
+      return null;
+    }
+  }, [baseUrl, gitRunId]);
+  const plane1PullCmd = gitRunId ? `thermite pull ${gitRunId}` : null;
+  const matchedDisplayCount = totalMatched ?? entries.length;
 
   return (
     <M.ResponsiveDialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Export scrubbed logs"
-      description={`Export ${entries.length} loaded entries as NDJSON or JSON (pre-scrubbed by Control).`}
+      title="Export logs & events"
+      description="Streams matched entries in JSONL or CSV (up to 50,000 rows / 100 MiB, scoped to your current grant)."
     >
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <M.Segmented
             small
             label="Export format"
             chosen={format}
-            onChoose={(v) => setFormat(v as "ndjson" | "json")}
+            onChoose={(v) => {
+              setFormat(v as Api.ExportFormat);
+              setStatusMessage("");
+              setExportError("");
+            }}
             options={[
-              { value: "ndjson", label: "NDJSON" },
-              { value: "json", label: "JSON" },
+              { value: "jsonl", label: "JSONL" },
+              { value: "csv", label: "CSV" },
             ]}
           />
           <span className="font-mono text-xs text-quiet tabular-nums">
-            {entries.length} {entries.length === 1 ? "entry" : "entries"}
+            {fmtNum(matchedDisplayCount)} matched · cap 50,000 rows / 100 MiB
           </span>
         </div>
-        <pre className="m-0 max-h-60 overflow-auto rounded-md border bg-sidebar p-3 font-mono text-[11px] leading-relaxed text-soft">
-          {entries.length === 0 ? "(no entries loaded)" : payload.slice(0, 8000)}
-          {payload.length > 8000
-            ? "\n… (preview truncated; full export downloads all entries)"
-            : ""}
+
+        <div className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <label
+              htmlFor={payloadsSwitchId}
+              className="cursor-pointer font-medium text-foreground select-none"
+            >
+              Include LLM payloads
+            </label>
+            <div className="text-[11px] text-quiet">
+              Attach scrubbed prompt and response bodies when payload capture is enabled.
+            </div>
+          </div>
+          <P.Switch
+            id={payloadsSwitchId}
+            data-testid="export-include-llm-payloads"
+            size="sm"
+            checked={includePayloads}
+            onCheckedChange={(checked) => {
+              setIncludePayloads(checked);
+              setStatusMessage("");
+              setExportError("");
+            }}
+          />
+        </div>
+
+        <pre className="m-0 max-h-48 overflow-auto rounded-md border bg-sidebar p-3 font-mono text-[11px] leading-relaxed text-soft">
+          {entries.length === 0 ? "(no matching entries loaded)" : samplePayload.slice(0, 8000)}
+          {samplePayload.length > 8000 ? "\n… (preview truncated)" : ""}
         </pre>
+
+        {exportError ? (
+          <M.Callout tone="wrong" data-testid="export-error-notice" className="px-3 py-2">
+            <span className="text-xs">{exportError}</span>
+          </M.Callout>
+        ) : null}
+
+        {statusMessage ? (
+          <div
+            role="status"
+            data-testid="export-status-notice"
+            className="rounded-sm border border-good-edge bg-good-tint px-3 py-1.5 text-xs text-good"
+          >
+            {statusMessage}
+          </div>
+        ) : null}
+
+        <div className="rounded-md border bg-surface-header px-3 py-2">
+          <div className="text-[11px] font-semibold text-foreground">
+            Git frontier &amp; attempt diffs
+          </div>
+          {plane1CloneCmd && plane1PullCmd ? (
+            <div className="mt-1.5 flex flex-col gap-1.5">
+              <M.CopyId id={plane1CloneCmd} label="git clone command" />
+              <M.CopyId id={plane1PullCmd} label="thermite pull command" />
+            </div>
+          ) : (
+            <p className="mt-1 text-[11px] text-quiet">
+              Filter to a run to copy its Git clone and <code>thermite pull</code> commands.
+            </p>
+          )}
+        </div>
+
         <div className="flex justify-end gap-2">
           <P.Button
             variant="outline"
             size="sm"
             onClick={handleCopy}
-            disabled={entries.length === 0}
+            disabled={entries.length === 0 || exporting}
           >
             {copied ? (
               <>
@@ -1862,13 +2318,18 @@ function ExportLogsDialog({
             ) : (
               <>
                 <CopyIcon className="size-3.5" aria-hidden="true" />
-                Copy
+                Copy sample
               </>
             )}
           </P.Button>
-          <P.Button size="sm" onClick={handleDownload} disabled={entries.length === 0}>
+          <P.Button
+            size="sm"
+            data-testid="export-stream-btn"
+            onClick={() => void handleStreamDownload()}
+            disabled={exporting || (entries.length === 0 && matchedDisplayCount === 0)}
+          >
             <DownloadIcon className="size-3.5" aria-hidden="true" />
-            Download .{format}
+            {exporting ? "Streaming…" : `Stream .${format}`}
           </P.Button>
         </div>
       </div>
@@ -1906,6 +2367,28 @@ export function ExplorerView({
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("open");
   const [liveAdded, setLiveAdded] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
+
+  const [persistedViews, setPersistedViews] = useState<readonly Api.ExplorerView[]>([]);
+  const [savedViewId, setSavedViewId] = useState<string>(
+    initialHydrated.selectedViewId ?? "default",
+  );
+  const [saveViewOpen, setSaveViewOpen] = useState(false);
+  const [saveViewName, setSaveViewName] = useState("");
+  const [saveViewDesc, setSaveViewDesc] = useState("");
+  const [savingView, setSavingView] = useState(false);
+  const [saveViewError, setSaveViewError] = useState("");
+  const [pendingDeleteView, setPendingDeleteView] = useState<ExplorerSavedViewItem | null>(null);
+  const [deletingView, setDeletingView] = useState(false);
+  const [viewActionError, setViewActionError] = useState("");
+  const appliedUrlViewRef = useRef<string | null>(null);
+
+  const savedViews = useMemo(() => mergeExplorerViews(persistedViews), [persistedViews]);
+  const builtinViews = useMemo(() => savedViews.filter((v) => v.builtin), [savedViews]);
+  const customViews = useMemo(() => savedViews.filter((v) => !v.builtin), [savedViews]);
+  const activeSavedView = useMemo(
+    () => savedViews.find((v) => v.id === savedViewId) ?? savedViews[0] ?? null,
+    [savedViews, savedViewId],
+  );
 
   const [entries, setEntries] = useState<Api.LogEntry[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -1998,7 +2481,58 @@ export function ExplorerView({
       setInspectorTab("prompt_response");
       setInspectorOpen(true);
     }
+    if (next.selectedViewId) {
+      appliedUrlViewRef.current = null;
+      setSavedViewId(next.selectedViewId);
+    }
   }, [initialQuery, initialRunId]);
+
+  const applySavedView = useCallback((view: ExplorerSavedViewItem) => {
+    setSavedViewId(view.id);
+    setViewActionError("");
+    const next = explorerViewToState(view.querySpec);
+    setSourceTab(next.sourceTab);
+    setSelectedBucketRange(null);
+    setChips(next.chips);
+    setQueryText(next.queryText);
+    setDebouncedQuery(next.queryText);
+    if (next.timeRange) {
+      setTimeRange(next.timeRange);
+      setCustomRangeMs(null);
+    } else if (view.id === "default") {
+      setTimeRange("all");
+      setCustomRangeMs(null);
+    }
+    if (next.sortOrder) {
+      setSortOrder(next.sortOrder);
+    }
+  }, []);
+
+  // Load persisted Explorer saved views via typed CORE_ACTIONS client (`explorer.views_list`).
+  useEffect(() => {
+    let active = true;
+    void Api.listExplorerViews({}, client)
+      .then((res) => {
+        if (!active) return;
+        setPersistedViews(res.views);
+      })
+      .catch(() => {
+        // Built-in presets remain usable even if saved views could not be loaded.
+      });
+    return () => {
+      active = false;
+    };
+  }, [client]);
+
+  // Apply `#/explorer?view=<id>` deep-link once matching view is available.
+  useEffect(() => {
+    const targetId = initialQuery?.view?.trim();
+    if (!targetId || appliedUrlViewRef.current === targetId) return;
+    const hit = savedViews.find((v) => v.id === targetId);
+    if (!hit) return;
+    appliedUrlViewRef.current = targetId;
+    applySavedView(hit);
+  }, [applySavedView, initialQuery?.view, savedViews]);
 
   const goTo = useCallback(
     (hash: string) => {
@@ -2080,7 +2614,8 @@ export function ExplorerView({
           Api.queryLogs(
             {
               ...queryFilter,
-              order: sortOrder,
+              sort: sortOrder === "duration" ? "duration" : "time",
+              order: sortOrder === "asc" ? "asc" : "desc",
               limit: PAGE_LIMIT,
               includeHistogram: !needFacets,
               buckets: 24,
@@ -2131,7 +2666,8 @@ export function ExplorerView({
       const res = await Api.queryLogs(
         {
           ...queryFilter,
-          order: sortOrder,
+          sort: sortOrder === "duration" ? "duration" : "time",
+          order: sortOrder === "asc" ? "asc" : "desc",
           limit: PAGE_LIMIT,
           cursor: nextCursor,
           includeHistogram: false,
@@ -2345,6 +2881,8 @@ export function ExplorerView({
     setDebouncedQuery("");
     setSelectedBucketRange(null);
     setSourceTab("all");
+    setSavedViewId("default");
+    setViewActionError("");
     if (timeRange === "custom") {
       setTimeRange("all");
       setCustomRangeMs(null);
@@ -2554,7 +3092,6 @@ export function ExplorerView({
                     }}
                   >
                     Attempt Diff
-                    <ArrowRightIcon className="size-3" aria-hidden="true" />
                   </P.Button>
                 )}
               {(selectedEntry?.attemptId ?? selectedLlmDetail?.data?.attemptId) && (
@@ -2603,7 +3140,6 @@ export function ExplorerView({
                   }}
                 >
                   Machine
-                  <ArrowRightIcon className="size-3" aria-hidden="true" />
                 </P.Button>
               )}
             </div>
@@ -2624,13 +3160,13 @@ export function ExplorerView({
           {/* Inspector Body */}
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
             {!isLlmSelected && selectedEntry && (
-              <div className="rounded-md border bg-card p-3 text-xs">
+              <div className="border-b pb-3 text-xs">
                 <M.Facts
                   facts={[
                     {
                       label: "Run",
                       value: (
-                        <span className="font-mono break-all">
+                        <span className="font-mono [overflow-wrap:anywhere]">
                           {selectedEntry.runId || "— (system)"}
                         </span>
                       ),
@@ -2818,6 +3354,75 @@ export function ExplorerView({
         }
         actions={
           <>
+            <div className="inline-flex items-center gap-1">
+              <P.NativeSelect
+                aria-label="Saved views"
+                data-testid="explorer-saved-views-select"
+                size="sm"
+                value={activeSavedView?.id ?? "default"}
+                onChange={(e) => {
+                  const found = savedViews.find((v) => v.id === e.target.value);
+                  if (found) applySavedView(found);
+                }}
+                className="w-44 [&_select]:text-base md:[&_select]:text-xs"
+              >
+                {customViews.length > 0 ? (
+                  <>
+                    <P.NativeSelectOptGroup label="Built-in">
+                      {builtinViews.map((v) => (
+                        <P.NativeSelectOption key={v.id} value={v.id}>
+                          {v.name}
+                        </P.NativeSelectOption>
+                      ))}
+                    </P.NativeSelectOptGroup>
+                    <P.NativeSelectOptGroup label="Saved">
+                      {customViews.map((v) => (
+                        <P.NativeSelectOption key={v.id} value={v.id}>
+                          {v.name}
+                        </P.NativeSelectOption>
+                      ))}
+                    </P.NativeSelectOptGroup>
+                  </>
+                ) : (
+                  savedViews.map((v) => (
+                    <P.NativeSelectOption key={v.id} value={v.id}>
+                      {v.name}
+                    </P.NativeSelectOption>
+                  ))
+                )}
+              </P.NativeSelect>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="icon-xs"
+                data-testid="explorer-save-view-btn"
+                aria-label="Save current filter as a view"
+                title="Save current filter as a view"
+                onClick={() => {
+                  setSaveViewName("");
+                  setSaveViewDesc("");
+                  setSaveViewError("");
+                  setSaveViewOpen(true);
+                }}
+                className="size-7"
+              >
+                <BookmarkPlusIcon className="size-3.5" aria-hidden="true" />
+              </P.Button>
+              {activeSavedView && !activeSavedView.builtin && activeSavedView.persisted && (
+                <P.Button
+                  type="button"
+                  variant="outline"
+                  size="icon-xs"
+                  data-testid="explorer-delete-view-btn"
+                  aria-label={`Delete saved view ${activeSavedView.name}`}
+                  title={`Delete "${activeSavedView.name}"`}
+                  onClick={() => setPendingDeleteView(activeSavedView)}
+                  className="size-7 border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                >
+                  <Trash2Icon className="size-3.5" aria-hidden="true" />
+                </P.Button>
+              )}
+            </div>
             <div className="inline-flex h-7 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs text-soft">
               <P.Switch
                 id={liveSwitchId}
@@ -3034,8 +3639,16 @@ export function ExplorerView({
       </div>
 
       {/* Operational Notices (Flat 1px Hairlines, ZERO Colored Left Borders) */}
-      {(scoped || truncatedStreams.length > 0 || (error && entries.length > 0)) && (
+      {(scoped ||
+        truncatedStreams.length > 0 ||
+        viewActionError ||
+        (error && entries.length > 0)) && (
         <div className="flex flex-none flex-col gap-2 border-b bg-background px-4 py-2">
+          {viewActionError && (
+            <M.Callout tone="wrong" data-testid="explorer-view-error" className="px-3 py-2">
+              <span className="text-xs">{viewActionError}</span>
+            </M.Callout>
+          )}
           {scoped && (
             <M.Callout tone="info" data-testid="explorer-scoped-notice" className="px-3 py-2">
               <span className="text-xs">
@@ -3165,6 +3778,7 @@ export function ExplorerView({
                   >
                     <P.NativeSelectOption value="desc">Newest</P.NativeSelectOption>
                     <P.NativeSelectOption value="asc">Oldest</P.NativeSelectOption>
+                    <P.NativeSelectOption value="duration">Slowest</P.NativeSelectOption>
                   </P.NativeSelect>
                 </div>
                 <M.Segmented
@@ -3266,7 +3880,158 @@ export function ExplorerView({
       </P.Sheet>
 
       {/* Export Dialog */}
-      <ExportLogsDialog open={exportOpen} onOpenChange={setExportOpen} entries={entries} />
+      <ExportLogsDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        entries={entries}
+        queryFilter={queryFilter}
+        sortOrder={sortOrder}
+        totalMatched={totalMatched}
+        selectedRunId={initialRunId}
+      />
+
+      {/* Save View Dialog */}
+      <M.ResponsiveDialog
+        open={saveViewOpen}
+        onOpenChange={(open) => {
+          setSaveViewOpen(open);
+          if (!open) setSaveViewError("");
+        }}
+        title="Save current view"
+        description="Persist your active query and filters for quick switching in Logs & Events."
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const name = saveViewName.trim();
+            if (!name || savingView) return;
+            setSavingView(true);
+            setSaveViewError("");
+            const querySpec = explorerStateToViewQuerySpec({
+              sourceTab,
+              chips,
+              queryText,
+              timeRange,
+              sortOrder,
+            });
+            const scopeRunIds =
+              grant?.scope?.runIds && grant.scope.runIds.length > 0
+                ? [...grant.scope.runIds]
+                : undefined;
+            const scopeCampaignIds =
+              grant?.scope?.campaignIds && grant.scope.campaignIds.length > 0
+                ? [...grant.scope.campaignIds]
+                : undefined;
+            void Api.saveExplorerView(
+              {
+                name,
+                description: saveViewDesc.trim(),
+                querySpec,
+                ...(scopeRunIds ? { scopeRunIds } : {}),
+                ...(scopeCampaignIds ? { scopeCampaignIds } : {}),
+              },
+              client,
+            )
+              .then((res) => {
+                if (!mountedRef.current) return;
+                setPersistedViews((prev) => [
+                  ...prev.filter((v) => v.id !== res.view.id),
+                  res.view,
+                ]);
+                setSavedViewId(res.view.id);
+                setSaveViewOpen(false);
+              })
+              .catch((err) => {
+                if (mountedRef.current) setSaveViewError(Api.errMsg(err));
+              })
+              .finally(() => {
+                if (mountedRef.current) setSavingView(false);
+              });
+          }}
+          className="flex flex-col gap-3"
+        >
+          <div className="flex flex-col gap-1">
+            <label htmlFor="save-view-name" className="text-xs font-medium text-foreground">
+              View name
+            </label>
+            <P.Input
+              id="save-view-name"
+              required
+              value={saveViewName}
+              onChange={(e) => setSaveViewName(e.target.value)}
+              placeholder="e.g. Worker stderr on cuda-kernel-port"
+              className="h-8 text-base sm:text-xs"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="save-view-desc" className="text-xs font-medium text-foreground">
+              Description (optional)
+            </label>
+            <P.Input
+              id="save-view-desc"
+              value={saveViewDesc}
+              onChange={(e) => setSaveViewDesc(e.target.value)}
+              placeholder="Short note about what this filter tracks"
+              className="h-8 text-base sm:text-xs"
+            />
+          </div>
+          {saveViewError ? (
+            <M.Callout tone="wrong" className="px-3 py-2">
+              <span className="text-xs">{saveViewError}</span>
+            </M.Callout>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <P.Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={savingView}
+              onClick={() => setSaveViewOpen(false)}
+            >
+              Cancel
+            </P.Button>
+            <P.Button type="submit" size="sm" disabled={savingView || !saveViewName.trim()}>
+              {savingView ? "Saving…" : "Save view"}
+            </P.Button>
+          </div>
+        </form>
+      </M.ResponsiveDialog>
+
+      {/* Delete Saved View Confirm */}
+      <M.Confirm
+        open={pendingDeleteView !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingView) setPendingDeleteView(null);
+        }}
+        title={pendingDeleteView ? `Delete "${pendingDeleteView.name}"?` : ""}
+        text="This saved Explorer view will be permanently removed."
+        keep="Cancel"
+        lose={deletingView ? "Deleting…" : "Delete"}
+        onLose={() => {
+          if (!pendingDeleteView || deletingView) return;
+          const target = pendingDeleteView;
+          setDeletingView(true);
+          setViewActionError("");
+          void Api.deleteExplorerView(target.id, client)
+            .then(() => {
+              if (!mountedRef.current) return;
+              setPersistedViews((prev) => prev.filter((v) => v.id !== target.id));
+              if (savedViewId === target.id) {
+                setSavedViewId("default");
+              }
+              setPendingDeleteView(null);
+            })
+            .catch((err) => {
+              if (mountedRef.current) {
+                setViewActionError(Api.errMsg(err));
+                setPendingDeleteView(null);
+              }
+            })
+            .finally(() => {
+              if (mountedRef.current) setDeletingView(false);
+            });
+        }}
+      />
     </M.Workbench>
   );
 }

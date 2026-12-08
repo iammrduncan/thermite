@@ -59,7 +59,6 @@ import {
 import {
   type ActorRef,
   type CoreCapability,
-  checkPolicyAccess,
   evaluatePolicy,
   type InternalPrincipalKind,
   type PolicyGrant,
@@ -151,7 +150,12 @@ import {
 } from "../resources.ts";
 import type { SecretsStore } from "../secrets.ts";
 import {
+  buildTelemetryScopeContext,
   createTelemetryQueryStore,
+  deleteExplorerView,
+  listExplorerViews,
+  runAnalyticsQuery,
+  saveExplorerView,
   type TelemetryQueryStore,
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
@@ -947,7 +951,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const bundledManifestsByName = new Map<S, PluginManifest>(
     (deps.bundledPluginManifests ?? []).map((m) => [m.name, m]),
   );
-  const corePluginSlugs = new Set<S>(deps.corePluginSlugs ?? []);
+  const corePluginSlugs = new Set<S>(["dashboards", ...(deps.corePluginSlugs ?? [])]);
   const restartRecommendedPlugins = new Set<S>();
   const getPluginSecrets = (): SecretsStore => {
     if (deps.secrets) return deps.secrets;
@@ -2320,48 +2324,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     grant: PolicyGrant,
     nowMs: number,
     callerKind?: PrincipalKind | InternalPrincipalKind,
-  ): TelemetryScopeContext => {
-    const gRuns = grant.scope?.runIds;
-    const gCamps = grant.scope?.campaignIds;
-    if (gRuns !== undefined || gCamps !== undefined) {
-      const runsById = st().runs;
-      if (gRuns !== undefined && gCamps !== undefined) {
-        const campSet = new Set(gCamps);
-        const intersectedRuns = gRuns.filter((rid) => {
-          const run = runsById[rid];
-          return run !== undefined && campSet.has(run.campaignId);
-        });
-        return {
-          unrestricted: false,
-          allowedRunIds: intersectedRuns,
-          allowedCampaignIds: [],
-          allowAudit: false,
-        };
-      }
-      if (gRuns !== undefined) {
-        return {
-          unrestricted: false,
-          allowedRunIds: [...gRuns],
-          allowedCampaignIds: [],
-          allowAudit: false,
-        };
-      }
-      const campSet = new Set(gCamps ?? []);
-      const campRuns = Object.values(runsById)
-        .filter((r) => campSet.has(r.campaignId))
-        .map((r) => r.runId);
-      return {
-        unrestricted: false,
-        allowedRunIds: campRuns,
-        allowedCampaignIds: [...(gCamps ?? [])],
-        allowAudit: false,
-      };
-    }
-    const allowAudit = checkPolicyAccess(grant, "settings:read", nowMs, {
-      ...(callerKind ? { callerKind } : {}),
-    }).ok;
-    return { unrestricted: true, allowAudit };
-  };
+    viaWebPairing?: boolean,
+  ): TelemetryScopeContext =>
+    buildTelemetryScopeContext(grant, st().runs, nowMs, callerKind, viaWebPairing);
   const assertScopedRunAccess = (
     grant: PolicyGrant,
     actor: ActorRef,
@@ -3185,8 +3150,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         runsById: st().runs,
       });
     },
-    "logs.query": async (input, { grant, actor, nowMs, auth }) => {
-      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+    "logs.query": async (input, { grant, actor, nowMs, auth, viaWebPairing }) => {
+      const scopeCtx = buildTelemetryScope(
+        grant,
+        nowMs,
+        auth.callerKind,
+        Boolean(viaWebPairing || auth.viaWebPairing),
+      );
       if (!scopeCtx.unrestricted && input.runId) {
         assertScopedRunAccess(grant, actor, auth.callerKind, input.runId, nowMs);
       }
@@ -6475,6 +6445,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
     },
     "plugins.set_enabled": async ({ name, enabled }) => {
+      if (!enabled && corePluginSlugs.has(name)) {
+        fail("FORBIDDEN", `Core plugin "${name}" is required by Thermite and cannot be disabled.`);
+      }
       return pluginMutex.withLock(name, async () => {
         const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${name}`;
         check(row, "NOT_FOUND", `Plugin "${name}" not found.`);
@@ -6796,6 +6769,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
     },
     "plugins.uninstall": async ({ pluginName }) => {
+      if (corePluginSlugs.has(pluginName)) {
+        fail(
+          "FORBIDDEN",
+          `Core plugin "${pluginName}" is required by Thermite and cannot be uninstalled.`,
+        );
+      }
       return pluginMutex.withLock(pluginName, async () => {
         const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
         check(row, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
@@ -7108,6 +7087,44 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(stale ? { stale: true } : {}),
         ...(warning ? { warning } : {}),
       };
+    },
+    "explorer.views_list": async (input, { grant, nowMs, auth, viaWebPairing }) => {
+      const scopeCtx = buildTelemetryScope(
+        grant,
+        nowMs,
+        auth.callerKind,
+        Boolean(viaWebPairing || auth.viaWebPairing),
+      );
+      const views = await listExplorerViews(q, input, scopeCtx, st().runs);
+      return { views };
+    },
+    "explorer.views_save": async (input, { grant, actor, nowMs, auth, viaWebPairing }) => {
+      const scopeCtx = buildTelemetryScope(
+        grant,
+        nowMs,
+        auth.callerKind,
+        Boolean(viaWebPairing || auth.viaWebPairing),
+      );
+      const view = await saveExplorerView(q, input, actor.principalId, scopeCtx, st().runs);
+      return { view };
+    },
+    "explorer.views_delete": async ({ viewId }, { grant, nowMs, auth, viaWebPairing }) => {
+      const scopeCtx = buildTelemetryScope(
+        grant,
+        nowMs,
+        auth.callerKind,
+        Boolean(viaWebPairing || auth.viaWebPairing),
+      );
+      return deleteExplorerView(q, viewId, scopeCtx, st().runs);
+    },
+    "analytics.query": async (input, { grant, nowMs, auth, viaWebPairing }) => {
+      const scopeCtx = buildTelemetryScope(
+        grant,
+        nowMs,
+        auth.callerKind,
+        Boolean(viaWebPairing || auth.viaWebPairing),
+      );
+      return runAnalyticsQuery(q, input, scopeCtx, { nowMs });
     },
   };
   door = createDoorExecutor({

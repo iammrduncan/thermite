@@ -64,6 +64,7 @@ function copyFixtureRepo(): string {
 
   copyFile("package.json");
   copyFile("packages/core/src/plugin/plugin-breaks.json");
+  copyFile("packages/control/src/plugins/dashboards/plugin.json");
   copyFile("packages/control/src/plugins/git-sync/plugin.json");
   copyFile("packages/control/src/plugins/nats/plugin.json");
   copyDir("examples");
@@ -93,7 +94,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /16 plugins \[2 bundled\]/);
+    assert.match(res.stdout, /17 plugins \[3 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -191,19 +192,19 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 16 plugins (14 external + 2 bundled git-sync/nats) preserving live minThermite and sorted by name", () => {
+  it("includes all 17 plugins (14 external + 3 bundled dashboards/git-sync/nats) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 16);
+    assert.equal(pluginsReg.plugins.length, 17);
 
     const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
     assert.equal(external.length, 14);
     assert.deepEqual(
       bundled.map((p) => p.name),
-      ["git-sync", "nats"],
+      ["dashboards", "git-sync", "nats"],
     );
 
     const sortedNames = [...pluginsReg.plugins.map((p) => p.name)].sort((a, b) =>
@@ -242,6 +243,13 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(nats.bundled, true);
     assert.equal(nats.defaultEnabled, true);
     assert.deepEqual(nats.uiSlots, ["setup.section"]);
+
+    const dashboards = pluginsReg.plugins.find((p) => p.name === "dashboards");
+    assert.ok(dashboards);
+    assert.equal(dashboards.bundled, true);
+    assert.equal(dashboards.core, true);
+    assert.equal(dashboards.defaultEnabled, true);
+    assert.deepEqual(dashboards.uiSlots, ["nav.item"]);
   });
 
   it("validates releases.json against root package.json and checks Cloudflare Pages _headers for all 3 paths", () => {

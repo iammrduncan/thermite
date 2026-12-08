@@ -179,6 +179,20 @@ Core's structural 5-role `AgentRoleExtension` seam (`packages/core/src/plugin/ag
 | [Agent Skills (`SKILL.md`) Package Format](https://agentskills.io/) & [`skills.sh`](https://skills.sh/) | Anthropic & Agent Skills contributors; Vercel Labs | Open specification / public catalog (studied only; no code copied) | Multi-file static UTF-8 `SKILL.md` + `references/`/`templates/`/`examples/`/`scripts/` package layout, with Thermite enforcing canonical manifest SHA-256 verification and strictly non-executable static text surfacing (`scripts/` never executed). |
 | [PKWARE ZIP AppNote (`.ZIP` File Format Specification)](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) & [DEFLATE (`RFC 1951`)](https://www.rfc-editor.org/rfc/rfc1951) | PKWARE, Inc.; The IETF | Standard format specifications (studied only; no code copied) | Central-directory and local-header parsing implemented from scratch over Node 22 `node:zlib` `inflateRaw` with strict `<= 512 KiB` decompression bounds, rejecting encrypted entries, symlinks, NUL/binary bytes, and path traversal on skill package uploads. |
 
+### Thermite v1 Explorer Saved Views, Streaming Export & Core Dashboards (Wave D — Runtime UI Dependency & Prior Art Studied)
+
+Wave D (`REQ-104`, `REQ-089`) adds one lazy-loaded charting dependency inside `@iammrduncan/magnesium/charts` (code-split via `magnesium.loadCharts` so initial `@thermite/ui` entry bundles carry `0 KB` of charting code outside Core Dashboards) and drew on public telemetry/charting prior art:
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`Chart.js`](https://github.com/chartjs/Chart.js) (`chart.js@^4.6.2`) | Chart.js Contributors | MIT | Runtime UI dependency inside `@iammrduncan/magnesium/charts` (`<Chart />` canvas primitive for bar, stacked bar, and line charts), dynamically imported via `magnesium.loadCharts` with live Magnesium light/dark CSS token colors, `ResizeObserver`, and `prefers-reduced-motion` support. |
+| [`@kurkle/color`](https://github.com/kurkle/color) | Jukka Kurkela | MIT | Transitive color-parsing dependency of `chart.js`. |
+| [`Apache ECharts`](https://github.com/apache/echarts) | Apache Software Foundation | Apache-2.0 | Evaluated against Chart.js for dashboard charting; skipped for Core Dashboards due to larger bundle footprint (`~1 MB` full / `~300 KB` modular vs. `~65 KB` gzipped for Chart.js; no code copied). |
+| [`Recharts`](https://github.com/recharts/recharts) | Recharts Group | MIT | Evaluated for React-native charts; skipped due to SVG DOM overhead on dense time-series histograms and transitive D3 weight (no code copied). |
+| [`uPlot`](https://github.com/leeoniya/uPlot) | Leon Sorokin | MIT | Evaluated for ultra-compact canvas time-series plotting; skipped because categorical/stacked bar charts and built-in accessible tooltips are needed across Core Dashboards (no code copied). |
+| [`react-grid-layout`](https://github.com/react-grid-layout/react-grid-layout) | Samuel Reed & contributors | MIT | Studied for 12-column responsive dashboard widget layout patterns; Thermite implements lightweight `colSpan: 4 | 6 | 12` CSS Grid cards with native HTML5 drag-reorder and keyboard move controls directly with zero extra runtime dependency (no code copied). |
+| [Datadog Logs & Dashboards](https://docs.datadoghq.com/) | Datadog, Inc. | Proprietary (public docs/UX studied only; no code copied) | Studied for saved-view filter presets, streaming log export UX, and click-to-drill-down from dashboard charts into pre-filtered Explorer logs (no code copied). |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

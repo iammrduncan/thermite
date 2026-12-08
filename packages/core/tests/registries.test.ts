@@ -518,7 +518,7 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
     }
   });
 
-  it("parses every existing plugins/*/plugin.json and bundled git-sync/nats manifest with zero breaks", () => {
+  it("parses every existing plugins/*/plugin.json and bundled dashboards/git-sync/nats manifests with zero breaks", () => {
     const pluginsDir = join(REPO_ROOT, "plugins");
     const pluginDirs = readdirSync(pluginsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
@@ -526,13 +526,14 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
       .sort();
 
     const bundledManifests = [
+      join(REPO_ROOT, "packages/control/src/plugins/dashboards/plugin.json"),
       join(REPO_ROOT, "packages/control/src/plugins/git-sync/plugin.json"),
       join(REPO_ROOT, "packages/control/src/plugins/nats/plugin.json"),
     ];
 
     const allManifests = [...pluginDirs, ...bundledManifests];
     assert.equal(pluginDirs.length, 14);
-    assert.equal(allManifests.length, 16);
+    assert.equal(allManifests.length, 17);
 
     for (const file of allManifests) {
       const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
@@ -541,6 +542,10 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
       if (parsed.name === "machinelearning-models") {
         assert.equal(parsed.extensions["com.usethermite"].defaultEnabled, false);
         assert.equal(parsed.extensions["com.usethermite"].ui, "./ui/index.ts");
+      }
+      if (parsed.name === "dashboards") {
+        assert.equal(parsed.extensions["com.usethermite"].core, true);
+        assert.equal(parsed.extensions["com.usethermite"].defaultEnabled, true);
       }
     }
 
@@ -552,8 +557,8 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
 });
 
 describe("settings.update patch.registries validation & CORE_ACTIONS count", () => {
-  it("keeps CORE_ACTIONS.length === 80 and validates patch.registries on settings.update", () => {
-    assert.equal(CORE_ACTIONS.length, 80);
+  it("keeps CORE_ACTIONS.length === 84 and validates patch.registries on settings.update", () => {
+    assert.equal(CORE_ACTIONS.length, 84);
 
     const updateAction = getCoreAction("settings.update");
     assert.equal(updateAction.http.method, "PATCH");
@@ -999,10 +1004,40 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       }).success,
       false,
     );
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse({
+        ...baseEntry,
+        core: true,
+      }).success,
+      true,
+    );
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse({
+        ...baseEntry,
+        core: "yes",
+      }).success,
+      false,
+    );
+
+    const coreManifest = parsePluginManifest({
+      name: "dashboards",
+      version: "1.0.0",
+      description: "Core dashboards plugin.",
+      extensions: {
+        "com.usethermite": {
+          minThermite: "1.0.0-alpha.0",
+          control: "./src/index.ts",
+          defaultEnabled: true,
+          core: true,
+          uiSlots: ["nav.item"],
+        },
+      },
+    });
+    assert.equal(coreManifest.extensions["com.usethermite"].core, true);
   });
 
-  it("registers widened plugins.list, plugins.update, and system.updates (CORE_ACTIONS 80) with PolicyGrant & MCP/CLI parity", async () => {
-    assert.equal(CORE_ACTIONS.length, 80);
+  it("registers widened plugins.list, plugins.update, and system.updates (CORE_ACTIONS 84) with PolicyGrant & MCP/CLI parity", async () => {
+    assert.equal(CORE_ACTIONS.length, 84);
 
     const listDef = getCoreAction("plugins.list");
     assert.equal(listDef.http.method, "GET");

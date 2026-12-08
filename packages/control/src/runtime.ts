@@ -192,6 +192,10 @@ import {
   type TaskScope,
 } from "./lib/task-scope.ts";
 import {
+  createDashboardsPlugin,
+  DASHBOARDS_PLUGIN_MANIFEST,
+} from "./plugins/dashboards/src/index.ts";
+import {
   createGitSyncPlugin,
   type GitSyncProvidedApi,
   type LiveGitSettings,
@@ -247,6 +251,7 @@ import { type ControlServer, createControlServer } from "./server.ts";
 import {
   createLlmExchangeStore,
   createLogIngestWriter,
+  createMetricRollupWriter,
   createTelemetryQueryStore,
   type LlmExchangeStore,
   type LogIngestWriter,
@@ -1844,6 +1849,11 @@ export async function bootControlRuntime(
       onDegraded: (msg) => log(msg),
     });
     llmStoreRef = llmExchangeStore;
+    const metricRollupWriter = createMetricRollupWriter({
+      sql,
+      now: () => clock.now(),
+      onDegraded: (msg) => log(msg),
+    });
     const telemetryStore = createTelemetryQueryStore({
       sql,
       getSettings: getObservabilitySettings,
@@ -3140,6 +3150,15 @@ export async function bootControlRuntime(
         fetch: opts.fetch,
         onLlmExchange: (exchange) => {
           llmExchangeStore.record(exchange);
+          metricRollupWriter.recordLlmExchange({
+            runId: exchange.runId,
+            campaignId: exchange.campaignId ?? null,
+            startedAtMs: exchange.startedAtMs,
+            tokensIn: exchange.tokensIn,
+            tokensOut: exchange.tokensOut,
+            costUsd: exchange.costUsd ?? null,
+            durationMs: exchange.durationMs,
+          });
         },
         ...(forwardLiveEvents
           ? {
@@ -6273,6 +6292,11 @@ export async function bootControlRuntime(
           }
         } else if (ev.type === "attempt.judged") {
           const judgedRun = postState.runs[ev.runId];
+          metricRollupWriter.recordAttempt({
+            runId: ev.runId,
+            campaignId: judgedRun?.campaignId ?? null,
+            atMs: clock.now(),
+          });
           const judgedAtt = postState.attempts[ev.attemptId];
           if (judgedRun?.mode === "goal" && judgedAtt?.commitRef && !closed) {
             const lane = judgedRun.lanes[judgedAtt.laneId];
@@ -7179,6 +7203,7 @@ export async function bootControlRuntime(
     type BundledPluginSpec = Readonly<{
       manifest: PluginManifest;
       defaultEnabled: boolean;
+      core?: boolean;
       create: () => { manifest: PluginManifest; setup: PluginSetup };
     }>;
     const getPrincipalDirectory = async (): Promise<readonly NatsPrincipalEntry[]> => {
@@ -7218,7 +7243,19 @@ export async function bootControlRuntime(
             }),
         },
       ],
+      [
+        DASHBOARDS_PLUGIN_MANIFEST.name,
+        {
+          manifest: DASHBOARDS_PLUGIN_MANIFEST,
+          defaultEnabled: true,
+          core: true,
+          create: () => createDashboardsPlugin(),
+        },
+      ],
     ]);
+    const corePluginSlugs = [...BUNDLED_PLUGINS.values()]
+      .filter((b) => b.core === true)
+      .map((b) => b.manifest.name);
     const parseRowSettings = (raw: unknown): Record<string, unknown> =>
       typeof raw === "string"
         ? (JSON.parse(raw) as Record<string, unknown>)
@@ -7313,12 +7350,24 @@ export async function bootControlRuntime(
       });
     };
     const onPluginUninstall = async (pluginName: string) => {
+      if (BUNDLED_PLUGINS.get(pluginName)?.core === true) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Core plugin "${pluginName}" is required by Thermite and cannot be uninstalled.`,
+        );
+      }
       if (realPluginHost?.getPlugin(pluginName)) {
         await realPluginHost.unload(pluginName);
       }
       await removePluginOverlay(dataDir, pluginName);
     };
     const onPluginSetEnabled = async (pluginName: string, enabled: boolean) => {
+      if (!enabled && BUNDLED_PLUGINS.get(pluginName)?.core === true) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Core plugin "${pluginName}" is required by Thermite and cannot be disabled.`,
+        );
+      }
       if (!realPluginHost) return;
       if (!enabled) {
         if (realPluginHost.getPlugin(pluginName)) {
@@ -7387,6 +7436,7 @@ export async function bootControlRuntime(
       pluginMutex,
       logIngestWriter,
       llmExchangeStore,
+      metricRollupWriter,
       telemetryStore,
       getObservabilitySettings,
       onObservabilitySettingsUpdated: (next) => {
@@ -7407,6 +7457,7 @@ export async function bootControlRuntime(
       portalDistDir: opts.portalDistDir,
       pluginsDir,
       bundledPluginManifests: [...BUNDLED_PLUGINS.values()].map((b) => b.manifest),
+      corePluginSlugs,
       natsUsersConfig: {
         configPath: natsUsersConfigPath,
         controlPubKey: controlKey.publicKey,
@@ -7741,6 +7792,25 @@ export async function bootControlRuntime(
       bootstrapDirty = true;
     }
     for (const [slug, spec] of BUNDLED_PLUGINS) {
+      if (spec.core === true) {
+        // Core bundled plugins self-heal on every boot: restore missing or disabled DB rows
+        // while preserving any persisted plugin settings JSONB.
+        await sql`
+          INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
+          VALUES (${spec.manifest.name}, ${spec.manifest.version}, ${spec.manifest.description}, ${`bundled:${slug}`}, '{}'::jsonb, TRUE)
+          ON CONFLICT (name) DO UPDATE SET
+            version = EXCLUDED.version,
+            description = EXCLUDED.description,
+            source = EXCLUDED.source,
+            enabled = TRUE
+        `;
+        if (!bundledSeededSlugs.has(slug)) {
+          bundledSeededSlugs.add(slug);
+          seededSlugs.add(slug);
+          bootstrapDirty = true;
+        }
+        continue;
+      }
       if (bundledSeededSlugs.has(slug)) continue;
       await sql`
         INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
@@ -7821,6 +7891,15 @@ export async function bootControlRuntime(
         }
       } catch (err) {
         log(`Failed to load plugin "${rowName}": ${errMsg(err)}`);
+      }
+    }
+    // Guarantee every core bundled plugin is loaded even if DB rows were altered concurrently.
+    for (const [slug, spec] of BUNDLED_PLUGINS) {
+      if (spec.core !== true || pluginHost.getPlugin(spec.manifest.name)) continue;
+      try {
+        await loadBundledPlugin(spec, {});
+      } catch (err) {
+        log(`Failed to load core bundled plugin "${slug}": ${errMsg(err)}`);
       }
     }
 
@@ -7948,6 +8027,7 @@ export async function bootControlRuntime(
           await server?.close();
           await logIngestWriter.close().catch(() => {});
           await llmExchangeStore.close().catch(() => {});
+          await metricRollupWriter.close().catch(() => {});
           if (ownedBus) await ownedBus.close().catch(() => {});
           if (ownedSql) await ownedSql.end().catch(() => {});
         })();

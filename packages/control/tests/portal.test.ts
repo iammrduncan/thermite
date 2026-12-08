@@ -55,7 +55,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const noDemo = await fetch(`${ctl.url}/v1/dev/demo-tokens`);
     assert.equal(noDemo.status, 404);
 
-    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 80 CORE_ACTIONS + special routes
+    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 84 CORE_ACTIONS + special routes
     const oaRes = await fetch(`${ctl.url}/v1/openapi.json`);
     assert.equal(oaRes.status, 200);
     const oa = (await oaRes.json()) as OpenApiDoc;
@@ -111,11 +111,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 80);
+    assert.equal(cat.actions.length, 84);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 30);
+    assert.equal(cat.summary.nonMcpEndpoints, 31);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(

@@ -835,6 +835,46 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
       checkedAt: "2026-12-08T00:00:00Z",
     }),
+    "explorer.views_list": () => ({
+      views: [
+        {
+          id: "view-errors-24h",
+          name: "Errors & warnings",
+          description: "Recent warnings and errors.",
+          scopeRunIds: null,
+          scopeCampaignIds: null,
+          querySpec: { q: "level:error,warn", window: "24h" },
+          createdBy: "owner-1",
+          createdAt: "2026-12-08T00:00:00Z",
+          updatedAt: "2026-12-08T00:00:00Z",
+        },
+      ],
+    }),
+    "explorer.views_save": (i) => ({
+      view: {
+        id: i.id ?? "view-custom-1",
+        name: i.name,
+        description: i.description,
+        scopeRunIds: i.scopeRunIds ?? null,
+        scopeCampaignIds: i.scopeCampaignIds ?? null,
+        querySpec: i.querySpec,
+        createdBy: "owner-1",
+        createdAt: "2026-12-08T00:00:00Z",
+        updatedAt: "2026-12-08T00:00:00Z",
+      },
+    }),
+    "explorer.views_delete": (i) => ({
+      viewId: i.viewId,
+      deleted: true as const,
+    }),
+    "analytics.query": (i) => ({
+      dataset: i.dataset,
+      effectiveBucketSec: i.timeBucketSec ?? null,
+      fromMs: i.fromMs ?? NOW - 86_400_000,
+      toMs: i.toMs ?? NOW,
+      rows: [{ model: "claude-sonnet-4-5", tokens: 12_400 }],
+      truncated: false,
+    }),
   };
 }
 
@@ -951,11 +991,26 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "templates.list": { category: "cpu-systems", mode: "hill_climb", q: "matmul", refresh: false },
   "templates.get": { templateId: "matmul-cpu", refresh: false },
   "system.updates": { refresh: false },
+  "explorer.views_list": { runId: "run-1" },
+  "explorer.views_save": {
+    id: "view-errors",
+    name: "Errors & warnings",
+    description: "Recent warnings and errors",
+    querySpec: { q: "level:error,warn", window: "24h" },
+  },
+  "explorer.views_delete": { viewId: "view-errors" },
+  "analytics.query": {
+    dataset: "llm_requests",
+    measures: [{ agg: "sum", field: "total_tokens", alias: "tokens" }],
+    groupBy: ["model"],
+    orderBy: [{ field: "tokens", dir: "desc" }],
+    limit: 50,
+  },
 };
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 80);
+    assert.equal(CORE_ACTIONS.length, 84);
 
     const names = new Set<string>();
     const routes = new Set<string>();

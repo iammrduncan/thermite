@@ -78,9 +78,11 @@ import { createSecretsStore, type SecretsStore } from "./secrets.ts";
 import {
   createLlmExchangeStore,
   createLogIngestWriter,
+  createMetricRollupWriter,
   createTelemetryQueryStore,
   type LlmExchangeStore,
   type LogIngestWriter,
+  type MetricRollupWriter,
   type TelemetryQueryStore,
 } from "./telemetry/index.ts";
 import { attachNatsWsProxy } from "./ws-proxy.ts";
@@ -116,7 +118,9 @@ type O5 = {
   bundledRegistryPaths?: Readonly<Partial<Record<SystemRegistryKey, S | null>>>;
   logIngestWriter?: LogIngestWriter;
   llmExchangeStore?: LlmExchangeStore;
+  metricRollupWriter?: MetricRollupWriter;
   telemetryStore?: TelemetryQueryStore;
+  exportMaxBytes?: number;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
   getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
@@ -128,6 +132,7 @@ type O5 = {
   kb?: KnowledgeStore;
   pluginsDir?: S | null;
   bundledPluginManifests?: readonly PluginManifest[];
+  corePluginSlugs?: readonly S[];
   pluginMutex?: PluginSlugMutex;
   controlVersion?: S;
   onPluginInstall?: OnPluginInstall;
@@ -155,6 +160,7 @@ type S3 = {
   registryClient: SystemRegistryClient;
   logIngestWriter: LogIngestWriter;
   llmExchangeStore: LlmExchangeStore;
+  metricRollupWriter: MetricRollupWriter;
   telemetryStore: TelemetryQueryStore;
   jobTokens: JobTokenStore;
   pluginHost?: PluginHost;
@@ -493,6 +499,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       getSettings: getObservabilitySettings,
       now,
     });
+  const ownsMetricRollup = !opts.metricRollupWriter;
+  const metricRollupWriter =
+    opts.metricRollupWriter ??
+    createMetricRollupWriter({
+      sql,
+      now,
+    });
   const telemetryStore =
     opts.telemetryStore ??
     createTelemetryQueryStore({
@@ -765,6 +778,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         ...(runnerVersion ? { runnerVersion } : {}),
       };
       await record.dispatch(ev);
+      metricRollupWriter.recordMachineHeartbeat({
+        machineId: m.machineId,
+        atMs: now(),
+        devices: m.devices,
+        activeJobsCount: m.activeJobs.length,
+      });
       if (pluginHost) {
         await Promise.resolve()
           .then(() => pluginHost.emitEvent(ev))
@@ -1032,6 +1051,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onRunCampaignUpdated: opts.onRunCampaignUpdated,
     pluginsDir: opts.pluginsDir,
     bundledPluginManifests: opts.bundledPluginManifests,
+    corePluginSlugs: opts.corePluginSlugs,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,
     onPluginSetEnabled: opts.onPluginSetEnabled,
@@ -1059,6 +1079,9 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     record,
     logIngestWriter,
     llmExchangeStore,
+    telemetryStore,
+    getObservabilitySettings,
+    exportMaxBytes: opts.exportMaxBytes,
     subscribeLiveDomainEvents,
     natsUrl,
     wsFallbackUrl,
@@ -1087,6 +1110,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     registryClient,
     logIngestWriter,
     llmExchangeStore,
+    metricRollupWriter,
     telemetryStore,
     jobTokens,
     pluginHost,
@@ -1103,6 +1127,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     await new Promise<void>((r) => server.close(() => r()));
     if (ownsLogIngest) await logIngestWriter.close().catch(() => {});
     if (ownsLlmStore) await llmExchangeStore.close().catch(() => {});
+    if (ownsMetricRollup) await metricRollupWriter.close().catch(() => {});
   };
   return { ...c1, ...c2, close };
 }

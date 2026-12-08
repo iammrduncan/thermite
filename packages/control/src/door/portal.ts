@@ -5,6 +5,7 @@ import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import * as P from "@thermite/core/policy";
+import { ExplorerExportRequestSchema } from "@thermite/core/telemetry";
 import { z } from "zod";
 import { getLoadedPluginCssEntry, PLUGIN_SLUG_STRICT_RE } from "../plugins/loader.ts";
 import { ApiShapeSchema, AuthKindSchema } from "../providers/catalog.ts";
@@ -62,7 +63,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns events logs llm_requests runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples templates".split(
+  "auth system campaigns events logs llm_requests explorer analytics runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples templates".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -180,6 +181,7 @@ export const CONNECT_PROVIDER_SCHEMA = z.object({
   contextWindow: z.number().int().positive().nullable().optional(),
 });
 const CONNECT_PROVIDER_IN = strip(z.toJSONSchema(CONNECT_PROVIDER_SCHEMA) as Schema);
+const EXPLORER_EXPORT_IN = strip(z.toJSONSchema(ExplorerExportRequestSchema) as Schema);
 const GIT_CRED_KIND_SCHEMA = z.enum(["https_pat", "ssh_key"]);
 const GIT_FORGE_SCHEMA = z.enum(["github", "gitlab", "gitea", "generic"]);
 export const CREATE_GIT_CREDENTIAL_SCHEMA = z.object({
@@ -385,6 +387,16 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "explorer.export|POST|/v1/explorer/export|runs|runs:read",
+    "Stream filtered Explorer logs, events, and optional LLM payloads as JSONL or CSV.",
+    "Streaming Plane 2 NDJSON/CSV download bounded at 50,000 rows and 100 MiB with PolicyGrant scoping and Plane 1 Git clone cross-links, not an RPC MCP tool.",
+    {
+      tryable: false,
+      exampleInput: { format: "jsonl", q: "level:error,warn", maxRows: 1000 },
+      inputSchema: EXPLORER_EXPORT_IN,
+    },
+  ),
+  sp(
     "git.credentials_list|GET|/v1/git/credentials|settings|session_cookie",
     "List non-secret Git credential summaries configured on Control.",
     "Owner browser session route returning host/prefix metadata and public keys outside MCP; raw secrets are never returned.",
@@ -543,6 +555,20 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "attempts.logs": { runId: "run_demo", attemptId: "att_demo", limit: 100 },
   "llm_requests.list": { runId: "run_demo", limit: 25 },
   "llm_requests.get": { requestId: "req_demo" },
+  "explorer.views_list": {},
+  "explorer.views_save": {
+    name: "Errors & warnings",
+    description: "Failed and warning log entries across runs",
+    querySpec: { q: "level:error,warn", window: "24h" },
+  },
+  "explorer.views_delete": { viewId: "view_demo" },
+  "analytics.query": {
+    dataset: "llm_requests",
+    measures: [{ agg: "sum", field: "total_tokens", alias: "tokens" }],
+    groupBy: ["model"],
+    timeRange: "24h",
+    limit: 50,
+  },
   "runs.start": { campaignId: "cmp_demo", live: true },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
   "runs.get_campaign": { runId: "run_demo" },
@@ -615,6 +641,7 @@ const HINTS: Readonly<Record<S, S>> = {
   grantId: "gr_demo",
   entryId: "ev:1",
   requestId: "req_demo",
+  viewId: "view_demo",
   credentialId: "gcr_demo",
   pluginName: "git-sync",
   templateId: "matmul-cpu",

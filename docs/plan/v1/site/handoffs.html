@@ -1340,6 +1340,24 @@
           </div>
         </div>
 
+        <!-- Built: Wave D — Explorer Saved Views, Streaming Export, Analytics Engine & Core Dashboards -->
+        <div id="wave-d-explorer-dashboards-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Package for Wave D Explorer Saved Views Streaming Export Analytics Engine and Core Dashboards">
+          <div style="flex:1 1 260px;min-width:0;max-width:100%;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+              <strong style="color:var(--ink);font-size:14px;">Wave D: Explorer Saved Views, Streaming Export, Analytics &amp; Core Dashboards</strong>
+              <span class="chip chip-good">Built · Wave D (REQ-104 / REQ-089 — pending verification)</span>
+            </div>
+            <p style="font-size:13px;margin:0;">
+              <code>REQ-104</code> / <code>REQ-089</code>: Pure <code>Explorer</code> (<code>#/explorer</code>) focused on Logs &amp; Events with PostgreSQL Saved Views (<code>explorer.views_{list,save,delete}</code>, valid comma-separated <code>level:error,warn</code>, <code>#/explorer?view=&lt;id&gt;</code>), flat right Inspector, streaming Plane 2 <code>POST /v1/explorer/export</code> (<code>JSONL</code> &amp; RFC 4180 formula-neutralized <code>CSV</code>, <code>50,000</code> rows / <code>100 MiB</code> cap, cross-linked Plane 1 <code>git clone</code> / <code>thermite pull</code>), 20th ergonomic CLI <code>thermite explorer export</code>, grouped <code>analytics.query</code> engine + 1-minute <code>thermite_metric_samples</code> rollups (<code>CORE_ACTIONS</code> <code>80 → 84</code>), and always-enabled Core bundled <strong>Dashboards</strong> plugin (<code>#/plugins/dashboards</code>, <code>core: true</code>, 3 protected starters, 12-column drag-reorder editor, dual-mode <code>Table</code> widgets over <code>logs.query</code> &amp; <code>analytics.query</code>, and lazy-loaded <code>@iammrduncan/magnesium/charts</code> over <code>chart.js@^4.6.2</code> with <code>0 KB</code> in initial app entry bundle).
+            </p>
+          </div>
+          <div class="quick-launch-links" style="max-width:100%;">
+            <a class="btn btn-primary btn-sm" href="../phases/v1-mockup-parity.md">Phase Plan &amp; Scorecard</a>
+            <a class="btn btn-sm" href="../../../reference/api-mcp-cli.md">API / MCP / CLI Ref</a>
+            <a class="btn btn-sm" href="../../../v1-quickstart.md">Quickstart Guide</a>
+          </div>
+        </div>
+
         <!-- Built: Edit Existing Run: In-Place Campaign Editing, Judge Epochs & Paused-Run Recovery (Post-MVP Core) -->
         <div id="edit-existing-run-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Package for Edit Existing Run In-Place Campaign Editing Judge Epochs and Paused-Run Recovery">
           <div style="flex:1 1 260px;min-width:0;max-width:100%;">

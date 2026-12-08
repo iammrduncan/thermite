@@ -1,45 +1,87 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { z } from "zod";
 import {
   actionToJsonSchema,
   CORE_ACTIONS,
+  CORE_BUNDLED_PLUGIN_PREFIXES,
   type CoreActionHandlers,
   cliCommandPath,
   compileMcpTools,
   createDoorExecutor,
+  definePluginAction,
   getCoreAction,
   mcpToolName,
 } from "../src/api/index.ts";
+import { isThermiteError } from "../src/errors.ts";
 import { createGrantFromProfile } from "../src/policy/index.ts";
 import {
+  ANALYTICS_AGGREGATIONS,
+  ANALYTICS_DATASET_SPECS,
+  ANALYTICS_DATASETS,
+  ANALYTICS_DIMENSIONS,
+  ANALYTICS_GROUP_SQL_ALIASES,
+  ANALYTICS_MAX_BUCKETS,
+  ANALYTICS_MAX_GROUP_BY,
+  ANALYTICS_MAX_MEASURES,
+  ANALYTICS_MAX_SPAN_MS,
+  ANALYTICS_MEASURE_SQL_ALIASES,
+  AnalyticsQueryInputSchema,
+  AnalyticsQueryOutputSchema,
+  analyticsGroupSqlAlias,
+  analyticsMeasureSqlAlias,
   buildLogHistogramBuckets,
+  buildPlane1GitClonePath,
+  buildPlane1GitCloneUrl,
+  CSV_FORMULA_TRIGGER_RE,
   clampJobLogMaxBytes,
   computeLogHeadTailBudget,
   computeRetainedUntilMs,
+  DashboardSaveInputSchema,
+  DashboardSchema,
+  DashboardWidgetSchema,
   DEFAULT_LLM_PAYLOAD_BYTES,
   DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_MAX_JOB_LOG_BYTES,
   DEFAULT_MAX_TOTAL_LLM_BYTES,
   DEFAULT_MAX_TOTAL_LOG_BYTES,
+  dashboardWidgetToAnalyticsQuery,
+  dashboardWidgetToLogsQueryParams,
+  EXPORT_BATCH_SIZE,
+  ExplorerExportRequestSchema,
+  ExplorerExportTruncationNoticeSchema,
+  formatCsvCell,
+  formatCsvRow,
+  isAnalyticsDashboardWidget,
+  isExplorerQueryTableWidget,
   isSafeLlmHeader,
   isSensitiveJsonKey,
   LlmPayloadCaptureModeSchema,
+  LogEntrySchema,
   LogLevelSchema,
   LogSourceSchema,
   LogStreamSchema,
+  MAX_EXPORT_BYTES,
+  MAX_EXPORT_ROWS,
   MAX_FULL_LLM_PAYLOAD_BYTES,
+  MAX_LOG_CONTENT_PREVIEW_CHARS,
   ObservabilitySettingsPatchSchema,
   ObservabilitySettingsSchema,
   parseExcludeSpec,
   parseLeadingStepId,
+  parseLevelFilterValues,
   parseLogQuery,
   pickSafeLlmHeaders,
+  QuerySpecSchema,
+  resolveAnalyticsTimeRange,
+  resolveEffectiveTimeBucketSec,
   resolveObservabilitySettings,
   SAFE_LLM_HEADERS,
   scrubLlmPayload,
   scrubLogText,
   sliceUtf8HeadTail,
   utf8ByteLength,
+  validateAnalyticsQuerySpec,
 } from "../src/telemetry/index.ts";
 
 const NOW = Date.parse("2026-12-07T08:00:00Z");
@@ -613,9 +655,9 @@ describe("parseLogQuery & buildLogHistogramBuckets", () => {
   });
 });
 
-describe("Phase A CORE_ACTIONS (60 -> 80) & deferScopeToHandler / observability settings", () => {
+describe("Phase A CORE_ACTIONS (60 -> 84) & deferScopeToHandler / observability settings", () => {
   it("registers all 6 Phase A telemetry actions with exact routes, CLI paths, MCP readOnly & deferScopeToHandler", () => {
-    assert.equal(CORE_ACTIONS.length, 80);
+    assert.equal(CORE_ACTIONS.length, 84);
 
     const expected: readonly {
       name:
@@ -867,6 +909,753 @@ describe("Phase A CORE_ACTIONS (60 -> 80) & deferScopeToHandler / observability 
           "logs.query",
           {},
           { principalId: "worker-1", grant: owner, callerKind: "run_worker", nowMs: NOW },
+        ),
+      /excluded from the Door/i,
+    );
+  });
+});
+
+describe("Wave D Pure Sans-I/O Telemetry Primitives (query, analytics, dashboards, export)", () => {
+  it("parses comma-separated multi-value IN on level: without arbitrary boolean OR", () => {
+    assert.deepEqual(parseLevelFilterValues("error,warn"), ["error", "warn"]);
+    assert.deepEqual(parseLevelFilterValues(" ERROR , Warn , error , "), ["error", "warn"]);
+    assert.deepEqual(parseLevelFilterValues("error,bogus,info"), ["error", "info"]);
+    assert.deepEqual(parseLevelFilterValues("bogus,fatal"), []);
+
+    const q1 = parseLogQuery("level:error,warn");
+    assert.deepEqual(q1.include, [
+      { key: "level", rawKey: "level", value: "error", negated: false },
+      { key: "level", rawKey: "level", value: "warn", negated: false },
+    ]);
+    assert.deepEqual(q1.exclude, []);
+    assert.deepEqual(q1.terms, []);
+    assert.equal(q1.freeText, "");
+
+    const q2 = parseLogQuery('source:llm_request level:"ERROR,Warn" -level:debug,info timeout');
+    assert.deepEqual(q2.include, [
+      { key: "source", rawKey: "source", value: "llm_request", negated: false },
+      { key: "level", rawKey: "level", value: "error", negated: false },
+      { key: "level", rawKey: "level", value: "warn", negated: false },
+    ]);
+    assert.deepEqual(q2.exclude, [
+      { key: "level", rawKey: "level", value: "debug", negated: true },
+      { key: "level", rawKey: "level", value: "info", negated: true },
+    ]);
+    assert.deepEqual(q2.terms, ["timeout"]);
+
+    // Invalid-only level tokens fail closed as literal search terms rather than widening to all logs
+    const qBad = parseLogQuery("level:bogus,fatal");
+    assert.deepEqual(qBad.include, []);
+    assert.deepEqual(qBad.terms, ["level:bogus,fatal"]);
+
+    // No arbitrary boolean OR: literal "OR" stays a search term
+    const qOr = parseLogQuery("level:error OR level:warn");
+    assert.deepEqual(qOr.terms, ["OR"]);
+    assert.equal(qOr.include.length, 2);
+  });
+
+  it("validates AnalyticsQueryInputSchema across all 5 datasets, fixed SQL aliases, p50/p95, and explicit nowMs helpers", () => {
+    assert.deepEqual(ANALYTICS_DATASETS, [
+      "llm_requests",
+      "logs",
+      "attempts",
+      "events",
+      "machines",
+    ]);
+    assert.deepEqual(ANALYTICS_AGGREGATIONS, ["count", "sum", "avg", "min", "max", "p50", "p95"]);
+    assert.equal(ANALYTICS_DIMENSIONS.length, 13);
+    assert.equal(ANALYTICS_MAX_GROUP_BY, 3);
+    assert.equal(ANALYTICS_MAX_MEASURES, 6);
+    assert.deepEqual(ANALYTICS_GROUP_SQL_ALIASES, ["g0", "g1", "g2"]);
+    assert.deepEqual(ANALYTICS_MEASURE_SQL_ALIASES, ["m0", "m1", "m2", "m3", "m4", "m5"]);
+    assert.equal(analyticsGroupSqlAlias(0), "g0");
+    assert.equal(analyticsGroupSqlAlias(2), "g2");
+    assert.throws(
+      () => analyticsGroupSqlAlias(3),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    assert.equal(analyticsMeasureSqlAlias(0), "m0");
+    assert.equal(analyticsMeasureSqlAlias(5), "m5");
+    assert.throws(
+      () => analyticsMeasureSqlAlias(6),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+
+    // Worked example (a): token usage by model x run
+    const validTokens = AnalyticsQueryInputSchema.parse({
+      dataset: "llm_requests",
+      measures: [{ agg: "sum", field: "total_tokens", alias: "tokens" }],
+      groupBy: ["model", "run_id"],
+      fromMs: NOW - 86_400_000,
+      toMs: NOW,
+      orderBy: [{ field: "tokens", dir: "desc" }],
+      limit: 100,
+    });
+    assert.equal(validTokens.dataset, "llm_requests");
+    assert.equal(validTokens.measures[0]?.alias, "tokens");
+
+    // Worked example (b): p50 & p95 latency with timeBucketSec
+    const validLatency = validateAnalyticsQuerySpec({
+      dataset: "llm_requests",
+      measures: [
+        { agg: "p50", field: "duration_ms", alias: "p50_ms" },
+        { agg: "p95", field: "duration_ms", alias: "p95_ms" },
+        { agg: "count", alias: "requests" },
+      ],
+      groupBy: ["model"],
+      timeBucketSec: 3600,
+      filters: [{ field: "provider", op: "in", value: ["anthropic", "openai"] }],
+      orderBy: [{ field: "bucket_ms", dir: "asc" }],
+      limit: 240,
+    });
+    assert.equal(validLatency.measures.length, 3);
+    assert.equal(validLatency.timeBucketSec, 3600);
+
+    // All 5 datasets accept valid count / dataset-specific queries
+    for (const ds of ANALYTICS_DATASETS) {
+      const dims = ANALYTICS_DATASET_SPECS[ds].dimensions.slice(0, 1);
+      const parsed = QuerySpecSchema.safeParse({
+        dataset: ds,
+        measures: [{ agg: "count", alias: "n" }],
+        groupBy: [...dims],
+      });
+      assert.equal(parsed.success, true, `dataset ${ds} count query should pass`);
+    }
+
+    // Reject > 3 groupBy, > 6 measures, invalid dataset, cross-dataset dimension/measure, SQL injection in alias/field/orderBy
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        groupBy: ["model", "provider", "run_id", "role"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: Array.from({ length: 7 }, (_, i) => ({ agg: "count", alias: `c_${i}` })),
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "events",
+        measures: [{ agg: "sum", field: "total_tokens", alias: "x" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "logs",
+        measures: [{ agg: "count", alias: "n" }],
+        groupBy: ["model"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "sum", field: "duration_ms", alias: "x; DROP TABLE users" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "sum", alias: "missing_field" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        orderBy: [{ field: "bucket_ms", dir: "asc" }], // timeBucketSec absent
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        orderBy: [{ field: "unknown_col", dir: "desc" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        filters: [{ field: "model", op: "in", value: "claude" }], // must be array
+      }).success,
+      false,
+    );
+    assert.equal(
+      AnalyticsQueryInputSchema.safeParse({
+        dataset: "llm_requests",
+        measures: [{ agg: "count", alias: "n" }],
+        fromMs: NOW - ANALYTICS_MAX_SPAN_MS - 1,
+        toMs: NOW,
+      }).success,
+      false,
+    );
+
+    // Explicit nowMs time range resolution & bucket auto-widening (> 240 buckets)
+    const defRange = resolveAnalyticsTimeRange({}, NOW);
+    assert.deepEqual(defRange, { fromMs: NOW - 86_400_000, toMs: NOW });
+    assert.deepEqual(resolveAnalyticsTimeRange({ timeRange: "1h" }, NOW), {
+      fromMs: NOW - 3_600_000,
+      toMs: NOW,
+    });
+    assert.throws(
+      () => resolveAnalyticsTimeRange({ fromMs: NOW + 1000, toMs: NOW }, NOW),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    assert.throws(
+      () => resolveAnalyticsTimeRange({ fromMs: NOW - ANALYTICS_MAX_SPAN_MS - 10 }, NOW),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+
+    assert.equal(resolveEffectiveTimeBucketSec(NOW - 86_400_000, NOW, undefined), null);
+    assert.equal(resolveEffectiveTimeBucketSec(NOW - 86_400_000, NOW, 3600), 3600);
+    const widened24h = resolveEffectiveTimeBucketSec(NOW - 86_400_000, NOW, 60);
+    assert.ok(widened24h !== null && widened24h > 60);
+    assert.ok(86_400_000 / (widened24h * 1000) <= ANALYTICS_MAX_BUCKETS);
+    const widened90d = resolveEffectiveTimeBucketSec(NOW - ANALYTICS_MAX_SPAN_MS, NOW, 3600);
+    assert.ok(widened90d !== null && widened90d > 3600);
+    assert.ok(ANALYTICS_MAX_SPAN_MS / (widened90d * 1000) <= ANALYTICS_MAX_BUCKETS);
+
+    // Output schema check
+    assert.equal(
+      AnalyticsQueryOutputSchema.safeParse({
+        dataset: "llm_requests",
+        effectiveBucketSec: 3600,
+        fromMs: NOW - 86_400_000,
+        toMs: NOW,
+        rows: [
+          { bucket_ms: NOW - 3_600_000, model: "claude-sonnet-4-5", p95_ms: 1420.5, note: null },
+        ],
+        truncated: false,
+      }).success,
+      true,
+    );
+  });
+
+  it("validates DashboardWidgetSchema (query & rollup modes) and DashboardSchema", () => {
+    const queryWidget = DashboardWidgetSchema.parse({
+      id: "w-llm-table",
+      title: "Last 20 LLM Requests",
+      type: "table",
+      tableMode: "query",
+      colSpan: 12,
+      savedViewId: "view-llm-spend",
+      explorerQuery: "source:llm_request level:error,warn",
+      rowLimit: 20,
+      rowSort: "slowest",
+      columns: ["time", "source", "run", "metrics", "content"],
+      includeContentPreview: true,
+    });
+    assert.equal(isExplorerQueryTableWidget(queryWidget), true);
+    assert.equal(isAnalyticsDashboardWidget(queryWidget), false);
+    if (isExplorerQueryTableWidget(queryWidget)) {
+      const logsParams = dashboardWidgetToLogsQueryParams(queryWidget, {
+        fromMs: NOW - 3_600_000,
+        toMs: NOW,
+      });
+      assert.deepEqual(logsParams, {
+        q: "source:llm_request level:error,warn",
+        limit: 20,
+        sort: "duration",
+        order: "desc",
+        includeContentPreview: true,
+        fromMs: NOW - 3_600_000,
+        toMs: NOW,
+      });
+    }
+
+    const rollupWidget = DashboardWidgetSchema.parse({
+      id: "w-gpu-rollup",
+      title: "Machine Telemetry Snapshot",
+      type: "table",
+      tableMode: "rollup",
+      colSpan: 12,
+      dataset: "machines",
+      measures: [{ agg: "avg", field: "val_avg", alias: "gpu_util" }],
+      groupBy: ["machine_id"],
+      timeRange: "24h",
+    });
+    assert.equal(isExplorerQueryTableWidget(rollupWidget), false);
+    assert.equal(isAnalyticsDashboardWidget(rollupWidget), true);
+    if (isAnalyticsDashboardWidget(rollupWidget)) {
+      const aq = dashboardWidgetToAnalyticsQuery(rollupWidget, {
+        fromMs: NOW - 86_400_000,
+        toMs: NOW,
+      });
+      assert.equal(aq.dataset, "machines");
+      assert.equal(aq.measures[0]?.alias, "gpu_util");
+      assert.equal(aq.fromMs, NOW - 86_400_000);
+    }
+
+    const barWidget = DashboardWidgetSchema.parse({
+      id: "w-llm-cost",
+      title: "Token Spend by Model",
+      type: "bar",
+      colSpan: 6,
+      dataset: "llm_requests",
+      measures: [{ agg: "sum", field: "cost_usd", alias: "spend_usd" }],
+      groupBy: ["model"],
+      orderBy: [{ field: "spend_usd", dir: "desc" }],
+    });
+    const lineWidget = DashboardWidgetSchema.parse({
+      id: "w-llm-latency",
+      title: "p50 / p95 Request Latency",
+      type: "line",
+      colSpan: 6,
+      dataset: "llm_requests",
+      measures: [
+        { agg: "p50", field: "duration_ms", alias: "p50_ms" },
+        { agg: "p95", field: "duration_ms", alias: "p95_ms" },
+      ],
+      groupBy: ["model"],
+      timeBucketSec: 3600,
+    });
+    const statWidget = DashboardWidgetSchema.parse({
+      id: "w-total-tokens",
+      title: "Total Tokens",
+      type: "stat",
+      colSpan: 4,
+      dataset: "llm_requests",
+      measures: [{ agg: "sum", field: "total_tokens", alias: "tokens" }],
+    });
+
+    const dash = DashboardSchema.parse({
+      id: "dash-llm-analytics",
+      name: "Token & LLM Request Analytics",
+      description: "Starter dashboard",
+      builtin: true,
+      scope: "workspace",
+      version: 1,
+      defaultWindow: "24h",
+      widgets: [statWidget, barWidget, lineWidget, queryWidget, rollupWidget],
+      updatedAt: "2026-12-08T10:00:00Z",
+    });
+    assert.equal(dash.builtin, true);
+    assert.equal(dash.widgets.length, 5);
+
+    // Run-scoped & campaign-scoped dashboards require scopeId; workspace forbids scopeId
+    assert.equal(
+      DashboardSaveInputSchema.safeParse({
+        name: "Run view",
+        scope: "run",
+        scopeId: "run_01",
+        widgets: [statWidget],
+      }).success,
+      true,
+    );
+    assert.equal(
+      DashboardSaveInputSchema.safeParse({
+        name: "Missing scopeId",
+        scope: "campaign",
+        widgets: [statWidget],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DashboardSaveInputSchema.safeParse({
+        name: "Workspace with scopeId",
+        scope: "workspace",
+        scopeId: "run_01",
+        widgets: [statWidget],
+      }).success,
+      false,
+    );
+
+    // Reject invalid colSpan, missing tableMode on table, tableMode on bar, bad rowLimit, duplicate widget IDs
+    assert.equal(
+      DashboardWidgetSchema.safeParse({
+        id: "bad-span",
+        title: "Bad span",
+        type: "stat",
+        colSpan: 8,
+        dataset: "logs",
+        measures: [{ agg: "count", alias: "n" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DashboardWidgetSchema.safeParse({
+        id: "bad-table",
+        title: "Missing tableMode",
+        type: "table",
+        dataset: "logs",
+        measures: [{ agg: "count", alias: "n" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DashboardWidgetSchema.safeParse({
+        id: "bad-bar-mode",
+        title: "Bar with tableMode",
+        type: "bar",
+        tableMode: "rollup",
+        dataset: "logs",
+        measures: [{ agg: "count", alias: "n" }],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DashboardWidgetSchema.safeParse({
+        id: "bad-limit",
+        title: "Bad rowLimit",
+        type: "table",
+        tableMode: "query",
+        rowLimit: 25,
+      }).success,
+      false,
+    );
+    assert.equal(
+      DashboardSaveInputSchema.safeParse({
+        name: "Dup widgets",
+        widgets: [statWidget, statWidget],
+      }).success,
+      false,
+    );
+  });
+
+  it("validates ExplorerExportRequestSchema, RFC 4180 CSV formula neutralization, and buildPlane1GitCloneUrl", () => {
+    assert.equal(MAX_EXPORT_ROWS, 50_000);
+    assert.equal(MAX_EXPORT_BYTES, 100 * 1024 * 1024);
+    assert.equal(EXPORT_BATCH_SIZE, 500);
+    assert.equal(CSV_FORMULA_TRIGGER_RE.source, "^[\\t\\r]|^[ ]*[=+\\-@]");
+
+    const defExport = ExplorerExportRequestSchema.parse({});
+    assert.equal(defExport.format, "jsonl");
+    assert.equal(defExport.includePayloads, false);
+    assert.equal(defExport.maxRows, 50_000);
+
+    assert.equal(
+      ExplorerExportRequestSchema.safeParse({
+        format: "csv",
+        query: "level:error,warn",
+        savedViewId: "view-errors-24h",
+        source: "llm_request",
+        level: "error",
+        runId: "run_01",
+        campaignId: "camp_01",
+        sinceMs: NOW - 3_600_000,
+        untilMs: NOW,
+        includePayloads: true,
+        maxRows: 50_000,
+      }).success,
+      true,
+    );
+    assert.equal(ExplorerExportRequestSchema.safeParse({ maxRows: 50_001 }).success, false);
+    assert.equal(ExplorerExportRequestSchema.safeParse({ maxRows: 0 }).success, false);
+    assert.equal(
+      ExplorerExportRequestSchema.safeParse({ sinceMs: NOW, untilMs: NOW - 1 }).success,
+      false,
+    );
+    assert.equal(
+      ExplorerExportTruncationNoticeSchema.safeParse({
+        _thermiteExportNotice: "truncated",
+        reason: "max_bytes",
+        rowsWritten: 1200,
+        bytesWritten: MAX_EXPORT_BYTES,
+        nextCursor: "cur_1",
+      }).success,
+      true,
+    );
+
+    // Formula neutralization: strings ONLY — never mutate numbers, booleans, null, or undefined!
+    assert.equal(formatCsvCell(-42), "-42");
+    assert.equal(formatCsvCell(-0.0025), "-0.0025");
+    assert.equal(formatCsvCell(0), "0");
+    assert.equal(formatCsvCell(12345), "12345");
+    assert.equal(formatCsvCell(Number.NaN), "");
+    assert.equal(formatCsvCell(true), "true");
+    assert.equal(formatCsvCell(false), "false");
+    assert.equal(formatCsvCell(null), "");
+    assert.equal(formatCsvCell(undefined), "");
+
+    // String formula triggers: =, +, -, @, leading spaces + trigger, leading tab, leading CR
+    assert.equal(formatCsvCell("=SUM(A1:A10)"), "'=SUM(A1:A10)");
+    assert.equal(formatCsvCell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+    assert.equal(formatCsvCell("-1+1"), "'-1+1");
+    assert.equal(formatCsvCell("@SUM(1+1)"), "'@SUM(1+1)");
+    assert.equal(formatCsvCell("   =1+1"), "'   =1+1");
+    assert.equal(formatCsvCell("  -cmd"), "'  -cmd");
+    assert.equal(formatCsvCell("\t=1+1"), "'\t=1+1");
+    assert.equal(formatCsvCell("\tplain"), "'\tplain");
+    assert.equal(formatCsvCell("\r=1+1"), '"\'\r=1+1"');
+    assert.equal(formatCsvCell('=1,"2",3'), '"\'=1,""2"",3"');
+
+    // Normal strings stay unprefixed; RFC 4180 quotes commas/quotes/newlines cleanly
+    assert.equal(formatCsvCell("plain text"), "plain text");
+    assert.equal(formatCsvCell("  leading spaces ok"), "  leading spaces ok");
+    assert.equal(formatCsvCell('say "hi", now'), '"say ""hi"", now"');
+    assert.equal(formatCsvCell("line1\nline2"), '"line1\nline2"');
+
+    assert.equal(
+      formatCsvRow(["ok", -12.5, true, null, "=1+1", "a,b"]),
+      'ok,-12.5,true,,\'=1+1,"a,b"\r\n',
+    );
+
+    // Plane 1 Git clone URL & path encoding
+    assert.equal(buildPlane1GitClonePath("run_01"), "/git/runs/run_01.git");
+    assert.equal(
+      buildPlane1GitClonePath("run/../../etc?a=1#frag"),
+      "/git/runs/run%2F..%2F..%2Fetc%3Fa%3D1%23frag.git",
+    );
+    assert.equal(
+      buildPlane1GitCloneUrl("http://127.0.0.1:8800", "run_01"),
+      "http://127.0.0.1:8800/git/runs/run_01.git",
+    );
+    assert.equal(
+      buildPlane1GitCloneUrl("https://control.example/thermite///", "run with space:1"),
+      "https://control.example/thermite/git/runs/run%20with%20space%3A1.git",
+    );
+    assert.throws(
+      () => buildPlane1GitCloneUrl("javascript:alert(1)", "run_01"),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    assert.throws(
+      () => buildPlane1GitCloneUrl("https://control.example", "   "),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+  });
+
+  it("registers Wave D CORE_ACTIONS (80 -> 84), additive logs.query fields, and Core dashboards Door prefix", async () => {
+    assert.equal(CORE_ACTIONS.length, 84);
+    assert.equal(CORE_BUNDLED_PLUGIN_PREFIXES.includes("dashboards"), true);
+
+    // Additive logs.query fields & LogEntrySchema output fields
+    const lqDef = getCoreAction("logs.query");
+    assert.equal(
+      lqDef.input.safeParse({
+        sort: "duration",
+        includeContentPreview: true,
+        q: "level:error,warn",
+      }).success,
+      true,
+    );
+    assert.equal(lqDef.input.safeParse({ sort: "invalid" }).success, false);
+    assert.equal(
+      LogEntrySchema.safeParse({
+        id: "llm:req_1",
+        atMs: NOW,
+        seq: 1,
+        source: "llm_request",
+        stream: "llm",
+        level: "info",
+        runId: "run_1",
+        campaignId: "camp_1",
+        attemptId: null,
+        jobId: null,
+        stepId: null,
+        machineId: null,
+        laneId: null,
+        modelId: "claude-sonnet-4-5",
+        providerId: "anthropic",
+        requestId: "req_1",
+        outcome: "end_turn",
+        message: "claude-sonnet-4-5 1200 tok",
+        contentPreview: "Optimize inner GEMM loop...",
+        durationMs: 1420,
+      }).success,
+      true,
+    );
+    assert.equal(
+      LogEntrySchema.safeParse({
+        id: "llm:req_2",
+        atMs: NOW,
+        seq: 2,
+        source: "llm_request",
+        stream: "llm",
+        level: "info",
+        runId: "run_1",
+        campaignId: null,
+        attemptId: null,
+        jobId: null,
+        stepId: null,
+        machineId: null,
+        laneId: null,
+        modelId: null,
+        providerId: null,
+        requestId: "req_2",
+        outcome: null,
+        message: "too long preview",
+        contentPreview: "x".repeat(MAX_LOG_CONTENT_PREVIEW_CHARS + 1),
+      }).success,
+      false,
+    );
+
+    const waveDActions = [
+      {
+        name: "explorer.views_list",
+        method: "GET",
+        path: "/v1/explorer/views",
+        capability: "runs:read",
+        cliPath: "thermite explorer views",
+        mcpName: "explorer_views_list",
+        readOnly: true,
+        destructive: undefined,
+      },
+      {
+        name: "explorer.views_save",
+        method: "POST",
+        path: "/v1/explorer/views",
+        capability: "runs:write",
+        cliPath: "thermite explorer view-save",
+        mcpName: "explorer_views_save",
+        readOnly: undefined,
+        destructive: undefined,
+      },
+      {
+        name: "explorer.views_delete",
+        method: "DELETE",
+        path: "/v1/explorer/views/:viewId",
+        capability: "runs:write",
+        cliPath: "thermite explorer view-delete",
+        mcpName: "explorer_views_delete",
+        readOnly: undefined,
+        destructive: true,
+      },
+      {
+        name: "analytics.query",
+        method: "POST",
+        path: "/v1/analytics/query",
+        capability: "runs:read",
+        cliPath: "thermite analytics query",
+        mcpName: "analytics_query",
+        readOnly: true,
+        destructive: undefined,
+      },
+    ] as const;
+
+    for (const exp of waveDActions) {
+      const def = getCoreAction(exp.name);
+      assert.equal(def.http.method, exp.method);
+      assert.equal(def.http.path, exp.path);
+      assert.equal(def.capability, exp.capability);
+      assert.equal(def.deferScopeToHandler, true);
+      assert.equal(def.idempotent, true);
+      assert.equal(def.mcp?.readOnly, exp.readOnly);
+      assert.equal(def.mcp?.destructive, exp.destructive);
+      assert.equal(cliCommandPath(def), exp.cliPath);
+      assert.equal(mcpToolName(def), exp.mcpName);
+      assert.equal(actionToJsonSchema(def).type, "object");
+    }
+
+    // Verify viewer/operator/autonomous_delegate Door access for Wave D Core + Core dashboards plugin actions
+    const viewer = createGrantFromProfile({
+      id: "g-v",
+      label: "Viewer",
+      profile: "viewer",
+      grantedBy: "owner-1",
+    });
+    const operator = createGrantFromProfile({
+      id: "g-o",
+      label: "Operator",
+      profile: "operator",
+      grantedBy: "owner-1",
+    });
+    const delegate = createGrantFromProfile({
+      id: "g-d",
+      label: "Delegate",
+      profile: "autonomous_delegate",
+      grantedBy: "owner-1",
+    });
+
+    const waveDHandlers: CoreActionHandlers = {
+      "explorer.views_list": () => ({ views: [] }),
+      "explorer.views_save": (i) => ({
+        view: {
+          id: i.id ?? "v-1",
+          name: i.name,
+          description: i.description,
+          scopeRunIds: i.scopeRunIds ?? null,
+          scopeCampaignIds: i.scopeCampaignIds ?? null,
+          querySpec: i.querySpec,
+          createdAt: "2026-12-08T00:00:00Z",
+          updatedAt: "2026-12-08T00:00:00Z",
+        },
+      }),
+      "analytics.query": (i) => ({
+        dataset: i.dataset,
+        effectiveBucketSec: null,
+        fromMs: NOW - 86_400_000,
+        toMs: NOW,
+        rows: [],
+        truncated: false,
+      }),
+    };
+    const door = createDoorExecutor({
+      installedPluginPrefixes: ["git-sync"],
+      handlers: waveDHandlers,
+    });
+    door.registerPluginActions("dashboards", [
+      definePluginAction(
+        {
+          name: "dashboards.list",
+          summary: "List dashboards",
+          capability: "dashboards:read",
+          http: { method: "GET", path: "/v1/plugins/dashboards/items" },
+          input: z.object({}),
+          output: z.object({ dashboards: z.array(z.unknown()) }),
+          deferScopeToHandler: true,
+        },
+        () => ({ dashboards: [] }),
+      ),
+      definePluginAction(
+        {
+          name: "dashboards.save",
+          summary: "Save dashboard",
+          capability: "dashboards:write",
+          http: { method: "POST", path: "/v1/plugins/dashboards/items" },
+          input: z.object({ name: z.string().min(1) }),
+          output: z.object({ ok: z.literal(true) }),
+          deferScopeToHandler: true,
+        },
+        () => ({ ok: true as const }),
+      ),
+    ]);
+
+    assert.deepEqual(
+      await door.execute("dashboards.list", {}, { principalId: "v1", grant: viewer, nowMs: NOW }),
+      { dashboards: [] },
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "dashboards.save",
+          { name: "Blocked" },
+          { principalId: "v1", grant: viewer, nowMs: NOW },
+        ),
+      /lacks "dashboards:write"/,
+    );
+    assert.deepEqual(
+      await door.execute(
+        "dashboards.save",
+        { name: "Allowed" },
+        { principalId: "o1", grant: operator, nowMs: NOW },
+      ),
+      { ok: true },
+    );
+    assert.deepEqual(
+      await door.execute(
+        "dashboards.save",
+        { name: "Delegate allowed" },
+        { principalId: "d1", grant: delegate, nowMs: NOW },
+      ),
+      { ok: true },
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "analytics.query",
+          { dataset: "logs", measures: [{ agg: "count", alias: "n" }] },
+          { principalId: "w1", grant: delegate, callerKind: "run_worker", nowMs: NOW },
         ),
       /excluded from the Door/i,
     );

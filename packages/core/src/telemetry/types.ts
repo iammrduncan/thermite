@@ -61,7 +61,12 @@ export const DEFAULT_LOG_CHUNK_MAX_BYTES = 32_768; // 32 KiB
 export const DEFAULT_LOG_CHUNK_MAX_LINES = 250;
 export const DEFAULT_LOG_CHUNK_FLUSH_MS = 1_000;
 export const MAX_LOG_ENTRY_MESSAGE_BYTES = 8_192; // 8 KiB
+export const MAX_LOG_CONTENT_PREVIEW_CHARS = 240;
 export const DEFAULT_AGENT_TRACE_TURN_MAX_BYTES = 262_144; // 256 KiB
+
+export const LogSortSchema = z.enum(["time", "duration"]);
+export type LogSort = z.output<typeof LogSortSchema>;
+export const LOG_SORTS: readonly LogSort[] = LogSortSchema.options;
 
 export const SAFE_LLM_HEADERS = ["x-request-id", "anthropic-request-id", "retry-after"] as const;
 export type SafeLlmHeader = (typeof SAFE_LLM_HEADERS)[number];
@@ -183,6 +188,8 @@ export const LogEntrySchema = z.object({
   requestId: z.string().nullable(),
   outcome: z.string().nullable(),
   message: z.string(),
+  contentPreview: z.string().max(MAX_LOG_CONTENT_PREVIEW_CHARS).nullable().optional(),
+  durationMs: z.number().nonnegative().nullable().optional(),
   truncated: z.boolean().optional(),
   meta: z.record(z.string(), z.unknown()).optional(),
 });

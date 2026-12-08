@@ -417,7 +417,7 @@ function inferPluginCategory(name, ext) {
   if (name.startsWith("net-") || name.startsWith("p2p-")) return "networking";
   if (name === "machinelearning-models") return "artifacts";
   if (name === "git-sync") return "sync";
-  if (name === "nats") return "observability";
+  if (name === "nats" || name === "dashboards") return "observability";
   if (name.startsWith("judge-")) return "judge";
   return undefined;
 }
@@ -541,6 +541,7 @@ export function buildPluginsRegistry(rootDir, nowIso) {
       description,
       ...(license !== undefined ? { license } : {}),
       bundled: source.bundled,
+      ...(source.bundled && ext.core === true ? { core: true } : {}),
       ...(category !== undefined ? { category } : {}),
       provides,
       needs,
@@ -552,7 +553,7 @@ export function buildPluginsRegistry(rootDir, nowIso) {
     plugins.push(entry);
   }
 
-  for (const requiredBundled of ["git-sync", "nats"]) {
+  for (const requiredBundled of ["git-sync", "nats", "dashboards"]) {
     const found = plugins.find((p) => p.name === requiredBundled && p.bundled);
     if (!found) {
       throw new Error(

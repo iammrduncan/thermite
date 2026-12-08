@@ -456,6 +456,22 @@ thermite edit <runId> --yaml updated.yaml --confirm-comparability-break --calibr
 thermite runs get-campaign <runId> --json
 ```
 
+### Explorer Saved Views, Streaming Export & Core Dashboards
+
+- **Explorer (`#/explorer` — Logs & Events):** Filter durable attempt/prepare/system logs, agent traces, domain events, and scrubbed LLM exchanges with structured chips and comma-separated multi-value filters (for example `level:error,warn`, `source:attempt_log,prepare_log`, `run:<runId>`). Save and share custom filter presets in PostgreSQL (`explorer.views_{list,save,delete}`), share deep links via `#/explorer?view=<id>`, inspect full scrubbed prompts/tool calls/responses in the flat right-hand Inspector, and export matching rows as **JSONL** or **CSV** (RFC 4180 with formula neutralization, capped at `50,000` rows / `100 MiB` per request). For full repository history and code artifacts (Plane 1), the export dialog also provides copyable `git clone` and `thermite pull` commands.
+
+```sh
+# Stream filtered logs to stdout or a file (Plane 2 telemetry export)
+thermite explorer export --query "level:error,warn" --format jsonl --out errors.jsonl
+thermite explorer export --run <runId> --format csv --include-payloads --out run-logs.csv
+
+# Manage persisted Explorer Saved Views and run grouped analytics rollups
+thermite explorer views --json
+thermite analytics query --dataset llm_requests --measures '[{"agg":"sum","field":"cost_usd","alias":"spend"}]' --group-by '["model"]' --json
+```
+
+- **Core Dashboards (`#/plugins/dashboards`):** Ships as an always-enabled Core bundled plugin (`core: true`) in the main sidebar with three protected built-in starters (**Token & LLM Request Analytics**, **Run Reliability**, and **Compute & GPU Utilization**). Every chart renders via lazy-loaded `@iammrduncan/magnesium/charts` (`Chart.js`, zero initial-bundle weight outside Dashboards) over typed `analytics.query` rollups and `thermite_metric_samples`, while `Table` widgets support both live Explorer `logs.query` rows (with inline LLM prompt/response previews) and grouped `analytics.query` rollups. Click any chart bar or table row to drill straight into pre-filtered `#/explorer` logs, or click **Duplicate & edit** on a starter to customize a 12-column drag-and-drop dashboard (`thermite plugin dashboards list`).
+
 ### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)
 
 **Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.

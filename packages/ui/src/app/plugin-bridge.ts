@@ -17,7 +17,9 @@ export type PluginTabContext = {
   client: ThermiteClient;
   pluginId: string;
   navigate?: (hash: string) => void;
+  query?: string;
 };
+export type MagnesiumChartsModule = typeof import("@iammrduncan/magnesium/charts");
 export type PluginTabSpec = {
   id: string;
   label: string;
@@ -160,6 +162,7 @@ export interface ThermitePluginRuntime {
   readonly magnesium: Readonly<{
     readonly parts: typeof parts;
     readonly primitives: typeof primitives;
+    readonly loadCharts: () => Promise<MagnesiumChartsModule>;
   }>;
   readonly client: ThermiteClient;
   readonly navigate: (hash: string) => void;
@@ -395,6 +398,22 @@ export const goPluginHash = (h: string, onSetup?: (id: string) => void) => {
   window.location.hash = seg ? "#/setup" : h;
 };
 
+let chartsModulePromise: Promise<MagnesiumChartsModule> | null = null;
+
+/**
+ * Lazily loads `@iammrduncan/magnesium/charts` (and its `chart.js` dependency) in a dedicated
+ * Vite async chunk so non-Dashboard routes ship 0 KB of charting code in the initial bundle.
+ */
+export function loadCharts(): Promise<MagnesiumChartsModule> {
+  if (!chartsModulePromise) {
+    chartsModulePromise = import("@iammrduncan/magnesium/charts").catch((err) => {
+      chartsModulePromise = null;
+      throw err;
+    });
+  }
+  return chartsModulePromise;
+}
+
 export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePluginRuntime {
   const existing = Object.getOwnPropertyDescriptor(window, "__THERMITE_PLUGIN_RUNTIME__");
   if (existing?.value) return existing.value as ThermitePluginRuntime;
@@ -402,7 +421,7 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     version: THERMITE_VERSION,
     React,
     ReactDOM,
-    magnesium: Object.freeze({ parts, primitives }),
+    magnesium: Object.freeze({ parts, primitives, loadCharts }),
     client,
     navigate: (hash: string) => goPluginHash(hash),
     registerTab,

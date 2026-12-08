@@ -35,6 +35,8 @@ export const CONTROL_TABLES = [
   "thermite_log_streams",
   "thermite_log_chunks",
   "thermite_llm_requests",
+  "thermite_explorer_views",
+  "thermite_metric_samples",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -143,6 +145,13 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "ALTER TABLE kb_blobs ADD COLUMN IF NOT EXISTS filename TEXT",
     "ALTER TABLE kb_blobs ADD COLUMN IF NOT EXISTS raw_sha256 TEXT",
     "CREATE INDEX IF NOT EXISTS idx_kb_blobs_raw_sha256 ON kb_blobs (raw_sha256) WHERE raw_sha256 IS NOT NULL",
+  ]),
+  mig("014_explorer_views_metrics", "thermite_explorer_views", [
+    "CREATE TABLE IF NOT EXISTS thermite_explorer_views (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', scope_run_ids TEXT[], scope_campaign_ids TEXT[], query_spec JSONB NOT NULL, created_by TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE TABLE IF NOT EXISTS thermite_metric_samples (bucket_ms BIGINT NOT NULL, metric TEXT NOT NULL, scope_key TEXT NOT NULL, run_id TEXT, campaign_id TEXT, machine_id TEXT, sample_count INT NOT NULL DEFAULT 1, val_sum DOUBLE PRECISION NOT NULL, val_min DOUBLE PRECISION NOT NULL, val_max DOUBLE PRECISION NOT NULL, PRIMARY KEY (bucket_ms, metric, scope_key))",
+    "CREATE INDEX IF NOT EXISTS idx_metric_samples_run_bucket ON thermite_metric_samples (run_id, metric, bucket_ms DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_metric_samples_machine_bucket ON thermite_metric_samples (machine_id, metric, bucket_ms DESC) WHERE machine_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_metric_samples_bucket ON thermite_metric_samples (bucket_ms ASC)",
   ]),
 ];
 

@@ -352,7 +352,7 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
         assert.equal(rt1.server.door.getAction("p2p.status"), undefined);
         assert.deepEqual(
           (await rt1.server.door.execute("plugins.list", {}, auth)).plugins.filter(
-            (p) => p.name !== "nats",
+            (p) => p.name !== "nats" && p.name !== "dashboards",
           ),
           [],
         );

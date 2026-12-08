@@ -4,6 +4,7 @@ import { type ActionByName, CORE_ACTIONS, type CoreActionName, type OutputOf } f
 import type * as A from "./types.ts";
 
 export const PLUGIN_SLUG_RE = /^[a-z][a-z0-9-]*$/;
+export const CORE_BUNDLED_PLUGIN_PREFIXES = ["dashboards"] as const;
 const PLUGIN_VERB_RE = /^[a-z][a-z0-9_-]*$/;
 type Entry = {
   readonly def: A.ActionDef;
@@ -79,7 +80,15 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
     if (!entry) fail("NOT_FOUND", `Unknown action "${name}".`);
     const { def, handler } = entry;
     const mOpts = opts.installedPluginPrefixes
-      ? { installedPluginPrefixes: [...new Set([...opts.installedPluginPrefixes, ...plugins])] }
+      ? {
+          installedPluginPrefixes: [
+            ...new Set([
+              ...opts.installedPluginPrefixes,
+              ...CORE_BUNDLED_PLUGIN_PREFIXES,
+              ...plugins,
+            ]),
+          ],
+        }
       : undefined;
     const caller = auth.callerKind ? { callerKind: auth.callerKind } : {};
     const pre = checkPolicyAccess(auth.grant, def.capability, auth.nowMs, { ...mOpts, ...caller });

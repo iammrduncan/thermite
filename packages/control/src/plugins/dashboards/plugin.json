@@ -1,0 +1,20 @@
+{
+  "name": "dashboards",
+  "version": "1.0.0",
+  "description": "Core telemetry dashboards with protected starters, lazy Chart.js visualizations, dual-mode Explorer query & analytics rollup tables, and 12-column custom layouts.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "category": "observability",
+      "core": true,
+      "defaultEnabled": true,
+      "control": "./src/index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/dashboards/ui.js",
+      "migrations": "./migrations",
+      "uiSlots": ["nav.item"],
+      "provides": ["dashboards:read", "dashboards:write"]
+    }
+  }
+}

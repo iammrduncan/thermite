@@ -16,7 +16,12 @@ import {
   evaluatePolicy,
   type PolicyGrant,
 } from "@thermite/core/policy";
-import { type LogEntry, parseExcludeSpec, parseLogQuery } from "@thermite/core/telemetry";
+import {
+  type LogEntry,
+  type ObservabilitySettings,
+  parseExcludeSpec,
+  parseLogQuery,
+} from "@thermite/core/telemetry";
 import { z } from "zod";
 import * as A from "../auth/index.ts";
 import type { ControlBus, LiveMessage, SubscriptionHandle } from "../bus/index.ts";
@@ -31,7 +36,12 @@ import {
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
 import type { ControlRecord } from "../record/index.ts";
-import type { LlmExchangeStore, LogIngestWriter } from "../telemetry/index.ts";
+import {
+  handleExplorerExport,
+  type LlmExchangeStore,
+  type LogIngestWriter,
+  type TelemetryQueryStore,
+} from "../telemetry/index.ts";
 import { handleMcpRpc, rpcError, stripLegacyActionInput } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
 
@@ -304,6 +314,12 @@ export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
   },
   {
     method: "POST",
+    path: "/v1/explorer/export",
+    bucket: "transport",
+    reason: "Streaming Plane 2 Explorer JSONL/CSV log export.",
+  },
+  {
+    method: "POST",
     path: "/v1/machines/preflight",
     bucket: "transport",
     reason: "Pre-enrollment join-token check.",
@@ -339,6 +355,9 @@ type O2 = {
   record?: ControlRecord;
   logIngestWriter?: LogIngestWriter;
   llmExchangeStore?: LlmExchangeStore;
+  telemetryStore?: TelemetryQueryStore;
+  getObservabilitySettings?: () => ObservabilitySettings;
+  exportMaxBytes?: number;
   subscribeLiveDomainEvents?: (listener: (entry: LogEntry) => void) => () => void;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
@@ -1393,6 +1412,19 @@ export function createRestHandler(opts: RestHandlerOptions) {
           logIngestWriter: opts.logIngestWriter,
           llmExchangeStore: opts.llmExchangeStore,
           subscribeLiveDomainEvents: opts.subscribeLiveDomainEvents,
+        });
+      }
+      if (key === "POST /v1/explorer/export") {
+        const rawBody = await readJson(req);
+        return await handleExplorerExport(req, res, {
+          sql,
+          authOpts: authOpts(),
+          rawBody,
+          record: opts.record,
+          telemetryStore: opts.telemetryStore,
+          getObservabilitySettings: opts.getObservabilitySettings,
+          now,
+          ...(opts.exportMaxBytes !== undefined ? { maxBytes: opts.exportMaxBytes } : {}),
         });
       }
       if (key === "POST /v1/machines/preflight") {

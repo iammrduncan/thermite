@@ -125,6 +125,7 @@ export interface ExplorerRouteQuery {
   readonly q?: string;
   readonly from?: string;
   readonly to?: string;
+  readonly view?: string;
 }
 
 export type Route =
@@ -134,7 +135,7 @@ export type Route =
   | { kind: "explorer"; runId?: string; query: ExplorerRouteQuery }
   | { kind: "setup"; section?: string }
   | { kind: "run"; runId: string; configSection?: string; attemptId?: string }
-  | { kind: "plugin"; pluginId: string };
+  | { kind: "plugin"; pluginId: string; query?: string };
 
 const EXPLORER_QUERY_KEYS = [
   "run",
@@ -150,6 +151,7 @@ const EXPLORER_QUERY_KEYS = [
   "q",
   "from",
   "to",
+  "view",
 ] as const;
 
 export function parseExplorerQuery(rawQuery: string): ExplorerRouteQuery {
@@ -211,7 +213,11 @@ export function parseHash(raw: string): Route {
     };
   }
   if (path.startsWith("plugins/") && path.length > 8) {
-    return { kind: "plugin", pluginId: safeDecode(path.slice(8)) };
+    return {
+      kind: "plugin",
+      pluginId: safeDecode(path.slice(8)),
+      ...(query ? { query } : {}),
+    };
   }
   return { kind: "home" };
 }
@@ -243,22 +249,26 @@ function PluginBody({
   tab,
   client,
   navigate,
+  query,
 }: {
   tab: PluginTabSpec;
   client: ThermiteClient;
   navigate: (hash: string) => void;
+  query?: string;
 }) {
-  return <>{tab.render({ client, pluginId: tab.id, navigate })}</>;
+  return <>{tab.render({ client, pluginId: tab.id, navigate, ...(query ? { query } : {}) })}</>;
 }
 
 function PluginTabHost({
   tab,
   client,
   navigate,
+  query,
 }: {
   tab: PluginTabSpec | undefined;
   client: ThermiteClient;
   navigate: (hash: string) => void;
+  query?: string;
 }) {
   if (!tab)
     return (
@@ -281,7 +291,7 @@ function PluginTabHost({
         className="flex min-h-0 flex-1 flex-col overflow-y-auto"
       >
         <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
-          <PluginBody tab={tab} client={client} navigate={navigate} />
+          <PluginBody tab={tab} client={client} navigate={navigate} query={query} />
         </PluginErrorBoundary>
       </div>
     );
@@ -289,7 +299,7 @@ function PluginTabHost({
   return (
     <M.Screen kind="tool" title={tab.label} sentence={`Provided by ${tab.pluginName}.`}>
       <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
-        <PluginBody tab={tab} client={client} navigate={navigate} />
+        <PluginBody tab={tab} client={client} navigate={navigate} query={query} />
       </PluginErrorBoundary>
     </M.Screen>
   );
@@ -860,6 +870,7 @@ export function App() {
           tab={pluginTabs.find((t) => t.id === route.pluginId)}
           client={client}
           navigate={navigate}
+          query={route.query}
         />
       )}
     </M.Frame>

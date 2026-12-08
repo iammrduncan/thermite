@@ -181,7 +181,7 @@ test("migrations 011_git_credentials & 012_telemetry_logs are idempotent and wir
   try {
     await migrateControlDb(sql);
     await migrateControlDb(sql);
-    assert.equal(CONTROL_TABLES.length, 27);
+    assert.equal(CONTROL_TABLES.length, 29);
 
     const secrets = await createSecretsStore(sql, path.join(dir, "secret.key"));
     const store = createGitCredentialStore(sql, secrets);

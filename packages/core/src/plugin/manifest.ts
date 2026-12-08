@@ -88,6 +88,7 @@ const thermiteExt = z
     category: z.string().trim().min(1).max(64).optional(),
     provides: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
     defaultEnabled: optB,
+    core: optB,
     ui: z.union([relPath, PluginUiSchema]).optional(),
     theme: ThemeMetaSchema.optional(),
     settings: z.array(setting).optional(),

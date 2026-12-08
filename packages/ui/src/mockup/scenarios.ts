@@ -9,6 +9,7 @@ import {
   DEFAULT_LLM_PAYLOAD_BYTES,
   DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_MAX_JOB_LOG_BYTES,
+  type ExplorerView,
   type LlmPayloadCaptureMode,
   type LlmRequestSummary,
   type LogEntry,
@@ -160,6 +161,7 @@ export interface MockControlState {
   events: MockEvent[];
   logs: LogEntry[];
   llmRequests: MockLlmRequest[];
+  explorerViews: ExplorerView[];
   settings: {
     onboarding: Record<string, unknown>;
     git: { mode: "push" | "pr" | "tag" | "none"; remote: string };
@@ -225,6 +227,15 @@ function defaultProviderCatalog(): MockProviderCatalog[] {
 function defaultPlugins(): { plugins: MockPlugin[]; available: MockPluginCatalogItem[] } {
   return {
     plugins: [
+      {
+        name: "dashboards",
+        version: "1.0.0",
+        description: "Built-in telemetry and run analytics dashboards.",
+        enabled: true,
+        core: true,
+        bundled: true,
+        uiEntry: "/v1/plugins/dashboards/ui.js",
+      },
       {
         name: "p2p-webrtc",
         version: "1.0.0",
@@ -667,6 +678,20 @@ export function createMockState(
       events: [],
       logs: [],
       llmRequests: [],
+      explorerViews: [
+        {
+          id: "builtin-errors-warnings",
+          name: "Errors & warnings",
+          description: "Error and warning entries across all sources.",
+          builtin: true,
+          scopeRunIds: null,
+          scopeCampaignIds: null,
+          querySpec: { q: "level:error,warn" },
+          createdBy: "system",
+          createdAt: isoOffset(60),
+          updatedAt: isoOffset(60),
+        },
+      ],
       settings: {
         ...defaultSettings(),
         onboarding: { completed: true, step: 3 },
@@ -1949,6 +1974,44 @@ export function createMockState(
     ],
     logs,
     llmRequests,
+    explorerViews: [
+      {
+        id: "builtin-errors-warnings",
+        name: "Errors & warnings",
+        description: "Error and warning entries across all sources.",
+        builtin: true,
+        scopeRunIds: null,
+        scopeCampaignIds: null,
+        querySpec: { q: "level:error,warn" },
+        createdBy: "system",
+        createdAt: isoOffset(120),
+        updatedAt: isoOffset(120),
+      },
+      {
+        id: "builtin-llm-requests",
+        name: "LLM requests & spend",
+        description: "All LLM request/response records with token and latency telemetry.",
+        builtin: true,
+        scopeRunIds: null,
+        scopeCampaignIds: null,
+        querySpec: { sources: ["llm_request"] },
+        createdBy: "system",
+        createdAt: isoOffset(120),
+        updatedAt: isoOffset(120),
+      },
+      {
+        id: "view_cuda_stderr",
+        name: "CUDA worker stderr",
+        description: "Stderr lines emitted during CUDA kernel port attempts.",
+        builtin: false,
+        scopeRunIds: ["run_goal_cuda"],
+        scopeCampaignIds: null,
+        querySpec: { streams: ["stderr"], runId: "run_goal_cuda" },
+        createdBy: "owner",
+        createdAt: isoOffset(30),
+        updatedAt: isoOffset(30),
+      },
+    ],
     settings: defaultSettings(),
     nextSeq: 200,
   };

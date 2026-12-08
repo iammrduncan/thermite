@@ -10,6 +10,8 @@ import type { TaskScope } from "../lib/task-scope.ts";
 
 export const DEFAULT_LOG_GC_BATCH_SIZE = 500;
 export const DEFAULT_LLM_GC_BATCH_SIZE = 1_000;
+export const DEFAULT_METRIC_GC_BATCH_SIZE = 5_000;
+export const DEFAULT_METRIC_RETENTION_DAYS = 30;
 export const DEFAULT_GC_WATERMARK_RATIO = 0.9;
 export const DEFAULT_GC_INTERVAL_MS = 15 * 60 * 1_000;
 export const DEFAULT_GC_JITTER_MS = 60_000;
@@ -20,9 +22,11 @@ export type TelemetryGcOptions = Readonly<{
   activeRunningRunIds?: readonly string[];
   maxTotalLogBytes?: number;
   maxTotalLlmBytes?: number;
+  metricRetentionDays?: number;
   watermarkRatio?: number;
   logBatchSize?: number;
   llmBatchSize?: number;
+  metricBatchSize?: number;
   signal?: AbortSignal;
 }>;
 
@@ -31,6 +35,7 @@ export type TelemetryGcResult = Readonly<{
   expiredLogBytes: number;
   expiredLlmRequests: number;
   expiredLlmBytes: number;
+  expiredMetricSamples: number;
   evictedLogStreams: number;
   evictedLogBytes: number;
   evictedLlmRequests: number;
@@ -67,6 +72,58 @@ function qSql<T extends Record<string, unknown>>(
 
 function num(v: unknown): number {
   return Number(v ?? 0);
+}
+
+const MS_PER_DAY = 86_400_000;
+
+export type MetricGcOptions = Readonly<{
+  nowMs?: number;
+  retentionDays?: number;
+  batchSize?: number;
+  signal?: AbortSignal;
+}>;
+
+/**
+ * Deletes `thermite_metric_samples` older than `retentionDays` (default 30d) in bounded
+ * `LIMIT 5000` CTE batches to avoid long table locks on PostgreSQL 18 and PGlite.
+ */
+export async function gcExpiredMetricSamples(
+  sql: PluginSql,
+  opts?: MetricGcOptions,
+): Promise<number> {
+  const nowMs = Math.floor(opts?.nowMs ?? Date.now());
+  const retentionDays = Math.max(
+    1,
+    Math.floor(opts?.retentionDays ?? DEFAULT_METRIC_RETENTION_DAYS),
+  );
+  const batchSize = Math.max(1, Math.floor(opts?.batchSize ?? DEFAULT_METRIC_GC_BATCH_SIZE));
+  const cutoffMs = nowMs - retentionDays * MS_PER_DAY;
+  let deletedTotal = 0;
+
+  while (!opts?.signal?.aborted) {
+    const rows = await qSql<{ bucket_ms: string | number }>(
+      sql,
+      `WITH doomed AS (
+         SELECT bucket_ms, metric, scope_key
+         FROM thermite_metric_samples
+         WHERE bucket_ms < $1::bigint
+         ORDER BY bucket_ms ASC, metric ASC, scope_key ASC
+         LIMIT $2
+       )
+       DELETE FROM thermite_metric_samples m
+       USING doomed d
+       WHERE m.bucket_ms = d.bucket_ms
+         AND m.metric = d.metric
+         AND m.scope_key = d.scope_key
+       RETURNING m.bucket_ms`,
+      [cutoffMs, batchSize],
+    );
+    if (rows.length === 0) break;
+    deletedTotal += rows.length;
+    if (rows.length < batchSize) break;
+  }
+
+  return deletedTotal;
 }
 
 export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<TelemetryGcResult> {
@@ -301,11 +358,20 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
     }
   }
 
+  // 5. Delete expired 1-minute metric rollup samples (> 30d) in bounded LIMIT 5000 CTE batches.
+  const expiredMetricSamples = await gcExpiredMetricSamples(sql, {
+    nowMs,
+    retentionDays: opts.metricRetentionDays,
+    batchSize: opts.metricBatchSize,
+    signal,
+  });
+
   return {
     expiredLogStreams,
     expiredLogBytes,
     expiredLlmRequests,
     expiredLlmBytes,
+    expiredMetricSamples,
     evictedLogStreams,
     evictedLogBytes,
     evictedLlmRequests,
