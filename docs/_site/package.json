@@ -14,15 +14,15 @@
     "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview"
   },
   "dependencies": {
-    "@astrojs/markdown-remark": "7.3.6",
+    "@astrojs/markdown-remark": "7.3.10",
     "@astrojs/starlight": "0.42.10",
     "@fontsource-variable/geist": "5.3.0",
     "@fontsource-variable/geist-mono": "5.3.0",
-    "astro": "7.4.7",
-    "astro-mermaid": "2.2.0",
-    "mermaid": "12.3.0",
-    "sharp": "0.35.5",
-    "starlight-links-validator": "0.27.0",
+    "astro": "7.4.14",
+    "astro-mermaid": "2.2.1",
+    "mermaid": "12.4.1",
+    "sharp": "0.35.6",
+    "starlight-links-validator": "0.27.1",
     "starlight-llms-txt": "0.12.0"
   },
   "overrides": {
