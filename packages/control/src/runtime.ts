@@ -58,6 +58,7 @@ import {
   PREP_TOKEN_GRACE_MS,
   type ResourceAllocation,
   type ResourceLease,
+  type ResourcePoolEntry,
   type RunGitMode,
   type RunState,
   type RuntimePrepareStage,
@@ -438,6 +439,32 @@ function canAdmitExcludingJob(
   return canAdmitJobOnMachine({ jobs: filteredJobs }, filteredMachine, lease);
 }
 
+function resolvePoolDeviceIds(
+  pool: ResourcePoolEntry | undefined,
+  machine: MachineState,
+): string[] {
+  if (!pool) return [];
+  const raw: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      raw.push(id);
+    }
+  };
+  if (pool.devices?.length) {
+    for (const d of pool.devices) add(d.deviceId);
+  }
+  if (pool.deviceIds?.length) {
+    for (const id of pool.deviceIds) add(id);
+  }
+  if (raw.length === 0) return [];
+  if (machine.devices.length === 0) return raw;
+  const existing = new Set(machine.devices.map((d) => d.id));
+  const matched = raw.filter((id) => existing.has(id));
+  return matched.length > 0 ? matched : raw;
+}
+
 function buildJobResourceLease(opts: {
   run: RunState | undefined;
   manifest: CampaignManifest;
@@ -449,21 +476,6 @@ function buildJobResourceLease(opts: {
 }): ResourceLease {
   const { run, manifest, machine, deviceIds, executionRole, laneId, poolId } = opts;
   const gpuPool = isGpuDevicePool(manifest.device);
-  const firstDev =
-    deviceIds.length > 0 ? machine.devices.find((d) => d.id === deviceIds[0]) : undefined;
-  const isMigDev = firstDev?.fractionalCapabilities?.migInstance === true;
-
-  if (executionRole === "clean_room") {
-    return {
-      gpuMilliShare: gpuPool && deviceIds.length > 0 ? WHOLE_GPU_MILLI_SHARE * deviceIds.length : 0,
-      ...(deviceIds.length > 0 ? { deviceIds: [...deviceIds] } : {}),
-      exclusive: true,
-      ...(gpuPool && deviceIds.length > 0
-        ? { isolationMode: (isMigDev ? "mig" : "exclusive") as GpuIsolationMode }
-        : {}),
-    };
-  }
-
   const pools = run?.config.resources?.pools ?? manifest.resources?.pools ?? [];
   const parallelism = run?.config.parallelism ?? manifest.parallelism;
   const isWorkerPreview = executionRole === "worker_preview";
@@ -483,17 +495,75 @@ function buildJobResourceLease(opts: {
     orderedPools.find((p) => p.machineId === machine.machineId) ??
     orderedPools.find((p) => !p.machineId) ??
     orderedPools[0];
+
+  const poolDeviceIds = resolvePoolDeviceIds(matchedPool, machine);
+  const effectiveDeviceIds = poolDeviceIds.length > 0 ? poolDeviceIds : [...deviceIds];
+  const firstDev =
+    effectiveDeviceIds.length > 0
+      ? machine.devices.find((d) => d.id === effectiveDeviceIds[0])
+      : undefined;
+  const isMigDev = firstDev?.fractionalCapabilities?.migInstance === true;
+
   const demand = isWorkerPreview
     ? (parallelism?.workerDemand ?? parallelism?.experimentDemand)
     : (parallelism?.judgeDemand ?? parallelism?.experimentDemand);
+  const slotRes = matchedPool
+    ? computePoolSlots({
+        pool: matchedPool,
+        machine,
+        demand,
+        devicePool: manifest.device,
+      })
+    : undefined;
+  const slotDivisor = Math.max(1, slotRes?.effectiveSlots ?? 1);
+  const perSlotCpuCores =
+    demand?.cpuCores ??
+    (matchedPool?.cpuCores !== undefined
+      ? slotDivisor > 1
+        ? Math.max(0.25, Math.floor((matchedPool.cpuCores / slotDivisor) * 100) / 100)
+        : matchedPool.cpuCores
+      : undefined);
+  const perSlotMemoryMb =
+    demand?.memoryMb ??
+    (matchedPool?.memoryMb !== undefined
+      ? slotDivisor > 1
+        ? Math.max(256, Math.floor(matchedPool.memoryMb / slotDivisor))
+        : matchedPool.memoryMb
+      : undefined);
+  const perSlotDiskMb =
+    demand?.diskMb ??
+    (matchedPool?.diskMb !== undefined
+      ? slotDivisor > 1
+        ? Math.max(256, Math.floor(matchedPool.diskMb / slotDivisor))
+        : matchedPool.diskMb
+      : undefined);
+
+  if (executionRole === "clean_room") {
+    return {
+      gpuMilliShare:
+        gpuPool && effectiveDeviceIds.length > 0
+          ? WHOLE_GPU_MILLI_SHARE * effectiveDeviceIds.length
+          : 0,
+      ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
+      ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
+      ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
+      ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
+      ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
+      exclusive: true,
+      ...(gpuPool && effectiveDeviceIds.length > 0
+        ? { isolationMode: (isMigDev ? "mig" : "exclusive") as GpuIsolationMode }
+        : {}),
+    };
+  }
 
   let gpuMilliShare = 0;
-  if (gpuPool && deviceIds.length > 0) {
+  if (gpuPool && effectiveDeviceIds.length > 0) {
     if (demand?.gpuShare !== undefined) {
       gpuMilliShare = Math.max(0, toGpuMilliShare(demand.gpuShare));
     } else if (matchedPool?.devices?.length) {
       const devSpec =
-        matchedPool.devices.find((d) => deviceIds.includes(d.deviceId)) ?? matchedPool.devices[0];
+        matchedPool.devices.find((d) => effectiveDeviceIds.includes(d.deviceId)) ??
+        matchedPool.devices[0];
       gpuMilliShare =
         devSpec?.gpuMilliShare ??
         (devSpec?.gpuShare !== undefined
@@ -502,7 +572,7 @@ function buildJobResourceLease(opts: {
     } else if (matchedPool?.gpuShare !== undefined && matchedPool.gpuShare > 0) {
       gpuMilliShare = Math.min(WHOLE_GPU_MILLI_SHARE, toGpuMilliShare(matchedPool.gpuShare));
     } else {
-      gpuMilliShare = WHOLE_GPU_MILLI_SHARE * deviceIds.length;
+      gpuMilliShare = WHOLE_GPU_MILLI_SHARE * effectiveDeviceIds.length;
     }
   }
 
@@ -530,15 +600,9 @@ function buildJobResourceLease(opts: {
 
   let isolationMode: GpuIsolationMode | undefined;
   if (gpuMilliShare > 0) {
-    if (matchedPool) {
-      const slotRes = computePoolSlots({
-        pool: matchedPool,
-        machine,
-        demand,
-        devicePool: manifest.device,
-      });
+    if (slotRes) {
       isolationMode =
-        slotRes.devices.find((d) => deviceIds.includes(d.deviceId))?.isolationMode ??
+        slotRes.devices.find((d) => effectiveDeviceIds.includes(d.deviceId))?.isolationMode ??
         slotRes.devices[0]?.isolationMode;
     }
     if (!isolationMode) {
@@ -555,17 +619,13 @@ function buildJobResourceLease(opts: {
     }
   }
 
-  const cpuCores = demand?.cpuCores ?? matchedPool?.cpuCores;
-  const memoryMb = demand?.memoryMb ?? matchedPool?.memoryMb;
-  const diskMb = demand?.diskMb ?? matchedPool?.diskMb;
-
   return {
     gpuMilliShare,
-    ...(cpuCores !== undefined ? { cpuCores } : {}),
-    ...(memoryMb !== undefined ? { memoryMb } : {}),
-    ...(diskMb !== undefined ? { diskMb } : {}),
+    ...(perSlotCpuCores !== undefined ? { cpuCores: perSlotCpuCores } : {}),
+    ...(perSlotMemoryMb !== undefined ? { memoryMb: perSlotMemoryMb } : {}),
+    ...(perSlotDiskMb !== undefined ? { diskMb: perSlotDiskMb } : {}),
     ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
-    ...(deviceIds.length > 0 ? { deviceIds: [...deviceIds] } : {}),
+    ...(effectiveDeviceIds.length > 0 ? { deviceIds: [...effectiveDeviceIds] } : {}),
     ...(isolationMode ? { isolationMode } : {}),
     ...(exclusive !== undefined ? { exclusive } : {}),
   };
@@ -4122,11 +4182,17 @@ export async function bootControlRuntime(
         return;
       }
 
+      const initialPools =
+        initialRun.config.resources?.pools ?? epochManifest.resources?.pools ?? [];
+      const judgePreferredMid = initialPools.length
+        ? resolvePoolPrecedence(initialPools, { role: "judge" }).find((p) => p.machineId)?.machineId
+        : undefined;
       const machine = selectMachineForDevice(
         rec.getState(),
         epochManifest.device,
         initialRun.config.resources,
         runId,
+        judgePreferredMid,
       );
       if (!machine) {
         const summary = explainNoMachine(
@@ -4269,7 +4335,7 @@ export async function bootControlRuntime(
           const resources = curRun?.config.resources;
           const machineSlice =
             getAllocationForMachine(resources, targetMid) ??
-            (!resources?.machines?.length ? resources : undefined);
+            (getMachineAllocations(resources).length === 0 ? resources : undefined);
           const targetRes = extractMachineResources(targetMachine.devices);
           const runnerRamBytes =
             targetRes.ramBytes > 0
@@ -4281,38 +4347,29 @@ export async function bootControlRuntime(
             runnerRamBytes,
             overrides: activeManifest.limits,
           });
-          const limits: JobDispatchLimits = {
-            memoryMb: machineSlice?.memoryMb ?? hostLim.memoryMb,
-            ...(machineSlice?.cpuCores !== undefined ? { cpuCores: machineSlice.cpuCores } : {}),
-            ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
-            ...(machineSlice?.gpuMemoryMb !== undefined
-              ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
-              : {}),
-            ...(epochManifest.runtime?.maxProcs !== undefined
-              ? { maxProcs: epochManifest.runtime.maxProcs }
-              : {}),
-          };
-          let deviceIds = job.deviceIds;
-          if (machineSlice && "deviceIds" in machineSlice && machineSlice.deviceIds?.length) {
+          let fallbackDeviceIds = job.deviceIds;
+          if (
+            !fallbackDeviceIds.length &&
+            machineSlice &&
+            "deviceIds" in machineSlice &&
+            machineSlice.deviceIds?.length
+          ) {
             const existing = new Set(targetMachine.devices.map((d) => d.id));
             const matched = machineSlice.deviceIds.filter((id) => existing.has(id));
-            deviceIds = matched.length > 0 ? matched : [...machineSlice.deviceIds];
-          } else if (machineSlice?.gpuCount && machineSlice.gpuCount > 0) {
+            fallbackDeviceIds = matched.length > 0 ? matched : [...machineSlice.deviceIds];
+          } else if (
+            !fallbackDeviceIds.length &&
+            machineSlice?.gpuCount &&
+            machineSlice.gpuCount > 0
+          ) {
             const gpus = getMatchingGpuDevices(targetMachine, epochManifest.device);
             const gpuIds = (
               machineSlice.gpuMemoryMb
                 ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
                 : gpus
             ).map((d) => d.id);
-            if (
-              gpuIds.length > 0 &&
-              (deviceIds.length === 0 || deviceIds.length > machineSlice.gpuCount)
-            ) {
-              const matchedInJob = deviceIds.filter((id) => gpuIds.includes(id));
-              deviceIds = (matchedInJob.length > 0 ? matchedInJob : gpuIds).slice(
-                0,
-                machineSlice.gpuCount,
-              );
+            if (gpuIds.length > 0) {
+              fallbackDeviceIds = gpuIds.slice(0, machineSlice.gpuCount);
             }
           }
           const commitRef = ctx.commitRef ?? job.commitRef;
@@ -4329,7 +4386,7 @@ export async function bootControlRuntime(
               run: curRun,
               manifest: activeManifest,
               machine: targetMachine,
-              deviceIds,
+              deviceIds: fallbackDeviceIds,
               executionRole: isCleanRoom ? "clean_room" : effExecRole,
               laneId: job.laneId,
             });
@@ -4345,6 +4402,21 @@ export async function bootControlRuntime(
             effectiveLease.isolationMode === undefined && admitCheck.effectiveIsolationMode
               ? { ...effectiveLease, isolationMode: admitCheck.effectiveIsolationMode }
               : effectiveLease;
+          const deviceIds = finalLease.deviceIds?.length
+            ? [...finalLease.deviceIds]
+            : fallbackDeviceIds;
+          const effCpuCores = finalLease.cpuCores ?? machineSlice?.cpuCores;
+          const limits: JobDispatchLimits = {
+            memoryMb: finalLease.memoryMb ?? machineSlice?.memoryMb ?? hostLim.memoryMb,
+            ...(effCpuCores !== undefined ? { cpuCores: effCpuCores } : {}),
+            ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
+            ...(machineSlice?.gpuMemoryMb !== undefined
+              ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
+              : {}),
+            ...(epochManifest.runtime?.maxProcs !== undefined
+              ? { maxProcs: epochManifest.runtime.maxProcs }
+              : {}),
+          };
           const allowHidden =
             (effExecRole === "judge" || effExecRole === "clean_room") &&
             (ctx.includeHidden === true || isCleanRoom);
@@ -4430,6 +4502,17 @@ export async function bootControlRuntime(
             // Attach rejection handler immediately so aborting while dispatchJob is awaiting
             // never triggers Node's fatal unhandledRejection event (#341).
             void waiter.catch(() => {});
+            if (!isNonExclusiveFractionalLease(finalLease)) {
+              await waitForDevicesDrained(targetMid, deviceIds, signal);
+            }
+            if (signal.aborted || closed) {
+              const p = pendingJobs.get(jobId);
+              if (p) {
+                p.cleanup();
+                pendingJobs.delete(jobId);
+              }
+              return { outcome: "cancelled", passed: false };
+            }
             try {
               await rawBus.dispatchJob(targetMid, payload);
             } catch (dispatchErr) {
@@ -4777,12 +4860,23 @@ export async function bootControlRuntime(
           const baseResources = rec.getState().runs[runId]?.config.resources;
           const baseSlice =
             getAllocationForMachine(baseResources, machine.machineId) ??
-            (!baseResources?.machines?.length ? baseResources : undefined);
-          const baseDeviceIds = resolveDeviceIdsForMachine(
+            (getMachineAllocations(baseResources).length === 0 ? baseResources : undefined);
+          const rawBaseDeviceIds = resolveDeviceIdsForMachine(
             machine,
             epochManifest.device,
             baseSlice,
           );
+          const baseLease = buildJobResourceLease({
+            run: curBaselineRun,
+            manifest: epochManifest,
+            machine,
+            deviceIds: rawBaseDeviceIds,
+            executionRole: "judge",
+            laneId: "epoch-baseline",
+          });
+          const baseDeviceIds = baseLease.deviceIds?.length
+            ? [...baseLease.deviceIds]
+            : rawBaseDeviceIds;
           await waitForDevicesDrained(machine.machineId, baseDeviceIds, signal);
           if (signal.aborted || closed) return;
           const baseTimeoutMs =
@@ -4835,6 +4929,8 @@ export async function bootControlRuntime(
                 machineId: machine.machineId,
                 deviceIds: baseDeviceIds,
                 kind: "experiment",
+                executionRole: "judge",
+                resourceLease: baseLease,
                 deadlineAt,
               });
               if (!dispRes.state.jobs[scopedBaseJobId]) {
@@ -4848,6 +4944,8 @@ export async function bootControlRuntime(
                 laneId: "epoch-baseline",
                 deviceIds: baseDeviceIds,
                 kind: "experiment",
+                executionRole: "judge",
+                resourceLease: baseLease,
                 commitRef: baseCommitRef,
                 deadlineAt,
               };
@@ -4966,6 +5064,8 @@ export async function bootControlRuntime(
                   laneId: "epoch-baseline",
                   deviceIds: baseDeviceIds,
                   kind: "measure",
+                  executionRole: "judge",
+                  resourceLease: baseLease,
                   commitRef: baseCommitRef,
                   deadlineAt: clock.now() + baseTimeoutMs,
                 },
@@ -5080,6 +5180,8 @@ export async function bootControlRuntime(
                     laneId: "epoch-baseline",
                     deviceIds: baseDeviceIds,
                     kind: "measure",
+                    executionRole: "judge",
+                    resourceLease: baseLease,
                     commitRef: baseCommitRef,
                     deadlineAt: clock.now() + baseTimeoutMs,
                   },
@@ -5276,12 +5378,17 @@ export async function bootControlRuntime(
               break;
             }
 
+            const curPools = curRun.config.resources?.pools ?? curManifest.resources?.pools ?? [];
+            const laneJudgePreferredMid = curPools.length
+              ? (resolvePoolPrecedence(curPools, { role: "judge" }).find((p) => p.machineId)
+                  ?.machineId ?? handle.preferredMachineId)
+              : handle.preferredMachineId;
             const curMachine = selectMachineForDevice(
               rec.getState(),
               epochManifest.device,
               curRun.config.resources,
               runId,
-              handle.preferredMachineId,
+              laneJudgePreferredMid,
             );
             if (!curMachine) {
               const summary = explainNoMachine(
@@ -5295,20 +5402,36 @@ export async function bootControlRuntime(
               await blockRun(runId, summary, "machine", "no_machine");
               break;
             }
+            const workerMachine =
+              selectMachineForDevice(
+                rec.getState(),
+                epochManifest.device,
+                curRun.config.resources,
+                runId,
+                handle.preferredMachineId,
+              ) ?? curMachine;
             const curResources = curRun.config.resources;
             const curSlice =
               getAllocationForMachine(curResources, curMachine.machineId) ??
-              (!curResources?.machines?.length ? curResources : undefined);
-            const deviceIds = resolveDeviceIdsForMachine(
+              (getMachineAllocations(curResources).length === 0 ? curResources : undefined);
+            const rawJudgeDeviceIds = resolveDeviceIdsForMachine(
               curMachine,
               epochManifest.device,
               curSlice,
+            );
+            const workerSlice =
+              getAllocationForMachine(curResources, workerMachine.machineId) ??
+              (getMachineAllocations(curResources).length === 0 ? curResources : undefined);
+            const rawWorkerDeviceIds = resolveDeviceIdsForMachine(
+              workerMachine,
+              epochManifest.device,
+              workerSlice,
             );
             const judgeLease = buildJobResourceLease({
               run: curRun,
               manifest: curManifest,
               machine: curMachine,
-              deviceIds,
+              deviceIds: rawJudgeDeviceIds,
               executionRole: "judge",
               laneId,
               ...(handle.poolId ? { poolId: handle.poolId } : {}),
@@ -5316,13 +5439,16 @@ export async function bootControlRuntime(
             const workerPreviewLease = buildJobResourceLease({
               run: curRun,
               manifest: curManifest,
-              machine: curMachine,
-              deviceIds,
+              machine: workerMachine,
+              deviceIds: rawWorkerDeviceIds,
               executionRole: "worker_preview",
               laneId,
               ...(handle.poolId ? { poolId: handle.poolId } : {}),
             });
-            if (!isNonExclusiveFractionalLease(judgeLease)) {
+            const deviceIds = judgeLease.deviceIds?.length
+              ? [...judgeLease.deviceIds]
+              : rawJudgeDeviceIds;
+            if (epochManifest.mode === "hill_climb" && !isNonExclusiveFractionalLease(judgeLease)) {
               await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
             }
             if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
@@ -5548,6 +5674,7 @@ export async function bootControlRuntime(
               frontierGeneration: curFrontierGen,
               resourceLease: judgeLease,
               workerPreviewLease,
+              workerPreviewMachineId: workerMachine.machineId,
               ...(effectiveJobTimeoutMs !== undefined ? { timeoutMs: effectiveJobTimeoutMs } : {}),
               ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
               ...(specOverride ? { specOverride } : {}),
@@ -7014,9 +7141,18 @@ export async function bootControlRuntime(
               rejudgeLease.isolationMode === undefined && admitCheck.effectiveIsolationMode
                 ? { ...rejudgeLease, isolationMode: admitCheck.effectiveIsolationMode }
                 : rejudgeLease;
+            const resolvedRejudgeDeviceIds = finalLease.deviceIds?.length
+              ? [...finalLease.deviceIds]
+              : innerJob.deviceIds;
+            const rejudgeLimits: JobDispatchLimits = {
+              ...limits,
+              ...(finalLease.memoryMb !== undefined ? { memoryMb: finalLease.memoryMb } : {}),
+              ...(finalLease.cpuCores !== undefined ? { cpuCores: finalLease.cpuCores } : {}),
+            };
             const payload: JobDispatchPayload = {
               ...innerJob,
               jobId: innerJobId,
+              deviceIds: resolvedRejudgeDeviceIds,
               deadlineAt: clock.now() + timeoutMs,
               resourceLease: finalLease,
               ...(commitRef ? { commitRef } : {}),
@@ -7026,7 +7162,7 @@ export async function bootControlRuntime(
               ...(hasMultiSteps ? { steps: ctx.steps } : {}),
               ...(jobRuntime ? { runtime: jobRuntime } : {}),
               env,
-              limits,
+              limits: rejudgeLimits,
             };
             const waiter = waitForJobResult(innerJobId, targetMid, timeoutMs, signal);
             void waiter.catch(() => {});
@@ -7042,7 +7178,7 @@ export async function bootControlRuntime(
             }
             const r = await waiter;
             if (!isNonExclusiveFractionalLease(finalLease)) {
-              await waitForDevicesDrained(targetMid, innerJob.deviceIds, signal);
+              await waitForDevicesDrained(targetMid, resolvedRejudgeDeviceIds, signal);
             }
             const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");
             const error = sanitizeJobError(r.error);

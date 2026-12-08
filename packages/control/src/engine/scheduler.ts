@@ -60,6 +60,7 @@ type JC3 = {
   cleanRoom?: boolean;
   includeHidden?: boolean;
   resourceLease?: M.ResourceLease;
+  runSignal?: AbortSignal;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -484,6 +485,7 @@ type TrialBase = TB1 &
     visibleCases?: Strs;
     resourceLease?: M.ResourceLease;
     workerPreviewLease?: M.ResourceLease;
+    workerPreviewMachineId?: string;
     campaignExtensions?: P.CampaignExtensions;
   };
 type MS1 = {
@@ -2070,6 +2072,37 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       reason,
     });
   }
+  const isTransientAdmissionReason = (reason: string | undefined, hasActiveJobs: boolean) => {
+    if (!reason) return false;
+    if (
+      reason.startsWith("device_exclusively_leased:") ||
+      reason.startsWith("device_busy_for_exclusive_lease:") ||
+      reason.startsWith("insufficient_device_milli_share:") ||
+      reason === "runner_max_ack_pending_reached" ||
+      reason === "judge_concurrency_busy"
+    ) {
+      return true;
+    }
+    return (
+      hasActiveJobs && (reason === "insufficient_cpu_cores" || reason === "insufficient_memory_mb")
+    );
+  };
+  const sleepWithSignal = (ms: number, signal?: AbortSignal): Promise<void> =>
+    new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   async function execJob(rawSpec: JobIn, machineId: string, ctx: JobRunContext) {
     const { customJobId, ...spec } = rawSpec;
     let jobId = customJobId || `job:${spec.runId}:${++jobSeq}`;
@@ -2087,41 +2120,138 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
         ? Math.round(rawTimeoutMs)
         : M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
-    const deadlineAt = now() + timeoutMs;
     const effectiveLease = spec.resourceLease ?? ctx.resourceLease;
-    if (effectiveLease !== undefined) {
+    const resolvedDeviceIds = effectiveLease?.deviceIds?.length
+      ? [...effectiveLease.deviceIds]
+      : spec.deviceIds;
+    const isPreviewJob = spec.kind === "worker_preview" || spec.executionRole === "worker_preview";
+    const judgeConcurrencyLimit = !isPreviewJob
+      ? run?.config.parallelism?.judgeConcurrency
+      : undefined;
+    const specWithLease =
+      effectiveLease !== undefined
+        ? { ...spec, deviceIds: resolvedDeviceIds, resourceLease: effectiveLease }
+        : { ...spec, deviceIds: resolvedDeviceIds };
+
+    const slotWaitDeadline = now() + Math.max(timeoutMs, 60_000);
+    let deadlineAt = now() + timeoutMs;
+    let dispatchedJobId: string | undefined;
+
+    for (;;) {
+      if (ctx.runSignal?.aborted) {
+        const reason = "Run cancelled while waiting for compute slot";
+        if (!spec.rejudgeOf && !isPreviewJob) {
+          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "cancelled", reason);
+        }
+        return { outcome: "cancelled" as const, passed: false, error: reason };
+      }
       const curState = st();
+      const curRun = curState.runs[spec.runId];
+      if (!curRun || (curRun.status !== "running" && !spec.rejudgeOf)) {
+        const reason = `Run "${spec.runId}" is ${curRun?.status ?? "missing"} while waiting for compute slot`;
+        if (!spec.rejudgeOf && !isPreviewJob) {
+          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "cancelled", reason);
+        }
+        return { outcome: "cancelled" as const, passed: false, error: reason };
+      }
       const targetMachine = curState.machines[machineId];
       if (!targetMachine) {
         const reason = `Machine "${machineId}" is not enrolled`;
-        if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
+        if (!spec.rejudgeOf && !isPreviewJob) {
           await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
         }
         return { outcome: "crash_infra" as const, passed: false, error: reason };
       }
-      const admission = M.canAdmitJobOnMachine(curState, targetMachine, effectiveLease);
-      if (!admission.ok) {
-        const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
-        if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
-          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
+      const activeMachineJobs = Object.values(curState.jobs).filter(
+        (j) => j.machineId === machineId && j.status !== "finished",
+      ).length;
+      const hasActiveMachineJobs = activeMachineJobs > 0 || targetMachine.activeJobs.length > 0;
+      let busyReason: string | undefined;
+      if (
+        judgeConcurrencyLimit !== undefined &&
+        judgeConcurrencyLimit > 0 &&
+        !spec.rejudgeOf &&
+        !isPreviewJob
+      ) {
+        const activeRunJudges = Object.values(curState.jobs).filter(
+          (j) =>
+            j.runId === spec.runId &&
+            j.status !== "finished" &&
+            j.kind !== "worker_preview" &&
+            j.executionRole !== "worker_preview" &&
+            j.laneId !== "prepare-runtime",
+        ).length;
+        if (activeRunJudges >= judgeConcurrencyLimit) {
+          busyReason = "judge_concurrency_busy";
         }
-        return { outcome: "crash_infra" as const, passed: false, error: reason };
       }
-    }
-    const specWithLease =
-      effectiveLease !== undefined ? { ...spec, resourceLease: effectiveLease } : spec;
-    const dispRes = await dispatch({
-      type: "job.dispatched",
-      jobId,
-      machineId,
-      ...specWithLease,
-      deadlineAt,
-    });
-    const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
-    const dispatchedJobId = dispEf?.job.jobId;
-    if (!dispatchedJobId || !dispRes.state.jobs[dispatchedJobId]) {
+      if (!busyReason && effectiveLease !== undefined) {
+        const admission = M.canAdmitJobOnMachine(curState, targetMachine, effectiveLease);
+        if (!admission.ok) {
+          if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
+            busyReason = admission.reason;
+          } else {
+            const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
+            if (!spec.rejudgeOf && !isPreviewJob) {
+              await abortIfSubmitted(
+                spec.runId,
+                spec.attemptId,
+                spec.laneId,
+                "crash_infra",
+                reason,
+              );
+            }
+            return { outcome: "crash_infra" as const, passed: false, error: reason };
+          }
+        }
+      }
+      if (busyReason) {
+        if (now() >= slotWaitDeadline) {
+          const reason = `Timed out waiting for compute slot on "${machineId}": ${busyReason}`;
+          if (!spec.rejudgeOf && !isPreviewJob) {
+            await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "timeout", reason);
+          }
+          return { outcome: "timeout" as const, passed: false, error: reason };
+        }
+        await sleepWithSignal(75, ctx.runSignal);
+        continue;
+      }
+
+      deadlineAt = now() + timeoutMs;
+      const dispRes = await dispatch({
+        type: "job.dispatched",
+        jobId,
+        machineId,
+        ...specWithLease,
+        deadlineAt,
+      });
+      const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
+      dispatchedJobId = dispEf?.job.jobId;
+      if (dispatchedJobId && dispRes.state.jobs[dispatchedJobId]) {
+        break;
+      }
       const m = dispRes.state.machines[machineId];
-      const reason = !dispRes.state.runs[spec.runId]
+      const postRun = dispRes.state.runs[spec.runId];
+      const retryAdmission =
+        effectiveLease !== undefined && postRun?.status === "running" && m && M.isMachineEligible(m)
+          ? M.canAdmitJobOnMachine(dispRes.state, m, effectiveLease)
+          : null;
+      const retryActive =
+        m !== undefined &&
+        (m.activeJobs.length > 0 ||
+          Object.values(dispRes.state.jobs).some(
+            (j) => j.machineId === machineId && j.status !== "finished",
+          ));
+      if (
+        retryAdmission &&
+        !retryAdmission.ok &&
+        isTransientAdmissionReason(retryAdmission.reason, retryActive) &&
+        now() < slotWaitDeadline
+      ) {
+        await sleepWithSignal(75, ctx.runSignal);
+        continue;
+      }
+      const reason = !postRun
         ? `Run "${spec.runId}" is not available for job dispatch`
         : !m
           ? `Machine "${machineId}" is not enrolled`
@@ -2132,7 +2262,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               : m.status !== "online"
                 ? `Machine "${machineId}" is ${m.status}`
                 : `Job "${jobId}" dispatch rejected`;
-      if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
+      if (!spec.rejudgeOf && !isPreviewJob) {
         await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
       }
       return { outcome: "crash_infra" as const, passed: false, error: reason };
@@ -2371,19 +2501,23 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 }
                 caseName = rawCase ?? req.visibleCases?.[0];
               }
+              const previewDeviceIds = req.workerPreviewLease?.deviceIds?.length
+                ? [...req.workerPreviewLease.deviceIds]
+                : (req.deviceIds ?? []);
+              const previewMachineId = req.workerPreviewMachineId ?? req.machineId;
               const res = await execJob(
                 {
                   customJobId: previewJobId,
                   runId,
                   laneId,
-                  deviceIds: req.deviceIds ?? [],
+                  deviceIds: previewDeviceIds,
                   kind: "worker_preview",
                   commitRef: snap.commitRef,
                   executionRole: "worker_preview",
                   cleanRoom: false,
                   ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
                 },
-                req.machineId,
+                previewMachineId,
                 {
                   snapshotDir: req.snapshotDir,
                   worktreeDir: wt.worktreeDir,
@@ -2397,6 +2531,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   ...(caseName ? { caseName } : {}),
                   ...(req.runtime ? { runtime: req.runtime } : {}),
                   ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                  ...(req.runSignal ? { runSignal: req.runSignal } : {}),
                 },
               );
               if (req.ideaId && req.ideaClaimToken !== undefined) {
@@ -2657,6 +2792,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...("runSignal" in opts && opts.runSignal
+            ? { runSignal: opts.runSignal as AbortSignal }
+            : {}),
         };
         const res = await execJob({ ...jBase, commitRef }, machineId, c);
         if (res.runtimeImageDigest !== undefined) {
@@ -2762,6 +2900,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         rejudgeOf,
         ...(opts.runtime ? { runtime: opts.runtime } : {}),
         ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...("runSignal" in opts && opts.runSignal
+          ? { runSignal: opts.runSignal as AbortSignal }
+          : {}),
       };
       const h = await execJob({ ...jBase, commitRef }, machineId, c);
       if (h.runtimeImageDigest !== undefined) {
@@ -3245,6 +3386,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
           ...(req.runtime ? { runtime: req.runtime } : {}),
           ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.runSignal ? { runSignal: req.runSignal } : {}),
           ...(singleGoalCompat
             ? { goalId: singleGoalCompat.id, command: singleGoalCompat.run }
             : {}),
@@ -3389,6 +3531,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
                 ...(req.runtime ? { runtime: req.runtime } : {}),
                 ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                ...(req.runSignal ? { runSignal: req.runSignal } : {}),
                 ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
               };
               const crRes = await execJob(crJob, machineId, crCtx);

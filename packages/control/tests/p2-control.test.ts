@@ -2457,3 +2457,372 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU deviceIds & per-slot CPU/RAM limits, and judge slot queueing", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "thermite-p2-pool-pin-"));
+  const sql = await createTestPgSql();
+  const bareRepo = await createLocalBareRepo(dataDir, "pool-pin-repo", {
+    "app.c": "int f(void) { return 1; }\n",
+  });
+
+  // Lane-1 and Lane-2 both run worker_preview concurrently on cuda-1, then submit
+  // to judge (cuda-0, exclusive, judgeConcurrency=1). Lane-1 holds cuda-0 open
+  // while Lane-2 submits so Lane-2 must queue cleanly instead of crashing with
+  // `Fractional admission rejected`.
+  let releaseLane1Judge: (() => void) | null = null;
+  const lane1JudgeHold = new Promise<void>((r) => {
+    releaseLane1Judge = r;
+  });
+  let releasePreviewBarrier: (() => void) | null = null;
+  const previewBarrier = new Promise<void>((r) => {
+    releasePreviewBarrier = r;
+  });
+  let activePreviews = 0;
+  let peakConcurrentPreviews = 0;
+  let activeJudges = 0;
+  let peakConcurrentJudges = 0;
+  let completedLaneJudges = 0;
+  const laneTurnCounts = new Map<string, number>();
+
+  const harness: HarnessPlugin = {
+    id: "p2-pool-pin-harness",
+    name: "P2 Pool Pin Harness",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "live",
+      durableResume: false,
+      interactiveTerminal: false,
+      compactionControl: "native_only",
+      supportsResearch: false,
+    },
+    supportsAuth: () => true,
+    async openSession(spec) {
+      return {
+        sessionId: spec.sessionId,
+        async *runTurn(_prompt, turnOpts) {
+          const sig = turnOpts?.signal ?? new AbortController().signal;
+          const laneId = spec.laneId ?? spec.sessionId;
+          const n = (laneTurnCounts.get(laneId) ?? 0) + 1;
+          laneTurnCounts.set(laneId, n);
+          if (n > 1) {
+            await new Promise<void>((resolve) => {
+              if (sig.aborted) return resolve();
+              sig.addEventListener("abort", () => resolve(), { once: true });
+            });
+            yield { type: "turn_end", stopReason: "cancelled" } as HarnessEvent;
+            return;
+          }
+          // Call run_experiment (worker_preview) from BOTH lanes simultaneously
+          const previewTool = spec.tools.find((t) => t.name === "run_experiment");
+          assert.ok(previewTool, `${laneId}: expected run_experiment tool`);
+          await previewTool.execute({ build: true }, { callId: `prev-${laneId}`, signal: sig });
+          const writeTool = spec.tools.find((t) => t.name === "write_file");
+          assert.ok(writeTool);
+          await writeTool.execute(
+            {
+              path: "app.c",
+              content: `int f(void) { return ${laneId === "lane-1" ? 2 : 3}; }\n`,
+            },
+            { callId: `wf-${laneId}`, signal: sig },
+          );
+          yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+        },
+        async steer(_text, id) {
+          return { id: id ?? "s1", mode: "queued" };
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  };
+
+  const runnerBus = createFakeRunnerBus({
+    onDispatch: async (mid, payload) => {
+      if (payload.executionRole === "worker_preview" || payload.kind === "worker_preview") {
+        activePreviews += 1;
+        peakConcurrentPreviews = Math.max(peakConcurrentPreviews, activePreviews);
+        if (activePreviews >= 2 && releasePreviewBarrier) {
+          releasePreviewBarrier();
+        }
+        await Promise.race([previewBarrier, new Promise((r) => setTimeout(r, 1_500))]);
+        activePreviews -= 1;
+        return {
+          jobId: payload.jobId,
+          runId: payload.runId,
+          machineId: mid,
+          outcome: "ok",
+          exitCode: 0,
+          stepResults: (payload.steps ?? []).map((s) => ({
+            id: s.id,
+            kind: s.kind,
+            outcome: "ok" as const,
+            exitCode: 0,
+            durationMs: 5,
+          })),
+        };
+      }
+      if (payload.laneId === "epoch-baseline") {
+        return {
+          jobId: payload.jobId,
+          runId: payload.runId,
+          machineId: mid,
+          outcome: "invalid",
+          exitCode: 1,
+          stepResults: (payload.steps ?? []).map((s) => ({
+            id: s.id,
+            kind: s.kind,
+            outcome: s.kind === "goal" ? ("invalid" as const) : ("ok" as const),
+            exitCode: s.kind === "goal" ? 1 : 0,
+            durationMs: 5,
+          })),
+        };
+      }
+      // Judge job from lane-1 or lane-2
+      activeJudges += 1;
+      peakConcurrentJudges = Math.max(peakConcurrentJudges, activeJudges);
+      if (completedLaneJudges === 0) {
+        // Hold first judge job open briefly so the second lane submits while cuda-0 is busy
+        await Promise.race([lane1JudgeHold, new Promise((r) => setTimeout(r, 350))]);
+      }
+      activeJudges -= 1;
+      completedLaneJudges += 1;
+      return {
+        jobId: payload.jobId,
+        runId: payload.runId,
+        machineId: mid,
+        outcome: "invalid",
+        exitCode: 1,
+        stepResults: (payload.steps ?? []).map((s) => ({
+          id: s.id,
+          kind: s.kind,
+          outcome: s.kind === "goal" ? ("invalid" as const) : ("ok" as const),
+          exitCode: s.kind === "goal" ? 1 : 0,
+          durationMs: 5,
+        })),
+      };
+    },
+  });
+
+  const rt = await bootControlRuntime({
+    dataDir,
+    sql,
+    bus: runnerBus.bus,
+    harness,
+    wall: createWallToolsPlugin(),
+    port: 0,
+    noAuthLoopback: true,
+    allowLoopbackGit: true,
+    trialPollMs: 30,
+    fetch: async () => Response.json({ data: [{ id: "p2-model" }] }),
+  });
+
+  try {
+    await setupMockProvider(rt);
+    const client = createThermiteClient({ baseUrl: rt.url });
+    const twoGpuDevices = (): readonly DeviceInfo[] => [
+      {
+        id: "cpu-0",
+        kind: "cpu",
+        name: "Xeon 8c",
+        cpuCores: 8,
+        memoryBytes: 101_187_227_648,
+      },
+      {
+        id: "cuda-0",
+        kind: "cuda",
+        name: "V100-32GB",
+        memoryBytes: 34_359_738_368,
+        capabilities: ["cuda", "gpu"],
+        fractionalCapabilities: {
+          supported: true,
+          modes: ["exclusive", "unisolated_time_slice"],
+          minMilliShare: 100,
+        },
+      },
+      {
+        id: "cuda-1",
+        kind: "cuda",
+        name: "V100-32GB",
+        memoryBytes: 34_359_738_368,
+        capabilities: ["cuda", "gpu"],
+        fractionalCapabilities: {
+          supported: true,
+          modes: ["exclusive", "unisolated_time_slice"],
+          minMilliShare: 100,
+        },
+      },
+    ];
+
+    const machA = "mach_gpu_a";
+    const machB = "mach_gpu_b";
+    await enrollTestMachine(rt, sql, {
+      machineId: machA,
+      name: "gpu-node-a",
+      devices: twoGpuDevices(),
+    });
+    await enrollTestMachine(rt, sql, {
+      machineId: machB,
+      name: "gpu-node-b",
+      devices: twoGpuDevices(),
+    });
+    // Simulate an active background prewarm job on machA so an unpinned scheduler
+    // sorting by activeJobs.length would mistakenly pick idle machB!
+    await runnerBus.emitHeartbeat({
+      machineId: machA,
+      at: Date.now(),
+      bootId: "boot-a-1",
+      activeJobs: ["artifact_op:prewarm:bg"],
+      devices: [
+        { id: "cpu-0", drained: true },
+        { id: "cuda-0", drained: true },
+        { id: "cuda-1", drained: true },
+      ],
+    });
+    await runnerBus.emitHeartbeat({
+      machineId: machB,
+      at: Date.now(),
+      bootId: "boot-b-1",
+      activeJobs: [],
+      devices: [
+        { id: "cpu-0", drained: true },
+        { id: "cuda-0", drained: true },
+        { id: "cuda-1", drained: true },
+      ],
+    });
+
+    const cmp = await client.call("campaigns.create", {
+      name: "pool-pin-split-gpu",
+      yaml: [
+        "name: pool-pin-split-gpu",
+        "mode: goal",
+        `repo: ${bareRepo}`,
+        "device: cuda",
+        "editable_paths: [app.c]",
+        'build: "true"',
+        "goals:",
+        "  - id: g1",
+        '    run: "true"',
+        "resources:",
+        "  pools:",
+        "    - pool_id: judge-a",
+        "      role: judge",
+        `      machine_id: ${machA}`,
+        "      device_ids: [cuda-0]",
+        "      cpu_cores: 4",
+        "      memory_mb: 57344",
+        "      isolation_preference: exclusive",
+        "    - pool_id: worker-a",
+        "      role: worker",
+        `      machine_id: ${machA}`,
+        "      device_ids: [cuda-1]",
+        "      cpu_cores: 4",
+        "      memory_mb: 36864",
+        "      isolation_preference: time_slice",
+        "parallelism:",
+        "  worker_lanes: 2",
+        "  judge_concurrency: 1",
+        "  worker_demand:",
+        "    gpu_share: 0.5",
+        "  judge_demand:",
+        "    gpu_share: 1",
+        "    exclusive_device: true",
+      ].join("\n"),
+    });
+
+    const started = await client.call("runs.start", { campaignId: cmp.campaignId });
+    await waitUntil(
+      () => completedLaneJudges >= 2,
+      5_000,
+      () => {
+        const st = rt.server.record.getState();
+        const r = st.runs[started.runId];
+        return `both lane judge jobs complete (completed=${completedLaneJudges}, activePreviews=${activePreviews}, peakPreviews=${peakConcurrentPreviews}, activeJudges=${activeJudges}, runStatus=${r?.status}, dispatched=${JSON.stringify(runnerBus.dispatched.map((d) => ({ mid: d.machineId, lane: d.payload.laneId, kind: d.payload.kind, dev: d.payload.deviceIds, lease: d.payload.resourceLease })))}, needs=${JSON.stringify(Object.values(st.needs))}, attempts=${JSON.stringify(Object.values(st.attempts).map((a) => ({ id: a.attemptId, lane: a.laneId, status: a.status, summary: a.summary })))})`;
+      },
+    );
+
+    const runDetail = await client.call("runs.get", { runId: started.runId });
+    assert.equal(
+      runDetail.assignedMachineName,
+      "gpu-node-a",
+      "pool-only run must report pinned machine gpu-node-a, not gpu-node-b",
+    );
+
+    const runDispatches = runnerBus.dispatched.filter((d) => d.payload.runId === started.runId);
+    assert.ok(
+      runDispatches.length >= 5,
+      `expected baseline + 2 previews + 2 judges, got ${runDispatches.length}`,
+    );
+    for (const d of runDispatches) {
+      assert.equal(
+        d.machineId,
+        machA,
+        `every job (${d.payload.laneId}/${d.payload.kind}) must run on pinned machA, never idle machB`,
+      );
+    }
+
+    const baselineDisp = runDispatches.find((d) => d.payload.laneId === "epoch-baseline");
+    assert.ok(baselineDisp, "expected epoch-baseline dispatch");
+    assert.deepEqual(baselineDisp.payload.deviceIds, ["cuda-0"]);
+    assert.equal(baselineDisp.payload.resourceLease?.poolId, "judge-a");
+
+    const previewDisps = runDispatches.filter(
+      (d) => d.payload.kind === "worker_preview" || d.payload.executionRole === "worker_preview",
+    );
+    assert.equal(previewDisps.length, 2, "expected 2 worker_preview dispatches");
+    for (const p of previewDisps) {
+      assert.deepEqual(p.payload.deviceIds, ["cuda-1"]);
+      assert.equal(p.payload.resourceLease?.poolId, "worker-a");
+      assert.equal(p.payload.resourceLease?.gpuMilliShare, 500);
+      assert.equal(p.payload.resourceLease?.cpuCores, 2);
+      assert.equal(p.payload.resourceLease?.memoryMb, 18432);
+      assert.equal(p.payload.limits?.cpuCores, 2);
+      assert.equal(p.payload.limits?.memoryMb, 18432);
+    }
+    assert.equal(
+      peakConcurrentPreviews,
+      2,
+      "both 0.5-share worker_preview jobs must run concurrently on cuda-1",
+    );
+
+    const judgeDisps = runDispatches.filter(
+      (d) =>
+        d.payload.laneId !== "epoch-baseline" &&
+        d.payload.kind !== "worker_preview" &&
+        d.payload.executionRole !== "worker_preview",
+    );
+    assert.equal(judgeDisps.length, 2, "expected 2 queued judge dispatches");
+    for (const j of judgeDisps) {
+      assert.deepEqual(j.payload.deviceIds, ["cuda-0"]);
+      assert.equal(j.payload.resourceLease?.poolId, "judge-a");
+      assert.equal(j.payload.resourceLease?.gpuMilliShare, 1000);
+      assert.equal(j.payload.resourceLease?.exclusive, true);
+      assert.equal(j.payload.resourceLease?.cpuCores, 4);
+      assert.equal(j.payload.resourceLease?.memoryMb, 57344);
+      assert.equal(j.payload.limits?.cpuCores, 4);
+      assert.equal(j.payload.limits?.memoryMb, 57344);
+    }
+    assert.equal(
+      peakConcurrentJudges,
+      1,
+      "exclusive judge pool (judgeConcurrency=1) must serialize judge jobs on cuda-0 without aborting",
+    );
+
+    const abortedAttempts = Object.values(rt.server.record.getState().attempts).filter(
+      (a) => a.runId === started.runId && a.status === "aborted",
+    );
+    assert.equal(
+      abortedAttempts.length,
+      0,
+      `second lane must queue cleanly behind judge slot, not abort: ${JSON.stringify(abortedAttempts)}`,
+    );
+
+    await client.call("runs.close", { runId: started.runId, reason: "pool pin regression done" });
+    if (releaseLane1Judge) (releaseLane1Judge as () => void)();
+    if (releasePreviewBarrier) (releasePreviewBarrier as () => void)();
+  } finally {
+    await rt.close();
+    await sql.end();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

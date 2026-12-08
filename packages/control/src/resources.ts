@@ -125,9 +125,12 @@ function resolveSliceForMachine(
   resources?: ResourceAllocation | MachineResourceAllocation,
 ): ResourceSlice | undefined {
   if (!resources) return undefined;
-  if ("machines" in resources && resources.machines?.length) {
+  if (
+    ("machines" in resources && resources.machines?.length) ||
+    ("pools" in resources && resources.pools?.some((p) => Boolean(p.machineId?.trim())))
+  ) {
     if (!machineId) return undefined;
-    return getAllocationForMachine(resources, machineId);
+    return getAllocationForMachine(resources as ResourceAllocation, machineId);
   }
   return resources;
 }
@@ -204,7 +207,7 @@ export function computeRemainingResources(
     if (!res) continue;
     const alloc = getAllocationForMachine(res, machine.machineId);
     const slice =
-      alloc ?? (!res.machines?.length && !res.machineId && isSoleOnlineMachine ? res : undefined);
+      alloc ?? (getMachineAllocations(res).length === 0 && isSoleOnlineMachine ? res : undefined);
     if (!slice) continue;
 
     let reservedAny = false;

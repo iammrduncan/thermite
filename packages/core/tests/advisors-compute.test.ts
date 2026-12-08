@@ -563,6 +563,42 @@ describe("shared device pool matching & multi-machine validation", () => {
       gpuCount: 1,
       deviceIds: ["cuda-0"],
     });
+
+    const poolOnly = {
+      pools: [
+        {
+          poolId: "judge-pool",
+          role: "judge" as const,
+          machineId: "m-cuda",
+          deviceIds: ["cuda-0"],
+          cpuCores: 4,
+          memoryMb: 57344,
+        },
+        {
+          poolId: "worker-pool",
+          role: "worker" as const,
+          machineId: "m-cuda",
+          deviceIds: ["cuda-1"],
+          cpuCores: 4,
+          memoryMb: 36864,
+        },
+      ],
+    };
+    assert.deepEqual(getMachineAllocations(poolOnly), [
+      {
+        machineId: "m-cuda",
+        deviceIds: ["cuda-0", "cuda-1"],
+        cpuCores: 4,
+        memoryMb: 57344,
+      },
+    ]);
+    assert.deepEqual(getAllocationForMachine(poolOnly, "m-cuda"), {
+      machineId: "m-cuda",
+      deviceIds: ["cuda-0", "cuda-1"],
+      cpuCores: 4,
+      memoryMb: 57344,
+    });
+    assert.equal(getAllocationForMachine(poolOnly, "m-other"), undefined);
   });
 
   it("validates compute pool matches, multi-machine headroom, and research/cpu edge cases", () => {

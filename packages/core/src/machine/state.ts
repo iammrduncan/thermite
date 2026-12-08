@@ -299,7 +299,9 @@ export const selectEligibleMachine = (s: ControlState, run?: RunState, devicePoo
       if (pool && !machineMatchesDevicePool(m, pool)) return false;
       const slice =
         getAllocationForMachine(run?.config.resources, m.machineId) ??
-        (!run?.config.resources?.machines?.length ? run?.config.resources : undefined);
+        (getMachineAllocations(run?.config.resources).length === 0
+          ? run?.config.resources
+          : undefined);
       if (slice) {
         const errs = checkSliceAgainstMachine(m, m.machineId, pool ?? "cpu", slice, false);
         if (errs.length > 0) return false;
@@ -666,6 +668,58 @@ export function getMachineAllocations(
 ): readonly T.MachineResourceAllocation[] {
   if (!res) return [];
   if (res.machines?.length) return res.machines;
+  if (res.pools?.length) {
+    const byMachine = new Map<
+      string,
+      {
+        deviceIds: string[];
+        deviceSet: Set<string>;
+        cpuCores?: number;
+        memoryMb?: number;
+        gpuMemoryMb?: number;
+      }
+    >();
+    for (const pool of res.pools) {
+      const mid = pool.machineId?.trim();
+      if (!mid) continue;
+      let entry = byMachine.get(mid);
+      if (!entry) {
+        entry = { deviceIds: [], deviceSet: new Set<string>() };
+        byMachine.set(mid, entry);
+      }
+      const addDev = (id: string) => {
+        if (id && !entry.deviceSet.has(id)) {
+          entry.deviceSet.add(id);
+          entry.deviceIds.push(id);
+        }
+      };
+      if (pool.deviceIds?.length) for (const id of pool.deviceIds) addDev(id);
+      if (pool.devices?.length) for (const d of pool.devices) addDev(d.deviceId);
+      if (pool.cpuCores !== undefined) {
+        entry.cpuCores =
+          entry.cpuCores === undefined ? pool.cpuCores : Math.max(entry.cpuCores, pool.cpuCores);
+      }
+      if (pool.memoryMb !== undefined) {
+        entry.memoryMb =
+          entry.memoryMb === undefined ? pool.memoryMb : Math.max(entry.memoryMb, pool.memoryMb);
+      }
+      if (pool.gpuMemoryMb !== undefined) {
+        entry.gpuMemoryMb =
+          entry.gpuMemoryMb === undefined
+            ? pool.gpuMemoryMb
+            : Math.max(entry.gpuMemoryMb, pool.gpuMemoryMb);
+      }
+    }
+    if (byMachine.size > 0) {
+      return [...byMachine.entries()].map(([machineId, e]) => ({
+        machineId,
+        ...(e.cpuCores !== undefined ? { cpuCores: e.cpuCores } : {}),
+        ...(e.memoryMb !== undefined ? { memoryMb: e.memoryMb } : {}),
+        ...(e.gpuMemoryMb !== undefined ? { gpuMemoryMb: e.gpuMemoryMb } : {}),
+        ...(e.deviceIds.length > 0 ? { deviceIds: e.deviceIds } : {}),
+      }));
+    }
+  }
   if (!res.machineId) return [];
   return [
     {
@@ -683,9 +737,7 @@ export function getAllocationForMachine(
   machineId: string,
 ): T.MachineResourceAllocation | undefined {
   if (!res) return undefined;
-  if (res.machines?.length) return res.machines.find((m) => m.machineId === machineId);
-  if (res.machineId !== machineId) return undefined;
-  return getMachineAllocations(res)[0];
+  return getMachineAllocations(res).find((m) => m.machineId === machineId);
 }
 
 export type ComputeMachineRef = R<{
@@ -800,9 +852,7 @@ function reservedOnMachine(
     const alloc = getAllocationForMachine(r.resources, machineId);
     const slice =
       alloc ??
-      (!r.resources.machines?.length && !r.resources.machineId && isSoleOnline
-        ? r.resources
-        : undefined);
+      (getMachineAllocations(r.resources).length === 0 && isSoleOnline ? r.resources : undefined);
     if (!slice) continue;
     if (typeof slice.cpuCores === "number" && Number.isFinite(slice.cpuCores) && slice.cpuCores > 0)
       cpuCores += slice.cpuCores;
