@@ -77,12 +77,12 @@ These invariants apply to every change. Most are enforced automatically by `npm 
 Follow the 4-track, 6-gate process in [docs/plan/v1/process.md](docs/plan/v1/process.md):
 
 - **`Fix`** (bug, crash, race, regression): failing repro test first, root cause in commit/PR; no phase doc.
-- **`Change`** (small tweak to an existing `REQ-NNN`): brief citing `REQ-NNN` + mockup diff if visual.
+- **`Change`** (small tweak to an existing `REQ-NNN`): brief citing `REQ-NNN` + real-app mockup preview (`npm run ui:mockup`) if visual.
 - **`Feature / Plugin`** & **`Phase / Architecture`** (any new `ActionDef`, `PolicyGrant` capability, `PluginApi` hook, DB table/migration, setting, UI surface, or runtime dep):
   1. Copy [docs/plan/v1/phases/_template.md](docs/plan/v1/phases/_template.md) to `docs/plan/v1/phases/<kebab-slug>.md`.
-  2. Complete Gates 1–4 (intake/`REQ-NNN`, prior art, Core-or-Plugin + `core/api` contract, UX/IA + interactive HTML mockup at `1440px`/`390px` light/dark if visual).
-  3. **Gate 5 hard stop:** get explicit owner sign-off in the phase doc before writing production code.
-  4. Build cleanly (Gate 6), update `## What the build changed` honestly, update `docs/plan/v1/requirements.md`, and once the owner verifies Human Checks, `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` (and its Gate 4 mockup to `docs/plan/v1/mockups/_completed/<slug>.html`, if any) in the same commit.
+  2. Complete Gates 1–4 (intake/`REQ-NNN`, prior art, Core-or-Plugin + `core/api` contract, UX/IA + **commit-pinned real-app patch mockup** in `docs/plan/v1/mockups/<slug>/{mockup.json,ui.patch,mock.tsx}` authored via `npm run ui:mockup:patch` and previewed via `npm run ui:mockup` at `1440px`/`390px` light/dark if visual — never hand-write fake vanilla HTML or fake popup modals for inline UI changes; standalone `docs/plan/v1/mockups/<slug>.html` is strictly for external non-app surfaces).
+  3. **Gate 5 hard stop:** get explicit owner sign-off in the phase doc before applying `ui.patch` or writing production code on `v1`.
+  4. Build cleanly (Gate 6, applying the approved `ui.patch` onto `v1`), update `## What the build changed` honestly, update `docs/plan/v1/requirements.md`, and once the owner verifies Human Checks, archive both the phase doc and its commit-pinned mockup folder in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and `git mv docs/plan/v1/mockups/<slug> docs/plan/v1/mockups/_completed/<slug>`.
 - **Docs follow the code, in the same commit:** regenerate [docs/reference/api-mcp-cli.md](docs/reference/api-mcp-cli.md) with `npm run docs:generate` whenever `CORE_ACTIONS`, special endpoints, or ergonomic CLI commands change, and update affected READMEs or [docs/v1-quickstart.md](docs/v1-quickstart.md).
 - **Credit outside works, in the same commit:** record every studied paper, system, library, bundled program, or asset in [CREDITS.md](CREDITS.md) with authors/owner, public link, license, and what Thermite uses.
 
@@ -136,6 +136,7 @@ npm run check -- --all                  # same as above, always running build:ui
 ### Local dev servers & visual checks
 
 - `npm run dev:portal` — zero-container live playground (in-process PGlite + JetStream + seeded demo data on `:8800`).
+- `npm run ui:mockup` — commit-pinned real-app patch mockup server (`:5175`) auto-discovering active (`docs/plan/v1/mockups/<slug>/`) and archived (`docs/plan/v1/mockups/_completed/<slug>/`) phases into the top Mockup Bar's **Phase** dropdown, materializing each phase's `baseCommit` + inline `ui.patch` + optional `mock.tsx` into `.internal/mockup-cache/` without modifying live `v1`, with phase tabs, state toggles, expandable phase `Notes`, `1440px`/`390px` real iframes, and `Light`/`Dark` toggles (`npm run ui:mockup:patch -- work|capture|check` authors & validates patches; `npm run ui:mockup:export -- --phase <slug> <path>` exports a 100% offline single-file HTML bundle).
 - `npm run ui:dev` / `npm run design:dev` — Vite dev servers for `@thermite/ui` (`:5173`) and Magnesium gallery (`:5174`).
 - `npm run control` / `npm run runner` — run Control or Runner directly from TypeScript source.
 - **Visual changes:** inspect every changed view in a real browser at `1440px` and `390px` in both Light and Dark modes (0 console errors, 0 failed requests, 0 horizontal overflow).

@@ -209,7 +209,7 @@ export function Histogram({
       })()
     : null;
 
-  const gridTicks = [0, yMid, maxTotal];
+  const gridTicks = maxTotal <= 1 ? [0, maxTotal] : [0, yMid, maxTotal];
   const xLabelIdxs = axisIndices(buckets.length);
 
   const indexFromClientX = (clientX: number): number => {
@@ -390,7 +390,7 @@ export function Histogram({
       <div className="flex items-stretch gap-1.5">
         <div className="flex w-6 flex-none flex-col justify-between py-0.5 text-right font-mono text-[10px] text-quiet tabular-nums select-none">
           <span>{maxTotal}</span>
-          <span>{yMid}</span>
+          {maxTotal > 1 ? <span>{yMid}</span> : null}
           <span>0</span>
         </div>
 

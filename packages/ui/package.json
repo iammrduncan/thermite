@@ -10,6 +10,7 @@
   },
   "scripts": {
     "dev": "vite",
+    "mockup": "vite --config vite.mockup.config.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit"
   },

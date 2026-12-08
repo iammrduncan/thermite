@@ -565,7 +565,10 @@ export type AddDirectiveInput = Readonly<{
 
 export const createAppClient = (): ThermiteClient =>
   createThermiteClient({
-    baseUrl: typeof window !== "undefined" ? window.location.origin : "",
+    baseUrl:
+      typeof window !== "undefined" && window.location.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : "",
     fetch: (u, init) => fetch(u, { ...init, credentials: "same-origin" }),
   });
 export const errMsg = (e: unknown): S => (e instanceof Error ? e.message : String(e));

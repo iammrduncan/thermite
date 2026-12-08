@@ -1,0 +1,27 @@
+/*
+ * Real-app mockup stage containment (imported ONLY by src/mockup/main.tsx;
+ * zero bytes in production packages/ui/dist).
+ *
+ * Creating a fixed-position containing block keeps Magnesium's fixed Sidebar
+ * and SidebarInset anchored cleanly beneath the Mockup Bar and expandable
+ * Notes drawer rather than overlapping viewport top: 0.
+ */
+.mockup-app-stage {
+  position: relative;
+  transform: translateZ(0);
+}
+
+.mockup-app-stage > [data-slot="sidebar-wrapper"],
+.mockup-app-stage > .min-h-dvh {
+  height: 100%;
+  max-height: 100%;
+  min-height: 100%;
+}
+
+.mockup-app-stage .h-dvh {
+  height: 100%;
+}
+
+.mockup-app-stage .min-h-dvh {
+  min-height: 100%;
+}

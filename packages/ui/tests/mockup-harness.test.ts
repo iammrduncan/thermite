@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { CORE_ACTIONS, type CoreActionName, getCoreAction } from "@thermite/core/api";
+import { createMockControlHandler } from "../src/mockup/mock-control.ts";
+import {
+  BASELINE_TABS,
+  defaultToggleValues,
+  type MockupPhaseManifest,
+  parseToggleValues,
+  resolveBaselineTabId,
+  resolveManifestNote,
+  resolvePhaseTabId,
+  serializeToggleValues,
+} from "../src/mockup/phase-types.ts";
+import { MOCKUP_SCENARIOS } from "../src/mockup/scenarios.ts";
+
+async function callMock(
+  ctrl: ReturnType<typeof createMockControlHandler>,
+  method: string,
+  path: string,
+  body?: unknown,
+) {
+  const res = await ctrl.handleRequest(path, {
+    method,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  assert.ok(res, `Expected mock handler response for ${method} ${path}`);
+  return res;
+}
+
+function assertMatchesActionOutput(name: CoreActionName, body: unknown) {
+  const def = getCoreAction(name);
+  assert.ok(def, `Missing CORE_ACTIONS entry for ${name}`);
+  const parsed = def.output.safeParse(body);
+  assert.equal(
+    parsed.success,
+    true,
+    `${name} output failed Zod schema: ${parsed.success ? "" : JSON.stringify(parsed.error.issues)}`,
+  );
+}
+
+test("real-app mockup harness validates read endpoints against live CORE_ACTIONS Zod schemas across all 3 scenarios", async () => {
+  for (const scenario of MOCKUP_SCENARIOS) {
+    const ctrl = createMockControlHandler({ scenario: scenario.id });
+
+    const health = await callMock(ctrl, "GET", "/v1/health");
+    assert.equal(health.status ?? 200, 200);
+    assert.equal((health.body as { ok?: boolean }).ok, true);
+
+    const fileOriginHealth = await callMock(ctrl, "GET", "null/v1/health");
+    assert.equal(fileOriginHealth.status ?? 200, 200);
+
+    const authStatus = await callMock(ctrl, "GET", "/v1/auth/status");
+    assert.equal((authStatus.body as { authenticated?: boolean }).authenticated, true);
+
+    const readChecks: readonly [CoreActionName, string, string, unknown?][] = [
+      ["campaigns.list", "GET", "/v1/campaigns"],
+      ["runs.list", "GET", "/v1/runs"],
+      ["needs.list", "GET", "/v1/needs?status=open"],
+      ["machines.list", "GET", "/v1/machines"],
+      ["machines.local_host_get", "GET", "/v1/machines/local-host"],
+      ["kb.collections_list", "GET", "/v1/kb/collections"],
+      ["kb.grants_list", "GET", "/v1/kb/grants"],
+      ["kb.search", "POST", "/v1/kb/search", { query: "" }],
+      ["events.list", "GET", "/v1/events"],
+      ["logs.query", "GET", "/v1/logs?limit=50"],
+      ["logs.facets", "GET", "/v1/logs/facets"],
+      ["llm_requests.list", "GET", "/v1/llm-requests"],
+      ["settings.get", "GET", "/v1/settings"],
+      ["providers.list", "GET", "/v1/providers"],
+      ["providers.catalog", "GET", "/v1/providers/catalog"],
+      ["tokens.list", "GET", "/v1/tokens"],
+      ["plugins.list", "GET", "/v1/plugins"],
+      ["samples.matmul_cpu", "GET", "/v1/samples/matmul-cpu"],
+    ];
+
+    for (const [name, method, path, body] of readChecks) {
+      const res = await callMock(ctrl, method, path, body);
+      assert.equal(res.status ?? 200, 200, `${scenario.id} ${name} status`);
+      assertMatchesActionOutput(name, res.body);
+    }
+
+    if (scenario.id !== "fresh-install") {
+      const runDetailChecks: readonly [CoreActionName, string, string][] = [
+        ["runs.get", "GET", "/v1/runs/run_goal_cuda"],
+        ["runs.get", "GET", "/v1/runs/run_hc_matmul"],
+        ["runs.get", "GET", "/v1/runs/run_res_attention"],
+        ["runs.get_campaign", "GET", "/v1/runs/run_goal_cuda/campaign"],
+        ["attempts.list", "GET", "/v1/runs/run_goal_cuda/attempts"],
+        ["attempts.diff", "GET", "/v1/runs/run_goal_cuda/attempts/att_cuda_06/diff"],
+        ["attempts.logs", "GET", "/v1/runs/run_goal_cuda/attempts/att_cuda_06/logs"],
+        ["ideas.list", "GET", "/v1/runs/run_goal_cuda/ideas"],
+        ["machines.get", "GET", "/v1/machines/m_gpu_a"],
+        ["kb.tree", "GET", "/v1/kb/tree?collectionId=col_cuda_port"],
+        ["kb.tree", "GET", "/v1/kb/tree?collectionId=col_cuda_port&prefix=attempt-log"],
+        ["kb.item_get", "GET", "/v1/kb/items/101"],
+        ["kb.item_get", "GET", "/v1/kb/items/attempt-log%3Aatt_cuda_05"],
+        ["logs.context", "GET", "/v1/logs/log_01/context"],
+        ["llm_requests.get", "GET", "/v1/llm-requests/llm_req_01"],
+        ["providers.models", "GET", "/v1/providers/prov_anthropic/models"],
+      ];
+      for (const [name, method, path] of runDetailChecks) {
+        const res = await callMock(ctrl, method, path);
+        assert.equal(res.status ?? 200, 200, `${scenario.id} ${name} ${path}`);
+        assertMatchesActionOutput(name, res.body);
+      }
+    }
+  }
+  assert.ok(CORE_ACTIONS.length >= 76);
+});
+
+test("real-app mockup harness supports interactive in-memory mutations, resets, and custom routeOverrides", async () => {
+  const ctrl = createMockControlHandler({
+    scenario: "active-lab",
+    routeOverrides: [
+      (ctx) => {
+        if (ctx.method === "GET" && ctx.pathname === "/v1/templates") {
+          return { body: { templates: [{ id: "stub-starter", mode: "goal" }] } };
+        }
+        return null;
+      },
+    ],
+  });
+
+  // Custom Gate 4 routeOverride intercepts cleanly before built-in routes.
+  const stub = await callMock(ctrl, "GET", "/v1/templates");
+  assert.equal(stub.status ?? 200, 200);
+  assert.deepEqual(stub.body, { templates: [{ id: "stub-starter", mode: "goal" }] });
+
+  // Pause & resume run.
+  const paused = await callMock(ctrl, "POST", "/v1/runs/run_goal_cuda/pause", {});
+  assertMatchesActionOutput("runs.pause", paused.body);
+  assert.equal((paused.body as { status: string }).status, "paused");
+
+  // Enqueue & dismiss idea.
+  const enq = await callMock(ctrl, "POST", "/v1/runs/run_goal_cuda/ideas", {
+    title: "Test warp shuffle reduction",
+    priority: "urgent",
+  });
+  assertMatchesActionOutput("ideas.enqueue", enq.body);
+  const ideaId = (enq.body as { idea: { ideaId: string } }).idea.ideaId;
+  const dis = await callMock(
+    ctrl,
+    "POST",
+    `/v1/runs/run_goal_cuda/ideas/${encodeURIComponent(ideaId)}/dismiss`,
+    { reason: "superseded" },
+  );
+  assertMatchesActionOutput("ideas.dismiss", dis.body);
+
+  // Set frontier.
+  const frontier = await callMock(ctrl, "POST", "/v1/runs/run_goal_cuda/frontier", {
+    attemptId: "att_cuda_06",
+  });
+  assertMatchesActionOutput("runs.set_frontier", frontier.body);
+
+  // Offline mode toggle via settings.update.
+  const updatedSettings = await callMock(ctrl, "PATCH", "/v1/settings", {
+    patch: { registries: { offlineMode: true } },
+  });
+  assertMatchesActionOutput("settings.update", updatedSettings.body);
+  assert.equal(ctrl.getState().settings.registries.offlineMode, true);
+
+  // KB write + update + delete.
+  const written = await callMock(ctrl, "POST", "/v1/kb/collections/col_shared_general/items", {
+    title: "Mockup note",
+    content: "Hello real app",
+    path: "notes/mockup.md",
+  });
+  assertMatchesActionOutput("kb.item_write", written.body);
+  const itemId = (written.body as { itemId: string }).itemId;
+  const patched = await callMock(ctrl, "PATCH", `/v1/kb/items/${itemId}`, {
+    title: "Mockup note v2",
+  });
+  assertMatchesActionOutput("kb.item_update", patched.body);
+  const deleted = await callMock(ctrl, "DELETE", `/v1/kb/items/${itemId}`);
+  assertMatchesActionOutput("kb.item_delete", deleted.body);
+
+  // Token create & revoke.
+  const tok = await callMock(ctrl, "POST", "/v1/tokens", {
+    label: "agent-test",
+    principalKind: "delegated_agent",
+    capabilities: ["runs:read"],
+  });
+  assertMatchesActionOutput("tokens.create", tok.body);
+  const grantId = (tok.body as { grant: { id: string } }).grant.id;
+  const rev = await callMock(ctrl, "DELETE", `/v1/tokens/${grantId}`);
+  assertMatchesActionOutput("tokens.revoke", rev.body);
+
+  // Reset restores clean initial scenario state, and setRouteOverrides swaps overrides live.
+  ctrl.reset("active-lab");
+  assert.equal(ctrl.getState().settings.registries.offlineMode, false);
+  ctrl.setRouteOverrides([
+    (ctx) => (ctx.pathname === "/v1/custom-phase-check" ? { body: { phase: "active" } } : null),
+  ]);
+  const liveOverride = await callMock(ctrl, "GET", "/v1/custom-phase-check");
+  assert.deepEqual(liveOverride.body, { phase: "active" });
+});
+
+test("commit-pinned phase manifests resolve state-specific notes and apply cleanly to baseCommit", () => {
+  const sample: MockupPhaseManifest = {
+    id: "sample-phase",
+    title: "Sample Phase",
+    summary: "Sample",
+    phaseDoc: "docs/plan/v1/phases/sample.md",
+    baseCommit: "HEAD",
+    tabs: [
+      { id: "plugins", label: "1. Plugins", hash: "#/setup/plugins" },
+      { id: "skills", label: "2. Skills", hash: "#/setup/skills-mcp" },
+    ],
+    toggles: [
+      {
+        id: "offline",
+        label: "Offline",
+        defaultValue: "off",
+        options: [
+          { value: "off", label: "OFF" },
+          { value: "on", label: "ON" },
+        ],
+      },
+    ],
+    notes: [
+      {
+        paths: ["#/setup/plugins"],
+        when: { offline: "on" },
+        title: "Plugins Offline",
+        surface: "SetupView.tsx",
+        slots: ["Core IA: Setup › Plugins"],
+        whatChanges: "0 outbound fetches",
+        why: "Air-gapped support",
+        checks: ["Check offline notice"],
+      },
+      {
+        paths: ["#/setup/plugins"],
+        title: "Plugins Online",
+        surface: "SetupView.tsx",
+        slots: ["Core IA: Setup › Plugins"],
+        whatChanges: "Inline Update buttons",
+        why: "In-place upgrades",
+        checks: ["Click Update"],
+      },
+    ],
+  };
+
+  assert.equal(resolvePhaseTabId(sample, "#/setup/plugins"), "plugins");
+  assert.equal(resolvePhaseTabId(sample, "#/unknown"), null);
+  assert.deepEqual(defaultToggleValues(sample), { offline: "off" });
+
+  const parsed = parseToggleValues(sample, "offline=on,bogus=1");
+  assert.deepEqual(parsed, { offline: "on" });
+  assert.equal(serializeToggleValues(parsed), "offline=on");
+
+  const onlineNote = resolveManifestNote(sample, {
+    routeHash: "#/setup/plugins",
+    activeTabId: "plugins",
+    scenario: "active-lab",
+    toggles: { offline: "off" },
+  });
+  const offlineNote = resolveManifestNote(sample, {
+    routeHash: "#/setup/plugins",
+    activeTabId: "plugins",
+    scenario: "active-lab",
+    toggles: { offline: "on" },
+  });
+  const unchangedNote = resolveManifestNote(sample, {
+    routeHash: "#/profile",
+    activeTabId: null,
+    scenario: "active-lab",
+    toggles: { offline: "off" },
+  });
+  assert.equal(onlineNote.title, "Plugins Online");
+  assert.equal(offlineNote.title, "Plugins Offline");
+  assert.equal(unchangedNote.unchanged, true);
+
+  for (const tab of BASELINE_TABS) {
+    assert.equal(resolveBaselineTabId(tab.hash), tab.id);
+  }
+
+  // Validate every active & archived commit-pinned phase mockup in docs/plan/v1/mockups/.
+  const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+  const out = execFileSync(process.execPath, ["scripts/mockup-patch.mjs", "check"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.match(out, /mockup-patch check: ok/);
+});

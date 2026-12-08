@@ -1,0 +1,1679 @@
+import { CORE_ACTIONS, type CoreActionName, type OutputOf } from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
+import {
+  type GitCredentialSummary,
+  parseGitRemoteUrl,
+  validateSafeRepoUrl,
+} from "@thermite/core/git";
+import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
+import type { IdeaState } from "@thermite/core/machine";
+import { mergeSystemRegistriesSettings } from "@thermite/core/registries";
+import {
+  buildLogHistogramBuckets,
+  type FacetBucket,
+  type LlmRequestSummary,
+} from "@thermite/core/telemetry";
+import {
+  createMockState,
+  MOCK_MATMUL_YAML,
+  type MockControlState,
+  type MockKbItem,
+  type MockupScenarioId,
+} from "./scenarios.ts";
+
+export interface MockRequestContext {
+  readonly method: string;
+  readonly pathname: string;
+  readonly searchParams: URLSearchParams;
+  readonly body: unknown;
+  readonly state: MockControlState;
+}
+
+export interface MockRouteResult {
+  readonly status?: number;
+  readonly body?: unknown;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export type MockRouteOverride = (ctx: MockRequestContext) => MockRouteResult | null | undefined;
+
+export interface MockControlOptions {
+  readonly scenario?: MockupScenarioId;
+  readonly routeOverrides?: readonly MockRouteOverride[];
+  readonly now?: () => number;
+}
+
+export interface MockControlController {
+  readonly getState: () => MockControlState;
+  readonly getScenario: () => MockupScenarioId;
+  readonly reset: (scenario?: MockupScenarioId) => void;
+  readonly setRouteOverrides: (next: readonly MockRouteOverride[]) => void;
+  readonly handleRequest: (url: string, init?: RequestInit) => Promise<MockRouteResult | null>;
+}
+
+interface CompiledActionRoute {
+  readonly name: CoreActionName;
+  readonly method: string;
+  readonly segments: readonly string[];
+  readonly staticCount: number;
+}
+
+function compileCoreActionRoutes(): CompiledActionRoute[] {
+  const routes: CompiledActionRoute[] = CORE_ACTIONS.map((def) => {
+    const segments = def.http.path.replace(/^\/+|\/+$/g, "").split("/");
+    const staticCount = segments.filter((s) => !s.startsWith(":")).length;
+    return {
+      name: def.name,
+      method: def.http.method.toUpperCase(),
+      segments,
+      staticCount,
+    };
+  });
+  // Static routes first so `/v1/machines/local-host` wins over `/v1/machines/:machineId`.
+  routes.sort((a, b) => b.staticCount - a.staticCount || b.segments.length - a.segments.length);
+  return routes;
+}
+
+const COMPILED_ROUTES = compileCoreActionRoutes();
+
+function matchRoute(
+  method: string,
+  pathname: string,
+): { name: CoreActionName; params: Record<string, string> } | null {
+  const segs = pathname.replace(/^\/+|\/+$/g, "").split("/");
+  for (const r of COMPILED_ROUTES) {
+    if (r.method !== method || r.segments.length !== segs.length) continue;
+    const params: Record<string, string> = {};
+    let ok = true;
+    for (let i = 0; i < r.segments.length; i += 1) {
+      const pat = r.segments[i] ?? "";
+      const val = segs[i] ?? "";
+      if (pat.startsWith(":")) {
+        params[pat.slice(1)] = decodeURIComponent(val);
+      } else if (pat !== val) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return { name: r.name, params };
+  }
+  return null;
+}
+
+function parseQueryRecord(sp: URLSearchParams): Record<string, unknown> {
+  const grouped = new Map<string, string[]>();
+  for (const [k, v] of sp.entries()) {
+    const list = grouped.get(k);
+    if (list) list.push(v);
+    else grouped.set(k, [v]);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, vals] of grouped.entries()) {
+    if (vals.length > 1) {
+      out[k] = vals;
+      continue;
+    }
+    const raw = vals[0] ?? "";
+    if (raw === "true") out[k] = true;
+    else if (raw === "false") out[k] = false;
+    else if (/^-?\d+(?:\.\d+)?$/.test(raw)) out[k] = Number(raw);
+    else out[k] = raw;
+  }
+  return out;
+}
+
+function normalizeUrl(raw: string): URL | null {
+  const cleaned = raw.trim().replace(/^null(?=\/)/, "");
+  if (cleaned.startsWith("/")) {
+    return new URL(cleaned, "http://mockup.local");
+  }
+  try {
+    return new URL(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function str(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function strArr(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === "string" && x.length > 0);
+  if (typeof v === "string" && v.length > 0) return [v];
+  return [];
+}
+
+function countFacets(values: readonly (string | undefined | null)[]): FacetBucket[] {
+  const counts = new Map<string, number>();
+  for (const v of values) {
+    if (!v) continue;
+    counts.set(v, (counts.get(v) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([value, count]) => ({ value, count }));
+}
+
+function listTreeEntries(state: MockControlState, collectionId: string, prefixRaw: string) {
+  const prefix = prefixRaw.replace(/^\/+|\/+$/g, "");
+  const items = state.kbItems.filter((i) => i.collectionId === collectionId);
+  const folders = new Map<string, number>();
+  const files: OutputOf<"kb.tree">["entries"] = [];
+
+  const col = state.kbCollections.find((c) => c.collectionId === collectionId);
+  if (!prefix && col?.kind === "campaign") {
+    const run = Object.values(state.runs).find((r) => r.campaignId === col.campaignId);
+    const attCount = run ? (state.attemptsByRun[run.runId]?.length ?? 0) : 0;
+    if (attCount > 0) {
+      files.push({
+        path: "attempt-log",
+        name: "attempt-log",
+        type: "folder",
+        virtual: true,
+        childCount: attCount,
+      });
+    }
+  } else if (prefix === "attempt-log" && col?.kind === "campaign") {
+    const run = Object.values(state.runs).find((r) => r.campaignId === col.campaignId);
+    const atts = run ? (state.attemptsByRun[run.runId] ?? []) : [];
+    for (const att of atts) {
+      files.push({
+        path: `attempt-log/${att.attemptId}.md`,
+        name: `${att.attemptId}.md`,
+        type: "file",
+        itemId: `attempt-log:${att.attemptId}`,
+        kind: "note",
+        title: `${att.attemptId} — ${att.summary}`,
+        virtual: true,
+        updatedAt: att.createdAt,
+      });
+    }
+    return files;
+  }
+
+  for (const item of items) {
+    const itemPath = (item.path || `${item.itemId}.md`).replace(/^\/+|\/+$/g, "");
+    if (prefix && !itemPath.startsWith(`${prefix}/`)) continue;
+    const rel = prefix ? itemPath.slice(prefix.length + 1) : itemPath;
+    const slash = rel.indexOf("/");
+    if (slash >= 0) {
+      const folderName = rel.slice(0, slash);
+      const folderPath = prefix ? `${prefix}/${folderName}` : folderName;
+      folders.set(folderPath, (folders.get(folderPath) ?? 0) + 1);
+    } else {
+      files.push({
+        path: itemPath,
+        name: rel,
+        type: "file",
+        itemId: item.itemId,
+        kind: item.kind,
+        title: item.title,
+        updatedAt: item.updatedAt,
+        sizeBytes: item.content.length,
+      });
+    }
+  }
+
+  const folderEntries: OutputOf<"kb.tree">["entries"] = [...folders.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([path, childCount]) => ({
+      path,
+      name: path.split("/").at(-1) ?? path,
+      type: "folder",
+      childCount,
+    }));
+
+  return [...folderEntries, ...files];
+}
+
+function handleCoreAction(
+  name: CoreActionName,
+  input: Record<string, unknown>,
+  state: MockControlState,
+  nowMs: number,
+): MockRouteResult {
+  const nowIso = new Date(nowMs).toISOString();
+  const nextId = (prefix: string) => {
+    state.nextSeq += 1;
+    return `${prefix}_${state.nextSeq}`;
+  };
+
+  switch (name) {
+    case "campaigns.list":
+      return { body: { campaigns: state.campaigns } };
+
+    case "campaigns.validate": {
+      const yaml = str(input.yaml);
+      const repoUrl = str(input.repoUrl) || undefined;
+      const res = parseCampaignYaml(yaml);
+      const warnings = [...res.warnings];
+      if (repoUrl && !validateSafeRepoUrl(repoUrl).ok) {
+        return { body: { valid: false, errors: ["Invalid repository URL."], warnings } };
+      }
+      return { body: { valid: res.valid, errors: [...res.errors], warnings } };
+    }
+
+    case "campaigns.dry_run": {
+      const yaml = str(input.yaml);
+      const repoUrl = str(input.repoUrl).trim();
+      const res = parseCampaignYaml(yaml);
+      const mode: "hill_climb" | "goal" | "research" =
+        res.mode === "hill_climb" || res.mode === "goal" || res.mode === "research"
+          ? res.mode
+          : "goal";
+      const errors = [...res.errors];
+      const warnings = [...res.warnings];
+      const online = state.machines.filter((m) => m.status === "online").map((m) => m.machineId);
+      const gitValid = !repoUrl || validateSafeRepoUrl(repoUrl).ok;
+      const parsedRepo = repoUrl ? parseGitRemoteUrl(repoUrl) : null;
+      const gitCheck = repoUrl
+        ? {
+            ok: gitValid,
+            repoUrl,
+            mode: (gitValid ? "internal_mirror" : "internal_mirror") as "internal_mirror",
+            readable: gitValid,
+            pushable: false,
+            ...(parsedRepo ? { host: parsedRepo.host } : {}),
+            ...(gitValid
+              ? { warnings: ["Read-only upstream; Control will use an internal mirror."] }
+              : { error: "Repository URL is not valid or embeds credentials." }),
+          }
+        : {
+            ok: true,
+            mode: "internal_managed" as const,
+            readable: true,
+            pushable: true,
+          };
+      return {
+        body: {
+          valid: errors.length === 0 && gitValid,
+          mode,
+          planSummary: `Mockup dry-run (${mode}): ${online.length} online machine(s) matched.`,
+          matchedMachines: online,
+          warnings,
+          errors,
+          modelCheck: {
+            ok: state.providers.length > 0,
+            ...(state.providers.length === 0
+              ? { error: "No model provider connected yet." }
+              : { providerId: state.providers[0]?.id, modelId: state.providers[0]?.defaultModel }),
+          },
+          gitCheck,
+        },
+      };
+    }
+
+    case "campaigns.create": {
+      const campaignId = nextId("camp");
+      const nameStr = str(input.name, "untitled-campaign");
+      const yaml = str(input.yaml);
+      let mode: "hill_climb" | "goal" | "research" = "goal";
+      try {
+        const parsed = parseCampaignYaml(yaml);
+        if (parsed.mode === "hill_climb" || parsed.mode === "goal" || parsed.mode === "research") {
+          mode = parsed.mode;
+        }
+      } catch {
+        // Default to goal mode in mockup when raw draft is incomplete.
+      }
+      const collectionId = nextId("col");
+      state.campaigns.unshift({
+        campaignId,
+        name: nameStr,
+        mode,
+        repoUrl: str(input.repoUrl) || null,
+        yaml,
+        createdAt: nowIso,
+      });
+      state.kbCollections.unshift({
+        collectionId,
+        name: nameStr,
+        kind: "campaign",
+        campaignId,
+        itemCount: 0,
+        updatedAt: nowIso,
+      });
+      return {
+        body: { campaignId, name: nameStr, mode, createdAt: nowIso, collectionId },
+      };
+    }
+
+    case "runs.list": {
+      const campaignId = str(input.campaignId);
+      const status = str(input.status);
+      let runs = Object.values(state.runs);
+      if (campaignId) runs = runs.filter((r) => r.campaignId === campaignId);
+      if (status) runs = runs.filter((r) => r.status === status);
+      return { body: { runs } };
+    }
+
+    case "runs.get": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      return { body: run };
+    }
+
+    case "runs.start": {
+      const campaignId = str(input.campaignId);
+      const camp = state.campaigns.find((c) => c.campaignId === campaignId);
+      const runId = nextId("run");
+      const mode =
+        camp?.mode === "hill_climb" || camp?.mode === "research" || camp?.mode === "goal"
+          ? camp.mode
+          : "goal";
+      const created: OutputOf<"runs.get"> = {
+        runId,
+        campaignId: camp?.campaignId ?? campaignId,
+        campaignName: camp?.name ?? campaignId,
+        mode,
+        status: "running",
+        live: true,
+        createdAt: nowIso,
+        attemptsCount: 0,
+        promotedCount: 0,
+        heldCount: 0,
+        invalidCount: 0,
+        openNeedsCount: 0,
+        campaignRevision: 1,
+        judgeEpoch: 1,
+        hasRepository: Boolean(camp?.repoUrl),
+        gitMode: camp?.repoUrl ? "internal_mirror" : "internal_managed",
+        lanes: [{ laneId: "lane-0", status: "running" }],
+        directives: [],
+        queuedIdeasCount: 0,
+        config: {},
+        infraCrashStreak: 0,
+        activeCampaignRevision: 1,
+        consecutiveFailedAttempts: 0,
+      };
+      state.runs[runId] = created;
+      state.runYaml[runId] = camp?.yaml ?? MOCK_MATMUL_YAML;
+      state.attemptsByRun[runId] = [];
+      state.ideasByRun[runId] = [];
+      return { body: { runId, campaignId: created.campaignId, status: "running" } };
+    }
+
+    case "runs.pause": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      state.runs[run.runId] = { ...run, status: "paused" };
+      return { body: { runId: run.runId, status: "paused" } };
+    }
+
+    case "runs.resume": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      state.runs[run.runId] = { ...run, status: "running" };
+      return { body: { runId: run.runId, status: "running" } };
+    }
+
+    case "runs.close": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      state.runs[run.runId] = { ...run, status: "closed", live: false };
+      return { body: { runId: run.runId, status: "closed" } };
+    }
+
+    case "runs.update_config": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const nextConfig = { ...run.config, ...rec(input.patch) };
+      state.runs[run.runId] = { ...run, config: nextConfig };
+      return { body: { runId: run.runId, config: nextConfig } };
+    }
+
+    case "runs.get_campaign": {
+      const runId = str(input.runId);
+      const run = state.runs[runId];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const camp = state.campaigns.find((c) => c.campaignId === run.campaignId);
+      const yaml = state.runYaml[runId] ?? camp?.yaml ?? MOCK_MATMUL_YAML;
+      const parsed = parseCampaignYaml(yaml);
+      const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+      return {
+        body: {
+          runId,
+          campaignId: run.campaignId,
+          campaignName: run.campaignName ?? run.campaignId,
+          mode: run.mode,
+          status: run.status,
+          repoUrl: camp?.repoUrl ?? "",
+          yaml,
+          revision: run.activeCampaignRevision ?? 1,
+          judgeEpoch: run.judgeEpoch ?? 1,
+          judgeContractDigest: sha.slice(0, 16),
+          source: "run_snapshot",
+          yamlSha256: sha,
+          manifest: (parsed.manifest ?? {
+            name: run.campaignName ?? run.campaignId,
+            mode: run.mode,
+          }) as Record<string, unknown>,
+          mutability: {
+            canEdit: true,
+            canEditScope: true,
+            canEditJudge: true,
+            hasCurrentEpochAttempts: (run.attemptsCount ?? 0) > 0,
+            requiresJudgeConfirmation: (run.attemptsCount ?? 0) > 0,
+            runtimeFields: ["models", "resources", "parallelism", "teacherIntervalMs"],
+            scopeFields: ["editable_paths", "limits", "git"],
+            judgeFields: ["build", "check", "run", "goals", "score", "guards"],
+            immutableFields: ["name", "mode"],
+          },
+          revisions: [
+            {
+              revision: run.activeCampaignRevision ?? 1,
+              judgeEpoch: run.judgeEpoch ?? 1,
+              tier: "initial",
+              changedFields: [],
+              actor: { principalKind: "owner_session", principalId: state.owner.ownerId },
+              at: run.createdAt,
+              yamlSha256: sha,
+              summary: "Initial campaign revision",
+            },
+          ],
+        },
+      };
+    }
+
+    case "runs.update_campaign": {
+      const runId = str(input.runId);
+      const run = state.runs[runId];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      if (typeof input.yaml === "string" && input.yaml.trim()) {
+        state.runYaml[runId] = input.yaml;
+      }
+      const nextRev = (run.activeCampaignRevision ?? 1) + 1;
+      state.runs[runId] = { ...run, activeCampaignRevision: nextRev, campaignRevision: nextRev };
+      return {
+        body: {
+          runId,
+          revision: nextRev,
+          judgeEpoch: run.judgeEpoch ?? 1,
+          tier: "scope",
+          applied: "immediate",
+          changes: [{ field: "campaign", tier: "scope" }],
+        },
+      };
+    }
+
+    case "runs.directives_mutate": {
+      const runId = str(input.runId);
+      const run = state.runs[runId];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const current = [...(run.directives ?? [])];
+      if (input.action === "add") {
+        current.unshift({
+          id: nextId("dir"),
+          kind: str(input.kind, "focus"),
+          instruction: str(input.instruction),
+          ...(str(input.laneId) ? { laneId: str(input.laneId) } : {}),
+          ...(str(input.pathPattern) ? { pathPattern: str(input.pathPattern) } : {}),
+          sourceRole: "owner",
+          createdAt: nowMs,
+        });
+      } else {
+        const dropId = str(input.directiveId);
+        const idx = current.findIndex((d) => d.id === dropId);
+        if (idx >= 0) current.splice(idx, 1);
+      }
+      state.runs[runId] = { ...run, directives: current };
+      return { body: { runId, directives: current } };
+    }
+
+    case "runs.set_frontier": {
+      const runId = str(input.runId);
+      const run = state.runs[runId];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const attemptId = typeof input.attemptId === "string" ? input.attemptId : null;
+      const gen = (run.goalFrontier?.frontierGeneration ?? 0) + 1;
+      state.runs[runId] = {
+        ...run,
+        goalFrontier: {
+          ...run.goalFrontier,
+          frontierAttemptId: attemptId ?? undefined,
+          frontierGeneration: gen,
+        },
+      };
+      const atts = state.attemptsByRun[runId] ?? [];
+      state.attemptsByRun[runId] = atts.map((a) => ({
+        ...a,
+        isFrontier: a.attemptId === attemptId,
+      }));
+      return {
+        body: {
+          runId,
+          pinnedBaseAttemptId: attemptId,
+          frontierAttemptId: attemptId,
+          frontierGeneration: gen,
+        },
+      };
+    }
+
+    case "ideas.list": {
+      const runId = str(input.runId);
+      const ideas = state.ideasByRun[runId] ?? [];
+      return { body: { runId, ideas, total: ideas.length } };
+    }
+
+    case "ideas.enqueue": {
+      const runId = str(input.runId);
+      const list = state.ideasByRun[runId] ?? [];
+      const ideaId = `idea:${runId}:${++state.nextSeq}`;
+      const run = state.runs[runId];
+      const mode = run?.mode === "hill_climb" || run?.mode === "research" ? run.mode : "goal";
+      const idea: IdeaState = {
+        ideaId,
+        runId,
+        title: str(input.title, "Untitled idea"),
+        ...(str(input.body) ? { body: str(input.body) } : {}),
+        priority: str(input.priority, "normal") as IdeaState["priority"],
+        status: "queued",
+        dedupeKey: ideaId,
+        provenance: { producerKind: "owner", producerId: "owner" },
+        endorsedBy: ["owner"],
+        endorsements: 1,
+        enqueuedAt: nowMs,
+        releaseRetries: 0,
+        updatedAt: nowMs,
+        payload: { mode },
+      };
+      state.ideasByRun[runId] = [idea, ...list];
+      if (run) state.runs[runId] = { ...run, queuedIdeasCount: state.ideasByRun[runId].length };
+      return { body: { idea, deduplicated: false } };
+    }
+
+    case "ideas.update": {
+      const runId = str(input.runId);
+      const ideaId = str(input.ideaId);
+      const list = state.ideasByRun[runId] ?? [];
+      const idx = list.findIndex((i) => i.ideaId === ideaId);
+      const existing = list[idx];
+      if (!existing)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Idea not found." } } };
+      const updated: IdeaState = {
+        ...existing,
+        ...(typeof input.title === "string" ? { title: input.title } : {}),
+        ...(typeof input.priority === "string"
+          ? { priority: input.priority as IdeaState["priority"] }
+          : {}),
+        updatedAt: nowMs,
+      };
+      list[idx] = updated;
+      return { body: { idea: updated } };
+    }
+
+    case "ideas.dismiss": {
+      const runId = str(input.runId);
+      const ideaId = str(input.ideaId);
+      const list = state.ideasByRun[runId] ?? [];
+      const idx = list.findIndex((i) => i.ideaId === ideaId);
+      const existing = list[idx];
+      if (!existing)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Idea not found." } } };
+      const updated: IdeaState = { ...existing, status: "dismissed", updatedAt: nowMs };
+      list[idx] = updated;
+      return { body: { idea: updated } };
+    }
+
+    case "runs.bootstrap_log":
+      return { body: { runId: str(input.runId), entries: [] } };
+
+    case "attempts.list": {
+      const runId = str(input.runId);
+      const attempts = [...(state.attemptsByRun[runId] ?? [])];
+      if (input.order === "asc") attempts.reverse();
+      return { body: { attempts } };
+    }
+
+    case "attempts.diff": {
+      const attemptId = str(input.attemptId);
+      const runId = str(input.runId);
+      const diff = state.diffsByAttempt[attemptId];
+      return {
+        body: diff ?? {
+          attemptId,
+          runId,
+          commitRef: "0000000",
+          parentRef: null,
+          parentCommitRef: null,
+          files: [],
+          diffText: "",
+        },
+      };
+    }
+
+    case "attempts.logs": {
+      const runId = str(input.runId);
+      const attemptId = str(input.attemptId);
+      const entries = state.logs.filter(
+        (l) => l.runId === runId && (!attemptId || l.attemptId === attemptId),
+      );
+      return {
+        body: {
+          runId,
+          attemptId,
+          streams: [
+            {
+              streamId: `st_${attemptId}`,
+              jobId: entries[0]?.jobId ?? null,
+              source: "attempt_log",
+              machineId: entries[0]?.machineId ?? null,
+              outcome: entries[0]?.outcome ?? null,
+              lineCount: entries.length,
+              totalBytes: entries.reduce((acc, e) => acc + e.message.length, 0),
+              keptBytes: entries.reduce((acc, e) => acc + e.message.length, 0),
+              droppedBytes: 0,
+              truncated: false,
+              retainedUntilMs: nowMs + 14 * 86_400_000,
+            },
+          ],
+          entries,
+          nextCursor: null,
+          retentionDays: state.settings.observability.retentionDays,
+          maxJobLogBytes: state.settings.observability.maxJobLogBytes,
+        },
+      };
+    }
+
+    case "attempts.rejudge":
+      return { body: { attemptId: str(input.attemptId), queued: true } };
+
+    case "attempts.invalidate":
+      return { body: { attemptId: str(input.attemptId), invalidated: true } };
+
+    case "promotions.approve":
+      return { body: { attemptId: str(input.attemptId), promoted: true } };
+
+    case "needs.list": {
+      const status = str(input.status);
+      const runId = str(input.runId);
+      let needs = state.needs;
+      if (status) needs = needs.filter((n) => n.status === status);
+      if (runId) needs = needs.filter((n) => n.runId === runId);
+      return { body: { needs } };
+    }
+
+    case "needs.resolve": {
+      const needId = str(input.needId);
+      const idx = state.needs.findIndex((n) => n.needId === needId);
+      const cur = state.needs[idx];
+      if (cur) {
+        state.needs[idx] = { ...cur, status: "resolved" };
+        const run = state.runs[cur.runId];
+        if (run) {
+          state.runs[cur.runId] = {
+            ...run,
+            openNeedsCount: Math.max(0, (run.openNeedsCount ?? 1) - 1),
+          };
+        }
+      }
+      return { body: { needId, status: "resolved" } };
+    }
+
+    case "machines.list": {
+      const status = str(input.status);
+      const machines = status ? state.machines.filter((m) => m.status === status) : state.machines;
+      return { body: { machines } };
+    }
+
+    case "machines.get": {
+      const m = state.machines.find((x) => x.machineId === str(input.machineId));
+      if (!m)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "Machine not found." } },
+        };
+      return { body: m };
+    }
+
+    case "machines.local_host_get":
+      return {
+        body: {
+          available: true,
+          canConfigure: true,
+          host: {
+            hostname: "local-host",
+            platform: "linux",
+            arch: "x64",
+            wallMode: "host",
+            detectedAt: nowIso,
+            devices: state.machines[0]?.devices ?? [],
+          },
+          machine: state.machines[0] ?? null,
+          allowedDevices: null,
+        },
+      };
+
+    case "machines.local_host_configure":
+      return {
+        status: 202,
+        body: { queued: true, requestId: nextId("req"), devices: null },
+      };
+
+    case "machines.token_create":
+      return {
+        body: {
+          token: `thm_join_mockup_${++state.nextSeq}`,
+          expiresAt: new Date(nowMs + 3_600_000).toISOString(),
+          controlUrl: "http://127.0.0.1:8800",
+          joinCommand: `curl -fsSL https://usethermite.com/join.sh | sh -s -- http://127.0.0.1:8800 --token thm_join_mockup_${state.nextSeq}`,
+        },
+      };
+
+    case "machines.reverify":
+      return { status: 202, body: { queued: true, machineId: str(input.machineId) } };
+
+    case "machines.prune_runtime_cache":
+      return {
+        status: 202,
+        body: { queued: true, machineId: str(input.machineId), jobId: nextId("job") },
+      };
+
+    case "machines.set_artifact_storage": {
+      const machineId = str(input.machineId);
+      const target = input.artifactStorage === "runner_host" ? "runner_host" : "container_volume";
+      const idx = state.machines.findIndex((m) => m.machineId === machineId);
+      const mach = state.machines[idx];
+      const prev = mach?.runtimeCapabilities?.artifactStorage;
+      if (mach?.runtimeCapabilities) {
+        state.machines[idx] = {
+          ...mach,
+          runtimeCapabilities: {
+            ...mach.runtimeCapabilities,
+            artifactStorage: target,
+          },
+        };
+      }
+      return {
+        body: { machineId, artifactStorage: target, previousStorage: prev, updatedAt: nowIso },
+      };
+    }
+
+    case "machines.drain": {
+      const machineId = str(input.machineId);
+      const idx = state.machines.findIndex((m) => m.machineId === machineId);
+      const mach = state.machines[idx];
+      if (mach) state.machines[idx] = { ...mach, status: "draining" };
+      return { body: { machineId, status: "draining" } };
+    }
+
+    case "machines.undrain": {
+      const machineId = str(input.machineId);
+      const idx = state.machines.findIndex((m) => m.machineId === machineId);
+      const mach = state.machines[idx];
+      if (mach) state.machines[idx] = { ...mach, status: "online" };
+      return { body: { machineId, status: "online" } };
+    }
+
+    case "machines.retire": {
+      const machineId = str(input.machineId);
+      state.machines = state.machines.filter((m) => m.machineId !== machineId);
+      return { body: { machineId, status: "retired" } };
+    }
+
+    case "kb.collections_list": {
+      const kind = str(input.kind);
+      const collections = kind
+        ? state.kbCollections.filter((c) => c.kind === kind)
+        : state.kbCollections;
+      return { body: { collections } };
+    }
+
+    case "kb.collection_create": {
+      const collectionId = nextId("col");
+      const kind: "campaign" | "shared" | "private" =
+        input.kind === "private" || input.kind === "campaign" || input.kind === "shared"
+          ? input.kind
+          : "shared";
+      const col = {
+        collectionId,
+        name: str(input.name, "Untitled collection"),
+        kind,
+        ...(str(input.description) ? { description: str(input.description) } : {}),
+        ...(kind === "shared"
+          ? { autoGrantNewCampaigns: Boolean(input.autoGrantNewCampaigns) }
+          : {}),
+        itemCount: 0,
+        updatedAt: nowIso,
+      };
+      state.kbCollections.unshift(col);
+      return { body: col };
+    }
+
+    case "kb.collection_update": {
+      const collectionId = str(input.collectionId);
+      const idx = state.kbCollections.findIndex((c) => c.collectionId === collectionId);
+      const cur = state.kbCollections[idx];
+      if (!cur) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "Collection not found." } },
+        };
+      }
+      const next = {
+        ...cur,
+        ...(typeof input.name === "string" ? { name: input.name } : {}),
+        ...(typeof input.description === "string" ? { description: input.description } : {}),
+        ...(typeof input.autoGrantNewCampaigns === "boolean"
+          ? { autoGrantNewCampaigns: input.autoGrantNewCampaigns }
+          : {}),
+        updatedAt: nowIso,
+      };
+      state.kbCollections[idx] = next;
+      return { body: next };
+    }
+
+    case "kb.tree": {
+      const collectionId = str(input.collectionId);
+      const prefix = str(input.prefix);
+      return {
+        body: {
+          collectionId,
+          prefix,
+          entries: listTreeEntries(state, collectionId, prefix),
+        },
+      };
+    }
+
+    case "kb.search": {
+      const q = str(input.query).toLowerCase().trim();
+      const collectionId = str(input.collectionId);
+      const hits = state.kbItems
+        .filter((item) => {
+          if (collectionId && item.collectionId !== collectionId) return false;
+          if (!q) return true;
+          return (
+            item.title.toLowerCase().includes(q) ||
+            item.content.toLowerCase().includes(q) ||
+            (item.path ?? "").toLowerCase().includes(q)
+          );
+        })
+        .map((item) => {
+          const col = state.kbCollections.find((c) => c.collectionId === item.collectionId);
+          return {
+            itemId: item.itemId,
+            collectionId: item.collectionId,
+            title: item.title,
+            snippet: item.content.slice(0, 180),
+            score: 1.0,
+            kind: item.kind,
+            ...(item.path ? { path: item.path } : {}),
+            ...(col ? { collectionKind: col.kind } : {}),
+            runId: item.runId ?? null,
+            slot: item.slot,
+            authority: item.authority,
+          };
+        });
+      return { body: { hits } };
+    }
+
+    case "kb.item_write": {
+      const collectionId = str(input.collectionId);
+      const rawPath = str(input.path);
+      let normPath: string | undefined;
+      if (rawPath) {
+        const chk = validateKbPath(rawPath);
+        if (!chk.ok) {
+          return { status: 400, body: { error: { code: "VALIDATION_ERROR", message: chk.error } } };
+        }
+        normPath = normalizeKbPath(rawPath);
+      }
+      const itemId = String(++state.nextSeq);
+      const item: MockKbItem = {
+        itemId,
+        collectionId,
+        runId: null,
+        slot: "owner",
+        kind: str(input.kind, "note"),
+        ...(normPath ? { path: normPath } : {}),
+        version: 1,
+        title: str(input.title, "Untitled"),
+        content: str(input.content),
+        authority: 1.0,
+        updatedAt: nowIso,
+      };
+      state.kbItems.unshift(item);
+      const col = state.kbCollections.find((c) => c.collectionId === collectionId);
+      if (col) col.itemCount = (col.itemCount ?? 0) + 1;
+      return {
+        body: {
+          itemId,
+          versionId: `${itemId}:v1`,
+          collectionId,
+          version: 1,
+          ...(normPath ? { path: normPath } : {}),
+        },
+      };
+    }
+
+    case "kb.item_get": {
+      const itemId = str(input.itemId);
+      if (itemId.startsWith("attempt-log:")) {
+        const attId = itemId.slice("attempt-log:".length);
+        const att = Object.values(state.attemptsByRun)
+          .flat()
+          .find((a) => a.attemptId === attId);
+        return {
+          body: {
+            item: {
+              itemId,
+              collectionId: "col_cuda_port",
+              runId: att?.runId ?? null,
+              slot: "judge",
+              kind: "note",
+              path: `attempt-log/${attId}.md`,
+              virtual: true,
+              version: 1,
+              title: att ? `${att.attemptId} — ${att.summary}` : attId,
+              content: att
+                ? `# ${att.attemptId}\n\n- Status: ${att.status}\n- Verdict: ${att.verdictOutcome ?? "pending"}\n- Summary: ${att.verdictSummary ?? att.summary}\n`
+                : "# Virtual Attempt Log\n",
+              authority: 2.0,
+              updatedAt: att?.createdAt ?? nowIso,
+            },
+          },
+        };
+      }
+      const item = state.kbItems.find((i) => i.itemId === itemId);
+      if (!item)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "KB item not found." } },
+        };
+      return { body: { item } };
+    }
+
+    case "kb.item_update": {
+      const itemId = str(input.itemId);
+      const idx = state.kbItems.findIndex((i) => i.itemId === itemId);
+      const cur = state.kbItems[idx];
+      if (!cur)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "KB item not found." } },
+        };
+      const nextVer = cur.version + 1;
+      const updated: MockKbItem = {
+        ...cur,
+        ...(typeof input.title === "string" ? { title: input.title } : {}),
+        ...(typeof input.content === "string" ? { content: input.content } : {}),
+        ...(typeof input.path === "string" ? { path: normalizeKbPath(input.path) } : {}),
+        version: nextVer,
+        updatedAt: nowIso,
+      };
+      state.kbItems[idx] = updated;
+      return { body: { item: updated } };
+    }
+
+    case "kb.item_delete": {
+      const itemId = str(input.itemId);
+      const idx = state.kbItems.findIndex((i) => i.itemId === itemId);
+      let collectionId = "";
+      if (idx >= 0) {
+        const [removed] = state.kbItems.splice(idx, 1);
+        collectionId = removed?.collectionId ?? "";
+        const col = state.kbCollections.find((c) => c.collectionId === collectionId);
+        if (col) col.itemCount = Math.max(0, (col.itemCount ?? 1) - 1);
+      }
+      return { body: { itemId, collectionId, deleted: true } };
+    }
+
+    case "kb.item_upload": {
+      const collectionId = str(input.collectionId);
+      const filename = str(input.filename, "upload.txt");
+      const path = str(input.path) || `uploads/${filename}`;
+      const itemId = String(++state.nextSeq);
+      state.kbItems.unshift({
+        itemId,
+        collectionId,
+        runId: null,
+        slot: "owner",
+        kind: "note",
+        path,
+        filename,
+        mime: str(input.mime, "text/plain"),
+        version: 1,
+        title: str(input.title, filename),
+        content: `Uploaded fixture content for ${filename}.`,
+        authority: 1.0,
+        updatedAt: nowIso,
+      });
+      return {
+        body: {
+          itemId,
+          versionId: `${itemId}:v1`,
+          collectionId,
+          path,
+          version: 1,
+          extractedChars: 36,
+        },
+      };
+    }
+
+    case "kb.grants_list":
+      return { body: { grants: state.kbGrants } };
+
+    case "kb.grant_create": {
+      const grant = {
+        granteeCollection: str(input.granteeCollection),
+        targetCollection: str(input.targetCollection),
+        grantedBy: "owner",
+        grantedAt: nowIso,
+      };
+      state.kbGrants.push(grant);
+      return { body: grant };
+    }
+
+    case "kb.grant_revoke": {
+      const g = str(input.granteeCollection);
+      const t = str(input.targetCollection);
+      state.kbGrants = state.kbGrants.filter(
+        (x) => !(x.granteeCollection === g && x.targetCollection === t),
+      );
+      return { body: { revoked: true } };
+    }
+
+    case "events.list": {
+      const runId = str(input.runId);
+      const events = runId ? state.events.filter((e) => e.runId === runId) : state.events;
+      return { body: { events } };
+    }
+
+    case "logs.query": {
+      const q = str(input.q).toLowerCase();
+      const sources = strArr(input.sources);
+      const levels = strArr(input.levels);
+      const runId = str(input.runId);
+      const entries = state.logs.filter((e) => {
+        if (runId && e.runId !== runId) return false;
+        if (sources.length && !sources.includes(e.source)) return false;
+        if (levels.length && !levels.includes(e.level)) return false;
+        if (q && !e.message.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return {
+        body: {
+          entries,
+          nextCursor: null,
+          totalMatched: entries.length,
+          histogram: buildLogHistogramBuckets(
+            entries.map((e) => ({ atMs: e.atMs, level: e.level, stream: e.stream })),
+            { fromMs: nowMs - 3_600_000, toMs: nowMs, buckets: 24 },
+          ),
+          retentionDays: state.settings.observability.retentionDays,
+          maxJobLogBytes: state.settings.observability.maxJobLogBytes,
+          backend: "pg",
+        },
+      };
+    }
+
+    case "logs.facets": {
+      const entries = state.logs;
+      return {
+        body: {
+          totalMatched: entries.length,
+          facets: {
+            source: countFacets(entries.map((e) => e.source)),
+            stream: countFacets(entries.map((e) => e.stream)),
+            level: countFacets(entries.map((e) => e.level)),
+            runId: countFacets(entries.map((e) => e.runId)),
+            attemptId: countFacets(entries.map((e) => e.attemptId)),
+            modelId: countFacets(entries.map((e) => e.modelId)),
+            providerId: countFacets(entries.map((e) => e.providerId)),
+            stepId: countFacets(entries.map((e) => e.stepId)),
+            machineId: countFacets(entries.map((e) => e.machineId)),
+            outcome: countFacets(entries.map((e) => e.outcome)),
+          },
+          histogram: buildLogHistogramBuckets(
+            entries.map((e) => ({ atMs: e.atMs, level: e.level, stream: e.stream })),
+            { fromMs: nowMs - 3_600_000, toMs: nowMs, buckets: 24 },
+          ),
+        },
+      };
+    }
+
+    case "logs.context": {
+      const entryId = str(input.entryId);
+      const lines = state.logs.map((l) => ({ ...l, isTarget: l.id === entryId }));
+      return {
+        body: {
+          targetId: entryId,
+          streamId: "st_mock",
+          truncated: false,
+          droppedBytes: 0,
+          retainedUntilMs: nowMs + 14 * 86_400_000,
+          lines,
+        },
+      };
+    }
+
+    case "llm_requests.list": {
+      const requests: LlmRequestSummary[] = state.llmRequests.map(
+        ({ requestBody: _rq, responseBody: _rs, retainedUntilMs: _ret, ...summary }) => summary,
+      );
+      return {
+        body: {
+          requests,
+          nextCursor: null,
+          captureLlmPayloads: state.settings.observability.captureLlmPayloads,
+          maxLlmPayloadBytes: state.settings.observability.maxLlmPayloadBytes,
+        },
+      };
+    }
+
+    case "llm_requests.get": {
+      const req = state.llmRequests.find((r) => r.requestId === str(input.requestId));
+      if (!req)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "LLM request not found." } },
+        };
+      return { body: req };
+    }
+
+    case "settings.get": {
+      const section = str(input.section);
+      if (section && section in state.settings) {
+        return {
+          body: {
+            settings: state.settings[section as keyof MockControlState["settings"]] as Record<
+              string,
+              unknown
+            >,
+          },
+        };
+      }
+      return { body: { settings: state.settings } };
+    }
+
+    case "settings.update": {
+      const patch = rec(input.patch);
+      if (patch.registries && typeof patch.registries === "object") {
+        state.settings.registries = mergeSystemRegistriesSettings(
+          state.settings.registries,
+          patch.registries as Parameters<typeof mergeSystemRegistriesSettings>[1],
+        );
+      }
+      if (patch.observability && typeof patch.observability === "object") {
+        state.settings.observability = {
+          ...state.settings.observability,
+          ...(patch.observability as Partial<MockControlState["settings"]["observability"]>),
+        };
+      }
+      if (patch.git && typeof patch.git === "object") {
+        state.settings.git = {
+          ...state.settings.git,
+          ...(patch.git as Partial<MockControlState["settings"]["git"]>),
+        };
+      }
+      if (patch.theme && typeof patch.theme === "object") {
+        state.settings.theme = {
+          ...state.settings.theme,
+          ...(patch.theme as Partial<MockControlState["settings"]["theme"]>),
+        };
+      }
+      if (patch.onboarding && typeof patch.onboarding === "object") {
+        state.settings.onboarding = {
+          ...state.settings.onboarding,
+          ...(patch.onboarding as Record<string, unknown>),
+        };
+      }
+      return { body: { settings: state.settings } };
+    }
+
+    case "providers.list":
+      return { body: { providers: state.providers } };
+
+    case "providers.catalog":
+      return { body: { providers: state.providerCatalog } };
+
+    case "providers.models": {
+      const providerId = str(input.providerId);
+      const prov = state.providers.find((p) => p.id === providerId);
+      const ids = prov?.modelIds ?? ["gpt-5.2", "claude-sonnet-4-6"];
+      return {
+        body: {
+          providerId,
+          models: ids.map((id) => ({ id, name: id })),
+          source: "cache",
+          cachedAt: nowIso,
+        },
+      };
+    }
+
+    case "providers.update": {
+      const providerId = str(input.providerId);
+      const idx = state.providers.findIndex((p) => p.id === providerId);
+      const cur = state.providers[idx];
+      if (!cur)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "Provider not found." } },
+        };
+      if (input.setAsWorkspaceDefault === true) {
+        state.providers = state.providers.map((p) => ({ ...p, isDefault: p.id === providerId }));
+      }
+      const updated = {
+        ...cur,
+        ...(typeof input.name === "string" ? { name: input.name } : {}),
+        ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+        ...(typeof input.defaultModel === "string" ? { defaultModel: input.defaultModel } : {}),
+        updatedAt: nowIso,
+      };
+      state.providers[idx] = updated;
+      return { body: { provider: updated } };
+    }
+
+    case "tokens.list":
+      return { body: { grants: state.grants } };
+
+    case "tokens.create": {
+      const id = nextId("gr");
+      const grant = {
+        id,
+        label: str(input.label, "mockup-token"),
+        principalKind: str(
+          input.principalKind,
+          "delegated_agent",
+        ) as MockControlState["grants"][number]["principalKind"],
+        capabilities: strArr(input.capabilities).length
+          ? strArr(input.capabilities)
+          : ["runs:read"],
+        ...(input.scope && typeof input.scope === "object"
+          ? { scope: input.scope as MockControlState["grants"][number]["scope"] }
+          : {}),
+        grantedBy: "owner",
+      };
+      state.grants.unshift(grant);
+      return { body: { grant, token: `thm_tok_mockup_${id}` } };
+    }
+
+    case "tokens.revoke": {
+      const grantId = str(input.grantId);
+      const idx = state.grants.findIndex((g) => g.id === grantId);
+      const grant = state.grants[idx];
+      if (grant) state.grants[idx] = { ...grant, revoked: true };
+      return { body: { grantId, revoked: true } };
+    }
+
+    case "plugins.list":
+      return { body: { plugins: state.plugins, available: state.availablePlugins } };
+
+    case "plugins.install": {
+      const source = str(input.source, "custom-plugin").trim();
+      const slug = source
+        .replace(/^@thermite\/plugin-/, "")
+        .replace(/[^a-z0-9-]/gi, "-")
+        .toLowerCase();
+      const cat = state.availablePlugins.find((a) => a.name === slug || a.source === source);
+      if (!state.plugins.some((p) => p.name === slug)) {
+        state.plugins.push({
+          name: slug,
+          version: cat?.version ?? "1.0.0",
+          description: cat?.description ?? "Installed plugin in mockup mode.",
+          enabled: true,
+        });
+      }
+      state.availablePlugins = state.availablePlugins.map((a) =>
+        a.name === slug ? { ...a, installed: true } : a,
+      );
+      return { body: { name: slug, version: cat?.version ?? "1.0.0", installed: true } };
+    }
+
+    case "plugins.set_enabled": {
+      const plugName = str(input.name);
+      const enabled = Boolean(input.enabled);
+      const idx = state.plugins.findIndex((p) => p.name === plugName);
+      const plug = state.plugins[idx];
+      if (plug) state.plugins[idx] = { ...plug, enabled };
+      return { body: { name: plugName, enabled } };
+    }
+
+    case "plugins.uninstall": {
+      const plugName = str(input.pluginName);
+      state.plugins = state.plugins.filter((p) => p.name !== plugName);
+      state.availablePlugins = state.availablePlugins.map((a) =>
+        a.name === plugName ? { ...a, installed: false } : a,
+      );
+      return { body: { name: plugName, uninstalled: true } };
+    }
+
+    case "terminal.input":
+      return { body: { runId: str(input.runId), accepted: true, delivery: "live" } };
+
+    case "samples.matmul_cpu":
+      return { body: { name: "matmul-cpu", yaml: MOCK_MATMUL_YAML } };
+
+    default:
+      return {
+        status: 501,
+        body: { error: { code: "INTERNAL", message: `Unmocked action: ${name}` } },
+      };
+  }
+}
+
+function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRouteResult | null {
+  const { method, pathname, body, state } = ctx;
+  const b = rec(body);
+
+  if (method === "GET" && pathname === "/v1/health") {
+    return {
+      body: {
+        ok: true,
+        version: state.version,
+        natsUrl: "nats://127.0.0.1:4222",
+        wsFallbackUrl: "ws://127.0.0.1:8800/nats",
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/auth/status") {
+    return {
+      body: {
+        hasOwner: true,
+        authenticated: true,
+        username: state.owner.username,
+        displayName: state.owner.displayName,
+        avatarUrl: state.owner.avatarUrl,
+        principalId: state.owner.ownerId,
+        noAuthLoopback: true,
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/auth/me") {
+    return {
+      body: {
+        principalId: state.owner.ownerId,
+        grant: {
+          id: "gr_owner_session",
+          label: "Owner session",
+          principalKind: "owner_session",
+          capabilities: ["*"],
+          grantedBy: state.owner.ownerId,
+        },
+      },
+    };
+  }
+  if (method === "GET" && pathname === "/v1/auth/profile") {
+    return { body: { profile: state.owner } };
+  }
+  if (method === "PATCH" && pathname === "/v1/auth/profile") {
+    state.owner = {
+      ...state.owner,
+      ...(typeof b.username === "string" ? { username: b.username } : {}),
+      ...(typeof b.displayName === "string" ? { displayName: b.displayName } : {}),
+      updatedAt: nowIso,
+    };
+    return { body: { profile: state.owner } };
+  }
+  if (method === "GET" && pathname === "/v1/dev/demo-tokens") {
+    return {
+      status: 404,
+      body: { error: { code: "NOT_FOUND", message: "Not enabled in mockup." } },
+    };
+  }
+  if (method === "POST" && pathname === "/v1/providers") {
+    const id = `prov_${++state.nextSeq}`;
+    const kind = str(b.kind, "openai");
+    const cat = state.providerCatalog.find((c) => c.id === kind);
+    const created = {
+      id,
+      kind,
+      name: str(b.name, cat?.name ?? kind),
+      authKind: cat?.authKind ?? "api_key",
+      apiShape: cat?.apiShape ?? "openai_chat",
+      baseUrl: str(b.baseUrl, cat?.baseUrl ?? "https://api.openai.com/v1"),
+      defaultModel: cat?.defaultModels?.[0] ?? "gpt-5.2",
+      modelIds: [...(cat?.defaultModels ?? ["gpt-5.2"])],
+      enabled: true,
+      isDefault: state.providers.length === 0,
+      hasSecret: Boolean(b.apiKey),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    state.providers.push(created);
+    return { body: { provider: created } };
+  }
+  if (method === "POST" && pathname === "/v1/providers/test") {
+    return { body: { ok: true, latencyMs: 42, models: [{ id: "gpt-5.2", name: "gpt-5.2" }] } };
+  }
+  const provDelete = /^\/v1\/providers\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && provDelete?.[1]) {
+    const providerId = decodeURIComponent(provDelete[1]);
+    state.providers = state.providers.filter((p) => p.id !== providerId);
+    return { body: { providerId, removed: true } };
+  }
+  const provEndpoint = /^\/v1\/providers\/([^/]+)\/endpoint$/.exec(pathname);
+  if (method === "PATCH" && provEndpoint?.[1]) {
+    const providerId = decodeURIComponent(provEndpoint[1]);
+    const idx = state.providers.findIndex((p) => p.id === providerId);
+    const cur = state.providers[idx];
+    if (!cur)
+      return {
+        status: 404,
+        body: { error: { code: "NOT_FOUND", message: "Provider not found." } },
+      };
+    const updated = { ...cur, baseUrl: str(b.baseUrl), updatedAt: nowIso };
+    state.providers[idx] = updated;
+    return { body: { provider: updated } };
+  }
+  if (method === "GET" && pathname === "/v1/git/credentials") {
+    return { body: { credentials: state.gitCredentials } };
+  }
+  if (method === "POST" && pathname === "/v1/git/credentials") {
+    const id = `gcred_${++state.nextSeq}`;
+    const cred: GitCredentialSummary = {
+      id,
+      name: str(b.name, "Git Credential"),
+      kind: b.kind === "ssh_key" ? "ssh_key" : "https_pat",
+      forge: (b.forge as GitCredentialSummary["forge"]) ?? "github",
+      host: str(b.host, "github.com"),
+      pathPrefix: null,
+      username: null,
+      sshPublicKey: null,
+      fingerprint: null,
+      knownHosts: null,
+      apiBase: null,
+      isDefault: Boolean(b.isDefault),
+      hasSecret: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    state.gitCredentials.unshift(cred);
+    return { body: { credential: cred } };
+  }
+  if (method === "POST" && pathname === "/v1/git/credentials/test") {
+    return {
+      body: { ok: true, latencyMs: 68, defaultBranch: "main", headCommit: "a82f4e1", refCount: 4 },
+    };
+  }
+  const gitCredId = /^\/v1\/git\/credentials\/([^/]+)$/.exec(pathname);
+  if (gitCredId?.[1]) {
+    const id = decodeURIComponent(gitCredId[1]);
+    if (method === "DELETE") {
+      state.gitCredentials = state.gitCredentials.filter((c) => c.id !== id);
+      return { body: { deleted: true, id } };
+    }
+    if (method === "PATCH") {
+      const idx = state.gitCredentials.findIndex((c) => c.id === id);
+      const cur = state.gitCredentials[idx];
+      if (!cur)
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: "Credential not found." } },
+        };
+      const updated = {
+        ...cur,
+        ...(typeof b.name === "string" ? { name: b.name } : {}),
+        ...(typeof b.host === "string" ? { host: b.host } : {}),
+        updatedAt: nowIso,
+      };
+      state.gitCredentials[idx] = updated;
+      return { body: { credential: updated } };
+    }
+  }
+  if (method === "POST" && pathname === "/v1/plugins/git-sync/push-to-remote") {
+    return {
+      body: { ok: true, branch: str(b.branch, "thermite/frontier"), commit: "a82f4e1" },
+    };
+  }
+  return null;
+}
+
+export function createMockControlHandler(options: MockControlOptions = {}): MockControlController {
+  let scenario: MockupScenarioId = options.scenario ?? "active-lab";
+  let state = createMockState(scenario);
+  const now = options.now ?? (() => Date.now());
+  let overrides: readonly MockRouteOverride[] = options.routeOverrides ?? [];
+
+  return {
+    getState: () => state,
+    getScenario: () => scenario,
+    reset: (nextScenario) => {
+      scenario = nextScenario ?? scenario;
+      state = createMockState(scenario);
+    },
+    setRouteOverrides: (next) => {
+      overrides = next;
+    },
+    handleRequest: async (rawUrl: string, init?: RequestInit): Promise<MockRouteResult | null> => {
+      const url = normalizeUrl(rawUrl);
+      if (!url?.pathname.startsWith("/v1/")) return null;
+      const method = (init?.method ?? "GET").toUpperCase();
+      let body: unknown;
+      if (typeof init?.body === "string" && init.body.trim()) {
+        try {
+          body = JSON.parse(init.body);
+        } catch {
+          body = init.body;
+        }
+      }
+      const ctx: MockRequestContext = {
+        method,
+        pathname: url.pathname,
+        searchParams: url.searchParams,
+        body,
+        state,
+      };
+      for (const override of overrides) {
+        const res = override(ctx);
+        if (res) return res;
+      }
+      const nowMs = now();
+      const nonAction = handleNonActionRoute(ctx, new Date(nowMs).toISOString());
+      if (nonAction) return nonAction;
+
+      const matched = matchRoute(method, url.pathname);
+      if (!matched) {
+        return {
+          status: 404,
+          body: {
+            error: { code: "NOT_FOUND", message: `Unmocked route: ${method} ${url.pathname}` },
+          },
+        };
+      }
+      const input = {
+        ...parseQueryRecord(url.searchParams),
+        ...rec(body),
+        ...matched.params,
+      };
+      return handleCoreAction(matched.name, input, state, nowMs);
+    },
+  };
+}
+
+class MockEventSource extends EventTarget {
+  readonly url: string;
+  readonly withCredentials = false;
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(url: string | URL) {
+    super();
+    this.url = String(url);
+    this.timer = setTimeout(() => {
+      this.readyState = 1;
+      const openEv = new Event("open");
+      this.dispatchEvent(openEv);
+      this.onopen?.(openEv);
+      this.dispatchEvent(new MessageEvent("connected", { data: "{}" }));
+      const m = /\/v1\/runs\/([^/]+)\/live/.exec(this.url);
+      if (m?.[1]) {
+        const runId = decodeURIComponent(m[1]);
+        this.dispatchEvent(
+          new MessageEvent("snapshot", {
+            data: JSON.stringify({
+              runId,
+              lastSeq: 1,
+              truncated: false,
+              bytes: 128,
+              entries: [
+                {
+                  seq: 1,
+                  subject: `t.run.${runId}.live.agent`,
+                  at: Date.now(),
+                  data: {
+                    role: "worker",
+                    laneId: "lane-0",
+                    kind: "assistant_text",
+                    text: "Mockup live stream connected — inspect real React components directly.",
+                  },
+                },
+              ],
+            }),
+          }),
+        );
+      }
+    }, 10);
+  }
+
+  close(): void {
+    this.readyState = 2;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+export function installMockControlRuntime(options: MockControlOptions = {}): MockControlController {
+  const controller = createMockControlHandler(options);
+  const origFetch = globalThis.fetch.bind(globalThis);
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const handled = await controller.handleRequest(rawUrl, init);
+    if (handled) {
+      const status = handled.status ?? 200;
+      return new Response(handled.body !== undefined ? JSON.stringify(handled.body) : "", {
+        status,
+        headers: { "content-type": "application/json", ...handled.headers },
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  if (typeof globalThis !== "undefined") {
+    (globalThis as unknown as { EventSource: typeof EventSource }).EventSource =
+      MockEventSource as unknown as typeof EventSource;
+  }
+
+  return controller;
+}

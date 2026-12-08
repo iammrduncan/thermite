@@ -3,7 +3,7 @@
 **Track:** `Feature / Plugin` | `Phase / Architecture`  
 **Status:** `Draft` | `In Review (Gate 5)` | `Approved` | `Building` | `Built (YYYY-MM-DD)`  
 **Intake (Gate 1):** Issue `#NNN` · Requirements `REQ-NNN` ([`requirements.md`](../requirements.md)) · Wave / Goal `v1.x / Goal N`  
-**UX Mockup (Gate 4):** `docs/plan/v1/mockups/<slug>.html` *(or `N/A — non-visual`)* · **LOC bound:** `<= NNN`
+**UX Mockup (Gate 4):** `docs/plan/v1/mockups/<slug>/` (`mockup.json` + commit-pinned inline `ui.patch` + optional `mock.tsx`, via `npm run ui:mockup` — archived to `docs/plan/v1/mockups/_completed/<slug>/` at Gate 6 close-out; never fake vanilla HTML or fake modals for inline UI; standalone `docs/plan/v1/mockups/<slug>.html` strictly for external non-app surfaces; or `N/A — non-visual`) · **LOC bound:** `<= NNN`
 
 - **<Headline outcome 1>:** one concrete sentence on what the user can do.
 - **<Headline outcome 2>:** one concrete sentence on behavior or safety boundary.
@@ -43,10 +43,10 @@
 
 ### UX & IA check (Gate 4 — delete subsection only if non-visual)
 
-- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 8 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`).
+- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 11 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `runtime.artifacts`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`, `compute.machine.summary`, `compute.machine.detail`).
 - **Clutter & subtraction:** what this adds to existing screens, and what gets removed, merged, or collapsed.
 - **One home, one word:** single primary home for new facts/actions; terminology matches [`design-plan.md`](../design-plan.md).
-- **Mockup verification:** light & dark (`@iammrduncan/magnesium` `thermite.css`) at `1440px` and `390px`, covering empty, dense, and error states.
+- **Real-app mockup verification:** verified via `npm run ui:mockup` (real `<App />` + `@iammrduncan/magnesium`) in Light & Dark at `1440px` and `390px`, covering `fresh-install`, `active-lab`, and `attention-needed` states.
 
 ### Files, schema & cut line
 

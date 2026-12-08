@@ -1,0 +1,258 @@
+{
+  "id": "v1-mockup-parity",
+  "title": "v1 Mockup Parity (Waves A–E)",
+  "summary": "Real inline patches for curated templates (Wave A), inline plugin/Control/runner updates (Wave B), optional Skills & MCP (Wave C), inline Explorer Phase B dashboards & streaming export (Wave D), and Magnesium/UI parity fixes (Wave E).",
+  "phaseDoc": "docs/plan/v1/phases/v1-mockup-parity.md",
+  "baseCommit": "b1329b941082c50a1f2daf3161ba73ff7a14fd40",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "wave-a-templates",
+      "label": "1. Templates",
+      "hash": "#/campaigns/new",
+      "wave": "Wave A"
+    },
+    {
+      "id": "wave-b-plugins",
+      "label": "2. Plugins",
+      "hash": "#/setup/plugins",
+      "wave": "Wave B"
+    },
+    {
+      "id": "wave-c-skills",
+      "label": "3. Skills",
+      "hash": "#/setup/skills-mcp",
+      "wave": "Wave C"
+    },
+    {
+      "id": "wave-b-system",
+      "label": "4. System",
+      "hash": "#/setup/system",
+      "wave": "Wave B"
+    },
+    {
+      "id": "wave-b-compute",
+      "label": "5. Compute",
+      "hash": "#/compute",
+      "wave": "Wave B + E"
+    },
+    {
+      "id": "wave-d-explorer",
+      "label": "6. Explorer",
+      "hash": "#/explorer",
+      "wave": "Wave D"
+    },
+    {
+      "id": "wave-e-home",
+      "label": "7. Home",
+      "hash": "#/",
+      "wave": "Wave E"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "skillsMcp",
+      "label": "Skills",
+      "defaultValue": "on",
+      "options": [
+        { "value": "on", "label": "ON" },
+        { "value": "off", "label": "OFF" }
+      ]
+    },
+    {
+      "id": "offline",
+      "label": "Offline",
+      "defaultValue": "off",
+      "options": [
+        { "value": "off", "label": "OFF" },
+        { "value": "on", "label": "ON" }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "paths": ["#/campaigns/new", "#/campaigns"],
+      "when": { "offline": "on" },
+      "title": "Curated Template Picker & Campaigns (Offline Mode)",
+      "wave": "Wave A + Wave C",
+      "req": "REQ-101 · REQ-103",
+      "surface": "packages/ui/src/app/CampaignsView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Campaigns", "campaign.advanced.section (Wave C)"],
+      "whatChanges": "Offline mode ON: CampaignsView opens NewCampaignTemplateModal strictly over bundled examples/registry.json (7 curated starters, 0 outbound fetches). Removes the redundant Campaign mode switcher from the New campaign form (type & template are chosen in the modal and shown in the header with 'Change type / template…').",
+      "why": "Every campaign starts from a fast visual picker without adding a 6th core nav item; offline/air-gapped deployments still get all 7 bundled starters with zero outbound network calls.",
+      "checks": [
+        "Filter by category rail, mode segmented control, or instant search inside the real CampaignsView modal.",
+        "Pick a template (e.g. FP8 CUDA GEMM Kernel) and verify the real CampaignsView form & live YAML aside update.",
+        "Expand the Advanced fold (with new rotating M.Fold chevron) to check the conditional Skills & MCP override card."
+      ],
+      "openQuestion": "Confirm 7 bundled starters + live git.preflight (zero static Git-mode tags on template cards)."
+    },
+    {
+      "paths": ["#/campaigns/new", "#/campaigns"],
+      "title": "Curated Template Picker & Campaigns Authoring",
+      "wave": "Wave A + Wave C + Wave E",
+      "req": "REQ-101 · REQ-103 · REQ-105",
+      "surface": "packages/ui/src/app/CampaignsView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Campaigns", "campaign.advanced.section (Wave C)"],
+      "whatChanges": "Patched inline in CampaignsView.tsx: launches Miro-style NewCampaignTemplateModal (Categories + Campaign Type left rail, 3 Start blank cards, 7 curated starters), removes the redundant Campaign mode switcher from the New campaign form (form is pre-populated for the selected type/template, shown in the header alongside 'Change type / template…'), and adds rotating chevrons on M.Fold sections.",
+      "why": "Replaces single-sample bootstrapping with cross-mode starters (Goal, Hill-Climb, Research) while keeping live git.preflight as the single source of truth for Git sync posture.",
+      "checks": [
+        "Click Use template on FP8 CUDA GEMM Kernel or KV Cache Quantization Survey and watch the real form populate.",
+        "Click Change template… in the Campaigns WorkbenchBar to re-open the picker.",
+        "Toggle Skills ON/OFF in the top bar and inspect the Advanced fold."
+      ],
+      "openQuestion": "Confirm 7 bundled starters + live git.preflight (zero static Git-mode tags on template cards)."
+    },
+    {
+      "paths": ["#/setup/plugins"],
+      "when": { "offline": "on" },
+      "title": "Inline Plugin Updates — Offline Mode (0 Fetches)",
+      "wave": "Wave B",
+      "req": "REQ-102",
+      "surface": "packages/ui/src/app/SetupView.tsx · PluginsTab (inline ui.patch)",
+      "slots": ["Core IA: Setup › Plugins"],
+      "whatChanges": "Offline mode ON: Setup › Plugins renders a calm inline offline notice above Installed plugins and suppresses external registry update checks (0 outbound fetches). Every installed plugin row stays clean and usable locally.",
+      "why": "Air-gapped labs must never make surprise outbound fetches or show broken update badges when Fully offline mode is enabled.",
+      "checks": [
+        "Verify the inline offline notice appears right inside Setup › Plugins (no modal).",
+        "Toggle Offline -> OFF in the top bar and watch inline Update all (3) + per-row Update to vX.Y.Z buttons appear."
+      ]
+    },
+    {
+      "paths": ["#/setup/plugins"],
+      "title": "Inline Plugin Updates on Setup › Plugins",
+      "wave": "Wave B",
+      "req": "REQ-102",
+      "surface": "packages/ui/src/app/SetupView.tsx · PluginsTab (inline ui.patch)",
+      "slots": ["Core IA: Setup › Plugins"],
+      "whatChanges": "Patched inline inside SetupView.tsx's real PluginsTab: shows a calm '3 plugin updates available' callout with an inline 'Update all (3)' button above Installed plugins, plus inline 'vX.Y.Z available' status, release note, and 'Update to vX.Y.Z' button on each out-of-date row (p2p-webrtc, knowledge-semantic, machinelearning-models). Multi-file ESM plugins honestly display 'Restart recommended' after upgrading.",
+      "why": "Operators manage plugins in one place — updates belong directly on the real plugin rows rather than a separate page or popup dialog, writing atomically into writable $THERMITE_DATA_DIR/plugins/<slug>.",
+      "checks": [
+        "Click Update to v1.1.0 directly on the p2p-webrtc row and verify inline version bump + honest 'Restart recommended' status.",
+        "Click Update all (2) to upgrade remaining plugins inline.",
+        "Toggle Offline ON in the top bar to verify 0-fetch offline behavior."
+      ],
+      "openQuestion": "Confirm writable $THERMITE_DATA_DIR/plugins/<slug> overlay + zero-dep streaming Node zlib/USTAR extractor."
+    },
+    {
+      "paths": ["#/setup/skills-mcp"],
+      "when": { "skillsMcp": "off" },
+      "title": "Skills & MCP Disabled (0 Tabs · 0 UI Bytes)",
+      "wave": "Wave C",
+      "req": "REQ-103",
+      "surface": "plugins/skills-mcp · SetupView.tsx › setup.section",
+      "slots": ["setup.section", "campaign.advanced.section"],
+      "whatChanges": "Skills toggle is OFF: plugins/skills-mcp is completely unmounted from SetupView's real left nav rail and CampaignsView's Advanced fold (0 tabs, 0 processes, 0 timers, 0 DB tables, 0 UI bytes per Tenet #3).",
+      "why": "Default-OFF optional plugins must leave zero UI chrome or runtime cost when disabled.",
+      "checks": [
+        "Confirm 'Skills & MCP' does NOT appear in the Setup left tab rail.",
+        "Toggle Skills -> ON in the top bar and watch 'Skills & MCP' mount live inside Setup."
+      ]
+    },
+    {
+      "paths": ["#/setup/skills-mcp"],
+      "title": "Optional Skills & MCP Mounted Inline in Setup",
+      "wave": "Wave C",
+      "req": "REQ-103",
+      "surface": "plugins/skills-mcp · SetupView.tsx › setup.section",
+      "slots": ["setup.section", "campaign.advanced.section"],
+      "whatChanges": "Mounted live into SetupView's setup.section slot with a clean 3-section IA: (1) Skills — multi-file skill packages (SKILL.md + references/templates/scripts) with a dedicated + Add skill modal and expandable file list; (2) MCP Servers — separate list with dedicated + Add MCP server modal (Remote HTTP vs Local Stdio) and expandable per-tool active/inactive toggles; (3) Agent Access Matrix — clean Agent Role × Skill/MCP checkbox grid inheriting into Campaigns › Advanced.",
+      "why": "Skills and MCP servers are distinct concepts and belong in separate forms/lists. Operators need to see multi-file skill packages, toggle individual MCP tools on/off, and assign defaults cleanly in one role matrix without clutter.",
+      "checks": [
+        "Click Files (N) on any skill to inspect its package files, and open + Add skill (dedicated to skill packages, not MCP).",
+        "Click Tools (2/3) on an MCP server to toggle individual tools on/off, and open + Add MCP server (Remote HTTP vs Local Stdio).",
+        "Use the Agent Access Matrix at the bottom to toggle default roles per Skill or MCP server (locked icons mark Core Trust-Wall boundaries)."
+      ],
+      "openQuestion": "Confirm 12th domain-agnostic UI slot campaign.advanced.section and default-OFF plugins/skills-mcp."
+    },
+    {
+      "paths": ["#/setup/system"],
+      "when": { "offline": "on" },
+      "title": "Control Updates — Offline Mode",
+      "wave": "Wave B",
+      "req": "REQ-102",
+      "surface": "packages/ui/src/app/SetupView.tsx · SystemTab (inline ui.patch)",
+      "slots": ["Core IA: Setup › System"],
+      "whatChanges": "Offline mode ON: Setup › System shows only Control's local version with external release checks paused (0 outbound calls). Runner versions and upgrade commands live strictly on Compute.",
+      "why": "One home, one word: Setup › System owns Control health & Control release status; Compute owns enrolled runner versions & drift.",
+      "checks": [
+        "Confirm Setup › System shows only Control status (no runner table here).",
+        "Toggle Offline -> OFF to see the Control v1.0.0-alpha.1 update callout appear inline."
+      ]
+    },
+    {
+      "paths": ["#/setup/system"],
+      "title": "Inline Control Updates in Setup › System",
+      "wave": "Wave B",
+      "req": "REQ-102",
+      "surface": "packages/ui/src/app/SetupView.tsx · SystemTab (inline ui.patch)",
+      "slots": ["Core IA: Setup › System"],
+      "whatChanges": "Patched inline inside SetupView.tsx's real SystemTab: adds a focused 'Control updates' group right beneath Control health showing Control version vs releases.json and copyable 'thermite update'. Runner versions and join.sh --upgrade live strictly on the Compute machine list & MachineDetail.",
+      "why": "One home, one word: keeps Setup › System focused strictly on Control while Compute owns runner fleet versions and upgrades.",
+      "checks": [
+        "Verify only Control version & update status appear here (runner drift lives on tab 5. Compute).",
+        "Toggle Offline ON to verify remote Control release check pauses cleanly."
+      ]
+    },
+    {
+      "paths": ["#/setup/tokens", "#/setup/policy"],
+      "title": "Policy & Grants IA Reorder (Active Tokens First)",
+      "wave": "Wave E",
+      "req": "REQ-105",
+      "surface": "packages/ui/src/app/SetupView.tsx · TokensTab (inline ui.patch)",
+      "slots": ["Core IA: Setup › Policy & Grants"],
+      "whatChanges": "Patched inline in TokensTab: moves Active tokens + '+ Create token' directly to the top above the fold and collapses the 5-row Role capability & KB isolation matrix into an M.Fold (with Wave E's rotating disclosure chevron) below.",
+      "why": "Operators visit Policy & Grants to mint or revoke tokens first, not scroll past a static 5-row reference table every time.",
+      "checks": [
+        "Confirm Active tokens and + Create token appear immediately at the top.",
+        "Click the folded 'Role capability & KB isolation matrix' row and verify the chevron rotates cleanly."
+      ]
+    },
+    {
+      "pathPrefix": "#/compute",
+      "title": "Runner Versions, Upgrades & mps-vs-metal Pool Fix",
+      "wave": "Wave B + Wave E",
+      "req": "REQ-102 · REQ-105",
+      "surface": "packages/ui/src/app/ComputeView.tsx · MachineDetailView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Compute", "Core IA: MachineDetail"],
+      "whatChanges": "Compute is the single home for runner versions and upgrades: shows a calm inline outdated-runner callout with copyable join.sh --upgrade above the machine list, per-row runner version & drift indicators inside Wall & runtime (gpu-node-b v0.9.9 · Outdated), runner version + upgrade banner on MachineDetail, AND fixes GAP-X07 so NVIDIA A100 MPS is not classified under macOS MLX.",
+      "why": "One home, one word: runner version drift belongs on the Compute machine list and MachineDetail (leaving Setup › System strictly for Control updates).",
+      "checks": [
+        "Check the inline outdated-runner callout with copyable join.sh --upgrade above the machine list.",
+        "Click into gpu-node-b to inspect its MachineDetail runner version & upgrade callout.",
+        "Click the 'macOS MLX' filter chip and confirm ONLY mac-studio-01 appears."
+      ]
+    },
+    {
+      "paths": ["#/explorer"],
+      "title": "Inline Explorer Phase B (Dashboards, Saved Views & Flat Inspector)",
+      "wave": "Wave D + Wave E",
+      "req": "REQ-104 / REQ-089 · REQ-105",
+      "surface": "packages/ui/src/app/ExplorerView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Explorer"],
+      "whatChanges": "Patched inline in ExplorerView.tsx: (1) Flattens the Logs & Events right Inspector (eliminating double-bordered box-inside-a-box cards on System & Messages / Tool Calls / Assistant Response and removing decorative arrows). (2) Adds Saved Views + Save View in Logs & Events and a dedicated Dashboards workbench listing Built-in starters (read-only with Duplicate & edit) + Custom dashboards (All dashboards directory, + New dashboard, Edit mode with drag-and-drop & ←/→ reorder, ⅓ | ½ | Full resize, + Add widget & Edit widget builder modal, Save changes, Save as…, Delete, and click-to-drill-down to Logs & Events).",
+      "why": "Keeps Logs & Events as the fast default while giving operators the full dashboard authoring lifecycle (list, create, edit, rearrange, resize, save/save-as, delete) and eliminating visual box-in-box noise in the inspector.",
+      "checks": [
+        "Click an LLM row in Logs & Events and inspect the flat System & Messages / Tool Calls / Assistant Response sections (0 nested boxes).",
+        "Switch to Dashboards: open All dashboards (4), click Duplicate & edit on a Built-in starter (or open CUDA Port — Watchlist -> Edit), rearrange widgets via drag or ←/→, resize ⅓/½/Full, + Add widget, Edit a widget, Save changes, and Save as….",
+        "Click any bar or table row in Dashboards reading mode to drill straight back into Logs & Events with that filter chip applied."
+      ],
+      "openQuestion": "Confirm single MIT UI dep chart.js@^4.6.2 strictly inside lazy @iammrduncan/magnesium/charts."
+    },
+    {
+      "paths": ["#/", "#/home"],
+      "title": "Home Max-1 Primary CTA & Magnesium Root-Cause Fixes",
+      "wave": "Wave E",
+      "req": "REQ-105",
+      "surface": "HomeView.tsx · workbench.tsx · step-chart.tsx · field.tsx (inline ui.patch)",
+      "slots": ["Core IA: Home"],
+      "whatChanges": "Patched inline across HomeView.tsx and @iammrduncan/magnesium: enforces max-1 primary CTA on Home (demoting NeedCard resolution actions from orange primary to neutral hairline so '+ New campaign' is the sole primary CTA), removes decorative '→' arrows, fixes GAP-X01 WorkbenchBar 390px title crush, GAP-X02 Dark StepChart invisible labels, GAP-X03 16px mobile input floor, and GAP-X05 M.Fold chevrons.",
+      "why": "Fixing root causes once in Magnesium parts + HomeView keeps visual hierarchy calm across Desktop/Mobile and Light/Dark without one-off overrides.",
+      "checks": [
+        "Confirm '+ New campaign' is the only orange primary button on Home (NeedCard Approve / Add to research are neutral).",
+        "Click into matmul-cpu in Dark mode and verify StepChart axis labels are clearly legible.",
+        "Switch Viewport to 390 and confirm WorkbenchBar titles wrap cleanly with 0px overflow."
+      ]
+    }
+  ]
+}

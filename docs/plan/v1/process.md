@@ -11,7 +11,7 @@ This workflow pairs `fxbot`'s lightweight, single-file phase discipline with The
 
 | What broke in v0.x (never repeat) | What v1 adopts (from `fxbot` + cleanroom design) |
 | --- | --- |
-| **UI piled onto UI without IA review:** 9 nav items + hidden Settings + 2 orphan routes, ~45 page kinds, 9–11 run tabs, 11 places signalling one decision, 24 terms with multiple names, 45-control forms, prose walls on 10 pages ([UI refresh guide](../ui-refresh-guide.md)). | **5-slot core nav** (**Home, Compute, Knowledge, Campaigns, Setup**) + 11 bounded plugin slots; mandatory Gate 4 IA subtraction check + interactive HTML mockup (`1440px` & `390px`, light/dark) before code. |
+| **UI piled onto UI without IA review:** 9 nav items + hidden Settings + 2 orphan routes, ~45 page kinds, 9–11 run tabs, 11 places signalling one decision, 24 terms with multiple names, 45-control forms, prose walls on 10 pages ([UI refresh guide](../ui-refresh-guide.md)). | **5-slot core nav** (**Home, Compute, Knowledge, Campaigns, Setup**) + 11 bounded plugin slots; mandatory Gate 4 IA subtraction check + **real-app interactive prototype** (`npm run ui:mockup`, `1440px` & `390px`, light/dark) before code. |
 | **Surface splits:** 42 of 90 dashboard form routes had no REST route; 124 store reads vs. 48 in REST/MCP; "Needs you" existed only as HTML. | **Single `core/api` `ActionDef` registry** (and `PluginApi.registerActions`): REST, policy-filtered MCP, typed client, CLI, and reference docs derive from one declaration. |
 | **Serial ceremony & goal sprawl:** 270+ `.goal` files, a 35-step serial run sheet with 13 ground steps before the first run screen, and a lockstep meta-test (`run-sheet.test.ts`). | **Four proportional tracks** + single-file phase docs under `docs/plan/v1/phases/` tied to GitHub issues and `REQ-NNN` entries in [`requirements.md`](requirements.md). |
 | **Check ratchets & CSS-ban churn:** `--lower` traps (`size-baseline.json`, `import-exceptions.json`, `loose-ends.json`), 700/800-line forced splits, regex `className=` bans, and 5+ min local suites. | **`< 2 min` pre-commit checks** (`typecheck`, Biome `lint`, `check:public`, Sans-I/O & contract tests, conditional `build:ui`), workspace `package.json` `exports`, and one ~25-LOC design-system boundary/token check. |
@@ -27,9 +27,9 @@ Match rigor to blast radius. Never bury a bug fix in feature ceremony, and never
 | Track | Scope & examples | Required artifacts | Pre-code gate | Verification bar |
 | --- | --- | --- | --- | --- |
 | **`Fix`** | Bug, crash, race condition, broken link, or regression (e.g., NATS reconnect leak, wrong HTTP error code, clipped mobile row). | Failing repro test first + root cause in PR/commit message. No phase doc, no mockup. | None (owner reviews diff). | Repro test passes + `< 2 min` checks + browser look if visual. |
-| **`Change`** | Small UX, copy, CLI flag, or behavior tweak to an existing `REQ-NNN` capability (e.g., adding a sort option to Attempts, clarifying an error sentence). | Short issue/PR brief citing existing `REQ-NNN` + interactive mockup diff if visible. | Owner OK on brief & mockup diff. | Updated unit/contract tests + `< 2 min` checks + browser look if visual. |
-| **`Feature / Plugin`** | Any new capability, plugin, `ActionDef`, `PluginApi` hook, DB table, setting, or UI surface (e.g., `distill-jsonl`, `harness-claude`, `live-publish`). | Single phase doc copied from [`phases/_template.md`](phases/_template.md) + interactive HTML mockup (if visual). | **Gate 5 hard stop:** explicit owner sign-off on phase doc + mockup + open calls. | Full Gate 6 bar: Sans-I/O / contract / conformance tests, browser inspection, docs, honest close-out. |
-| **`Phase / Architecture`** | Multi-goal foundation, core reducer/bus/storage/isolation redesign, or breaking `PluginApi` change (e.g., Goal 0 spikes, Goal 6 PG 18 KB). | Phase doc + empirical spike(s) & reproducible benchmark(s) + mockup if visual. | **Gate 5 hard stop:** `/grill-me` session locking every open call in [`decisions.md`](decisions.md) before Goal 1 / M1 code. | Benchmark gates + full Gate 6 bar + CI real PG 18 / NATS / compose smoke. |
+| **`Change`** | Small UX, copy, CLI flag, or behavior tweak to an existing `REQ-NNN` capability (e.g., adding a sort option to Attempts, clarifying an error sentence). | Short issue/PR brief citing existing `REQ-NNN` + real-app mockup preview (`npm run ui:mockup`) if visible. | Owner OK on brief & preview. | Updated unit/contract tests + `< 2 min` checks + browser look if visual. |
+| **`Feature / Plugin`** | Any new capability, plugin, `ActionDef`, `PluginApi` hook, DB table, setting, or UI surface (e.g., `distill-jsonl`, `harness-claude`, `live-publish`). | Single phase doc copied from [`phases/_template.md`](phases/_template.md) + real-app UI prototype on `mockup/<slug>` (`npm run ui:mockup`) if visual. | **Gate 5 hard stop:** explicit owner sign-off on phase doc + mockup + open calls. | Full Gate 6 bar: Sans-I/O / contract / conformance tests, browser inspection, docs, honest close-out. |
+| **`Phase / Architecture`** | Multi-goal foundation, core reducer/bus/storage/isolation redesign, or breaking `PluginApi` change (e.g., Goal 0 spikes, Goal 6 PG 18 KB). | Phase doc + empirical spike(s) & reproducible benchmark(s) + real-app UI prototype on `mockup/<slug>` if visual. | **Gate 5 hard stop:** `/grill-me` session locking every open call in [`decisions.md`](decisions.md) before Goal 1 / M1 code. | Benchmark gates + full Gate 6 bar + CI real PG 18 / NATS / compose smoke. |
 
 **Automatic promotion rule:** A `Fix` or `Change` promotes to **`Feature / Plugin`** immediately if the change adds any of:
 - a new `ActionDef` or `PolicyGrant` capability;
@@ -77,7 +77,7 @@ Gate 1: Intake & Evidence
   - New `WallPlugin` implementations pass `wall.selfTest()`; new `JudgePlugin` implementations pass A/A calibration and stamp `{ judgePlugin, judgeVersion }` on every verdict.
 
 ### Gate 4 — UX Discovery & Information Architecture Check (Anti-"UI Shoved Into UI")
-Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visible change must pass the slot budget, four IA questions, and an interactive HTML mockup before code.
+Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visible change must pass the slot budget, four IA questions, and a **real-app interactive mockup** before backend/production merges on `v1`.
 
 **Core 5-Slot Navigation & Bounded Plugin UI Slots ([`design-plan.md`](design-plan.md) §3):**
 
@@ -95,15 +95,21 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 3. **One home, one word:** Confirm each fact has one primary home (other screens link to it in one line) and follows [`design-plan.md`](design-plan.md)'s single vocabulary (`machine › device`, `Needs you`, `Attempt`, `Verdict`).
 4. **Empty, dense, and error states:** Define what a first-time user sees, what hides when empty, and the exact actionable error sentence when a check fails.
 
-**Interactive HTML mockup required BEFORE code:**
-- Add a self-contained offline HTML mockup at `docs/plan/v1/mockups/<slug>.html` (zero external CDNs; keep `mockups/` free of `index.html` so directory listings remain directly browsable) populated with realistic open-source sample data (including long names, empty state, active state, and error state).
-- Verify all four combinations interactively: **Light & Dark** using `@iammrduncan/magnesium` (`thermite.css` warm-grey + flame tokens) at **Desktop (`1440px`)** and **Mobile (`390px`)**.
-- When layout trade-offs are non-obvious, mock up two concrete directions side-by-side so the owner chooses from pixels rather than prose.
+**Real-App Interactive Mockup Required BEFORE Gate 5 Sign-Off (Zero Fake HTML Re-Implementations):**
+- **Never hand-write standalone vanilla HTML/CSS/JS re-implementations of existing Thermite app screens.** Hand-coded fake shells drift from real `@thermite/ui` slots, hide `@iammrduncan/magnesium` layout/responsive bugs, and force lossy manual translation at Gate 6. Never fake inline UI changes as floating modals either.
+- **Create a commit-pinned real-app patch mockup in `docs/plan/v1/mockups/<slug>/` (same `v1` branch, zero edits to live `v1` UI before Gate 5):**
+  1. Run `npm run ui:mockup:patch -- work <slug>` to materialize an editable scratch copy of `HEAD` inside `.internal/mockup-work/<slug>/`. Edit the **actual** React views (`packages/ui/src/app/*`) and `@iammrduncan/magnesium` components **inline** — exactly how the feature will ship.
+  2. Run `npm run ui:mockup:patch -- capture <slug>` to export the clean unified diff to `docs/plan/v1/mockups/<slug>/ui.patch` pinned to `baseCommit` in `docs/plan/v1/mockups/<slug>/mockup.json`. Keep `mockup.json` tabs, state toggles, and **phase-scoped Notes** tied strictly to the screens and states changed by this phase; put mock API `routeOverrides` or real `plugin-bridge.ts` slot hooks for unbuilt backend/plugins in optional `docs/plan/v1/mockups/<slug>/mock.tsx`.
+  3. Preview live with **`npm run ui:mockup`** (`:5175`) — auto-discovers active (`docs/plan/v1/mockups/*/mockup.json`) and archived (`docs/plan/v1/mockups/_completed/*/mockup.json`) phases in the top **Phase** dropdown, materializes each phase's pinned `baseCommit` + applies `ui.patch` + `mock.tsx` into `.internal/mockup-cache/` (~500ms, content-hash cached), and serves the real inline-patched `<App />` with phase tabs, state toggles, expandable phase `Notes`, real `1440px`/`390px` iframes, and `Light`/`Dark` toggles.
+  4. Verify all four combinations in a real browser: **Light & Dark** at **Desktop (`1440px`)** and **Mobile (`390px`)**, covering empty (`fresh-install`), active (`active-lab`), and error (`attention-needed`) states, and run `npm run ui:mockup:patch -- check`. (For offline sharing, `npm run ui:mockup:export -- --phase <slug> .internal/mockups/<slug>.html` writes a standalone single-file HTML bundle; never commit multi-MB exports to git.)
+  5. At Gate 6, apply the approved React UI directly onto `v1` (`git apply --3way docs/plan/v1/mockups/<slug>/ui.patch`), wire Core/Control/Runner/CLI underneath, and at close-out **archive the phase mockup folder alongside its phase doc** in the same commit (`git mv docs/plan/v1/mockups/<slug> docs/plan/v1/mockups/_completed/<slug>` + `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md`). Because `ui.patch` is pinned to `baseCommit`, archived phases remain viewable in their exact reviewed mockup state from the **Archived (completed)** section of the Phase dropdown.
+- **Standalone `docs/plan/v1/mockups/<slug>.html` exception:** Reserved *strictly* for brand-new external surfaces that do not live inside `@thermite/ui` (e.g., `docs/_site/` marketing pages or standalone architecture diagrams; zero external CDNs; keep `mockups/` free of `index.html`).
+- When layout trade-offs are non-obvious, expose a clean phase toggle in `mockup.json` so the owner compares real Magnesium pixels side-by-side rather than prose.
 
 ### Gate 5 — Owner Review & `/grill-me` Sign-Off (Hard Stop-Line)
 - **Zero production code before sign-off.** Hand the owner a short Gate 5 package containing:
   1. the phase doc (`docs/plan/v1/phases/<slug>.md`) with `Core or plugin`, `core/api` actions, LOC bound, and `Not in this phase`;
-  2. the interactive HTML mockup (`1440px` & `390px`, light & dark) if visible;
+  2. the real-app mockup preview (`mockup/<slug>` branch via `npm run ui:mockup` — or standalone HTML only for external non-app surfaces — verified at `1440px` & `390px`, light & dark) if visible;
   3. numbered **Open questions**, each with a recommended default.
 - Run `/grill-me` for `Phase / Architecture` work and any `Feature / Plugin` with open product, UX, or policy calls.
 - Record the owner's answers and sign-off date in the phase doc's **Owner Sign-Off** block (and in [`decisions.md`](decisions.md) when product-wide). Implementation starts only after this box is ticked.
@@ -123,7 +129,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 - **Honest close-out:**
   - Fill in **`## What the build changed`** honestly (plan-vs-built deltas, actual LOC vs. bound, what remains for owner **Human checks**).
   - Update the linked `REQ-NNN` status in [`requirements.md`](requirements.md).
-  - Once the owner verifies the **Human checks**, move the phase doc (and its Gate 4 mockup, if any) in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and `git mv docs/plan/v1/mockups/<slug>.html docs/plan/v1/mockups/_completed/<slug>.html`, updating any links.
+  - Once the owner verifies the **Human checks**, move the phase doc and its Gate 4 mockup in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and `git mv docs/plan/v1/mockups/<slug> docs/plan/v1/mockups/_completed/<slug>` (or `docs/plan/v1/mockups/_completed/<slug>.html` for external non-app surfaces), updating any links.
   - Later bug fixes to a completed phase append a dated note under `## What the build changed` rather than spawning a new phase file.
 
 #### End-of-Goal Owner Handoff Contract
@@ -169,8 +175,8 @@ docs/plan/v1/
 ├── process.md               # This workflow & anti-slop governance
 ├── design-plan.md           # IA rules & Magnesium visual direction
 ├── mockups/
-│   ├── <slug>.html          # Active Gate 4 offline HTML mockups (1440px/390px, light/dark)
-│   └── _completed/          # Archived mockups from completed phases
+│   ├── <slug>.html          # Standalone mockups strictly for external non-app surfaces (in-app prototypes use `mockup/<slug>` + `npm run ui:mockup`)
+│   └── _completed/          # Archived standalone mockups from completed phases
 └── phases/
     ├── _template.md         # Copy for every new Feature / Plugin or Phase
     ├── <slug>.md            # Active phase (Draft → In Review → Approved → Building)
