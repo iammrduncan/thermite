@@ -26,7 +26,59 @@ export const DEFAULT_GIT_PREFLIGHT_CACHE_TTL_MS = 30_000;
 const MAX_REDIRECTS = 5;
 const MAX_SSH_PROBE_BYTES = 64 * 1024;
 const PKT_LINE_PREFIX_RE = /^[0-9a-f]{4}/i;
+const PKT_LINE_HEX_RE = /^[0-9a-f]{4}$/i;
+const KNOWN_HOSTS_ADDED_WARN_RE =
+  /^Warning:\s+Permanently added\b.*to the list of known hosts\.?\s*$/i;
 const SCP_REMOTE_RE = /^([^/@\s]+)@(\[[^\]]+\]|[^/:\s]+):(.+)$/;
+
+type ReceivePackPktScan = R<{
+  sawFlush: boolean;
+  refLines: number;
+  errMessage?: S;
+  invalid: boolean;
+}>;
+
+function parseReceivePackPktLines(buf: Buffer): ReceivePackPktScan {
+  let offset = 0;
+  let refLines = 0;
+  while (offset + 4 <= buf.length) {
+    const hex = buf.subarray(offset, offset + 4).toString("ascii");
+    if (!PKT_LINE_HEX_RE.test(hex)) {
+      return { sawFlush: false, refLines, invalid: true };
+    }
+    const len = Number.parseInt(hex, 16);
+    if (len === 0) {
+      return { sawFlush: true, refLines, invalid: false };
+    }
+    if (len < 4) {
+      return { sawFlush: false, refLines, invalid: true };
+    }
+    if (offset + len > buf.length) {
+      // Incomplete pkt-line frame; wait for remaining bytes.
+      return { sawFlush: false, refLines, invalid: false };
+    }
+    const payload = buf.subarray(offset + 4, offset + len).toString("utf8");
+    if (payload.startsWith("ERR ")) {
+      return {
+        sawFlush: false,
+        refLines,
+        errMessage: payload.slice(4).trim() || "Remote git-receive-pack returned protocol error.",
+        invalid: false,
+      };
+    }
+    refLines += 1;
+    offset += len;
+  }
+  return { sawFlush: false, refLines, invalid: false };
+}
+
+function stripBenignSshWarnings(raw: S): S {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !KNOWN_HOSTS_ADDED_WARN_RE.test(line))
+    .join(" ");
+}
 
 export type ProbeRemoteAccessOptions = R<{
   timeoutMs?: number;
@@ -468,6 +520,8 @@ async function probeSshPushability(
       `StrictHostKeyChecking=${hasKnownHosts ? "yes" : "accept-new"}`,
       "-o",
       `UserKnownHostsFile=${knownHostsPath}`,
+      "-o",
+      "LogLevel=ERROR",
     ];
 
     const extraEnv: Record<S, S> = {};
@@ -506,7 +560,7 @@ async function probeSshPushability(
 
     const result = await new Promise<{
       code: number | null;
-      stdout: S;
+      stdoutBuf: Buffer;
       stderr: S;
       timedOut: boolean;
       spawnError?: Error;
@@ -518,10 +572,19 @@ async function probeSshPushability(
       let errBytes = 0;
       let timedOut = false;
       let settled = false;
+      let stdinFlushed = false;
+
+      const flushClientStdin = () => {
+        if (stdinFlushed) return;
+        stdinFlushed = true;
+        // Send Git pkt-line flush "0000" after the server's ref advertisement so git-receive-pack
+        // exits cleanly with zero ref mutations (matching half-duplex Git pack protocol turn order).
+        child.stdin.end("0000");
+      };
 
       const finish = (v: {
         code: number | null;
-        stdout: S;
+        stdoutBuf: Buffer;
         stderr: S;
         timedOut: boolean;
         spawnError?: Error;
@@ -542,10 +605,17 @@ async function probeSshPushability(
       timer.unref();
 
       child.stdout.on("data", (d: Buffer) => {
-        if (outBytes >= MAX_SSH_PROBE_BYTES) return;
-        const slice = d.subarray(0, MAX_SSH_PROBE_BYTES - outBytes);
-        outChunks.push(slice);
-        outBytes += slice.length;
+        if (outBytes < MAX_SSH_PROBE_BYTES) {
+          const slice = d.subarray(0, MAX_SSH_PROBE_BYTES - outBytes);
+          outChunks.push(slice);
+          outBytes += slice.length;
+        }
+        if (!stdinFlushed) {
+          const scan = parseReceivePackPktLines(Buffer.concat(outChunks));
+          if (scan.sawFlush || scan.errMessage || scan.invalid || outBytes >= MAX_SSH_PROBE_BYTES) {
+            flushClientStdin();
+          }
+        }
       });
       child.stderr.on("data", (d: Buffer) => {
         if (errBytes >= MAX_SSH_PROBE_BYTES) return;
@@ -559,7 +629,7 @@ async function probeSshPushability(
       child.once("error", (spawnError) => {
         finish({
           code: null,
-          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stdoutBuf: Buffer.concat(outChunks),
           stderr: Buffer.concat(errChunks).toString("utf8"),
           timedOut,
           spawnError,
@@ -568,15 +638,11 @@ async function probeSshPushability(
       child.once("close", (code) => {
         finish({
           code,
-          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stdoutBuf: Buffer.concat(outChunks),
           stderr: Buffer.concat(errChunks).toString("utf8"),
           timedOut,
         });
       });
-
-      // Immediately send Git pkt-line flush "0000" so git-receive-pack advertises refs and exits
-      // cleanly with zero ref mutations.
-      child.stdin.end("0000");
     });
 
     if (result.timedOut) {
@@ -590,16 +656,29 @@ async function probeSshPushability(
       return { pushable: false, detail: msg, warning: msg };
     }
 
-    const trimmedOut = result.stdout.trim();
-    if (result.code === 0 && PKT_LINE_PREFIX_RE.test(trimmedOut)) {
+    const scan = parseReceivePackPktLines(result.stdoutBuf);
+    const trimmedOut = result.stdoutBuf.toString("utf8").trim();
+    if (
+      result.code === 0 &&
+      !scan.invalid &&
+      !scan.errMessage &&
+      (scan.sawFlush ||
+        (result.stdoutBuf.length >= MAX_SSH_PROBE_BYTES && PKT_LINE_PREFIX_RE.test(trimmedOut)))
+    ) {
       return {
         pushable: true,
         detail: "SSH remote accepted git-receive-pack advertisement cleanly.",
       };
     }
 
+    const cleanedStderr = stripBenignSshWarnings(result.stderr);
+    const reasonParts: S[] = [];
+    if (scan.errMessage) reasonParts.push(scan.errMessage);
+    if (cleanedStderr) reasonParts.push(cleanedStderr);
+    if (reasonParts.length === 0 && trimmedOut) reasonParts.push(trimmedOut);
+    if (result.code !== 0) reasonParts.push(`exit code ${String(result.code)}`);
     const reason = scrubGitOutput(
-      result.stderr.trim() || result.stdout.trim() || `exit code ${String(result.code)}`,
+      reasonParts.join(" · ") || "unexpected empty response from git-receive-pack",
       activeSecrets,
     );
     const msg = `SSH remote rejected push access (${reason.slice(0, 240)}); Thermite will use an internal mirror.`;

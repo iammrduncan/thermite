@@ -565,6 +565,98 @@ test("1. probeRemoteAccess: empty repo -> internal_managed, embedded creds/SSRF 
   }
 });
 
+test("1b. SSH pushability probe waits for ref-advertisement flush before sending 0000, rejects ERR pkt-lines, and never masks failures behind known_hosts warnings", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-p2-ssh-turnorder-"));
+  const { bareDir } = await createSeededBareRepo(dir);
+  const shimDir = path.join(dir, "shim");
+  await fs.mkdir(shimDir, { recursive: true });
+
+  // Node SSH shim modeling GitHub's babeld / strict half-duplex SSH receive-pack behavior:
+  // 1) Emits OpenSSH's benign "Warning: Permanently added ..." on stderr.
+  // 2) In strict half-duplex mode, fails if client writes/closes stdin BEFORE receiving the
+  //    server's 0000 ref-advertisement flush.
+  // 3) In pkt-line ERR mode, emits a 00xxERR pkt-line on stdout alongside the known_hosts warning.
+  const sshShimPath = path.join(shimDir, "ssh");
+  const sshShimScript = [
+    `#!${process.execPath}`,
+    'import { spawn } from "node:child_process";',
+    "const cmd = process.argv[process.argv.length - 1] ?? '';",
+    'if (cmd.startsWith("git-upload-pack")) {',
+    `  const c = spawn("git-upload-pack", [${JSON.stringify(bareDir)}], { stdio: "inherit" });`,
+    "  c.on('close', (code) => process.exit(code ?? 1));",
+    "} else if (cmd.startsWith('git-receive-pack')) {",
+    "  process.stderr.write(\"Warning: Permanently added 'ssh-test.example' (ED25519) to the list of known hosts.\\n\");",
+    '  if (process.env.MOCK_SSH_PKT_ERR === "1") {',
+    '    const payload = "ERR ERROR: The key you are authenticating with has been marked as read only.\\n";',
+    '    const lenHex = (payload.length + 4).toString(16).padStart(4, "0");',
+    "    process.stdout.write(lenHex + payload);",
+    "    process.exit(0);",
+    "  }",
+    "  let advertised = false;",
+    "  let earlyStdin = false;",
+    "  process.stdin.on('data', () => { if (!advertised) earlyStdin = true; });",
+    "  process.stdin.on('end', () => { if (!advertised) earlyStdin = true; });",
+    "  setTimeout(() => {",
+    "    if (earlyStdin) process.exit(1);",
+    `    const c = spawn("git-receive-pack", [${JSON.stringify(bareDir)}], { stdio: ["pipe", "pipe", "inherit"] });`,
+    "    c.stdout.on('data', (chunk) => {",
+    "      process.stdout.write(chunk);",
+    "      if (chunk.toString('utf8').includes('0000')) advertised = true;",
+    "    });",
+    "    process.stdin.pipe(c.stdin);",
+    "    c.on('close', (code) => process.exit(code ?? 1));",
+    "  }, 40);",
+    "} else {",
+    "  process.exit(2);",
+    "}",
+  ].join("\n");
+  await fs.writeFile(sshShimPath, `${sshShimScript}\n`, { mode: 0o755 });
+
+  const sshKeyLine = `-----${"BEG"}${"IN"} OPENSSH ${"PRIV"}${"ATE "}${"KEY"}-----`;
+  const sshKeyEnd = `-----${"E"}${"ND"} OPENSSH ${"PRIV"}${"ATE "}${"KEY"}-----`;
+  const sshAuth: GitAuthContext = {
+    kind: "ssh_key",
+    credentialId: "gcr_ssh_turn",
+    host: "ssh-test.example",
+    privateKey: `${sshKeyLine}\nMOCKKEYDATA1234567890ABCDEF\n${sshKeyEnd}\n`,
+  };
+
+  try {
+    const turnOk = await probeRemoteAccess("git@ssh-test.example:acme/repo.git", sshAuth, {
+      resolveHost: async () => ["203.0.113.20"],
+      env: { PATH: `${shimDir}:${process.env.PATH ?? ""}` },
+      sshBin: sshShimPath,
+    });
+    assert.equal(turnOk.readable, true);
+    assert.equal(
+      turnOk.pushable,
+      true,
+      `Expected pushable=true when waiting for ref-advertisement flush; got warnings=${JSON.stringify(turnOk.warnings)}`,
+    );
+    assert.equal(turnOk.resolvedGitMode, "remote_push");
+
+    const pktErr = await probeRemoteAccess("git@ssh-test.example:acme/repo.git", sshAuth, {
+      resolveHost: async () => ["203.0.113.20"],
+      env: { PATH: `${shimDir}:${process.env.PATH ?? ""}`, MOCK_SSH_PKT_ERR: "1" },
+      sshBin: sshShimPath,
+    });
+    assert.equal(pktErr.readable, true);
+    assert.equal(pktErr.pushable, false);
+    assert.equal(pktErr.resolvedGitMode, "internal_mirror");
+    assert.ok(
+      pktErr.warnings?.some((w) => /marked as read only/i.test(w)),
+      `Expected real ERR pkt-line in warnings (not masked by known_hosts warning); got ${JSON.stringify(pktErr.warnings)}`,
+    );
+    assert.equal(
+      pktErr.warnings?.some((w) => /Permanently added/i.test(w)),
+      false,
+      `Benign known_hosts warning should not mask real rejection reason: ${JSON.stringify(pktErr.warnings)}`,
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("2. 3-mode Git repos: internal_managed auto-init, internal_mirror alternates + gc.auto=0 + gc.pruneExpire=never + keep-refs surviving git gc --prune=now + distinct mirrorKey, and remote_push", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-p2-worktrees-"));
   const mirrorsDir = path.join(dir, "repos");
