@@ -55,7 +55,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const noDemo = await fetch(`${ctl.url}/v1/dev/demo-tokens`);
     assert.equal(noDemo.status, 404);
 
-    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 78 CORE_ACTIONS + special routes
+    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 80 CORE_ACTIONS + special routes
     const oaRes = await fetch(`${ctl.url}/v1/openapi.json`);
     assert.equal(oaRes.status, 200);
     const oa = (await oaRes.json()) as OpenApiDoc;
@@ -111,7 +111,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 78);
+    assert.equal(cat.actions.length, 80);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
@@ -200,6 +200,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "llm_requests.get",
       "templates.list",
       "templates.get",
+      "system.updates",
     ]) {
       assert.deepEqual(byName.get(telemetryAction)?.policyCoverage, {
         viewer: true,
@@ -210,9 +211,21 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
         run_advisor: false,
       });
     }
+    assert.deepEqual(byName.get("plugins.update")?.policyCoverage, {
+      viewer: false,
+      operator: false,
+      autonomous_delegate: false,
+      owner: true,
+      run_worker: false,
+      run_advisor: false,
+    });
     assert.ok(
       oa.tags.some((t) => t.name === "templates"),
       "Expected 'templates' tag in OpenAPI spec",
+    );
+    assert.ok(
+      oa.tags.some((t) => t.name === "system"),
+      "Expected 'system' tag in OpenAPI spec",
     );
     for (const act of cat.actions) {
       assert.equal(act.policyCoverage.run_worker, false);

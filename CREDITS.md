@@ -160,6 +160,15 @@ The curated starter template catalog and modal picker (`NewCampaignTemplateModal
 | [Miro Templates](https://miro.com/templates/) | Miro (RealtimeBoard, Inc.) | Proprietary (studied only; no code copied) | Studied for the two-pane template picker layout combining a pinned "Start blank" row, a left category and type filter rail, and live search inside a single modal dialog (no code copied). |
 | [CodeSandbox Templates](https://codesandbox.io/templates) & [GitHub Repository Templates](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template) | CodeSandbox; GitHub, Inc. | Proprietary (public UX/docs studied only; no code copied) | Studied for concise starter-catalog card metadata (mode, summary, tags) and one-click/CLI starter scaffolding (`thermite init --template`) without shipping dead upstream repository URLs (no code copied). |
 
+### Thermite v1 Plugin, Control & Runner Update Lifecycle (Specifications Studied)
+
+In-place verified plugin archive extraction (`packages/control/src/plugins/tar.ts`) and semantic version drift classification (`packages/core/src/registries.ts`) implement the following open format specifications from scratch in plain TypeScript on Node.js 22 built-ins (`node:zlib`, `node:crypto`; zero third-party code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [POSIX.1-2001 USTAR Archive Format](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html) (IEEE Std 1003.1) | IEEE & The Open Group | Standard format specification (studied only; no code copied) | 512-byte USTAR header layout, octal field framing, and header checksum rules implemented in Thermite's zero-dependency streaming tar/gzip plugin extractor with a strict typeflag allowlist (`"0"`, `"\0"`, `"5"` only) and pre-extraction SHA-256 verification. |
+| [Semantic Versioning 2.0.0 (`SemVer`)](https://semver.org/) | Tom Preston-Werner & contributors | CC BY 3.0 (specification studied only; no code copied) | Precedence and prerelease ordering rules implemented in Thermite's pure Sans-I/O `parseSemver`, `compareSemver`, `isVersionNewer`, `classifyRunnerVersion`, and Control prerelease-vs-stable release channel resolution. |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

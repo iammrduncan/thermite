@@ -62,6 +62,7 @@ export type LocalHostMachineSummary = Readonly<{
   wallPlugin: string;
   wallVersion: string;
   wallPassed: boolean;
+  runnerVersion?: string;
   devices: readonly DeviceInfo[];
   transport?: string;
 }>;
@@ -278,6 +279,7 @@ async function listNonRetiredMachines(
       wallPlugin: live?.wallPlugin ?? String(r.wall_plugin),
       wallVersion: live?.wallVersion ?? String(r.wall_version),
       wallPassed: live?.wallPassed ?? Boolean(r.wall_passed),
+      ...(live?.runnerVersion ? { runnerVersion: live.runnerVersion } : {}),
       devices,
       ...(transport ? { transport } : {}),
     });

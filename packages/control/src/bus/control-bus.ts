@@ -110,6 +110,7 @@ export type JobResultMessage = R<{
   artifacts?: readonly MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
   selfTestNonce?: string;
+  runnerVersion?: string;
 }>;
 export type MachineHeartbeatMessage = R<{
   machineId: string;
@@ -117,6 +118,7 @@ export type MachineHeartbeatMessage = R<{
   activeJobs: readonly string[];
   at: number;
   bootId?: string;
+  runnerVersion?: string;
   transport?: string;
   runtimeCapabilities?: MachineRuntimeCapabilities;
   artifacts?: readonly MachineArtifactInfo[];
@@ -290,13 +292,20 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const toSeed = (s: string | Uint8Array) => (typeof s === "string" ? enc.encode(s.trim()) : s);
 export const parseHeartbeatMessage = (raw: unknown): MachineHeartbeatMessage => {
-  const { transport: tr, bootId: rawBootId, ...r } = (raw ?? {}) as Record<string, unknown>;
+  const {
+    transport: tr,
+    bootId: rawBootId,
+    runnerVersion: rawRunnerVersion,
+    ...r
+  } = (raw ?? {}) as Record<string, unknown>;
   const t = typeof tr === "string" ? tr.trim() : "";
   const bootId = typeof rawBootId === "string" ? rawBootId.trim().slice(0, 128) : "";
+  const rv = typeof rawRunnerVersion === "string" ? rawRunnerVersion.trim() : "";
   return {
     ...r,
     ...(t && t.length <= 64 ? { transport: t } : {}),
     ...(bootId ? { bootId } : {}),
+    ...(rv && rv.length <= 64 ? { runnerVersion: rv } : {}),
   } as MachineHeartbeatMessage;
 };
 

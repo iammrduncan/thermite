@@ -7,8 +7,14 @@ import { fileURLToPath } from "node:url";
 import { CORE_ACTIONS, type CoreActionName, getCoreAction } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createThermiteClient } from "@thermite/core/client";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import type * as ApiMod from "../src/app/api.ts";
+import type * as ComputeMod from "../src/app/ComputeView.tsx";
+import type * as MachineDetailMod from "../src/app/MachineDetailView.tsx";
 import type * as TemplateModalMod from "../src/app/NewCampaignTemplateModal.tsx";
+import type * as SetupMod from "../src/app/SetupView.tsx";
 import { createMockControlHandler } from "../src/mockup/mock-control.ts";
 import {
   BASELINE_TABS,
@@ -79,6 +85,9 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       ["providers.catalog", "GET", "/v1/providers/catalog"],
       ["tokens.list", "GET", "/v1/tokens"],
       ["plugins.list", "GET", "/v1/plugins"],
+      ["plugins.list", "GET", "/v1/plugins?refresh=true"],
+      ["system.updates", "GET", "/v1/system/updates"],
+      ["system.updates", "GET", "/v1/system/updates?refresh=true"],
       ["samples.matmul_cpu", "GET", "/v1/samples/matmul-cpu"],
       ["templates.list", "GET", "/v1/templates"],
       ["templates.get", "GET", "/v1/templates/matmul-cpu"],
@@ -122,7 +131,7 @@ test("real-app mockup harness validates read endpoints against live CORE_ACTIONS
       }
     }
   }
-  assert.ok(CORE_ACTIONS.length >= 78);
+  assert.ok(CORE_ACTIONS.length >= 80);
 });
 
 test("real-app mockup harness supports interactive in-memory mutations, resets, and custom routeOverrides", async () => {
@@ -477,6 +486,396 @@ test("Wave A templates.{list,get} mock-control parity, ThermiteClient calls, and
       1,
     );
     assert.equal(modalMod.filterBlankStarters({ mode: "research", query: "" }).length, 1);
+  } finally {
+    await vite.close();
+  }
+});
+
+test("Wave B plugins.{list,update}, system.updates, runnerVersion mock-control parity, and single-home calm Update UI", async () => {
+  const ctrl = createMockControlHandler({ scenario: "active-lab" });
+  const client = createThermiteClient({
+    baseUrl: "http://mockup.local",
+    fetch: async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const handled = await ctrl.handleRequest(url, init);
+      assert.ok(handled, `Expected mock handler response for ${url}`);
+      return new Response(JSON.stringify(handled.body), {
+        status: handled.status ?? 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  // 1. machines.* include runnerVersion matching live Zod schemas.
+  const machinesRes = await client.call("machines.list", {});
+  assertMatchesActionOutput("machines.list", machinesRes);
+  const gpuB = machinesRes.machines.find((m) => m.machineId === "m_gpu_b");
+  assert.equal(gpuB?.runnerVersion, "0.9.9");
+  const gpuA = machinesRes.machines.find((m) => m.machineId === "m_gpu_a");
+  assert.equal(gpuA?.runnerVersion, "1.0.0-alpha.0");
+  const gpuBDetail = await client.call("machines.get", { machineId: "m_gpu_b" });
+  assertMatchesActionOutput("machines.get", gpuBDetail);
+  assert.equal(gpuBDetail.runnerVersion, "0.9.9");
+
+  // 2. plugins.list ({ refresh }) returns enriched update metadata.
+  const listed = await client.call("plugins.list", { refresh: true });
+  assertMatchesActionOutput("plugins.list", listed);
+  assert.equal(listed.offlineMode, false);
+  assert.equal(listed.registrySource, "remote");
+  const webrtc = listed.plugins.find((p) => p.name === "p2p-webrtc");
+  assert.equal(webrtc?.updateAvailable, true);
+  assert.equal(webrtc?.latestVersion, "1.1.0");
+  assert.ok(webrtc?.updateSummary);
+  assert.ok(webrtc?.changelogUrl);
+
+  // 3. system.updates returns Control release, runner drift, and plugin update map.
+  const updates = await client.call("system.updates", { refresh: true });
+  assertMatchesActionOutput("system.updates", updates);
+  assert.equal(updates.offlineMode, false);
+  assert.equal(updates.control.current, "1.0.0-alpha.0");
+  assert.equal(updates.control.latest, "1.0.0-alpha.1");
+  assert.equal(updates.control.updateAvailable, true);
+  assert.equal(updates.controlUpgradeCommand, "thermite update");
+  assert.match(updates.upgradeCommand, /join\.sh.*--upgrade/);
+  const runnerDriftB = updates.runners.find((r) => r.machineId === "m_gpu_b");
+  assert.equal(runnerDriftB?.runnerVersion, "0.9.9");
+  assert.equal(runnerDriftB?.status, "outdated");
+  const runnerDriftA = updates.runners.find((r) => r.machineId === "m_gpu_a");
+  assert.equal(runnerDriftA?.status, "current");
+
+  // 4. plugins.update upgrades in place, reports honest restartRecommended, and handles errors.
+  const upWebrtc = await client.call("plugins.update", { name: "p2p-webrtc" });
+  assertMatchesActionOutput("plugins.update", upWebrtc);
+  assert.equal(upWebrtc.updated, true);
+  assert.equal(upWebrtc.previousVersion, "1.0.0");
+  assert.equal(upWebrtc.version, "1.1.0");
+  assert.equal(upWebrtc.restartRecommended, true);
+  assert.equal(upWebrtc.reloadedLive, false);
+
+  const upSemantic = await client.call("plugins.update", { name: "knowledge-semantic" });
+  assertMatchesActionOutput("plugins.update", upSemantic);
+  assert.equal(upSemantic.updated, true);
+  assert.equal(upSemantic.version, "1.0.2");
+  assert.equal(upSemantic.reloadedLive, true);
+  assert.equal(upSemantic.restartRecommended, false);
+
+  const afterList = await client.call("plugins.list", {});
+  assertMatchesActionOutput("plugins.list", afterList);
+  assert.equal(afterList.plugins.find((p) => p.name === "p2p-webrtc")?.version, "1.1.0");
+  assert.equal(afterList.plugins.find((p) => p.name === "p2p-webrtc")?.updateAvailable, false);
+  assert.equal(afterList.plugins.find((p) => p.name === "p2p-webrtc")?.restartRecommended, true);
+
+  const unknownUp = await callMock(ctrl, "POST", "/v1/plugins/nonexistent-plugin/update", {});
+  assert.equal(unknownUp.status, 404);
+  const badSlugUp = await callMock(ctrl, "POST", "/v1/plugins/Bad_Slug!/update", {});
+  assert.equal(badSlugUp.status, 400);
+
+  // Core plugin refuses update (409) and disable/uninstall (403).
+  ctrl.getState().plugins.unshift({
+    name: "dashboards",
+    version: "1.0.0",
+    description: "Built-in telemetry dashboards.",
+    enabled: true,
+    core: true,
+    bundled: true,
+  });
+  const coreUpdate = await callMock(ctrl, "POST", "/v1/plugins/dashboards/update", {});
+  assert.equal(coreUpdate.status, 409);
+  const coreDisable = await callMock(ctrl, "PATCH", "/v1/plugins/dashboards", { enabled: false });
+  assert.equal(coreDisable.status, 403);
+  const coreUninstall = await callMock(ctrl, "DELETE", "/v1/plugins/dashboards");
+  assert.equal(coreUninstall.status, 403);
+
+  // 5. Offline mode pauses remote plugin & Control checks (409 on remote update) while keeping local runner drift.
+  await client.call("settings.update", { patch: { registries: { offlineMode: true } } });
+  const offlinePlugins = await client.call("plugins.list", {});
+  assertMatchesActionOutput("plugins.list", offlinePlugins);
+  assert.equal(offlinePlugins.offlineMode, true);
+  assert.equal(offlinePlugins.registrySource, "offline");
+  assert.equal(
+    offlinePlugins.plugins.every((p) => !p.updateAvailable),
+    true,
+  );
+  const offlineUpdate = await callMock(
+    ctrl,
+    "POST",
+    "/v1/plugins/machinelearning-models/update",
+    {},
+  );
+  assert.equal(offlineUpdate.status, 409);
+
+  const offlineSys = await client.call("system.updates", {});
+  assertMatchesActionOutput("system.updates", offlineSys);
+  assert.equal(offlineSys.offlineMode, true);
+  assert.equal(offlineSys.control.updateAvailable, false);
+  assert.equal(offlineSys.control.latest, null);
+  assert.equal(
+    offlineSys.runners.find((r) => r.machineId === "m_gpu_b")?.status,
+    "outdated",
+    "Local runner drift must continue computing in offline mode",
+  );
+
+  // 6. Source-level Tenet #2 (zero raw fetch) and zero internal dev jargon checks.
+  const uiRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const setupSrc = readFileSync(resolve(uiRoot, "src/app/SetupView.tsx"), "utf8");
+  const computeSrc = readFileSync(resolve(uiRoot, "src/app/ComputeView.tsx"), "utf8");
+  const detailSrc = readFileSync(resolve(uiRoot, "src/app/MachineDetailView.tsx"), "utf8");
+  for (const [label, src] of [
+    ["SetupView.tsx", setupSrc],
+    ["ComputeView.tsx", computeSrc],
+    ["MachineDetailView.tsx", detailSrc],
+  ] as const) {
+    assert.doesNotMatch(src, /\bfetch\s*\(/, `${label} must use typed ThermiteClient wrappers`);
+    assert.doesNotMatch(
+      src,
+      /\$THERMITE_DATA_DIR\/plugins\//,
+      `${label}: no internal data dir jargon`,
+    );
+    assert.doesNotMatch(src, /releases\.json/, `${label}: no internal releases.json jargon`);
+    assert.doesNotMatch(src, /multi-file ESM/i, `${label}: no internal multi-file ESM jargon`);
+  }
+  assert.match(setupSrc, /Api\.listPlugins\(/);
+  assert.match(setupSrc, /Api\.updatePlugin\(/);
+  assert.match(setupSrc, /Api\.getSystemUpdates\(/);
+  assert.match(computeSrc, /Api\.getSystemUpdates\(/);
+  assert.match(detailSrc, /Api\.getSystemUpdates\(/);
+
+  // 7. SSR render checks for Wave B UI components & GAP-X07 pool filter.
+  const vite = await createServer({
+    root: uiRoot,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: "custom",
+    logLevel: "silent",
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const apiMod = (await vite.ssrLoadModule("/src/app/api.ts")) as typeof ApiMod;
+    const setupMod = (await vite.ssrLoadModule("/src/app/SetupView.tsx")) as typeof SetupMod;
+    const computeMod = (await vite.ssrLoadModule("/src/app/ComputeView.tsx")) as typeof ComputeMod;
+    const detailMod = (await vite.ssrLoadModule(
+      "/src/app/MachineDetailView.tsx",
+    )) as typeof MachineDetailMod;
+
+    // Typed api.ts wrappers work directly with client.call.
+    await client.call("settings.update", { patch: { registries: { offlineMode: false } } });
+    const apiListed = await apiMod.listPlugins(client, { refresh: true });
+    assertMatchesActionOutput("plugins.list", apiListed);
+    const apiSys = await apiMod.getSystemUpdates(client, { refresh: true });
+    assertMatchesActionOutput("system.updates", apiSys);
+    const apiUpdated = await apiMod.updatePlugin(client, { name: "machinelearning-models" });
+    assertMatchesActionOutput("plugins.update", apiUpdated);
+    assert.equal(apiUpdated.version, "1.2.0");
+
+    // URL safety helper blocks javascript: URLs and allows https:.
+    assert.equal(setupMod.isSafeExternalUrl("javascript:alert(1)"), null);
+    assert.equal(
+      setupMod.isSafeExternalUrl("https://github.com/iammrduncan/thermite/releases/tag/v1.0.0"),
+      "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0",
+    );
+
+    // Setup › Plugins: Core badge (zero Disable/Uninstall), version delta, updateSummary, changelogUrl, Restart recommended, secondary Update all, responsive layout.
+    const pluginsOnlineHtml = renderToStaticMarkup(
+      createElement(setupMod.InstalledPluginsSection, {
+        plugins: [
+          {
+            name: "dashboards",
+            version: "1.0.0",
+            description: "Built-in telemetry dashboards.",
+            enabled: true,
+            core: true,
+            bundled: true,
+          },
+          {
+            name: "p2p-webrtc",
+            version: "1.0.0",
+            latestVersion: "1.1.0",
+            updateAvailable: true,
+            updateSource: "remote",
+            updateSummary: "Faster ICE restart recovery.",
+            changelogUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+            description: "NAT-traversing WebRTC transport.",
+            enabled: true,
+            seededByDefault: true,
+          },
+          {
+            name: "machinelearning-models",
+            version: "1.2.0",
+            description: "Model artifact prewarming.",
+            enabled: true,
+            restartRecommended: true,
+          },
+        ],
+        offlineMode: false,
+        activeTheme: null,
+        loading: false,
+        error: "",
+        onReload: () => {},
+        togglingName: "",
+        uninstallingName: "",
+        applyingThemeName: "",
+        updatingName: "",
+        updatingAll: false,
+        restartNotes: {
+          "machinelearning-models": "Restart Control to finish applying this plugin update.",
+        },
+        onUpdatePlugin: () => () => {},
+        onUpdateAll: () => {},
+        onApplyTheme: () => () => {},
+        onToggleEnabled: () => () => {},
+        onUninstall: () => () => {},
+      }),
+    );
+    assert.match(pluginsOnlineHtml, /data-testid="plugins-updates-banner"/);
+    assert.match(pluginsOnlineHtml, /data-testid="plugins-update-all-btn"/);
+    assert.doesNotMatch(
+      pluginsOnlineHtml,
+      /\bbg-primary\b/,
+      "Update all must be secondary outline",
+    );
+    assert.match(pluginsOnlineHtml, /flex-col gap-2\.5 px-4 py-3 sm:flex-row/);
+    assert.match(pluginsOnlineHtml, /v1\.0\.0 → v1\.1\.0/);
+    assert.match(pluginsOnlineHtml, /Faster ICE restart recovery\./);
+    assert.match(pluginsOnlineHtml, /data-testid="plugin-changelog-link-p2p-webrtc"/);
+    assert.match(pluginsOnlineHtml, /Update to v1\.1\.0/);
+    assert.match(pluginsOnlineHtml, /data-testid="plugin-core-badge-dashboards"[^>]*>Core</);
+    assert.match(pluginsOnlineHtml, /Restart recommended/);
+    const coreRowEnd = pluginsOnlineHtml.indexOf('data-testid="plugin-row-p2p-webrtc"');
+    const coreRowSlice = pluginsOnlineHtml.slice(
+      pluginsOnlineHtml.indexOf('data-testid="plugin-row-dashboards"'),
+      coreRowEnd,
+    );
+    assert.doesNotMatch(coreRowSlice, />Disable</, "Core plugin must not show Disable");
+    assert.doesNotMatch(coreRowSlice, />Uninstall</, "Core plugin must not show Uninstall");
+
+    // Setup › Plugins offline state suppresses remote updates and renders inline offline notice.
+    const pluginsOfflineHtml = renderToStaticMarkup(
+      createElement(setupMod.InstalledPluginsSection, {
+        plugins: [
+          {
+            name: "p2p-webrtc",
+            version: "1.0.0",
+            latestVersion: "1.1.0",
+            updateAvailable: true,
+            updateSource: "remote",
+            description: "NAT-traversing WebRTC transport.",
+            enabled: true,
+          },
+        ],
+        offlineMode: true,
+        activeTheme: null,
+        loading: false,
+        error: "",
+        onReload: () => {},
+        togglingName: "",
+        uninstallingName: "",
+        applyingThemeName: "",
+        updatingName: "",
+        updatingAll: false,
+        restartNotes: {},
+        onUpdatePlugin: () => () => {},
+        onUpdateAll: () => {},
+        onApplyTheme: () => () => {},
+        onToggleEnabled: () => () => {},
+        onUninstall: () => () => {},
+      }),
+    );
+    assert.match(pluginsOfflineHtml, /data-testid="plugins-offline-notice"/);
+    assert.doesNotMatch(pluginsOfflineHtml, /data-testid="plugins-updates-banner"/);
+    assert.doesNotMatch(pluginsOfflineHtml, /data-testid="plugin-update-btn-p2p-webrtc"/);
+
+    // Setup › System ControlUpdatesSection: Control-only, ZERO runner rows, ZERO join.sh.
+    const sysAvailHtml = renderToStaticMarkup(
+      createElement(setupMod.ControlUpdatesSection, {
+        updates: {
+          offlineMode: false,
+          control: {
+            current: "1.0.0-alpha.0",
+            latest: "1.0.0-alpha.1",
+            updateAvailable: true,
+            upgradeCommand: "thermite update",
+            notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+          },
+          controlUpgradeCommand: "thermite update",
+        },
+      }),
+    );
+    assert.match(sysAvailHtml, /Control v1\.0\.0-alpha\.0 → v1\.0\.0-alpha\.1 available/);
+    assert.match(sysAvailHtml, /thermite update/);
+    assert.match(sysAvailHtml, /Release notes/);
+    assert.doesNotMatch(sysAvailHtml, /join\.sh/, "Setup › System must never show join.sh");
+    assert.doesNotMatch(sysAvailHtml, /gpu-node-/, "Setup › System must never show runner rows");
+
+    const sysOfflineHtml = renderToStaticMarkup(
+      createElement(setupMod.ControlUpdatesSection, {
+        updates: {
+          offlineMode: true,
+          control: { current: "1.0.0-alpha.0", latest: null, updateAvailable: false },
+        },
+      }),
+    );
+    assert.match(sysOfflineHtml, /data-testid="system-updates-offline"/);
+    assert.match(sysOfflineHtml, /0 outbound requests/);
+    assert.doesNotMatch(sysOfflineHtml, /join\.sh/);
+
+    // Compute pool filter GAP-X07: CUDA MPS never misclassified as Apple Metal/MLX.
+    const mpsMachine = ctrl.getState().machines.find((m) => m.machineId === "m_gpu_b");
+    const macMachine = ctrl.getState().machines.find((m) => m.machineId === "m_mac_01");
+    assert.ok(mpsMachine && macMachine);
+    assert.equal(computeMod.matchesPoolFilter(mpsMachine, "cuda"), true);
+    assert.equal(computeMod.matchesPoolFilter(mpsMachine, "mlx"), false);
+    assert.equal(computeMod.matchesPoolFilter(macMachine, "mlx"), true);
+    assert.equal(computeMod.matchesPoolFilter(macMachine, "cuda"), false);
+
+    // Compute RunnerUpdatesBanner + MachineDetail MachineRunnerUpdateCallout.
+    const computeBannerHtml = renderToStaticMarkup(
+      createElement(computeMod.RunnerUpdatesBanner, {
+        runners: [
+          {
+            machineId: "m_gpu_a",
+            name: "gpu-node-a",
+            runnerVersion: "1.0.0-alpha.0",
+            status: "current",
+          },
+          {
+            machineId: "m_gpu_b",
+            name: "gpu-node-b",
+            runnerVersion: "0.9.9",
+            status: "outdated",
+          },
+        ],
+        controlVersion: "1.0.0-alpha.0",
+        upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+      }),
+    );
+    assert.match(computeBannerHtml, /data-testid="compute-runner-updates-banner"/);
+    assert.match(computeBannerHtml, /1 runner outdated/);
+    assert.match(computeBannerHtml, /gpu-node-b v0\.9\.9/);
+    assert.match(computeBannerHtml, /Control v1\.0\.0-alpha\.0/);
+    assert.match(computeBannerHtml, /join\.sh.*--upgrade/);
+
+    const detailCalloutHtml = renderToStaticMarkup(
+      createElement(detailMod.MachineRunnerUpdateCallout, {
+        runnerVersion: "0.9.9",
+        status: "outdated",
+        controlVersion: "1.0.0-alpha.0",
+        upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+      }),
+    );
+    assert.match(detailCalloutHtml, /data-testid="machine-detail-runner-update"/);
+    assert.match(detailCalloutHtml, /Runner v0\.9\.9 is behind Control v1\.0\.0-alpha\.0/);
+    assert.match(detailCalloutHtml, /join\.sh.*--upgrade/);
+
+    const detailIncompatHtml = renderToStaticMarkup(
+      createElement(detailMod.MachineRunnerUpdateCallout, {
+        runnerVersion: "0.8.0",
+        status: "incompatible",
+        controlVersion: "1.0.0-alpha.0",
+        upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+      }),
+    );
+    assert.match(detailIncompatHtml, /data-tone="wrong"/);
+    assert.match(detailIncompatHtml, /is incompatible with/);
   } finally {
     await vite.close();
   }

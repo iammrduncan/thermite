@@ -9,8 +9,8 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.0` |
-| Core actions (`CORE_ACTIONS`) | **78** |
-| MCP tool coverage | **78 / 78 (100%)** |
+| Core actions (`CORE_ACTIONS`) | **80** |
+| MCP tool coverage | **80 / 80 (100%)** |
 | Special non-MCP endpoints | **30** |
 | First-class ergonomic CLI commands | **19** |
 
@@ -20,15 +20,15 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 | Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **34 / 78** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **65 / 78** | 83% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **73 / 78** | 94% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **78 / 78** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 78** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 78** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **35 / 80** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **66 / 80** | 83% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **74 / 80** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **80 / 80** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 80** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 80** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (78 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (80 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -105,15 +105,17 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 | `plugins.list` | `settings:read` | Yes | Yes | Yes | Yes | — | — |
 | `plugins.install` | `plugins:manage` | — | — | — | Yes | — | — |
 | `plugins.set_enabled` | `settings:write` | — | — | Yes | Yes | — | — |
+| `plugins.update` | `plugins:manage` | — | — | — | Yes | — | — |
 | `plugins.uninstall` | `plugins:manage` | — | — | — | Yes | — | — |
 | `terminal.input` | `terminal:input` | — | — | Yes | Yes | — | — |
 | `samples.matmul_cpu` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `templates.list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `templates.get` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `system.updates` | `settings:read` | Yes | Yes | Yes | Yes | — | — |
 
 </details>
 
-## Core Actions (78)
+## Core Actions (80)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -183,7 +185,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`machines.local_host_configure`**<br>Queue local host runner enrollment or update allowed devices. | `POST /v1/machines/local-host/configure` | `machines_local_host_configure` | `thermite machines local-host-configure` | `compute:manage`<br>mutating | `name` (string, optional)<br>`devices` (string[] \| null, optional)<br>`wall` (`host` \| `container`, optional) |
 | **`machines.get`**<br>Get machine details. | `GET /v1/machines/:machineId` | `machines_get` | `thermite machines get` | `compute:read`<br>read-only | `machineId` (string, required) |
 | **`machines.token_create`**<br>Mint join token. | `POST /v1/machines/tokens` | `machines_token_create` | `thermite machine token` | `compute:manage`<br>mutating | `label` (string, required)<br>`ttlSeconds` (integer, optional) |
-| **`machines.enroll`**<br>Enroll machine runner. | `POST /v1/machines/enroll` | `machines_enroll` | `thermite machines enroll` | `compute:manage`<br>mutating | `token` (string, required)<br>`publicKey` (string, required)<br>`name` (string, required)<br>`wallPlugin` (string, required)<br>`wallVersion` (string, required)<br>`devices` (object[], required) |
+| **`machines.enroll`**<br>Enroll machine runner. | `POST /v1/machines/enroll` | `machines_enroll` | `thermite machines enroll` | `compute:manage`<br>mutating | `token` (string, required)<br>`publicKey` (string, required)<br>`name` (string, required)<br>`wallPlugin` (string, required)<br>`wallVersion` (string, required)<br>`devices` (object[], required)<br>`runnerVersion` (string, optional) |
 | **`machines.reverify`**<br>Queue immediate wall self-test reverification on a runner. | `POST /v1/machines/:machineId/reverify` | `machines_reverify` | `thermite machines reverify` | `compute:manage`<br>idempotent | `machineId` (string, required) |
 | **`machines.prune_runtime_cache`**<br>Queue runtime OCI image or artifact cache prune on a compute runner. | `POST /v1/machines/:machineId/runtime-cache/prune` | `machines_prune_runtime_cache` | `thermite machines prune-cache` | `compute:manage`<br>idempotent | `machineId` (string, required)<br>`maxCacheGb` (number, optional)<br>`all` (boolean, optional)<br>`scope` (`images` \| `artifacts` \| `build_cache` \| `all`, optional) |
 | **`machines.set_artifact_storage`**<br>Configure per-machine artifact storage target (container_volume or runner_host). | `PATCH /v1/machines/:machineId/artifact-storage` | `machines_set_artifact_storage` | `thermite machines set-artifact-storage` | `compute:manage`<br>idempotent | `machineId` (string, required)<br>`artifactStorage` (`container_volume` \| `runner_host`, required) |
@@ -233,13 +235,14 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`tokens.create`**<br>Mint policy grant token. | `POST /v1/tokens` | `tokens_create` | `thermite tokens create` | `tokens:manage`<br>mutating | `label` (string, required)<br>`principalKind` (`owner_session` \| `delegated_agent` \| `operator_token` \| `ci_token`, required)<br>`profile` (`viewer` \| `operator` \| `autonomous_delegate` \| `owner`, optional)<br>`capabilities` (string[], optional)<br>`scope` (object, optional)<br>`expiresAt` (string, optional) |
 | **`tokens.revoke`**<br>Revoke policy grant. | `DELETE /v1/tokens/:grantId` | `tokens_revoke` | `thermite tokens revoke` | `tokens:manage`<br>idempotent, destructive | `grantId` (string, required) |
 
-### `plugins` (4)
+### `plugins` (5)
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
-| **`plugins.list`**<br>List installed plugins. | `GET /v1/plugins` | `plugins_list` | `thermite plugins list` | `settings:read`<br>read-only | _None_ |
+| **`plugins.list`**<br>List installed plugins. | `GET /v1/plugins` | `plugins_list` | `thermite plugins list` | `settings:read`<br>read-only | `refresh` (boolean, optional) |
 | **`plugins.install`**<br>Install plugin package. | `POST /v1/plugins/install` | `plugins_install` | `thermite plugins install` | `plugins:manage`<br>mutating | `source` (string, required)<br>`settings` (Record<string, string>, optional) |
 | **`plugins.set_enabled`**<br>Enable or disable an installed plugin. | `PATCH /v1/plugins/:name` | `plugins_set_enabled` | `thermite plugins set-enabled` | `settings:write`<br>idempotent | `name` (string, required)<br>`enabled` (boolean, required) |
+| **`plugins.update`**<br>Upgrade an installed plugin package safely in place. | `POST /v1/plugins/:name/update` | `plugins_update` | `thermite plugins update` | `plugins:manage`<br>idempotent | `name` (string, required)<br>`version` (string, optional)<br>`source` (`auto` \| `remote` \| `bundled` \| `local`, optional) |
 | **`plugins.uninstall`**<br>Uninstall plugin package. | `DELETE /v1/plugins/:pluginName` | `plugins_uninstall` | `thermite plugins uninstall` | `plugins:manage`<br>idempotent, destructive | `pluginName` (string, required) |
 
 ### `terminal` (1)
@@ -260,6 +263,12 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`templates.list`**<br>List curated campaign starter templates. | `GET /v1/templates` | `templates_list` | `thermite templates list` | `runs:read`<br>read-only | `category` (string, optional)<br>`mode` (`hill_climb` \| `goal` \| `research`, optional)<br>`q` (string, optional)<br>`refresh` (boolean, optional) |
 | **`templates.get`**<br>Fetch a verified campaign starter template YAML by slug. | `GET /v1/templates/:templateId` | `templates_get` | `thermite templates get` | `runs:read`<br>read-only | `templateId` (string, required)<br>`refresh` (boolean, optional) |
+
+### `system` (1)
+
+| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
+| --- | --- | --- | --- | --- | --- |
+| **`system.updates`**<br>Check Control release, runner version drift, and plugin updates. | `GET /v1/system/updates` | `system_updates` | `thermite system updates` | `settings:read`<br>read-only | `refresh` (boolean, optional) |
 
 ### `ideas` (4)
 
@@ -324,7 +333,7 @@ The Control server exposes 30 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI Commands (19)
 
-In addition to auto-generating commands for all 78 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 80 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

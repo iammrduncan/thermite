@@ -15,6 +15,13 @@ import {
 
 const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
 const SYSTEM_ACTOR = { principalId: "system", principalKind: "system" as const };
+const MAX_RUNNER_VERSION_LENGTH = 64;
+
+function cleanRunnerVersion(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_RUNNER_VERSION_LENGTH ? trimmed : undefined;
+}
 
 export function isAbortingJobOutcome(
   outcome: T.JobOutcome | undefined,
@@ -129,6 +136,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
   const { devices: telemetry, activeJobs } = ev;
   const bootRestarted = m.bootId !== undefined && ev.bootId !== undefined && ev.bootId !== m.bootId;
   const nextBootId = ev.bootId ?? m.bootId;
+  const nextRunnerVersion = cleanRunnerVersion(ev.runnerVersion) ?? m.runnerVersion;
   let upd: S.MachineState = {
     ...m,
     status,
@@ -136,6 +144,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
     reportedActiveJobs: activeJobs,
     lastHeartbeatAt: now,
     ...(nextBootId !== undefined ? { bootId: nextBootId } : {}),
+    ...(nextRunnerVersion !== undefined ? { runnerVersion: nextRunnerVersion } : {}),
     ...(ev.runtimeCapabilities !== undefined
       ? { runtimeCapabilities: ev.runtimeCapabilities }
       : {}),
@@ -1343,9 +1352,11 @@ function reducePersisted(
     case "machine.enrolled": {
       if (s.machines[e.machineId]) return noop(s);
       const { machineId, wallPlugin, wallVersion, devices } = e;
+      const runnerVersion = cleanRunnerVersion(e.runnerVersion);
       const m1 = { machineId, status: "online" as const, degraded: false, wallPlugin, wallVersion };
       const m2 = { wallPassed: false, devices, telemetry: [], activeJobs: [], infraCrashStreak: 0 };
       const mOpt = {
+        ...(runnerVersion !== undefined ? { runnerVersion } : {}),
         ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
         ...(e.runtimeCapabilities !== undefined
           ? { runtimeCapabilities: e.runtimeCapabilities }
@@ -1359,6 +1370,7 @@ function reducePersisted(
       if (!m) return noop(s);
       const { degradedReason: _dropDegReason, wallDetail: _dropWallDetail, ...mClean } = m;
       const baseMachine = e.passed ? mClean : m;
+      const runnerVersion = cleanRunnerVersion(e.runnerVersion);
       const recovered = e.passed
         ? {
             degraded: false,
@@ -1373,6 +1385,7 @@ function reducePersisted(
         ...recovered,
         wallPassed: e.passed,
         wallProofDigest: e.proofDigest,
+        ...(runnerVersion !== undefined ? { runnerVersion } : {}),
         ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
         ...(e.devices !== undefined ? { devices: e.devices } : {}),
         ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
@@ -1401,6 +1414,13 @@ function reducePersisted(
         return fin(e.machineId, { draft, extra });
       }
       return finM({ ...m, status: e.status });
+    }
+    case "machine.version_updated": {
+      const m = s.machines[e.machineId];
+      const runnerVersion = cleanRunnerVersion(e.runnerVersion);
+      if (!m || m.status === "retired" || !runnerVersion) return noop(s);
+      if (m.runnerVersion === runnerVersion) return noop(s);
+      return fin(e.machineId, { p: { m: { ...m, runnerVersion } } });
     }
     case "job.dispatched": {
       const m = s.machines[e.machineId];

@@ -9,6 +9,7 @@ import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index
 import { createWallHostPlugin } from "./runtime.ts";
 import type { RunnerRuntimePolicy } from "./runtime-provisioner.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
+import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 import {
   type ContainerWallPlugin,
   createWallContainerPlugin,
@@ -31,7 +32,13 @@ type C2 = {
   runtimePolicy?: RunnerRuntimePolicy;
 };
 export type RunnerConfigFile = R<C1 & C2>;
-type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
+type J1 = {
+  controlUrl: string;
+  token: string;
+  configDir: string;
+  name?: string;
+  runnerVersion?: string;
+};
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
   devicePluginSlugs?: readonly string[];
@@ -155,9 +162,11 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wall.capabilities.boundary === "container" && wallWithMeta.detectEngine
       ? ((await wallWithMeta.detectEngine().catch(() => null)) ?? undefined)
       : undefined;
+  const runnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
   const wallProof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
     devicePlugins: plugins,
     ...(containerEngine ? { containerEngine } : {}),
+    runnerVersion,
   });
   if (!wallProof.passed) throw new Error(`Wall ${wall.id} self-test failed: ${wallProof.detail}`);
 
@@ -177,6 +186,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     name,
     wallPlugin,
     wallVersion,
+    runnerVersion,
     devices: devices.map(({ capabilities, ...d }) => ({
       ...d,
       ...(capabilities ? { capabilities: [...capabilities] } : {}),

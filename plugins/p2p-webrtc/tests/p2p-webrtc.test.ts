@@ -925,10 +925,10 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
       });
       const authHdr = { authorization: `Bearer ${ownerTok.token}` };
 
-      // C3 E2E: plugins.list surfaces uiEntry="/v1/plugins/p2p-webrtc/ui.js" for our loaded plugin!
+      // C3 E2E: plugins.list surfaces uiEntry="/v1/plugins/p2p-webrtc/ui.js?v=1.0.0" for our loaded plugin!
       const listedPlugins = await client.call("plugins.list", {});
       const p2pEntry = listedPlugins.plugins.find((p) => p.name === "p2p-webrtc");
-      assert.equal(p2pEntry?.uiEntry, "/v1/plugins/p2p-webrtc/ui.js");
+      assert.equal(p2pEntry?.uiEntry, "/v1/plugins/p2p-webrtc/ui.js?v=1.0.0");
 
       // 1. viaWebPairing + internal callers authz (REST + POST /mcp)
       const wpHdr = { ...authHdr, "x-thermite-web-pairing": "1" };

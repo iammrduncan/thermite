@@ -11,6 +11,7 @@ PAIR_TOKEN="" VIA_MODE="" SIGNAL_URL="" TURN_URL="" TS_KEY_FILE=""
 RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
+UPGRADE_MODE=0
 DRY_RUN=0
 ASSUME_YES="${THERMITE_YES:-0}"
 VERSION="${THERMITE_VERSION:-v1.0.0}"
@@ -18,6 +19,7 @@ THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+THERMITE_LAUNCHD_PLIST="${THERMITE_LAUNCHD_PLIST:-/Library/LaunchDaemons/com.usethermite.runner.plist}"
 THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 THERMITE_WALL_IMAGE="${THERMITE_WALL_IMAGE:-docker.io/library/alpine:3.20}"
@@ -30,16 +32,19 @@ Thermite v1 Machine Join Bootstrapper
 Usage:
   curl -fsSL https://usethermite.com/join.sh | sh -s -- --pair <thm_pair_v1_...> [options]
   curl -fsSL https://usethermite.com/join.sh | sh -s -- <control-url> --token <tok> [options]
+  curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade [options]
   sh join.sh <control-url> --token <tok> [options]
 
 Options:
+  --upgrade             Upgrade an already-enrolled runner bundle in place (preserves runner.json/runner.nk; no token needed)
+  --version <tag>       Release tag to install or upgrade to (default: THERMITE_VERSION or v1.0.0)
   --pair <tok>          One-time P2P pairing token (or THERMITE_PAIR_TOKEN); optional --via, --signal-url, --turn, --tailscale-auth-key-file
-  --token <tok>         One-time join token minted by Control (required without --pair)
+  --token <tok>         One-time join token minted by Control (required without --pair or --upgrade)
   --name <label>        Friendly machine label in Compute (default: hostname)
   --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
   --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
-  --dry-run             Print preflight and join plan without mutating disk or burning the token
-  -y, --yes             Auto-approve the join plan without prompting (or THERMITE_YES=1)
+  --dry-run             Print preflight and join/upgrade plan without mutating disk or burning tokens
+  -y, --yes             Auto-approve the join/upgrade plan without prompting (or THERMITE_YES=1)
   -h, --help            Show this help message
 EOF
 }
@@ -68,6 +73,19 @@ while [ $# -gt 0 ]; do
       ;;
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --upgrade)
+      UPGRADE_MODE=1
+      shift
+      ;;
+    --version)
+      [ $# -ge 2 ] || die "--version requires a value."
+      VERSION="$2"
+      shift 2
+      ;;
+    --version=*)
+      VERSION="${1#*=}"
       shift
       ;;
     -y|--yes)
@@ -135,18 +153,30 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$PAIR_TOKEN$CONTROL_URL$JOIN_TOKEN" ] || PAIR_TOKEN="${THERMITE_PAIR_TOKEN:-}"
-case "$VIA_MODE" in ""|auto|direct|tailscale|wireguard|webrtc) ;; *) die "Invalid --via '${VIA_MODE}'." ;; esac
-case "$SIGNAL_URL" in ""|ws://*|wss://*) ;; *) die "Invalid --signal-url '${SIGNAL_URL}': must start with ws:// or wss://." ;; esac
-case "$TURN_URL" in ""|turn:*|turns:*) ;; *) die "Invalid --turn: must start with turn: or turns:." ;; esac
-if [ -n "$PAIR_TOKEN" ]; then
-  case "$PAIR_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --pair." ;; esac
+case "$VERSION" in
+  ''|*[!A-Za-z0-9._+-]*) die "Invalid version '${VERSION}'." ;;
+esac
+if [ "$UPGRADE_MODE" -eq 1 ]; then
+  if [ -n "$PAIR_TOKEN" ] || [ -n "$JOIN_TOKEN" ]; then
+    die "--upgrade cannot be combined with --token or --pair (existing enrollment is preserved without a join token)."
+  fi
+  if [ -n "$CONTROL_URL" ]; then
+    die "--upgrade does not take a positional <control-url> (existing runner.json is preserved; use --version <tag> or THERMITE_VERSION to select a release)."
+  fi
 else
-  [ -n "$CONTROL_URL" ] || die "Missing <control-url> (or --pair <tok>). Run with --help for usage."
-  [ -n "$JOIN_TOKEN" ] || die "Missing required --token <tok>."
-  case "$CONTROL_URL" in http://*|https://*) ;; *) die "Invalid <control-url> '${CONTROL_URL}': must start with http:// or https://." ;; esac
-  CONTROL_URL="${CONTROL_URL%/}"
-  case "$JOIN_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --token." ;; esac
+  [ -n "$PAIR_TOKEN$CONTROL_URL$JOIN_TOKEN" ] || PAIR_TOKEN="${THERMITE_PAIR_TOKEN:-}"
+  case "$VIA_MODE" in ""|auto|direct|tailscale|wireguard|webrtc) ;; *) die "Invalid --via '${VIA_MODE}'." ;; esac
+  case "$SIGNAL_URL" in ""|ws://*|wss://*) ;; *) die "Invalid --signal-url '${SIGNAL_URL}': must start with ws:// or wss://." ;; esac
+  case "$TURN_URL" in ""|turn:*|turns:*) ;; *) die "Invalid --turn: must start with turn: or turns:." ;; esac
+  if [ -n "$PAIR_TOKEN" ]; then
+    case "$PAIR_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --pair." ;; esac
+  else
+    [ -n "$CONTROL_URL" ] || die "Missing <control-url> (or --pair <tok>). Run with --help for usage."
+    [ -n "$JOIN_TOKEN" ] || die "Missing required --token <tok>."
+    case "$CONTROL_URL" in http://*|https://*) ;; *) die "Invalid <control-url> '${CONTROL_URL}': must start with http:// or https://." ;; esac
+    CONTROL_URL="${CONTROL_URL%/}"
+    case "$JOIN_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --token." ;; esac
+  fi
 fi
 
 OS_NAME="$(uname -s)"
@@ -180,6 +210,28 @@ case "$WALL_MODE" in
   container|host) ;;
   *) die "Invalid --wall '${WALL_MODE}': expected 'container' or 'host'." ;;
 esac
+
+if [ "$UPGRADE_MODE" -eq 1 ]; then
+  _cfg_norm="${CONFIG_DIR%/}"
+  _app_norm="${THERMITE_RUNNER_APP_DIR%/}"
+  case "$_cfg_norm" in
+    "$_app_norm"|"$_app_norm"/*)
+      die "Refusing --upgrade: CONFIG_DIR (${CONFIG_DIR}) must not equal or be inside THERMITE_RUNNER_APP_DIR (${THERMITE_RUNNER_APP_DIR})."
+      ;;
+  esac
+  if [ ! -f "${CONFIG_DIR}/runner.json" ]; then
+    die "No existing enrolled runner config found at ${CONFIG_DIR}/runner.json. Enroll this machine first without --upgrade, or pass --config-dir <dir>."
+  fi
+  if [ ! -f "${CONFIG_DIR}/runner.nk" ]; then
+    die "No existing enrolled runner NKey found at ${CONFIG_DIR}/runner.nk. Enroll this machine first without --upgrade, or pass --config-dir <dir>."
+  fi
+  if [ ! -s "${CONFIG_DIR}/runner.json" ]; then
+    die "Existing runner config at ${CONFIG_DIR}/runner.json is empty. Re-enroll this machine or restore runner.json before running --upgrade."
+  fi
+  if [ ! -s "${CONFIG_DIR}/runner.nk" ]; then
+    die "Existing runner NKey at ${CONFIG_DIR}/runner.nk is empty. Re-enroll this machine or restore runner.nk before running --upgrade."
+  fi
+fi
 
 if [ -x "/opt/thermite/node/bin/node" ]; then
   PATH="/opt/thermite/node/bin:${PATH}"
@@ -390,8 +442,187 @@ Join plan (changes to be made on this machine):
 EOF
 }
 
-confirm_join_plan() {
-  print_join_plan
+has_systemd_runner_service() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  _unit_out="$(systemctl list-unit-files thermite-runner.service 2>/dev/null || true)"
+  case "$_unit_out" in
+    *thermite-runner.service*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_launchd_runner_target() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  if launchctl print system/com.usethermite.runner >/dev/null 2>&1; then
+    printf 'system'
+    return 0
+  fi
+  _uid="$(id -u 2>/dev/null || printf '')"
+  if [ -n "$_uid" ] && launchctl print "gui/${_uid}/com.usethermite.runner" >/dev/null 2>&1; then
+    printf 'gui/%s' "$_uid"
+    return 0
+  fi
+  if [ -f "$THERMITE_LAUNCHD_PLIST" ]; then
+    printf 'system-plist'
+    return 0
+  fi
+  if [ -n "${HOME:-}" ] && [ -f "${HOME}/Library/LaunchAgents/com.usethermite.runner.plist" ]; then
+    printf 'user-plist'
+    return 0
+  fi
+  if launchctl list com.usethermite.runner >/dev/null 2>&1; then
+    printf 'legacy'
+    return 0
+  fi
+  return 1
+}
+
+restart_runner_service() {
+  if [ "$SERVICE_KIND" = "systemd" ]; then
+    if has_systemd_runner_service; then
+      info "restarting systemd service thermite-runner.service"
+      systemctl restart thermite-runner.service \
+        || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart thermite-runner.service. Restart manually with: sudo systemctl restart thermite-runner.service"
+      info "restarted thermite-runner.service"
+      systemctl --no-pager status thermite-runner.service || true
+    else
+      info "systemd service thermite-runner.service is not installed; restart your runner process to use the upgraded bundle"
+    fi
+    return 0
+  fi
+
+  _ld_target="$(detect_launchd_runner_target || true)"
+  case "$_ld_target" in
+    system)
+      info "restarting launchd service system/com.usethermite.runner"
+      if ! launchctl kickstart -k system/com.usethermite.runner >/dev/null 2>&1; then
+        if [ -f "$THERMITE_LAUNCHD_PLIST" ]; then
+          launchctl unload "$THERMITE_LAUNCHD_PLIST" >/dev/null 2>&1 || true
+          launchctl load -w "$THERMITE_LAUNCHD_PLIST" \
+            || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner. Run: sudo launchctl kickstart -k system/com.usethermite.runner"
+        else
+          die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner. Run: sudo launchctl kickstart -k system/com.usethermite.runner"
+        fi
+      fi
+      info "restarted launchd service com.usethermite.runner"
+      ;;
+    gui/*)
+      info "restarting launchd service ${_ld_target}/com.usethermite.runner"
+      if ! launchctl kickstart -k "${_ld_target}/com.usethermite.runner" >/dev/null 2>&1; then
+        _user_plist="${HOME:-}/Library/LaunchAgents/com.usethermite.runner.plist"
+        if [ -f "$_user_plist" ]; then
+          launchctl unload "$_user_plist" >/dev/null 2>&1 || true
+          launchctl load -w "$_user_plist" \
+            || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner."
+        else
+          die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner."
+        fi
+      fi
+      info "restarted launchd service com.usethermite.runner"
+      ;;
+    system-plist)
+      info "restarting launchd service from ${THERMITE_LAUNCHD_PLIST}"
+      if ! launchctl kickstart -k system/com.usethermite.runner >/dev/null 2>&1; then
+        launchctl unload "$THERMITE_LAUNCHD_PLIST" >/dev/null 2>&1 || true
+        launchctl load -w "$THERMITE_LAUNCHD_PLIST" \
+          || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner. Run: sudo launchctl kickstart -k system/com.usethermite.runner"
+      fi
+      info "restarted launchd service com.usethermite.runner"
+      ;;
+    user-plist)
+      _user_plist="${HOME}/Library/LaunchAgents/com.usethermite.runner.plist"
+      info "restarting launchd service from ${_user_plist}"
+      _uid="$(id -u 2>/dev/null || printf '')"
+      if [ -z "$_uid" ] || ! launchctl kickstart -k "gui/${_uid}/com.usethermite.runner" >/dev/null 2>&1; then
+        launchctl unload "$_user_plist" >/dev/null 2>&1 || true
+        launchctl load -w "$_user_plist" \
+          || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner."
+      fi
+      info "restarted launchd service com.usethermite.runner"
+      ;;
+    legacy)
+      info "restarting launchd service com.usethermite.runner"
+      if ! launchctl kickstart -k system/com.usethermite.runner >/dev/null 2>&1; then
+        launchctl stop com.usethermite.runner >/dev/null 2>&1 || true
+        launchctl start com.usethermite.runner \
+          || die "Runner bundle upgraded in ${THERMITE_RUNNER_APP_DIR}, but failed to restart com.usethermite.runner."
+      fi
+      info "restarted launchd service com.usethermite.runner"
+      ;;
+    *)
+      info "launchd service com.usethermite.runner is not installed; restart your runner process to use the upgraded bundle"
+      ;;
+  esac
+}
+
+read_bundle_runner_version() {
+  _pkg="${THERMITE_RUNNER_APP_DIR}/packages/runner/package.json"
+  if [ -f "$_pkg" ] && command -v node >/dev/null 2>&1; then
+    node --input-type=module -e 'import { readFileSync } from "node:fs"; const p = JSON.parse(readFileSync(process.argv[1], "utf8")); if (typeof p?.version === "string" && p.version.trim()) process.stdout.write(p.version.trim());' "$_pkg" 2>/dev/null || true
+  fi
+}
+
+print_upgrade_plan() {
+  _plan_node_ver="${THERMITE_NODE_VERSION#v}"
+  _plan_dist_url="${THERMITE_NODE_DIST_URL%/}"
+  case "$OS_NAME" in
+    Linux) _plan_node_os="linux" ;;
+    Darwin) _plan_node_os="darwin" ;;
+    *) _plan_node_os="$OS_NAME" ;;
+  esac
+  case "$ARCH_NAME" in
+    x86_64|amd64) _plan_node_arch="x64" ;;
+    aarch64|arm64) _plan_node_arch="arm64" ;;
+    *) _plan_node_arch="$ARCH_NAME" ;;
+  esac
+  _plan_node_dest="${THERMITE_RUNNER_APP_DIR%/}/node"
+  _plan_node_url="${_plan_dist_url}/v${_plan_node_ver}/node-v${_plan_node_ver}-${_plan_node_os}-${_plan_node_arch}.tar.gz"
+
+  if check_node_version; then
+    _plan_node="already installed ($(node -v))"
+  elif [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    _plan_node="install node@22 via Homebrew (fallback: download ${_plan_node_url}, SHA-256 verified -> ${_plan_node_dest})"
+  else
+    _plan_node="download ${_plan_node_url} (SHA-256 verified) -> ${_plan_node_dest}"
+  fi
+
+  if [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
+    if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
+      _plan_bundle="refresh from ${THERMITE_SOURCE_DIR} -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    else
+      _plan_bundle="refresh from ${THERMITE_SOURCE_DIR} + npm ci --omit=dev -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    fi
+  else
+    _plan_tar_url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    _plan_bundle="download ${_plan_tar_url} + npm ci --omit=dev -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+  fi
+
+  if [ "$SERVICE_KIND" = "systemd" ]; then
+    if has_systemd_runner_service; then
+      _plan_svc="restart systemd service thermite-runner.service"
+    else
+      _plan_svc="thermite-runner.service not installed (manual restart)"
+    fi
+  else
+    if detect_launchd_runner_target >/dev/null 2>&1; then
+      _plan_svc="restart launchd service com.usethermite.runner"
+    else
+      _plan_svc="com.usethermite.runner not installed (manual restart)"
+    fi
+  fi
+
+  cat <<EOF
+
+Upgrade plan (non-destructive; existing enrollment preserved):
+  Node.js: ${_plan_node}
+  Thermite runner bundle: ${_plan_bundle}
+  Preserved enrollment: ${CONFIG_DIR}/runner.json and ${CONFIG_DIR}/runner.nk (untouched; no join token required)
+  Service restart: ${_plan_svc}
+EOF
+}
+
+confirm_plan_prompt() {
+  _plan_label="$1"
   printf '\n'
   if is_yes_flag "$ASSUME_YES"; then
     printf 'Auto-approved (--yes); proceeding.\n'
@@ -406,7 +637,7 @@ confirm_join_plan() {
     printf 'Proceed with downloading and installing the items above? [y/N] ' >/dev/tty
     IFS= read -r _reply </dev/tty || _reply=""
   else
-    printf 'join.sh: non-interactive shell detected; re-run with --yes (-y) to approve the join plan above, or --dry-run to inspect.\n' >&2
+    printf 'join.sh: non-interactive shell detected; re-run with --yes (-y) to approve the %s plan above, or --dry-run to inspect.\n' "$_plan_label" >&2
     exit 1
   fi
 
@@ -421,64 +652,15 @@ confirm_join_plan() {
   esac
 }
 
-if [ "$DRY_RUN" -eq 1 ]; then
-  EXTRA=""
-  [ -z "$RUNNER_NAME" ] || EXTRA="${EXTRA} --name ${RUNNER_NAME}"
-  [ -z "$VIA_MODE" ] || EXTRA="${EXTRA} --via ${VIA_MODE}"
-  [ -z "$SIGNAL_URL" ] || EXTRA="${EXTRA} --signal-url ${SIGNAL_URL}"
-  [ -z "$TURN_URL" ] || EXTRA="${EXTRA} --turn <redacted>"
-  [ -z "$TS_KEY_FILE" ] || EXTRA="${EXTRA} --tailscale-auth-key-file ${TS_KEY_FILE}"
-  DRY_CTL="${CONTROL_URL}"
-  DRY_PRE="GET ${CONTROL_URL}/v1/health
-                 POST ${CONTROL_URL}/v1/machines/preflight"
-  DRY_CMD="thermite join ${CONTROL_URL} --token <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
-  if [ -n "$PAIR_TOKEN" ]; then
-    DRY_CTL="(auto-negotiated from --pair)"
-    DRY_PRE="skipped (auto-negotiated via --pair)"
-    DRY_CMD="thermite join --pair <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
-  fi
-  cat <<EOF
-Thermite join dry-run (no files modified, token not consumed):
-  Platform:      ${OS_NAME} (${ARCH_NAME}, service: ${SERVICE_KIND})
-  Node.js:       ${NODE_STATUS}
-  CLI binary:    ${THERMITE_BIN:-will bootstrap runner bundle at ${THERMITE_RUNNER_APP_DIR}}
-  Control URL:   ${DRY_CTL}
-  Wall mode:     ${WALL_MODE}
-  Config dir:    ${CONFIG_DIR}
-  Machine name:  ${RUNNER_NAME:-$(hostname)}
-  Preflight:     ${DRY_PRE}
-  Enroll cmd:    ${DRY_CMD}
-EOF
+confirm_join_plan() {
   print_join_plan
-  exit 0
-fi
+  confirm_plan_prompt "join"
+}
 
-if [ -z "$PAIR_TOKEN" ]; then
-  command -v curl >/dev/null 2>&1 || die "curl is required."
-
-  # Step 1: Non-destructive preflight BEFORE installing or burning the join token.
-  info "checking Control health at ${CONTROL_URL}/v1/health"
-  curl -fsS --max-time 10 "${CONTROL_URL}/v1/health" >/dev/null \
-    || die "Control is unreachable at ${CONTROL_URL}/v1/health."
-
-  info "running non-destructive token preflight (POST ${CONTROL_URL}/v1/machines/preflight)"
-  PREFLIGHT_RESP="$(curl -fsS --max-time 10 \
-    -X POST \
-    -H "content-type: application/json" \
-    -d "{\"token\":\"${JOIN_TOKEN}\"}" \
-    "${CONTROL_URL}/v1/machines/preflight")" \
-    || die "Join preflight failed; token was not consumed."
-
-  PREFLIGHT_COMPACT="$(printf '%s' "$PREFLIGHT_RESP" | tr -d ' \t\r\n')"
-  case "$PREFLIGHT_COMPACT" in
-    *'"valid":true'*)
-      info "preflight ok"
-      ;;
-    *)
-      die "Join preflight rejected token: ${PREFLIGHT_RESP}"
-      ;;
-  esac
-fi
+confirm_upgrade_plan() {
+  print_upgrade_plan
+  confirm_plan_prompt "upgrade"
+}
 
 is_sha256_hex() {
   case "$1" in
@@ -618,6 +800,241 @@ install_official_node22() {
   export PATH
   hash -r 2>/dev/null || true
 }
+
+ensure_node22() {
+  if ! check_node_version; then
+    if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+      info "installing Node.js 22 via Homebrew"
+      brew install node@22 >/dev/null 2>&1 || brew install node >/dev/null 2>&1 || true
+      PATH="/opt/homebrew/opt/node@22/bin:/usr/local/opt/node@22/bin:$PATH"
+      export PATH
+      hash -r 2>/dev/null || true
+    fi
+  fi
+
+  if ! check_node_version; then
+    install_official_node22
+  fi
+
+  if ! check_node_version; then
+    _found="none"
+    if command -v node >/dev/null 2>&1; then
+      _found="$(node -v 2>/dev/null || printf 'unknown')"
+    fi
+    die "Node.js >= 22.19 is required (found: ${_found}). Install Node 22 LTS and re-run join.sh."
+  fi
+}
+
+install_thin_runner_bundle() {
+  [ ! -L "$THERMITE_RUNNER_APP_DIR" ] || die "Refusing symlinked path: ${THERMITE_RUNNER_APP_DIR}"
+  _parent="$(dirname -- "$THERMITE_RUNNER_APP_DIR")"
+  mkdir -p -- "$_parent"
+  _stage="$(mktemp -d "${_parent}/.thermite-runner-stage.XXXXXX")"
+  _tar=""
+
+  if [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
+    mkdir -p -- "${_stage}/packages"
+    cp -- "${THERMITE_SOURCE_DIR}/package.json" "${THERMITE_SOURCE_DIR}/package-lock.json" "${_stage}/"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
+    for _plugin_manifest in "${THERMITE_SOURCE_DIR}"/plugins/*/plugin.json; do
+      [ -f "$_plugin_manifest" ] || continue
+      if node --input-type=module -e 'import { readFileSync } from "node:fs"; const m = JSON.parse(readFileSync(process.argv[1], "utf8")); const r = m?.extensions?.["com.usethermite"]?.runner; process.exit(typeof r === "string" && r.trim() ? 0 : 1);' "$_plugin_manifest" >/dev/null 2>&1; then
+        _plugin_dir="$(dirname -- "$_plugin_manifest")"
+        _plugin="$(basename -- "$_plugin_dir")"
+        mkdir -p -- "${_stage}/plugins"
+        cp -R -- "$_plugin_dir" "${_stage}/plugins/${_plugin}"
+      fi
+    done
+    if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
+      cp -a -- "${THERMITE_SOURCE_DIR}/node_modules" "${_stage}/node_modules"
+    else
+      for _pkg_json in "${THERMITE_SOURCE_DIR}"/packages/*/package.json; do
+        [ -f "$_pkg_json" ] || continue
+        _pkg_name="$(basename -- "$(dirname -- "$_pkg_json")")"
+        if [ ! -f "${_stage}/packages/${_pkg_name}/package.json" ]; then
+          mkdir -p -- "${_stage}/packages/${_pkg_name}"
+          cp -- "$_pkg_json" "${_stage}/packages/${_pkg_name}/package.json"
+        fi
+      done
+      if ! (cd "$_stage" && npm ci --omit=dev); then
+        rm -rf -- "$_stage"
+        die "Failed to install thin runner dependencies."
+      fi
+    fi
+  else
+    command -v curl >/dev/null 2>&1 || { rm -rf -- "$_stage"; die "curl is required to fetch Thermite thin runner bundle."; }
+    command -v tar >/dev/null 2>&1 || { rm -rf -- "$_stage"; die "tar is required to extract Thermite thin runner bundle."; }
+    _url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    _tar="$(umask 077 && mktemp "${_parent}/.thermite-runner-tar.XXXXXX")"
+    if ! curl -fsSL "$_url" -o "$_tar" || ! tar -xzf "$_tar" --strip-components=1 -C "$_stage"; then
+      rm -rf -- "$_stage" "$_tar"
+      die "Failed to fetch Thermite thin runner bundle from ${_url}."
+    fi
+    rm -f -- "$_tar"
+    if ! (cd "$_stage" && npm ci --omit=dev); then
+      rm -rf -- "$_stage"
+      die "Failed to install thin runner Node dependencies."
+    fi
+  fi
+
+  if [ ! -f "${_stage}/packages/cli/src/bin.ts" ]; then
+    rm -rf -- "$_stage"
+    die "Thin runner bundle missing packages/cli/src/bin.ts."
+  fi
+
+  _moved_node=0
+  if [ ! -L "${THERMITE_RUNNER_APP_DIR}/node" ] && [ -d "${THERMITE_RUNNER_APP_DIR}/node" ] && [ ! -e "${_stage}/node" ]; then
+    mv -f -- "${THERMITE_RUNNER_APP_DIR}/node" "${_stage}/node"
+    _moved_node=1
+  fi
+
+  _backup=""
+  if [ -e "$THERMITE_RUNNER_APP_DIR" ]; then
+    _backup="$(mktemp -d "${_parent}/.thermite-runner-old.XXXXXX")"
+    if ! mv -f -- "$THERMITE_RUNNER_APP_DIR" "${_backup}/app"; then
+      if [ "$_moved_node" -eq 1 ] && [ -d "${_stage}/node" ] && [ ! -e "${THERMITE_RUNNER_APP_DIR}/node" ]; then
+        mv -f -- "${_stage}/node" "${THERMITE_RUNNER_APP_DIR}/node" || true
+      fi
+      rm -rf -- "$_stage" "$_backup"
+      die "Failed to stage existing runner bundle at ${THERMITE_RUNNER_APP_DIR}."
+    fi
+  fi
+
+  if ! mv -f -- "$_stage" "$THERMITE_RUNNER_APP_DIR"; then
+    if [ -n "$_backup" ] && [ -d "${_backup}/app" ]; then
+      mv -f -- "${_backup}/app" "$THERMITE_RUNNER_APP_DIR" || true
+      if [ "$_moved_node" -eq 1 ] && [ -d "${_stage}/node" ] && [ ! -e "${THERMITE_RUNNER_APP_DIR}/node" ]; then
+        mv -f -- "${_stage}/node" "${THERMITE_RUNNER_APP_DIR}/node" || true
+      fi
+    fi
+    rm -rf -- "$_stage" "$_backup"
+    die "Failed to swap refreshed runner bundle into ${THERMITE_RUNNER_APP_DIR}."
+  fi
+
+  if [ -n "$_backup" ]; then
+    rm -rf -- "$_backup"
+  fi
+}
+
+install_runner_wrapper() {
+  _wrapper_dir="${THERMITE_RUNNER_APP_DIR}/bin"
+  _wrapper="${_wrapper_dir}/thermite"
+  mkdir -p -- "$_wrapper_dir"
+  _escaped_app="$(printf '%s' "$THERMITE_RUNNER_APP_DIR" | sed "s/'/'\\\\''/g")"
+  _w_tmp="$(mktemp "${_wrapper_dir}/.thermite-wrap.XXXXXX")"
+  cat > "$_w_tmp" <<EOF
+#!/bin/sh
+set -eu
+PATH='${_escaped_app}/node/bin:/opt/thermite/node/bin':"\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+export PATH
+exec node --experimental-strip-types --disable-warning=ExperimentalWarning '${_escaped_app}/packages/cli/src/bin.ts' "\$@"
+EOF
+  chmod 0755 "$_w_tmp"
+  mv -f -- "$_w_tmp" "$_wrapper"
+
+  _link_dir="$(dirname -- "$THERMITE_BIN_LINK")"
+  if [ -d "$_link_dir" ] && [ -w "$_link_dir" ]; then
+    ln -sf "$_wrapper" "$THERMITE_BIN_LINK"
+    THERMITE_BIN="$THERMITE_BIN_LINK"
+    info "installed runner CLI wrapper at ${_wrapper} (linked to ${THERMITE_BIN_LINK})"
+  else
+    THERMITE_BIN="$_wrapper"
+    info "installed runner CLI wrapper at ${_wrapper}"
+    info "symlink for systemd/launchd with: sudo ln -sf '${_wrapper}' '${THERMITE_BIN_LINK}'"
+  fi
+}
+
+if [ "$UPGRADE_MODE" -eq 1 ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    cat <<EOF
+Thermite runner upgrade dry-run (no files modified, enrollment preserved):
+  Platform:      ${OS_NAME} (${ARCH_NAME}, service: ${SERVICE_KIND})
+  Node.js:       ${NODE_STATUS}
+  Target ver:    ${VERSION}
+  App dir:       ${THERMITE_RUNNER_APP_DIR}
+  Config dir:    ${CONFIG_DIR} (runner.json and runner.nk preserved)
+  Token needed:  none (--upgrade does not re-enroll)
+EOF
+    print_upgrade_plan
+    exit 0
+  fi
+
+  confirm_upgrade_plan
+  ensure_node22
+  info "upgrading thin runner bundle in ${THERMITE_RUNNER_APP_DIR} (target: ${VERSION})"
+  install_thin_runner_bundle
+  install_runner_wrapper
+  restart_runner_service
+
+  _upgraded_ver="$(read_bundle_runner_version)"
+  if [ -n "$_upgraded_ver" ]; then
+    info "runner upgrade complete (v${_upgraded_ver} in ${THERMITE_RUNNER_APP_DIR}); preserved ${CONFIG_DIR}/runner.json and ${CONFIG_DIR}/runner.nk"
+  else
+    info "runner upgrade complete (${THERMITE_RUNNER_APP_DIR}); preserved ${CONFIG_DIR}/runner.json and ${CONFIG_DIR}/runner.nk"
+  fi
+  exit 0
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  EXTRA=""
+  [ -z "$RUNNER_NAME" ] || EXTRA="${EXTRA} --name ${RUNNER_NAME}"
+  [ -z "$VIA_MODE" ] || EXTRA="${EXTRA} --via ${VIA_MODE}"
+  [ -z "$SIGNAL_URL" ] || EXTRA="${EXTRA} --signal-url ${SIGNAL_URL}"
+  [ -z "$TURN_URL" ] || EXTRA="${EXTRA} --turn <redacted>"
+  [ -z "$TS_KEY_FILE" ] || EXTRA="${EXTRA} --tailscale-auth-key-file ${TS_KEY_FILE}"
+  DRY_CTL="${CONTROL_URL}"
+  DRY_PRE="GET ${CONTROL_URL}/v1/health
+                 POST ${CONTROL_URL}/v1/machines/preflight"
+  DRY_CMD="thermite join ${CONTROL_URL} --token <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
+  if [ -n "$PAIR_TOKEN" ]; then
+    DRY_CTL="(auto-negotiated from --pair)"
+    DRY_PRE="skipped (auto-negotiated via --pair)"
+    DRY_CMD="thermite join --pair <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
+  fi
+  cat <<EOF
+Thermite join dry-run (no files modified, token not consumed):
+  Platform:      ${OS_NAME} (${ARCH_NAME}, service: ${SERVICE_KIND})
+  Node.js:       ${NODE_STATUS}
+  CLI binary:    ${THERMITE_BIN:-will bootstrap runner bundle at ${THERMITE_RUNNER_APP_DIR}}
+  Control URL:   ${DRY_CTL}
+  Wall mode:     ${WALL_MODE}
+  Config dir:    ${CONFIG_DIR}
+  Machine name:  ${RUNNER_NAME:-$(hostname)}
+  Preflight:     ${DRY_PRE}
+  Enroll cmd:    ${DRY_CMD}
+EOF
+  print_join_plan
+  exit 0
+fi
+
+if [ -z "$PAIR_TOKEN" ]; then
+  command -v curl >/dev/null 2>&1 || die "curl is required."
+
+  # Step 1: Non-destructive preflight BEFORE installing or burning the join token.
+  info "checking Control health at ${CONTROL_URL}/v1/health"
+  curl -fsS --max-time 10 "${CONTROL_URL}/v1/health" >/dev/null \
+    || die "Control is unreachable at ${CONTROL_URL}/v1/health."
+
+  info "running non-destructive token preflight (POST ${CONTROL_URL}/v1/machines/preflight)"
+  PREFLIGHT_RESP="$(curl -fsS --max-time 10 \
+    -X POST \
+    -H "content-type: application/json" \
+    -d "{\"token\":\"${JOIN_TOKEN}\"}" \
+    "${CONTROL_URL}/v1/machines/preflight")" \
+    || die "Join preflight failed; token was not consumed."
+
+  PREFLIGHT_COMPACT="$(printf '%s' "$PREFLIGHT_RESP" | tr -d ' \t\r\n')"
+  case "$PREFLIGHT_COMPACT" in
+    *'"valid":true'*)
+      info "preflight ok"
+      ;;
+    *)
+      die "Join preflight rejected token: ${PREFLIGHT_RESP}"
+      ;;
+  esac
+fi
 
 # Step 2: Confirm join/install plan before downloading runtimes, writing files, or burning the token.
 confirm_join_plan
@@ -767,118 +1184,7 @@ ensure_device_groups
 info "device preflight: $(detect_device_summary)"
 
 # Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
-if ! check_node_version; then
-  if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-    info "installing Node.js 22 via Homebrew"
-    brew install node@22 >/dev/null 2>&1 || brew install node >/dev/null 2>&1 || true
-    PATH="/opt/homebrew/opt/node@22/bin:/usr/local/opt/node@22/bin:$PATH"
-    export PATH
-    hash -r 2>/dev/null || true
-  fi
-fi
-
-if ! check_node_version; then
-  install_official_node22
-fi
-
-if ! check_node_version; then
-  _found="none"
-  if command -v node >/dev/null 2>&1; then
-    _found="$(node -v 2>/dev/null || printf 'unknown')"
-  fi
-  die "Node.js >= 22.19 is required (found: ${_found}). Install Node 22 LTS and re-run join.sh."
-fi
-
-install_thin_runner_bundle() {
-  _parent="$(dirname -- "$THERMITE_RUNNER_APP_DIR")"
-  mkdir -p -- "$_parent"
-  _stage="$(mktemp -d "${_parent}/.thermite-runner-stage.XXXXXX")"
-  _tar=""
-
-  if [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
-    mkdir -p -- "${_stage}/packages"
-    cp -- "${THERMITE_SOURCE_DIR}/package.json" "${THERMITE_SOURCE_DIR}/package-lock.json" "${_stage}/"
-    cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
-    cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
-    cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
-    for _plugin_manifest in "${THERMITE_SOURCE_DIR}"/plugins/*/plugin.json; do
-      [ -f "$_plugin_manifest" ] || continue
-      if node --input-type=module -e 'import { readFileSync } from "node:fs"; const m = JSON.parse(readFileSync(process.argv[1], "utf8")); const r = m?.extensions?.["com.usethermite"]?.runner; process.exit(typeof r === "string" && r.trim() ? 0 : 1);' "$_plugin_manifest" >/dev/null 2>&1; then
-        _plugin_dir="$(dirname -- "$_plugin_manifest")"
-        _plugin="$(basename -- "$_plugin_dir")"
-        mkdir -p -- "${_stage}/plugins"
-        cp -R -- "$_plugin_dir" "${_stage}/plugins/${_plugin}"
-      fi
-    done
-    if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
-      cp -a -- "${THERMITE_SOURCE_DIR}/node_modules" "${_stage}/node_modules"
-    else
-      for _pkg_json in "${THERMITE_SOURCE_DIR}"/packages/*/package.json; do
-        [ -f "$_pkg_json" ] || continue
-        _pkg_name="$(basename -- "$(dirname -- "$_pkg_json")")"
-        if [ ! -f "${_stage}/packages/${_pkg_name}/package.json" ]; then
-          mkdir -p -- "${_stage}/packages/${_pkg_name}"
-          cp -- "$_pkg_json" "${_stage}/packages/${_pkg_name}/package.json"
-        fi
-      done
-      if ! (cd "$_stage" && npm ci --omit=dev); then
-        rm -rf -- "$_stage"
-        die "Failed to install thin runner dependencies."
-      fi
-    fi
-  else
-    _url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
-    _tar="$(umask 077 && mktemp "${_parent}/.thermite-runner-tar.XXXXXX")"
-    if ! curl -fsSL "$_url" -o "$_tar" || ! tar -xzf "$_tar" --strip-components=1 -C "$_stage"; then
-      rm -rf -- "$_stage" "$_tar"
-      die "Failed to fetch Thermite thin runner bundle from ${_url}."
-    fi
-    rm -f -- "$_tar"
-    if ! (cd "$_stage" && npm ci --omit=dev); then
-      rm -rf -- "$_stage"
-      die "Failed to install thin runner Node dependencies."
-    fi
-  fi
-
-  if [ ! -f "${_stage}/packages/cli/src/bin.ts" ]; then
-    rm -rf -- "$_stage"
-    die "Thin runner bundle missing packages/cli/src/bin.ts."
-  fi
-
-  if [ ! -L "${THERMITE_RUNNER_APP_DIR}/node" ] && [ -d "${THERMITE_RUNNER_APP_DIR}/node" ] && [ ! -e "${_stage}/node" ]; then
-    mv -f -- "${THERMITE_RUNNER_APP_DIR}/node" "${_stage}/node"
-  fi
-  rm -rf -- "$THERMITE_RUNNER_APP_DIR"
-  mv -f -- "$_stage" "$THERMITE_RUNNER_APP_DIR"
-}
-
-install_runner_wrapper() {
-  _wrapper_dir="${THERMITE_RUNNER_APP_DIR}/bin"
-  _wrapper="${_wrapper_dir}/thermite"
-  mkdir -p -- "$_wrapper_dir"
-  _escaped_app="$(printf '%s' "$THERMITE_RUNNER_APP_DIR" | sed "s/'/'\\\\''/g")"
-  _w_tmp="$(mktemp "${_wrapper_dir}/.thermite-wrap.XXXXXX")"
-  cat > "$_w_tmp" <<EOF
-#!/bin/sh
-set -eu
-PATH='${_escaped_app}/node/bin:/opt/thermite/node/bin':"\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
-export PATH
-exec node --experimental-strip-types --disable-warning=ExperimentalWarning '${_escaped_app}/packages/cli/src/bin.ts' "\$@"
-EOF
-  chmod 0755 "$_w_tmp"
-  mv -f -- "$_w_tmp" "$_wrapper"
-
-  _link_dir="$(dirname -- "$THERMITE_BIN_LINK")"
-  if [ -d "$_link_dir" ] && [ -w "$_link_dir" ]; then
-    ln -sf "$_wrapper" "$THERMITE_BIN_LINK"
-    THERMITE_BIN="$THERMITE_BIN_LINK"
-    info "installed runner CLI wrapper at ${_wrapper} (linked to ${THERMITE_BIN_LINK})"
-  else
-    THERMITE_BIN="$_wrapper"
-    info "installed runner CLI wrapper at ${_wrapper}"
-    info "symlink for systemd/launchd with: sudo ln -sf '${_wrapper}' '${THERMITE_BIN_LINK}'"
-  fi
-}
+ensure_node22
 
 if [ -n "$THERMITE_BIN" ]; then
   :
@@ -915,7 +1221,7 @@ if [ ! -x "$THERMITE_BIN_LINK" ] && [ -x "${THERMITE_RUNNER_APP_DIR}/bin/thermit
   info "before enabling service, link CLI globally: sudo ln -sf '${THERMITE_RUNNER_APP_DIR}/bin/thermite' '${THERMITE_BIN_LINK}'"
 fi
 if [ "$SERVICE_KIND" = "systemd" ]; then
-  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files thermite-runner.service >/dev/null 2>&1; then
+  if has_systemd_runner_service; then
     info "systemd service status:"
     systemctl --no-pager status thermite-runner.service || true
   else

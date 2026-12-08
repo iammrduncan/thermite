@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 48 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 48);
+test("all 49 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 49);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -308,6 +308,10 @@ test("all 48 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
     {
       now: 1050,
       event: { type: "machine.status_changed", machineId: "m1", status: "online" },
+    },
+    {
+      now: 1055,
+      event: { type: "machine.version_updated", machineId: "m1", runnerVersion: "1.0.0-alpha.0" },
     },
     {
       now: 1060,
@@ -4636,4 +4640,169 @@ test("replay preserves authoritative persisted seq across historical no-ops, seq
     [],
     "persisted replay must not fabricate unpersisted synthetic needs",
   );
+});
+
+test("Wave B replay-safe runnerVersion plumbing across enrolled, wall_checked, version_updated, and heartbeat", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.includes("machine.version_updated"), true);
+  assert.equal(
+    (EPHEMERAL_EVENT_TYPES as readonly string[]).includes("machine.version_updated"),
+    false,
+  );
+  const verEv: DomainEvent = {
+    type: "machine.version_updated",
+    machineId: "m-ver",
+    runnerVersion: "1.0.1",
+  };
+  assert.equal(isPersistedEvent(verEv), true);
+  assert.equal(isEphemeralEvent(verEv), false);
+  assert.equal(eventToSubject(verEv), "t.machine.m-ver.ev.machine_version_updated");
+
+  const persisted: ReplayEntry[] = [];
+  let s = createInitialState();
+  const applyTrack = (event: DomainEvent, now: number) => {
+    const res = step(s, event, now);
+    s = res.state;
+    const pg = res.effects.find((ef) => ef.kind === "persist_pg");
+    if (pg) {
+      for (const st of pg.events) {
+        persisted.push({ seq: st.seq, now: st.at, event: st.event });
+      }
+    }
+    return res;
+  };
+
+  // 1. Enroll with initial runnerVersion
+  applyTrack(
+    {
+      type: "machine.enrolled",
+      machineId: "m-ver",
+      devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      runnerVersion: "1.0.0-alpha.0",
+    },
+    1000,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.0-alpha.0");
+
+  // 2. wall_checked without runnerVersion preserves existing version
+  applyTrack(
+    {
+      type: "machine.wall_checked",
+      machineId: "m-ver",
+      passed: true,
+      proofDigest: "sha256:wall-1",
+    },
+    1010,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.0-alpha.0");
+
+  // 3. wall_checked WITH newer runnerVersion updates persisted state
+  applyTrack(
+    {
+      type: "machine.wall_checked",
+      machineId: "m-ver",
+      passed: true,
+      proofDigest: "sha256:wall-2",
+      runnerVersion: "1.0.0-alpha.1",
+    },
+    1020,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.0-alpha.1");
+
+  // 4. Live ephemeral heartbeat updates in-memory runnerVersion without emitting persist_pg
+  const hbRes = applyTrack(
+    {
+      type: "machine.heartbeat",
+      machineId: "m-ver",
+      devices: [],
+      activeJobs: [],
+      runnerVersion: "1.0.0",
+    },
+    1030,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.0");
+  assert.equal(
+    hbRes.effects.some((ef) => ef.kind === "persist_pg"),
+    false,
+    "machine.heartbeat must remain ephemeral",
+  );
+
+  // 5. Heartbeat omitting runnerVersion (legacy runner) preserves existing version
+  applyTrack(
+    {
+      type: "machine.heartbeat",
+      machineId: "m-ver",
+      devices: [],
+      activeJobs: [],
+    },
+    1040,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.0");
+
+  // 6. Control-dispatched machine.version_updated persists cleanly and is idempotent on same version
+  // First simulate a Control restart replay (dropping ephemeral heartbeats): version reverts to 1.0.0-alpha.1
+  const replayedBeforeVersionEv = replay(createInitialState(), persisted);
+  assert.equal(replayedBeforeVersionEv.machines["m-ver"]?.runnerVersion, "1.0.0-alpha.1");
+
+  // Now persist machine.version_updated -> 1.0.1
+  const verRes = applyTrack(
+    {
+      type: "machine.version_updated",
+      machineId: "m-ver",
+      runnerVersion: " 1.0.1 ",
+    },
+    1050,
+  );
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.1");
+  assert.equal(
+    verRes.effects.some((ef) => ef.kind === "persist_pg"),
+    true,
+    "machine.version_updated must emit persist_pg",
+  );
+
+  // Duplicate machine.version_updated with unchanged version is a clean noop (no redundant DB write)
+  const dupRes = applyTrack(
+    {
+      type: "machine.version_updated",
+      machineId: "m-ver",
+      runnerVersion: "1.0.1",
+    },
+    1060,
+  );
+  assert.deepEqual(dupRes.effects, []);
+
+  // Blank or oversized (> 64 chars) runnerVersion is rejected as noop
+  const blankRes = applyTrack(
+    { type: "machine.version_updated", machineId: "m-ver", runnerVersion: "   " },
+    1065,
+  );
+  assert.deepEqual(blankRes.effects, []);
+  const hugeRes = applyTrack(
+    { type: "machine.version_updated", machineId: "m-ver", runnerVersion: "1".repeat(65) },
+    1066,
+  );
+  assert.deepEqual(hugeRes.effects, []);
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.1");
+
+  // Simulated Control restart replay over persisted events ONLY retains 1.0.1!
+  const replayedAfterRestart = replay(createInitialState(), persisted);
+  assert.equal(replayedAfterRestart.machines["m-ver"]?.runnerVersion, "1.0.1");
+  assert.equal(replayedAfterRestart.seq, s.seq);
+
+  // Retired machine ignores machine.version_updated
+  applyTrack({ type: "machine.status_changed", machineId: "m-ver", status: "retired" }, 1070);
+  const retiredRes = applyTrack(
+    { type: "machine.version_updated", machineId: "m-ver", runnerVersion: "2.0.0" },
+    1080,
+  );
+  assert.deepEqual(retiredRes.effects, []);
+  assert.equal(s.machines["m-ver"]?.runnerVersion, "1.0.1");
+
+  // Unknown machine ignores machine.version_updated
+  const unknownRes = applyTrack(
+    { type: "machine.version_updated", machineId: "m-missing", runnerVersion: "1.0.0" },
+    1090,
+  );
+  assert.deepEqual(unknownRes.effects, []);
 });

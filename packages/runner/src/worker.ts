@@ -20,6 +20,7 @@ import {
   type RunnerRuntimePolicy,
   type RuntimeProvisioner,
 } from "./runtime-provisioner.ts";
+import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 import {
   type ContainerEngine,
   type ContainerExecOptions,
@@ -41,6 +42,7 @@ type WP = {
   proofDigest: string;
   detail: string;
   report: P.WallSelfTestReport;
+  runnerVersion?: string;
   devices?: readonly M.DeviceInfo[];
   deviceProbes?: readonly M.MachineDeviceProbe[];
 };
@@ -48,6 +50,7 @@ export type WallCheckProof = R<WP>;
 type W1 = {
   machineId: string;
   bootId?: string;
+  runnerVersion?: string;
   controlUrl?: string;
   forceControlGitProxy?: boolean;
   bus: N.RunnerBus;
@@ -77,6 +80,7 @@ type W5 = { onWallChecked?: (p: WallCheckProof) => void | Promise<void> };
 export type RunnerWorkerOptions = R<W1 & W2 & W3 & W4 & W5>;
 export type RunnerWorker = {
   readonly bootId: string;
+  readonly runnerVersion: string;
   start(): Promise<WallCheckProof>;
   stop(): Promise<void>;
   emitHeartbeat(): Promise<N.RunnerHeartbeat>;
@@ -229,6 +233,7 @@ export async function runActiveWallSelfTest(
   extra?: R<{
     devicePlugins?: readonly RunnerDevicePlugin[];
     containerEngine?: ContainerEngine;
+    runnerVersion?: string;
   }>,
 ): Promise<WallCheckProof> {
   let report: P.WallSelfTestReport;
@@ -297,11 +302,13 @@ export async function runActiveWallSelfTest(
   for (const d of deviceProbes) {
     if (!d.ok) detailParts.push(`device:${d.devicePluginId}=${d.detail ?? "failed"}`);
   }
+  const runnerVersion = normalizeRunnerVersion(extra?.runnerVersion) ?? RUNNER_VERSION;
   return {
     passed: ok,
     proofDigest,
     detail: detailParts.join(", "),
     report,
+    runnerVersion,
     ...(extra?.devicePlugins?.length ? { devices } : {}),
     ...(deviceProbes.length ? { deviceProbes } : {}),
   };
@@ -742,6 +749,7 @@ function buildDeviceAllocateOptions(job: N.RunnerJobDispatch): P.DeviceAllocateO
 
 export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   const bootId = opts.bootId?.trim() || randomUUID();
+  const runnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
   const now = opts.now ?? Date.now;
   const wall = opts.wall ?? createWallContainerPlugin();
   const wallWithMeta = wall as ContainerWallPlugin;
@@ -877,6 +885,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     const hb: N.RunnerHeartbeat = {
       machineId: opts.machineId,
       bootId,
+      runnerVersion,
       devices,
       activeJobs: [...active.keys()],
       at: now(),
@@ -1023,6 +1032,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
           devicePlugins: plugins,
           ...(containerEngine ? { containerEngine } : {}),
+          runnerVersion,
         });
         lastDeviceProbes = proof.deviceProbes ?? [];
         if (proof.devices !== undefined) {
@@ -1041,6 +1051,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           outcome,
           ...err,
           artifactsDigest,
+          runnerVersion,
           ...(nonce ? { selfTestNonce: nonce } : {}),
           ...(proof.devices !== undefined ? { devices: proof.devices } : {}),
           ...(lastDeviceProbes.length ? { deviceProbes: lastDeviceProbes } : {}),
@@ -1727,6 +1738,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
 
   return {
     bootId,
+    runnerVersion,
     async start() {
       await mkdir(opts.workRoot, { recursive: true });
       for (const [id, res] of await loadDedup(opts.dedupStatePath)) completed.set(id, res);
@@ -1734,6 +1746,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
         devicePlugins: plugins,
         ...(containerEngine ? { containerEngine } : {}),
+        runnerVersion,
       });
       lastDeviceProbes = proof.deviceProbes ?? [];
       refreshWorkConcurrency(proof.devices);

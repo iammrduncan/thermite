@@ -1,5 +1,8 @@
 import { z } from "zod";
+import { compareSemver } from "./plugin/fit.ts";
 import { PLUGIN_NAME_RE, SEMVER_RE } from "./plugin/manifest.ts";
+
+export { compareSemver };
 
 export const SYSTEM_REGISTRY_KEYS = ["templates", "plugins", "updates"] as const;
 export type SystemRegistryKey = (typeof SYSTEM_REGISTRY_KEYS)[number];
@@ -219,6 +222,8 @@ export const PluginRegistryEntryV1Schema = z.object({
   repoPath: z.string().min(1),
   tarballUrl: z.string().min(1).optional(),
   sha256: sha256Hex.optional(),
+  updateSummary: z.string().min(1).max(500).optional(),
+  changelogUrl: RegistryUrlSchema.optional(),
 });
 export type PluginRegistryEntryV1 = z.output<typeof PluginRegistryEntryV1Schema>;
 
@@ -254,3 +259,133 @@ export const ReleasesRegistryV1Schema = z.object({
   releases: z.array(ReleaseRegistryEntryV1Schema),
 });
 export type ReleasesRegistryV1 = z.output<typeof ReleasesRegistryV1Schema>;
+
+export type ParsedSemver = Readonly<{
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: readonly string[];
+  build: readonly string[];
+  raw: string;
+}>;
+
+/**
+ * Pure Sans-I/O SemVer 2.0.0 parser. Returns `null` on missing or malformed versions.
+ */
+export function parseSemver(raw: string | null | undefined): ParsedSemver | null {
+  if (typeof raw !== "string") return null;
+  const m = SEMVER_RE.exec(raw);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+  const prerelease = m[4] ? m[4].split(".") : [];
+  const build = m[5] ? m[5].split(".") : [];
+  return { major, minor, patch, prerelease, build, raw };
+}
+
+export function isPrereleaseVersion(version: string | null | undefined): boolean {
+  const parsed = parseSemver(version);
+  return parsed !== null && parsed.prerelease.length > 0;
+}
+
+/**
+ * Non-throwing SemVer 2.0.0 strict-greater comparison (`candidate > current`).
+ * Returns `false` when either version is missing or malformed.
+ */
+export function isVersionNewer(
+  candidate: string | null | undefined,
+  current: string | null | undefined,
+): boolean {
+  const c = parseSemver(candidate);
+  const cur = parseSemver(current);
+  if (!c || !cur) return false;
+  return compareSemver(c.raw, cur.raw) > 0;
+}
+
+export const RUNNER_VERSION_STATUSES = ["current", "outdated", "incompatible", "unknown"] as const;
+export const RunnerVersionStatusSchema = z.enum(RUNNER_VERSION_STATUSES);
+export type RunnerVersionStatus = (typeof RUNNER_VERSION_STATUSES)[number];
+
+/**
+ * Classifies a runner daemon's reported SemVer against Control's version and optional
+ * `minRunnerVersion` floor.
+ * - `"unknown"` when `runnerVersion` or `controlVersion` is absent/malformed.
+ * - `"incompatible"` when below a valid `minRunnerVersion`, when runner major exceeds Control
+ *   major, or (without `minRunnerVersion`) when runner and Control majors differ.
+ * - `"outdated"` when compatible but strictly behind Control (`runner < control`).
+ * - `"current"` when compatible and `runner >= control`.
+ */
+export function classifyRunnerVersion(
+  runnerVersion: string | null | undefined,
+  controlVersion: string | null | undefined,
+  minRunnerVersion?: string | null | undefined,
+): RunnerVersionStatus {
+  const runner = parseSemver(runnerVersion);
+  const control = parseSemver(controlVersion);
+  if (!runner || !control) return "unknown";
+
+  const minRunner = parseSemver(minRunnerVersion);
+  if (minRunner) {
+    if (compareSemver(runner.raw, minRunner.raw) < 0) return "incompatible";
+    if (runner.major > control.major) return "incompatible";
+  } else if (runner.major !== control.major) {
+    return "incompatible";
+  }
+
+  if (compareSemver(runner.raw, control.raw) < 0) return "outdated";
+  return "current";
+}
+
+export const CONTROL_UPDATE_CHANNELS = ["stable", "prerelease"] as const;
+export const ControlUpdateChannelSchema = z.enum(CONTROL_UPDATE_CHANNELS);
+export type ControlUpdateChannel = (typeof CONTROL_UPDATE_CHANNELS)[number];
+
+export type ResolvedControlRelease = Readonly<{
+  channel: ControlUpdateChannel;
+  current: string;
+  latest: string | null;
+  updateAvailable: boolean;
+  release: ReleaseRegistryEntryV1 | null;
+}>;
+
+/**
+ * Selects the target Control version from `releases.json`:
+ * - While running a prerelease (e.g. `1.0.0-alpha.0`) or `< 1.0.0`, compares against
+ *   `releases.latest` so `1.0.0` cutover is detected automatically.
+ * - Once on stable (`>= 1.0.0` without prerelease identifiers), compares strictly against
+ *   `releases.channels.stable`.
+ */
+export function resolveLatestControlVersion(
+  currentVersion: string,
+  releases: ReleasesRegistryV1 | null | undefined,
+): ResolvedControlRelease {
+  const parsedCurrent = parseSemver(currentVersion);
+  const channel: ControlUpdateChannel =
+    parsedCurrent !== null && parsedCurrent.prerelease.length === 0 && parsedCurrent.major >= 1
+      ? "stable"
+      : "prerelease";
+  if (!parsedCurrent || !releases) {
+    return {
+      channel,
+      current: currentVersion,
+      latest: null,
+      updateAvailable: false,
+      release: null,
+    };
+  }
+  const rawCandidate = channel === "stable" ? releases.channels.stable : releases.latest;
+  const parsedCandidate = parseSemver(rawCandidate);
+  const latest = parsedCandidate ? parsedCandidate.raw : null;
+  const updateAvailable = latest !== null && isVersionNewer(latest, parsedCurrent.raw);
+  const release =
+    latest !== null ? (releases.releases.find((r) => r.version === latest) ?? null) : null;
+  return { channel, current: currentVersion, latest, updateAvailable, release };
+}

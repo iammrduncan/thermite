@@ -36,6 +36,7 @@ const RESOURCE_ORDER = [
   "terminal",
   "samples",
   "templates",
+  "system",
 ];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */

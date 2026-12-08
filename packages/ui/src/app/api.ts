@@ -191,17 +191,21 @@ export {
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 export type {
+  ControlUpdateChannel,
   RegistryEntrySetting,
   RegistryEntrySettingPatch,
+  RunnerVersionStatus,
   SystemRegistriesSettings,
   SystemRegistriesSettingsPatch,
   SystemRegistryKey,
 } from "@thermite/core/registries";
 export {
+  classifyRunnerVersion,
   countActiveSystemRegistries,
   DEFAULT_SYSTEM_REGISTRIES,
   isSystemRegistryActive,
   isValidRegistryUrl,
+  isVersionNewer,
   mergeSystemRegistriesSettings,
   resolveSystemRegistriesSettings,
   SYSTEM_REGISTRY_KEYS,
@@ -326,7 +330,15 @@ export type CreateTokenInput = Omit<InputOf<"tokens.create">, "capabilities" | "
 export type CreateTokenResult = OutputOf<"tokens.create">;
 export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
 export type PluginCatalogItem = NonNullable<OutputOf<"plugins.list">["available"]>[number];
+export type ListPluginsInput = InputOf<"plugins.list">;
 export type PluginsListResult = OutputOf<"plugins.list">;
+export type PluginUpdateInput = InputOf<"plugins.update">;
+export type PluginUpdateResult = OutputOf<"plugins.update">;
+export type SystemUpdatesInput = InputOf<"system.updates">;
+export type SystemUpdatesResult = OutputOf<"system.updates">;
+export type SystemControlUpdate = SystemUpdatesResult["control"];
+export type SystemRunnerUpdate = SystemUpdatesResult["runners"][number];
+export type SystemPluginUpdateEntry = SystemUpdatesResult["plugins"][string];
 export type ValidateCampaignOut = OutputOf<"campaigns.validate">;
 export type DryRunOut = OutputOf<"campaigns.dry_run">;
 export type RuntimeReadinessSummary = NonNullable<DryRunOut["readiness"]>;
@@ -945,8 +957,20 @@ export const createToken = (
 };
 export const revokeToken = (grantId: S, client: ThermiteClient = createAppClient()) =>
   client.call("tokens.revoke", { grantId });
+export const listPlugins = (
+  client: ThermiteClient = createAppClient(),
+  input: ListPluginsInput = {},
+): Promise<PluginsListResult> => client.call("plugins.list", input);
+export const updatePlugin = (
+  client: ThermiteClient,
+  input: PluginUpdateInput,
+): Promise<PluginUpdateResult> => client.call("plugins.update", input);
 export const setPluginEnabled = (name: S, enabled: B) =>
   createAppClient().call("plugins.set_enabled", { name, enabled });
+export const getSystemUpdates = (
+  client: ThermiteClient = createAppClient(),
+  input: SystemUpdatesInput = {},
+): Promise<SystemUpdatesResult> => client.call("system.updates", input);
 export type SettingsResult = OutputOf<"settings.get">;
 export type UpdateSettingsInput = InputOf<"settings.update">;
 export const getSettings = (

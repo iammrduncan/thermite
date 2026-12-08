@@ -27,7 +27,11 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
     if (ia === ib) continue;
     if (ia === undefined || ib === undefined) return ia === undefined ? -1 : 1;
     const [na, nb] = [/^\d+$/.test(ia), /^\d+$/.test(ib)];
-    if (na && nb) return Number(ia) < Number(ib) ? -1 : 1;
+    if (na && nb) {
+      const diff = Number(ia) - Number(ib);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+      continue;
+    }
     return na || nb ? (na ? -1 : 1) : ia < ib ? -1 : 1;
   }
   return 0;

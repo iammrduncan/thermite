@@ -613,9 +613,9 @@ describe("parseLogQuery & buildLogHistogramBuckets", () => {
   });
 });
 
-describe("Phase A CORE_ACTIONS (60 -> 78) & deferScopeToHandler / observability settings", () => {
+describe("Phase A CORE_ACTIONS (60 -> 80) & deferScopeToHandler / observability settings", () => {
   it("registers all 6 Phase A telemetry actions with exact routes, CLI paths, MCP readOnly & deferScopeToHandler", () => {
-    assert.equal(CORE_ACTIONS.length, 78);
+    assert.equal(CORE_ACTIONS.length, 80);
 
     const expected: readonly {
       name:

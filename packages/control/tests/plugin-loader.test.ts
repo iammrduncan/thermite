@@ -201,10 +201,10 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
       const byName = new Map(listed.plugins.map((p) => [p.name, p]));
       assert.equal(byName.get("p2p-webrtc")?.enabled, true);
       assert.equal(byName.get("p2p-webrtc")?.version, "1.0.0");
-      assert.equal(byName.get("p2p-webrtc")?.uiEntry, "/v1/plugins/p2p-webrtc/ui.js");
+      assert.equal(byName.get("p2p-webrtc")?.uiEntry, "/v1/plugins/p2p-webrtc/ui.js?v=1.0.0");
       assert.equal(byName.get("net-wireguard")?.enabled, true);
       assert.equal(byName.get("net-wireguard")?.version, "1.0.0");
-      assert.equal(byName.get("net-wireguard")?.uiEntry, "/v1/plugins/net-wireguard/ui.js");
+      assert.equal(byName.get("net-wireguard")?.uiEntry, "/v1/plugins/net-wireguard/ui.js?v=1.0.0");
 
       // Execute p2p.status via Door AND REST
       const p2pStatusDoor = (await rt.server.door.execute("p2p.status", {}, auth)) as {

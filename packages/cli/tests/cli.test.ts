@@ -490,11 +490,13 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
         bootId: "boot_test1",
         wallProofDigest: "sha256_proof",
         devicesCount: 2,
+        runnerVersion: "1.0.0-alpha.0",
       });
       return {
         machineId: "m_test1",
         bootId: "boot_test1",
         wallProofDigest: "sha256_proof",
+        runnerVersion: "1.0.0-alpha.0",
         async stop() {
           stops += 1;
         },
@@ -566,12 +568,14 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
             bootId: "boot_live",
             wallProofDigest: "digest_live",
             devicesCount: 3,
+            runnerVersion: "1.0.0-alpha.0",
           });
           bootCompleted = true;
           return {
             machineId: "m_live",
             bootId: "boot_live",
             wallProofDigest: "digest_live",
+            runnerVersion: "1.0.0-alpha.0",
             async stop() {
               await new Promise((r) => setTimeout(r, 10));
               stops += 1;

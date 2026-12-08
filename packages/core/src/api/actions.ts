@@ -4,11 +4,21 @@ import {
   validateGpuMilliShare,
   WHOLE_GPU_MILLI_SHARE,
 } from "../machine/resources.ts";
-import { CAMPAIGN_MODE_RE, type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
+import {
+  CAMPAIGN_MODE_RE,
+  PLUGIN_NAME_RE,
+  SEMVER_RE,
+  type ThemeMeta,
+  ThemeMetaSchema,
+} from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
 import {
+  type ControlUpdateChannel,
+  ControlUpdateChannelSchema,
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
+  type RunnerVersionStatus,
+  RunnerVersionStatusSchema,
   SHA256_HEX_RE,
   SystemRegistriesSettingsPatchSchema,
   SystemRegistriesSettingsSchema,
@@ -29,8 +39,9 @@ import {
 } from "../telemetry/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
-export type { ThemeMeta };
+export type { ControlUpdateChannel, RunnerVersionStatus, ThemeMeta };
 export {
+  ControlUpdateChannelSchema,
   FacetBucketSchema,
   HistogramBucketSchema,
   LlmPayloadCaptureModeSchema,
@@ -44,6 +55,7 @@ export {
   ObservabilitySettingsSchema,
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
+  RunnerVersionStatusSchema,
   SystemRegistriesSettingsPatchSchema,
   SystemRegistriesSettingsSchema,
 };
@@ -1406,6 +1418,7 @@ const Mach = o({
   degradedReason: opt,
   infraCrashStreak: uInt,
   transport: s.max(64).optional(),
+  runnerVersion: s.max(64).optional(),
   wallDetail: opt,
   wallProofDigest: opt,
   lastHeartbeatAt: opt,
@@ -1492,6 +1505,11 @@ const Scope = o({ campaignIds: oss, runIds: oss, collectionIds: oss });
 const oScope = Scope.optional();
 const gBase = { id: s, label: s, principalKind: Prin, capabilities: ss };
 const Grant = o({ ...gBase, scope: oScope, grantedBy: s, expiresAt: opt, revoked: ob });
+export const PluginUpdateSourceSchema = e(["remote", "bundled", "local", "none"]);
+export type PluginUpdateSource = z.output<typeof PluginUpdateSourceSchema>;
+export const RegistrySourceSchema = e(["remote", "cache", "bundled", "offline"]);
+export type RegistrySource = z.output<typeof RegistrySourceSchema>;
+
 const Plug = o({
   name: s,
   version: s,
@@ -1501,6 +1519,19 @@ const Plug = o({
   cssEntry: opt,
   theme: ThemeMetaSchema.optional(),
   seededByDefault: ob,
+  core: ob,
+  bundled: ob,
+  bundledVersion: opt,
+  overlayVersion: opt,
+  latestVersion: opt,
+  updateAvailable: ob,
+  updateSource: PluginUpdateSourceSchema.optional(),
+  updateSummary: opt,
+  changelogUrl: opt,
+  registrySource: RegistrySourceSchema.optional(),
+  minThermite: opt,
+  compatible: ob,
+  restartRecommended: ob,
 });
 const PluginCatalogItem = o({
   name: s,
@@ -1511,6 +1542,11 @@ const PluginCatalogItem = o({
   theme: ThemeMetaSchema.optional(),
   installed: ob,
   seededByDefault: ob,
+  bundled: ob,
+  core: ob,
+  category: opt,
+  minThermite: opt,
+  compatible: ob,
 });
 const vI = o({ yaml: id, repoUrl: opt });
 const vO = o({
@@ -1926,7 +1962,14 @@ export function resolveInstallUrls(opts?: {
     ...(appTarballUrl ? { appTarballUrl } : {}),
   };
 }
-const enI = o({ token: id, publicKey: id, name: id, ...wall, devices: devs });
+const enI = o({
+  token: id,
+  publicKey: id,
+  name: id,
+  ...wall,
+  devices: devs,
+  runnerVersion: s.trim().min(1).max(64).optional(),
+});
 const enO = o({
   machineId: s,
   natsUrl: s,
@@ -2192,11 +2235,40 @@ const tnI = o({ label: id, principalKind: Prin, ...tOpt, expiresAt: opt });
 const tnO = o({ grant: Grant, token: s });
 const trI = o({ grantId: id });
 const trO = o({ grantId: s, revoked: lit(true) });
-const plO = o({ plugins: arr(Plug), available: arr(PluginCatalogItem).optional() });
+const plI = o({ refresh: ob });
+const plO = o({
+  plugins: arr(Plug),
+  available: arr(PluginCatalogItem).optional(),
+  offlineMode: ob,
+  registrySource: RegistrySourceSchema.optional(),
+  checkedAt: opt,
+  stale: ob,
+  warning: opt,
+});
 const paI = o({ source: id, settings: z.record(s, s).optional() });
 const paO = o({ name: s, version: s, installed: lit(true) });
 const pseI = o({ name: id, enabled: b });
 const pseO = o({ name: s, enabled: b });
+const pluginSlug = s.regex(PLUGIN_NAME_RE, "Expected lowercase plugin slug");
+const plugUpI = o({
+  name: pluginSlug,
+  version: s.regex(SEMVER_RE, "Expected semantic version").optional(),
+  source: e(["auto", "remote", "bundled", "local"]).optional(),
+});
+export const PluginUpdateOutputSchema = o({
+  name: s,
+  previousVersion: opt,
+  version: s,
+  updated: b,
+  source: PluginUpdateSourceSchema.optional(),
+  reloadedLive: b,
+  restartRecommended: b,
+  note: opt,
+  uiEntry: opt,
+  cssEntry: opt,
+  sha256: opt,
+});
+export type PluginUpdateOutput = z.output<typeof PluginUpdateOutputSchema>;
 const pdI = o({ pluginName: id });
 const pdO = o({ name: s, uninstalled: lit(true) });
 const tmI = o({ runId: id, laneId: opt, data: id });
@@ -2447,7 +2519,11 @@ const LocalHostInfoS = o({
   detectedAt: opt,
   devices: devs,
 });
-const LocalHostMachS = o({ ...mBase, transport: s.max(64).optional() });
+const LocalHostMachS = o({
+  ...mBase,
+  transport: s.max(64).optional(),
+  runnerVersion: s.max(64).optional(),
+});
 const lhGetO = o({
   available: b,
   canConfigure: b,
@@ -2509,6 +2585,62 @@ const tplGetI = o({
   refresh: ob,
 });
 const tplGetO = TemplateDetailSchema;
+
+export const SystemControlUpdateSchema = o({
+  current: s,
+  latest: s.nullable(),
+  updateAvailable: b,
+  channel: ControlUpdateChannelSchema.optional(),
+  registrySource: RegistrySourceSchema.optional(),
+  publishedAt: opt,
+  notesUrl: opt,
+  minRunnerVersion: opt,
+  upgradeCommand: opt,
+  dockerUpgradeCommand: opt,
+});
+export type SystemControlUpdate = z.output<typeof SystemControlUpdateSchema>;
+export const SystemRunnerUpdateSchema = o({
+  machineId: s,
+  name: s,
+  runnerVersion: s.nullable(),
+  status: RunnerVersionStatusSchema,
+  machineStatus: MachSt.optional(),
+});
+export type SystemRunnerUpdate = z.output<typeof SystemRunnerUpdateSchema>;
+export const SystemPluginUpdateEntrySchema = o({
+  name: opt,
+  version: opt,
+  bundledVersion: opt,
+  overlayVersion: opt,
+  latestVersion: opt,
+  updateAvailable: b,
+  updateSource: PluginUpdateSourceSchema.optional(),
+  updateSummary: opt,
+  changelogUrl: opt,
+  registrySource: RegistrySourceSchema.optional(),
+  minThermite: opt,
+  compatible: ob,
+  core: ob,
+  bundled: ob,
+  restartRecommended: ob,
+});
+export type SystemPluginUpdateEntry = z.output<typeof SystemPluginUpdateEntrySchema>;
+const sysUpI = o({
+  refresh: ob,
+});
+export const SystemUpdatesOutputSchema = o({
+  offlineMode: b,
+  control: SystemControlUpdateSchema,
+  runners: arr(SystemRunnerUpdateSchema),
+  plugins: z.record(s, SystemPluginUpdateEntrySchema),
+  upgradeCommand: s,
+  controlUpgradeCommand: opt,
+  offlineUpgradeHint: opt,
+  checkedAt: opt,
+  stale: ob,
+  warning: opt,
+});
+export type SystemUpdatesOutput = z.output<typeof SystemUpdatesOutputSchema>;
 
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
@@ -2575,6 +2707,7 @@ const roNoStoreScoped = mk({
   http: { cacheControl: "no-store" },
 });
 const idem = mk({ idempotent: true });
+const idemNoStore = mk({ idempotent: true, http: { cacheControl: "no-store" } });
 const idem202 = mk({ idempotent: true, http: { status: 202, cacheControl: "no-store" } });
 const acc202 = mk({ http: { status: 202, cacheControl: "no-store" } });
 const ds = mk({ idempotent: true, mcp: { destructive: true } });
@@ -2883,13 +3016,19 @@ export const CORE_ACTIONS = [
   ro("tokens.list", "GET /tokens|tokens:manage|List policy grants.", tlI, tlO),
   act("tokens.create", "POST /tokens|tokens:manage|Mint policy grant token.", tnI, tnO),
   ds("tokens.revoke", "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.", trI, trO),
-  ro("plugins.list", "GET /plugins|settings:read|List installed plugins.", o({}), plO),
+  roNoStore("plugins.list", "GET /plugins|settings:read|List installed plugins.", plI, plO),
   act("plugins.install", "POST /plugins/install|plugins:manage|Install plugin package.", paI, paO),
   idem(
     "plugins.set_enabled",
     "PATCH /plugins/:name|settings:write|Enable or disable an installed plugin.",
     pseI,
     pseO,
+  ),
+  idemNoStore(
+    "plugins.update",
+    "POST /plugins/:name/update|plugins:manage|Upgrade an installed plugin package safely in place.",
+    plugUpI,
+    PluginUpdateOutputSchema,
   ),
   ds("plugins.uninstall", `DELETE ${PP}|plugins:manage|Uninstall plugin package.`, pdI, pdO),
   act("terminal.input", "POST /runs/:runId/terminal|terminal:input|Send terminal input.", tmI, tmO),
@@ -2910,6 +3049,12 @@ export const CORE_ACTIONS = [
     "GET /templates/:templateId|runs:read|Fetch a verified campaign starter template YAML by slug.",
     tplGetI,
     tplGetO,
+  ),
+  roNoStoreScoped(
+    "system.updates",
+    "GET /system/updates|settings:read|Check Control release, runner version drift, and plugin updates.",
+    sysUpI,
+    SystemUpdatesOutputSchema,
   ),
 ] as const;
 

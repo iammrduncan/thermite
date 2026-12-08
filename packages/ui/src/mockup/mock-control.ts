@@ -2,6 +2,8 @@ import {
   CORE_ACTIONS,
   type CoreActionName,
   type OutputOf,
+  type RegistrySource,
+  type SystemPluginUpdateEntry,
   type TemplateSource,
   type TemplateSummary,
 } from "@thermite/core/api";
@@ -13,7 +15,15 @@ import {
 } from "@thermite/core/git";
 import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
 import type { IdeaState } from "@thermite/core/machine";
-import { mergeSystemRegistriesSettings, TEMPLATE_ID_RE } from "@thermite/core/registries";
+import { PLUGIN_NAME_RE, SEMVER_RE } from "@thermite/core/plugin";
+import {
+  classifyRunnerVersion,
+  isVersionNewer,
+  mergeSystemRegistriesSettings,
+  type ReleasesRegistryV1,
+  resolveLatestControlVersion,
+  TEMPLATE_ID_RE,
+} from "@thermite/core/registries";
 import {
   buildLogHistogramBuckets,
   type FacetBucket,
@@ -616,6 +626,109 @@ function resolveMockTemplateSource(state: MockControlState): {
     source: offlineMode || !enabled ? "bundled" : "remote",
     offlineMode,
   };
+}
+
+const MOCK_MIN_RUNNER_VERSION = "0.9.0";
+const MOCK_RUNNER_UPGRADE_COMMAND =
+  "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade";
+const MOCK_CONTROL_UPGRADE_COMMAND = "thermite update";
+
+const MOCK_PLUGIN_UPDATES: Readonly<
+  Record<
+    string,
+    {
+      readonly latestVersion: string;
+      readonly updateSummary: string;
+      readonly changelogUrl?: string;
+      readonly restartRecommended: boolean;
+    }
+  >
+> = {
+  "p2p-webrtc": {
+    latestVersion: "1.1.0",
+    updateSummary: "Faster ICE restart recovery and DTLS reconnect telemetry.",
+    changelogUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+    restartRecommended: true,
+  },
+  "knowledge-semantic": {
+    latestVersion: "1.0.2",
+    updateSummary: "Fixes chunk boundary split on fenced Markdown code blocks.",
+    restartRecommended: false,
+  },
+  "machinelearning-models": {
+    latestVersion: "1.2.0",
+    updateSummary: "Adds resumable range download retries for multi-shard weights.",
+    changelogUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+    restartRecommended: true,
+  },
+};
+
+function seedMockWaveBState(state: MockControlState): void {
+  state.machines = state.machines.map((m) => ({
+    ...m,
+    runnerVersion: m.runnerVersion ?? (m.machineId === "m_gpu_b" ? "0.9.9" : state.version),
+  }));
+}
+
+function buildMockReleasesRegistry(nowIso: string): ReleasesRegistryV1 {
+  return {
+    schemaVersion: 1,
+    generatedAt: nowIso,
+    latest: "1.0.0-alpha.1",
+    channels: {
+      stable: null,
+      prerelease: "1.0.0-alpha.1",
+    },
+    releases: [
+      {
+        version: "1.0.0-alpha.1",
+        tag: "v1.0.0-alpha.1",
+        publishedAt: nowIso,
+        image: "ghcr.io/iammrduncan/thermite:v1.0.0-alpha.1",
+        minRunnerVersion: MOCK_MIN_RUNNER_VERSION,
+        notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+      },
+    ],
+  };
+}
+
+function enrichMockPlugin(
+  plugin: MockControlState["plugins"][number],
+  pluginsRegistryActive: boolean,
+): OutputOf<"plugins.list">["plugins"][number] {
+  const registrySource: RegistrySource = pluginsRegistryActive ? "remote" : "offline";
+  const meta = MOCK_PLUGIN_UPDATES[plugin.name];
+  const isBundledOrCore = Boolean(plugin.core || plugin.bundled);
+  const updateAvailable =
+    pluginsRegistryActive &&
+    !isBundledOrCore &&
+    Boolean(meta && isVersionNewer(meta.latestVersion, plugin.version));
+  const latestVersion = pluginsRegistryActive && meta ? meta.latestVersion : plugin.version;
+  return {
+    ...plugin,
+    core: plugin.core ?? false,
+    bundled: plugin.bundled ?? false,
+    bundledVersion: plugin.bundledVersion ?? "1.0.0",
+    latestVersion,
+    updateAvailable,
+    updateSource: updateAvailable ? "remote" : "none",
+    ...(updateAvailable && meta
+      ? {
+          updateSummary: meta.updateSummary,
+          ...(meta.changelogUrl ? { changelogUrl: meta.changelogUrl } : {}),
+        }
+      : {}),
+    registrySource,
+    minThermite: "1.0.0-alpha.0",
+    compatible: true,
+    ...(plugin.restartRecommended ? { restartRecommended: true } : {}),
+  };
+}
+
+function withCacheBustUiEntry(uiEntry: string | undefined, version: string): string | undefined {
+  if (!uiEntry) return undefined;
+  const base = uiEntry.split("?")[0] ?? uiEntry;
+  return `${base}?v=${encodeURIComponent(version)}`;
 }
 
 function handleCoreAction(
@@ -1711,8 +1824,119 @@ function handleCoreAction(
       return { body: { grantId, revoked: true } };
     }
 
-    case "plugins.list":
-      return { body: { plugins: state.plugins, available: state.availablePlugins } };
+    case "plugins.list": {
+      const offlineMode = state.settings.registries.offlineMode;
+      const pluginsRegistryActive = !offlineMode && state.settings.registries.plugins.enabled;
+      const registrySource: RegistrySource = pluginsRegistryActive ? "remote" : "offline";
+      return {
+        body: {
+          plugins: state.plugins.map((p) => enrichMockPlugin(p, pluginsRegistryActive)),
+          available: state.availablePlugins,
+          offlineMode,
+          registrySource,
+          ...(pluginsRegistryActive ? { checkedAt: nowIso } : {}),
+        },
+      };
+    }
+
+    case "plugins.update": {
+      const plugName = str(input.name).trim();
+      if (!PLUGIN_NAME_RE.test(plugName)) {
+        return {
+          status: 400,
+          body: {
+            error: { code: "VALIDATION_ERROR", message: `Invalid plugin slug "${plugName}".` },
+          },
+        };
+      }
+      const requestedVersion = str(input.version).trim();
+      if (requestedVersion && !SEMVER_RE.test(requestedVersion)) {
+        return {
+          status: 400,
+          body: {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: `Invalid semantic version "${requestedVersion}".`,
+            },
+          },
+        };
+      }
+      const idx = state.plugins.findIndex((p) => p.name === plugName);
+      const plug = state.plugins[idx];
+      if (!plug) {
+        return {
+          status: 404,
+          body: { error: { code: "NOT_FOUND", message: `Plugin "${plugName}" is not installed.` } },
+        };
+      }
+      if (plug.core || plug.bundled) {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "CONFLICT",
+              message: `Bundled or core plugin "${plugName}" updates with Control and cannot be updated independently.`,
+            },
+          },
+        };
+      }
+      const offlineMode = state.settings.registries.offlineMode;
+      const pluginsRegistryEnabled = state.settings.registries.plugins.enabled;
+      const requestedSource = str(input.source, "auto");
+      if (
+        (offlineMode || !pluginsRegistryEnabled) &&
+        requestedSource !== "local" &&
+        requestedSource !== "bundled"
+      ) {
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "CONFLICT",
+              message:
+                "Remote plugin updates are unavailable while Fully offline mode or the plugins registry is disabled.",
+            },
+          },
+        };
+      }
+      const meta = MOCK_PLUGIN_UPDATES[plugName];
+      const targetVersion = requestedVersion || meta?.latestVersion || plug.version;
+      const previousVersion = plug.version;
+      const updated = isVersionNewer(targetVersion, plug.version);
+      const restartRecommended = updated && Boolean(meta?.restartRecommended);
+      const nextUiEntry = updated
+        ? withCacheBustUiEntry(plug.uiEntry, targetVersion)
+        : plug.uiEntry;
+      if (updated) {
+        state.plugins[idx] = {
+          ...plug,
+          version: targetVersion,
+          overlayVersion: targetVersion,
+          ...(nextUiEntry ? { uiEntry: nextUiEntry } : {}),
+          ...(restartRecommended ? { restartRecommended: true } : {}),
+        };
+      }
+      return {
+        body: {
+          name: plugName,
+          previousVersion,
+          version: updated ? targetVersion : plug.version,
+          updated,
+          source: updated
+            ? requestedSource === "local" || requestedSource === "bundled"
+              ? requestedSource
+              : "remote"
+            : "none",
+          reloadedLive: updated && plug.enabled && !restartRecommended,
+          restartRecommended,
+          ...(restartRecommended
+            ? { note: "Restart Control to finish applying this plugin update." }
+            : {}),
+          ...(nextUiEntry ? { uiEntry: nextUiEntry } : {}),
+          ...(plug.cssEntry ? { cssEntry: plug.cssEntry } : {}),
+        },
+      };
+    }
 
     case "plugins.install": {
       const source = str(input.source, "custom-plugin").trim();
@@ -1740,17 +1964,106 @@ function handleCoreAction(
       const enabled = Boolean(input.enabled);
       const idx = state.plugins.findIndex((p) => p.name === plugName);
       const plug = state.plugins[idx];
+      if (plug?.core && !enabled) {
+        return {
+          status: 403,
+          body: {
+            error: {
+              code: "FORBIDDEN",
+              message: `${plugName} is a core plugin and cannot be disabled.`,
+            },
+          },
+        };
+      }
       if (plug) state.plugins[idx] = { ...plug, enabled };
       return { body: { name: plugName, enabled } };
     }
 
     case "plugins.uninstall": {
       const plugName = str(input.pluginName);
+      const existing = state.plugins.find((p) => p.name === plugName);
+      if (existing?.core) {
+        return {
+          status: 403,
+          body: {
+            error: {
+              code: "FORBIDDEN",
+              message: `${plugName} is a core plugin and cannot be uninstalled.`,
+            },
+          },
+        };
+      }
       state.plugins = state.plugins.filter((p) => p.name !== plugName);
       state.availablePlugins = state.availablePlugins.map((a) =>
         a.name === plugName ? { ...a, installed: false } : a,
       );
       return { body: { name: plugName, uninstalled: true } };
+    }
+
+    case "system.updates": {
+      const offlineMode = state.settings.registries.offlineMode;
+      const updatesRegistryActive = !offlineMode && state.settings.registries.updates.enabled;
+      const pluginsRegistryActive = !offlineMode && state.settings.registries.plugins.enabled;
+      const resolvedControl = resolveLatestControlVersion(
+        state.version,
+        updatesRegistryActive ? buildMockReleasesRegistry(nowIso) : null,
+      );
+      const minRunnerVersion = resolvedControl.release?.minRunnerVersion ?? MOCK_MIN_RUNNER_VERSION;
+      const runners = state.machines.map((m) => ({
+        machineId: m.machineId,
+        name: m.name,
+        runnerVersion: m.runnerVersion ?? null,
+        status: classifyRunnerVersion(m.runnerVersion ?? null, state.version, minRunnerVersion),
+        machineStatus: m.status,
+      }));
+      const plugins: Record<string, SystemPluginUpdateEntry> = {};
+      for (const raw of state.plugins) {
+        const enriched = enrichMockPlugin(raw, pluginsRegistryActive);
+        plugins[raw.name] = {
+          name: enriched.name,
+          version: enriched.version,
+          ...(enriched.bundledVersion ? { bundledVersion: enriched.bundledVersion } : {}),
+          ...(enriched.overlayVersion ? { overlayVersion: enriched.overlayVersion } : {}),
+          ...(enriched.latestVersion ? { latestVersion: enriched.latestVersion } : {}),
+          updateAvailable: Boolean(enriched.updateAvailable),
+          ...(enriched.updateSource ? { updateSource: enriched.updateSource } : {}),
+          ...(enriched.updateSummary ? { updateSummary: enriched.updateSummary } : {}),
+          ...(enriched.changelogUrl ? { changelogUrl: enriched.changelogUrl } : {}),
+          ...(enriched.registrySource ? { registrySource: enriched.registrySource } : {}),
+          ...(enriched.minThermite ? { minThermite: enriched.minThermite } : {}),
+          ...(enriched.compatible !== undefined ? { compatible: enriched.compatible } : {}),
+          ...(enriched.core !== undefined ? { core: enriched.core } : {}),
+          ...(enriched.bundled !== undefined ? { bundled: enriched.bundled } : {}),
+          ...(enriched.restartRecommended !== undefined
+            ? { restartRecommended: enriched.restartRecommended }
+            : {}),
+        };
+      }
+      return {
+        body: {
+          offlineMode,
+          control: {
+            current: resolvedControl.current,
+            latest: updatesRegistryActive ? resolvedControl.latest : null,
+            updateAvailable: updatesRegistryActive && resolvedControl.updateAvailable,
+            channel: resolvedControl.channel,
+            registrySource: updatesRegistryActive ? "remote" : "offline",
+            ...(updatesRegistryActive && resolvedControl.release?.publishedAt
+              ? { publishedAt: resolvedControl.release.publishedAt }
+              : {}),
+            ...(updatesRegistryActive && resolvedControl.release?.notesUrl
+              ? { notesUrl: resolvedControl.release.notesUrl }
+              : {}),
+            minRunnerVersion,
+            upgradeCommand: MOCK_CONTROL_UPGRADE_COMMAND,
+          },
+          runners,
+          plugins,
+          upgradeCommand: MOCK_RUNNER_UPGRADE_COMMAND,
+          controlUpgradeCommand: MOCK_CONTROL_UPGRADE_COMMAND,
+          ...(updatesRegistryActive || pluginsRegistryActive ? { checkedAt: nowIso } : {}),
+        },
+      };
     }
 
     case "terminal.input":
@@ -2002,6 +2315,7 @@ export function createMockControlHandler(options: MockControlOptions = {}): Mock
   let scenario: MockupScenarioId = options.scenario ?? "active-lab";
   const now = options.now ?? (() => Date.now());
   let state = createMockState(scenario, now());
+  seedMockWaveBState(state);
   let overrides: readonly MockRouteOverride[] = options.routeOverrides ?? [];
 
   return {
@@ -2010,6 +2324,7 @@ export function createMockControlHandler(options: MockControlOptions = {}): Mock
     reset: (nextScenario) => {
       scenario = nextScenario ?? scenario;
       state = createMockState(scenario, now());
+      seedMockWaveBState(state);
     },
     setRouteOverrides: (next) => {
       overrides = next;

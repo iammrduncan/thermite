@@ -88,6 +88,7 @@ import {
   type Zone,
 } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import type { SystemRegistryKey } from "@thermite/core/registries";
 import {
   DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
   type LogLevel,
@@ -191,12 +192,13 @@ import {
   type LiveGitSettings,
 } from "./plugins/git-sync/index.ts";
 import {
+  createPluginSlugMutex,
   derivePluginSlugFromSource,
-  hasLocalPluginManifest,
   loadPluginFromDisk,
   PLUGIN_SLUG_STRICT_RE,
   parseEnablePluginsEnv,
-  readLocalPluginManifest,
+  removePluginOverlay,
+  resolveEffectivePluginDir,
   resolvePluginsDir,
   verifyRegisteredJudges,
 } from "./plugins/loader.ts";
@@ -224,6 +226,7 @@ import {
   type RouterAdvisorEffect,
   redactHiddenLiveDelta,
 } from "./record/index.ts";
+import type { SystemRegistryClient } from "./registries.ts";
 import {
   computeRemainingResources,
   extractMachineResources,
@@ -284,6 +287,13 @@ export type ControlRuntimeOptions = Readonly<{
   resolveHost?: (host: string) => Promise<readonly string[]>;
   allowLoopbackGit?: boolean;
   gitPreflightCache?: GitPreflightCache;
+  registryClient?: SystemRegistryClient;
+  registryFetch?: typeof fetch;
+  resolveRegistryHost?: (host: string) => Promise<readonly string[]>;
+  allowLoopbackRegistryForTests?: boolean;
+  registryRepoRoot?: string;
+  bundledRegistryPaths?: Readonly<Partial<Record<SystemRegistryKey, string | null>>>;
+  controlVersion?: string;
   judgeOptions?: StatisticalJudgeOptions;
   connectRetries?: number;
   retryDelayMs?: number;
@@ -2311,6 +2321,9 @@ export async function bootControlRuntime(
             type: "machine.heartbeat",
             machineId,
             ...(curMachine.bootId !== undefined ? { bootId: curMachine.bootId } : {}),
+            ...(curMachine.runnerVersion !== undefined
+              ? { runnerVersion: curMachine.runnerVersion }
+              : {}),
             devices: curMachine.telemetry,
             activeJobs: [
               ...new Set([...curMachine.activeJobs, ...(curMachine.reportedActiveJobs ?? [])]),
@@ -2380,6 +2393,8 @@ export async function bootControlRuntime(
             WHERE machine_id = ${msg.machineId}
           `.catch(() => {});
         }
+        const cleanRunnerVersion =
+          typeof msg.runnerVersion === "string" ? msg.runnerVersion.trim() : "";
         await recordRef
           .dispatch({
             type: "machine.wall_checked",
@@ -2387,6 +2402,9 @@ export async function bootControlRuntime(
             passed,
             proofDigest,
             detail,
+            ...(cleanRunnerVersion && cleanRunnerVersion.length <= 64
+              ? { runnerVersion: cleanRunnerVersion }
+              : {}),
             ...(msg.devices !== undefined && msg.devices.length > 0
               ? { devices: msg.devices }
               : {}),
@@ -2415,6 +2433,7 @@ export async function bootControlRuntime(
               type: "machine.heartbeat",
               machineId: msg.machineId,
               ...(m.bootId !== undefined ? { bootId: m.bootId } : {}),
+              ...(m.runnerVersion !== undefined ? { runnerVersion: m.runnerVersion } : {}),
               devices: m.telemetry,
               activeJobs: [...new Set([...m.activeJobs, ...(m.reportedActiveJobs ?? [])])],
               ...(msg.runtimeCapabilities !== undefined
@@ -7217,6 +7236,9 @@ export async function bootControlRuntime(
       };
     };
 
+    const bundledPluginSlugs = new Set<string>(["git-sync", ...BUNDLED_PLUGINS.keys()]);
+    const pluginMutex = createPluginSlugMutex();
+
     const onPluginInstall = async ({
       source,
       settings,
@@ -7234,14 +7256,17 @@ export async function bootControlRuntime(
         }
         return loadBundledPlugin(bundled, settings);
       }
-      if (!pluginsDir || !hasLocalPluginManifest(pluginsDir, slug)) return null;
-      const manifest = await readLocalPluginManifest(pluginsDir, slug);
-      if (!manifest) return null;
-      if (realPluginHost.getPlugin(manifest.name)) {
-        await realPluginHost.unload(manifest.name);
+      const effective = await resolveEffectivePluginDir(slug, {
+        pluginsDir,
+        dataDir,
+        bundledSlugs: bundledPluginSlugs,
+      });
+      if (!effective) return null;
+      if (realPluginHost.getPlugin(effective.manifest.name)) {
+        await realPluginHost.unload(effective.manifest.name);
       }
       return loadPluginFromDisk({
-        pluginsDir,
+        pluginsDir: effective.pluginsRoot,
         slug,
         sql,
         secrets,
@@ -7254,6 +7279,7 @@ export async function bootControlRuntime(
       if (realPluginHost?.getPlugin(pluginName)) {
         await realPluginHost.unload(pluginName);
       }
+      await removePluginOverlay(dataDir, pluginName);
     };
     const onPluginSetEnabled = async (pluginName: string, enabled: boolean) => {
       if (!realPluginHost) return;
@@ -7264,8 +7290,8 @@ export async function bootControlRuntime(
         return;
       }
       if (realPluginHost.getPlugin(pluginName)) return;
-      const [row] = await sql<{ source: string; settings: unknown }>`
-        SELECT source, settings FROM thermite_plugins WHERE name = ${pluginName}
+      const [row] = await sql<{ source: string; version: string; settings: unknown }>`
+        SELECT source, version, settings FROM thermite_plugins WHERE name = ${pluginName}
       `;
       if (!row) return;
       const rawSettings = parseRowSettings(row.settings);
@@ -7274,13 +7300,18 @@ export async function bootControlRuntime(
         await loadBundledPlugin(bundled, rawSettings);
         return;
       }
-      if (!pluginsDir) return;
       const slug = PLUGIN_SLUG_STRICT_RE.test(pluginName)
         ? pluginName
         : derivePluginSlugFromSource(String(row.source ?? ""));
-      if (!slug || !hasLocalPluginManifest(pluginsDir, slug)) return;
-      await loadPluginFromDisk({
+      if (!slug) return;
+      const effective = await resolveEffectivePluginDir(slug, {
         pluginsDir,
+        dataDir,
+        bundledSlugs: bundledPluginSlugs,
+      });
+      if (!effective) return;
+      const loaded = await loadPluginFromDisk({
+        pluginsDir: effective.pluginsRoot,
         slug,
         sql,
         secrets,
@@ -7288,6 +7319,13 @@ export async function bootControlRuntime(
         settings: rawSettings,
         onLog: log,
       });
+      if (loaded.version !== String(row.version)) {
+        await sql`
+          UPDATE thermite_plugins
+          SET version = ${loaded.version}, description = ${loaded.description}
+          WHERE name = ${pluginName}
+        `;
+      }
     };
 
     // 10. Boot Control server first so bound port is known for PluginHost.localUrl (#17)
@@ -7302,6 +7340,14 @@ export async function bootControlRuntime(
       gitPreflightCache: opts.gitPreflightCache,
       allowLoopbackGit: opts.allowLoopbackGit,
       resolveGitHost: opts.resolveHost,
+      registryClient: opts.registryClient,
+      registryFetch: opts.registryFetch,
+      resolveRegistryHost: opts.resolveRegistryHost ?? opts.resolveHost,
+      allowLoopbackRegistryForTests: opts.allowLoopbackRegistryForTests,
+      registryRepoRoot: opts.registryRepoRoot,
+      bundledRegistryPaths: opts.bundledRegistryPaths,
+      controlVersion: opts.controlVersion,
+      pluginMutex,
       logIngestWriter,
       llmExchangeStore,
       telemetryStore,
@@ -7633,27 +7679,25 @@ export async function bootControlRuntime(
     const bundledSeededSlugs = new Set<string>(recordedBundledSlugs);
     let bootstrapDirty = false;
     if (needsBootstrap) {
-      if (pluginsDir) {
-        for (const slug of enablePlugins) {
-          if (seededSlugs.has(slug)) continue;
-          let manifest = null;
-          try {
-            manifest = await readLocalPluginManifest(pluginsDir, slug);
-          } catch (err) {
-            log(`Skipping bootstrap plugin "${slug}": ${errMsg(err)}`);
-            continue;
-          }
-          if (!manifest) {
-            log(`Skipping bootstrap plugin "${slug}": plugin.json not found in ${pluginsDir}`);
-            continue;
-          }
-          await sql`
-            INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
-            VALUES (${manifest.name}, ${manifest.version}, ${manifest.description}, ${slug}, '{}'::jsonb, TRUE)
-            ON CONFLICT (name) DO NOTHING
-          `;
-          seededSlugs.add(slug);
+      for (const slug of enablePlugins) {
+        if (seededSlugs.has(slug)) continue;
+        const effective = await resolveEffectivePluginDir(slug, {
+          pluginsDir,
+          dataDir,
+          bundledSlugs: bundledPluginSlugs,
+        });
+        if (!effective) {
+          log(
+            `Skipping bootstrap plugin "${slug}": plugin.json not found in pluginsDir or overlay`,
+          );
+          continue;
         }
+        await sql`
+          INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
+          VALUES (${effective.manifest.name}, ${effective.manifest.version}, ${effective.manifest.description}, ${slug}, '{}'::jsonb, TRUE)
+          ON CONFLICT (name) DO NOTHING
+        `;
+        seededSlugs.add(slug);
       }
       bootstrapDirty = true;
     }
@@ -7680,8 +7724,13 @@ export async function bootControlRuntime(
       `;
     }
 
-    const enabledPlugins = await sql<{ name: string; source: string; settings: unknown }>`
-      SELECT name, source, settings FROM thermite_plugins WHERE enabled = TRUE ORDER BY name
+    const enabledPlugins = await sql<{
+      name: string;
+      version: string;
+      source: string;
+      settings: unknown;
+    }>`
+      SELECT name, version, source, settings FROM thermite_plugins WHERE enabled = TRUE ORDER BY name
     `;
     for (const row of enabledPlugins) {
       const rowName = String(row.name);
@@ -7699,13 +7748,24 @@ export async function bootControlRuntime(
       const slug = PLUGIN_SLUG_STRICT_RE.test(rowName)
         ? rowName
         : derivePluginSlugFromSource(String(row.source ?? ""));
-      if (!pluginsDir || !slug) {
-        log(`Skipping enabled plugin "${rowName}": no plugins directory or invalid slug.`);
+      if (!slug) {
+        log(`Skipping enabled plugin "${rowName}": invalid slug.`);
+        continue;
+      }
+      const effective = await resolveEffectivePluginDir(slug, {
+        pluginsDir,
+        dataDir,
+        bundledSlugs: bundledPluginSlugs,
+      });
+      if (!effective) {
+        log(
+          `Skipping enabled plugin "${rowName}": plugin.json not found in pluginsDir or overlay.`,
+        );
         continue;
       }
       try {
-        await loadPluginFromDisk({
-          pluginsDir,
+        const loaded = await loadPluginFromDisk({
+          pluginsDir: effective.pluginsRoot,
           slug,
           sql,
           secrets,
@@ -7713,6 +7773,13 @@ export async function bootControlRuntime(
           settings: rawSettings,
           onLog: log,
         });
+        if (loaded.version !== String(row.version)) {
+          await sql`
+            UPDATE thermite_plugins
+            SET version = ${loaded.version}, description = ${loaded.description}
+            WHERE name = ${rowName}
+          `;
+        }
       } catch (err) {
         log(`Failed to load plugin "${rowName}": ${errMsg(err)}`);
       }

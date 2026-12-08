@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { THERMITE_VERSION } from "@thermite/core";
 import { bootRunnerDaemon, type RunnerDaemonHandle } from "./runtime.ts";
+import { RUNNER_VERSION } from "./version.ts";
 
 type ParsedArgs = {
   configDir: string;
@@ -79,9 +79,9 @@ async function main(): Promise<void> {
     workRoot: args.workRoot,
     wallMode: args.wallMode,
     heartbeatIntervalMs: args.heartbeatIntervalMs,
-    onReady: ({ machineId, wallProofDigest, devicesCount }) => {
+    onReady: ({ machineId, runnerVersion, wallProofDigest, devicesCount }) => {
       process.stdout.write(
-        `thermite-runner v${THERMITE_VERSION} ready (machineId=${machineId}, wallProof=${wallProofDigest.slice(0, 16)}, devices=${devicesCount})\n`,
+        `thermite-runner v${runnerVersion || RUNNER_VERSION} ready (machineId=${machineId}, wallProof=${wallProofDigest.slice(0, 16)}, devices=${devicesCount})\n`,
       );
     },
   });

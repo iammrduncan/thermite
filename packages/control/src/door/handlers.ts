@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fromPublic } from "@nats-io/nkeys";
+import { THERMITE_VERSION } from "@thermite/core";
 import {
   type CampaignProgressOut,
   type CoreActionHandlers,
@@ -10,10 +11,13 @@ import {
   type DoorAuth,
   type DoorExecutor,
   type JobStepResultOut,
+  type PluginUpdateSource,
+  type RegistrySource,
   ResourcePoolEntrySchema,
   type RunArtifactSyncPreview,
   RunParallelismConfigSchema,
   resolveInstallUrls,
+  type SystemPluginUpdateEntry,
   type TemplateSource,
   type TemplateSummary,
 } from "@thermite/core/api";
@@ -51,10 +55,15 @@ import {
   type PrincipalKind,
 } from "@thermite/core/policy";
 import {
+  classifyRunnerVersion,
+  compareSemver,
   DEFAULT_SYSTEM_REGISTRIES,
   isSystemRegistryActive,
   isValidRegistryUrl,
+  isVersionNewer,
   mergeSystemRegistriesSettings,
+  type ReleasesRegistryV1,
+  resolveLatestControlVersion,
   resolveSystemRegistriesSettings,
   SYSTEM_REGISTRY_KEYS,
   type SystemRegistriesSettings,
@@ -91,12 +100,20 @@ import {
 } from "../kb/index.ts";
 import { normalizeBranchRef } from "../plugins/git-sync/pull.ts";
 import {
+  createPluginSlugMutex,
   derivePluginSlugFromSource,
   getLoadedPluginCssEntry,
+  isBundledPluginSlug,
+  isMinThermiteCompatible,
   PLUGIN_SLUG_STRICT_RE,
+  type PluginSlugMutex,
   readLocalPluginManifest,
+  removePluginOverlay,
+  resolveEffectivePluginDir,
+  resolvePluginOverlayRoot,
   resolvePluginsDir,
 } from "../plugins/loader.ts";
+import { applyLocalPluginUpdate, applyRemotePluginUpdate } from "../plugins/updater.ts";
 import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
 import { getProviderCatalogEntry, loadProviderCatalog } from "../providers/catalog.ts";
 import type { ResolveProviderHost } from "../providers/ssrf.ts";
@@ -121,6 +138,7 @@ import {
   machineMatchesResources,
   validateRunComputeAllocation,
 } from "../resources.ts";
+import type { SecretsStore } from "../secrets.ts";
 import {
   createTelemetryQueryStore,
   type TelemetryQueryStore,
@@ -199,7 +217,13 @@ type D3 = {
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
   registryClient?: SystemRegistryClient;
+  registryFetch?: typeof fetch;
+  resolveRegistryHost?: ResolveProviderHost;
   allowLoopbackRegistryForTests?: boolean;
+  secrets?: SecretsStore;
+  controlVersion?: S;
+  pluginMutex?: PluginSlugMutex;
+  corePluginSlugs?: readonly S[];
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
@@ -231,6 +255,19 @@ type PR = {
   cssEntry?: S;
   theme?: ThemeMeta;
   seededByDefault?: boolean;
+  core?: boolean;
+  bundled?: boolean;
+  bundledVersion?: S;
+  overlayVersion?: S;
+  latestVersion?: S;
+  updateAvailable?: boolean;
+  updateSource?: PluginUpdateSource;
+  updateSummary?: S;
+  changelogUrl?: S;
+  registrySource?: RegistrySource;
+  minThermite?: S;
+  compatible?: boolean;
+  restartRecommended?: boolean;
 };
 const toKbCol = ({
   collectionId,
@@ -888,6 +925,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       now: deps.now,
     });
   const resolvedPluginsDir = deps.pluginsDir === undefined ? resolvePluginsDir() : deps.pluginsDir;
+  const controlVersion = deps.controlVersion ?? THERMITE_VERSION;
+  const pluginMutex = deps.pluginMutex ?? createPluginSlugMutex();
+  const bundledPluginSlugs = new Set<S>([
+    "git-sync",
+    "nats",
+    "dashboards",
+    ...(deps.bundledPluginManifests ?? []).map((m) => m.name),
+  ]);
+  const bundledManifestsByName = new Map<S, PluginManifest>(
+    (deps.bundledPluginManifests ?? []).map((m) => [m.name, m]),
+  );
+  const corePluginSlugs = new Set<S>(deps.corePluginSlugs ?? []);
+  const restartRecommendedPlugins = new Set<S>();
+  const getPluginSecrets = (): SecretsStore => {
+    if (deps.secrets) return deps.secrets;
+    const mem = new Map<S, S>();
+    const store: SecretsStore = {
+      get: async (scope, key) => mem.get(`${scope}:${key}`) ?? null,
+      set: async (scope, key, val) => {
+        if (val === null) mem.delete(`${scope}:${key}`);
+        else mem.set(`${scope}:${key}`, val);
+      },
+      forPlugin: (pluginName) => ({
+        get: (key) => store.get(`plugin:${pluginName}`, key),
+        set: (key, val) => store.set(`plugin:${pluginName}`, key, val),
+      }),
+    };
+    return store;
+  };
   const modelCache =
     deps.providerModelCache ??
     createProviderModelCache(
@@ -905,7 +971,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     createSystemRegistryClient({
       getSettings: loadRegistriesSettings,
       now: deps.now,
+      ...(deps.registryFetch ? { fetch: deps.registryFetch } : {}),
+      ...(deps.resolveRegistryHost ? { resolveHost: deps.resolveRegistryHost } : {}),
       allowLoopback: deps.allowLoopbackRegistryForTests === true,
+      localVersion: controlVersion,
     });
   const isAllowedRegistrySettingUrl = (url: S): boolean => {
     if (isValidSafeHttpsUrl(url)) return true;
@@ -1083,7 +1152,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const status = l?.status ?? (r.status as M.MachineStatus);
     const wallPassed = l?.wallPassed ?? Boolean(r.wall_passed);
     const transport = deps.machineTransports?.get(machineId);
-    const base = { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
+    const base = {
+      machineId,
+      name,
+      status,
+      wallPlugin,
+      wallVersion,
+      wallPassed,
+      ...(l?.runnerVersion ? { runnerVersion: l.runnerVersion } : {}),
+      devices,
+    };
     return {
       ...base,
       ...(l !== undefined ? { degraded: l.degraded } : {}),
@@ -1899,6 +1977,265 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (val && typeof val === "object" && !Array.isArray(val) && val.plugin === pluginName) {
       await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify({ plugin: null })}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
     }
+  };
+  const pluginUiEntryOf = (name: S, version?: S): S | undefined => {
+    const live = pluginHost?.getPlugin(name);
+    const u = live?.extensions["com.usethermite"].uiEntry;
+    if (!u?.startsWith(`/v1/plugins/${name}/`)) return undefined;
+    const ver = version ?? live?.version;
+    return ver ? `${u}?v=${encodeURIComponent(ver)}` : u;
+  };
+  const collectPluginListState = async (
+    refresh: boolean,
+    nowMs: number,
+    preloadedRegSettings?: SystemRegistriesSettings,
+  ) => {
+    const regSettings = preloadedRegSettings ?? (await loadRegistriesSettings());
+    const pluginsActive = isSystemRegistryActive(regSettings, "plugins");
+    const [rows, seeded, fetched] = await Promise.all([
+      q<{ name: S; version: S; description: S; enabled: boolean }>`
+        SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name
+      `,
+      loadSeededPluginSlugs(),
+      registryClient.getPlugins({ settings: regSettings, forceRefresh: refresh }),
+    ]);
+
+    const registrySource: RegistrySource = regSettings.offlineMode
+      ? "offline"
+      : !regSettings.plugins.enabled
+        ? "bundled"
+        : fetched.source === "remote"
+          ? fetched.cached && !fetched.revalidated
+            ? "cache"
+            : "remote"
+          : "bundled";
+    const stale = pluginsActive && fetched.source !== "remote";
+    const warning = stale
+      ? (fetched.error ?? "Could not reach remote plugins registry; using bundled registry.")
+      : undefined;
+    const checkedAt = iso(fetched.fetchedAtMs ?? nowMs);
+    const regByName = new Map((fetched.data?.plugins ?? []).map((p) => [p.name, p]));
+    const cssOf = (name: S): S | undefined => getLoadedPluginCssEntry(pluginHost, name);
+
+    const enrichInstalled = async (base: {
+      name: S;
+      version: S;
+      description: S;
+      enabled: boolean;
+      uiEntry?: S;
+      cssEntry?: S;
+      seededByDefault?: boolean;
+    }): Promise<PR> => {
+      const regEntry = regByName.get(base.name);
+      const isBundled =
+        isBundledPluginSlug(base.name, bundledPluginSlugs) || regEntry?.bundled === true;
+      const isCore = corePluginSlugs.has(base.name);
+      const liveManifest = pluginHost?.getPlugin(base.name);
+      const effective = isBundled
+        ? null
+        : await resolveEffectivePluginDir(base.name, {
+            pluginsDir: resolvedPluginsDir,
+            dataDir: deps.dataDir,
+            bundledSlugs: bundledPluginSlugs,
+          });
+      const theme =
+        liveManifest?.extensions["com.usethermite"].theme ??
+        effective?.manifest.extensions["com.usethermite"].theme;
+      const bundledVersion = isBundled
+        ? (bundledManifestsByName.get(base.name)?.version ?? liveManifest?.version ?? base.version)
+        : effective?.bundledManifest?.version;
+      const overlayVersion = isBundled ? undefined : effective?.overlayManifest?.version;
+
+      const localVer = effective?.manifest.version;
+      const localHasNewer = Boolean(
+        !isBundled && !isCore && localVer && isVersionNewer(localVer, base.version),
+      );
+      const localSource: PluginUpdateSource = effective?.source === "overlay" ? "local" : "bundled";
+      const remoteEligible =
+        !isBundled && !isCore && (registrySource === "remote" || registrySource === "cache");
+      const remoteVer = remoteEligible ? regEntry?.version : undefined;
+      const remoteHasNewer = Boolean(remoteVer && isVersionNewer(remoteVer, base.version));
+
+      let latestVersion: S | undefined;
+      let updateAvailable = false;
+      let updateSource: PluginUpdateSource = "none";
+      if (isBundled || isCore) {
+        latestVersion = base.version;
+        updateAvailable = false;
+        updateSource = "none";
+      } else if (
+        localHasNewer &&
+        localVer &&
+        (!remoteHasNewer || !remoteVer || compareSemver(localVer, remoteVer) >= 0)
+      ) {
+        latestVersion = localVer;
+        updateAvailable = true;
+        updateSource = localSource;
+      } else if (remoteHasNewer && remoteVer) {
+        latestVersion = remoteVer;
+        updateAvailable = true;
+        updateSource = "remote";
+      } else {
+        latestVersion = remoteVer ?? localVer ?? regEntry?.version ?? base.version;
+        updateAvailable = false;
+        updateSource = "none";
+      }
+
+      const minThermite =
+        (updateAvailable && updateSource === "remote" ? regEntry?.minThermite : undefined) ??
+        (updateAvailable
+          ? effective?.manifest.extensions["com.usethermite"].minThermite
+          : undefined) ??
+        liveManifest?.extensions["com.usethermite"].minThermite ??
+        effective?.manifest.extensions["com.usethermite"].minThermite ??
+        regEntry?.minThermite;
+      const compatible = isMinThermiteCompatible(minThermite, controlVersion);
+
+      return {
+        name: base.name,
+        version: base.version,
+        description: base.description,
+        enabled: base.enabled,
+        ...(base.uiEntry ? { uiEntry: base.uiEntry } : {}),
+        ...(base.cssEntry ? { cssEntry: base.cssEntry } : {}),
+        ...(theme ? { theme } : {}),
+        ...(base.seededByDefault ? { seededByDefault: true } : {}),
+        core: isCore,
+        bundled: isBundled,
+        ...(bundledVersion ? { bundledVersion } : {}),
+        ...(overlayVersion ? { overlayVersion } : {}),
+        ...(latestVersion ? { latestVersion } : {}),
+        updateAvailable,
+        updateSource,
+        ...(regEntry?.updateSummary ? { updateSummary: regEntry.updateSummary } : {}),
+        ...(regEntry?.changelogUrl ? { changelogUrl: regEntry.changelogUrl } : {}),
+        registrySource,
+        ...(minThermite ? { minThermite } : {}),
+        compatible,
+        restartRecommended: restartRecommendedPlugins.has(base.name),
+      };
+    };
+
+    const byName = new Map<S, PR>();
+    for (const r of rows) {
+      const uiEntry = r.enabled ? pluginUiEntryOf(r.name, r.version) : undefined;
+      const cssEntry = r.enabled ? cssOf(r.name) : undefined;
+      byName.set(
+        r.name,
+        await enrichInstalled({
+          ...r,
+          ...(uiEntry ? { uiEntry } : {}),
+          ...(cssEntry ? { cssEntry } : {}),
+          ...(seeded.has(r.name) ? { seededByDefault: true } : {}),
+        }),
+      );
+    }
+    if (pluginHost) {
+      for (const ep of pluginHost.routes.values()) {
+        if (byName.has(ep.pluginName)) continue;
+        const m = pluginHost.getPlugin(ep.pluginName);
+        const uiEntry = m ? pluginUiEntryOf(m.name, m.version) : undefined;
+        const cssEntry = m ? cssOf(m.name) : undefined;
+        if (!m || (!uiEntry && !cssEntry)) continue;
+        byName.set(
+          m.name,
+          await enrichInstalled({
+            name: m.name,
+            version: m.version,
+            description: m.description,
+            enabled: true,
+            ...(uiEntry ? { uiEntry } : {}),
+            ...(cssEntry ? { cssEntry } : {}),
+            ...(seeded.has(m.name) ? { seededByDefault: true } : {}),
+          }),
+        );
+      }
+    }
+
+    const available: Array<{
+      name: S;
+      version: S;
+      description: S;
+      source: S;
+      installed: boolean;
+      theme?: ThemeMeta;
+      seededByDefault?: boolean;
+      bundled?: boolean;
+      core?: boolean;
+      category?: S;
+      minThermite?: S;
+      compatible?: boolean;
+    }> = [];
+    const candidateDiskSlugs = new Set<S>();
+    for (const dir of [resolvedPluginsDir, resolvePluginOverlayRoot(deps.dataDir)]) {
+      if (!dir) continue;
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !PLUGIN_SLUG_STRICT_RE.test(entry.name)) continue;
+        if (byName.has(entry.name) || isBundledPluginSlug(entry.name, bundledPluginSlugs)) continue;
+        candidateDiskSlugs.add(entry.name);
+      }
+    }
+    for (const slug of candidateDiskSlugs) {
+      const effective = await resolveEffectivePluginDir(slug, {
+        pluginsDir: resolvedPluginsDir,
+        dataDir: deps.dataDir,
+        bundledSlugs: bundledPluginSlugs,
+      });
+      if (!effective) continue;
+      const manifest = effective.manifest;
+      const ext = manifest.extensions["com.usethermite"];
+      const regEntry = regByName.get(manifest.name);
+      const category = ext.category ?? regEntry?.category;
+      const minThermite = ext.minThermite;
+      available.push({
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        source: manifest.name,
+        installed: false,
+        bundled: false,
+        core: false,
+        ...(category ? { category } : {}),
+        minThermite,
+        compatible: isMinThermiteCompatible(minThermite, controlVersion),
+        ...(ext.theme ? { theme: ext.theme } : {}),
+        ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
+      });
+    }
+    const seenAvail = new Set(available.map((a) => a.name));
+    for (const manifest of deps.bundledPluginManifests ?? []) {
+      if (byName.has(manifest.name) || seenAvail.has(manifest.name)) continue;
+      const ext = manifest.extensions["com.usethermite"];
+      const regEntry = regByName.get(manifest.name);
+      const category = ext.category ?? regEntry?.category;
+      const minThermite = ext.minThermite;
+      available.push({
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        source: manifest.name,
+        installed: false,
+        bundled: true,
+        core: corePluginSlugs.has(manifest.name),
+        ...(category ? { category } : {}),
+        minThermite,
+        compatible: isMinThermiteCompatible(minThermite, controlVersion),
+        ...(ext.theme ? { theme: ext.theme } : {}),
+        ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
+      });
+      seenAvail.add(manifest.name);
+    }
+    available.sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
+      available,
+      offlineMode: regSettings.offlineMode,
+      registrySource,
+      checkedAt,
+      ...(stale ? { stale: true } : {}),
+      ...(warning ? { warning } : {}),
+    };
   };
   const evalRunPolicy = (
     grant: PolicyGrant,
@@ -5028,8 +5365,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         await A.unconsumeJoinToken(q, machineId).catch(() => {});
         throw err;
       }
-      const { devices, wallPlugin, wallVersion } = i;
-      await disp({ type: "machine.enrolled", machineId, devices, wallPlugin, wallVersion });
+      const { devices, wallPlugin, wallVersion, runnerVersion } = i;
+      const cleanRunnerVersion = runnerVersion?.trim();
+      await disp({
+        type: "machine.enrolled",
+        machineId,
+        devices,
+        wallPlugin,
+        wallVersion,
+        ...(cleanRunnerVersion ? { runnerVersion: cleanRunnerVersion } : {}),
+      });
       return {
         machineId,
         natsUrl,
@@ -6008,168 +6353,390 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { grant: toG(grant), token };
     },
     "tokens.revoke": (i) => A.revokeGrant(q, i.grantId),
-    "plugins.list": async () => {
-      const [rows, seeded] = await Promise.all([
-        q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`,
-        loadSeededPluginSlugs(),
-      ]);
-      const uiOf = (name: S): S | undefined => {
-        const u = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].uiEntry;
-        return u?.startsWith(`/v1/plugins/${name}/`) ? u : undefined;
-      };
-      const cssOf = (name: S): S | undefined => getLoadedPluginCssEntry(pluginHost, name);
-      const themeOf = async (name: S): Promise<ThemeMeta | undefined> => {
-        const live = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].theme;
-        if (live) return live;
-        if (!resolvedPluginsDir) return undefined;
-        const disk = await readLocalPluginManifest(resolvedPluginsDir, name).catch(() => null);
-        return disk?.extensions["com.usethermite"].theme;
-      };
-      const byName = new Map<S, PR>();
-      for (const r of rows) {
-        const uiEntry = r.enabled ? uiOf(r.name) : undefined;
-        const cssEntry = r.enabled ? cssOf(r.name) : undefined;
-        const theme = await themeOf(r.name);
-        byName.set(r.name, {
-          ...r,
-          ...(uiEntry ? { uiEntry } : {}),
-          ...(cssEntry ? { cssEntry } : {}),
-          ...(theme ? { theme } : {}),
-          ...(seeded.has(r.name) ? { seededByDefault: true } : {}),
-        });
-      }
-      if (pluginHost) {
-        for (const ep of pluginHost.routes.values()) {
-          if (byName.has(ep.pluginName)) continue;
-          const m = pluginHost.getPlugin(ep.pluginName);
-          const uiEntry = m ? uiOf(m.name) : undefined;
-          const cssEntry = m ? cssOf(m.name) : undefined;
-          if (!m || (!uiEntry && !cssEntry)) continue;
-          const theme = m.extensions["com.usethermite"].theme;
-          byName.set(m.name, {
-            name: m.name,
-            version: m.version,
-            description: m.description,
-            enabled: true,
-            ...(uiEntry ? { uiEntry } : {}),
-            ...(cssEntry ? { cssEntry } : {}),
-            ...(theme ? { theme } : {}),
-            ...(seeded.has(m.name) ? { seededByDefault: true } : {}),
-          });
-        }
-      }
-      const available: Array<{
-        name: S;
-        version: S;
-        description: S;
-        source: S;
-        installed: boolean;
-        theme?: ThemeMeta;
-        seededByDefault?: boolean;
-      }> = [];
-      if (resolvedPluginsDir) {
-        const entries = await readdir(resolvedPluginsDir, { withFileTypes: true }).catch(() => []);
-        for (const entry of entries) {
-          if (!entry.isDirectory() || !PLUGIN_SLUG_STRICT_RE.test(entry.name)) continue;
-          if (byName.has(entry.name)) continue;
-          const manifest = await readLocalPluginManifest(resolvedPluginsDir, entry.name).catch(
-            () => null,
-          );
-          if (!manifest) continue;
-          const theme = manifest.extensions["com.usethermite"].theme;
-          available.push({
-            name: manifest.name,
-            version: manifest.version,
-            description: manifest.description,
-            source: manifest.name,
-            installed: false,
-            ...(theme ? { theme } : {}),
-            ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
-          });
-        }
-      }
-      const seenAvail = new Set(available.map((a) => a.name));
-      for (const manifest of deps.bundledPluginManifests ?? []) {
-        if (byName.has(manifest.name) || seenAvail.has(manifest.name)) continue;
-        const theme = manifest.extensions["com.usethermite"].theme;
-        available.push({
-          name: manifest.name,
-          version: manifest.version,
-          description: manifest.description,
-          source: manifest.name,
-          installed: false,
-          ...(theme ? { theme } : {}),
-          ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
-        });
-        seenAvail.add(manifest.name);
-      }
-      available.sort((a, b) => a.name.localeCompare(b.name));
-      return {
-        plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
-        available,
-      };
+    "plugins.list": async ({ refresh }, { nowMs }) => {
+      return collectPluginListState(Boolean(refresh), nowMs);
     },
     "plugins.install": async ({ source, settings }) => {
-      if (deps.onPluginInstall) {
-        const loaded = await deps.onPluginInstall({ source, settings });
-        if (!loaded) {
-          return fail(
-            "VALIDATION_ERROR",
-            `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
-          );
+      const trimmedSource = source.trim();
+      const lockSlug =
+        (trimmedSource.startsWith("bundled:")
+          ? trimmedSource.slice(8).trim()
+          : derivePluginSlugFromSource(trimmedSource)) ?? trimmedSource;
+      return pluginMutex.withLock(lockSlug, async () => {
+        if (deps.onPluginInstall) {
+          const loaded = await deps.onPluginInstall({ source, settings });
+          if (!loaded) {
+            return fail(
+              "VALIDATION_ERROR",
+              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+            );
+          }
+          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+          return { name: loaded.name, version: loaded.version, installed: true };
         }
-        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
-        return { name: loaded.name, version: loaded.version, installed: true };
-      }
-      if (deps.pluginsDir) {
-        const slug = derivePluginSlugFromSource(source);
-        const manifest = slug
-          ? await readLocalPluginManifest(deps.pluginsDir, slug).catch(() => null)
-          : null;
-        if (!manifest) {
-          return fail(
-            "VALIDATION_ERROR",
-            `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
-          );
+        if (deps.pluginsDir || deps.dataDir) {
+          const slug = derivePluginSlugFromSource(source);
+          const effective = slug
+            ? await resolveEffectivePluginDir(slug, {
+                pluginsDir: deps.pluginsDir,
+                dataDir: deps.dataDir,
+                bundledSlugs: bundledPluginSlugs,
+              })
+            : null;
+          if (!effective) {
+            return fail(
+              "VALIDATION_ERROR",
+              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+            );
+          }
+          const { manifest } = effective;
+          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+          return { name: manifest.name, version: manifest.version, installed: true };
         }
-        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
-        return { name: manifest.name, version: manifest.version, installed: true };
-      }
-      const tail = source.split("/").pop() ?? "";
-      const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
-      await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
-      return { name, version: "1.0.0", installed: true };
+        const tail = source.split("/").pop() ?? "";
+        const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        return { name, version: "1.0.0", installed: true };
+      });
     },
     "plugins.set_enabled": async ({ name, enabled }) => {
-      const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${name}`;
-      check(row, "NOT_FOUND", `Plugin "${name}" not found.`);
-      if (enabled) {
-        if (deps.onPluginSetEnabled) {
-          await deps.onPluginSetEnabled(name, true);
+      return pluginMutex.withLock(name, async () => {
+        const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${name}`;
+        check(row, "NOT_FOUND", `Plugin "${name}" not found.`);
+        if (enabled) {
+          if (deps.onPluginSetEnabled) {
+            await deps.onPluginSetEnabled(name, true);
+          }
+          await q`UPDATE thermite_plugins SET enabled=TRUE WHERE name=${name}`;
+          return { name, enabled: true };
         }
-        await q`UPDATE thermite_plugins SET enabled=TRUE WHERE name=${name}`;
-        return { name, enabled: true };
+        await q`UPDATE thermite_plugins SET enabled=FALSE WHERE name=${name}`;
+        if (deps.onPluginSetEnabled) {
+          await deps.onPluginSetEnabled(name, false);
+        } else if (pluginHost?.getPlugin(name)) {
+          await pluginHost.unload(name);
+        }
+        await resetActiveThemeIfMatches(name);
+        return { name, enabled: false };
+      });
+    },
+    "plugins.update": async (
+      { name, version: requestedVersion, source: requestedSource },
+      { actor, nowMs, viaWebPairing, auth },
+    ) => {
+      const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+      if (isWebPaired) {
+        fail("FORBIDDEN", "Plugin updates are blocked via web pairing.");
       }
-      await q`UPDATE thermite_plugins SET enabled=FALSE WHERE name=${name}`;
-      if (deps.onPluginSetEnabled) {
-        await deps.onPluginSetEnabled(name, false);
-      } else if (pluginHost?.getPlugin(name)) {
-        await pluginHost.unload(name);
+      if (!isOwnerSessionAuth(auth)) {
+        fail("FORBIDDEN", "Plugin updates require an interactive owner session.");
       }
-      await resetActiveThemeIfMatches(name);
-      return { name, enabled: false };
+      check(PLUGIN_SLUG_STRICT_RE.test(name), "VALIDATION_ERROR", `Invalid plugin slug "${name}".`);
+      if (isBundledPluginSlug(name, bundledPluginSlugs) || corePluginSlugs.has(name)) {
+        fail(
+          "CONFLICT",
+          `Bundled or core plugin "${name}" updates with Thermite Control and cannot be updated independently.`,
+        );
+      }
+
+      return pluginMutex.withLock(name, async () => {
+        const [rawRow] = await q<{
+          name: S;
+          version: S;
+          description: S;
+          source: S;
+          settings: unknown;
+          enabled: boolean;
+        }>`SELECT name,version,description,source,settings,enabled FROM thermite_plugins WHERE name=${name}`;
+        const row = must(rawRow, `Plugin "${name}" is not installed.`);
+
+        const previousVersion = str(row.version);
+        const wasEnabled = Boolean(row.enabled);
+        const rawSettings =
+          typeof row.settings === "string"
+            ? (JSON.parse(row.settings) as Record<S, unknown>)
+            : row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
+              ? (row.settings as Record<S, unknown>)
+              : {};
+
+        const regSettings = await loadRegistriesSettings();
+        const remoteAllowed = isSystemRegistryActive(regSettings, "plugins");
+        const mode = requestedSource ?? "auto";
+        const offlineMsg = regSettings.offlineMode
+          ? "Remote plugin updates are unavailable in offline mode."
+          : "Remote plugin updates are disabled in system registries settings.";
+
+        if (mode === "remote" && !remoteAllowed) {
+          fail("CONFLICT", offlineMsg);
+        }
+
+        const effective = await resolveEffectivePluginDir(name, {
+          pluginsDir: resolvedPluginsDir,
+          dataDir: deps.dataDir,
+          bundledSlugs: bundledPluginSlugs,
+        });
+
+        const finishUpdate = async (
+          updateSource: PluginUpdateSource,
+          outcome: Awaited<ReturnType<typeof applyLocalPluginUpdate>>,
+        ) => {
+          await q`
+            UPDATE thermite_plugins
+            SET version=${outcome.manifest.version}, description=${outcome.manifest.description}
+            WHERE name=${name}
+          `;
+          if (outcome.restartRecommended) {
+            restartRecommendedPlugins.add(name);
+          }
+          const auditScope = {
+            pluginName: name,
+            previousVersion,
+            version: outcome.manifest.version,
+            source: updateSource,
+            enabled: wasEnabled,
+            reloadedLive: outcome.reloadedLive,
+            restartRecommended: outcome.restartRecommended,
+            ...(outcome.sha256 ? { sha256: outcome.sha256 } : {}),
+          };
+          await q`
+            INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope)
+            VALUES (${iso(nowMs)},'plugin.updated','plugins:manage',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(auditScope)}::jsonb)
+          `;
+          const uiEntry = wasEnabled ? pluginUiEntryOf(name, outcome.manifest.version) : undefined;
+          const cssEntry = wasEnabled
+            ? (outcome.cssEntry ?? getLoadedPluginCssEntry(pluginHost, name))
+            : undefined;
+          return {
+            name,
+            previousVersion,
+            version: outcome.manifest.version,
+            updated: true,
+            source: updateSource,
+            reloadedLive: outcome.reloadedLive,
+            restartRecommended: outcome.restartRecommended,
+            ...(outcome.note ? { note: outcome.note } : {}),
+            ...(uiEntry ? { uiEntry } : {}),
+            ...(cssEntry ? { cssEntry } : {}),
+            ...(outcome.sha256 ? { sha256: outcome.sha256 } : {}),
+          };
+        };
+
+        const runLocalUpgrade = async (
+          targetEffective: NonNullable<typeof effective>,
+          chosenSource: "bundled" | "local",
+        ) => {
+          if (requestedVersion && targetEffective.manifest.version !== requestedVersion) {
+            fail(
+              "NOT_FOUND",
+              `Local plugin "${name}" version "${requestedVersion}" not found (found "${targetEffective.manifest.version}").`,
+            );
+          }
+          const cmp = compareSemver(targetEffective.manifest.version, previousVersion);
+          if (cmp === 0) {
+            return {
+              name,
+              previousVersion,
+              version: previousVersion,
+              updated: false,
+              source: "none" as const,
+              reloadedLive: false,
+              restartRecommended: restartRecommendedPlugins.has(name),
+              note: "Plugin is already up to date.",
+            };
+          }
+          if (cmp < 0) {
+            fail(
+              "CONFLICT",
+              `Refusing to downgrade plugin "${name}" from ${previousVersion} to ${targetEffective.manifest.version}.`,
+            );
+          }
+          const outcome = await applyLocalPluginUpdate({
+            slug: name,
+            effective: targetEffective,
+            prevEffective: effective,
+            controlVersion,
+            wasEnabled,
+            rawSettings,
+            sql: q,
+            secrets: getPluginSecrets(),
+            pluginHost,
+          });
+          return finishUpdate(chosenSource, outcome);
+        };
+
+        if (mode === "bundled") {
+          if (!resolvedPluginsDir) {
+            return fail("NOT_FOUND", `Bundled plugins directory is unavailable for "${name}".`);
+          }
+          const bundledManifest = await readLocalPluginManifest(resolvedPluginsDir, name).catch(
+            () => null,
+          );
+          if (!bundledManifest) {
+            return fail("NOT_FOUND", `Bundled plugin "${name}" not found on disk.`);
+          }
+          return runLocalUpgrade(
+            {
+              slug: name,
+              source: "bundled",
+              pluginsRoot: resolvedPluginsDir,
+              pluginDir: join(resolvedPluginsDir, name),
+              manifest: bundledManifest,
+              bundledDir: join(resolvedPluginsDir, name),
+              bundledManifest,
+            },
+            "bundled",
+          );
+        }
+
+        if (mode === "local") {
+          if (!effective) {
+            return fail("NOT_FOUND", `Local plugin "${name}" not found on disk.`);
+          }
+          return runLocalUpgrade(effective, effective.source === "overlay" ? "local" : "bundled");
+        }
+
+        if (!remoteAllowed) {
+          // Offline / plugins feed disabled: 0 outbound fetches; allow local disk upgrade if newer,
+          // otherwise reject remote update with 409 CONFLICT.
+          if (
+            effective &&
+            isVersionNewer(effective.manifest.version, previousVersion) &&
+            (!requestedVersion || effective.manifest.version === requestedVersion)
+          ) {
+            return runLocalUpgrade(effective, effective.source === "overlay" ? "local" : "bundled");
+          }
+          fail("CONFLICT", offlineMsg);
+        }
+
+        let fetched = await registryClient.getPlugins({
+          settings: regSettings,
+          forceRefresh: false,
+        });
+        if (
+          requestedVersion &&
+          fetched.cached &&
+          fetched.data?.plugins.find((p) => p.name === name)?.version !== requestedVersion
+        ) {
+          fetched = await registryClient.getPlugins({
+            settings: regSettings,
+            forceRefresh: true,
+          });
+        }
+        const regEntry = fetched.data?.plugins.find((p) => p.name === name);
+        if (regEntry?.bundled === true) {
+          fail(
+            "CONFLICT",
+            `Bundled or core plugin "${name}" updates with Thermite Control and cannot be updated independently.`,
+          );
+        }
+
+        const remoteAvailable =
+          fetched.source === "remote" && Boolean(regEntry?.tarballUrl && regEntry?.sha256);
+        const localNewer =
+          mode === "auto" &&
+          effective !== null &&
+          isVersionNewer(effective.manifest.version, previousVersion) &&
+          (!requestedVersion || effective.manifest.version === requestedVersion);
+        if (
+          localNewer &&
+          effective &&
+          (!remoteAvailable ||
+            !regEntry ||
+            compareSemver(effective.manifest.version, regEntry.version) >= 0)
+        ) {
+          return runLocalUpgrade(effective, effective.source === "overlay" ? "local" : "bundled");
+        }
+
+        if (fetched.source !== "remote") {
+          return fail(
+            "SERVICE_UNAVAILABLE",
+            fetched.error ?? "Could not reach remote plugins registry.",
+          );
+        }
+        if (!regEntry) {
+          return fail("NOT_FOUND", `Plugin "${name}" was not found in the remote registry.`);
+        }
+        if (requestedVersion && regEntry.version !== requestedVersion) {
+          return fail(
+            "NOT_FOUND",
+            `Plugin "${name}" version "${requestedVersion}" not found in remote registry (latest is "${regEntry.version}").`,
+          );
+        }
+        const cmp = compareSemver(regEntry.version, previousVersion);
+        if (cmp === 0) {
+          return {
+            name,
+            previousVersion,
+            version: previousVersion,
+            updated: false,
+            source: "none" as const,
+            reloadedLive: false,
+            restartRecommended: restartRecommendedPlugins.has(name),
+            note: "Plugin is already up to date.",
+          };
+        }
+        if (cmp < 0) {
+          return fail(
+            "CONFLICT",
+            `Refusing to downgrade plugin "${name}" from ${previousVersion} to ${regEntry.version}.`,
+          );
+        }
+        if (!isMinThermiteCompatible(regEntry.minThermite, controlVersion)) {
+          return fail(
+            "VALIDATION_ERROR",
+            `Plugin "${name}" ${regEntry.version} requires Thermite >= ${regEntry.minThermite} (Control is ${controlVersion}).`,
+          );
+        }
+        const { tarballUrl, sha256: expectedSha256 } = regEntry;
+        if (!tarballUrl || !expectedSha256) {
+          return fail(
+            "VALIDATION_ERROR",
+            `Registry entry for "${name}" ${regEntry.version} is missing required tarballUrl or sha256.`,
+          );
+        }
+        const dataDir = deps.dataDir?.trim();
+        if (!dataDir) {
+          return fail("CONFLICT", "Writable dataDir is required to stage remote plugin updates.");
+        }
+
+        const outcome = await applyRemotePluginUpdate({
+          slug: name,
+          expectedVersion: regEntry.version,
+          tarballUrl,
+          expectedSha256,
+          dataDir,
+          pluginsDir: resolvedPluginsDir,
+          bundledSlugs: bundledPluginSlugs,
+          controlVersion,
+          wasEnabled,
+          rawSettings,
+          sql: q,
+          secrets: getPluginSecrets(),
+          pluginHost,
+          fetch: deps.registryFetch,
+          resolveHost: deps.resolveRegistryHost,
+          allowLoopback: deps.allowLoopbackRegistryForTests === true,
+        });
+        return finishUpdate("remote", outcome);
+      });
     },
     "plugins.uninstall": async ({ pluginName }) => {
-      const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
-      check(row, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
-      if (deps.onPluginUninstall) {
-        await deps.onPluginUninstall(pluginName);
-      } else if (pluginHost?.getPlugin(pluginName)) {
-        await pluginHost.unload(pluginName);
-      }
-      await q`DELETE FROM thermite_plugins WHERE name=${pluginName}`;
-      await resetActiveThemeIfMatches(pluginName);
-      return { name: pluginName, uninstalled: true };
+      return pluginMutex.withLock(pluginName, async () => {
+        const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
+        check(row, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
+        if (deps.onPluginUninstall) {
+          await deps.onPluginUninstall(pluginName);
+        } else {
+          if (pluginHost?.getPlugin(pluginName)) {
+            await pluginHost.unload(pluginName);
+          }
+          await removePluginOverlay(deps.dataDir, pluginName);
+        }
+        restartRecommendedPlugins.delete(pluginName);
+        await q`DELETE FROM thermite_plugins WHERE name=${pluginName}`;
+        await resetActiveThemeIfMatches(pluginName);
+        return { name: pluginName, uninstalled: true };
+      });
     },
     "terminal.input": async ({ runId, laneId, data }, { actor, nowMs }) => {
       const run = reqRun(runId);
@@ -6333,6 +6900,137 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         offlineMode: isOffline,
         ...(stale ? { stale: true } : {}),
         ...(cachedAt ? { cachedAt } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    },
+    "system.updates": async ({ refresh }, { nowMs }) => {
+      const regSettings = await loadRegistriesSettings();
+      const offlineMode = regSettings.offlineMode;
+      const updatesActive = isSystemRegistryActive(regSettings, "updates");
+
+      let controlRegistrySource: RegistrySource = "offline";
+      let updatesStale = false;
+      let updatesWarning: S | undefined;
+      let updatesCheckedAtMs: number | undefined;
+      let releasesData: ReleasesRegistryV1 | null = null;
+
+      if (updatesActive) {
+        const fetchedUpdates = await registryClient.getUpdates({
+          settings: regSettings,
+          forceRefresh: Boolean(refresh),
+        });
+        updatesCheckedAtMs = fetchedUpdates.fetchedAtMs;
+        if (fetchedUpdates.source === "remote") {
+          controlRegistrySource =
+            fetchedUpdates.cached && !fetchedUpdates.revalidated ? "cache" : "remote";
+          releasesData = fetchedUpdates.data;
+        } else {
+          controlRegistrySource = "bundled";
+          releasesData = fetchedUpdates.data;
+          updatesStale = true;
+          updatesWarning = fetchedUpdates.error ?? "Could not reach remote releases registry.";
+        }
+      }
+
+      const resolvedControl = resolveLatestControlVersion(
+        controlVersion,
+        updatesActive ? releasesData : null,
+      );
+      const currentReleaseEntry =
+        releasesData?.releases.find((r) => r.version === controlVersion) ?? null;
+      const runnerMinVersion = currentReleaseEntry?.minRunnerVersion;
+      const displayMinRunnerVersion = resolvedControl.updateAvailable
+        ? (resolvedControl.release?.minRunnerVersion ?? runnerMinVersion)
+        : runnerMinVersion;
+
+      const control = {
+        current: resolvedControl.current,
+        latest: resolvedControl.latest,
+        updateAvailable: resolvedControl.updateAvailable,
+        channel: resolvedControl.channel,
+        registrySource: controlRegistrySource,
+        ...(resolvedControl.release?.publishedAt
+          ? { publishedAt: resolvedControl.release.publishedAt }
+          : {}),
+        ...(resolvedControl.release?.notesUrl
+          ? { notesUrl: resolvedControl.release.notesUrl }
+          : {}),
+        ...(displayMinRunnerVersion ? { minRunnerVersion: displayMinRunnerVersion } : {}),
+        upgradeCommand:
+          resolvedControl.updateAvailable && resolvedControl.release?.tag
+            ? `thermite update ${resolvedControl.release.tag}`
+            : "thermite update",
+        dockerUpgradeCommand: resolvedControl.release?.image
+          ? `docker pull ${resolvedControl.release.image} && docker compose up -d`
+          : "docker compose pull && docker compose up -d",
+      };
+
+      const machineRows = await q<{ machine_id: S; name: S; status: S }>`
+        SELECT machine_id, name, status FROM thermite_machines WHERE status <> 'retired' ORDER BY enrolled_at ASC
+      `;
+      const runners: Array<{
+        machineId: S;
+        name: S;
+        runnerVersion: S | null;
+        status: ReturnType<typeof classifyRunnerVersion>;
+        machineStatus: M.MachineStatus;
+      }> = [];
+      for (const r of machineRows) {
+        const machineId = str(r.machine_id);
+        const live = st().machines[machineId];
+        const machineStatus = live?.status ?? (r.status as M.MachineStatus);
+        if (machineStatus === "retired") continue;
+        const runnerVersion = live?.runnerVersion ?? null;
+        const status = classifyRunnerVersion(runnerVersion, controlVersion, runnerMinVersion);
+        runners.push({
+          machineId,
+          name: str(r.name),
+          runnerVersion,
+          status,
+          machineStatus,
+        });
+      }
+
+      const plugState = await collectPluginListState(Boolean(refresh), nowMs, regSettings);
+      const pluginsMap: Record<S, SystemPluginUpdateEntry> = {};
+      for (const p of plugState.plugins) {
+        pluginsMap[p.name] = {
+          name: p.name,
+          version: p.version,
+          ...(p.bundledVersion !== undefined ? { bundledVersion: p.bundledVersion } : {}),
+          ...(p.overlayVersion !== undefined ? { overlayVersion: p.overlayVersion } : {}),
+          ...(p.latestVersion !== undefined ? { latestVersion: p.latestVersion } : {}),
+          updateAvailable: Boolean(p.updateAvailable),
+          ...(p.updateSource !== undefined ? { updateSource: p.updateSource } : {}),
+          ...(p.updateSummary !== undefined ? { updateSummary: p.updateSummary } : {}),
+          ...(p.changelogUrl !== undefined ? { changelogUrl: p.changelogUrl } : {}),
+          ...(p.registrySource !== undefined ? { registrySource: p.registrySource } : {}),
+          ...(p.minThermite !== undefined ? { minThermite: p.minThermite } : {}),
+          ...(p.compatible !== undefined ? { compatible: p.compatible } : {}),
+          ...(p.core !== undefined ? { core: p.core } : {}),
+          ...(p.bundled !== undefined ? { bundled: p.bundled } : {}),
+          ...(p.restartRecommended !== undefined
+            ? { restartRecommended: p.restartRecommended }
+            : {}),
+        };
+      }
+
+      const stale = updatesStale || Boolean(plugState.stale);
+      const warnings = [updatesWarning, plugState.warning].filter((w): w is S => Boolean(w));
+      const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
+      const checkedAt = iso(updatesCheckedAtMs ?? nowMs);
+
+      return {
+        offlineMode,
+        control,
+        runners,
+        plugins: pluginsMap,
+        upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+        controlUpgradeCommand: "thermite update",
+        offlineUpgradeHint:
+          "Set THERMITE_SOURCE_DIR=/path/to/thermite and re-run join.sh --upgrade for air-gapped runner upgrades.",
+        checkedAt,
+        ...(stale ? { stale: true } : {}),
         ...(warning ? { warning } : {}),
       };
     },

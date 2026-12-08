@@ -63,6 +63,7 @@ import {
 } from "./git/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
+import type { PluginSlugMutex } from "./plugins/loader.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
@@ -120,6 +121,8 @@ type O5 = {
   kb?: KnowledgeStore;
   pluginsDir?: S | null;
   bundledPluginManifests?: readonly PluginManifest[];
+  pluginMutex?: PluginSlugMutex;
+  controlVersion?: S;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
@@ -717,16 +720,41 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       at: _a,
       transport,
       bootId: rawBootId,
+      runnerVersion: rawRunnerVersion,
       ...m
     }: B.MachineHeartbeatMessage) => {
       const t = typeof transport === "string" ? transport.trim() : "";
       if (t && t.length <= 64) mt.set(m.machineId, t);
       else mt.delete(m.machineId);
       const bootId = typeof rawBootId === "string" ? rawBootId.trim().slice(0, 128) : "";
+      const cleanRv = typeof rawRunnerVersion === "string" ? rawRunnerVersion.trim() : "";
+      const runnerVersion = cleanRv && cleanRv.length <= 64 ? cleanRv : undefined;
+      // Dispatch persisted machine.version_updated BEFORE ephemeral machine.heartbeat so
+      // reduce() observes the version change and persists it to thermite_events for replay.
+      const currentMachine = record.getState().machines[m.machineId];
+      if (
+        runnerVersion &&
+        currentMachine &&
+        currentMachine.status !== "retired" &&
+        runnerVersion !== currentMachine.runnerVersion
+      ) {
+        const verEv = {
+          type: "machine.version_updated" as const,
+          machineId: m.machineId,
+          runnerVersion,
+        };
+        await record.dispatch(verEv);
+        if (pluginHost) {
+          await Promise.resolve()
+            .then(() => pluginHost.emitEvent(verEv))
+            .catch(() => {});
+        }
+      }
       const ev = {
         type: "machine.heartbeat" as const,
         ...m,
         ...(bootId ? { bootId } : {}),
+        ...(runnerVersion ? { runnerVersion } : {}),
       };
       await record.dispatch(ev);
       if (pluginHost) {
@@ -961,6 +989,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       allowLoopback: opts.allowLoopbackRegistryForTests === true,
       ...(opts.registryRepoRoot ? { repoRoot: opts.registryRepoRoot } : {}),
       ...(opts.bundledRegistryPaths ? { bundledPaths: opts.bundledRegistryPaths } : {}),
+      ...(opts.controlVersion ? { localVersion: opts.controlVersion } : {}),
     });
   const d1 = { record, sql, bus: doorBus, kb, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({
@@ -978,7 +1007,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     allowLoopbackGit: opts.allowLoopbackGit,
     resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
     registryClient,
+    registryFetch: opts.registryFetch,
+    resolveRegistryHost: opts.resolveRegistryHost,
     allowLoopbackRegistryForTests: opts.allowLoopbackRegistryForTests === true,
+    secrets,
+    controlVersion: opts.controlVersion,
+    pluginMutex: opts.pluginMutex,
     telemetryStore,
     getObservabilitySettings,
     onObservabilitySettingsUpdated,

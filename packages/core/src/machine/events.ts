@@ -21,6 +21,7 @@ export const DOMAIN_EVENT_TYPES = [
   "machine.heartbeat",
   "machine.wall_checked",
   "machine.status_changed",
+  "machine.version_updated",
   "job.dispatched",
   "job.finished",
   "attempt.submitted",
@@ -247,6 +248,7 @@ export type DomainEvent =
         devices: Devs;
         wallPlugin: string;
         wallVersion: string;
+        runnerVersion?: string;
         deviceProbes?: readonly T.MachineDeviceProbe[];
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
         artifacts?: readonly T.MachineArtifactInfo[];
@@ -258,6 +260,7 @@ export type DomainEvent =
         devices: Tels;
         activeJobs: readonly string[];
         bootId?: string;
+        runnerVersion?: string;
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
         artifacts?: readonly T.MachineArtifactInfo[];
       }
@@ -268,6 +271,7 @@ export type DomainEvent =
         passed: boolean;
         proofDigest: string;
         detail?: string;
+        runnerVersion?: string;
         devices?: Devs;
         deviceProbes?: readonly T.MachineDeviceProbe[];
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
@@ -275,6 +279,7 @@ export type DomainEvent =
       }
     >
   | MEv<"machine.status_changed", { status: T.MachineStatus }>
+  | MEv<"machine.version_updated", { runnerVersion: string }>
   | R<
       { type: "job.dispatched"; machineId: string } & Omit<
         T.JobSpec,

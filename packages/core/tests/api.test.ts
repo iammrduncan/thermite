@@ -73,6 +73,7 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     wallPlugin: "wall-tools",
     wallVersion: "1.0.0",
     wallPassed: true,
+    runnerVersion: "1.0.0-alpha.0",
     devices: [{ id: "cpu-0", kind: "cpu", name: "Host CPU", capabilities: ["avx2"] }],
   };
   const sampleCollection = {
@@ -746,10 +747,28 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     }),
     "tokens.revoke": (i) => ({ grantId: i.grantId, revoked: true }),
     "plugins.list": () => ({
-      plugins: [{ name: "git-sync", version: "1.0.0", description: "Git sync", enabled: true }],
+      plugins: [
+        {
+          name: "git-sync",
+          version: "1.0.0",
+          description: "Git sync",
+          enabled: true,
+          bundled: true,
+          updateAvailable: false,
+        },
+      ],
     }),
     "plugins.install": () => ({ name: "live-publish", version: "1.0.0", installed: true }),
     "plugins.set_enabled": (i) => ({ name: i.name, enabled: i.enabled }),
+    "plugins.update": (i) => ({
+      name: i.name,
+      previousVersion: "1.0.0",
+      version: i.version ?? "1.1.0",
+      updated: true,
+      source: "remote",
+      reloadedLive: true,
+      restartRecommended: false,
+    }),
     "plugins.uninstall": (i) => ({ name: i.pluginName, uninstalled: true }),
     "terminal.input": (i) => ({ runId: i.runId, accepted: true }),
     "samples.matmul_cpu": () => ({
@@ -787,6 +806,34 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       yaml: `name: ${i.templateId}\nmode: hill_climb\n`,
       source: "bundled",
       offlineMode: false,
+    }),
+    "system.updates": () => ({
+      offlineMode: false,
+      control: {
+        current: "1.0.0-alpha.0",
+        latest: "1.0.0-alpha.1",
+        updateAvailable: true,
+        channel: "prerelease",
+        registrySource: "remote",
+      },
+      runners: [
+        {
+          machineId: "m-1",
+          name: "workstation-1",
+          runnerVersion: "1.0.0-alpha.0",
+          status: "current",
+        },
+      ],
+      plugins: {
+        "p2p-webrtc": {
+          version: "1.0.0",
+          latestVersion: "1.1.0",
+          updateAvailable: true,
+          updateSource: "remote",
+        },
+      },
+      upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+      checkedAt: "2026-12-08T00:00:00Z",
     }),
   };
 }
@@ -849,6 +896,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     name: "gpu-box",
     wallPlugin: "wall-container",
     wallVersion: "1.0.0",
+    runnerVersion: "1.0.0-alpha.0",
     devices: [{ id: "gpu-0", kind: "cuda", name: "GPU 0", capabilities: ["fp16"] }],
   },
   "machines.reverify": { machineId: "m-1" },
@@ -893,19 +941,21 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     profile: "autonomous_delegate",
   },
   "tokens.revoke": { grantId: "g-1" },
-  "plugins.list": {},
+  "plugins.list": { refresh: false },
   "plugins.install": { source: "@thermite/plugin-live-publish" },
   "plugins.set_enabled": { name: "git-sync", enabled: false },
+  "plugins.update": { name: "p2p-webrtc" },
   "plugins.uninstall": { pluginName: "live-publish" },
   "terminal.input": { runId: "run-1", laneId: "lane-1", data: "status\n" },
   "samples.matmul_cpu": {},
   "templates.list": { category: "cpu-systems", mode: "hill_climb", q: "matmul", refresh: false },
   "templates.get": { templateId: "matmul-cpu", refresh: false },
+  "system.updates": { refresh: false },
 };
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 78);
+    assert.equal(CORE_ACTIONS.length, 80);
 
     const names = new Set<string>();
     const routes = new Set<string>();
@@ -1013,12 +1063,50 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
       name: "box-1",
       wallPlugin: "wall-container",
       wallVersion: "1.0.0",
+      runnerVersion: "1.0.0-alpha.0",
       devices: [],
     });
     assert.equal(enrolled.machineId, "m-9");
     assert.equal(enrolled.status, "online");
     assert.equal(enrolled.wsFallbackUrl, "wss://control.example/nats");
     assert.match(enrolled.busCaPem ?? "", /BEGIN CERTIFICATE/);
+
+    const enrollDef = getCoreAction("machines.enroll");
+    assert.equal(
+      enrollDef.input.safeParse({
+        token: "thm_join_1",
+        publicKey: "UDUMMY",
+        name: "box-1",
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+        devices: [],
+      }).success,
+      true,
+    );
+    assert.equal(
+      enrollDef.input.safeParse({
+        token: "thm_join_1",
+        publicKey: "UDUMMY",
+        name: "box-1",
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+        runnerVersion: "",
+        devices: [],
+      }).success,
+      false,
+    );
+    assert.equal(
+      enrollDef.input.safeParse({
+        token: "thm_join_1",
+        publicKey: "UDUMMY",
+        name: "box-1",
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+        runnerVersion: "1".repeat(65),
+        devices: [],
+      }).success,
+      false,
+    );
   });
 });
 
@@ -1044,6 +1132,7 @@ describe("compileMcpTools policy filtering", () => {
     assert.equal(delegateNames.has("runs_close"), true);
     assert.equal(delegateNames.has("terminal_input"), true);
     assert.equal(delegateNames.has("plugins_list"), true);
+    assert.equal(delegateNames.has("system_updates"), true);
     assert.equal(delegateNames.has("providers_list"), true);
     assert.equal(delegateNames.has("providers_models"), true);
     assert.equal(delegateNames.has("providers_update"), true);
@@ -1053,6 +1142,7 @@ describe("compileMcpTools policy filtering", () => {
       "tokens_create",
       "tokens_revoke",
       "plugins_install",
+      "plugins_update",
       "plugins_uninstall",
     ]) {
       assert.equal(delegateNames.has(excluded), false, `delegate must not see ${excluded}`);
@@ -1063,6 +1153,8 @@ describe("compileMcpTools policy filtering", () => {
     assert.equal(viewerNames.has("runs_list"), true);
     assert.equal(viewerNames.has("kb_search"), true);
     assert.equal(viewerNames.has("machines_list"), true);
+    assert.equal(viewerNames.has("system_updates"), true);
+    assert.equal(viewerNames.has("plugins_update"), false);
     assert.equal(viewerNames.has("providers_list"), true);
     assert.equal(viewerNames.has("providers_models"), true);
     assert.equal(viewerNames.has("providers_update"), false);

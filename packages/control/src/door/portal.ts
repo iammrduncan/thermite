@@ -596,6 +596,8 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "tokens.create": { label: "portal-viewer", principalKind: "operator_token", profile: "viewer" },
   "plugins.install": { source: "demo/git-sync" },
   "plugins.set_enabled": { name: "p2p-webrtc", enabled: false },
+  "plugins.update": { name: "p2p-webrtc" },
+  "system.updates": {},
   "terminal.input": { runId: "run_demo", laneId: "lane-1", data: "status\n" },
   "templates.get": { templateId: "matmul-cpu" },
 };

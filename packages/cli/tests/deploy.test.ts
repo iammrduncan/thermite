@@ -3193,11 +3193,25 @@ test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI 
   }
 });
 
-test("deploy/thermite includes templates in container fallback CLI passthrough groups", async () => {
+test("deploy/thermite includes templates and system in container fallback CLI passthrough groups", async () => {
   const script = await readFile(repoFile("deploy/thermite"), "utf8");
   assert.match(
     script,
     /is_container_fallback_command\(\)\s*\{[\s\S]*\|templates\|[\s\S]*return 0/,
     "deploy/thermite must list templates in is_container_fallback_command",
   );
+  assert.match(
+    script,
+    /is_container_fallback_command\(\)\s*\{[\s\S]*\|system\|[\s\S]*return 0/,
+    "deploy/thermite must list system in is_container_fallback_command",
+  );
+
+  // Also verify shell evaluation of is_container_fallback_command for both groups.
+  const fnMatch = script.match(/is_container_fallback_command\(\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(fnMatch?.[0], "is_container_fallback_command definition must exist");
+  const checkSystem = await runCmd("bash", [
+    "-c",
+    `${fnMatch[0]}\nis_container_fallback_command system && is_container_fallback_command templates && ! is_container_fallback_command nonexistent_cmd`,
+  ]);
+  assert.equal(checkSystem.status, 0, checkSystem.stderr);
 });

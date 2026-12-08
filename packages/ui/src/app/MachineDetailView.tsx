@@ -240,6 +240,41 @@ export function MachineDevicesLedger({
   );
 }
 
+export function MachineRunnerUpdateCallout({
+  runnerVersion,
+  status,
+  controlVersion,
+  upgradeCommand,
+}: {
+  runnerVersion: string | null;
+  status: Api.RunnerVersionStatus;
+  controlVersion: string;
+  upgradeCommand: string;
+}) {
+  if (status !== "outdated" && status !== "incompatible") return null;
+  return (
+    <M.Callout
+      tone={status === "incompatible" ? "wrong" : "needs"}
+      data-testid="machine-detail-runner-update"
+      className="py-2.5"
+    >
+      <div className="flex flex-col gap-2 text-xs text-foreground">
+        <span>
+          <strong>
+            {runnerVersion ? `Runner v${runnerVersion}` : "Runner"}{" "}
+            {status === "incompatible" ? "is incompatible with" : "is behind"} Control v
+            {controlVersion}
+          </strong>{" "}
+          <span className="text-soft">— upgrade this runner without re-enrolling:</span>
+        </span>
+        <div className="rounded-sm border bg-background px-2.5 py-1.5">
+          <M.CopyId id={upgradeCommand} label="runner upgrade command" />
+        </div>
+      </div>
+    </M.Callout>
+  );
+}
+
 export function MachineDetailView({
   machineId,
   client,
@@ -274,22 +309,35 @@ export function MachineDetailView({
   );
 
   const view = useAsync(async () => {
-    const [listRes, detailRes, runsRes] = await Promise.all([
+    const [listRes, detailRes, runsRes, updatesRes] = await Promise.all([
       client.call("machines.list", {}).catch(() => ({ machines: [] as Api.MachineSummary[] })),
       client.call("machines.get", { machineId }).catch(() => null),
       client.call("runs.list", {}).catch(() => ({ runs: [] as Api.RunSummary[] })),
+      Api.getSystemUpdates(client).catch(() => null),
     ]);
     const fromList = listRes.machines.find((m) => m.machineId === machineId) ?? null;
     const machine = (detailRes as Api.MachineSummary | null) ?? fromList;
+    const runnerMatch = updatesRes?.runners.find((r) => r.machineId === machineId) ?? null;
     return {
       machine,
       machines: listRes.machines,
       runs: runsRes.runs,
+      runnerUpdate:
+        runnerMatch && updatesRes
+          ? {
+              ...runnerMatch,
+              controlVersion: updatesRes.control.current,
+              upgradeCommand: updatesRes.upgradeCommand,
+            }
+          : null,
     };
   }, machineId);
 
   const machine = view.data?.machine ?? null;
   const machines = view.data?.machines ?? [];
+  const runnerUpdate = view.data?.runnerUpdate ?? null;
+  const runnerVersion = runnerUpdate?.runnerVersion ?? machine?.runnerVersion ?? null;
+  const runnerStatus = runnerUpdate?.status ?? null;
   const openRuns = useMemo(() => (view.data?.runs ?? []).filter(Api.isOpenRun), [view.data?.runs]);
   const machineAllocations = useMemo(
     () => (machine ? getMachineRunAllocations(machine.machineId, openRuns) : []),
@@ -532,6 +580,36 @@ export function MachineDetailView({
       label: "Machine ID",
       value: <M.CopyId id={machine.machineId} label="machine ID" />,
     },
+    ...(runnerVersion || runnerStatus === "outdated" || runnerStatus === "incompatible"
+      ? [
+          {
+            label: "Runner version",
+            value: (
+              <span
+                data-testid="machine-detail-runner-version"
+                className="inline-flex flex-wrap items-center gap-2 font-mono text-xs text-foreground"
+              >
+                <span>{runnerVersion ? `v${runnerVersion}` : "Unknown"}</span>
+                {runnerStatus === "outdated" || runnerStatus === "incompatible" ? (
+                  <M.Status
+                    tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
+                    className="font-sans text-xs"
+                  >
+                    {runnerStatus === "incompatible" ? "Incompatible" : "Outdated"}
+                    {runnerUpdate?.controlVersion
+                      ? ` (Control v${runnerUpdate.controlVersion})`
+                      : ""}
+                  </M.Status>
+                ) : runnerStatus === "current" ? (
+                  <M.Status tone="good" className="font-sans text-xs">
+                    Current
+                  </M.Status>
+                ) : null}
+              </span>
+            ),
+          },
+        ]
+      : []),
     {
       label: "Wall plugin",
       value: (
@@ -621,6 +699,12 @@ export function MachineDetailView({
               <>
                 <span aria-hidden="true">·</span>
                 <span>heartbeat {heartbeatAge}</span>
+              </>
+            )}
+            {runnerVersion && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>runner v{runnerVersion}</span>
               </>
             )}
           </span>
@@ -734,6 +818,14 @@ export function MachineDetailView({
             <M.Callout tone="good" className="px-3.5 py-2">
               <span className="text-xs font-medium text-good">{notice}</span>
             </M.Callout>
+          )}
+          {runnerUpdate && (
+            <MachineRunnerUpdateCallout
+              runnerVersion={runnerVersion}
+              status={runnerUpdate.status}
+              controlVersion={runnerUpdate.controlVersion}
+              upgradeCommand={runnerUpdate.upgradeCommand}
+            />
           )}
 
           {/* Section 1: Hardware & Devices */}

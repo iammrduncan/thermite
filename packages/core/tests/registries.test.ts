@@ -5,8 +5,12 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   actionToJsonSchema,
+  CONTROL_UPDATE_CHANNELS,
   CORE_ACTIONS,
+  ControlUpdateChannelSchema,
+  classifyRunnerVersion,
   cliCommandPath,
+  compareSemver,
   compileMcpTools,
   countActiveSystemRegistries,
   createDoorExecutor,
@@ -15,25 +19,38 @@ import {
   DEFAULT_REGISTRY_CACHE_TTL_MS,
   DEFAULT_SYSTEM_REGISTRIES,
   getCoreAction,
+  isPrereleaseVersion,
   isSystemRegistryActive,
   isThermiteError,
   isValidRegistryUrl,
+  isVersionNewer,
   mcpToolName,
   mergeSystemRegistriesSettings,
   PLUGIN_CATEGORIES,
   PluginManifestSchema,
   PluginRegistryEntryV1Schema,
   PluginsRegistryV1Schema,
+  PluginUpdateOutputSchema,
+  PluginUpdateSourceSchema,
   parsePluginManifest,
+  parseSemver,
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
+  RegistrySourceSchema,
   ReleaseRegistryEntryV1Schema,
   ReleasesRegistryV1Schema,
+  RUNNER_VERSION_STATUSES,
+  RunnerVersionStatusSchema,
+  resolveLatestControlVersion,
   resolveSystemRegistriesSettings,
   SHA256_HEX_RE,
   SYSTEM_REGISTRY_KEYS,
+  SystemControlUpdateSchema,
+  SystemPluginUpdateEntrySchema,
   SystemRegistriesSettingsPatchSchema,
   SystemRegistriesSettingsSchema,
+  SystemRunnerUpdateSchema,
+  SystemUpdatesOutputSchema,
   TEMPLATE_ID_RE,
   TemplateDetailSchema,
   TemplateRegistryEntryV1Schema,
@@ -535,8 +552,8 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
 });
 
 describe("settings.update patch.registries validation & CORE_ACTIONS count", () => {
-  it("keeps CORE_ACTIONS.length === 78 and validates patch.registries on settings.update", () => {
-    assert.equal(CORE_ACTIONS.length, 78);
+  it("keeps CORE_ACTIONS.length === 80 and validates patch.registries on settings.update", () => {
+    assert.equal(CORE_ACTIONS.length, 80);
 
     const updateAction = getCoreAction("settings.update");
     assert.equal(updateAction.http.method, "PATCH");
@@ -721,6 +738,491 @@ describe("settings.update patch.registries validation & CORE_ACTIONS count", () 
     assert.deepEqual(
       compileMcpTools(CORE_ACTIONS, runScopedViewer, nowMs, { callerKind: "run_worker" }),
       [],
+    );
+  });
+});
+
+describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", () => {
+  it("exports semver and drift helpers from both @thermite/core and @thermite/core/registries", () => {
+    assert.equal(registriesSubpath.parseSemver, parseSemver);
+    assert.equal(registriesSubpath.compareSemver, compareSemver);
+    assert.equal(registriesSubpath.isPrereleaseVersion, isPrereleaseVersion);
+    assert.equal(registriesSubpath.isVersionNewer, isVersionNewer);
+    assert.equal(registriesSubpath.classifyRunnerVersion, classifyRunnerVersion);
+    assert.equal(registriesSubpath.resolveLatestControlVersion, resolveLatestControlVersion);
+    assert.deepEqual(RUNNER_VERSION_STATUSES, ["current", "outdated", "incompatible", "unknown"]);
+    assert.deepEqual(CONTROL_UPDATE_CHANNELS, ["stable", "prerelease"]);
+  });
+
+  it("parses and compares SemVer 2.0.0 including prerelease, build metadata, and invalid inputs", () => {
+    assert.deepEqual(parseSemver("1.2.3"), {
+      major: 1,
+      minor: 2,
+      patch: 3,
+      prerelease: [],
+      build: [],
+      raw: "1.2.3",
+    });
+    assert.deepEqual(parseSemver("1.0.0-alpha.1+build.42"), {
+      major: 1,
+      minor: 0,
+      patch: 0,
+      prerelease: ["alpha", "1"],
+      build: ["build", "42"],
+      raw: "1.0.0-alpha.1+build.42",
+    });
+    for (const bad of ["", "v1.0.0", "1.0", "1.0.0.999", "01.0.0", "not-semver", null, undefined]) {
+      assert.equal(parseSemver(bad), null, `Expected null for ${String(bad)}`);
+    }
+
+    assert.equal(isPrereleaseVersion("1.0.0-alpha.0"), true);
+    assert.equal(isPrereleaseVersion("1.0.0-rc.1+sha.abc"), true);
+    assert.equal(isPrereleaseVersion("1.0.0"), false);
+    assert.equal(isPrereleaseVersion("1.0.0+build.1"), false);
+    assert.equal(isPrereleaseVersion("bad"), false);
+    assert.equal(isPrereleaseVersion(undefined), false);
+
+    // Full SemVer 2.0.0 precedence ordering
+    const ordered = [
+      "0.9.9",
+      "1.0.0-alpha",
+      "1.0.0-alpha.0",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.2",
+      "1.0.0-alpha.10",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+      "1.0.1",
+      "1.1.0",
+      "2.0.0-alpha.0",
+      "2.0.0",
+    ];
+    for (let i = 0; i < ordered.length; i += 1) {
+      const a = ordered[i];
+      assert.ok(a);
+      assert.equal(compareSemver(a, a), 0);
+      assert.equal(isVersionNewer(a, a), false);
+      for (let j = i + 1; j < ordered.length; j += 1) {
+        const b = ordered[j];
+        assert.ok(b);
+        assert.equal(compareSemver(a, b), -1, `Expected ${a} < ${b}`);
+        assert.equal(compareSemver(b, a), 1, `Expected ${b} > ${a}`);
+        assert.equal(isVersionNewer(b, a), true, `Expected ${b} newer than ${a}`);
+        assert.equal(isVersionNewer(a, b), false, `Expected ${a} not newer than ${b}`);
+      }
+    }
+
+    // Build metadata is ignored in precedence
+    assert.equal(compareSemver("1.0.0+build.1", "1.0.0+build.2"), 0);
+    assert.equal(isVersionNewer("1.0.0+build.2", "1.0.0+build.1"), false);
+
+    // Non-throwing on malformed / missing versions
+    assert.equal(isVersionNewer("bad", "1.0.0"), false);
+    assert.equal(isVersionNewer("1.0.0", "bad"), false);
+    assert.equal(isVersionNewer(null, "1.0.0"), false);
+    assert.equal(isVersionNewer("1.0.0", undefined), false);
+  });
+
+  it("classifies runner versions accurately across current, outdated, incompatible, and unknown", () => {
+    // Unknown when either version is absent or malformed
+    assert.equal(classifyRunnerVersion(undefined, "1.0.0"), "unknown");
+    assert.equal(classifyRunnerVersion(null, "1.0.0"), "unknown");
+    assert.equal(classifyRunnerVersion("", "1.0.0"), "unknown");
+    assert.equal(classifyRunnerVersion("not-semver", "1.0.0"), "unknown");
+    assert.equal(classifyRunnerVersion("1.0.0", "not-semver"), "unknown");
+
+    // Same-major comparisons (no minRunnerVersion)
+    assert.equal(classifyRunnerVersion("1.0.0-alpha.0", "1.0.0-alpha.0"), "current");
+    assert.equal(classifyRunnerVersion("1.0.0-alpha.0", "1.0.0-alpha.1"), "outdated");
+    assert.equal(classifyRunnerVersion("1.0.0-alpha.1", "1.0.0"), "outdated");
+    assert.equal(classifyRunnerVersion("1.0.0", "1.2.0"), "outdated");
+    assert.equal(classifyRunnerVersion("1.2.0", "1.2.0"), "current");
+    assert.equal(classifyRunnerVersion("1.3.0", "1.2.0"), "current");
+
+    // Cross-major without explicit minRunnerVersion -> incompatible
+    assert.equal(classifyRunnerVersion("0.9.9", "1.0.0-alpha.0"), "incompatible");
+    assert.equal(classifyRunnerVersion("0.9.9", "1.0.0"), "incompatible");
+    assert.equal(classifyRunnerVersion("1.5.0", "2.0.0"), "incompatible");
+    assert.equal(classifyRunnerVersion("2.0.0", "1.5.0"), "incompatible");
+
+    // Explicit minRunnerVersion floor
+    assert.equal(classifyRunnerVersion("1.0.0", "1.2.0", "1.1.0"), "incompatible");
+    assert.equal(classifyRunnerVersion("1.1.0", "1.2.0", "1.1.0"), "outdated");
+    assert.equal(classifyRunnerVersion("1.2.0", "1.2.0", "1.1.0"), "current");
+    assert.equal(classifyRunnerVersion("0.9.9", "1.0.0-alpha.0", "0.9.0"), "outdated");
+    assert.equal(classifyRunnerVersion("2.0.0", "1.2.0", "1.0.0"), "incompatible");
+  });
+
+  it("selects Control release channels strictly (prerelease -> latest, stable >= 1.0.0 -> channels.stable)", () => {
+    const preFeed = ReleasesRegistryV1Schema.parse({
+      schemaVersion: 1,
+      generatedAt: "2026-12-08T00:00:00Z",
+      latest: "1.0.0-alpha.1",
+      channels: { stable: null, prerelease: "1.0.0-alpha.1" },
+      releases: [
+        {
+          version: "1.0.0-alpha.1",
+          tag: "v1.0.0-alpha.1",
+          publishedAt: "2026-12-08T00:00:00Z",
+          image: "ghcr.io/iammrduncan/thermite:v1.0.0-alpha.1",
+          minRunnerVersion: "1.0.0-alpha.0",
+          notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0-alpha.1",
+        },
+      ],
+    });
+    const rPre = resolveLatestControlVersion("1.0.0-alpha.0", preFeed);
+    assert.equal(rPre.channel, "prerelease");
+    assert.equal(rPre.latest, "1.0.0-alpha.1");
+    assert.equal(rPre.updateAvailable, true);
+    assert.equal(rPre.release?.tag, "v1.0.0-alpha.1");
+
+    // Prerelease catches 1.0.0 cutover via releases.latest
+    const cutoverFeed = ReleasesRegistryV1Schema.parse({
+      schemaVersion: 1,
+      generatedAt: "2026-12-09T00:00:00Z",
+      latest: "1.0.0",
+      channels: { stable: "1.0.0", prerelease: null },
+      releases: [
+        {
+          version: "1.0.0",
+          tag: "v1.0.0",
+          publishedAt: "2026-12-09T00:00:00Z",
+          image: "ghcr.io/iammrduncan/thermite:v1.0.0",
+          minRunnerVersion: "1.0.0-alpha.0",
+          notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0",
+        },
+      ],
+    });
+    const rCutover = resolveLatestControlVersion("1.0.0-alpha.1", cutoverFeed);
+    assert.equal(rCutover.channel, "prerelease");
+    assert.equal(rCutover.latest, "1.0.0");
+    assert.equal(rCutover.updateAvailable, true);
+
+    // Stable >= 1.0.0 ignores newer prerelease in releases.latest and compares strictly against channels.stable
+    const mixedFeed = ReleasesRegistryV1Schema.parse({
+      schemaVersion: 1,
+      generatedAt: "2026-12-10T00:00:00Z",
+      latest: "1.1.0-rc.1",
+      channels: { stable: "1.0.0", prerelease: "1.1.0-rc.1" },
+      releases: [
+        {
+          version: "1.1.0-rc.1",
+          tag: "v1.1.0-rc.1",
+          publishedAt: "2026-12-10T00:00:00Z",
+          image: "ghcr.io/iammrduncan/thermite:v1.1.0-rc.1",
+          minRunnerVersion: "1.0.0",
+          notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.1.0-rc.1",
+        },
+        {
+          version: "1.0.0",
+          tag: "v1.0.0",
+          publishedAt: "2026-12-09T00:00:00Z",
+          image: "ghcr.io/iammrduncan/thermite:v1.0.0",
+          minRunnerVersion: "1.0.0",
+          notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0",
+        },
+      ],
+    });
+    const rStableNoPre = resolveLatestControlVersion("1.0.0", mixedFeed);
+    assert.equal(rStableNoPre.channel, "stable");
+    assert.equal(rStableNoPre.latest, "1.0.0");
+    assert.equal(rStableNoPre.updateAvailable, false);
+    assert.equal(rStableNoPre.release?.version, "1.0.0");
+
+    // Stable detects newer stable release
+    const newerStableFeed = ReleasesRegistryV1Schema.parse({
+      ...mixedFeed,
+      channels: { stable: "1.0.2", prerelease: "1.1.0-rc.1" },
+    });
+    const rStableNewer = resolveLatestControlVersion("1.0.0", newerStableFeed);
+    assert.equal(rStableNewer.channel, "stable");
+    assert.equal(rStableNewer.latest, "1.0.2");
+    assert.equal(rStableNewer.updateAvailable, true);
+
+    // Stable with null channels.stable reports no update
+    const rStableNull = resolveLatestControlVersion("1.0.0", preFeed);
+    assert.equal(rStableNull.channel, "stable");
+    assert.equal(rStableNull.latest, null);
+    assert.equal(rStableNull.updateAvailable, false);
+
+    // Offline / null releases feed
+    const rOffline = resolveLatestControlVersion("1.0.0-alpha.0", null);
+    assert.equal(rOffline.latest, null);
+    assert.equal(rOffline.updateAvailable, false);
+    assert.equal(rOffline.release, null);
+  });
+
+  it("accepts optional updateSummary & valid changelogUrl on PluginRegistryEntryV1Schema and rejects unsafe URLs", () => {
+    const baseEntry = {
+      name: "p2p-webrtc",
+      version: "1.1.0",
+      description: "Peer-to-peer WebRTC transport.",
+      bundled: false,
+      provides: ["transport"],
+      needs: [],
+      minThermite: "1.0.0-alpha.0",
+      uiSlots: [],
+      repoPath: "plugins/p2p-webrtc",
+      tarballUrl: "https://usethermite.com/plugins/p2p-webrtc-1.1.0.tar.gz",
+      sha256: VALID_SHA256,
+    };
+    const parsed = PluginRegistryEntryV1Schema.parse({
+      ...baseEntry,
+      updateSummary: "Faster ICE restart recovery.",
+      changelogUrl: "https://usethermite.com/plugins/p2p-webrtc/changelog",
+    });
+    assert.equal(parsed.updateSummary, "Faster ICE restart recovery.");
+    assert.equal(parsed.changelogUrl, "https://usethermite.com/plugins/p2p-webrtc/changelog");
+
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse({
+        ...baseEntry,
+        changelogUrl: "javascript:alert(1)",
+      }).success,
+      false,
+    );
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse({
+        ...baseEntry,
+        changelogUrl: "https://user:pass@example.com/changelog",
+      }).success,
+      false,
+    );
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse({
+        ...baseEntry,
+        updateSummary: "",
+      }).success,
+      false,
+    );
+  });
+
+  it("registers widened plugins.list, plugins.update, and system.updates (CORE_ACTIONS 80) with PolicyGrant & MCP/CLI parity", async () => {
+    assert.equal(CORE_ACTIONS.length, 80);
+
+    const listDef = getCoreAction("plugins.list");
+    assert.equal(listDef.http.method, "GET");
+    assert.equal(listDef.http.path, "/v1/plugins");
+    assert.equal(listDef.http.cacheControl, "no-store");
+    assert.equal(listDef.capability, "settings:read");
+    assert.equal(listDef.input.safeParse({}).success, true);
+    assert.equal(listDef.input.safeParse({ refresh: true }).success, true);
+    assert.equal(listDef.input.safeParse({ refresh: "yes" }).success, false);
+    assert.equal(
+      listDef.output.safeParse({
+        plugins: [
+          {
+            name: "p2p-webrtc",
+            version: "1.0.0",
+            description: "WebRTC transport",
+            enabled: true,
+            bundled: false,
+            bundledVersion: "1.0.0",
+            overlayVersion: "1.0.0",
+            latestVersion: "1.1.0",
+            updateAvailable: true,
+            updateSource: "remote",
+            updateSummary: "Faster ICE restart recovery.",
+            changelogUrl: "https://usethermite.com/plugins/p2p-webrtc/changelog",
+            registrySource: "remote",
+            minThermite: "1.0.0-alpha.0",
+            compatible: true,
+            restartRecommended: true,
+            core: false,
+          },
+        ],
+        offlineMode: false,
+        registrySource: "remote",
+        checkedAt: "2026-12-08T00:00:00Z",
+      }).success,
+      true,
+    );
+
+    const updateDef = getCoreAction("plugins.update");
+    assert.equal(updateDef.http.method, "POST");
+    assert.equal(updateDef.http.path, "/v1/plugins/:name/update");
+    assert.equal(updateDef.http.cacheControl, "no-store");
+    assert.equal(updateDef.capability, "plugins:manage");
+    assert.equal(updateDef.idempotent, true);
+    assert.equal(mcpToolName(updateDef), "plugins_update");
+    assert.equal(cliCommandPath(updateDef), "thermite plugins update");
+    assert.equal(updateDef.input.safeParse({ name: "p2p-webrtc" }).success, true);
+    assert.equal(
+      updateDef.input.safeParse({ name: "p2p-webrtc", version: "1.1.0", source: "remote" }).success,
+      true,
+    );
+    assert.equal(updateDef.input.safeParse({ name: "../escape" }).success, false);
+    assert.equal(updateDef.input.safeParse({ name: "p2p-webrtc", version: "bad" }).success, false);
+
+    const sysDef = getCoreAction("system.updates");
+    assert.equal(sysDef.http.method, "GET");
+    assert.equal(sysDef.http.path, "/v1/system/updates");
+    assert.equal(sysDef.http.cacheControl, "no-store");
+    assert.equal(sysDef.capability, "settings:read");
+    assert.equal(sysDef.idempotent, true);
+    assert.equal(sysDef.mcp?.readOnly, true);
+    assert.equal(sysDef.deferScopeToHandler, true);
+    assert.equal(mcpToolName(sysDef), "system_updates");
+    assert.equal(cliCommandPath(sysDef), "thermite system updates");
+    assert.equal(sysDef.input.safeParse({}).success, true);
+    assert.equal(sysDef.input.safeParse({ refresh: true }).success, true);
+
+    assert.equal(PluginUpdateSourceSchema.parse("remote"), "remote");
+    assert.equal(RegistrySourceSchema.parse("offline"), "offline");
+    assert.equal(ControlUpdateChannelSchema.parse("stable"), "stable");
+    assert.equal(RunnerVersionStatusSchema.parse("outdated"), "outdated");
+
+    const sampleUpdateOut = PluginUpdateOutputSchema.parse({
+      name: "p2p-webrtc",
+      previousVersion: "1.0.0",
+      version: "1.1.0",
+      updated: true,
+      source: "remote",
+      reloadedLive: true,
+      restartRecommended: true,
+      note: "Multi-file ESM plugin updated; restart Control to refresh all sub-modules.",
+      uiEntry: "/v1/plugins/p2p-webrtc/ui.js?v=1.1.0",
+      sha256: VALID_SHA256,
+    });
+    const sampleSysOut = SystemUpdatesOutputSchema.parse({
+      offlineMode: false,
+      control: SystemControlUpdateSchema.parse({
+        current: "1.0.0-alpha.0",
+        latest: "1.0.0-alpha.1",
+        updateAvailable: true,
+        channel: "prerelease",
+        registrySource: "remote",
+      }),
+      runners: [
+        SystemRunnerUpdateSchema.parse({
+          machineId: "m-1",
+          name: "gpu-box",
+          runnerVersion: "1.0.0-alpha.0",
+          status: "current",
+        }),
+        SystemRunnerUpdateSchema.parse({
+          machineId: "m-legacy",
+          name: "old-box",
+          runnerVersion: null,
+          status: "unknown",
+        }),
+      ],
+      plugins: {
+        "p2p-webrtc": SystemPluginUpdateEntrySchema.parse({
+          version: "1.0.0",
+          latestVersion: "1.1.0",
+          updateAvailable: true,
+          updateSource: "remote",
+          updateSummary: "Faster ICE restart recovery.",
+        }),
+      },
+      upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+      checkedAt: "2026-12-08T00:00:00Z",
+      stale: false,
+    });
+    assert.equal(sampleSysOut.runners[1]?.runnerVersion, null);
+
+    const door = createDoorExecutor({
+      handlers: {
+        "plugins.update": () => sampleUpdateOut,
+        "system.updates": () => sampleSysOut,
+      },
+    });
+    const nowMs = Date.parse("2026-12-08T09:30:00Z");
+    const owner = createGrantFromProfile({
+      id: "g-owner",
+      label: "Owner",
+      profile: "owner",
+      grantedBy: "owner-1",
+    });
+    const scopedViewer = createGrantFromProfile({
+      id: "g-viewer",
+      label: "Scoped Viewer",
+      profile: "viewer",
+      grantedBy: "owner-1",
+      scope: { runIds: ["run-1"] },
+    });
+    const scopedDelegate = createGrantFromProfile({
+      id: "g-delegate",
+      label: "Scoped Delegate",
+      profile: "autonomous_delegate",
+      grantedBy: "owner-1",
+      scope: { campaignIds: ["camp-1"] },
+    });
+    const colOnlyViewer = createGrantFromProfile({
+      id: "g-col",
+      label: "KB Only",
+      profile: "viewer",
+      grantedBy: "owner-1",
+      scope: { collectionIds: ["col-1"] },
+    });
+
+    // system.updates: 200 for scoped viewer, scoped delegate, and owner; 403 for collection-only and run_worker/run_advisor
+    const viewerSys = await door.execute(
+      "system.updates",
+      {},
+      { grant: scopedViewer, principalId: "viewer-1", nowMs },
+    );
+    assert.equal(viewerSys.control.latest, "1.0.0-alpha.1");
+
+    const delegateSys = await door.execute(
+      "system.updates",
+      { refresh: true },
+      { grant: scopedDelegate, principalId: "delegate-1", nowMs },
+    );
+    assert.equal(delegateSys.runners.length, 2);
+
+    await assert.rejects(
+      () =>
+        door.execute(
+          "system.updates",
+          {},
+          { grant: colOnlyViewer, principalId: "viewer-2", nowMs },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "system.updates",
+          {},
+          { grant: owner, principalId: "worker-1", callerKind: "run_worker", nowMs },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // plugins.update: allowed at Door capability layer for owner; denied 403 for viewer, autonomous_delegate, and run_worker
+    const ownerUpd = await door.execute(
+      "plugins.update",
+      { name: "p2p-webrtc" },
+      { grant: owner, principalId: "owner-1", nowMs },
+    );
+    assert.equal(ownerUpd.version, "1.1.0");
+    assert.equal(ownerUpd.restartRecommended, true);
+
+    for (const deniedGrant of [scopedViewer, scopedDelegate]) {
+      await assert.rejects(
+        () =>
+          door.execute(
+            "plugins.update",
+            { name: "p2p-webrtc" },
+            { grant: deniedGrant, principalId: "non-owner", nowMs },
+          ),
+        (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+    }
+    await assert.rejects(
+      () =>
+        door.execute(
+          "plugins.update",
+          { name: "p2p-webrtc" },
+          { grant: owner, principalId: "advisor-1", callerKind: "run_advisor", nowMs },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
     );
   });
 });

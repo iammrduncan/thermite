@@ -118,6 +118,7 @@ export type MachineState = R<
       enrolledAt: number;
       lastHeartbeatAt?: number;
       bootId?: string;
+      runnerVersion?: string;
       reportedActiveJobs?: Strs;
       deviceProbes?: readonly T.MachineDeviceProbe[];
       runtimeCapabilities?: T.MachineRuntimeCapabilities;

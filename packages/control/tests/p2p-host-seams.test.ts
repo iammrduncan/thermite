@@ -475,15 +475,12 @@ test("plugins.list surfaces optional uiEntry for enabled plugins and omits it wh
 
     // 1. Loaded plugin declaring uiEntry + route appears in plugins.list even without DB row.
     const list1 = await client.call("plugins.list", {});
-    assert.deepEqual(list1.plugins, [
-      {
-        name: "ui-seam-demo",
-        version: "1.2.3",
-        description: "Demo browser UI plugin.",
-        enabled: true,
-        uiEntry: "/v1/plugins/ui-seam-demo/ui.js",
-      },
-    ]);
+    assert.equal(list1.plugins.length, 1);
+    assert.equal(list1.plugins[0]?.name, "ui-seam-demo");
+    assert.equal(list1.plugins[0]?.version, "1.2.3");
+    assert.equal(list1.plugins[0]?.description, "Demo browser UI plugin.");
+    assert.equal(list1.plugins[0]?.enabled, true);
+    assert.equal(list1.plugins[0]?.uiEntry, "/v1/plugins/ui-seam-demo/ui.js?v=1.2.3");
     const uiRes = await fetch(`${ctl.url}/v1/plugins/ui-seam-demo/ui.js`);
     assert.equal(uiRes.status, 200);
     assert.match(await uiRes.text(), /loaded = true/);
@@ -492,7 +489,7 @@ test("plugins.list surfaces optional uiEntry for enabled plugins and omits it wh
     await sql`INSERT INTO thermite_plugins (name,version,description,source,enabled) VALUES ('ui-seam-demo','1.2.3','Demo browser UI plugin.','local',TRUE)`;
     const list2 = await client.call("plugins.list", {});
     assert.equal(list2.plugins.length, 1);
-    assert.equal(list2.plugins[0]?.uiEntry, "/v1/plugins/ui-seam-demo/ui.js");
+    assert.equal(list2.plugins[0]?.uiEntry, "/v1/plugins/ui-seam-demo/ui.js?v=1.2.3");
 
     // 3. Disabling the plugin in thermite_plugins omits uiEntry so App.tsx will not load it.
     await sql`UPDATE thermite_plugins SET enabled=FALSE WHERE name='ui-seam-demo'`;

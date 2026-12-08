@@ -4,6 +4,7 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
+  ArrowUpCircleIcon,
   CheckIcon,
   CopyIcon,
   GitBranchIcon,
@@ -11,8 +12,10 @@ import {
   PaletteIcon,
   PlusIcon,
   PuzzleIcon,
+  RefreshCwIcon,
   ServerIcon,
   ShieldIcon,
+  WifiOffIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Mark } from "../brand/index.ts";
@@ -2289,6 +2292,308 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   );
 }
 
+export function isSafeExternalUrl(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function hasPluginUpdate(plugin: Api.PluginSummary, offlineMode: boolean): boolean {
+  if (!plugin.updateAvailable || !plugin.latestVersion) return false;
+  if (plugin.core || plugin.bundled) return false;
+  if (plugin.compatible === false) return false;
+  if (offlineMode && plugin.updateSource !== "local" && plugin.updateSource !== "bundled") {
+    return false;
+  }
+  return true;
+}
+
+export function InstalledPluginsSection({
+  plugins,
+  offlineMode,
+  activeTheme,
+  warning,
+  loading,
+  error,
+  onReload,
+  togglingName,
+  uninstallingName,
+  applyingThemeName,
+  updatingName,
+  updatingAll,
+  restartNotes,
+  onUpdatePlugin,
+  onUpdateAll,
+  onApplyTheme,
+  onToggleEnabled,
+  onUninstall,
+}: {
+  plugins: readonly Api.PluginSummary[];
+  offlineMode: boolean;
+  activeTheme: string | null;
+  warning?: string;
+  loading: boolean;
+  error: string;
+  onReload: () => void;
+  togglingName: string;
+  uninstallingName: string;
+  applyingThemeName: string;
+  updatingName: string;
+  updatingAll: boolean;
+  restartNotes: Readonly<Record<string, string>>;
+  onUpdatePlugin: (plugin: Api.PluginSummary) => () => void;
+  onUpdateAll: () => void;
+  onApplyTheme: (plugin: Api.PluginSummary) => () => void;
+  onToggleEnabled: (plugin: Api.PluginSummary) => () => void;
+  onUninstall: (pluginName: string) => () => void;
+}) {
+  const outdatedPlugins = plugins.filter((p) => hasPluginUpdate(p, offlineMode));
+
+  return (
+    <>
+      {offlineMode && (
+        <M.Callout tone="info" data-testid="plugins-offline-notice" className="py-2.5">
+          <span className="inline-flex items-center gap-2 text-xs text-foreground">
+            <WifiOffIcon className="size-3.5 shrink-0 text-quiet" aria-hidden="true" />
+            <span>
+              Fully offline mode active — external plugin registry update checks are paused (0
+              outbound requests).
+            </span>
+          </span>
+        </M.Callout>
+      )}
+      {outdatedPlugins.length > 0 && (
+        <M.Callout
+          tone="needs"
+          data-testid="plugins-updates-banner"
+          className="py-2.5"
+          action={
+            <P.Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="plugins-update-all-btn"
+              disabled={updatingAll || Boolean(updatingName)}
+              onClick={onUpdateAll}
+              className="border-needs-edge text-needs hover:bg-needs-tint hover:text-needs"
+            >
+              <ArrowUpCircleIcon className="size-3.5" aria-hidden="true" />
+              {updatingAll ? "Updating..." : `Update all (${outdatedPlugins.length})`}
+            </P.Button>
+          }
+        >
+          <div className="text-xs">
+            <strong className="text-foreground">
+              {outdatedPlugins.length} plugin {outdatedPlugins.length === 1 ? "update" : "updates"}{" "}
+              available
+            </strong>{" "}
+            <span className="text-soft">— verified in-place upgrades are ready to install.</span>
+          </div>
+        </M.Callout>
+      )}
+      {!offlineMode && warning && (
+        <M.Callout tone="neutral" data-testid="plugins-registry-warning" className="py-2">
+          <span className="text-xs text-soft">{warning}</span>
+        </M.Callout>
+      )}
+      {loading ? (
+        <M.Loading what="Loading plugins" />
+      ) : error ? (
+        <M.Failure said={error} again={onReload} />
+      ) : !plugins.length ? (
+        <M.Nothing>No plugins installed in Control.</M.Nothing>
+      ) : (
+        <div className="divide-y overflow-hidden rounded-md border bg-card">
+          {plugins.map((p) => {
+            const isToggling = togglingName === p.name;
+            const isRemoving = uninstallingName === p.name;
+            const isApplying = applyingThemeName === p.name;
+            const hasUpdate = hasPluginUpdate(p, offlineMode);
+            const isUpdating = updatingName === p.name || (updatingAll && hasUpdate);
+            const rowBusy = isToggling || isRemoving || isApplying || isUpdating;
+            const isTheme = Boolean(p.theme || p.cssEntry);
+            const isActiveTheme = isTheme && p.enabled && activeTheme === p.name;
+            const restartNote = restartNotes[p.name] ?? "";
+            const needsRestart = Boolean(restartNote || p.restartRecommended);
+            const safeChangelogUrl = isSafeExternalUrl(p.changelogUrl);
+            const incompatibleUpdate =
+              !hasUpdate &&
+              !offlineMode &&
+              Boolean(p.updateAvailable && p.latestVersion && p.compatible === false);
+            return (
+              <div
+                key={p.name}
+                data-testid={`plugin-row-${p.name}`}
+                className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <M.PluginIcon iconKey={`com.usethermite/${p.name}`} size={32} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="font-mono text-[13.5px] font-semibold text-foreground">
+                        {p.name}
+                      </strong>
+                      <span
+                        data-testid={`plugin-version-${p.name}`}
+                        className="font-mono text-xs text-quiet"
+                      >
+                        {hasUpdate ? `v${p.version} → v${p.latestVersion}` : `v${p.version}`}
+                      </span>
+                      {hasUpdate && (
+                        <M.Status tone="needs" data-testid={`plugin-update-status-${p.name}`}>
+                          v{p.latestVersion} available
+                        </M.Status>
+                      )}
+                      {incompatibleUpdate && (
+                        <M.Status tone="none" data-testid={`plugin-incompatible-status-${p.name}`}>
+                          v{p.latestVersion} requires Thermite {p.minThermite ?? "newer"}
+                        </M.Status>
+                      )}
+                      {needsRestart && (
+                        <M.Status tone="needs" data-testid={`plugin-restart-status-${p.name}`}>
+                          Restart recommended
+                        </M.Status>
+                      )}
+                      <M.Status tone={p.enabled ? "good" : "none"}>
+                        {p.enabled ? "Enabled" : "Disabled"}
+                      </M.Status>
+                      {isTheme && (
+                        <P.Badge variant="outline" className="text-[11px] text-soft">
+                          Theme
+                        </P.Badge>
+                      )}
+                      {isActiveTheme && (
+                        <P.Badge
+                          variant="outline"
+                          className="border-brand-accent/40 text-[11px] text-brand-accent"
+                        >
+                          Active
+                        </P.Badge>
+                      )}
+                      {p.core ? (
+                        <P.Badge
+                          variant="outline"
+                          data-testid={`plugin-core-badge-${p.name}`}
+                          className="text-[11px] text-quiet"
+                        >
+                          Core
+                        </P.Badge>
+                      ) : p.seededByDefault ? (
+                        <P.Badge variant="outline" className="text-[11px] text-quiet">
+                          Default
+                        </P.Badge>
+                      ) : null}
+                    </div>
+                    {p.description && <p className="mt-1 text-xs text-soft">{p.description}</p>}
+                    {hasUpdate && (p.updateSummary || safeChangelogUrl) && (
+                      <p
+                        className="mt-1 text-xs text-needs"
+                        data-testid={`plugin-update-summary-${p.name}`}
+                      >
+                        {p.updateSummary
+                          ? `v${p.latestVersion}: ${p.updateSummary}`
+                          : `Update to v${p.latestVersion} available.`}
+                        {safeChangelogUrl && (
+                          <>
+                            {" "}
+                            <a
+                              href={safeChangelogUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`plugin-changelog-link-${p.name}`}
+                              className="font-medium underline underline-offset-2 hover:text-foreground"
+                            >
+                              Changelog
+                            </a>
+                          </>
+                        )}
+                      </p>
+                    )}
+                    {needsRestart && (
+                      <p
+                        className="mt-1 text-xs text-needs"
+                        data-testid={`plugin-restart-note-${p.name}`}
+                      >
+                        {restartNote || "Restart Control to finish applying this plugin update."}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+                  {hasUpdate && (
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid={`plugin-update-btn-${p.name}`}
+                      disabled={rowBusy || updatingAll}
+                      onClick={onUpdatePlugin(p)}
+                      className="border-needs-edge text-needs hover:bg-needs-tint hover:text-needs"
+                    >
+                      <RefreshCwIcon
+                        className={isUpdating ? "size-3 animate-spin" : "size-3"}
+                        aria-hidden="true"
+                      />
+                      {isUpdating ? "Updating..." : `Update to v${p.latestVersion}`}
+                    </P.Button>
+                  )}
+                  {isTheme && p.enabled && !isActiveTheme && (
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={rowBusy}
+                      onClick={onApplyTheme(p)}
+                    >
+                      {isApplying ? "Applying..." : "Apply"}
+                    </P.Button>
+                  )}
+                  {!p.core && (
+                    <>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={rowBusy}
+                        onClick={onToggleEnabled(p)}
+                      >
+                        {isToggling
+                          ? p.enabled
+                            ? "Disabling..."
+                            : "Enabling..."
+                          : p.enabled
+                            ? "Disable"
+                            : "Enable"}
+                      </P.Button>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={rowBusy}
+                        onClick={onUninstall(p.name)}
+                        className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                      >
+                        {isRemoving ? "Removing..." : "Uninstall"}
+                      </P.Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+
 function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
   const f = useForm({ source: "" });
   const [busy, setBusy] = useState(false);
@@ -2297,25 +2602,119 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
   const [togglingName, setTogglingName] = useState("");
   const [uninstallingName, setUninstallingName] = useState("");
   const [applyingThemeName, setApplyingThemeName] = useState("");
+  const [updatingName, setUpdatingName] = useState("");
+  const [updatingAll, setUpdatingAll] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [restartNotes, setRestartNotes] = useState<Record<string, string>>({});
+  const forceRefreshRef = useRef(false);
   const uiTabs = Bridge.usePluginTabs();
   const view = useAsync(async () => {
-    const [listRes, settingsRes] = await Promise.all([
-      client.call("plugins.list", {}),
+    const refresh = forceRefreshRef.current;
+    forceRefreshRef.current = false;
+    const [listRes, settingsRes, regRes] = await Promise.all([
+      Api.listPlugins(client, refresh ? { refresh: true } : {}),
       client
         .call("settings.get", { section: "theme" })
         .catch(() => ({ settings: {} as Record<string, unknown> })),
+      Api.getSettings("registries", client).catch(() => ({
+        settings: {} as Record<string, unknown>,
+      })),
     ]);
+    const regs = Api.resolveSystemRegistriesSettings(regRes.settings.registries);
     return {
       ...listRes,
       activeTheme: readActiveThemePlugin(settingsRes.settings),
+      offlineMode: listRes.offlineMode ?? regs.offlineMode,
     };
   });
   const plugins = view.data?.plugins ?? [];
   const activeTheme = view.data?.activeTheme ?? null;
+  const offlineMode = Boolean(view.data?.offlineMode);
+  const outdatedPlugins = plugins.filter((p) => hasPluginUpdate(p, offlineMode));
   const installedNames = new Set(plugins.map((p) => p.name));
   const available = (view.data?.available ?? []).filter(
     (a) => !a.installed && !installedNames.has(a.name),
   );
+
+  const onCheckUpdates = () => {
+    if (offlineMode || checkingUpdates) return;
+    setErr("");
+    setNote("");
+    setInstallErr("");
+    setCheckingUpdates(true);
+    forceRefreshRef.current = true;
+    void view
+      .refresh()
+      .catch((e) => setErr(Api.errMsg(e)))
+      .finally(() => setCheckingUpdates(false));
+  };
+
+  const onUpdatePlugin = (p: Api.PluginSummary) => () => {
+    setErr("");
+    setNote("");
+    setInstallErr("");
+    setUpdatingName(p.name);
+    void Api.updatePlugin(client, { name: p.name })
+      .then(async (body) => {
+        if (body.restartRecommended) {
+          setRestartNotes((prev) => ({
+            ...prev,
+            [p.name]: "Restart Control to finish applying this plugin update.",
+          }));
+        }
+        await view.reload();
+        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+        setNote(
+          body.restartRecommended
+            ? `Updated ${body.name} to v${body.version} (restart Control to finish applying).`
+            : body.updated
+              ? `Updated ${body.name} to v${body.version}.`
+              : `${body.name} is already up to date (v${body.version}).`,
+        );
+      })
+      .catch((e) => setErr(Api.errMsg(e)))
+      .finally(() => setUpdatingName(""));
+  };
+
+  const onUpdateAll = () => {
+    if (!outdatedPlugins.length) return;
+    setErr("");
+    setNote("");
+    setInstallErr("");
+    setUpdatingAll(true);
+    void (async () => {
+      const updatedNames: string[] = [];
+      const nextRestart: Record<string, string> = {};
+      const failures: string[] = [];
+      for (const p of outdatedPlugins) {
+        try {
+          const res = await Api.updatePlugin(client, { name: p.name });
+          updatedNames.push(res.name);
+          if (res.restartRecommended) {
+            nextRestart[p.name] = "Restart Control to finish applying this plugin update.";
+          }
+        } catch (e) {
+          failures.push(`${p.name}: ${Api.errMsg(e)}`);
+        }
+      }
+      if (Object.keys(nextRestart).length > 0) {
+        setRestartNotes((prev) => ({ ...prev, ...nextRestart }));
+      }
+      await view.reload();
+      window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+      if (failures.length > 0) {
+        setErr(failures.join("; "));
+      }
+      if (updatedNames.length > 0) {
+        const restartCount = Object.keys(nextRestart).length;
+        setNote(
+          restartCount > 0
+            ? `Updated ${updatedNames.length} plugin${updatedNames.length === 1 ? "" : "s"} (restart Control to finish applying ${restartCount === 1 ? "1 update" : `${restartCount} updates`}).`
+            : `Updated ${updatedNames.length} plugin${updatedNames.length === 1 ? "" : "s"}.`,
+        );
+      }
+    })().finally(() => setUpdatingAll(false));
+  };
 
   const installFromSource = (source: string, fromForm: boolean) => {
     const trimmed = source.trim();
@@ -2437,107 +2836,47 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
           />
           {installErr && <M.FormError>{installErr}</M.FormError>}
           <M.Acts>
+            {!offlineMode && (
+              <P.Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="plugins-check-updates-btn"
+                disabled={checkingUpdates || updatingAll || Boolean(updatingName)}
+                onClick={onCheckUpdates}
+              >
+                <RefreshCwIcon
+                  className={checkingUpdates ? "size-3.5 animate-spin" : "size-3.5"}
+                  aria-hidden="true"
+                />
+                {checkingUpdates ? "Checking..." : "Check for updates"}
+              </P.Button>
+            )}
             <M.Act look="main" type="submit" disabled={busy || !f.values.source.trim()}>
               {busy ? "Installing..." : "Install plugin"}
             </M.Act>
           </M.Acts>
         </M.Form>
-        {view.loading ? (
-          <M.Loading what="Loading plugins" />
-        ) : view.error ? (
-          <M.Failure said={view.error} again={() => void view.reload()} />
-        ) : !plugins.length ? (
-          <M.Nothing>No plugins installed in Control.</M.Nothing>
-        ) : (
-          <div className="divide-y overflow-hidden rounded-md border bg-card">
-            {plugins.map((p) => {
-              const isToggling = togglingName === p.name;
-              const isRemoving = uninstallingName === p.name;
-              const isApplying = applyingThemeName === p.name;
-              const rowBusy = isToggling || isRemoving || isApplying;
-              const isTheme = Boolean(p.theme || p.cssEntry);
-              const isActiveTheme = isTheme && p.enabled && activeTheme === p.name;
-              return (
-                <div
-                  key={p.name}
-                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
-                >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <M.PluginIcon iconKey={`com.usethermite/${p.name}`} size={32} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <strong className="font-mono text-[13.5px] font-semibold text-foreground">
-                          {p.name}
-                        </strong>
-                        <span className="font-mono text-xs text-quiet">v{p.version}</span>
-                        <M.Status tone={p.enabled ? "good" : "none"}>
-                          {p.enabled ? "Enabled" : "Disabled"}
-                        </M.Status>
-                        {isTheme && (
-                          <P.Badge variant="outline" className="text-[11px] text-soft">
-                            Theme
-                          </P.Badge>
-                        )}
-                        {isActiveTheme && (
-                          <P.Badge
-                            variant="outline"
-                            className="border-brand-accent/40 text-[11px] text-brand-accent"
-                          >
-                            Active
-                          </P.Badge>
-                        )}
-                        {p.seededByDefault && (
-                          <P.Badge variant="outline" className="text-[11px] text-quiet">
-                            Default
-                          </P.Badge>
-                        )}
-                      </div>
-                      {p.description && <p className="mt-1 text-xs text-soft">{p.description}</p>}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {isTheme && p.enabled && !isActiveTheme && (
-                      <P.Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={rowBusy}
-                        onClick={onApplyTheme(p)}
-                      >
-                        {isApplying ? "Applying..." : "Apply"}
-                      </P.Button>
-                    )}
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={rowBusy}
-                      onClick={onToggleEnabled(p)}
-                    >
-                      {isToggling
-                        ? p.enabled
-                          ? "Disabling..."
-                          : "Enabling..."
-                        : p.enabled
-                          ? "Disable"
-                          : "Enable"}
-                    </P.Button>
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={rowBusy}
-                      onClick={onUninstall(p.name)}
-                      className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
-                    >
-                      {isRemoving ? "Removing..." : "Uninstall"}
-                    </P.Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <InstalledPluginsSection
+          plugins={plugins}
+          offlineMode={offlineMode}
+          activeTheme={activeTheme}
+          warning={view.data?.warning}
+          loading={view.loading}
+          error={view.error}
+          onReload={() => void view.reload()}
+          togglingName={togglingName}
+          uninstallingName={uninstallingName}
+          applyingThemeName={applyingThemeName}
+          updatingName={updatingName}
+          updatingAll={updatingAll}
+          restartNotes={restartNotes}
+          onUpdatePlugin={onUpdatePlugin}
+          onUpdateAll={onUpdateAll}
+          onApplyTheme={onApplyTheme}
+          onToggleEnabled={onToggleEnabled}
+          onUninstall={onUninstall}
+        />
       </M.Group>
       <P.Separator />
       <M.Group
@@ -2559,7 +2898,7 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
               return (
                 <div
                   key={a.name}
-                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
+                  className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
                 >
                   <div className="flex min-w-0 flex-1 items-start gap-3">
                     <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={32} />
@@ -2583,15 +2922,17 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                       {a.description && <p className="mt-1 text-xs text-soft">{a.description}</p>}
                     </div>
                   </div>
-                  <P.Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={isInstalling || Boolean(installingSource) || busy}
-                    onClick={() => installFromSource(source, false)}
-                  >
-                    {isInstalling ? "Installing..." : "Install"}
-                  </P.Button>
+                  <div className="flex shrink-0 items-center">
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={isInstalling || Boolean(installingSource) || busy}
+                      onClick={() => installFromSource(source, false)}
+                    >
+                      {isInstalling ? "Installing..." : "Install"}
+                    </P.Button>
+                  </div>
                 </div>
               );
             })}
@@ -3282,16 +3623,127 @@ export function SystemRegistriesCard({
   );
 }
 
+export function ControlUpdatesSection({
+  updates,
+  checking = false,
+  onCheckNow,
+}: {
+  updates: Pick<
+    Api.SystemUpdatesResult,
+    "offlineMode" | "control" | "controlUpgradeCommand" | "warning"
+  >;
+  checking?: boolean;
+  onCheckNow?: () => void;
+}) {
+  const controlCmd =
+    updates.control.upgradeCommand || updates.controlUpgradeCommand || "thermite update";
+  const safeNotesUrl = isSafeExternalUrl(updates.control.notesUrl);
+  const feedPaused = !updates.offlineMode && updates.control.registrySource === "offline";
+
+  return (
+    <M.Group
+      title="Control updates"
+      about="Release status and upgrade command for this Control service."
+    >
+      <div className="flex flex-col gap-3" data-testid="system-updates-card">
+        {updates.offlineMode ? (
+          <M.Callout tone="info" data-testid="system-updates-offline" className="py-2.5">
+            <span className="inline-flex items-center gap-2 text-xs text-foreground">
+              <WifiOffIcon className="size-3.5 shrink-0 text-quiet" aria-hidden="true" />
+              <span>
+                Fully offline mode — external Control release checks are paused (0 outbound
+                requests). Running Control v{updates.control.current}.
+              </span>
+            </span>
+          </M.Callout>
+        ) : feedPaused ? (
+          <M.Status tone="none" data-testid="system-updates-paused">
+            Control v{updates.control.current} · release checks disabled
+          </M.Status>
+        ) : updates.control.updateAvailable && updates.control.latest ? (
+          <M.Callout tone="needs" data-testid="system-updates-available" className="py-2.5">
+            <div className="flex flex-col gap-2 text-xs text-foreground">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span>
+                  <strong>
+                    Control v{updates.control.current} → v{updates.control.latest} available
+                  </strong>{" "}
+                  <span className="text-soft">— upgrade Control on the host:</span>
+                </span>
+                {safeNotesUrl && (
+                  <a
+                    href={safeNotesUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="system-updates-notes-link"
+                    className="font-medium text-needs underline underline-offset-2 hover:text-foreground"
+                  >
+                    Release notes
+                  </a>
+                )}
+              </div>
+              <div className="rounded-sm border bg-background px-2.5 py-1.5">
+                <M.CopyId id={controlCmd} label="Control update command" />
+              </div>
+            </div>
+          </M.Callout>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <M.Status tone="good" data-testid="system-updates-current">
+              Control v{updates.control.current} is up to date
+            </M.Status>
+            {onCheckNow && (
+              <P.Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="system-check-updates-btn"
+                disabled={checking}
+                onClick={onCheckNow}
+              >
+                <RefreshCwIcon
+                  className={checking ? "size-3 animate-spin" : "size-3"}
+                  aria-hidden="true"
+                />
+                {checking ? "Checking..." : "Check now"}
+              </P.Button>
+            )}
+          </div>
+        )}
+        {!updates.offlineMode && updates.warning && (
+          <p className="text-xs text-quiet" data-testid="system-updates-warning">
+            {updates.warning}
+          </p>
+        )}
+      </div>
+    </M.Group>
+  );
+}
+
 function SystemTab({ client }: { client: ThermiteClient }) {
   const view = useAsync(Api.getHealth);
   const regView = useAsync(async () => {
     const res = await Api.getSettings("registries", client);
     return Api.resolveSystemRegistriesSettings(res.settings.registries);
   });
+  const forceRefreshUpdatesRef = useRef(false);
+  const updatesView = useAsync(async () => {
+    const refresh = forceRefreshUpdatesRef.current;
+    forceRefreshUpdatesRef.current = false;
+    return Api.getSystemUpdates(client, refresh ? { refresh: true } : {}).catch(() => null);
+  });
   const [savingRegs, setSavingRegs] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [regErr, setRegErr] = useState("");
   const [regNote, setRegNote] = useState("");
   const h = view.data;
+
+  const handleCheckUpdates = () => {
+    if (checkingUpdates || updatesView.data?.offlineMode) return;
+    setCheckingUpdates(true);
+    forceRefreshUpdatesRef.current = true;
+    void updatesView.refresh().finally(() => setCheckingUpdates(false));
+  };
 
   const handleSaveRegistries = async (patch: Api.SystemRegistriesSettingsPatch) => {
     setSavingRegs(true);
@@ -3299,7 +3751,7 @@ function SystemTab({ client }: { client: ThermiteClient }) {
     setRegNote("");
     try {
       await Api.updateSettings({ patch: { registries: patch } }, client);
-      await regView.refresh();
+      await Promise.all([regView.refresh(), updatesView.refresh()]);
       if (patch.offlineMode === true) {
         setRegNote("Fully offline mode enabled. All external registry checks are paused.");
       } else if (patch.offlineMode === false) {
@@ -3349,6 +3801,16 @@ function SystemTab({ client }: { client: ThermiteClient }) {
         )}
       </M.Group>
       <P.Separator />
+      {updatesView.data && (
+        <>
+          <ControlUpdatesSection
+            updates={updatesView.data}
+            checking={checkingUpdates}
+            onCheckNow={handleCheckUpdates}
+          />
+          <P.Separator />
+        </>
+      )}
       {regView.loading && !regView.data ? (
         <M.Loading what="Loading system registries" />
       ) : regView.error && !regView.data ? (
@@ -3436,7 +3898,7 @@ export function SetupView({
       activeId={tab}
       onSelect={onSelect}
       error={error}
-      size={activeSlot?.width ?? "default"}
+      size={tab === "plugins" ? "wide" : (activeSlot?.width ?? "default")}
       header={
         <M.WorkbenchBar
           title="Setup"

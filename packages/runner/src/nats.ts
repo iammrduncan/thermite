@@ -7,6 +7,7 @@ import * as Bus from "@thermite/core/bus";
 import type * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import WsWebSocket from "ws";
+import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 
 type R<T> = Readonly<T>;
 type Limits = R<{
@@ -96,6 +97,7 @@ type R3 = {
   artifacts?: readonly M.MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
   selfTestNonce?: string;
+  runnerVersion?: string;
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };
@@ -106,6 +108,7 @@ type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number
 type H2 = {
   activeJobs: readonly string[];
   bootId?: string;
+  runnerVersion?: string;
   transport?: string;
   deviceProbes?: readonly M.MachineDeviceProbe[];
   runtimeCapabilities?: M.MachineRuntimeCapabilities;
@@ -143,6 +146,7 @@ type N4 = { transportFactory?: RunnerTransportFactory; wsFactory?: NC.WsSocketFa
 type N5 = {
   transportLabel?: string;
   transportConfig?: Record<string, unknown>;
+  runnerVersion?: string;
   signal?: AbortSignal;
 };
 export type NatsRunnerBusOptions = R<N1 & N2 & N3 & N4 & N5>;
@@ -162,6 +166,7 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const seedBytes = enc.encode(opts.seed.trim());
   fromSeed(seedBytes);
   const mid = opts.machineId;
+  const defaultRunnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
   const auth = nkeyAuthenticator(seedBytes);
   const base = {
     name: `runner:${mid}`,
@@ -308,7 +313,12 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     publishLive: (jobId, chunk) =>
       js.publish(Bus.jobLiveSubject(mid, jobId), encodeJson(chunk)).then(() => {}),
     publishHeartbeat: async (hb) => {
-      const payload = !hb.transport && tLabel ? { ...hb, transport: tLabel } : hb;
+      const hbVersion = normalizeRunnerVersion(hb.runnerVersion) ?? defaultRunnerVersion;
+      const payload: RunnerHeartbeat = {
+        ...hb,
+        runnerVersion: hbVersion,
+        ...(!hb.transport && tLabel ? { transport: tLabel } : {}),
+      };
       nc.publish(Bus.machineHeartbeatSubject(mid), encodeJson(payload));
     },
     async subscribeCancel(handler) {

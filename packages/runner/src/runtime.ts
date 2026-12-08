@@ -24,6 +24,7 @@ import {
   type RunnerRuntimePolicy,
   type RuntimeProvisioner,
 } from "./runtime-provisioner.ts";
+import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 import {
   type ContainerEngine,
   createHostWallPlugin,
@@ -56,6 +57,7 @@ export type RunnerArtifactProviderFactory = (
 export type RunnerDaemonOptions = Readonly<{
   configDir: string;
   bootId?: string;
+  runnerVersion?: string;
   workRoot?: string;
   wallMode?: "container" | "host";
   allowedDevices?: readonly string[];
@@ -68,6 +70,7 @@ export type RunnerDaemonOptions = Readonly<{
   onReady?: (info: {
     machineId: string;
     bootId: string;
+    runnerVersion: string;
     wallProofDigest: string;
     devicesCount: number;
   }) => void;
@@ -84,6 +87,7 @@ export type RunnerDaemonOptions = Readonly<{
 export type RunnerDaemonHandle = Readonly<{
   machineId: string;
   bootId: string;
+  runnerVersion: string;
   wallProofDigest: string;
   stop(): Promise<void>;
 }>;
@@ -518,6 +522,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       })
     : undefined;
   const ownsBus = !opts.bus;
+  const runnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
   const bus =
     opts.bus ??
     (await createNatsRunnerBus({
@@ -527,6 +532,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       seed,
       caPem,
       preferWs: process.env.THERMITE_NATS_PREFER_WS === "1",
+      runnerVersion,
       onError,
       ...(active?.wsFactory ? { wsFactory: active.wsFactory } : {}),
       ...(active?.transportLabel ? { transportLabel: active.transportLabel } : {}),
@@ -642,6 +648,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
     bootId,
+    runnerVersion,
     controlUrl,
     ...(active?.forceControlGitProxy ? { forceControlGitProxy: true } : {}),
     bus: workerBus,
@@ -705,6 +712,12 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     opts.signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  opts.onReady?.({ machineId: cfg.machineId, bootId, wallProofDigest: proofDigest, devicesCount });
-  return { machineId: cfg.machineId, bootId, wallProofDigest: proofDigest, stop };
+  opts.onReady?.({
+    machineId: cfg.machineId,
+    bootId,
+    runnerVersion,
+    wallProofDigest: proofDigest,
+    devicesCount,
+  });
+  return { machineId: cfg.machineId, bootId, runnerVersion, wallProofDigest: proofDigest, stop };
 }

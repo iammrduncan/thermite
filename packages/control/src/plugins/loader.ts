@@ -1,9 +1,10 @@
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, rm } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ThermiteError } from "@thermite/core/errors";
 import {
+  compareSemver,
   type PluginApi,
   type PluginHost,
   type PluginManifest,
@@ -13,14 +14,84 @@ import {
   parsePluginManifest,
   type SanitizedThemeCss,
   type ThemeMeta,
+  unfit,
   validateAndSanitizeThemeCss,
 } from "@thermite/core/plugin";
+import { parseSemver } from "@thermite/core/registries";
 import { createPluginSql } from "../record/index.ts";
 import type { SecretsStore } from "../secrets.ts";
 
 export const PLUGIN_SLUG_STRICT_RE = /^[a-z][a-z0-9-]{0,63}$/;
+export const BUILTIN_BUNDLED_PLUGIN_SLUGS: ReadonlySet<string> = new Set([
+  "git-sync",
+  "nats",
+  "dashboards",
+]);
 const FACTORY_EXPORT_RE = /^create[A-Z]\w*Plugin$/;
 const PACKAGE_PREFIX = "@thermite/plugin-";
+const STATIC_RELATIVE_IMPORT_RE =
+  /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:[^'"\n;]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']/m;
+const DYNAMIC_RELATIVE_IMPORT_RE = /\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/;
+
+let esmReloadSeq = 0;
+
+export type PluginSlugMutex = Readonly<{
+  withLock<T>(slug: string, fn: () => Promise<T>): Promise<T>;
+}>;
+
+export function createPluginSlugMutex(): PluginSlugMutex {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    async withLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
+      const prev = tails.get(slug) ?? Promise.resolve();
+      let release!: () => void;
+      const next = new Promise<void>((resolveRelease) => {
+        release = resolveRelease;
+      });
+      const chained = prev.then(() => next);
+      tails.set(slug, chained);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (tails.get(slug) === chained) {
+          tails.delete(slug);
+        }
+      }
+    },
+  };
+}
+
+export function isBundledPluginSlug(
+  slug: string,
+  extraBundledSlugs?: ReadonlySet<string> | readonly string[],
+): boolean {
+  if (BUILTIN_BUNDLED_PLUGIN_SLUGS.has(slug)) return true;
+  if (!extraBundledSlugs) return false;
+  return "has" in extraBundledSlugs
+    ? extraBundledSlugs.has(slug)
+    : extraBundledSlugs.includes(slug);
+}
+
+/**
+ * Checks `minThermite` compatibility against Control's version, matching `runtime.ts`
+ * (prerelease Control like `1.0.0-alpha.0` satisfies non-prerelease `minThermite: "1.0.0"`).
+ */
+export function isMinThermiteCompatible(
+  minThermite: string | undefined,
+  controlVersion: string,
+): boolean {
+  if (!minThermite) return true;
+  const parsedMin = parseSemver(minThermite);
+  const parsedCtl = parseSemver(controlVersion);
+  if (!parsedMin || !parsedCtl) return true;
+  const targetVer =
+    parsedMin.prerelease.length === 0
+      ? `${parsedCtl.major}.${parsedCtl.minor}.${parsedCtl.patch}`
+      : parsedCtl.raw;
+  return compareSemver(parsedMin.raw, targetVer) <= 0;
+}
 
 export type LoadPluginFromDiskOptions = Readonly<{
   pluginsDir: string;
@@ -30,6 +101,25 @@ export type LoadPluginFromDiskOptions = Readonly<{
   pluginHost: PluginHost;
   settings?: Readonly<Record<string, unknown>>;
   onLog?: (msg: string) => void;
+  cacheBust?: boolean;
+}>;
+
+export type ResolveEffectivePluginDirOptions = Readonly<{
+  pluginsDir?: string | null;
+  dataDir?: string | null;
+  bundledSlugs?: ReadonlySet<string> | readonly string[];
+}>;
+
+export type EffectivePluginDirResult = Readonly<{
+  slug: string;
+  source: "overlay" | "bundled";
+  pluginsRoot: string;
+  pluginDir: string;
+  manifest: PluginManifest;
+  bundledDir?: string;
+  bundledManifest?: PluginManifest;
+  overlayDir?: string;
+  overlayManifest?: PluginManifest;
 }>;
 
 export type LoadedThemeMeta = Readonly<{
@@ -160,6 +250,214 @@ export function resolvePluginsDir(
   }
   const repoDefault = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../plugins");
   return isDirSync(repoDefault) ? repoDefault : null;
+}
+
+export function resolvePluginOverlayRoot(dataDir?: string | null): string | null {
+  const trimmed = dataDir?.trim();
+  if (!trimmed) return null;
+  return join(resolve(trimmed), "plugins");
+}
+
+async function isNonSymlinkDir(dirPath: string): Promise<boolean> {
+  const st = await lstat(dirPath).catch(() => null);
+  return Boolean(st && !st.isSymbolicLink() && st.isDirectory());
+}
+
+/**
+ * Shared effective plugin directory resolver used across boot, enable, install, list, update,
+ * and uninstall cleanup:
+ * - Overlay lives at `${THERMITE_DATA_DIR}/plugins/<slug>`.
+ * - NEVER overlays `BUNDLED_PLUGINS` (`git-sync`, `nats`, `dashboards`, or `bundledSlugs`).
+ * - Chooses overlay over `${pluginsDir}/<slug>` ONLY when `overlayVersion >= bundledVersion`.
+ */
+export async function resolveEffectivePluginDir(
+  slug: string,
+  opts: ResolveEffectivePluginDirOptions,
+): Promise<EffectivePluginDirResult | null> {
+  if (!PLUGIN_SLUG_STRICT_RE.test(slug)) return null;
+  if (isBundledPluginSlug(slug, opts.bundledSlugs)) return null;
+
+  let bundledManifest: PluginManifest | null = null;
+  let bundledDir: string | undefined;
+  if (opts.pluginsDir) {
+    try {
+      const candidate = resolveInside(opts.pluginsDir, slug, "Plugin directory");
+      bundledManifest = await readLocalPluginManifest(opts.pluginsDir, slug).catch(() => null);
+      if (bundledManifest) bundledDir = candidate;
+    } catch {
+      bundledManifest = null;
+    }
+  }
+
+  let overlayManifest: PluginManifest | null = null;
+  let overlayDir: string | undefined;
+  const overlayRoot = resolvePluginOverlayRoot(opts.dataDir);
+  if (overlayRoot && (await isNonSymlinkDir(overlayRoot))) {
+    try {
+      const candidate = resolveInside(overlayRoot, slug, "Plugin overlay directory");
+      if (await isNonSymlinkDir(candidate)) {
+        overlayManifest = await readLocalPluginManifest(overlayRoot, slug).catch(() => null);
+        if (overlayManifest) overlayDir = candidate;
+      }
+    } catch {
+      overlayManifest = null;
+    }
+  }
+
+  if (
+    overlayManifest &&
+    overlayDir &&
+    overlayRoot &&
+    bundledManifest &&
+    bundledDir &&
+    opts.pluginsDir
+  ) {
+    if (compareSemver(overlayManifest.version, bundledManifest.version) >= 0) {
+      return {
+        slug,
+        source: "overlay",
+        pluginsRoot: overlayRoot,
+        pluginDir: overlayDir,
+        manifest: overlayManifest,
+        bundledDir,
+        bundledManifest,
+        overlayDir,
+        overlayManifest,
+      };
+    }
+    return {
+      slug,
+      source: "bundled",
+      pluginsRoot: opts.pluginsDir,
+      pluginDir: bundledDir,
+      manifest: bundledManifest,
+      bundledDir,
+      bundledManifest,
+      overlayDir,
+      overlayManifest,
+    };
+  }
+
+  if (overlayManifest && overlayDir && overlayRoot) {
+    return {
+      slug,
+      source: "overlay",
+      pluginsRoot: overlayRoot,
+      pluginDir: overlayDir,
+      manifest: overlayManifest,
+      overlayDir,
+      overlayManifest,
+    };
+  }
+
+  if (bundledManifest && bundledDir && opts.pluginsDir) {
+    return {
+      slug,
+      source: "bundled",
+      pluginsRoot: opts.pluginsDir,
+      pluginDir: bundledDir,
+      manifest: bundledManifest,
+      bundledDir,
+      bundledManifest,
+    };
+  }
+
+  return null;
+}
+
+export async function removePluginOverlay(
+  dataDir: string | null | undefined,
+  slug: string,
+): Promise<boolean> {
+  if (!PLUGIN_SLUG_STRICT_RE.test(slug) || isBundledPluginSlug(slug)) return false;
+  const overlayRoot = resolvePluginOverlayRoot(dataDir);
+  if (!overlayRoot) return false;
+  const rootStat = await lstat(overlayRoot).catch(() => null);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  const target = resolveInside(overlayRoot, slug, "Plugin overlay directory");
+  const targetStat = await lstat(target).catch(() => null);
+  if (!targetStat) return false;
+  await rm(target, { recursive: true, force: true });
+  return true;
+}
+
+/**
+ * Detects whether a JS/TS plugin entry module has relative ESM imports (`./` or `../`), which
+ * stay cached in Node's ESM graph across query-busted entry reloads and therefore warrant an
+ * honest `restartRecommended: true` signal after live reload.
+ */
+export async function detectPluginRelativeImports(
+  pluginDir: string,
+  manifest: PluginManifest,
+): Promise<boolean> {
+  const entryPath = resolveOptionalEntryPath(pluginDir, manifest);
+  if (!entryPath) return false;
+  const source = await readFile(entryPath, "utf8");
+  const stripped = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  return STATIC_RELATIVE_IMPORT_RE.test(stripped) || DYNAMIC_RELATIVE_IMPORT_RE.test(stripped);
+}
+
+/**
+ * Validates a staged plugin directory before swapping it into the writable overlay:
+ * checks `plugin.json` schema, slug/version match, `minThermite` compatibility, and readable
+ * entry/CSS assets.
+ */
+export async function validateStagedPluginDir(
+  pluginDir: string,
+  expectedSlug: string,
+  expectedVersion: string,
+  controlVersion: string,
+): Promise<PluginManifest> {
+  if (!PLUGIN_SLUG_STRICT_RE.test(expectedSlug)) {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid plugin slug "${expectedSlug}".`);
+  }
+  const manifestPath = join(pluginDir, "plugin.json");
+  const st = await lstat(manifestPath).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Staged plugin "${expectedSlug}" is missing plugin.json.`,
+    );
+  }
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(await readFile(manifestPath, "utf8")) as unknown;
+  } catch {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Staged plugin "${expectedSlug}" has invalid JSON in plugin.json.`,
+    );
+  }
+  const manifest = parsePluginManifest(parsedRaw);
+  if (manifest.name !== expectedSlug) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Staged plugin manifest name "${manifest.name}" does not match "${expectedSlug}".`,
+    );
+  }
+  if (manifest.version !== expectedVersion) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Staged plugin manifest version "${manifest.version}" does not match expected "${expectedVersion}".`,
+    );
+  }
+  const ext = manifest.extensions["com.usethermite"];
+  if (!isMinThermiteCompatible(ext.minThermite, controlVersion)) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Plugin "${expectedSlug}" ${manifest.version} requires Thermite >= ${ext.minThermite} (Control is ${controlVersion}).`,
+    );
+  }
+  const hostCompareVer = controlVersion.replace(/-.+$/, "");
+  const bad = unfit(manifest, null, hostCompareVer);
+  if (bad) {
+    throw new ThermiteError("VALIDATION_ERROR", bad.reason, bad);
+  }
+  resolveOptionalEntryPath(pluginDir, manifest);
+  if (ext.css) {
+    await readAndSanitizePluginCss(pluginDir, ext.css, manifest.name);
+  }
+  return manifest;
 }
 
 export function hasLocalPluginManifest(pluginsDir: string, slug: string): boolean {
@@ -357,7 +655,12 @@ export async function loadPluginFromDisk(
     };
   }
 
-  const mod = (await import(pathToFileURL(entryPath as string).href)) as Record<string, unknown>;
+  const baseHref = pathToFileURL(entryPath as string).href;
+  const importUrl =
+    opts.cacheBust !== false
+      ? `${baseHref}?v=${encodeURIComponent(diskManifest.version)}&rev=${++esmReloadSeq}`
+      : baseHref;
+  const mod = (await import(importUrl)) as Record<string, unknown>;
   const { manifest, setup: baseSetup } = resolvePluginDefinition(mod, slug, diskManifest);
   const manifestExt = manifest.extensions["com.usethermite"];
   const cssRel = manifestExt.css ?? diskExt.css;

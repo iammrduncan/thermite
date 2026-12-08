@@ -67,7 +67,7 @@ type PoolAllocationSummary = Readonly<{
   runCount: number;
 }>;
 
-function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolean {
+export function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolean {
   if (filter === "all") return true;
   if (filter === "cuda") {
     return m.devices.some(
@@ -78,11 +78,9 @@ function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolea
   if (filter === "mlx") {
     return m.devices.some((d) => {
       const k = d.kind.toLowerCase();
+      if (k === "cuda") return false;
       return (
-        k === "mps" ||
-        k === "metal" ||
-        k === "mlx" ||
-        Boolean(d.capabilities?.some((c) => /metal|mps|mlx/i.test(c)))
+        k === "metal" || k === "mlx" || Boolean(d.capabilities?.some((c) => /metal|mlx/i.test(c)))
       );
     });
   }
@@ -96,6 +94,7 @@ function matchesSearch(m: Api.MachineSummary, query: string): boolean {
   if (m.machineId.toLowerCase().includes(q)) return true;
   if (m.wallPlugin.toLowerCase().includes(q)) return true;
   if (m.transport?.toLowerCase().includes(q)) return true;
+  if (m.runnerVersion?.toLowerCase().includes(q)) return true;
   return m.devices.some(
     (d) =>
       d.name.toLowerCase().includes(q) ||
@@ -1062,6 +1061,52 @@ export function WallStatusPopover({
   );
 }
 
+export function RunnerUpdatesBanner({
+  runners,
+  controlVersion,
+  upgradeCommand,
+}: {
+  runners: readonly Api.SystemRunnerUpdate[];
+  controlVersion: string;
+  upgradeCommand: string;
+}) {
+  const drifted = runners.filter((r) => r.status === "outdated" || r.status === "incompatible");
+  if (drifted.length === 0) return null;
+  const hasIncompatible = drifted.some((r) => r.status === "incompatible");
+  const allIncompatible = drifted.every((r) => r.status === "incompatible");
+  const heading = allIncompatible
+    ? `${drifted.length} ${drifted.length === 1 ? "runner" : "runners"} incompatible`
+    : hasIncompatible
+      ? `${drifted.length} runners need upgrade`
+      : `${drifted.length} ${drifted.length === 1 ? "runner" : "runners"} outdated`;
+
+  return (
+    <div className="border-b bg-background px-4 py-3 md:px-5">
+      <M.Callout
+        tone={hasIncompatible ? "wrong" : "needs"}
+        data-testid="compute-runner-updates-banner"
+        className="py-2.5"
+      >
+        <div className="flex flex-col gap-2 text-xs text-foreground">
+          <span>
+            <strong>{heading}</strong>{" "}
+            <span className="text-soft">
+              (
+              {drifted
+                .map((r) => (r.runnerVersion ? `${r.name} v${r.runnerVersion}` : r.name))
+                .join(", ")}{" "}
+              vs Control v{controlVersion}). Upgrade without re-enrolling:
+            </span>
+          </span>
+          <div className="rounded-sm border bg-background px-2.5 py-1.5">
+            <M.CopyId id={upgradeCommand} label="runner upgrade command" />
+          </div>
+        </div>
+      </M.Callout>
+    </div>
+  );
+}
+
 export function ComputeView({
   client,
   onNavigate,
@@ -1111,15 +1156,21 @@ export function ComputeView({
   );
 
   const view = useAsync(async () => {
-    const [m, localHost, allRuns] = await Promise.all([
+    const [m, localHost, allRuns, systemUpdates] = await Promise.all([
       client.call("machines.list", {}),
       Api.getLocalHost().catch(() => null),
       client.call("runs.list", {}).catch(() => ({ runs: [] })),
+      Api.getSystemUpdates(client).catch(() => null),
     ]);
-    return { machines: m.machines, localHost, runs: allRuns.runs };
+    return { machines: m.machines, localHost, runs: allRuns.runs, systemUpdates };
   });
   const machines = view.data?.machines ?? [];
   const localHost = view.data?.localHost ?? null;
+  const systemUpdates = view.data?.systemUpdates ?? null;
+  const runnerById = useMemo(
+    () => new Map((systemUpdates?.runners ?? []).map((r) => [r.machineId, r])),
+    [systemUpdates?.runners],
+  );
   const openRuns = (view.data?.runs ?? []).filter(Api.isOpenRun);
   const attachedLocal =
     localHost?.machine && localHost.machine.status !== "retired" ? localHost.machine : null;
@@ -1481,6 +1532,13 @@ export function ComputeView({
               </div>
             ) : (
               <div data-testid="compute-machine-list">
+                {systemUpdates && (
+                  <RunnerUpdatesBanner
+                    runners={systemUpdates.runners}
+                    controlVersion={systemUpdates.control.current}
+                    upgradeCommand={systemUpdates.upgradeCommand}
+                  />
+                )}
                 <div
                   aria-hidden="true"
                   className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
@@ -1519,6 +1577,11 @@ export function ComputeView({
                       machineSummary.cpuCores,
                     );
                     const runtimeSubline = formatRuntimeSubline(m);
+                    const runnerInfo = runnerById.get(m.machineId) ?? null;
+                    const runnerVersion = runnerInfo?.runnerVersion ?? m.runnerVersion ?? null;
+                    const runnerStatus = runnerInfo?.status ?? null;
+                    const isRunnerDrifted =
+                      runnerStatus === "outdated" || runnerStatus === "incompatible";
                     const availableArtifacts = (m.artifacts ?? []).filter((a) => a.available);
                     const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
                     const hasContainerEngine = Boolean(
@@ -1690,6 +1753,33 @@ export function ComputeView({
                                 </span>
                                 <span className="truncate text-[11px] text-quiet lg:pl-6">
                                   {runtimeSubline}
+                                </span>
+                              </>
+                            )}
+                            {(runnerVersion || isRunnerDrifted) && (
+                              <>
+                                <span aria-hidden="true" className="lg:hidden">
+                                  ·
+                                </span>
+                                <span
+                                  data-testid={`machine-runner-version-${m.machineId}`}
+                                  className="inline-flex flex-wrap items-center gap-1.5 text-[11px] lg:pl-6"
+                                >
+                                  {runnerVersion && (
+                                    <span className={isRunnerDrifted ? "text-soft" : "text-quiet"}>
+                                      runner v{runnerVersion}
+                                    </span>
+                                  )}
+                                  {isRunnerDrifted && (
+                                    <M.Status
+                                      tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
+                                      className="font-sans text-[11px]"
+                                    >
+                                      {runnerStatus === "incompatible"
+                                        ? "Incompatible"
+                                        : "Outdated"}
+                                    </M.Status>
+                                  )}
                                 </span>
                               </>
                             )}
