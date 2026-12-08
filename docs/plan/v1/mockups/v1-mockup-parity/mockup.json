@@ -1,7 +1,7 @@
 {
   "id": "v1-mockup-parity",
   "title": "v1 Mockup Parity (Waves A–E)",
-  "summary": "Real inline patches for curated templates (Wave A), inline plugin/Control/runner updates (Wave B), optional Skills & MCP (Wave C), inline Explorer Phase B dashboards & streaming export (Wave D), and Magnesium/UI parity fixes (Wave E).",
+  "summary": "Real inline patches for curated templates (Wave A), inline plugin/Control/runner updates (Wave B), optional Skills & MCP (Wave C), Explorer Saved Views & streaming export + bundled default-ON Dashboards plugin in side nav (Wave D), and Magnesium/UI parity fixes (Wave E).",
   "phaseDoc": "docs/plan/v1/phases/v1-mockup-parity.md",
   "baseCommit": "b1329b941082c50a1f2daf3161ba73ff7a14fd40",
   "defaultScenario": "active-lab",
@@ -40,33 +40,19 @@
       "id": "wave-d-explorer",
       "label": "6. Explorer",
       "hash": "#/explorer",
+      "wave": "Wave D + E"
+    },
+    {
+      "id": "wave-d-dashboards",
+      "label": "7. Dashboards",
+      "hash": "#/plugins/dashboards",
       "wave": "Wave D"
     },
     {
       "id": "wave-e-home",
-      "label": "7. Home",
+      "label": "8. Home",
       "hash": "#/",
       "wave": "Wave E"
-    }
-  ],
-  "toggles": [
-    {
-      "id": "skillsMcp",
-      "label": "Skills",
-      "defaultValue": "on",
-      "options": [
-        { "value": "on", "label": "ON" },
-        { "value": "off", "label": "OFF" }
-      ]
-    },
-    {
-      "id": "offline",
-      "label": "Offline",
-      "defaultValue": "off",
-      "options": [
-        { "value": "off", "label": "OFF" },
-        { "value": "on", "label": "ON" }
-      ]
     }
   ],
   "notes": [
@@ -225,19 +211,34 @@
     },
     {
       "paths": ["#/explorer"],
-      "title": "Inline Explorer Phase B (Dashboards, Saved Views & Flat Inspector)",
+      "title": "Explorer — Saved Views, Streaming Export & Flat Inspector",
       "wave": "Wave D + Wave E",
       "req": "REQ-104 / REQ-089 · REQ-105",
       "surface": "packages/ui/src/app/ExplorerView.tsx (inline ui.patch)",
       "slots": ["Core IA: Explorer"],
-      "whatChanges": "Patched inline in ExplorerView.tsx: (1) Flattens the Logs & Events right Inspector (eliminating double-bordered box-inside-a-box cards on System & Messages / Tool Calls / Assistant Response and removing decorative arrows). (2) Adds Saved Views + Save View in Logs & Events and a dedicated Dashboards workbench listing Built-in starters (read-only with Duplicate & edit) + Custom dashboards (All dashboards directory, + New dashboard, Edit mode with drag-and-drop & ←/→ reorder, ⅓ | ½ | Full resize, + Add widget & Edit widget builder modal, Save changes, Save as…, Delete, and click-to-drill-down to Logs & Events).",
-      "why": "Keeps Logs & Events as the fast default while giving operators the full dashboard authoring lifecycle (list, create, edit, rearrange, resize, save/save-as, delete) and eliminating visual box-in-box noise in the inspector.",
+      "whatChanges": "Patched inline in ExplorerView.tsx: keeps Explorer laser-focused on Logs & Events (Dashboards now live in their own bundled default-ON plugin in the side nav), adds Saved Views + Save View right in the WorkbenchBar, flattens the right Inspector (eliminating box-inside-a-box cards on System & Messages / Tool Calls / Assistant Response and removing decorative arrows), and upgrades Export to streaming JSONL/CSV + Git frontier clone link.",
+      "why": "Separating Dashboards into its own bundled nav.item plugin keeps Explorer fast and focused on log/event triage while removing visual box-in-box clutter in the inspector.",
       "checks": [
-        "Click an LLM row in Logs & Events and inspect the flat System & Messages / Tool Calls / Assistant Response sections (0 nested boxes).",
-        "Switch to Dashboards: open All dashboards (4), click Duplicate & edit on a Built-in starter (or open CUDA Port — Watchlist -> Edit), rearrange widgets via drag or ←/→, resize ⅓/½/Full, + Add widget, Edit a widget, Save changes, and Save as….",
-        "Click any bar or table row in Dashboards reading mode to drill straight back into Logs & Events with that filter chip applied."
+        "Click an LLM request row and verify System & Messages, Tool Calls, and Assistant Response render flat without nested boxes.",
+        "Switch Saved views or click the bookmark button to save the current filter as a named view.",
+        "Click Export to inspect the JSONL/CSV streaming export + Git clone dialog."
+      ]
+    },
+    {
+      "paths": ["#/plugins/dashboards"],
+      "title": "Core Dashboards Plugin (Side Nav · nav.item)",
+      "wave": "Wave D",
+      "req": "REQ-104 / REQ-089",
+      "surface": "plugins/dashboards · nav.item (#/plugins/dashboards)",
+      "slots": ["nav.item"],
+      "whatChanges": "Dashboards ships as a Core plugin (always enabled; cannot be disabled or uninstalled in Setup › Plugins), mounting directly in the left sidebar via the locked nav.item slot separate from Explorer. Includes Built-in read-only starters (Token & LLM Request Analytics with Last 20 LLM Requests content preview, Run Reliability & Failure Triage, Compute & GPU Utilization) + custom dashboards, All dashboards directory, Duplicate & edit, + New dashboard, Edit mode (drag-and-drop & ←/→ rearrange, ⅓ | ½ | Full resize, + Add widget & Edit widget modal supporting both Explorer query tables via logs.query with saved view/query/row limit/sort/columns/content preview AND aggregated rollups via analytics.query, Save changes, Save as…, Delete), and click-to-drill-down directly into Explorer (including opening individual LLM request payloads).",
+      "why": "Dashboards shouldn't be buried inside Explorer: making it a Core plugin gives it first-class presence in the side nav using the existing nav.item slot while keeping dashboard tables (plugin_dashboards) and chart.js cleanly isolated on PluginApi.",
+      "checks": [
+        "Confirm Dashboards appears directly in the left sidebar separate from Explorer, and shows a Core badge (with no Disable/Uninstall buttons) in Setup › Plugins.",
+        "Open All dashboards (4), click Duplicate & edit on a Built-in starter (or open CUDA Port — Watchlist -> Edit), rearrange widgets, resize ⅓/½/Full, + Add widget (test Table -> Explorer query rows vs Aggregated rollup), Edit a widget, Save changes, and Save as….",
+        "Click any row in Last 20 LLM Requests to open its full Prompt / Response payload directly in Explorer."
       ],
-      "openQuestion": "Confirm single MIT UI dep chart.js@^4.6.2 strictly inside lazy @iammrduncan/magnesium/charts."
+      "openQuestion": "Confirm Core plugins/dashboards (plugin_dashboards schema + chart.js@^4.6.2 strictly inside the plugin bundle, non-disableable/non-uninstallable)."
     },
     {
       "paths": ["#/", "#/home"],

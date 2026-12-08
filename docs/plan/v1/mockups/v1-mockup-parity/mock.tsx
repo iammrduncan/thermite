@@ -1,10 +1,19 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  CheckIcon,
   ChevronDownIcon,
+  CopyIcon,
   FileTextIcon,
   FolderIcon,
+  GripVerticalIcon,
+  LayoutDashboardIcon,
+  LayoutGridIcon,
   LockIcon,
+  MoreHorizontalIcon,
+  PencilIcon,
   PlugIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -13,8 +22,8 @@ import {
   WifiOffIcon,
   WrenchIcon,
 } from "lucide-react";
-import { type FormEvent, useState, useSyncExternalStore } from "react";
-import { registerSlot } from "../app/plugin-bridge.ts";
+import { type FormEvent, useEffect, useState, useSyncExternalStore } from "react";
+import { registerSlot, registerTab, unregisterPlugin } from "../app/plugin-bridge.ts";
 import type { MockupPhaseMockModule } from "./phase-types.ts";
 
 interface TemplateSeed {
@@ -742,7 +751,28 @@ function AddMcpServerDialog({
   );
 }
 
-function SkillsMcpSetupSection({ offline }: { offline: boolean }) {
+let liveOfflineMode = false;
+const offlineListeners = new Set<() => void>();
+
+function setLiveOfflineMode(next: boolean) {
+  if (liveOfflineMode === next) return;
+  liveOfflineMode = next;
+  for (const fn of offlineListeners) fn();
+}
+
+function useLiveOfflineMode(): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      offlineListeners.add(cb);
+      return () => offlineListeners.delete(cb);
+    },
+    () => liveOfflineMode,
+    () => liveOfflineMode,
+  );
+}
+
+function SkillsMcpSetupSection() {
+  const offline = useLiveOfflineMode();
   const { skills, mcps } = useSkillsMcpStore();
   const [addSkillOpen, setAddSkillOpen] = useState(false);
   const [addMcpOpen, setAddMcpOpen] = useState(false);
@@ -1407,15 +1437,2344 @@ function SkillsMcpCampaignOverrideCard() {
   );
 }
 
+
+// ── Bundled Core Plugin: Dashboards (nav.item · #/plugins/dashboards) ─────────
+
+type DashboardWidgetSpan = 4 | 6 | 12;
+type DashboardDataset = "llm_requests" | "attempts" | "logs" | "events" | "machines";
+type DashboardChartType = "bar" | "line" | "stat" | "table";
+type DashboardAgg = "count" | "sum" | "avg" | "p50" | "p95" | "min" | "max";
+type TableSourceMode = "query" | "rollup";
+type TableSortOrder = "newest" | "oldest" | "slowest";
+type TableColumnId = "time" | "source" | "run" | "metrics" | "content";
+
+const TABLE_COLUMN_OPTIONS: readonly { readonly id: TableColumnId; readonly label: string }[] = [
+  { id: "time", label: "Time" },
+  { id: "source", label: "Model / Source" },
+  { id: "run", label: "Run" },
+  { id: "metrics", label: "Tokens / Latency" },
+  { id: "content", label: "Content preview" },
+];
+
+const DASHBOARD_SAVED_VIEW_PRESETS: readonly {
+  readonly id: string;
+  readonly label: string;
+  readonly query: string;
+}[] = [
+  { id: "custom", label: "Custom query", query: "" },
+  { id: "llm-spend", label: "LLM requests & spend", query: "source:llm_request" },
+  { id: "errors-24h", label: "Errors & warnings", query: "stream:stderr OR level:error" },
+  { id: "cuda-builds", label: "CUDA compile failures", query: "warp_tile" },
+  { id: "all", label: "All activity", query: "" },
+];
+
+interface ExplorerDashboardWidget {
+  readonly id: string;
+  readonly title: string;
+  readonly dataset: DashboardDataset;
+  readonly chartType: DashboardChartType;
+  readonly agg: DashboardAgg;
+  readonly metric: string;
+  readonly groupBy: string;
+  readonly span: DashboardWidgetSpan;
+  readonly tableMode?: TableSourceMode;
+  readonly explorerQuery?: string;
+  readonly savedViewId?: string;
+  readonly rowLimit?: 10 | 20 | 50 | 100;
+  readonly rowSort?: TableSortOrder;
+  readonly columns?: readonly TableColumnId[];
+}
+
+function formatWidgetSubtitle(w: ExplorerDashboardWidget): string {
+  if (w.chartType === "table" && (w.tableMode ?? "query") === "query") {
+    const q = w.explorerQuery?.trim() || "all activity";
+    const limit = w.rowLimit ?? 20;
+    const sortLabel =
+      w.rowSort === "oldest" ? "oldest" : w.rowSort === "slowest" ? "slowest" : "newest";
+    return `logs.query · ${q} · limit ${limit} (${sortLabel})`;
+  }
+  return `${w.dataset} · ${w.agg}(${w.metric})${w.groupBy !== "none" ? ` by ${w.groupBy}` : ""}`;
+}
+
+interface ExplorerDashboard {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly builtin: boolean;
+  readonly updatedAt: string;
+  readonly widgets: readonly ExplorerDashboardWidget[];
+}
+
+const DATASET_METRICS: Record<DashboardDataset, readonly { value: string; label: string }[]> = {
+  llm_requests: [
+    { value: "cost_usd", label: "Cost (USD)" },
+    { value: "tokens_total", label: "Total tokens" },
+    { value: "duration_ms", label: "Latency (ms)" },
+    { value: "ttft_ms", label: "TTFT (ms)" },
+  ],
+  attempts: [
+    { value: "count", label: "Attempt count" },
+    { value: "metric_delta", label: "Metric delta" },
+  ],
+  logs: [{ value: "count", label: "Log line count" }],
+  events: [{ value: "count", label: "Event count" }],
+  machines: [
+    { value: "gpu_util_pct", label: "GPU utilization (%)" },
+    { value: "gpu_mem_gib", label: "VRAM allocated (GiB)" },
+    { value: "gpu_temp_c", label: "GPU temperature (°C)" },
+  ],
+};
+
+const DATASET_GROUP_BYS: Record<DashboardDataset, readonly { value: string; label: string }[]> = {
+  llm_requests: [
+    { value: "model", label: "Model" },
+    { value: "run_id", label: "Run" },
+    { value: "role", label: "Agent role" },
+    { value: "none", label: "None (overall)" },
+  ],
+  attempts: [
+    { value: "run_id", label: "Campaign / run" },
+    { value: "outcome", label: "Outcome" },
+    { value: "none", label: "None (overall)" },
+  ],
+  logs: [
+    { value: "stream", label: "Stream" },
+    { value: "level", label: "Level" },
+    { value: "run_id", label: "Run" },
+    { value: "none", label: "None (overall)" },
+  ],
+  events: [
+    { value: "event_type", label: "Event type" },
+    { value: "run_id", label: "Run" },
+    { value: "none", label: "None (overall)" },
+  ],
+  machines: [
+    { value: "machine_id", label: "Machine" },
+    { value: "device", label: "Device" },
+    { value: "none", label: "None (overall)" },
+  ],
+};
+
+const INITIAL_DASHBOARDS: readonly ExplorerDashboard[] = [
+  {
+    id: "dash-llm-analytics",
+    name: "Token & LLM Request Analytics",
+    description: "Token spend, latency percentiles, and heaviest LLM requests across active runs.",
+    builtin: true,
+    updatedAt: "Built-in starter",
+    widgets: [
+      {
+        id: "w-llm-cost",
+        title: "Token Usage & Spend by Model",
+        dataset: "llm_requests",
+        chartType: "bar",
+        agg: "sum",
+        metric: "cost_usd",
+        groupBy: "model",
+        span: 6,
+      },
+      {
+        id: "w-llm-latency",
+        title: "p50 / p95 Request Latency",
+        dataset: "llm_requests",
+        chartType: "line",
+        agg: "p95",
+        metric: "duration_ms",
+        groupBy: "role",
+        span: 6,
+      },
+      {
+        id: "w-llm-table",
+        title: "Last 20 LLM Requests",
+        dataset: "llm_requests",
+        chartType: "table",
+        agg: "count",
+        metric: "duration_ms",
+        groupBy: "none",
+        span: 12,
+        tableMode: "query",
+        savedViewId: "llm-spend",
+        explorerQuery: "source:llm_request",
+        rowLimit: 20,
+        rowSort: "newest",
+        columns: ["time", "source", "run", "metrics", "content"],
+      },
+    ],
+  },
+  {
+    id: "dash-reliability",
+    name: "Run Reliability & Failure Triage",
+    description: "Promotion rate, stderr spikes, and outcome breakdowns across campaigns.",
+    builtin: true,
+    updatedAt: "Built-in starter",
+    widgets: [
+      {
+        id: "w-rel-promo",
+        title: "Promotion Rate",
+        dataset: "attempts",
+        chartType: "stat",
+        agg: "avg",
+        metric: "count",
+        groupBy: "outcome",
+        span: 4,
+      },
+      {
+        id: "w-rel-errors",
+        title: "Error & Stderr Lines",
+        dataset: "logs",
+        chartType: "stat",
+        agg: "count",
+        metric: "count",
+        groupBy: "level",
+        span: 4,
+      },
+      {
+        id: "w-rel-events",
+        title: "Frontier Promotions",
+        dataset: "events",
+        chartType: "stat",
+        agg: "count",
+        metric: "count",
+        groupBy: "event_type",
+        span: 4,
+      },
+      {
+        id: "w-rel-outcomes",
+        title: "Attempt Outcomes by Campaign",
+        dataset: "attempts",
+        chartType: "bar",
+        agg: "count",
+        metric: "count",
+        groupBy: "run_id",
+        span: 6,
+      },
+      {
+        id: "w-rel-streams",
+        title: "Log Volume by Stream",
+        dataset: "logs",
+        chartType: "bar",
+        agg: "count",
+        metric: "count",
+        groupBy: "stream",
+        span: 6,
+      },
+      {
+        id: "w-rel-recent-errors",
+        title: "Recent Errors & Stderr",
+        dataset: "logs",
+        chartType: "table",
+        agg: "count",
+        metric: "count",
+        groupBy: "none",
+        span: 12,
+        tableMode: "query",
+        savedViewId: "errors-24h",
+        explorerQuery: "stream:stderr OR level:error",
+        rowLimit: 20,
+        rowSort: "newest",
+        columns: ["time", "source", "run", "content"],
+      },
+    ],
+  },
+  {
+    id: "dash-compute",
+    name: "Compute & GPU Utilization",
+    description: "Fleet GPU utilization trends, VRAM allocation, and machine thermal health.",
+    builtin: true,
+    updatedAt: "Built-in starter",
+    widgets: [
+      {
+        id: "w-gpu-util",
+        title: "Fleet GPU Utilization (%)",
+        dataset: "machines",
+        chartType: "line",
+        agg: "avg",
+        metric: "gpu_util_pct",
+        groupBy: "machine_id",
+        span: 6,
+      },
+      {
+        id: "w-gpu-vram",
+        title: "VRAM Allocated by Machine",
+        dataset: "machines",
+        chartType: "bar",
+        agg: "max",
+        metric: "gpu_mem_gib",
+        groupBy: "machine_id",
+        span: 6,
+      },
+      {
+        id: "w-gpu-table",
+        title: "Machine Telemetry Snapshot",
+        dataset: "machines",
+        chartType: "table",
+        tableMode: "rollup",
+        agg: "avg",
+        metric: "gpu_util_pct",
+        groupBy: "machine_id",
+        span: 12,
+      },
+    ],
+  },
+  {
+    id: "dash-cuda-watchlist",
+    name: "CUDA Port — Watchlist",
+    description: "Custom dashboard tracking FP8 GEMM kernel latency and agent spend.",
+    builtin: false,
+    updatedAt: "Updated 12m ago",
+    widgets: [
+      {
+        id: "w-cuda-roles",
+        title: "Token Spend by Agent Role",
+        dataset: "llm_requests",
+        chartType: "bar",
+        agg: "sum",
+        metric: "cost_usd",
+        groupBy: "role",
+        span: 6,
+      },
+      {
+        id: "w-cuda-outcomes",
+        title: "Attempt Progress by Run",
+        dataset: "attempts",
+        chartType: "bar",
+        agg: "count",
+        metric: "count",
+        groupBy: "run_id",
+        span: 6,
+      },
+    ],
+  },
+];
+
+interface ResolvedWidgetData {
+  readonly headline: string;
+  readonly subtext: string;
+  readonly bars?: readonly {
+    readonly label: string;
+    readonly value: string;
+    readonly pct: number;
+    readonly drill?: { readonly key: string; readonly value: string };
+  }[];
+  readonly series?: {
+    readonly labels: readonly string[];
+    readonly primary: readonly number[];
+    readonly secondary?: readonly number[];
+    readonly primaryLabel: string;
+    readonly secondaryLabel?: string;
+    readonly unit: string;
+  };
+  readonly table?: {
+    readonly headers: readonly string[];
+    readonly rows: readonly {
+      readonly cells: readonly string[];
+      readonly drill?: { readonly key: string; readonly value: string };
+    }[];
+  };
+}
+
+function resolveWidgetData(w: ExplorerDashboardWidget): ResolvedWidgetData {
+  if (w.chartType === "stat") {
+    if (w.dataset === "attempts") {
+      return { headline: "68.8%", subtext: "11 promoted · 1 held · 4 discarded" };
+    }
+    if (w.dataset === "logs") {
+      return { headline: "14", subtext: "Error & stderr lines across 3 active runs" };
+    }
+    if (w.dataset === "events") {
+      return { headline: "11", subtext: "Frontier promotions · 0 rollback incidents" };
+    }
+    if (w.dataset === "machines") {
+      return { headline: "74%", subtext: "Mean GPU utilization across 4 active GPUs" };
+    }
+    return { headline: "$5.57", subtext: "640k tokens · 94% prompt cache hit rate" };
+  }
+
+  if (w.chartType === "line") {
+    if (w.dataset === "machines") {
+      return {
+        headline: "74% avg · 92% peak",
+        subtext: "1-minute rollups across gpu-node-a and gpu-node-b",
+        series: {
+          labels: ["10:00", "10:30", "11:00", "11:30", "12:00", "12:30"],
+          primary: [64, 72, 85, 92, 78, 81],
+          secondary: [42, 48, 56, 61, 52, 58],
+          primaryLabel: "gpu-node-a",
+          secondaryLabel: "gpu-node-b",
+          unit: "%",
+        },
+      };
+    }
+    return {
+      headline: "p50 1.42s · p95 2.41s",
+      subtext: "End-to-end model response duration across worker & teacher turns",
+      series: {
+        labels: ["10:00", "10:30", "11:00", "11:30", "12:00", "12:30"],
+        primary: [2150, 2380, 2610, 2490, 2240, 2410],
+        secondary: [1280, 1390, 1510, 1460, 1340, 1420],
+        primaryLabel: "p95",
+        secondaryLabel: "p50",
+        unit: "ms",
+      },
+    };
+  }
+
+  if (w.chartType === "table") {
+    const mode: TableSourceMode = w.tableMode ?? "query";
+    if (mode === "query") {
+      const q = (w.explorerQuery ?? "").toLowerCase();
+      const limit = w.rowLimit ?? 20;
+      const cols: readonly TableColumnId[] =
+        w.columns && w.columns.length > 0
+          ? w.columns
+          : ["time", "source", "run", "metrics", "content"];
+      const isErrQuery = q.includes("stderr") || q.includes("error") || q.includes("warp_tile");
+      const isAllQuery = !q.trim();
+
+      const rawRows = isErrQuery
+        ? [
+            {
+              time: "17:51:00",
+              source: "attempt·stderr",
+              run: "cuda-kernel-port",
+              metrics: "exit 1",
+              content: "bench_fp8: measured 404.8 TFLOP/s (target >= 420.0 TFLOP/s)",
+              drill: { key: "stream", value: "stderr" },
+            },
+            {
+              time: "17:44:12",
+              source: "attempt·stderr",
+              run: "cuda-kernel-port",
+              metrics: "nvcc warn",
+              content: "kernels/fp8_gemm.cu(184): register spill 24 bytes in epilogue warp_tile",
+              drill: { key: "run", value: "run_goal_cuda" },
+            },
+            {
+              time: "17:31:05",
+              source: "prepare·stderr",
+              run: "matmul-cpu",
+              metrics: "warn",
+              content: "cc: vectorization hint ignored on fallback loop (-O3 -march=native)",
+              drill: { key: "run", value: "run_hc_matmul" },
+            },
+          ]
+        : isAllQuery
+          ? [
+              {
+                time: "17:51:00",
+                source: "attempt·stderr",
+                run: "cuda-kernel-port",
+                metrics: "g_throughput",
+                content: "bench_fp8: measured 404.8 TFLOP/s (target >= 420.0 TFLOP/s)",
+                drill: { key: "run", value: "run_goal_cuda" },
+              },
+              {
+                time: "17:48:00",
+                source: "attempt·stdout",
+                run: "matmul-cpu",
+                metrics: "6.120 ms",
+                content: "bench: time_ms=6.120 max_abs_err=2.1e-7 (promoted champion)",
+                drill: { key: "run", value: "run_hc_matmul" },
+              },
+              {
+                time: "17:45:00",
+                source: "claude-sonnet-4-6",
+                run: "cuda-kernel-port",
+                metrics: "14.4k tok · 2.41s",
+                content: "Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128",
+                drill: { key: "request", value: "llm_req_01" },
+              },
+            ]
+          : [
+              {
+                time: "17:45:00",
+                source: "claude-sonnet-4-6",
+                run: "cuda-kernel-port",
+                metrics: "14.4k tok · 2,410 ms",
+                content: "USER: Inspect epilogue register usage in kernels/fp8_gemm.cu → Spotted 24-byte spill; vectorizing STG.128 stores.",
+                drill: { key: "request", value: "llm_req_01" },
+              },
+              {
+                time: "17:42:18",
+                source: "gpt-4.1",
+                run: "kv-cache-quant",
+                metrics: "19.1k tok · 1,850 ms",
+                content: "TEACHER: Compare 2-bit asymmetric key quantization with FP8 attention sinks across 128k context lengths.",
+                drill: { key: "model", value: "gpt-4.1" },
+              },
+              {
+                time: "17:39:04",
+                source: "claude-sonnet-4-6",
+                run: "matmul-cpu",
+                metrics: "11.2k tok · 1,420 ms",
+                content: "USER: Unroll 4x8 AVX2 micro-kernel and prefetch next B panel → Reduced time_ms from 6.84 to 6.12.",
+                drill: { key: "model", value: "claude-sonnet-4-6" },
+              },
+              {
+                time: "17:34:51",
+                source: "llama-3.3-70b",
+                run: "matmul-cpu",
+                metrics: "6.4k tok · 610 ms",
+                content: "AUDITOR: Checked diff against editable_paths and benchmark harness integrity — clean.",
+                drill: { key: "source", value: "llm_request" },
+              },
+            ];
+
+      const ordered = w.rowSort === "oldest" ? [...rawRows].reverse() : rawRows;
+      const headerMap: Record<TableColumnId, string> = {
+        time: "Time",
+        source: isErrQuery ? "Source" : "Model / Source",
+        run: "Run",
+        metrics: isErrQuery ? "Status" : "Tokens / Latency",
+        content: "Content preview",
+      };
+      return {
+        headline: `${ordered.length} matching rows (limit ${limit})`,
+        subtext: "Live Explorer query — click any row to open its full payload in Explorer",
+        table: {
+          headers: cols.map((c) => headerMap[c]),
+          rows: ordered.map((r) => ({
+            cells: cols.map((c) => r[c]),
+            drill: r.drill,
+          })),
+        },
+      };
+    }
+
+    if (w.dataset === "machines") {
+      return {
+        headline: "3 online machines",
+        subtext: "Aggregated rollup — click any machine row to filter Explorer",
+        table: {
+          headers: ["Machine", "Devices", "GPU util", "Peak temp", "Active"],
+          rows: [
+            {
+              cells: ["gpu-node-a", "2× H100 80GB", "84%", "67°C", "1 job"],
+              drill: { key: "machine", value: "m_gpu_a" },
+            },
+            {
+              cells: ["gpu-node-b", "1× A100 80GB", "58%", "59°C", "Idle"],
+              drill: { key: "machine", value: "m_gpu_b" },
+            },
+            {
+              cells: ["mac-studio-01", "M3 Ultra GPU", "41%", "52°C", "Idle"],
+              drill: { key: "machine", value: "m_mac_01" },
+            },
+          ],
+        },
+      };
+    }
+    return {
+      headline: "3 grouped buckets",
+      subtext: "Aggregated rollup — click any row to filter Explorer",
+      table: {
+        headers: ["Group", "Requests", "Total tokens", "Est. cost", "p95 latency"],
+        rows: [
+          {
+            cells: ["claude-sonnet-4-6", "184", "390k", "$3.26", "2,410 ms"],
+            drill: { key: "model", value: "claude-sonnet-4-6" },
+          },
+          {
+            cells: ["gpt-4.1", "89", "195k", "$2.31", "1,850 ms"],
+            drill: { key: "model", value: "gpt-4.1" },
+          },
+          {
+            cells: ["llama-3.3-70b", "39", "55k", "$0.00", "610 ms"],
+            drill: { key: "model", value: "llama-3.3-70b" },
+          },
+        ],
+      },
+    };
+  }
+
+  // Bar charts
+  if (w.dataset === "machines") {
+    return {
+      headline: "194 / 336 GiB",
+      subtext: "Click a bar to filter Logs & Events by machine",
+      bars: [
+        {
+          label: "gpu-node-a (2× H100)",
+          value: "112 / 160 GiB",
+          pct: 70,
+          drill: { key: "machine", value: "m_gpu_a" },
+        },
+        {
+          label: "gpu-node-b (1× A100)",
+          value: "48 / 80 GiB",
+          pct: 60,
+          drill: { key: "machine", value: "m_gpu_b" },
+        },
+        {
+          label: "mac-studio-01 (M3 Ultra)",
+          value: "34 / 96 GiB",
+          pct: 35,
+          drill: { key: "machine", value: "m_mac_01" },
+        },
+      ],
+    };
+  }
+  if (w.dataset === "attempts") {
+    return {
+      headline: "11 promoted · 1 held",
+      subtext: "Click a campaign bar to inspect its logs",
+      bars: [
+        {
+          label: "matmul-cpu (Hill-Climb)",
+          value: "8 / 16 promoted",
+          pct: 84,
+          drill: { key: "run", value: "run_hc_matmul" },
+        },
+        {
+          label: "cuda-kernel-port (Goal)",
+          value: "3 / 4 goals met",
+          pct: 75,
+          drill: { key: "run", value: "run_goal_cuda" },
+        },
+        {
+          label: "kv-cache-quant-survey",
+          value: "2 questions active",
+          pct: 48,
+          drill: { key: "run", value: "run_res_kv" },
+        },
+      ],
+    };
+  }
+  if (w.dataset === "logs") {
+    return {
+      headline: "1,482 lines",
+      subtext: "Click a stream bar to filter Logs & Events",
+      bars: [
+        { label: "stdout", value: "914 lines", pct: 86, drill: { key: "stream", value: "stdout" } },
+        { label: "llm", value: "312 requests", pct: 52, drill: { key: "stream", value: "llm" } },
+        { label: "event", value: "242 events", pct: 40, drill: { key: "stream", value: "event" } },
+        { label: "stderr", value: "14 errors", pct: 12, drill: { key: "stream", value: "stderr" } },
+      ],
+    };
+  }
+  if (w.dataset === "events") {
+    return {
+      headline: "242 domain events",
+      subtext: "Click a row to filter Logs & Events",
+      bars: [
+        { label: "attempt.completed", value: "118", pct: 82, drill: { key: "source", value: "domain_event" } },
+        { label: "run.frontier_updated", value: "11", pct: 38, drill: { key: "source", value: "domain_event" } },
+        { label: "teacher.triggered", value: "6", pct: 20, drill: { key: "source", value: "domain_event" } },
+      ],
+    };
+  }
+  if (w.groupBy === "role") {
+    return {
+      headline: "$5.57 total",
+      subtext: "Click a role bar to filter LLM requests",
+      bars: [
+        { label: "worker", value: "$3.82 (69%)", pct: 80, drill: { key: "source", value: "llm_request" } },
+        { label: "teacher", value: "$1.41 (25%)", pct: 42, drill: { key: "source", value: "llm_request" } },
+        { label: "auditor", value: "$0.34 (6%)", pct: 14, drill: { key: "source", value: "llm_request" } },
+      ],
+    };
+  }
+  return {
+    headline: "640k tok · $5.57",
+    subtext: "Click a model bar to drill into Logs & Events",
+    bars: [
+      {
+        label: "claude-sonnet-4-6",
+        value: "$3.26 · 390k tok",
+        pct: 78,
+        drill: { key: "model", value: "claude-sonnet-4-6" },
+      },
+      {
+        label: "gpt-4.1",
+        value: "$2.31 · 195k tok",
+        pct: 54,
+        drill: { key: "model", value: "gpt-4.1" },
+      },
+      {
+        label: "llama.cpp (local)",
+        value: "$0.00 · 55k tok",
+        pct: 16,
+        drill: { key: "model", value: "llama-3.3-70b" },
+      },
+    ],
+  };
+}
+
+function DashboardLineChart({
+  series,
+}: {
+  series: NonNullable<ResolvedWidgetData["series"]>;
+}) {
+  const allVals = [...series.primary, ...(series.secondary ?? [])];
+  const maxVal = Math.max(1, ...allVals);
+  const minVal = Math.min(0, ...allVals);
+  const span = Math.max(1, maxVal - minVal);
+  const w = 420;
+  const h = 116;
+  const padX = 14;
+  const padY = 12;
+  const plotW = w - padX * 2;
+  const plotH = h - padY * 2;
+
+  const toPoints = (vals: readonly number[]) =>
+    vals
+      .map((v, i) => {
+        const x = padX + (vals.length <= 1 ? plotW / 2 : (i / (vals.length - 1)) * plotW);
+        const y = padY + plotH - ((v - minVal) / span) * plotH;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="h-28 w-full overflow-visible"
+        role="img"
+        aria-label={`${series.primaryLabel} trend chart`}
+      >
+        {[0, 0.5, 1].map((frac) => {
+          const y = padY + frac * plotH;
+          return (
+            <line
+              key={frac}
+              x1={padX}
+              x2={w - padX}
+              y1={y}
+              y2={y}
+              stroke="var(--border)"
+              strokeDasharray="2 3"
+              strokeWidth="1"
+            />
+          );
+        })}
+        {series.secondary && (
+          <polyline
+            fill="none"
+            stroke="var(--muted-foreground)"
+            strokeWidth="1.75"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={toPoints(series.secondary)}
+          />
+        )}
+        <polyline
+          fill="none"
+          stroke="var(--brand-accent)"
+          strokeWidth="2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={toPoints(series.primary)}
+        />
+      </svg>
+      <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-quiet">
+        <span>{series.labels[0]}</span>
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 text-foreground">
+            <span className="h-0.5 w-3 bg-brand-accent" aria-hidden="true" />
+            {series.primaryLabel} ({series.primary[series.primary.length - 1]}
+            {series.unit})
+          </span>
+          {series.secondary && series.secondaryLabel && (
+            <span className="inline-flex items-center gap-1.5 text-quiet">
+              <span className="h-0.5 w-3 bg-muted-foreground" aria-hidden="true" />
+              {series.secondaryLabel} ({series.secondary[series.secondary.length - 1]}
+              {series.unit})
+            </span>
+          )}
+        </div>
+        <span>{series.labels[series.labels.length - 1]}</span>
+      </div>
+    </div>
+  );
+}
+
+function DashboardWidgetBody({
+  widget,
+  interactive,
+  onDrillDown,
+}: {
+  widget: ExplorerDashboardWidget;
+  interactive: boolean;
+  onDrillDown?: (key: string, value: string) => void;
+}) {
+  const data = resolveWidgetData(widget);
+  return (
+    <div className="flex flex-1 flex-col gap-3">
+      <div className="font-mono text-lg font-semibold text-foreground tabular-nums">
+        {data.headline}
+      </div>
+
+      {data.bars && (
+        <div className="space-y-2">
+          {data.bars.map((b) => {
+            const clickable = Boolean(interactive && b.drill && onDrillDown);
+            const inner = (
+              <>
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="truncate text-foreground">{b.label}</span>
+                  <span className="shrink-0 text-quiet tabular-nums">{b.value}</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-xs bg-muted">
+                  <div className="h-full bg-brand-accent" style={{ width: `${b.pct}%` }} />
+                </div>
+              </>
+            );
+            return clickable && b.drill ? (
+              <button
+                key={b.label}
+                type="button"
+                onClick={() => onDrillDown?.(b.drill!.key, b.drill!.value)}
+                title={`Filter Logs & Events by ${b.drill.key}:${b.drill.value}`}
+                className="block w-full space-y-1 rounded-xs p-0.5 text-left transition-colors hover:bg-muted/60"
+              >
+                {inner}
+              </button>
+            ) : (
+              <div key={b.label} className="space-y-1">
+                {inner}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {data.series && <DashboardLineChart series={data.series} />}
+
+      {data.table && (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b text-[10.5px] font-semibold text-quiet">
+                {data.table.headers.map((h) => (
+                  <th key={h} scope="col" className="py-1.5 pr-3 first:pl-0 last:pr-0">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y font-mono text-[11px]">
+              {data.table.rows.map((row, idx) => (
+                <tr
+                  // biome-ignore lint/suspicious/noArrayIndexKey: static telemetry rows
+                  key={idx}
+                  onClick={
+                    interactive && row.drill && onDrillDown
+                      ? () => onDrillDown(row.drill!.key, row.drill!.value)
+                      : undefined
+                  }
+                  className={
+                    interactive && row.drill
+                      ? "cursor-pointer transition-colors hover:bg-muted/50"
+                      : undefined
+                  }
+                >
+                  {row.cells.map((cell, ci) => {
+                    const isContentCol = data.table?.headers[ci] === "Content preview";
+                    return (
+                      <td
+                        // biome-ignore lint/suspicious/noArrayIndexKey: table columns
+                        key={ci}
+                        title={isContentCol ? cell : undefined}
+                        className={`py-1.5 pr-3 first:pl-0 last:pr-0 ${
+                          isContentCol
+                            ? "max-w-[380px] truncate font-sans text-foreground"
+                            : ci === 0
+                              ? "font-semibold whitespace-nowrap text-foreground"
+                              : "whitespace-nowrap text-soft tabular-nums"
+                        }`}
+                      >
+                        {cell}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="mt-auto pt-1 text-[11px] text-quiet">{data.subtext}</div>
+    </div>
+  );
+}
+
+function WidgetBuilderDialog({
+  open,
+  onOpenChange,
+  initialWidget,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialWidget: ExplorerDashboardWidget | null;
+  onSave: (widget: ExplorerDashboardWidget) => void;
+}) {
+  const [title, setTitle] = useState(initialWidget?.title ?? "");
+  const [dataset, setDataset] = useState<DashboardDataset>(
+    initialWidget?.dataset ?? "llm_requests",
+  );
+  const [chartType, setChartType] = useState<DashboardChartType>(
+    initialWidget?.chartType ?? "bar",
+  );
+  const [tableMode, setTableMode] = useState<TableSourceMode>(
+    initialWidget?.tableMode ?? "query",
+  );
+  const [savedViewId, setSavedViewId] = useState(initialWidget?.savedViewId ?? "llm-spend");
+  const [explorerQuery, setExplorerQuery] = useState(
+    initialWidget?.explorerQuery ?? "source:llm_request",
+  );
+  const [rowLimit, setRowLimit] = useState<10 | 20 | 50 | 100>(initialWidget?.rowLimit ?? 20);
+  const [rowSort, setRowSort] = useState<TableSortOrder>(initialWidget?.rowSort ?? "newest");
+  const [columns, setColumns] = useState<readonly TableColumnId[]>(
+    initialWidget?.columns ?? ["time", "source", "run", "metrics", "content"],
+  );
+  const [agg, setAgg] = useState<DashboardAgg>(initialWidget?.agg ?? "sum");
+  const [metric, setMetric] = useState(initialWidget?.metric ?? "cost_usd");
+  const [groupBy, setGroupBy] = useState(initialWidget?.groupBy ?? "model");
+  const [span, setSpan] = useState<DashboardWidgetSpan>(initialWidget?.span ?? 6);
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(initialWidget?.title ?? "");
+    const ds = initialWidget?.dataset ?? "llm_requests";
+    setDataset(ds);
+    setChartType(initialWidget?.chartType ?? "bar");
+    setTableMode(initialWidget?.tableMode ?? "query");
+    setSavedViewId(initialWidget?.savedViewId ?? "llm-spend");
+    setExplorerQuery(initialWidget?.explorerQuery ?? "source:llm_request");
+    setRowLimit(initialWidget?.rowLimit ?? 20);
+    setRowSort(initialWidget?.rowSort ?? "newest");
+    setColumns(initialWidget?.columns ?? ["time", "source", "run", "metrics", "content"]);
+    setAgg(initialWidget?.agg ?? "sum");
+    setMetric(initialWidget?.metric ?? DATASET_METRICS[ds][0]?.value ?? "count");
+    setGroupBy(initialWidget?.groupBy ?? DATASET_GROUP_BYS[ds][0]?.value ?? "none");
+    setSpan(initialWidget?.span ?? 6);
+  }, [open, initialWidget]);
+
+  const metricOptions = DATASET_METRICS[dataset];
+  const groupOptions = DATASET_GROUP_BYS[dataset];
+  const isExplorerQueryTable = chartType === "table" && tableMode === "query";
+
+  const handleDatasetChange = (nextDs: DashboardDataset) => {
+    setDataset(nextDs);
+    setMetric(DATASET_METRICS[nextDs][0]?.value ?? "count");
+    setGroupBy(DATASET_GROUP_BYS[nextDs][0]?.value ?? "none");
+  };
+
+  const toggleColumn = (col: TableColumnId) => {
+    setColumns((prev) => {
+      if (prev.includes(col)) {
+        return prev.length > 1 ? prev.filter((c) => c !== col) : prev;
+      }
+      return TABLE_COLUMN_OPTIONS.map((o) => o.id).filter(
+        (id) => id === col || prev.includes(id),
+      );
+    });
+  };
+
+  const previewWidget: ExplorerDashboardWidget = {
+    id: initialWidget?.id ?? "preview",
+    title:
+      title.trim() ||
+      (isExplorerQueryTable ? `Last ${rowLimit} matching rows` : `${dataset} (${agg})`),
+    dataset,
+    chartType,
+    agg,
+    metric,
+    groupBy,
+    span,
+    ...(chartType === "table"
+      ? {
+          tableMode,
+          ...(tableMode === "query"
+            ? { savedViewId, explorerQuery, rowLimit, rowSort, columns }
+            : {}),
+        }
+      : {}),
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    onSave({
+      ...previewWidget,
+      id: initialWidget?.id ?? `w-${Date.now()}`,
+      title:
+        title.trim() ||
+        (isExplorerQueryTable
+          ? `Last ${rowLimit} ${explorerQuery.trim() || "logs"}`
+          : `${dataset} · ${agg}(${metric})`),
+    });
+    onOpenChange(false);
+  };
+
+  return (
+    <M.ResponsiveDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={initialWidget ? "Edit widget" : "Add widget"}
+      description="Plot aggregated metrics or embed a live Explorer query table (e.g. last 20 LLM requests with prompt/response content)."
+      className="sm:max-w-[680px]"
+    >
+      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1 sm:col-span-2">
+            <label htmlFor="wb-title" className="text-xs font-medium text-foreground">
+              Widget title
+            </label>
+            <P.Input
+              id="wb-title"
+              data-testid="widget-builder-title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={
+                isExplorerQueryTable
+                  ? "e.g. Last 20 LLM Requests"
+                  : "e.g. Token Spend by Model"
+              }
+              className="h-8 text-base sm:text-xs"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-foreground">Visualization</span>
+            <M.Segmented
+              small
+              label="Widget visualization type"
+              chosen={chartType}
+              onChoose={(v) => {
+                const next = v as DashboardChartType;
+                setChartType(next);
+                if (next === "table" && !initialWidget) {
+                  setSpan(12);
+                }
+              }}
+              options={[
+                { value: "bar", label: "Bar" },
+                { value: "line", label: "Line" },
+                { value: "stat", label: "Stat" },
+                { value: "table", label: "Table" },
+              ]}
+            />
+          </div>
+
+          {chartType === "table" ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-foreground">Table source</span>
+              <M.Segmented
+                small
+                label="Table data source"
+                chosen={tableMode}
+                onChoose={(v) => setTableMode(v as TableSourceMode)}
+                options={[
+                  { value: "query", label: "Explorer query (rows)" },
+                  { value: "rollup", label: "Aggregated rollup" },
+                ]}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="wb-dataset" className="text-xs font-medium text-foreground">
+                Dataset
+              </label>
+              <P.NativeSelect
+                id="wb-dataset"
+                data-testid="widget-builder-dataset"
+                size="sm"
+                value={dataset}
+                onChange={(e) => handleDatasetChange(e.target.value as DashboardDataset)}
+                className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="llm_requests">LLM requests</P.NativeSelectOption>
+                <P.NativeSelectOption value="attempts">Attempts</P.NativeSelectOption>
+                <P.NativeSelectOption value="logs">Logs</P.NativeSelectOption>
+                <P.NativeSelectOption value="events">Domain events</P.NativeSelectOption>
+                <P.NativeSelectOption value="machines">Machines &amp; GPUs</P.NativeSelectOption>
+              </P.NativeSelect>
+            </div>
+          )}
+
+          {isExplorerQueryTable ? (
+            <>
+              <div className="flex flex-col gap-1">
+                <label htmlFor="wb-saved-view" className="text-xs font-medium text-foreground">
+                  Saved view preset
+                </label>
+                <P.NativeSelect
+                  id="wb-saved-view"
+                  data-testid="widget-builder-saved-view"
+                  size="sm"
+                  value={savedViewId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSavedViewId(nextId);
+                    const found = DASHBOARD_SAVED_VIEW_PRESETS.find((p) => p.id === nextId);
+                    if (found && nextId !== "custom") {
+                      setExplorerQuery(found.query);
+                    }
+                  }}
+                  className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                >
+                  {DASHBOARD_SAVED_VIEW_PRESETS.map((preset) => (
+                    <P.NativeSelectOption key={preset.id} value={preset.id}>
+                      {preset.label}
+                    </P.NativeSelectOption>
+                  ))}
+                </P.NativeSelect>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="wb-limit" className="text-xs font-medium text-foreground">
+                  Row limit &amp; sort
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <P.NativeSelect
+                    id="wb-limit"
+                    data-testid="widget-builder-row-limit"
+                    size="sm"
+                    value={String(rowLimit)}
+                    onChange={(e) =>
+                      setRowLimit(Number(e.target.value) as 10 | 20 | 50 | 100)
+                    }
+                    className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                  >
+                    <P.NativeSelectOption value="10">Last 10 rows</P.NativeSelectOption>
+                    <P.NativeSelectOption value="20">Last 20 rows</P.NativeSelectOption>
+                    <P.NativeSelectOption value="50">Last 50 rows</P.NativeSelectOption>
+                    <P.NativeSelectOption value="100">Last 100 rows</P.NativeSelectOption>
+                  </P.NativeSelect>
+                  <P.NativeSelect
+                    aria-label="Row sort order"
+                    size="sm"
+                    value={rowSort}
+                    onChange={(e) => setRowSort(e.target.value as TableSortOrder)}
+                    className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                  >
+                    <P.NativeSelectOption value="newest">Newest first</P.NativeSelectOption>
+                    <P.NativeSelectOption value="oldest">Oldest first</P.NativeSelectOption>
+                    <P.NativeSelectOption value="slowest">Slowest first</P.NativeSelectOption>
+                  </P.NativeSelect>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1 sm:col-span-2">
+                <label htmlFor="wb-explorer-query" className="text-xs font-medium text-foreground">
+                  Explorer query
+                </label>
+                <P.Input
+                  id="wb-explorer-query"
+                  data-testid="widget-builder-explorer-query"
+                  value={explorerQuery}
+                  onChange={(e) => {
+                    setExplorerQuery(e.target.value);
+                    setSavedViewId("custom");
+                  }}
+                  placeholder="source:llm_request, stream:stderr, run:cuda-kernel-port, model:claude-sonnet-4-6…"
+                  className="h-8 font-mono text-base sm:text-xs"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 sm:col-span-2">
+                <span className="text-xs font-medium text-foreground">Columns</span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  {TABLE_COLUMN_OPTIONS.map((col) => (
+                    <label
+                      key={col.id}
+                      className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-foreground"
+                    >
+                      <P.Checkbox
+                        data-testid={`widget-col-${col.id}`}
+                        checked={columns.includes(col.id)}
+                        onCheckedChange={() => toggleColumn(col.id)}
+                      />
+                      <span>{col.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {chartType === "table" && (
+                <div className="flex flex-col gap-1 sm:col-span-2">
+                  <label htmlFor="wb-dataset-rollup" className="text-xs font-medium text-foreground">
+                    Dataset
+                  </label>
+                  <P.NativeSelect
+                    id="wb-dataset-rollup"
+                    data-testid="widget-builder-dataset"
+                    size="sm"
+                    value={dataset}
+                    onChange={(e) => handleDatasetChange(e.target.value as DashboardDataset)}
+                    className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                  >
+                    <P.NativeSelectOption value="llm_requests">LLM requests</P.NativeSelectOption>
+                    <P.NativeSelectOption value="attempts">Attempts</P.NativeSelectOption>
+                    <P.NativeSelectOption value="logs">Logs</P.NativeSelectOption>
+                    <P.NativeSelectOption value="events">Domain events</P.NativeSelectOption>
+                    <P.NativeSelectOption value="machines">Machines &amp; GPUs</P.NativeSelectOption>
+                  </P.NativeSelect>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="wb-agg" className="text-xs font-medium text-foreground">
+                  Aggregation &amp; metric
+                </label>
+                <div className="grid grid-cols-[90px_1fr] gap-2">
+                  <P.NativeSelect
+                    id="wb-agg"
+                    size="sm"
+                    value={agg}
+                    onChange={(e) => setAgg(e.target.value as DashboardAgg)}
+                    className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                  >
+                    <P.NativeSelectOption value="sum">sum</P.NativeSelectOption>
+                    <P.NativeSelectOption value="count">count</P.NativeSelectOption>
+                    <P.NativeSelectOption value="avg">avg</P.NativeSelectOption>
+                    <P.NativeSelectOption value="p50">p50</P.NativeSelectOption>
+                    <P.NativeSelectOption value="p95">p95</P.NativeSelectOption>
+                    <P.NativeSelectOption value="min">min</P.NativeSelectOption>
+                    <P.NativeSelectOption value="max">max</P.NativeSelectOption>
+                  </P.NativeSelect>
+                  <P.NativeSelect
+                    aria-label="Metric field"
+                    size="sm"
+                    value={metric}
+                    onChange={(e) => setMetric(e.target.value)}
+                    className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                  >
+                    {metricOptions.map((opt) => (
+                      <P.NativeSelectOption key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </P.NativeSelectOption>
+                    ))}
+                  </P.NativeSelect>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="wb-groupby" className="text-xs font-medium text-foreground">
+                  Group by
+                </label>
+                <P.NativeSelect
+                  id="wb-groupby"
+                  size="sm"
+                  value={groupBy}
+                  onChange={(e) => setGroupBy(e.target.value)}
+                  className="w-full [&_select]:text-base sm:[&_select]:text-xs"
+                >
+                  {groupOptions.map((opt) => (
+                    <P.NativeSelectOption key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </P.NativeSelectOption>
+                  ))}
+                </P.NativeSelect>
+              </div>
+            </>
+          )}
+
+          <div className="flex flex-col gap-1 sm:col-span-2">
+            <span className="text-xs font-medium text-foreground">Column width</span>
+            <M.Segmented
+              small
+              label="Widget width"
+              chosen={String(span)}
+              onChoose={(v) => setSpan(Number(v) as DashboardWidgetSpan)}
+              options={[
+                { value: "4", label: "⅓ (4 cols)" },
+                { value: "6", label: "½ (6 cols)" },
+                { value: "12", label: "Full (12 cols)" },
+              ]}
+            />
+          </div>
+        </div>
+
+        <div className="border-t pt-3">
+          <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-quiet">
+            <span className="font-semibold text-foreground">Live preview</span>
+            <span className="truncate font-mono">{formatWidgetSubtitle(previewWidget)}</span>
+          </div>
+          <div className="rounded-md border bg-background p-3">
+            <DashboardWidgetBody widget={previewWidget} interactive={false} />
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2">
+          <P.Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            Cancel
+          </P.Button>
+          <P.Button type="submit" size="sm" data-testid="widget-builder-submit">
+            {initialWidget ? "Save widget" : "Add widget"}
+          </P.Button>
+        </div>
+      </form>
+    </M.ResponsiveDialog>
+  );
+}
+
+function SaveDashboardDialog({
+  open,
+  mode,
+  initialName,
+  initialDescription,
+  onOpenChange,
+  onConfirm,
+}: {
+  open: boolean;
+  mode: "new" | "save_as";
+  initialName: string;
+  initialDescription: string;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (payload: { name: string; description: string; blank: boolean }) => void;
+}) {
+  const [name, setName] = useState(initialName);
+  const [description, setDescription] = useState(initialDescription);
+  const [startBlank, setStartBlank] = useState(mode === "new");
+
+  useEffect(() => {
+    if (!open) return;
+    setName(initialName);
+    setDescription(initialDescription);
+    setStartBlank(mode === "new");
+  }, [open, initialName, initialDescription, mode]);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = name.trim();
+    if (!clean) return;
+    onConfirm({ name: clean, description: description.trim(), blank: mode === "new" && startBlank });
+    onOpenChange(false);
+  };
+
+  return (
+    <M.ResponsiveDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={mode === "new" ? "New dashboard" : "Save as new dashboard"}
+      description={
+        mode === "new"
+          ? "Create a custom dashboard scoped to your workspace."
+          : "Save a copy of the current layout under a new name."
+      }
+    >
+      <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
+        <div className="flex flex-col gap-1">
+          <label htmlFor="dash-name" className="text-xs font-medium text-foreground">
+            Name
+          </label>
+          <P.Input
+            id="dash-name"
+            data-testid="save-dashboard-name"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. FP8 Kernel Throughput"
+            className="h-8 text-base sm:text-xs"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="dash-desc" className="text-xs font-medium text-foreground">
+            Description
+          </label>
+          <P.Input
+            id="dash-desc"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Optional summary shown under the title"
+            className="h-8 text-base sm:text-xs"
+          />
+        </div>
+        {mode === "new" && (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-foreground">Starting layout</span>
+            <M.Segmented
+              small
+              label="Starting layout"
+              chosen={startBlank ? "blank" : "copy"}
+              onChoose={(v) => setStartBlank(v === "blank")}
+              options={[
+                { value: "blank", label: "Blank canvas" },
+                { value: "copy", label: "Copy current widgets" },
+              ]}
+            />
+          </div>
+        )}
+        <div className="flex justify-end gap-2 pt-1">
+          <P.Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            Cancel
+          </P.Button>
+          <P.Button
+            type="submit"
+            size="sm"
+            data-testid="save-dashboard-submit"
+            disabled={!name.trim()}
+          >
+            {mode === "new" ? "Create dashboard" : "Save copy"}
+          </P.Button>
+        </div>
+      </form>
+    </M.ResponsiveDialog>
+  );
+}
+
+function DashboardsDirectoryDialog({
+  open,
+  onOpenChange,
+  dashboards,
+  activeId,
+  onSelect,
+  onDuplicate,
+  onEdit,
+  onDelete,
+  onNew,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  dashboards: readonly ExplorerDashboard[];
+  activeId: string;
+  onSelect: (id: string) => void;
+  onDuplicate: (dash: ExplorerDashboard) => void;
+  onEdit: (id: string) => void;
+  onDelete: (dash: ExplorerDashboard) => void;
+  onNew: () => void;
+}) {
+  const builtins = dashboards.filter((d) => d.builtin);
+  const customs = dashboards.filter((d) => !d.builtin);
+
+  const renderGroup = (title: string, items: readonly ExplorerDashboard[]) => (
+    <div className="flex flex-col gap-2">
+      <div className="text-[11px] font-semibold uppercase tracking-wide text-quiet">{title}</div>
+      {items.length === 0 ? (
+        <p className="text-xs text-quiet">No custom dashboards yet.</p>
+      ) : (
+        <div className="divide-y overflow-hidden rounded-md border bg-background">
+          {items.map((d) => {
+            const isCurrent = d.id === activeId;
+            return (
+              <div
+                key={d.id}
+                data-testid={`dashboard-dir-row-${d.id}`}
+                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs ${
+                  isCurrent ? "bg-muted/40 shadow-[inset_2px_0_0_var(--brand-accent)]" : ""
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelect(d.id);
+                        onOpenChange(false);
+                      }}
+                      className="truncate font-semibold text-foreground hover:text-brand-accent"
+                    >
+                      {d.name}
+                    </button>
+                    <span className="font-mono text-[10.5px] text-quiet">
+                      {d.widgets.length} {d.widgets.length === 1 ? "widget" : "widgets"}
+                    </span>
+                    {d.builtin && (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-quiet">
+                        <LockIcon className="size-2.5" aria-hidden="true" />
+                        Built-in
+                      </span>
+                    )}
+                  </div>
+                  {d.description && (
+                    <div className="mt-0.5 truncate text-[11px] text-quiet">{d.description}</div>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <P.Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      onSelect(d.id);
+                      onOpenChange(false);
+                    }}
+                  >
+                    Open
+                  </P.Button>
+                  {d.builtin ? (
+                    <P.Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        onDuplicate(d);
+                        onOpenChange(false);
+                      }}
+                    >
+                      Duplicate
+                    </P.Button>
+                  ) : (
+                    <>
+                      <P.Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          onEdit(d.id);
+                          onOpenChange(false);
+                        }}
+                      >
+                        Edit
+                      </P.Button>
+                      <P.Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => onDelete(d)}
+                        className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                      >
+                        Delete
+                      </P.Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <M.ResponsiveDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Dashboards (${dashboards.length})`}
+      description="Built-in starters are read-only; duplicate any starter or create a custom dashboard."
+      className="sm:max-w-[660px]"
+    >
+      <div className="flex flex-col gap-4" data-testid="dashboards-directory">
+        {renderGroup("Built-in starters", builtins)}
+        {renderGroup("Custom dashboards", customs)}
+        <div className="flex justify-end gap-2 pt-1">
+          <P.Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenChange(false)}
+          >
+            Close
+          </P.Button>
+          <P.Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              onOpenChange(false);
+              onNew();
+            }}
+          >
+            <PlusIcon className="size-3.5" aria-hidden="true" />
+            New dashboard
+          </P.Button>
+        </div>
+      </div>
+    </M.ResponsiveDialog>
+  );
+}
+
+function ExplorerDashboardsInline({
+  dashboards,
+  activeDashboardId,
+  onSelectDashboard,
+  onUpdateDashboard,
+  onCreateDashboard,
+  onDeleteDashboard,
+  onDrillDown,
+}: {
+  dashboards: readonly ExplorerDashboard[];
+  activeDashboardId: string;
+  onSelectDashboard: (id: string) => void;
+  onUpdateDashboard: (next: ExplorerDashboard) => void;
+  onCreateDashboard: (created: ExplorerDashboard, enterEdit: boolean) => void;
+  onDeleteDashboard: (id: string) => void;
+  onDrillDown: (key: string, value: string) => void;
+}) {
+  const active = dashboards.find((d) => d.id === activeDashboardId) ?? dashboards[0];
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftName, setDraftName] = useState(active?.name ?? "");
+  const [draftDesc, setDraftDesc] = useState(active?.description ?? "");
+  const [draftWidgets, setDraftWidgets] = useState<readonly ExplorerDashboardWidget[]>(
+    active?.widgets ?? [],
+  );
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [widgetModal, setWidgetModal] = useState<{
+    open: boolean;
+    editing: ExplorerDashboardWidget | null;
+  }>({ open: false, editing: null });
+  const [saveDialog, setSaveDialog] = useState<{ open: boolean; mode: "new" | "save_as" }>({
+    open: false,
+    mode: "new",
+  });
+  const [directoryOpen, setDirectoryOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<ExplorerDashboard | null>(null);
+  const [statusNotice, setStatusNotice] = useState("");
+
+  useEffect(() => {
+    if (!active) return;
+    setDraftName(active.name);
+    setDraftDesc(active.description);
+    setDraftWidgets(active.widgets);
+    if (active.builtin) setIsEditing(false);
+  }, [active]);
+
+  if (!active) return null;
+
+  const widgets = isEditing ? draftWidgets : active.widgets;
+
+  const enterEdit = (target?: ExplorerDashboard) => {
+    const d = target ?? active;
+    if (d.builtin) return;
+    setDraftName(d.name);
+    setDraftDesc(d.description);
+    setDraftWidgets(d.widgets);
+    setIsEditing(true);
+    setStatusNotice("");
+  };
+
+  const handleDuplicateAndEdit = (source: ExplorerDashboard) => {
+    const copy: ExplorerDashboard = {
+      id: `dash-custom-${Date.now()}`,
+      name: `${source.name} (Copy)`,
+      description: source.description,
+      builtin: false,
+      updatedAt: "Just now",
+      widgets: source.widgets.map((w, i) => ({ ...w, id: `${w.id}-c${i}-${Date.now()}` })),
+    };
+    onCreateDashboard(copy, true);
+    setDraftName(copy.name);
+    setDraftDesc(copy.description);
+    setDraftWidgets(copy.widgets);
+    setIsEditing(true);
+    setStatusNotice(`Created editable copy "${copy.name}".`);
+  };
+
+  const handleMoveWidget = (idx: number, delta: -1 | 1) => {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= draftWidgets.length) return;
+    setDraftWidgets((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      if (moved) next.splice(nextIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleDropWidget = (targetId: string) => {
+    if (!draggedId || draggedId === targetId) {
+      setDraggedId(null);
+      setDragOverId(null);
+      return;
+    }
+    setDraftWidgets((prev) => {
+      const fromIdx = prev.findIndex((w) => w.id === draggedId);
+      const toIdx = prev.findIndex((w) => w.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      if (moved) next.splice(toIdx, 0, moved);
+      return next;
+    });
+    setDraggedId(null);
+    setDragOverId(null);
+  };
+
+  const handleSaveWidget = (nextWidget: ExplorerDashboardWidget) => {
+    setDraftWidgets((prev) => {
+      const exists = prev.some((w) => w.id === nextWidget.id);
+      return exists ? prev.map((w) => (w.id === nextWidget.id ? nextWidget : w)) : [...prev, nextWidget];
+    });
+  };
+
+  const handleSaveChanges = () => {
+    const updated: ExplorerDashboard = {
+      ...active,
+      name: draftName.trim() || active.name,
+      description: draftDesc.trim(),
+      updatedAt: "Saved just now",
+      widgets: draftWidgets,
+    };
+    onUpdateDashboard(updated);
+    setIsEditing(false);
+    setStatusNotice(`Saved "${updated.name}".`);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftName(active.name);
+    setDraftDesc(active.description);
+    setDraftWidgets(active.widgets);
+    setIsEditing(false);
+  };
+
+  const handleSaveNewOrCopy = ({
+    name,
+    description,
+    blank,
+  }: {
+    name: string;
+    description: string;
+    blank: boolean;
+  }) => {
+    const sourceWidgets = blank ? [] : isEditing ? draftWidgets : active.widgets;
+    const created: ExplorerDashboard = {
+      id: `dash-custom-${Date.now()}`,
+      name,
+      description,
+      builtin: false,
+      updatedAt: "Just now",
+      widgets: sourceWidgets.map((w, i) => ({ ...w, id: `${w.id}-n${i}-${Date.now()}` })),
+    };
+    onCreateDashboard(created, blank);
+    setDraftName(created.name);
+    setDraftDesc(created.description);
+    setDraftWidgets(created.widgets);
+    setIsEditing(blank);
+    setStatusNotice(blank ? `Created "${created.name}". Add widgets below.` : `Saved copy "${created.name}".`);
+  };
+
+  const builtins = dashboards.filter((d) => d.builtin);
+  const customs = dashboards.filter((d) => !d.builtin);
+
+  return (
+    <div
+      data-testid="explorer-inline-dashboards"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      {/* Dedicated Dashboards Control Bar */}
+      <div
+        data-testid="dashboards-toolbar"
+        className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2 md:px-5"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <P.NativeSelect
+            aria-label="Select dashboard"
+            data-testid="dashboard-picker"
+            size="sm"
+            value={active.id}
+            disabled={isEditing}
+            onChange={(e) => {
+              onSelectDashboard(e.target.value);
+              setStatusNotice("");
+            }}
+            className="w-60 max-w-full [&_select]:text-base md:[&_select]:text-xs"
+          >
+            <optgroup label="Built-in starters">
+              {builtins.map((d) => (
+                <P.NativeSelectOption key={d.id} value={d.id}>
+                  {d.name}
+                </P.NativeSelectOption>
+              ))}
+            </optgroup>
+            {customs.length > 0 && (
+              <optgroup label="Custom dashboards">
+                {customs.map((d) => (
+                  <P.NativeSelectOption key={d.id} value={d.id}>
+                    {d.name}
+                  </P.NativeSelectOption>
+                ))}
+              </optgroup>
+            )}
+          </P.NativeSelect>
+
+          <P.Button
+            type="button"
+            variant="outline"
+            size="xs"
+            data-testid="dashboards-directory-btn"
+            onClick={() => setDirectoryOpen(true)}
+          >
+            <LayoutGridIcon className="size-3" aria-hidden="true" />
+            All dashboards ({dashboards.length})
+          </P.Button>
+
+          {active.builtin ? (
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-quiet">
+              <LockIcon className="size-3" aria-hidden="true" />
+              Built-in · Read-only
+            </span>
+          ) : isEditing ? (
+            <M.Status tone="working">Editing</M.Status>
+          ) : (
+            <span className="font-mono text-[11px] text-quiet">{active.updatedAt}</span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isEditing ? (
+            <>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-add-widget-btn"
+                onClick={() => setWidgetModal({ open: true, editing: null })}
+              >
+                <PlusIcon className="size-3" aria-hidden="true" />
+                Add widget
+              </P.Button>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-save-as-btn"
+                onClick={() => setSaveDialog({ open: true, mode: "save_as" })}
+              >
+                <CopyIcon className="size-3" aria-hidden="true" />
+                Save as…
+              </P.Button>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-cancel-edit-btn"
+                onClick={handleCancelEdit}
+              >
+                Cancel
+              </P.Button>
+              <P.Button
+                type="button"
+                size="xs"
+                data-testid="dashboard-save-changes-btn"
+                onClick={handleSaveChanges}
+              >
+                <CheckIcon className="size-3" aria-hidden="true" />
+                Save changes
+              </P.Button>
+            </>
+          ) : active.builtin ? (
+            <>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-duplicate-edit-btn"
+                onClick={() => handleDuplicateAndEdit(active)}
+              >
+                <CopyIcon className="size-3" aria-hidden="true" />
+                Duplicate &amp; edit
+              </P.Button>
+              <P.Button
+                type="button"
+                size="xs"
+                data-testid="dashboard-new-btn"
+                onClick={() => setSaveDialog({ open: true, mode: "new" })}
+              >
+                <PlusIcon className="size-3" aria-hidden="true" />
+                New dashboard
+              </P.Button>
+            </>
+          ) : (
+            <>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-edit-btn"
+                onClick={() => enterEdit()}
+              >
+                <PencilIcon className="size-3" aria-hidden="true" />
+                Edit
+              </P.Button>
+              <P.Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="dashboard-save-as-btn"
+                onClick={() => setSaveDialog({ open: true, mode: "save_as" })}
+              >
+                <CopyIcon className="size-3" aria-hidden="true" />
+                Save as…
+              </P.Button>
+              <M.Menu
+                lines={[
+                  {
+                    label: "Duplicate & edit",
+                    icon: CopyIcon,
+                    onChoose: () => handleDuplicateAndEdit(active),
+                  },
+                  {
+                    label: "Delete dashboard",
+                    icon: Trash2Icon,
+                    red: true,
+                    onChoose: () => setPendingDelete(active),
+                  },
+                ]}
+              >
+                <P.Button
+                  type="button"
+                  variant="outline"
+                  size="icon-xs"
+                  aria-label="More dashboard actions"
+                  className="size-7 text-soft hover:text-foreground"
+                >
+                  <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
+                </P.Button>
+              </M.Menu>
+              <P.Button
+                type="button"
+                size="xs"
+                data-testid="dashboard-new-btn"
+                onClick={() => setSaveDialog({ open: true, mode: "new" })}
+              >
+                <PlusIcon className="size-3" aria-hidden="true" />
+                New dashboard
+              </P.Button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Dashboard Canvas */}
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
+        <div className="mx-auto flex max-w-[1280px] flex-col gap-4">
+          {statusNotice && (
+            <M.Callout tone="good" className="px-3 py-2">
+              <span className="text-xs font-medium text-good">{statusNotice}</span>
+            </M.Callout>
+          )}
+
+          {isEditing ? (
+            <div className="flex flex-col gap-2.5 border-b pb-3.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="edit-dash-name" className="text-[11px] font-medium text-quiet">
+                    Dashboard title
+                  </label>
+                  <P.Input
+                    id="edit-dash-name"
+                    data-testid="edit-dashboard-title-input"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    className="h-8 text-base font-semibold sm:text-xs"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="edit-dash-desc" className="text-[11px] font-medium text-quiet">
+                    Description
+                  </label>
+                  <P.Input
+                    id="edit-dash-desc"
+                    value={draftDesc}
+                    onChange={(e) => setDraftDesc(e.target.value)}
+                    placeholder="Optional dashboard summary"
+                    className="h-8 text-base sm:text-xs"
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] text-quiet">
+                Drag widget handles or use ← / → to rearrange · Use ⅓ / ½ / Full to resize · Click
+                pencil to edit query settings.
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">{active.name}</h2>
+                {active.description && (
+                  <p className="text-xs text-quiet">{active.description}</p>
+                )}
+              </div>
+              <span className="font-mono text-[11px] text-quiet">
+                {widgets.length} {widgets.length === 1 ? "widget" : "widgets"}
+              </span>
+            </div>
+          )}
+
+          {widgets.length === 0 ? (
+            <M.Empty
+              action={
+                <P.Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setWidgetModal({ open: true, editing: null })}
+                >
+                  <PlusIcon className="size-3.5" aria-hidden="true" />
+                  Add first widget
+                </P.Button>
+              }
+            >
+              This dashboard has no widgets yet. Add a bar chart, time-series line, KPI stat, or
+              table backed by your telemetry datasets.
+            </M.Empty>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
+              {widgets.map((w, idx) => {
+                const spanClass =
+                  w.span === 4
+                    ? "md:col-span-4"
+                    : w.span === 6
+                      ? "md:col-span-6"
+                      : "md:col-span-12";
+                const isDropTarget = isEditing && dragOverId === w.id && draggedId !== w.id;
+                return (
+                  <section
+                    key={w.id}
+                    data-testid={`dashboard-widget-${w.id}`}
+                    draggable={isEditing}
+                    onDragStart={() => {
+                      if (isEditing) setDraggedId(w.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!isEditing) return;
+                      e.preventDefault();
+                      setDragOverId(w.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverId === w.id) setDragOverId(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!isEditing) return;
+                      e.preventDefault();
+                      handleDropWidget(w.id);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedId(null);
+                      setDragOverId(null);
+                    }}
+                    className={`flex flex-col gap-3 rounded-md border bg-card p-4 transition-colors ${spanClass} ${
+                      isDropTarget ? "border-brand-accent bg-brand-accent-tint/20" : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-start gap-1.5">
+                        {isEditing && (
+                          <span
+                            title="Drag to rearrange"
+                            className="mt-0.5 cursor-grab text-quiet hover:text-foreground active:cursor-grabbing"
+                          >
+                            <GripVerticalIcon className="size-3.5" aria-hidden="true" />
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <h3 className="truncate text-xs font-semibold text-foreground">
+                            {w.title}
+                          </h3>
+                          <div className="truncate font-mono text-[10.5px] text-quiet">
+                            {formatWidgetSubtitle(w)}
+                          </div>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <P.Button
+                            type="button"
+                            variant="outline"
+                            size="icon-xs"
+                            disabled={idx === 0}
+                            aria-label={`Move ${w.title} earlier`}
+                            data-testid={`widget-move-prev-${w.id}`}
+                            onClick={() => handleMoveWidget(idx, -1)}
+                            className="size-6"
+                          >
+                            <ArrowLeftIcon className="size-3" aria-hidden="true" />
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            variant="outline"
+                            size="icon-xs"
+                            disabled={idx === widgets.length - 1}
+                            aria-label={`Move ${w.title} later`}
+                            data-testid={`widget-move-next-${w.id}`}
+                            onClick={() => handleMoveWidget(idx, 1)}
+                            className="size-6"
+                          >
+                            <ArrowRightIcon className="size-3" aria-hidden="true" />
+                          </P.Button>
+                          <M.Segmented
+                            small
+                            label={`Width for ${w.title}`}
+                            chosen={String(w.span)}
+                            onChoose={(v) =>
+                              setDraftWidgets((prev) =>
+                                prev.map((item) =>
+                                  item.id === w.id
+                                    ? { ...item, span: Number(v) as DashboardWidgetSpan }
+                                    : item,
+                                ),
+                              )
+                            }
+                            options={[
+                              { value: "4", label: "⅓" },
+                              { value: "6", label: "½" },
+                              { value: "12", label: "Full" },
+                            ]}
+                          />
+                          <P.Button
+                            type="button"
+                            variant="outline"
+                            size="icon-xs"
+                            aria-label={`Edit ${w.title}`}
+                            data-testid={`widget-edit-${w.id}`}
+                            onClick={() => setWidgetModal({ open: true, editing: w })}
+                            className="size-6"
+                          >
+                            <PencilIcon className="size-3" aria-hidden="true" />
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            variant="outline"
+                            size="icon-xs"
+                            aria-label={`Remove ${w.title}`}
+                            data-testid={`widget-remove-${w.id}`}
+                            onClick={() =>
+                              setDraftWidgets((prev) => prev.filter((item) => item.id !== w.id))
+                            }
+                            className="size-6 border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                          >
+                            <Trash2Icon className="size-3" aria-hidden="true" />
+                          </P.Button>
+                        </div>
+                      )}
+                    </div>
+
+                    <DashboardWidgetBody
+                      widget={w}
+                      interactive={!isEditing}
+                      onDrillDown={onDrillDown}
+                    />
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <WidgetBuilderDialog
+        open={widgetModal.open}
+        onOpenChange={(open) => setWidgetModal((prev) => ({ ...prev, open }))}
+        initialWidget={widgetModal.editing}
+        onSave={handleSaveWidget}
+      />
+
+      <SaveDashboardDialog
+        open={saveDialog.open}
+        mode={saveDialog.mode}
+        initialName={saveDialog.mode === "save_as" ? `${draftName || active.name} (Copy)` : ""}
+        initialDescription={saveDialog.mode === "save_as" ? draftDesc || active.description : ""}
+        onOpenChange={(open) => setSaveDialog((prev) => ({ ...prev, open }))}
+        onConfirm={handleSaveNewOrCopy}
+      />
+
+      <DashboardsDirectoryDialog
+        open={directoryOpen}
+        onOpenChange={setDirectoryOpen}
+        dashboards={dashboards}
+        activeId={active.id}
+        onSelect={(id) => {
+          onSelectDashboard(id);
+          setStatusNotice("");
+        }}
+        onDuplicate={handleDuplicateAndEdit}
+        onEdit={(id) => {
+          onSelectDashboard(id);
+          const found = dashboards.find((d) => d.id === id);
+          if (found) enterEdit(found);
+        }}
+        onDelete={(d) => setPendingDelete(d)}
+        onNew={() => setSaveDialog({ open: true, mode: "new" })}
+      />
+
+      <M.Confirm
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+        title={pendingDelete ? `Delete "${pendingDelete.name}"?` : ""}
+        text="This custom dashboard and its widget layout will be permanently removed."
+        keep="Cancel"
+        lose="Delete"
+        onLose={() => {
+          if (pendingDelete) {
+            onDeleteDashboard(pendingDelete.id);
+            setPendingDelete(null);
+            setIsEditing(false);
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+interface DashboardsStoreState {
+  readonly dashboards: readonly ExplorerDashboard[];
+  readonly activeDashboardId: string;
+  readonly timeRange: string;
+}
+
+let sharedDashboardsState: DashboardsStoreState = {
+  dashboards: INITIAL_DASHBOARDS,
+  activeDashboardId: INITIAL_DASHBOARDS[0]!.id,
+  timeRange: "24h",
+};
+const dashboardsListeners = new Set<() => void>();
+
+function updateDashboardsStore(updater: (prev: DashboardsStoreState) => DashboardsStoreState) {
+  sharedDashboardsState = updater(sharedDashboardsState);
+  for (const fn of dashboardsListeners) fn();
+}
+
+function useDashboardsStore(): DashboardsStoreState {
+  return useSyncExternalStore(
+    (cb) => {
+      dashboardsListeners.add(cb);
+      return () => dashboardsListeners.delete(cb);
+    },
+    () => sharedDashboardsState,
+    () => sharedDashboardsState,
+  );
+}
+
+const DASHBOARD_TIME_RANGES = [
+  { value: "15m", label: "Last 15m" },
+  { value: "1h", label: "Last 1h" },
+  { value: "6h", label: "Last 6h" },
+  { value: "24h", label: "Last 24h" },
+  { value: "7d", label: "Last 7d" },
+  { value: "14d", label: "Last 14d" },
+  { value: "all", label: "All time" },
+] as const;
+
+function buildExplorerDrillHash(key: string, value: string): string {
+  const directKeys = new Set([
+    "run",
+    "attempt",
+    "job",
+    "step",
+    "source",
+    "stream",
+    "level",
+    "model",
+    "provider",
+    "request",
+  ]);
+  if (directKeys.has(key)) {
+    return `#/explorer?${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+  }
+  return `#/explorer?q=${encodeURIComponent(`${key}:${value}`)}`;
+}
+
+function DashboardsPluginWorkbench({ onNavigate }: { onNavigate?: (hash: string) => void }) {
+  const { dashboards, activeDashboardId, timeRange } = useDashboardsStore();
+  const active = dashboards.find((d) => d.id === activeDashboardId) ?? dashboards[0];
+
+  const go = (hash: string) => {
+    if (onNavigate) onNavigate(hash);
+    else window.location.hash = hash;
+  };
+
+  return (
+    <M.Workbench>
+      <M.WorkbenchBar
+        title="Dashboards"
+        meta={active ? active.name : "Telemetry dashboards"}
+        actions={
+          <P.NativeSelect
+            aria-label="Dashboard time range"
+            data-testid="dashboard-time-range"
+            size="sm"
+            value={timeRange}
+            onChange={(e) =>
+              updateDashboardsStore((prev) => ({ ...prev, timeRange: e.target.value }))
+            }
+            className="w-28 [&_select]:text-base md:[&_select]:text-xs"
+          >
+            {DASHBOARD_TIME_RANGES.map((opt) => (
+              <P.NativeSelectOption key={opt.value} value={opt.value}>
+                {opt.label}
+              </P.NativeSelectOption>
+            ))}
+          </P.NativeSelect>
+        }
+      />
+
+      <ExplorerDashboardsInline
+        dashboards={dashboards}
+        activeDashboardId={activeDashboardId}
+        onSelectDashboard={(id) =>
+          updateDashboardsStore((prev) => ({ ...prev, activeDashboardId: id }))
+        }
+        onUpdateDashboard={(updated) =>
+          updateDashboardsStore((prev) => ({
+            ...prev,
+            dashboards: prev.dashboards.map((d) => (d.id === updated.id ? updated : d)),
+          }))
+        }
+        onCreateDashboard={(created) =>
+          updateDashboardsStore((prev) => ({
+            ...prev,
+            dashboards: [...prev.dashboards, created],
+            activeDashboardId: created.id,
+          }))
+        }
+        onDeleteDashboard={(id) =>
+          updateDashboardsStore((prev) => {
+            const remaining = prev.dashboards.filter((d) => d.id !== id);
+            return {
+              ...prev,
+              dashboards: remaining,
+              activeDashboardId:
+                prev.activeDashboardId === id && remaining[0]
+                  ? remaining[0].id
+                  : prev.activeDashboardId,
+            };
+          })
+        }
+        onDrillDown={(key, value) => go(buildExplorerDrillHash(key, value))}
+      />
+    </M.Workbench>
+  );
+}
+
+function mountSkillsMcpSlots() {
+  unregisterPlugin("skills-mcp");
+  registerSlot({
+    id: "skills-mcp",
+    pluginName: "skills-mcp",
+    slot: "setup.section",
+    label: "Skills & MCP",
+    icon: SparklesIcon,
+    width: "wide",
+    order: 60,
+    render: () => <SkillsMcpSetupSection />,
+  });
+  registerSlot({
+    id: "skills-mcp-campaign-override",
+    pluginName: "skills-mcp",
+    slot: "runtime.artifacts",
+    order: 80,
+    render: () => <SkillsMcpCampaignOverrideCard />,
+  });
+}
+
 export const phaseMock: MockupPhaseMockModule = {
-  createRouteOverrides: (toggles) => {
-    const offline = toggles.offline === "on";
+  createRouteOverrides: () => {
     const upgradedVersions = new Map<string, string>();
+    let skillsMcpInstalled = true;
+    let skillsMcpEnabled = true;
+
+    const readOffline = (ctx: {
+      state: { settings?: { registries?: { offlineMode?: boolean } } };
+    }): boolean => {
+      const fromState = Boolean(ctx.state.settings?.registries?.offlineMode);
+      setLiveOfflineMode(fromState);
+      return fromState;
+    };
 
     return [
-      // Wave A: GET /v1/templates
+      // Wave A: GET /v1/templates (respects real Setup > System > Fully offline mode)
       (ctx) => {
         if (ctx.method === "GET" && ctx.pathname === "/v1/templates") {
+          const offline = readOffline(ctx);
           return {
             body: {
               templates: CURATED_TEMPLATES,
@@ -1427,27 +3786,29 @@ export const phaseMock: MockupPhaseMockModule = {
         return null;
       },
 
-      // Sync offline toggle cleanly into settings.get
+      // Sync real Setup > System > Fully offline mode edits into liveOfflineMode store
       (ctx) => {
-        if (ctx.method === "GET" && ctx.pathname === "/v1/settings") {
-          return {
-            body: {
-              settings: {
-                ...ctx.state.settings,
-                registries: {
-                  ...ctx.state.settings.registries,
-                  offlineMode: offline,
-                },
-              },
-            },
+        if (
+          (ctx.method === "PATCH" || ctx.method === "POST") &&
+          ctx.pathname === "/v1/settings"
+        ) {
+          const body = (ctx.body ?? {}) as {
+            patch?: { registries?: { offlineMode?: boolean } };
+            registries?: { offlineMode?: boolean };
           };
+          const nextOffline =
+            body.patch?.registries?.offlineMode ?? body.registries?.offlineMode;
+          if (typeof nextOffline === "boolean") {
+            setLiveOfflineMode(nextOffline);
+          }
         }
         return null;
       },
 
-      // Wave B: enrich GET /v1/plugins with updateAvailable & latestVersion inline
+      // Wave B + Core Dashboards + Optional Skills & MCP in GET /v1/plugins
       (ctx) => {
         if (ctx.method === "GET" && ctx.pathname === "/v1/plugins") {
+          const offline = readOffline(ctx);
           const plugins = ctx.state.plugins.map((p) => {
             const upgraded = upgradedVersions.get(p.name);
             const currentVer = upgraded ?? p.version;
@@ -1466,7 +3827,74 @@ export const phaseMock: MockupPhaseMockModule = {
                 : {}),
             };
           });
-          return { body: { plugins, available: ctx.state.availablePlugins } };
+          const extra = [
+            {
+              name: "dashboards",
+              version: "1.0.0",
+              enabled: true,
+              core: true,
+              bundled: true,
+              kind: "ui",
+              description:
+                "Core telemetry dashboards (built-in starters, live Explorer query tables, and custom 12-col layouts).",
+              capabilities: ["nav.item"],
+              updateAvailable: false,
+            },
+            ...(skillsMcpInstalled
+              ? [
+                  {
+                    name: "skills-mcp",
+                    version: "1.0.0",
+                    enabled: skillsMcpEnabled,
+                    bundled: true,
+                    kind: "extension",
+                    description:
+                      "Optional multi-file skill packages, MCP servers with per-tool allowlists, and agent role access matrix.",
+                    capabilities: ["setup.section", "campaign.advanced.section"],
+                    updateAvailable: false,
+                  },
+                ]
+              : []),
+          ].filter((item) => !plugins.some((p) => p.name === item.name));
+
+          return { body: { plugins: [...extra, ...plugins], available: ctx.state.availablePlugins } };
+        }
+        return null;
+      },
+
+      // Core Dashboards plugin cannot be disabled or uninstalled
+      (ctx) => {
+        if (
+          (ctx.method === "PATCH" || ctx.method === "DELETE") &&
+          ctx.pathname === "/v1/plugins/dashboards"
+        ) {
+          return {
+            status: 403,
+            body: {
+              error: {
+                code: "FORBIDDEN",
+                message: "dashboards is a core plugin and cannot be disabled or uninstalled.",
+              },
+            },
+          };
+        }
+        return null;
+      },
+
+      // Optional skills-mcp enable/disable/uninstall live-mounts or unmounts its slots
+      (ctx) => {
+        if (ctx.method === "PATCH" && ctx.pathname === "/v1/plugins/skills-mcp") {
+          const body = (ctx.body ?? {}) as { enabled?: boolean };
+          skillsMcpEnabled = body.enabled !== false;
+          if (skillsMcpEnabled) mountSkillsMcpSlots();
+          else unregisterPlugin("skills-mcp");
+          return { body: { name: "skills-mcp", enabled: skillsMcpEnabled } };
+        }
+        if (ctx.method === "DELETE" && ctx.pathname === "/v1/plugins/skills-mcp") {
+          skillsMcpInstalled = false;
+          skillsMcpEnabled = false;
+          unregisterPlugin("skills-mcp");
+          return { body: { name: "skills-mcp", uninstalled: true } };
         }
         return null;
       },
@@ -1490,9 +3918,10 @@ export const phaseMock: MockupPhaseMockModule = {
         return null;
       },
 
-      // Wave B: GET /v1/system/updates (Control + runner drift)
+      // Wave B: GET /v1/system/updates (Control + runner drift, respecting real offline mode)
       (ctx) => {
         if (ctx.method === "GET" && ctx.pathname === "/v1/system/updates") {
+          const offline = readOffline(ctx);
           const runners = ctx.state.machines.map((m) => {
             const outdated = m.machineId === "m_gpu_b";
             return {
@@ -1520,35 +3949,25 @@ export const phaseMock: MockupPhaseMockModule = {
     ];
   },
 
-  installRuntime: ({ toggles }) => {
+  installRuntime: () => {
     const disposers: (() => void)[] = [];
-    const skillsOn = toggles.skillsMcp !== "off";
-    const offline = toggles.offline === "on";
 
-    // Wave C: mount optional Skills & MCP into real SetupView `setup.section` and Campaigns fold ONLY when ON.
-    if (skillsOn) {
-      disposers.push(
-        registerSlot({
-          id: "skills-mcp",
-          pluginName: "skills-mcp",
-          slot: "setup.section",
-          label: "Skills & MCP",
-          icon: SparklesIcon,
-          width: "wide",
-          order: 60,
-          render: () => <SkillsMcpSetupSection offline={offline} />,
-        }),
-      );
-      disposers.push(
-        registerSlot({
-          id: "skills-mcp-campaign-override",
-          pluginName: "skills-mcp",
-          slot: "runtime.artifacts",
-          order: 80,
-          render: () => <SkillsMcpCampaignOverrideCard />,
-        }),
-      );
-    }
+    // Wave D: mount core Dashboards plugin directly in the real sidebar (nav.item -> #/plugins/dashboards).
+    disposers.push(
+      registerTab({
+        id: "dashboards",
+        label: "Dashboards",
+        pluginName: "dashboards",
+        icon: LayoutDashboardIcon,
+        layout: "workbench",
+        showInNav: true,
+        render: ({ navigate }) => <DashboardsPluginWorkbench onNavigate={navigate} />,
+      }),
+    );
+
+    // Wave C: mount optional Skills & MCP plugin slots (can be disabled/enabled live inside Setup › Plugins).
+    mountSkillsMcpSlots();
+    disposers.push(() => unregisterPlugin("skills-mcp"));
 
     return () => {
       for (const dispose of disposers) dispose();
