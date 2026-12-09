@@ -3808,6 +3808,71 @@ function SummarySlotHost({
   return <>{slot.render({ client, pluginId: slot.id, runContext })}</>;
 }
 
+function HeaderActionSlotBody({
+  slot,
+  client,
+  runId,
+  runContext,
+  grant,
+  onNavigate,
+}: {
+  slot: PluginSlotSpec;
+  client: ThermiteClient;
+  runId: string;
+  runContext: PluginRunSlotContext;
+  grant?: Api.CorePolicyGrant | null;
+  onNavigate?: (hash: string) => void;
+}) {
+  return (
+    <>
+      {slot.render({
+        client,
+        pluginId: slot.id,
+        runId,
+        runContext,
+        grant: grant ?? null,
+        navigate: (hash) => {
+          if (onNavigate) onNavigate(hash);
+          else window.location.hash = hash;
+        },
+      })}
+    </>
+  );
+}
+
+export function RunHeaderActionMenuItems({
+  client,
+  runId,
+  runContext,
+  grant,
+  onNavigate,
+}: {
+  client: ThermiteClient;
+  runId: string;
+  runContext: PluginRunSlotContext | undefined;
+  grant?: Api.CorePolicyGrant | null;
+  onNavigate?: (hash: string) => void;
+}) {
+  const headerActionSlots = usePluginSlots("run.header.action");
+  if (!runContext || headerActionSlots.length === 0) return null;
+  return (
+    <>
+      {headerActionSlots.map((slot) => (
+        <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
+          <HeaderActionSlotBody
+            slot={slot}
+            client={client}
+            runId={runId}
+            runContext={runContext}
+            grant={grant}
+            onNavigate={onNavigate}
+          />
+        </PluginErrorBoundary>
+      ))}
+    </>
+  );
+}
+
 export function RunView({
   runId,
   client,
@@ -5140,6 +5205,42 @@ export function RunView({
     </span>
   ) : null;
 
+  const runSlotCtx = useMemo<PluginRunSlotContext | undefined>(
+    () =>
+      run
+        ? {
+            run,
+            attempts: chronologicalAttempts,
+            openNeeds,
+            ...(selectedAttempt ? { selectedAttemptId: selectedAttempt.attemptId } : {}),
+            onSelectAttempt: selectAttemptForDiff,
+            onRefresh: () => {
+              notifyRunsChanged();
+              onRunsChanged?.();
+              void view.refresh();
+            },
+          }
+        : undefined,
+    [
+      run,
+      chronologicalAttempts,
+      openNeeds,
+      selectedAttempt,
+      selectAttemptForDiff,
+      onRunsChanged,
+      view,
+    ],
+  );
+  const headerActionMenuItems = run ? (
+    <RunHeaderActionMenuItems
+      client={client}
+      runId={runId}
+      runContext={runSlotCtx}
+      grant={grant}
+      onNavigate={onNavigate}
+    />
+  ) : null;
+
   const runOverflowMenu = run ? (
     <P.DropdownMenu>
       <P.DropdownMenuTrigger asChild>
@@ -5186,6 +5287,7 @@ export function RunView({
             <span>Clone as new run</span>
           </P.DropdownMenuItem>
         )}
+        {headerActionMenuItems}
         {isMobile && (
           <>
             <P.DropdownMenuSeparator />
@@ -5336,6 +5438,7 @@ export function RunView({
         >
           Open in Explorer
         </P.DropdownMenuItem>
+        {headerActionMenuItems}
         {canWriteRun && (
           <>
             <P.DropdownMenuSeparator />
@@ -5372,32 +5475,6 @@ export function RunView({
   );
   const winningSummarySlot = matchingSummarySlots[0];
   const builtinSummarySlot = matchingSummarySlots.find((s) => s.pluginName === "thermite-core");
-  const runSlotCtx = useMemo<PluginRunSlotContext | undefined>(
-    () =>
-      run
-        ? {
-            run,
-            attempts: chronologicalAttempts,
-            openNeeds,
-            ...(selectedAttempt ? { selectedAttemptId: selectedAttempt.attemptId } : {}),
-            onSelectAttempt: selectAttemptForDiff,
-            onRefresh: () => {
-              notifyRunsChanged();
-              onRunsChanged?.();
-              void view.refresh();
-            },
-          }
-        : undefined,
-    [
-      run,
-      chronologicalAttempts,
-      openNeeds,
-      selectedAttempt,
-      selectAttemptForDiff,
-      onRunsChanged,
-      view,
-    ],
-  );
   const summaryFallbackNode = useMemo(() => {
     if (!runSlotCtx) return null;
     if (

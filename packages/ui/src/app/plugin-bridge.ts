@@ -18,6 +18,7 @@ export type PluginTabContext = {
   pluginId: string;
   navigate?: (hash: string) => void;
   query?: string;
+  grant?: Api.CorePolicyGrant | null;
 };
 export type MagnesiumChartsModule = typeof import("@iammrduncan/magnesium/charts");
 export type PluginTabSpec = {

@@ -253,25 +253,39 @@ function PluginBody({
   client,
   navigate,
   query,
+  grant,
 }: {
   tab: PluginTabSpec;
   client: ThermiteClient;
   navigate: (hash: string) => void;
   query?: string;
+  grant?: Api.CorePolicyGrant | null;
 }) {
-  return <>{tab.render({ client, pluginId: tab.id, navigate, ...(query ? { query } : {}) })}</>;
+  return (
+    <>
+      {tab.render({
+        client,
+        pluginId: tab.id,
+        navigate,
+        grant: grant ?? null,
+        ...(query ? { query } : {}),
+      })}
+    </>
+  );
 }
 
-function PluginTabHost({
+export function PluginTabHost({
   tab,
   client,
   navigate,
   query,
+  grant,
 }: {
   tab: PluginTabSpec | undefined;
   client: ThermiteClient;
   navigate: (hash: string) => void;
   query?: string;
+  grant?: Api.CorePolicyGrant | null;
 }) {
   if (!tab)
     return (
@@ -291,10 +305,10 @@ function PluginTabHost({
     return (
       <div
         data-testid={`plugin-workbench-${tab.id}`}
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
-          <PluginBody tab={tab} client={client} navigate={navigate} query={query} />
+          <PluginBody tab={tab} client={client} navigate={navigate} query={query} grant={grant} />
         </PluginErrorBoundary>
       </div>
     );
@@ -302,7 +316,7 @@ function PluginTabHost({
   return (
     <M.Screen kind="tool" title={tab.label} sentence={`Provided by ${tab.pluginName}.`}>
       <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
-        <PluginBody tab={tab} client={client} navigate={navigate} query={query} />
+        <PluginBody tab={tab} client={client} navigate={navigate} query={query} grant={grant} />
       </PluginErrorBoundary>
     </M.Screen>
   );
@@ -918,6 +932,7 @@ export function App() {
           client={client}
           navigate={navigate}
           query={route.query}
+          grant={authMe?.grant ?? null}
         />
       )}
     </M.Frame>
