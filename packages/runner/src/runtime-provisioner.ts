@@ -1050,6 +1050,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     }
   }
   const activeRefs = new Map<string, number>();
+  let buildCacheOpQueue: Promise<void> = Promise.resolve();
   let detectedEngine: ContainerEngine | null = null;
   let artifactListCache: readonly M.MachineArtifactInfo[] | null = null;
   let artifactListCacheAt = 0;
@@ -1273,7 +1274,16 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     }
   }
 
-  async function pruneBuildCache(pruneOpts?: PruneCacheOptions): Promise<PruneCacheResult> {
+  const withBuildCacheLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = buildCacheOpQueue.then(fn);
+    buildCacheOpQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  async function pruneBuildCacheUnlocked(pruneOpts?: PruneCacheOptions): Promise<PruneCacheResult> {
     const state = await readBuildCacheState(buildCacheFile);
     const engine = opts.wallBoundary === "app" ? null : await detectEngine();
     if (engine) {
@@ -1351,12 +1361,22 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     };
   }
 
+  function pruneBuildCache(pruneOpts?: PruneCacheOptions): Promise<PruneCacheResult> {
+    return withBuildCacheLock(() => pruneBuildCacheUnlocked(pruneOpts));
+  }
+
   async function prepareBuildCache(input: PrepareBuildCacheInput): Promise<PreparedBuildCache> {
     if (!input.cacheMounts.length) {
       return { mounts: [], release: async () => {} };
     }
     const seenTargets = new Set<string>();
     const validated = input.cacheMounts.map((cm) => {
+      const labeledRunId = cm.labels?.["thermite.run_id"]?.trim();
+      if (labeledRunId && labeledRunId !== input.runId) {
+        throw new Error(
+          `Cross-run build-cache mount rejected: expected run_id '${input.runId}', got '${labeledRunId}'`,
+        );
+      }
       const v = validateCacheMount(cm, input.blockedTargets);
       if (seenTargets.has(v.mountPath)) {
         throw new Error(`Duplicate build-cache mount path: ${v.mountPath}`);
@@ -1386,31 +1406,38 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       return { mounts: normalizedMounts, release: async () => {} };
     }
 
+    // Retain refs BEFORE creating/probing volumes so concurrent LRU/per-run pruning
+    // cannot remove a shared (runId, judgeEpoch) volume out from under another lane.
     const refKeys: string[] = [];
     for (const m of normalizedMounts) {
-      await ensureBuildCacheVolume(engine, exec, m.volumeName, m.labels ?? {}, input.signal);
       refKeys.push(m.volumeName, `bcache:${m.volumeName}`);
     }
     const releaseRefs = retainRef(refKeys);
     try {
-      const state = await readBuildCacheState(buildCacheFile);
-      const ts = now();
       for (const m of normalizedMounts) {
-        const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName, input.signal);
-        const prev = state.entries[m.volumeName];
-        state.entries[m.volumeName] = {
-          volumeName: m.volumeName,
-          runId: m.labels?.["thermite.run_id"] ?? input.runId,
-          epoch: m.labels?.["thermite.epoch"] ?? String(input.epoch ?? "0"),
-          laneId: m.labels?.["thermite.lane"] ?? input.laneId ?? "default",
-          sizeBytes: probed ?? prev?.sizeBytes ?? 0,
-          lastUsedAt: ts,
-        };
+        await ensureBuildCacheVolume(engine, exec, m.volumeName, m.labels ?? {}, input.signal);
       }
-      await writeBuildCacheState(buildCacheFile, state);
-      await pruneBuildCache({
-        ...(input.maxBuildCacheGb !== undefined ? { maxCacheGb: input.maxBuildCacheGb } : {}),
-      }).catch(() => {});
+      await withBuildCacheLock(async () => {
+        const state = await readBuildCacheState(buildCacheFile);
+        const ts = now();
+        for (const m of normalizedMounts) {
+          const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName, input.signal);
+          const prev = state.entries[m.volumeName];
+          state.entries[m.volumeName] = {
+            volumeName: m.volumeName,
+            runId: m.labels?.["thermite.run_id"] ?? input.runId,
+            epoch: m.labels?.["thermite.epoch"] ?? String(input.epoch ?? "0"),
+            laneId: m.labels?.["thermite.lane"] ?? input.laneId ?? "default",
+            sizeBytes: probed ?? prev?.sizeBytes ?? 0,
+            lastUsedAt: ts,
+          };
+        }
+        await writeBuildCacheState(buildCacheFile, state);
+        // Best-effort LRU prune after recording cache usage; never fail the job on prune error.
+        await pruneBuildCacheUnlocked({
+          ...(input.maxBuildCacheGb !== undefined ? { maxCacheGb: input.maxBuildCacheGb } : {}),
+        }).catch(() => undefined);
+      });
     } catch (err) {
       await releaseRefs();
       throw err;
@@ -1423,19 +1450,21 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         if (released) return;
         released = true;
         try {
-          const state = await readBuildCacheState(buildCacheFile);
-          const ts = now();
-          for (const m of normalizedMounts) {
-            const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName).catch(
-              () => null,
-            );
-            const cur = state.entries[m.volumeName];
-            if (cur) {
-              cur.lastUsedAt = ts;
-              if (probed !== null) cur.sizeBytes = probed;
+          await withBuildCacheLock(async () => {
+            const state = await readBuildCacheState(buildCacheFile);
+            const ts = now();
+            for (const m of normalizedMounts) {
+              const probed = await inspectBuildCacheVolumeSizeBytes(engine, m.volumeName).catch(
+                () => null,
+              );
+              const cur = state.entries[m.volumeName];
+              if (cur) {
+                cur.lastUsedAt = ts;
+                if (probed !== null) cur.sizeBytes = probed;
+              }
             }
-          }
-          await writeBuildCacheState(buildCacheFile, state).catch(() => {});
+            await writeBuildCacheState(buildCacheFile, state);
+          }).catch(() => undefined); // Best-effort metadata flush on release.
         } finally {
           await releaseRefs();
         }

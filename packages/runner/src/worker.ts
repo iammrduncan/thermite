@@ -1275,6 +1275,14 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       // Clean-room confirmation jobs MUST NEVER attach any :rw build-cache mounts.
       const isCleanRoom = job.cleanRoom === true || job.executionRole === "clean_room";
       const requestedCacheMounts = isCleanRoom ? [] : (job.cacheMounts ?? []);
+      for (const cm of requestedCacheMounts) {
+        const labeledRunId = cm.labels?.["thermite.run_id"]?.trim();
+        if (labeledRunId && labeledRunId !== runId) {
+          throw new Error(
+            `Cross-run build-cache mount rejected: expected run_id '${runId}', got '${labeledRunId}'`,
+          );
+        }
+      }
       let effectiveCacheMounts: readonly P.WallCacheMount[] = requestedCacheMounts;
       if (requestedCacheMounts.length > 0 && typeof provisioner.prepareBuildCache === "function") {
         const blockedCacheTargets = new Set<string>(["/workspace", DEFAULT_HIDDEN_MOUNT_AT]);

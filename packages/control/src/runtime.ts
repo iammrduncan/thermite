@@ -82,6 +82,7 @@ import {
   type CampaignExtensions,
   createPluginHost,
   type HarnessPlugin,
+  isSafeBuildCacheVolumeName,
   type MachineArtifactOpRequest,
   type MachineArtifactOpResult,
   type PluginHost,
@@ -1097,26 +1098,28 @@ function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): s
 }
 function safeBuildCacheSeg(raw: string, maxLen: number, fallback: string): string {
   const cleaned = raw
+    .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[-._]+|[-._]+$/g, "");
-  return (cleaned || fallback).slice(0, maxLen);
+    .replace(/\.{2,}/g, "-")
+    .replace(/^[^a-z0-9]+|[-._]+$/g, "");
+  const trimmed = cleaned.slice(0, maxLen).replace(/[-._]+$/g, "");
+  return trimmed || fallback;
 }
 
-function buildCacheVolumeNameForLane(
+export function buildCacheVolumeNameForEpoch(
   runId: string,
   judgeEpoch: number | string,
-  laneId: string,
   slot = "default",
 ): string {
   const digest = createHash("sha256")
-    .update(`${runId}\0${String(judgeEpoch)}\0${laneId}\0${slot}`)
+    .update(`${runId}\0${String(judgeEpoch)}\0${slot}`)
     .digest("hex")
     .slice(0, 12);
   const rSeg = safeBuildCacheSeg(runId, 24, "run");
   const eSeg = safeBuildCacheSeg(String(judgeEpoch), 12, "0");
-  const lSeg = safeBuildCacheSeg(laneId, 20, "lane");
-  return `thermite-bcache-${rSeg}-e${eSeg}-${lSeg}-${digest}`;
+  const name = `thermite-bcache-${rSeg}-e${eSeg}-${digest}`;
+  return isSafeBuildCacheVolumeName(name) ? name : `thermite-bcache-${digest}`;
 }
 
 function isBuildCacheEnabledForManifest(manifest: CampaignManifest): boolean {
@@ -1154,11 +1157,10 @@ function normalizeBuildCachePaths(manifest: CampaignManifest): readonly string[]
   return paths;
 }
 
-function buildJobCacheMounts(
+export function buildJobCacheMounts(
   manifest: CampaignManifest,
   runId: string,
   judgeEpoch: number,
-  laneId: string,
   isCleanRoom: boolean,
 ): readonly WallCacheMount[] {
   if (isCleanRoom || !isBuildCacheEnabledForManifest(manifest)) return [];
@@ -1166,7 +1168,7 @@ function buildJobCacheMounts(
   return normPaths.map((norm, i) => {
     const slot = i === 0 ? "default" : `p${i}`;
     return {
-      volumeName: buildCacheVolumeNameForLane(runId, judgeEpoch, laneId, slot),
+      volumeName: buildCacheVolumeNameForEpoch(runId, judgeEpoch, slot),
       mountPath: norm,
       readOnly: false,
       labels: {
@@ -1174,7 +1176,8 @@ function buildJobCacheMounts(
         "thermite.kind": "build_cache",
         "thermite.run_id": runId,
         "thermite.epoch": String(judgeEpoch),
-        "thermite.lane": laneId,
+        "thermite.scope": "run_epoch",
+        "thermite.lane": "shared",
       },
     };
   });
@@ -1515,7 +1518,7 @@ export function buildWorkerPrompts(
 ) {
   const editable = manifest.editable_paths.join(", ");
   const previewNote = extra?.enableWorkerPreview
-    ? " Local bash is a lightweight virtual shell without compilers, Python, or GPUs; call run_experiment (passing build, check, and/or goalIds) mid-turn to compile, syntax-check, and validate targeted public checks inside the provisioned container before ending your turn instead of submitting blind."
+    ? " Local bash is a lightweight virtual shell without compilers, Python, or GPUs; call run_experiment (passing build, check, and/or goalIds; when goalIds is non-empty and check is omitted, check defaults to false for fast targeted iteration) mid-turn to compile, syntax-check, and validate targeted public checks inside the provisioned container before ending your turn instead of submitting blind."
     : "";
   const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with read_attempt_diff/read_attempt_logs, enqueue follow-up leads with propose_idea, and apply concrete changes to the editable paths using edit_file or write_file before ending your turn.${previewNote} Do not finish without modifying files.`;
   const remoteExecNote =
@@ -4736,7 +4739,6 @@ export async function bootControlRuntime(
               epochManifest,
               runId,
               coordinatorEpoch,
-              job.laneId ?? "default",
               isCleanRoom,
             );
             const hasMultiSteps = Boolean(ctx.steps?.length);

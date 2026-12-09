@@ -67,6 +67,13 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
   };
   const listFiles = async (rel = ".", depth = 64): Promise<string[]> => {
     const [real, out] = [await fs.realpath(rootDir), [] as string[]];
+    const resolved = await resolvePath(rel);
+    const st = await fs.lstat(resolved);
+    if (st.isFile()) {
+      const relPosix = path.relative(real, resolved).replaceAll(path.sep, "/");
+      return relPosix ? [relPosix] : [];
+    }
+    if (!st.isDirectory()) return [];
     const walk = async (sub: string, d: number): Promise<void> => {
       for (const e of await listDir(sub || ".")) {
         if (out.length >= 10_000) return;
@@ -75,7 +82,7 @@ export function createJailedFs(ws: string, o?: R<{ maxReadBytes?: number }>) {
         else if (e.kind === "file") out.push(p);
       }
     };
-    await walk(path.relative(real, await jailPath(real, rel)).replaceAll(path.sep, "/"), 0);
+    await walk(path.relative(real, resolved).replaceAll(path.sep, "/"), 0);
     return out.sort();
   };
   const readFile = async (rel: string, ro?: RdO) => {

@@ -338,23 +338,23 @@ function safeVolSeg(raw: string, maxLen: number, fallback: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
     .replace(/^[^a-z0-9]+|[-._]+$/g, "");
-  return (cleaned || fallback).slice(0, maxLen);
+  const trimmed = cleaned.slice(0, maxLen).replace(/[-._]+$/g, "");
+  return trimmed || fallback;
 }
 export function buildCacheVolumeName(
   runId: string,
   judgeEpoch: number | string,
-  laneId: string,
   slot = "default",
 ): string {
   const digest = createHash("sha256")
-    .update(`${runId}\0${String(judgeEpoch)}\0${laneId}\0${slot}`)
+    .update(`${runId}\0${String(judgeEpoch)}\0${slot}`)
     .digest("hex")
     .slice(0, 12);
   const rSeg = safeVolSeg(runId, 24, "run");
   const eSeg = safeVolSeg(String(judgeEpoch), 12, "0");
-  const lSeg = safeVolSeg(laneId, 20, "lane");
-  const name = `thermite-bcache-${rSeg}-e${eSeg}-${lSeg}-${digest}`;
+  const name = `thermite-bcache-${rSeg}-e${eSeg}-${digest}`;
   if (!isSafeBuildCacheVolumeName(name)) {
     return `thermite-bcache-${digest}`;
   }
@@ -377,9 +377,30 @@ export function buildCacheVolumeLabels(
   out["thermite.kind"] = "build_cache";
   out["thermite.run_id"] = meta.runId;
   out["thermite.epoch"] = String(meta.epoch ?? out["thermite.epoch"] ?? "0");
-  out["thermite.lane"] = meta.laneId ?? out["thermite.lane"] ?? "default";
+  const isShared = out["thermite.scope"] === "run_epoch";
+  out["thermite.lane"] = out["thermite.lane"] ?? (isShared ? "shared" : (meta.laneId ?? "default"));
   return out;
 }
+const volumeCreateQueues = new WeakMap<ContainerExecRunner, Map<string, Promise<void>>>();
+
+async function waitForPriorVolumeCreate(prior: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    await prior;
+    return;
+  }
+  if (signal.aborted) {
+    throw new Error("Build-cache volume preparation cancelled");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(new Error("Build-cache volume preparation cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void prior.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
 export async function ensureBuildCacheVolume(
   engine: ContainerEngine,
   exec: ContainerExecRunner,
@@ -390,29 +411,58 @@ export async function ensureBuildCacheVolume(
   if (!isSafeBuildCacheVolumeName(volumeName)) {
     throw new Error(`Invalid container build-cache volume name '${volumeName}'`);
   }
-  const createArgs = [engine, "volume", "create"];
-  if (engine === "podman") {
-    createArgs.push("--ignore");
+  let byVol = volumeCreateQueues.get(exec);
+  if (!byVol) {
+    byVol = new Map();
+    volumeCreateQueues.set(exec, byVol);
   }
-  for (const [k, v] of Object.entries(labels)) {
-    if (!k || k.includes("\0") || v.includes("\0")) continue;
-    createArgs.push("--label", `${k}=${v}`);
-  }
-  createArgs.push(volumeName);
-  const res = await exec(createArgs, { timeoutMs: 30_000, signal });
-  const alreadyExists =
-    res.exitCode !== 0 &&
-    !res.timedOut &&
-    !res.cancelled &&
-    /already exists/i.test(`${res.stderr}\n${res.stdout}`);
-  if ((res.exitCode !== 0 && !alreadyExists) || res.timedOut || res.cancelled) {
-    const detail = res.cancelled
-      ? "cancelled"
-      : res.timedOut
-        ? "timed out"
-        : (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
-          `exit ${String(res.exitCode)}`;
-    throw new Error(`Failed to create build-cache volume ${volumeName}: ${detail}`);
+  const prev = byVol.get(volumeName);
+  let releaseTurn!: () => void;
+  const turn = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  const finishTurn = () => {
+    releaseTurn();
+    if (byVol.get(volumeName) === turn) byVol.delete(volumeName);
+  };
+  byVol.set(volumeName, turn);
+  let waitedForPrev = !prev;
+  try {
+    if (prev) {
+      await waitForPriorVolumeCreate(prev, signal);
+      waitedForPrev = true;
+    }
+    const createArgs = [engine, "volume", "create"];
+    if (engine === "podman") {
+      createArgs.push("--ignore");
+    }
+    for (const [k, v] of Object.entries(labels)) {
+      if (!k || k.includes("\0") || v.includes("\0")) continue;
+      createArgs.push("--label", `${k}=${v}`);
+    }
+    createArgs.push(volumeName);
+    const res = await exec(createArgs, { timeoutMs: 30_000, signal });
+    const alreadyExists =
+      res.exitCode !== 0 &&
+      !res.timedOut &&
+      !res.cancelled &&
+      /already exists|volume name is already in use/i.test(`${res.stderr}\n${res.stdout}`);
+    if ((res.exitCode !== 0 && !alreadyExists) || res.timedOut || res.cancelled) {
+      const detail = res.cancelled
+        ? "cancelled"
+        : res.timedOut
+          ? "timed out"
+          : (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+            `exit ${String(res.exitCode)}`;
+      throw new Error(`Failed to create build-cache volume ${volumeName}: ${detail}`);
+    }
+  } finally {
+    if (waitedForPrev || !prev) {
+      finishTurn();
+    } else {
+      // Aborted while waiting on an in-flight create: keep queued waiters behind prev.
+      void prev.then(finishTurn);
+    }
   }
 }
 const tag = (v: string) => v.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 24) || "z";
@@ -555,14 +605,22 @@ async function makeZone(
   const root = await fs.realpath(spec.workspaceDir);
   const jp = (rel: string, w = false) => jailPath(root, rel, w);
   const rd = async (rel: string) => fs.readFile(await jp(rel), "utf8");
-  const listFiles = async (rel = ".", d = 64) =>
-    (await fs.readdir(await jp(rel), { recursive: true, withFileTypes: true }))
+  const listFiles = async (rel = ".", d = 64) => {
+    const resolved = await jp(rel);
+    const st = await fs.lstat(resolved);
+    if (st.isFile()) {
+      const p = path.relative(root, resolved).replaceAll(path.sep, "/");
+      return p ? [p] : [];
+    }
+    if (!st.isDirectory()) return [];
+    return (await fs.readdir(resolved, { recursive: true, withFileTypes: true }))
       .flatMap((e) => {
         if (!e.isFile() || e.isSymbolicLink()) return [];
         const p = path.relative(root, path.join(e.parentPath, e.name)).replaceAll(path.sep, "/");
         return p.split("/").length - 1 <= d ? [p] : [];
       })
       .sort();
+  };
   return {
     id: `${tag(spec.runId)}-${tag(spec.laneId)}-${randomBytes(4).toString("hex")}`,
     workspaceDir: root,

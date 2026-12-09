@@ -291,7 +291,7 @@ function createMockOciEngine(opts?: {
 }
 
 test("REQ-093: wall/container strictly enforces thermite-bcache-* isolation and rejects thermite-art-* and restricted targets", () => {
-  const volName = buildCacheVolumeName("run_42", 2, "lane_0");
+  const volName = buildCacheVolumeName("run_42", 2);
   assert.equal(isSafeBuildCacheVolumeName(volName), true);
   assert.match(volName, /^thermite-bcache-/);
 
@@ -305,7 +305,7 @@ test("REQ-093: wall/container strictly enforces thermite-bcache-* isolation and 
     ],
     cacheMounts: [
       { volumeName: volName, mountPath: "/cache/ccache" },
-      { volumeName: buildCacheVolumeName("run_42", 2, "lane_0", "zig"), mountPath: "/cache/zig" },
+      { volumeName: buildCacheVolumeName("run_42", 2, "zig"), mountPath: "/cache/zig" },
     ],
     limits: { memoryMb: 2048, diskMb: 512 },
   };
@@ -390,7 +390,7 @@ test("REQ-093: wall/container strictly enforces thermite-bcache-* isolation and 
           cacheMounts: [
             { volumeName: volName, mountPath: "/cache/ccache" },
             {
-              volumeName: buildCacheVolumeName("run_42", 2, "lane_0", "alt"),
+              volumeName: buildCacheVolumeName("run_42", 2, "alt"),
               mountPath: "/cache/ccache/",
             },
           ],
@@ -406,8 +406,8 @@ test("REQ-093: non-container host wall isolates cacheMounts in per-zone scratch 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-host-bcache-"));
   try {
     const hostWall = createHostWallPlugin();
-    const vol1 = buildCacheVolumeName("run-a", 0, "lane-0");
-    const vol2 = buildCacheVolumeName("run-a", 1, "lane-0");
+    const vol1 = buildCacheVolumeName("run-a", 0);
+    const vol2 = buildCacheVolumeName("run-a", 1);
 
     // Rejects thermite-art-* even on host wall
     await assert.rejects(
@@ -501,7 +501,7 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
       workRoot,
     });
 
-    const bcacheVol = buildCacheVolumeName("run-reuse", 1, "lane-0");
+    const bcacheVol = buildCacheVolumeName("run-reuse", 1);
     const cacheMounts: WallCacheMount[] = [
       {
         volumeName: bcacheVol,
@@ -573,7 +573,7 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
     assert.ok(job1Chunks.every((c) => c.executionRole === "judge"));
 
     // 2. cleanRoom: true strips ALL :rw cacheMounts and buildCache env vars!
-    const cleanVol = buildCacheVolumeName("run-reuse", 1, "lane-clean");
+    const cleanVol = buildCacheVolumeName("run-reuse", 1, "clean-slot");
     const r2 = await worker.processOne({
       job: {
         jobId: "job-cleanroom-1",
@@ -720,9 +720,9 @@ test("REQ-093: build-cache LRU quota pruning and prune_cache scope='build_cache'
       policy: { maxBuildCacheGb: 1.5 }, // fits 2 x 0.6GB (1.2GB), 3rd (1.8GB) triggers LRU eviction of oldest!
     });
 
-    const v1 = buildCacheVolumeName("run-1", 0, "lane-0");
-    const v2 = buildCacheVolumeName("run-2", 0, "lane-0");
-    const v3 = buildCacheVolumeName("run-2", 1, "lane-0");
+    const v1 = buildCacheVolumeName("run-1", 0);
+    const v2 = buildCacheVolumeName("run-2", 0);
+    const v3 = buildCacheVolumeName("run-2", 1);
 
     const prepareBuildCache = provisioner.prepareBuildCache;
     assert.ok(prepareBuildCache);
@@ -761,7 +761,7 @@ test("REQ-093: build-cache LRU quota pruning and prune_cache scope='build_cache'
     );
 
     // Re-add a run-3 volume and verify per-run cleanup removes ONLY run-3
-    const vRun3 = buildCacheVolumeName("run-3", 0, "lane-0");
+    const vRun3 = buildCacheVolumeName("run-3", 0);
     const pRun3 = await prepareBuildCache({
       runId: "run-3",
       laneId: "lane-0",
@@ -1144,6 +1144,265 @@ test("REQ-095: worker_preview refuses hiddenRepo/hiddenMounts, while judge/clean
   } finally {
     const activeServer = server;
     if (activeServer) await new Promise<void>((resolve) => activeServer.close(() => resolve()));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serializes concurrent multi-lane access, protects active refs from pruning, rejects cross-run labels, and strips cleanRoom mounts", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-a4a-shared-bcache-"));
+  try {
+    // 1. Naming: shared per-(runId, judgeEpoch, slot), isolated across runs/epochs/slots, safe on adversarial inputs
+    const sharedVol = buildCacheVolumeName("run-shared", 2);
+    const sameVolAgain = buildCacheVolumeName("run-shared", 2, "default");
+    const otherRunVol = buildCacheVolumeName("run-other", 2);
+    const otherEpochVol = buildCacheVolumeName("run-shared", 3);
+    const otherSlotVol = buildCacheVolumeName("run-shared", 2, "p1");
+    assert.equal(sharedVol, sameVolAgain);
+    assert.notEqual(sharedVol, otherRunVol);
+    assert.notEqual(sharedVol, otherEpochVol);
+    assert.notEqual(sharedVol, otherSlotVol);
+    for (const [rid, ep] of [
+      ["run..evil/../../escape", 0],
+      ["RUN WITH SPACES & CAPS", "1..2"],
+      ["...", "..."],
+      [`${"r".repeat(120)}`, 99],
+    ] as const) {
+      const sanitized = buildCacheVolumeName(rid, ep);
+      assert.equal(
+        isSafeBuildCacheVolumeName(sanitized),
+        true,
+        `expected safe build-cache name for (${rid}, ${String(ep)}), got ${sanitized}`,
+      );
+      assert.equal(sanitized.includes(".."), false);
+    }
+
+    // 2. Concurrent multi-lane sharing on one runner:
+    //    - serializes overlapping volume create for the same shared volume
+    //    - preserves thermite.scope=run_epoch and thermite.lane=shared labels
+    //    - ref-counts activeRefs so prune_cache skips shared volume while 1 of 2 lanes is still running
+    //    - keeps build-cache.json intact under concurrent prepare/release across runs
+    const workRoot = path.join(dir, "work");
+    const baseMock = createMockOciEngine({ defaultVolumeSizeBytes: 500_000_000 });
+    const volCreateActive = new Map<string, number>();
+    const volCreatePeak = new Map<string, number>();
+    let releaseLane2Exec!: () => void;
+    const lane2ExecGate = new Promise<void>((r) => {
+      releaseLane2Exec = r;
+    });
+    let notifyLane2Entered!: () => void;
+    const lane2Entered = new Promise<void>((r) => {
+      notifyLane2Entered = r;
+    });
+
+    const racingExec: ContainerExecRunner = async (argv, execOpts) => {
+      if (argv[0] === "podman" && argv[1] === "volume" && argv[2] === "create") {
+        const volName = argv[argv.length - 1] ?? "";
+        const cur = (volCreateActive.get(volName) ?? 0) + 1;
+        volCreateActive.set(volName, cur);
+        volCreatePeak.set(volName, Math.max(volCreatePeak.get(volName) ?? 0, cur));
+        await new Promise((r) => setTimeout(r, 35));
+        try {
+          return await baseMock.execRunner(argv, execOpts);
+        } finally {
+          volCreateActive.set(volName, (volCreateActive.get(volName) ?? 1) - 1);
+        }
+      }
+      if (argv[0] === "podman" && argv[1] === "exec" && argv.includes("hold-lane-2")) {
+        notifyLane2Entered();
+        await lane2ExecGate;
+      }
+      return baseMock.execRunner(argv, execOpts);
+    };
+
+    const wall = createWallContainerPlugin({ engine: "podman", execRunner: racingExec });
+    const provisioner = createRuntimeProvisioner({
+      workRoot,
+      machineId: "m-a4a",
+      engine: "podman",
+      execRunner: racingExec,
+      policy: { maxBuildCacheGb: 20 },
+    });
+    const worker = createRunnerWorker({
+      machineId: "m-a4a",
+      bus: createMemoryBus().bus,
+      wall,
+      devicePlugins: [],
+      runtimeProvisioner: provisioner,
+      workRoot,
+    });
+
+    const sharedMount: WallCacheMount = {
+      volumeName: sharedVol,
+      mountPath: "/var/cache/thermite",
+      readOnly: false,
+      labels: {
+        "thermite.managed": "true",
+        "thermite.kind": "build_cache",
+        "thermite.run_id": "run-shared",
+        "thermite.epoch": "2",
+        "thermite.scope": "run_epoch",
+        "thermite.lane": "shared",
+      },
+    };
+    const otherRunMount: WallCacheMount = {
+      volumeName: otherRunVol,
+      mountPath: "/var/cache/thermite",
+      readOnly: false,
+      labels: {
+        "thermite.managed": "true",
+        "thermite.kind": "build_cache",
+        "thermite.run_id": "run-other",
+        "thermite.epoch": "2",
+        "thermite.scope": "run_epoch",
+        "thermite.lane": "shared",
+      },
+    };
+
+    const lane1Promise = worker.processOne({
+      job: {
+        jobId: "job-shared-l1",
+        runId: "run-shared",
+        laneId: "lane-1",
+        kind: "worker_preview",
+        executionRole: "worker_preview",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [sharedMount],
+        runtime: { buildCache: { enabled: true } },
+        steps: [{ id: "build", kind: "build", command: ["echo", "lane-1"] }],
+      },
+      ack: async () => {},
+    });
+    const lane2Promise = worker.processOne({
+      job: {
+        jobId: "job-shared-l2",
+        runId: "run-shared",
+        laneId: "lane-2",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [sharedMount],
+        runtime: { buildCache: { enabled: true } },
+        steps: [{ id: "build", kind: "build", command: ["echo", "hold-lane-2"] }],
+      },
+      ack: async () => {},
+    });
+    const otherRunPromise = worker.processOne({
+      job: {
+        jobId: "job-other-run",
+        runId: "run-other",
+        laneId: "lane-1",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [otherRunMount],
+        runtime: { buildCache: { enabled: true } },
+        steps: [{ id: "build", kind: "build", command: ["echo", "other-run"] }],
+      },
+      ack: async () => {},
+    });
+
+    const [r1, rOther] = await Promise.all([lane1Promise, otherRunPromise]);
+    assert.equal(r1.outcome, "ok", JSON.stringify(r1));
+    assert.equal(rOther.outcome, "ok", JSON.stringify(rOther));
+    await lane2Entered;
+
+    // While lane-1 has finished and lane-2 is still running, prune_cache MUST skip the shared volume!
+    const midPrune = await provisioner.pruneCache({ scope: "build_cache", runId: "run-shared" });
+    assert.ok(
+      midPrune.skippedActiveRefs?.includes(sharedVol),
+      `expected shared volume to be protected while lane-2 is active: ${JSON.stringify(midPrune)}`,
+    );
+    assert.equal(baseMock.state.volumes.has(sharedVol), true);
+
+    releaseLane2Exec();
+    const r2 = await lane2Promise;
+    assert.equal(r2.outcome, "ok", JSON.stringify(r2));
+
+    // Per-volume volume create must never overlap concurrently
+    assert.equal(
+      volCreatePeak.get(sharedVol),
+      1,
+      `concurrent volume create calls for ${sharedVol} must serialize (peak=${String(volCreatePeak.get(sharedVol))})`,
+    );
+
+    // Both lane-1 and lane-2 containers mounted the exact same shared volume and preserved shared label
+    const sharedContainers = [...baseMock.state.containers.values()].filter((c) =>
+      c.createArgs.includes(`${sharedVol}:/var/cache/thermite:rw`),
+    );
+    assert.equal(sharedContainers.length, 2, "both lanes must mount the shared run+epoch volume");
+    const volMeta = baseMock.state.volumes.get(sharedVol);
+    assert.ok(volMeta);
+    assert.equal(volMeta.labels["thermite.run_id"], "run-shared");
+    assert.equal(volMeta.labels["thermite.epoch"], "2");
+    assert.equal(volMeta.labels["thermite.scope"], "run_epoch");
+    assert.equal(volMeta.labels["thermite.lane"], "shared");
+
+    // build-cache.json preserved BOTH concurrent runs without lost updates
+    const cacheJson = JSON.parse(
+      await fs.readFile(path.join(workRoot, "build-cache.json"), "utf8"),
+    ) as { entries: Record<string, { runId?: string; laneId?: string }> };
+    assert.equal(cacheJson.entries[sharedVol]?.runId, "run-shared");
+    assert.equal(cacheJson.entries[sharedVol]?.laneId, "shared");
+    assert.equal(cacheJson.entries[otherRunVol]?.runId, "run-other");
+
+    // 3. Cross-run build-cache label mismatch MUST fail closed
+    const crossRunRes = await worker.processOne({
+      job: {
+        jobId: "job-cross-run-bad",
+        runId: "run-shared",
+        laneId: "lane-1",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [otherRunMount],
+        steps: [{ id: "build", kind: "build", command: ["echo", "should-not-run"] }],
+      },
+      ack: async () => {},
+    });
+    assert.equal(crossRunRes.outcome, "crash_infra");
+    assert.match(crossRunRes.error ?? "", /cross-run|run_id/i);
+
+    // 4. Clean-room job on the SAME (runId, judgeEpoch) MUST NOT attach the warm shared volume
+    const containersBeforeClean = baseMock.state.containers.size;
+    const cleanRes = await worker.processOne({
+      job: {
+        jobId: "job-clean-shared",
+        runId: "run-shared",
+        laneId: "lane-1",
+        kind: "experiment",
+        executionRole: "clean_room",
+        cleanRoom: true,
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [sharedMount],
+        runtime: { buildCache: { enabled: true } },
+        steps: [{ id: "build", kind: "build", command: ["echo", "clean"] }],
+      },
+      ack: async () => {},
+    });
+    assert.equal(cleanRes.outcome, "ok");
+    const cleanContainer = [...baseMock.state.containers.values()][containersBeforeClean];
+    assert.ok(cleanContainer);
+    assert.equal(
+      cleanContainer.createArgs.some((a) => a.includes("thermite-bcache-")),
+      false,
+      "clean_room must never attach shared warm build cache volume",
+    );
+    assert.equal(
+      cleanContainer.createArgs.some((a) => a.startsWith("THERMITE_BUILD_CACHE_DIR=")),
+      false,
+    );
+
+    // 5. Once all lanes have exited, per-run prune removes sharedVol without touching otherRunVol
+    const finalPrune = await provisioner.pruneCache({ scope: "build_cache", runId: "run-shared" });
+    assert.ok(finalPrune.prunedRefs.includes(sharedVol));
+    assert.equal(baseMock.state.volumes.has(sharedVol), false);
+    assert.equal(baseMock.state.volumes.has(otherRunVol), true);
+  } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

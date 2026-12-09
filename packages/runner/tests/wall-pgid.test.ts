@@ -205,12 +205,17 @@ test("wall zone confines file operations to workspaceDir and blocks .., absolute
     assert.equal(await zone.readFile("src/main.txt"), "hi world\nhi again\n");
     assert.deepEqual(await zone.listFiles(), ["src/main.txt"]);
     assert.deepEqual(await zone.searchFiles("again"), ["src/main.txt"]);
+    assert.deepEqual(await zone.listFiles("src/main.txt"), ["src/main.txt"]);
+    assert.deepEqual(await zone.searchFiles("again", "src/main.txt"), ["src/main.txt"]);
+    assert.deepEqual(await zone.searchFiles("absent", "src/main.txt"), []);
 
     // Reject traversal, absolute paths, existing symlink escapes, parent symlink escapes, and dangling symlinks
     await assert.rejects(() => zone.readFile("../secret.txt"), /escapes/i);
     await assert.rejects(() => zone.readFile(outsideFile), /escapes/i);
     await assert.rejects(() => zone.writeFile("../pwn.txt", "x"), /escapes/i);
     await assert.rejects(() => zone.readFile("evil-link.txt"), /escapes/i);
+    await assert.rejects(() => zone.listFiles("evil-link.txt"), /escapes/i);
+    await assert.rejects(() => zone.searchFiles("TOP_SECRET", "evil-link.txt"), /escapes/i);
     await assert.rejects(() => zone.writeFile("evil-dir/pwn.txt", "x"), /escapes/i);
     await assert.rejects(() => zone.writeFile("dangling-link", "x"));
     assert.equal(

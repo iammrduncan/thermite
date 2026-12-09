@@ -1110,7 +1110,7 @@ export function buildReadOnlyWorkspaceTools(z: P.Zone): P.HarnessTool[] {
   };
   const listTool: P.HarnessTool = {
     name: "list_files",
-    description: "List worktree files.",
+    description: "List worktree files (accepts a directory or single file path).",
     inputSchema: {
       type: "object",
       properties: { path: { type: "string" } },
@@ -1121,7 +1121,8 @@ export function buildReadOnlyWorkspaceTools(z: P.Zone): P.HarnessTool[] {
   };
   const searchTool: P.HarnessTool = {
     name: "search_files",
-    description: "Search worktree files matching a regular expression pattern.",
+    description:
+      "Search worktree files matching a regular expression pattern (path may be a directory or single file).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2452,7 +2453,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           extraTools.push({
             name: "run_experiment",
             description:
-              "Run an advisory in-turn preview on your current worktree edits using the public Epoch Judge Snapshot (warm cache, zero hidden checks, does not record an official attempt verdict).",
+              "Run an advisory in-turn preview on your current worktree edits using the public Epoch Judge Snapshot (warm cache, zero hidden checks, does not record an official attempt verdict). When goalIds is non-empty and check is omitted, check defaults to false for fast targeted iteration; pass check: true to run the full check step.",
             inputSchema: {
               type: "object",
               properties: {
@@ -2461,10 +2462,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       goalIds: {
                         type: "array",
                         items: { type: "string" },
-                        description: "Optional subset of public goal IDs to preview.",
+                        description:
+                          "Optional subset of public goal IDs to preview. When non-empty and check is omitted, check defaults to false for fast iteration.",
                       },
-                      build: { type: "boolean" },
-                      check: { type: "boolean" },
+                      build: {
+                        type: "boolean",
+                        description: "Run the build step (defaults to true).",
+                      },
+                      check: {
+                        type: "boolean",
+                        description:
+                          "Run the check step (defaults to false when goalIds is non-empty, true otherwise).",
+                      },
                     }
                   : {
                       caseName: {
@@ -2509,14 +2518,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     "Hidden goals cannot be invoked from worker preview.",
                   );
                 }
-                const selectedPreviewGoals = reqIds?.length
-                  ? publicGoals.filter((g) => reqIds.includes(g.id))
+                const hasExplicitGoalIds = Boolean(reqIds?.length);
+                const includeCheck = typeof o.check === "boolean" ? o.check : !hasExplicitGoalIds;
+                const selectedPreviewGoals = hasExplicitGoalIds
+                  ? publicGoals.filter((g) => reqIds?.includes(g.id))
                   : req.targetGoalIds?.length
                     ? publicGoals.filter((g) => req.targetGoalIds?.includes(g.id))
                     : publicGoals.slice(0, 4);
                 steps = buildGoalStepSpecs({
                   build: o.build === false ? undefined : req.build,
-                  check: o.check === false ? undefined : req.check,
+                  check: includeCheck ? req.check : undefined,
                   goals: selectedPreviewGoals,
                 });
               } else {

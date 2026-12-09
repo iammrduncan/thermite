@@ -1050,3 +1050,115 @@ test("wall-microsandbox probes Linux KVM & macOS HVF, builds hardened microVM ar
     await fs.rm(base, { recursive: true, force: true });
   }
 });
+
+test("createJailedFs listFiles and searchFiles tolerate single-file paths while preserving symlink, metadata, and jail confinement", async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-jail-singlefile-"));
+  const ws = path.join(base, "ws");
+  const outside = path.join(base, "outside");
+  await fs.mkdir(path.join(ws, ".git"), { recursive: true });
+  await fs.mkdir(path.join(ws, ".thermite"), { recursive: true });
+  await fs.mkdir(path.join(ws, "src", "nested"), { recursive: true });
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(ws, ".git", "config"), "git-secret-marker", "utf8");
+  await fs.writeFile(path.join(ws, ".thermite", "state.json"), '{"secret":true}', "utf8");
+  await fs.writeFile(path.join(outside, "secret.txt"), "OUTSIDE_SECRET_TOKEN", "utf8");
+  await fs.writeFile(path.join(ws, "top.txt"), "top-level needle here\n", "utf8");
+  await fs.writeFile(
+    path.join(ws, "src", "nested", "kernel.ts"),
+    "export const alpha = 1;\nexport const targetSymbol = 42;\n",
+    "utf8",
+  );
+  await fs.writeFile(path.join(ws, "src", "other.ts"), "export const other = 0;\n", "utf8");
+  await fs.symlink(path.join(ws, "src", "nested", "kernel.ts"), path.join(ws, "internal-link.ts"));
+  await fs.symlink(path.join(outside, "secret.txt"), path.join(ws, "evil-file"));
+  await fs.symlink(path.join(outside, "secret.txt"), path.join(ws, "src", "evil-nested"));
+  await fs.symlink(path.join(ws, ".git", "config"), path.join(ws, "meta-link"));
+  await fs.symlink(path.join(outside, "missing.txt"), path.join(ws, "dangling-file"));
+
+  try {
+    const jfs = createJailedFs(ws, { maxReadBytes: 64 });
+
+    // Single-file listFiles returns normalized workspace-relative path without ENOTDIR
+    assert.deepEqual(await jfs.listFiles("top.txt"), ["top.txt"]);
+    assert.deepEqual(await jfs.listFiles("./src/nested/kernel.ts"), ["src/nested/kernel.ts"]);
+    assert.deepEqual(await jfs.listFiles("src/nested/kernel.ts", 0), ["src/nested/kernel.ts"]);
+    assert.deepEqual(await jfs.listFiles("src/../src/nested/kernel.ts"), ["src/nested/kernel.ts"]);
+
+    // Single-file searchFiles searches inside the targeted file only
+    assert.deepEqual(await jfs.searchFiles("targetSymbol", "src/nested/kernel.ts"), [
+      "src/nested/kernel.ts",
+    ]);
+    assert.deepEqual(await jfs.searchFiles("targetSymbol", "./src/nested/kernel.ts"), [
+      "src/nested/kernel.ts",
+    ]);
+    assert.deepEqual(await jfs.searchFiles("other", "src/nested/kernel.ts"), []);
+    assert.deepEqual(await jfs.searchFiles("needle", "top.txt"), ["top.txt"]);
+
+    // Internal in-workspace symlink resolves to canonical relative path, while directory walk omits symlinks
+    assert.deepEqual(await jfs.listFiles("internal-link.ts"), ["src/nested/kernel.ts"]);
+    assert.deepEqual(await jfs.searchFiles("targetSymbol", "internal-link.ts"), [
+      "src/nested/kernel.ts",
+    ]);
+    assert.deepEqual(await jfs.listFiles("."), ["src/nested/kernel.ts", "src/other.ts", "top.txt"]);
+
+    // Single-file searchFiles still enforces maxReadBytes cap and regex validation
+    await jfs.writeFile("capped.txt", `${"A".repeat(70)}TAIL_TOKEN\n`);
+    assert.deepEqual(await jfs.searchFiles("TAIL_TOKEN", "capped.txt"), []);
+    assert.deepEqual(await jfs.searchFiles("AAAA", "capped.txt"), ["capped.txt"]);
+    await assert.rejects(
+      () => jfs.searchFiles("[unclosed", "top.txt"),
+      (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
+    );
+
+    // Wall-tools zone exposes the same single-file listFiles/searchFiles behavior
+    const zone = await createWallToolsPlugin().createZone({
+      runId: "r-single",
+      laneId: "l-1",
+      workspaceDir: ws,
+      scratchDir: path.join(base, "scratch"),
+      limits: { memoryMb: 128, diskMb: 64, timeoutMs: 5_000 },
+    });
+    try {
+      assert.deepEqual(await zone.listFiles("src/nested/kernel.ts"), ["src/nested/kernel.ts"]);
+      assert.deepEqual(await zone.searchFiles("targetSymbol", "src/nested/kernel.ts"), [
+        "src/nested/kernel.ts",
+      ]);
+    } finally {
+      await zone.destroy();
+    }
+
+    // All jail, symlink, metadata, null-byte, and missing-path invariants remain fail-closed
+    for (const bad of [
+      "../outside/secret.txt",
+      path.join(outside, "secret.txt"),
+      "evil-file",
+      "src/evil-nested",
+      "dangling-file",
+      ".git/config",
+      ".thermite/state.json",
+      "meta-link",
+      "bad\0file.ts",
+    ]) {
+      await assert.rejects(
+        () => jfs.listFiles(bad),
+        (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
+        `expected listFiles("${bad}") to fail closed`,
+      );
+      await assert.rejects(
+        () => jfs.searchFiles(".*", bad),
+        (err: unknown) => err instanceof ThermiteError && err.code === "VALIDATION_ERROR",
+        `expected searchFiles(".*", "${bad}") to fail closed`,
+      );
+    }
+    await assert.rejects(
+      () => jfs.listFiles("src/does-not-exist.ts"),
+      (err: unknown) => err instanceof ThermiteError && err.code === "NOT_FOUND",
+    );
+    await assert.rejects(
+      () => jfs.searchFiles("alpha", "src/does-not-exist.ts"),
+      (err: unknown) => err instanceof ThermiteError && err.code === "NOT_FOUND",
+    );
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
