@@ -3,8 +3,15 @@ mode: goal
 device: cpu
 editable_paths:
   - lib/Transforms/Vectorize/**
+runtime:
+  build_cache:
+    enabled: true
+    env:
+      CCACHE_DIR: /var/cache/thermite/ccache
 build: ninja -C build opt
 goals:
+  - id: g_compile
+    run: ninja -C build opt
   - id: g_lit
     run: llvm-lit build/test/Transforms/LoopVectorize
   - id: g_speedup

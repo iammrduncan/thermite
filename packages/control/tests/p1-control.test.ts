@@ -541,6 +541,21 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
       assert.match(warmJob.cacheMounts[0]?.volumeName ?? "", /^thermite-bcache-/);
       assert.equal(warmJob.cacheMounts[0]?.readOnly, false);
       assert.notEqual(warmJob.cacheMounts[0]?.mountPath, "/workspace");
+      assert.equal(warmJob.runtime?.buildCache?.enabled, true);
+      assert.equal(
+        warmJob.runtime?.buildCache?.env?.ZIG_GLOBAL_CACHE_DIR,
+        "/var/cache/thermite/zig",
+      );
+      assert.equal(
+        warmJob.runtime?.buildCache?.env?.ZIG_LOCAL_CACHE_DIR,
+        "/var/cache/thermite/zig-local",
+      );
+      assert.equal(warmJob.runtime?.buildCache?.env?.CUDA_CACHE_PATH, "/var/cache/thermite/nv");
+      assert.equal(warmJob.runtime?.buildCache?.env?.CCACHE_DIR, "/var/cache/thermite/ccache");
+      assert.equal(
+        warmJob.runtime?.buildCache?.env?.CARGO_TARGET_DIR,
+        "/var/cache/thermite/cargo-target",
+      );
       assert.ok(cleanJob, "must dispatch clean_room confirmation job");
       assert.equal(cleanJob.cleanRoom, true);
       assert.deepEqual(cleanJob.cacheMounts ?? [], []);

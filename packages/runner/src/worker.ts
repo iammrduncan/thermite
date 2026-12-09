@@ -1336,13 +1336,26 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
                 wall.capabilities.boundary === "container" ? hiddenMountAt : hiddenRepoDir,
             }
           : {};
+      const hasContainerBuildCache =
+        !isCleanRoom &&
+        wall.capabilities.boundary === "container" &&
+        effectiveCacheMounts.length > 0 &&
+        job.runtime?.buildCache?.enabled !== false;
+      const defaultBuildCacheEnv = hasContainerBuildCache
+        ? M.buildDefaultBuildCacheEnv(effectiveCacheMounts[0]?.mountPath)
+        : {};
+      const explicitBuildCacheEnv =
+        !isCleanRoom && wall.capabilities.boundary === "container" && job.runtime?.buildCache?.env
+          ? job.runtime.buildCache.env
+          : {};
       const env: Record<string, string> = {
         ...resourceEnv,
         THERMITE_ATTEMPT_ARTIFACTS: artifactsEnvPath,
         ...hiddenEnv,
         ...alloc.env,
+        ...defaultBuildCacheEnv,
         ...(prepared?.env ?? {}),
-        ...(!isCleanRoom && job.runtime?.buildCache?.env ? job.runtime.buildCache.env : {}),
+        ...explicitBuildCacheEnv,
         ...job.env,
       };
       const runtimeMeta = {

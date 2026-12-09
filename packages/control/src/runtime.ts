@@ -23,6 +23,7 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type ArtifactStorageTarget,
   type AttemptModelProvenance,
+  buildDefaultBuildCacheEnv,
   type CampaignHandoffV1,
   type ControlState,
   canAdmitJobOnMachine,
@@ -30,6 +31,7 @@ import {
   computePoolSlots,
   DEFAULT_ARTIFACT_OP_TIMEOUT_MS,
   DEFAULT_BREAKER_CONFIG,
+  DEFAULT_BUILD_CACHE_MOUNT_PATH,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
   DEFAULT_PREWARM_TIMEOUT_MS,
   deviceMatchesPool,
@@ -1091,8 +1093,6 @@ function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): s
     return vars[k] === undefined || vars[k] === null ? m : shQuote(String(vars[k]));
   });
 }
-const DEFAULT_BUILD_CACHE_MOUNT_PATH = "/var/cache/thermite";
-
 function safeBuildCacheSeg(raw: string, maxLen: number, fallback: string): string {
   const cleaned = raw
     .toLowerCase()
@@ -1125,21 +1125,14 @@ function isBuildCacheEnabledForManifest(manifest: CampaignManifest): boolean {
   return manifest.mode === "goal";
 }
 
-function buildJobCacheMounts(
-  manifest: CampaignManifest,
-  runId: string,
-  judgeEpoch: number,
-  laneId: string,
-  isCleanRoom: boolean,
-): readonly WallCacheMount[] {
-  if (isCleanRoom || !isBuildCacheEnabledForManifest(manifest)) return [];
+function normalizeBuildCachePaths(manifest: CampaignManifest): readonly string[] {
   const rawPaths = manifest.runtime?.buildCache?.paths?.length
     ? manifest.runtime.buildCache.paths
     : [DEFAULT_BUILD_CACHE_MOUNT_PATH];
-  const mounts: WallCacheMount[] = [];
+  const paths: string[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < rawPaths.length; i += 1) {
-    const raw = rawPaths[i]?.trim() ?? "";
+  for (const rawEntry of rawPaths) {
+    const raw = rawEntry?.trim() ?? "";
     if (!raw.startsWith("/")) continue;
     const norm = raw.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
     if (
@@ -1154,8 +1147,23 @@ function buildJobCacheMounts(
       continue;
     }
     seen.add(norm);
+    paths.push(norm);
+  }
+  return paths;
+}
+
+function buildJobCacheMounts(
+  manifest: CampaignManifest,
+  runId: string,
+  judgeEpoch: number,
+  laneId: string,
+  isCleanRoom: boolean,
+): readonly WallCacheMount[] {
+  if (isCleanRoom || !isBuildCacheEnabledForManifest(manifest)) return [];
+  const normPaths = normalizeBuildCachePaths(manifest);
+  return normPaths.map((norm, i) => {
     const slot = i === 0 ? "default" : `p${i}`;
-    mounts.push({
+    return {
       volumeName: buildCacheVolumeNameForLane(runId, judgeEpoch, laneId, slot),
       mountPath: norm,
       readOnly: false,
@@ -1166,9 +1174,8 @@ function buildJobCacheMounts(
         "thermite.epoch": String(judgeEpoch),
         "thermite.lane": laneId,
       },
-    });
-  }
-  return mounts;
+    };
+  });
 }
 
 function buildJobDispatchRuntime(
@@ -1181,6 +1188,21 @@ function buildJobDispatchRuntime(
   const cacheOn = !opts?.cleanRoom && isBuildCacheEnabledForManifest(manifest);
   const bc = rt?.buildCache;
   if (!rt && snapshot.dockerfileBytes === undefined && !cacheOn) return undefined;
+  let mergedBuildCacheEnv: Record<string, string> | undefined;
+  if (cacheOn) {
+    const primaryCachePath =
+      normalizeBuildCachePaths(manifest)[0] ?? DEFAULT_BUILD_CACHE_MOUNT_PATH;
+    const defaultEnv = buildDefaultBuildCacheEnv(primaryCachePath);
+    const runtimeEnvKeys = new Set(Object.keys(rt?.env ?? {}));
+    const filteredDefaults: Record<string, string> = {};
+    for (const [k, v] of Object.entries(defaultEnv)) {
+      if (!runtimeEnvKeys.has(k)) filteredDefaults[k] = v;
+    }
+    mergedBuildCacheEnv = {
+      ...filteredDefaults,
+      ...(bc?.env ?? {}),
+    };
+  }
   return {
     ...(rt?.image ? { image: rt.image } : {}),
     ...(rt?.dockerfile ? { dockerfile: rt.dockerfile } : {}),
@@ -1201,7 +1223,9 @@ function buildJobDispatchRuntime(
           buildCache: {
             enabled: true,
             ...(bc?.paths?.length ? { paths: [...bc.paths] } : {}),
-            ...(bc?.env ? { env: { ...bc.env } } : {}),
+            ...(mergedBuildCacheEnv && Object.keys(mergedBuildCacheEnv).length > 0
+              ? { env: mergedBuildCacheEnv }
+              : {}),
             ...(bc?.maxGb !== undefined ? { maxGb: bc.maxGb } : {}),
           },
         }

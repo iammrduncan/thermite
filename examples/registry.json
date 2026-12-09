@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-08T08:57:44Z",
+  "generatedAt": "2026-12-09T00:14:30Z",
   "templates": [
     {
       "id": "cuda-fp8-gemm",
@@ -10,7 +10,7 @@
       "tags": ["cuda", "fp8", "gemm"],
       "summary": "Multi-goal kernel port: compile, unit tests, accuracy <= 1e-3, and >= 420 TFLOP/s target.",
       "yamlUrl": "https://usethermite.com/examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
-      "sha256": "740dd3f404d547d295df84a60e5d126f6d6607bb1501120ef1bcff0fdaaaac7a"
+      "sha256": "26e86b3eb321d79f59e01b0b5a4095101ef572c1f9d42f65c18fd35a63306d39"
     },
     {
       "id": "kv-cache-survey",
@@ -30,7 +30,7 @@
       "tags": ["llvm", "ir", "vectorize"],
       "summary": "Reach deterministic codegen and benchmark speedup goals across IR fixtures.",
       "yamlUrl": "https://usethermite.com/examples/compilers/llvm-pass-goal/thermite.yaml",
-      "sha256": "124d50490d4a44f7223bebe537dc90da85739291d363e9e1bb80658cd7d4b372"
+      "sha256": "703ca603141501b5292527ddd69fdda5ce8fc72162a1367219cb51fbe60feefd"
     },
     {
       "id": "matmul-cpu",
@@ -60,7 +60,7 @@
       "tags": ["rust", "cpu", "parser"],
       "summary": "Maximize MB/s parse throughput while passing RFC 8259 conformance tests.",
       "yamlUrl": "https://usethermite.com/examples/cpu-systems/rust-json-parser/thermite.yaml",
-      "sha256": "41371a8fdb6bf82ff7a92cbb423005dc26ab02680ddda957fc64ff5c4b1d1372"
+      "sha256": "aea92faa97142706a7f84d3c97cbe861834174f9cda956187e3aa7322b63fc47"
     },
     {
       "id": "triton-flash-attn",

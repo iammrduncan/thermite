@@ -3,9 +3,14 @@ mode: hill_climb
 device: cpu
 editable_paths:
   - src/parser.rs
+runtime:
+  build_cache:
+    enabled: true
+    env:
+      CARGO_TARGET_DIR: /var/cache/thermite/cargo-target
 build: cargo build --release
 check: cargo test --release
-run: ./target/release/bench_json --json
+run: ${CARGO_TARGET_DIR:-target}/release/bench_json --json
 score:
   metric: throughput_mbs
   direction: max

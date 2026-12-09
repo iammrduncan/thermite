@@ -1074,6 +1074,29 @@ const finCost = (v: number | null | undefined): number | null =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 const hasFin = (v: number | undefined): boolean => typeof v === "number" && Number.isFinite(v);
 
+export const DEFAULT_BUILD_CACHE_MOUNT_PATH = "/var/cache/thermite";
+
+export function buildDefaultBuildCacheEnv(
+  cacheRoot = DEFAULT_BUILD_CACHE_MOUNT_PATH,
+): Readonly<Record<string, string>> {
+  const trimmed = cacheRoot
+    .trim()
+    .replace(/\/{2,}/g, "/")
+    .replace(/\/+$/, "");
+  const root =
+    trimmed.startsWith("/") && trimmed !== "/" ? trimmed : DEFAULT_BUILD_CACHE_MOUNT_PATH;
+  return {
+    THERMITE_BUILD_CACHE_DIR: root,
+    ZIG_GLOBAL_CACHE_DIR: `${root}/zig`,
+    ZIG_LOCAL_CACHE_DIR: `${root}/zig-local`,
+    CUDA_CACHE_PATH: `${root}/nv`,
+    CCACHE_DIR: `${root}/ccache`,
+    CARGO_TARGET_DIR: `${root}/cargo-target`,
+    PIP_CACHE_DIR: `${root}/pip`,
+    UV_CACHE_DIR: `${root}/uv`,
+  };
+}
+
 export function addUsage(a?: T.UsageTotals, b?: T.UsageTotals): T.UsageTotals | undefined {
   if (!a && !b) return undefined;
   const [ca, cb] = [finCost(a?.costUsd), finCost(b?.costUsd)];

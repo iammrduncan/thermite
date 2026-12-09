@@ -277,6 +277,9 @@ function renderRuntimeYamlLines(rt: M.CampaignRuntimeSpec): string[] {
   if (rt.hostEnvAllowlist?.length) {
     out.push(`  host_env_allowlist: [${rt.hostEnvAllowlist.map((v) => yamlScalar(v)).join(", ")}]`);
   }
+  if (rt.buildCache) {
+    out.push(`  build_cache: ${yamlFlowObj(rt.buildCache)}`);
+  }
   return out.length ? ["runtime:", ...out] : [];
 }
 
@@ -855,6 +858,27 @@ export function buildProposeSchema(
         additionalProperties: { type: "string" },
         description: "Non-secret campaign environment variables.",
       },
+      build_cache: {
+        type: "object",
+        description:
+          "Optional persistent per-lane RW build cache mounted at /var/cache/thermite (auto-stripped in clean-room confirmation). Never point compiler caches at ephemeral /tmp.",
+        properties: {
+          enabled: { type: "boolean" },
+          paths: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Absolute container mount paths outside /workspace (default ['/var/cache/thermite']).",
+          },
+          env: {
+            type: "object",
+            additionalProperties: { type: "string" },
+            description:
+              "Toolchain cache env vars rooted under /var/cache/thermite (e.g. ZIG_GLOBAL_CACHE_DIR, ZIG_LOCAL_CACHE_DIR, CUDA_CACHE_PATH, CCACHE_DIR, CARGO_TARGET_DIR).",
+          },
+          max_gb: { type: "number", description: "Optional build-cache LRU quota in GiB." },
+        },
+      },
     },
   };
   const required = isGoal
@@ -1087,7 +1111,8 @@ function buildBootstrapPrompt(
   if (ctx.allowBootstrapRuntime) {
     lines.push(
       "\nRuntime selection: Inspect repository toolchain files (Dockerfile, .thermite/Dockerfile, Containerfile, build.zig, .zig-version, Cargo.toml, pyproject.toml, CMakeLists.txt, CUDA/ROCm/ESP-IDF manifests). " +
-        "You may choose ANY runtime mode in propose_campaign_config: omit `runtime` for the runner default container if standard tools suffice; set `runtime.dockerfile` if a suitable repo Dockerfile exists; set `runtime.image` for a standard OCI image; or propose `runtime.dockerfile_inline` (<= 16 KiB, starting with FROM) for multi-toolchain setups lacking a repo Dockerfile, plus appropriate `tmpfs_mb`, `max_procs`, and logical `mounts` from the listed artifacts. The owner will review and confirm your proposed runtime before any image build runs.",
+        "You may choose ANY runtime mode in propose_campaign_config: omit `runtime` for the runner default container if standard tools suffice; set `runtime.dockerfile` if a suitable repo Dockerfile exists; set `runtime.image` for a standard OCI image; or propose `runtime.dockerfile_inline` (<= 16 KiB, starting with FROM) for multi-toolchain setups lacking a repo Dockerfile, plus appropriate `tmpfs_mb`, `max_procs`, logical `mounts` from the listed artifacts, and `build_cache` for compiled toolchains. " +
+        "Build caching: Thermite mounts a persistent per-lane RW volume at `/var/cache/thermite` (automatically stripped in clean-room verification) and injects default cache env vars (`ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR`, `CUDA_CACHE_PATH`, `CCACHE_DIR`, `CARGO_TARGET_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`). Never point compiler caches at ephemeral `/tmp` in `dockerfile_inline` or `runtime.env`; for Zig/CMake/Ninja/Cargo heavy native builds, configure `runtime.build_cache` and pass out-of-tree cache/build dirs under `/var/cache/thermite` so unchanged objects stay warm across attempts. The owner will review and confirm your proposed runtime before any image build runs.",
     );
   }
   lines.push(
@@ -1095,6 +1120,7 @@ function buildBootstrapPrompt(
       ? [
           "\nGoal Authoring Guidance:",
           "- Separate a fast compile/unit `check` gate from slower end-to-end `goals[]` so broken edits fail fast before expensive benchmarks/integration suites.",
+          "- Design `goals[]` as progressive milestones (for example: compile/binary check -> driver or unit smoke check -> small workload -> full workload -> placement/receipts) so the Goal frontier advances monotonically as each working layer lands rather than stalling on a single all-or-nothing cliff.",
           "- Populate `watch_paths` on each goal with the relevant source/test globs so affected-only regression validation stays fast.",
           "- Use either a complete `(metric, op, value)` threshold triple OR omit all three for exit-code-only goals; never propose `score`, `cases`, or `secondary_metrics` in Goal mode.",
           "- Set realistic `limits.timeout_ms` (e.g. 900000+ for heavy native/CUDA builds) and optional `review_panel` when qualitative code review is required.",

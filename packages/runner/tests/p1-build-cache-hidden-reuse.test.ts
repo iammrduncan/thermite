@@ -548,6 +548,13 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
     assert.ok(cMeta.createArgs.includes("--security-opt=no-new-privileges"));
     assert.ok(cMeta.createArgs.includes(`${bcacheVol}:/cache/ccache:rw`));
     assert.ok(cMeta.createArgs.includes("CCACHE_DIR=/cache/ccache"));
+    assert.ok(cMeta.createArgs.includes("THERMITE_BUILD_CACHE_DIR=/cache/ccache"));
+    assert.ok(cMeta.createArgs.includes("ZIG_GLOBAL_CACHE_DIR=/cache/ccache/zig"));
+    assert.ok(cMeta.createArgs.includes("ZIG_LOCAL_CACHE_DIR=/cache/ccache/zig-local"));
+    assert.ok(cMeta.createArgs.includes("CUDA_CACHE_PATH=/cache/ccache/nv"));
+    assert.ok(cMeta.createArgs.includes("CARGO_TARGET_DIR=/cache/ccache/cargo-target"));
+    assert.ok(cMeta.createArgs.includes("PIP_CACHE_DIR=/cache/ccache/pip"));
+    assert.ok(cMeta.createArgs.includes("UV_CACHE_DIR=/cache/ccache/uv"));
     assert.equal(mock.state.execCalls.length, 3);
     assert.ok(mock.state.execCalls.every((c) => c.containerName === cName));
 
@@ -604,7 +611,58 @@ test("REQ-093: single-container step reuse (1x create + Nx exec + unconditional 
       false,
       "cleanRoom must not inject buildCache env vars",
     );
+    assert.equal(
+      cleanContainer.createArgs.some(
+        (a) =>
+          a.startsWith("ZIG_GLOBAL_CACHE_DIR=") ||
+          a.startsWith("CUDA_CACHE_PATH=") ||
+          a.startsWith("THERMITE_BUILD_CACHE_DIR="),
+      ),
+      false,
+      "cleanRoom must not inject default buildCache env vars",
+    );
     assert.equal(cleanContainer.removed, true);
+
+    // 2b. Explicit runtime.env overrides default buildCache env, while buildCache.env overrides both
+    const rOverride = await worker.processOne({
+      job: {
+        jobId: "job-bcache-override",
+        runId: "run-reuse",
+        laneId: "lane-0",
+        kind: "experiment",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        cacheMounts: [{ volumeName: bcacheVol, mountPath: "/var/cache/thermite" }],
+        runtime: {
+          env: {
+            ZIG_GLOBAL_CACHE_DIR: "/custom/zig-env",
+            CCACHE_DIR: "/custom/ccache-from-runtime-env",
+          },
+          buildCache: {
+            enabled: true,
+            env: { CCACHE_DIR: "/var/cache/thermite/custom-ccache" },
+          },
+        },
+        steps: [{ id: "build", kind: "build", command: ["true"] }],
+      },
+      ack: async () => {},
+    });
+    assert.equal(rOverride.outcome, "ok");
+    const overrideContainer = [...mock.state.containers.values()][2];
+    assert.ok(overrideContainer);
+    assert.ok(
+      overrideContainer.createArgs.includes("ZIG_GLOBAL_CACHE_DIR=/custom/zig-env"),
+      "explicit runtime.env must override default build-cache env",
+    );
+    assert.ok(
+      overrideContainer.createArgs.includes("CCACHE_DIR=/var/cache/thermite/custom-ccache"),
+      "explicit runtime.buildCache.env must override runtime.env and defaults",
+    );
+    assert.ok(
+      overrideContainer.createArgs.includes("CUDA_CACHE_PATH=/var/cache/thermite/nv"),
+      "non-overridden default build-cache env must still be injected",
+    );
 
     // 3. Step timeout triggers kill AND unconditional rm -f in finally
     const timeoutMock = createMockOciEngine({ timeoutStepIndex: 1 });

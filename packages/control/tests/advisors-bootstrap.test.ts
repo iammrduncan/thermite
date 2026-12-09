@@ -2059,4 +2059,119 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       await sql.end();
     }
   });
+
+  test("goal bootstrap teaches build_cache + progressive milestones and preserves runtime.build_cache losslessly", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-boot-bcache-"));
+      try {
+        const sampleRepo = await createMatmulSampleBareRepo(
+          path.join(tmp, "mirrors"),
+          "gpu-goal-bootstrap",
+        );
+        const worktrees = createWorktreeManager({
+          mirrorsDir: path.join(tmp, "mirrors"),
+          worktreesDir: path.join(tmp, "wt"),
+        });
+        const wall = createWallToolsPlugin();
+        const yaml = [
+          "name: gpu-goal-bootstrap",
+          "mode: goal",
+          "device: cuda",
+          `repo: ${sampleRepo.bareRepoPath}`,
+          'objective: "Port CUDA kernel and verify serving across context lengths."',
+          "editable_paths: ['**']",
+          "runtime:",
+          "  bootstrap: true",
+        ].join("\n");
+        const mf = parseCampaignYaml(yaml).manifest;
+        assert.ok(mf);
+        await record.dispatch({
+          type: "run.created",
+          runId: "run-boot-bcache",
+          campaignId: "cmp-boot-bcache",
+          mode: "goal",
+          initialStatus: "bootstrapping",
+          bootstrap: {
+            status: "running",
+            objective: mf.objective,
+            repoUrl: sampleRepo.bareRepoPath,
+            attempt: 1,
+            startedAt: 2_000,
+            updatedAt: 2_000,
+          },
+          config: manifestToRunConfig(mf),
+        });
+        let seenPrompt = "";
+        let runtimeSchemaHasBuildCache = false;
+        const bootHarness = makeScriptedHarness(async function* (spec, prompt) {
+          seenPrompt = prompt;
+          const prop = spec.tools.find((t) => t.name === "propose_campaign_config");
+          assert.ok(prop);
+          const rtProps = (
+            prop.inputSchema.properties as {
+              runtime?: { properties?: Record<string, unknown> };
+            }
+          )?.runtime?.properties;
+          runtimeSchemaHasBuildCache = Boolean(rtProps?.build_cache);
+          await prop.execute(
+            {
+              build: "zig build native --global-cache-dir /var/cache/thermite/zig",
+              check: "zig build test",
+              goals: [
+                { id: "build-smoke", run: "./zig-out/bin/app --version" },
+                { id: "short-serve", run: "python3 qualify.py --tokens 512" },
+              ],
+              runtime: {
+                image: "docker.io/nvidia/cuda:12.9.2-devel-ubuntu24.04",
+                build_cache: {
+                  enabled: true,
+                  env: { ZIG_GLOBAL_CACHE_DIR: "/var/cache/thermite/zig" },
+                },
+              },
+              summary: "Progressive goal campaign with warm build cache",
+              rationale: "Keep incremental builds fast and advance frontier monotonically.",
+            },
+            { signal: new AbortController().signal, callId: "p-bcache" },
+          );
+          yield { type: "text_delta", delta: "Proposed." };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        });
+        const bootRes = await runTeacherBootstrap(
+          {
+            record,
+            harness: bootHarness,
+            wall,
+            worktrees,
+            scratchRoot: path.join(tmp, "scratch"),
+            getCampaignYaml: async () => ({ yaml, repoUrl: sampleRepo.bareRepoPath }),
+            resolveModel: async () => ({
+              config: makeModelConfig("t1", "openai"),
+              provenance: { providerId: "openai", modelId: "t1", harness: "stub" },
+            }),
+          },
+          "run-boot-bcache",
+        );
+        assert.equal(bootRes.ok, true, bootRes.ok ? "" : bootRes.error);
+        assert.equal(
+          runtimeSchemaHasBuildCache,
+          true,
+          "propose_campaign_config runtime schema must expose build_cache",
+        );
+        assert.match(seenPrompt, /build_cache|\/var\/cache\/thermite/i);
+        assert.match(seenPrompt, /progressive milestone/i);
+        assert.match(
+          bootRes.proposal?.yaml ?? "",
+          /build_cache:.*ZIG_GLOBAL_CACHE_DIR/,
+          "rendered bootstrap YAML must serialize runtime.build_cache losslessly",
+        );
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
+    } finally {
+      await sql.end();
+    }
+  });
 });
