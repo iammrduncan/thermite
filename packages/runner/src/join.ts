@@ -30,6 +30,10 @@ type C2 = {
   artifactPlugins?: readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
   runtimePolicy?: RunnerRuntimePolicy;
+  allowNotebookEgress?: boolean;
+  allowedNotebookEgressDomains?: readonly string[];
+  defaultNotebookImage?: string;
+  notebookPythonBin?: string;
 };
 export type RunnerConfigFile = R<C1 & C2>;
 type J1 = {

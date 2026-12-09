@@ -46,6 +46,10 @@ export type RunnerRuntimePolicy = R<{
   minFreeDiskGb?: number;
   artifactPlugins?: readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
+  allowNotebookEgress?: boolean;
+  allowedNotebookEgressDomains?: readonly string[];
+  defaultNotebookImage?: string;
+  notebookPythonBin?: string;
 }>;
 
 export type RuntimeProvisionerOptions = R<{
@@ -1843,6 +1847,8 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       artifactCacheUsedBytes: artStats.usedBytes,
       artifactCacheLimitBytes: artStats.limitBytes,
       artifactProviders: providers.map((p) => p.id),
+      notebooksSupported: true,
+      allowNotebookEgress: Boolean(currentPolicy.allowNotebookEgress),
     };
   }
 

@@ -7,6 +7,17 @@ import * as Bus from "@thermite/core/bus";
 import type * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import WsWebSocket from "ws";
+import {
+  createNotebookChunkReassembler,
+  encodeNotebookFrames,
+  NOTEBOOK_MAX_MESSAGE_BYTES,
+  NOTEBOOK_MAX_NATS_FRAME_BYTES,
+} from "./notebooks/chunker.ts";
+import type {
+  NotebookCtrlCommand,
+  NotebookCtrlReply,
+  NotebookIoEnvelope,
+} from "./notebooks/types.ts";
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 
 export const DEFAULT_RUNNER_PING_INTERVAL_MS = 10_000;
@@ -133,8 +144,18 @@ type TF1 = R<{
   signal?: AbortSignal;
 }>;
 export type RunnerTransportFactory = (opts: TF1) => Promise<ActiveRunnerTransport>;
+export type RunnerNotebookBus = R<{
+  subscribeCtrl(fn: (cmd: NotebookCtrlCommand) => void | Promise<void>): Promise<RunnerUnsubscribe>;
+  publishCtrlReply(reply: NotebookCtrlReply): Promise<void>;
+  subscribeIn(
+    sessionId: string,
+    fn: (envelope: NotebookIoEnvelope) => void | Promise<void>,
+  ): Promise<RunnerUnsubscribe>;
+  publishOut(sessionId: string, envelope: NotebookIoEnvelope): Promise<void>;
+}>;
 export type RunnerBus = {
   readonly transport: RunnerTransport;
+  readonly notebookBus?: RunnerNotebookBus;
   pullJob(timeoutMs?: number): Promise<PulledJob | null>;
   pullCtrlJob?(timeoutMs?: number): Promise<PulledJob | null>;
   publishJobResult(result: RunnerJobResult, msgId?: string): Promise<unknown>;
@@ -308,7 +329,23 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     sub: NC.Subscription | null;
     active: boolean;
   };
+  type NotebookCtrlRegistration = {
+    handler: (cmd: NotebookCtrlCommand) => void | Promise<void>;
+    sub: NC.Subscription | null;
+    active: boolean;
+  };
+  type NotebookInRegistration = {
+    sessionId: string;
+    handler: (envelope: NotebookIoEnvelope) => void | Promise<void>;
+    sub: NC.Subscription | null;
+    active: boolean;
+  };
   const cancelRegs = new Set<CancelRegistration>();
+  const nbCtrlRegs = new Set<NotebookCtrlRegistration>();
+  const nbInRegs = new Set<NotebookInRegistration>();
+  const nbReassembler = createNotebookChunkReassembler({
+    maxMessageBytes: NOTEBOOK_MAX_MESSAGE_BYTES,
+  });
   const activePulls = new Set<ConsumerMessages>();
 
   const buildHeartbeatPayload = (hb: RunnerHeartbeat): RunnerHeartbeat => {
@@ -348,6 +385,56 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
       }
     })().catch((err) => {
       if (!closing) opts.onError?.(err, "cancel");
+    });
+  };
+
+  const attachNotebookCtrlReg = (reg: NotebookCtrlRegistration, conn: NC.NatsConnection) => {
+    if (!reg.active || closing) return;
+    if (reg.sub) {
+      reg.sub.unsubscribe();
+      reg.sub = null;
+    }
+    const sub = conn.subscribe(Bus.machineNotebookCtrlSubject(mid));
+    reg.sub = sub;
+    void (async () => {
+      for await (const msg of sub) {
+        if (!reg.active || closing) break;
+        try {
+          const assembled = nbReassembler.push(msg.data, "__ctrl__");
+          if (assembled.status !== "complete") continue;
+          const cmd = JSON.parse(dec.decode(assembled.payload)) as NotebookCtrlCommand;
+          await reg.handler(cmd);
+        } catch (err) {
+          opts.onError?.(err, "nb_ctrl");
+        }
+      }
+    })().catch((err) => {
+      if (!closing) opts.onError?.(err, "nb_ctrl");
+    });
+  };
+
+  const attachNotebookInReg = (reg: NotebookInRegistration, conn: NC.NatsConnection) => {
+    if (!reg.active || closing) return;
+    if (reg.sub) {
+      reg.sub.unsubscribe();
+      reg.sub = null;
+    }
+    const sub = conn.subscribe(Bus.machineNotebookInSubject(mid, reg.sessionId));
+    reg.sub = sub;
+    void (async () => {
+      for await (const msg of sub) {
+        if (!reg.active || closing) break;
+        try {
+          const assembled = nbReassembler.push(msg.data, reg.sessionId);
+          if (assembled.status !== "complete") continue;
+          const env = JSON.parse(dec.decode(assembled.payload)) as NotebookIoEnvelope;
+          await reg.handler(env);
+        } catch (err) {
+          opts.onError?.(err, "nb_in");
+        }
+      }
+    })().catch((err) => {
+      if (!closing) opts.onError?.(err, "nb_in");
     });
   };
 
@@ -403,6 +490,8 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
           consumer = null;
           ctrlConsumer = null;
           for (const reg of cancelRegs) attachCancelReg(reg, nextNc);
+          for (const reg of nbCtrlRegs) attachNotebookCtrlReg(reg, nextNc);
+          for (const reg of nbInRegs) attachNotebookInReg(reg, nextNc);
           attachConnectionLifecycle(nextNc);
           emitReconnectHeartbeat(nextNc);
           return;
@@ -447,6 +536,12 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
               ctrlConsumer = null;
               for (const reg of cancelRegs) {
                 if (!reg.sub) attachCancelReg(reg, conn);
+              }
+              for (const reg of nbCtrlRegs) {
+                if (!reg.sub) attachNotebookCtrlReg(reg, conn);
+              }
+              for (const reg of nbInRegs) {
+                if (!reg.sub) attachNotebookInReg(reg, conn);
               }
               emitReconnectHeartbeat(conn);
             }
@@ -544,10 +639,100 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     };
   }
 
+  const notebookBus: RunnerNotebookBus = {
+    async subscribeCtrl(handler) {
+      const reg: NotebookCtrlRegistration = { handler, sub: null, active: true };
+      nbCtrlRegs.add(reg);
+      if (connected && !nc.isClosed() && !closing) {
+        attachNotebookCtrlReg(reg, nc);
+      }
+      return {
+        unsubscribe: () => {
+          reg.active = false;
+          nbCtrlRegs.delete(reg);
+          reg.sub?.unsubscribe();
+          reg.sub = null;
+        },
+      };
+    },
+    async publishCtrlReply(reply) {
+      assertConnected();
+      const subject = Bus.machineNotebookCtrlReplySubject(mid);
+      const encoded = encodeNotebookFrames(JSON.stringify(reply), {
+        maxFrameBytes: NOTEBOOK_MAX_NATS_FRAME_BYTES,
+        maxMessageBytes: NOTEBOOK_MAX_MESSAGE_BYTES,
+      });
+      if (!encoded.ok) {
+        const fallback: NotebookCtrlReply = {
+          reqId: reply.reqId,
+          ok: false,
+          machineId: mid,
+          ...(reply.sessionId ? { sessionId: reply.sessionId } : {}),
+          errorCode: "INTERNAL",
+          error: encoded.notice,
+        };
+        nc.publish(subject, encodeJson(fallback));
+        return;
+      }
+      for (const frame of encoded.frames) {
+        nc.publish(subject, frame);
+      }
+    },
+    async subscribeIn(sessionId, handler) {
+      Bus.assertSubjectToken(sessionId, "sessionId");
+      const reg: NotebookInRegistration = { sessionId, handler, sub: null, active: true };
+      nbInRegs.add(reg);
+      if (connected && !nc.isClosed() && !closing) {
+        attachNotebookInReg(reg, nc);
+      }
+      return {
+        unsubscribe: () => {
+          reg.active = false;
+          nbInRegs.delete(reg);
+          reg.sub?.unsubscribe();
+          reg.sub = null;
+          nbReassembler.clearSession(sessionId);
+        },
+      };
+    },
+    async publishOut(sessionId, envelope) {
+      assertConnected();
+      const subject = Bus.machineNotebookOutSubject(mid, sessionId);
+      const encoded = encodeNotebookFrames(JSON.stringify(envelope), {
+        maxFrameBytes: NOTEBOOK_MAX_NATS_FRAME_BYTES,
+        maxMessageBytes: NOTEBOOK_MAX_MESSAGE_BYTES,
+      });
+      if (!encoded.ok) {
+        const noticeFrame: NotebookIoEnvelope = {
+          v: 1,
+          kind: "jupyter",
+          sessionId,
+          channel: "iopub",
+          header: {
+            msg_type: "stream",
+            session: sessionId,
+          },
+          parent_header: envelope.kind === "jupyter" ? envelope.parent_header : {},
+          metadata: {},
+          content: {
+            name: "stderr",
+            text: `\n${encoded.notice}\n`,
+          },
+        };
+        nc.publish(subject, encodeJson(noticeFrame));
+        return;
+      }
+      for (const frame of encoded.frames) {
+        nc.publish(subject, frame);
+      }
+    },
+  };
+
   return {
     get transport() {
       return currentTransport;
     },
+    notebookBus,
     pullJob: (timeoutMs = 1_000) =>
       pullFromDurable(
         Bus.runnerConsumerName(mid),
@@ -614,6 +799,19 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
             reg.sub = null;
           }
           cancelRegs.clear();
+          for (const reg of nbCtrlRegs) {
+            reg.active = false;
+            reg.sub?.unsubscribe();
+            reg.sub = null;
+          }
+          nbCtrlRegs.clear();
+          for (const reg of nbInRegs) {
+            reg.active = false;
+            reg.sub?.unsubscribe();
+            reg.sub = null;
+            nbReassembler.clearSession(reg.sessionId);
+          }
+          nbInRegs.clear();
           const conn = nc;
           const closeConn = async () => {
             if (conn.isClosed()) return;

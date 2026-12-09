@@ -27,9 +27,11 @@ import {
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
 import {
   type ContainerEngine,
+  type ContainerWallPlugin,
   createHostWallPlugin,
   createWallContainerPlugin,
   type GitProbeFn,
+  sweepOrphanNotebookContainers,
   type WallHostOptions,
 } from "./wall/index.ts";
 import { createRunnerWorker, type RunnerDevicePlugin } from "./worker.ts";
@@ -149,7 +151,56 @@ function parsePluginSettings(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
+function parseDomainList(
+  raw: unknown,
+  field: string,
+  configPath: string,
+): readonly string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.some((x) => typeof x !== "string")) {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  const out: string[] = [];
+  for (const item of raw as string[]) {
+    const cleaned = item.trim().toLowerCase().replace(/\.+$/, "");
+    if (!cleaned) continue;
+    if (/\s/.test(cleaned) || /[\0/\\:@]/.test(cleaned)) {
+      throw new Error(`Runner config at ${configPath} has invalid domain "${item}" in "${field}"`);
+    }
+    if (!out.includes(cleaned)) out.push(cleaned);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseOptionalNonEmptyString(
+  raw: unknown,
+  field: string,
+  configPath: string,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  return trimmed;
+}
+
+function parseOptionalBoolean(
+  raw: unknown,
+  field: string,
+  configPath: string,
+): boolean | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "boolean") {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  return raw;
+}
+
+export function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -261,6 +312,26 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       "runtimePolicy.pluginSettings",
       path,
     );
+    const rpAllowNotebookEgress = parseOptionalBoolean(
+      rp.allowNotebookEgress,
+      "runtimePolicy.allowNotebookEgress",
+      path,
+    );
+    const rpAllowedNotebookEgressDomains = parseDomainList(
+      rp.allowedNotebookEgressDomains,
+      "runtimePolicy.allowedNotebookEgressDomains",
+      path,
+    );
+    const rpDefaultNotebookImage = parseOptionalNonEmptyString(
+      rp.defaultNotebookImage,
+      "runtimePolicy.defaultNotebookImage",
+      path,
+    );
+    const rpNotebookPythonBin = parseOptionalNonEmptyString(
+      rp.notebookPythonBin,
+      "runtimePolicy.notebookPythonBin",
+      path,
+    );
     runtimePolicy = {
       ...(imagePolicyMode ? { imagePolicyMode } : {}),
       ...(allowedImages ? { allowedImages } : {}),
@@ -282,8 +353,62 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       ...(minFreeDiskGb !== undefined ? { minFreeDiskGb } : {}),
       ...(rpArtifactPlugins ? { artifactPlugins: rpArtifactPlugins } : {}),
       ...(rpPluginSettings ? { pluginSettings: rpPluginSettings } : {}),
+      ...(rpAllowNotebookEgress !== undefined
+        ? { allowNotebookEgress: rpAllowNotebookEgress }
+        : {}),
+      ...(rpAllowedNotebookEgressDomains
+        ? { allowedNotebookEgressDomains: rpAllowedNotebookEgressDomains }
+        : {}),
+      ...(rpDefaultNotebookImage ? { defaultNotebookImage: rpDefaultNotebookImage } : {}),
+      ...(rpNotebookPythonBin ? { notebookPythonBin: rpNotebookPythonBin } : {}),
     };
   }
+  const topAllowNotebookEgress = parseOptionalBoolean(
+    obj.allowNotebookEgress,
+    "allowNotebookEgress",
+    path,
+  );
+  const topAllowedNotebookEgressDomains = parseDomainList(
+    obj.allowedNotebookEgressDomains,
+    "allowedNotebookEgressDomains",
+    path,
+  );
+  const topDefaultNotebookImage = parseOptionalNonEmptyString(
+    obj.defaultNotebookImage,
+    "defaultNotebookImage",
+    path,
+  );
+  const topNotebookPythonBin = parseOptionalNonEmptyString(
+    obj.notebookPythonBin,
+    "notebookPythonBin",
+    path,
+  );
+  const effectiveAllowNotebookEgress =
+    runtimePolicy?.allowNotebookEgress ?? topAllowNotebookEgress ?? false;
+  const effectiveAllowedNotebookEgressDomains =
+    runtimePolicy?.allowedNotebookEgressDomains ?? topAllowedNotebookEgressDomains;
+  const effectiveDefaultNotebookImage =
+    runtimePolicy?.defaultNotebookImage ?? topDefaultNotebookImage;
+  const effectiveNotebookPythonBin = runtimePolicy?.notebookPythonBin ?? topNotebookPythonBin;
+  const hasNotebookPolicyFields =
+    effectiveAllowNotebookEgress ||
+    Boolean(effectiveAllowedNotebookEgressDomains?.length) ||
+    Boolean(effectiveDefaultNotebookImage) ||
+    Boolean(effectiveNotebookPythonBin);
+  const normalizedPolicy: RunnerRuntimePolicy | undefined =
+    runtimePolicy || hasNotebookPolicyFields
+      ? {
+          ...(runtimePolicy ?? {}),
+          allowNotebookEgress: effectiveAllowNotebookEgress,
+          ...(effectiveAllowedNotebookEgressDomains
+            ? { allowedNotebookEgressDomains: effectiveAllowedNotebookEgressDomains }
+            : {}),
+          ...(effectiveDefaultNotebookImage
+            ? { defaultNotebookImage: effectiveDefaultNotebookImage }
+            : {}),
+          ...(effectiveNotebookPythonBin ? { notebookPythonBin: effectiveNotebookPythonBin } : {}),
+        }
+      : undefined;
   return {
     machineId,
     controlUrl,
@@ -294,7 +419,15 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     ...(devicePlugins ? { devicePlugins } : {}),
     ...(artifactPlugins ? { artifactPlugins } : {}),
     ...(pluginSettings ? { pluginSettings } : {}),
-    ...(runtimePolicy ? { runtimePolicy } : {}),
+    ...(normalizedPolicy ? { runtimePolicy: normalizedPolicy } : {}),
+    allowNotebookEgress: effectiveAllowNotebookEgress,
+    ...(effectiveAllowedNotebookEgressDomains
+      ? { allowedNotebookEgressDomains: effectiveAllowedNotebookEgressDomains }
+      : {}),
+    ...(effectiveDefaultNotebookImage
+      ? { defaultNotebookImage: effectiveDefaultNotebookImage }
+      : {}),
+    ...(effectiveNotebookPythonBin ? { notebookPythonBin: effectiveNotebookPythonBin } : {}),
     wallPlugin: wallPlugin || "wall-container",
     wallVersion: wallVersion || "1.0.0",
   };
@@ -440,6 +573,7 @@ export function createWallHostPlugin(opts?: WallHostOptions): WallPlugin {
 function selectRunnerWall(
   opts: RunnerDaemonOptions,
   cfg: RunnerConfigFile,
+  workRoot: string,
   onWarning?: (msg: string) => void,
 ): WallPlugin {
   if (opts.wall) return opts.wall;
@@ -455,9 +589,13 @@ function selectRunnerWall(
       ...(effectivePolicy?.allowedHostEnv
         ? { allowedHostEnv: effectivePolicy.allowedHostEnv }
         : {}),
+      workRoot,
     });
   }
-  return createWallContainerPlugin(opts.gitProbe ? { gitProbe: opts.gitProbe } : undefined);
+  return createWallContainerPlugin({
+    ...(opts.gitProbe ? { gitProbe: opts.gitProbe } : {}),
+    workRoot,
+  });
 }
 
 export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<RunnerDaemonHandle> {
@@ -479,6 +617,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const seed = await readRunnerSeed(join(configDir, "runner.nk"));
   const caPem = await readOptionalCaPem(join(configDir, "bus-ca.pem"));
 
+  const workRoot = opts.workRoot ?? join(configDir, "work");
   const effectivePolicy = opts.runtimePolicy ?? cfg.runtimePolicy;
   const effectiveAllowed = opts.allowedDevices ?? cfg.allowedDevices;
   let rawDevicePlugins: readonly RunnerDevicePlugin[];
@@ -503,7 +642,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     ? filterDevicePlugins(rawDevicePlugins, effectiveAllowed)
     : rawDevicePlugins;
   const onError = opts.onError ?? createStderrErrorLogger();
-  const wall = selectRunnerWall(opts, cfg, (msg) => onError(new Error(msg), "wall_host"));
+  const wall = selectRunnerWall(opts, cfg, workRoot, (msg) => onError(new Error(msg), "wall_host"));
   const slug =
     !opts.transportFactory && typeof cfg.transport?.plugin === "string"
       ? cfg.transport.plugin.trim()
@@ -546,6 +685,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const pullCtrl = bus.pullCtrlJob;
   const workerBus: RunnerBus = {
     transport: bus.transport,
+    ...(bus.notebookBus ? { notebookBus: bus.notebookBus } : {}),
     pullJob: (t) => bus.pullJob(t),
     ...(pullCtrl ? { pullCtrlJob: (t) => pullCtrl.call(bus, t) } : {}),
     async publishJobResult(result, msgId) {
@@ -559,7 +699,6 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     close: () => bus.close(),
   };
 
-  const workRoot = opts.workRoot ?? join(configDir, "work");
   const controlUrl = active?.loopbackControlUrl ?? cfg.controlUrl;
   let artifactProviders: readonly RuntimeArtifactProvider[];
   if (opts.artifactProviders) {
@@ -645,6 +784,21 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   };
 
   const bootId = opts.bootId?.trim() || randomUUID();
+  if (wall.capabilities.boundary === "container") {
+    const wallWithMeta = wall as ContainerWallPlugin;
+    const engine = wallWithMeta.detectEngine
+      ? await wallWithMeta.detectEngine().catch(() => null)
+      : opts.runtimeProvisioner
+        ? await opts.runtimeProvisioner.detectEngine().catch(() => null)
+        : null;
+    if (engine) {
+      await sweepOrphanNotebookContainers({
+        engine,
+        currentBootId: bootId,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      }).catch((err) => onError(err, "nb_orphan_sweep"));
+    }
+  }
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
     bootId,

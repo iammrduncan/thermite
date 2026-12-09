@@ -13,6 +13,7 @@ import {
 } from "./devices/index.ts";
 import { fetchCommitFromControl } from "./git-fetch.ts";
 import type * as N from "./nats.ts";
+import { createNotebookSupervisor, type NotebookSupervisor } from "./notebooks/supervisor.ts";
 import {
   createRuntimeProvisioner,
   type PreparedBuildCache,
@@ -774,6 +775,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   let running = false;
   let hbTimer: NodeJS.Timeout | null = null;
   let unsub: N.RunnerUnsubscribe | null = null;
+  let notebookSupervisor: NotebookSupervisor | null = null;
   let loop: Promise<void> | null = null;
   let ctrlLoop: Promise<void> | null = null;
   const workInFlight = new Set<Promise<void>>();
@@ -861,9 +863,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       }),
       provisioner.listArtifacts(),
     ]);
-    const runtimeCapabilities: M.MachineRuntimeCapabilities = hasCtrlLane
-      ? { ...rawCaps, ctrlLane: true }
-      : rawCaps;
+    const runtimeCapabilities: M.MachineRuntimeCapabilities = {
+      ...rawCaps,
+      ...(hasCtrlLane ? { ctrlLane: true } : {}),
+      notebooksSupported: true,
+      allowNotebookEgress: Boolean(opts.runtimePolicy?.allowNotebookEgress),
+    };
     return { runtimeCapabilities, artifacts };
   }
 
@@ -1777,6 +1782,31 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       unsub = await opts.bus.subscribeCancel((m) =>
         active.get(m.jobId)?.ac.abort(m.reason ?? "cancelled"),
       );
+      if (opts.bus.notebookBus) {
+        notebookSupervisor = createNotebookSupervisor({
+          machineId: opts.machineId,
+          bootId,
+          wall,
+          workRoot: opts.workRoot,
+          devicePlugins: plugins,
+          provisioner,
+          notebookBus: opts.bus.notebookBus,
+          ...(opts.runtimePolicy ? { runtimePolicy: opts.runtimePolicy } : {}),
+          ...(opts.controlUrl ? { controlUrl: opts.controlUrl } : {}),
+          ...(opts.forceControlGitProxy ? { forceControlGitProxy: true } : {}),
+          now,
+          onError: opts.onError,
+          onSessionChanged: () => {
+            if (!running || hbBusy) return;
+            hbBusy = emitHeartbeat()
+              .catch(onErr("hb"))
+              .finally(() => {
+                hbBusy = null;
+              });
+          },
+        });
+        await notebookSupervisor.start();
+      }
       await emitHeartbeat();
       const tick = () => {
         if (!running || hbBusy) return;
@@ -1801,6 +1831,11 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       notifyDeviceReleased();
       if (unsub) await (typeof unsub === "function" ? unsub() : unsub.unsubscribe());
       unsub = null;
+      if (notebookSupervisor) {
+        const sup = notebookSupervisor;
+        notebookSupervisor = null;
+        await sup.stop().catch(onErr("nb_stop"));
+      }
       await Promise.all([loop, ctrlLoop, hbBusy]);
       if (workInFlight.size > 0) await Promise.allSettled([...workInFlight]);
       if (ctrlInFlight.size > 0) await Promise.allSettled([...ctrlInFlight]);

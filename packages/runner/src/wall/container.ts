@@ -1,11 +1,15 @@
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isValidSafeVolumeName } from "@thermite/core/api";
 import type * as P from "@thermite/core/plugin";
-import { isSafeBuildCacheVolumeName } from "@thermite/core/plugin";
+import {
+  isSafeBuildCacheVolumeName,
+  isSafeNotebookWorkspaceVolumeName,
+} from "@thermite/core/plugin";
 import type { ExecChunk, PgidExecOptions as Opt, PgidExecResult } from "../pgid.ts";
 import { spawnInProcessGroup } from "../pgid.ts";
 
@@ -41,6 +45,22 @@ const SAFE_MPS_HOST_DIR_RE =
 const SAFE_MPS_PARENT_ROOT_RE =
   /^\/(?:tmp|run|var\/run)(?:\/user(?:\/\d+)?|\/tt-[a-zA-Z0-9._-]+)?$/;
 const SAFE_MPS_CONTAINER_DIR_RE = /^\/run\/nvidia-mps(?:\/[a-zA-Z0-9._-]+)*$/;
+const SAFE_NOTEBOOK_BRIDGE_CONTAINER_DIR_RE = /^\/run\/thermite-nb(?:\/[a-zA-Z0-9._-]+)*$/;
+const SAFE_NOTEBOOK_EGRESS_CONTAINER_SOCK_RE = /^\/run\/thermite-nb\/[a-zA-Z0-9._-]+$/;
+const FORBIDDEN_NOTEBOOK_FALLBACK_ROOTS = new Set([
+  "/",
+  "/tmp",
+  "/var",
+  "/var/tmp",
+  "/run",
+  "/var/run",
+  "/etc",
+  "/home",
+  "/root",
+  "/private",
+  "/private/tmp",
+  "/private/var",
+]);
 const SAFE_CONTAINER_DEVICE_RE =
   /^(?:[a-z0-9.-]+\/[a-z0-9._-]+=[a-zA-Z0-9._:-]+|\/dev\/[a-zA-Z0-9._/-]+)$/;
 const SAFE_CONTAINER_GROUP_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -54,7 +74,14 @@ type R<T> = Readonly<T>;
 type Env = Record<string, string>;
 type FP = (typeof FPROBES)[number];
 type E1 = { timeoutMs?: number; env?: Env; signal?: AbortSignal };
-type B1 = { engine: ContainerEngine; image: string; containerName: string; env?: Env };
+type B1 = {
+  engine: ContainerEngine;
+  image: string;
+  containerName: string;
+  env?: Env;
+  workRoot?: string;
+  labels?: R<Record<string, string>>;
+};
 export type GitProbeResult = R<{ ok: boolean; detail?: string }>;
 export type GitProbeFn = () => Promise<GitProbeResult>;
 type W1 = {
@@ -62,6 +89,7 @@ type W1 = {
   image?: string;
   execRunner?: ContainerExecRunner;
   gitProbe?: GitProbeFn;
+  workRoot?: string;
 };
 export type ContainerStepSessionOptions = R<{
   env?: Env;
@@ -72,9 +100,27 @@ export type ContainerStepSession = R<{
   exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
   close(): Promise<void>;
 }>;
+export type ContainerDetachedOptions = R<{
+  env?: Env;
+  labels?: R<Record<string, string>>;
+  signal?: AbortSignal;
+  onExit?: (info: { exitCode: number | null; signal: string | null }) => void;
+}>;
+export type ContainerDetachedHandle = R<{
+  readonly containerName?: string;
+  readonly pid?: number;
+  exec?(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
+  interrupt?(pid?: number): Promise<void>;
+  isRunning(): Promise<boolean>;
+  stop(graceMs?: number): Promise<void>;
+}>;
 type ZFn = {
   exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
   openStepContainer?(o?: ContainerStepSessionOptions): Promise<ContainerStepSession>;
+  startDetached?(
+    argv: readonly string[],
+    o?: ContainerDetachedOptions,
+  ): Promise<ContainerDetachedHandle>;
 };
 type MkZ = { createZone(s: P.ZoneSpec): Promise<ContainerZone> };
 type RunP = (z: ContainerZone) => Promise<Record<string, string>>;
@@ -89,12 +135,14 @@ export type WallHostOptions = R<{
   onWarning?: (msg: string) => void;
   gitProbe?: GitProbeFn;
   allowedHostEnv?: readonly string[];
+  workRoot?: string;
 }>;
 export type HostTestWallOptions = R<{
   id?: string;
   failProbe?: FP;
   gitProbe?: GitProbeFn;
   allowedHostEnv?: readonly string[];
+  workRoot?: string;
 }>;
 export type ContainerWallPlugin = Omit<P.WallPlugin, "createZone"> &
   MkZ &
@@ -308,6 +356,320 @@ export function validateDeviceSocketMount(mount: P.DeviceSocketMount): Validated
   }
   return { hostPath, containerPath, readOnly: mount.readOnly === true };
 }
+function resolveNotebookConfinementRoot(spec: P.ZoneSpec, explicitWorkRoot?: string): string {
+  const raw = explicitWorkRoot?.trim();
+  if (raw) {
+    const resolved = path.resolve(raw).replace(/\/+$/, "") || "/";
+    if (resolved === "/") {
+      throw new Error("Invalid runner workRoot '/' for notebook socket mount confinement");
+    }
+    return resolved;
+  }
+  const fallback = path.dirname(path.resolve(spec.scratchDir)).replace(/\/+$/, "") || "/";
+  if (FORBIDDEN_NOTEBOOK_FALLBACK_ROOTS.has(fallback)) {
+    throw new Error(
+      `Notebook socket mount requires an explicit runner workRoot (cannot confine inside '${fallback}')`,
+    );
+  }
+  return fallback;
+}
+export function validateNotebookHostPath(
+  raw: string,
+  confinementRoot: string,
+  kind: "bridge" | "egress",
+): string {
+  const label = kind === "bridge" ? "notebook bridge socket dir" : "notebook egress proxy socket";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || !trimmed.startsWith("/")) {
+    throw new Error(`Invalid ${label} host path: ${raw}`);
+  }
+  const rawSegments = trimmed.split("/").filter(Boolean);
+  if (rawSegments.length === 0 || rawSegments.some((seg) => seg === ".." || seg === ".")) {
+    throw new Error(`Invalid ${label} host path: ${raw}`);
+  }
+  const normalized = path.posix.normalize(trimmed).replace(/\/+$/, "") || "/";
+  const lexicalRoot = path.resolve(confinementRoot).replace(/\/+$/, "") || "/";
+  if (lexicalRoot === "/") {
+    throw new Error(`Invalid runner workRoot '/' for ${label}`);
+  }
+  const realRoot = existsSync(lexicalRoot)
+    ? realpathSync(lexicalRoot).replace(/\/+$/, "") || "/"
+    : lexicalRoot;
+  if (realRoot === "/") {
+    throw new Error(`Invalid runner workRoot '/' for ${label}`);
+  }
+  let matchedRoot: string | null = null;
+  if (normalized !== lexicalRoot && normalized.startsWith(`${lexicalRoot}/`)) {
+    matchedRoot = lexicalRoot;
+  } else if (normalized !== realRoot && normalized.startsWith(`${realRoot}/`)) {
+    matchedRoot = realRoot;
+  }
+  if (!matchedRoot) {
+    throw new Error(
+      `Forbidden ${label} host path '${raw}' (must be confined strictly inside runner workRoot '${lexicalRoot}')`,
+    );
+  }
+  const rel = path.relative(matchedRoot, normalized);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Forbidden ${label} host path '${raw}' (escapes runner workRoot)`);
+  }
+  // Walk every existing component inside realRoot so symlinks at any level cannot escape workRoot.
+  const segs = rel.split(path.sep).filter(Boolean);
+  let cur = realRoot;
+  let resolvedLeaf: string | null = null;
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (!seg) continue;
+    cur = path.join(cur, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (isErrno(err, "ENOENT")) break;
+      throw err;
+    }
+    const isLeaf = i === segs.length - 1;
+    if (st.isSymbolicLink()) {
+      let real: string;
+      try {
+        real = realpathSync(cur).replace(/\/+$/, "") || "/";
+      } catch {
+        throw new Error(`Forbidden ${label} host path '${raw}': dangling or unreadable symlink`);
+      }
+      if (!inside(realRoot, real) || real === realRoot) {
+        throw new Error(
+          `Forbidden ${label} host path '${raw}': symlink resolves outside runner workRoot (${real})`,
+        );
+      }
+      if (isLeaf) {
+        const realStat = lstatSync(real);
+        if (kind === "bridge" && !realStat.isDirectory()) {
+          throw new Error(
+            `Invalid ${label} host path '${raw}': symlink target must be a directory`,
+          );
+        }
+        if (kind === "egress" && !realStat.isSocket()) {
+          throw new Error(
+            `Invalid ${label} host path '${raw}': symlink target must be a Unix domain socket`,
+          );
+        }
+        resolvedLeaf = real;
+      }
+      cur = real;
+    } else if (isLeaf) {
+      if (kind === "bridge" && !st.isDirectory()) {
+        throw new Error(`Invalid ${label} host path '${raw}': must be a directory`);
+      }
+      if (kind === "egress" && !st.isSocket()) {
+        throw new Error(`Invalid ${label} host path '${raw}': must be a Unix domain socket`);
+      }
+    }
+  }
+  return resolvedLeaf ?? path.join(realRoot, rel);
+}
+export function validateBridgeSocketMount(
+  mount: P.BridgeSocketMount,
+  confinementRoot: string,
+): P.BridgeSocketMount {
+  const hostDir = validateNotebookHostPath(mount.hostDir, confinementRoot, "bridge");
+  const rawContainer = mount.containerPath.trim();
+  if (
+    !rawContainer ||
+    rawContainer.includes("\0") ||
+    rawContainer.includes(":") ||
+    !rawContainer.startsWith("/")
+  ) {
+    throw new Error(`Invalid notebook bridge socket container path: ${mount.containerPath}`);
+  }
+  const containerSegs = rawContainer.split("/").filter(Boolean);
+  if (containerSegs.length === 0 || containerSegs.some((seg) => seg === ".." || seg === ".")) {
+    throw new Error(`Invalid notebook bridge socket container path: ${mount.containerPath}`);
+  }
+  const containerPath = path.posix.normalize(rawContainer).replace(/\/+$/, "") || "/";
+  if (!SAFE_NOTEBOOK_BRIDGE_CONTAINER_DIR_RE.test(containerPath)) {
+    throw new Error(
+      `Forbidden notebook bridge socket container path '${mount.containerPath}' (must target /run/thermite-nb)`,
+    );
+  }
+  return { hostDir, containerPath };
+}
+export function validateEgressProxySocketMount(
+  mount: P.EgressProxySocketMount,
+  confinementRoot: string,
+): P.EgressProxySocketMount {
+  const hostPath = validateNotebookHostPath(mount.hostPath, confinementRoot, "egress");
+  const rawContainer = mount.containerPath.trim();
+  if (
+    !rawContainer ||
+    rawContainer.includes("\0") ||
+    rawContainer.includes(":") ||
+    !rawContainer.startsWith("/")
+  ) {
+    throw new Error(`Invalid notebook egress proxy container path: ${mount.containerPath}`);
+  }
+  const containerSegs = rawContainer.split("/").filter(Boolean);
+  if (containerSegs.length === 0 || containerSegs.some((seg) => seg === ".." || seg === ".")) {
+    throw new Error(`Invalid notebook egress proxy container path: ${mount.containerPath}`);
+  }
+  const containerPath = path.posix.normalize(rawContainer).replace(/\/+$/, "") || "/";
+  if (!SAFE_NOTEBOOK_EGRESS_CONTAINER_SOCK_RE.test(containerPath)) {
+    throw new Error(
+      `Forbidden notebook egress proxy container path '${mount.containerPath}' (must target /run/thermite-nb/<socket>)`,
+    );
+  }
+  return { hostPath, containerPath };
+}
+export function validateWorkspaceVolumeMount(
+  mount: P.WorkspaceVolumeMount,
+): P.WorkspaceVolumeMount {
+  if (!isSafeNotebookWorkspaceVolumeName(mount.volumeName)) {
+    throw new Error(
+      `Invalid notebook workspace volume name '${mount.volumeName}' (must match thermite-nbws-*)`,
+    );
+  }
+  const containerPath = normalizePosixMountPath(mount.containerPath, "notebook workspace");
+  if (containerPath !== "/workspace") {
+    throw new Error(
+      `Forbidden notebook workspace volume target '${mount.containerPath}' (must target /workspace)`,
+    );
+  }
+  return { volumeName: mount.volumeName, containerPath };
+}
+export function buildNotebookWorkspaceVolumeName(notebookId: string): string {
+  const digest = createHash("sha256").update(notebookId).digest("hex").slice(0, 12);
+  const seg = safeVolSeg(notebookId, 48, "nb");
+  const name = `thermite-nbws-${seg}-${digest}`;
+  return isSafeNotebookWorkspaceVolumeName(name) ? name : `thermite-nbws-${digest}`;
+}
+export async function ensureNotebookWorkspaceVolume(
+  engine: ContainerEngine,
+  exec: ContainerExecRunner,
+  volumeName: string,
+  notebookId?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!isSafeNotebookWorkspaceVolumeName(volumeName)) {
+    throw new Error(`Invalid notebook workspace volume name '${volumeName}'`);
+  }
+  const args = [engine, "volume", "create"];
+  if (engine === "podman") args.push("--ignore");
+  args.push("--label", "thermite.managed=true", "--label", "thermite.kind=notebook_workspace");
+  if (notebookId && !notebookId.includes("\0")) {
+    args.push("--label", `thermite.notebook_id=${notebookId}`);
+  }
+  args.push(volumeName);
+  const res = await exec(args, { timeoutMs: 30_000, signal });
+  const alreadyExists =
+    res.exitCode !== 0 &&
+    !res.timedOut &&
+    !res.cancelled &&
+    /already exists|volume name is already in use/i.test(`${res.stderr}\n${res.stdout}`);
+  if ((res.exitCode !== 0 && !alreadyExists) || res.timedOut || res.cancelled) {
+    const detail = res.cancelled
+      ? "cancelled"
+      : res.timedOut
+        ? "timed out"
+        : (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+          `exit ${String(res.exitCode)}`;
+    throw new Error(`Failed to create notebook workspace volume ${volumeName}: ${detail}`);
+  }
+}
+export async function removeNotebookWorkspaceVolume(
+  engine: ContainerEngine,
+  exec: ContainerExecRunner,
+  volumeName: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!isSafeNotebookWorkspaceVolumeName(volumeName)) {
+    throw new Error(`Invalid notebook workspace volume name '${volumeName}'`);
+  }
+  const res = await exec([engine, "volume", "rm", volumeName], { timeoutMs: 30_000, signal });
+  if (res.exitCode !== 0 && !/no such volume|not found/i.test(`${res.stderr}\n${res.stdout}`)) {
+    const detail =
+      (res.stderr || res.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+      `exit ${String(res.exitCode)}`;
+    throw new Error(`Failed to remove notebook workspace volume ${volumeName}: ${detail}`);
+  }
+}
+export async function sweepOrphanNotebookContainers(
+  opts: R<{
+    engine: ContainerEngine;
+    currentBootId: string;
+    execRunner?: ContainerExecRunner;
+    signal?: AbortSignal;
+  }>,
+): Promise<R<{ swept: readonly string[] }>> {
+  const exec = opts.execRunner ?? spawnInProcessGroup;
+  const psRes = await exec(
+    [
+      opts.engine,
+      "ps",
+      "-aq",
+      "--filter",
+      "label=thermite.managed=true",
+      "--filter",
+      "label=thermite.kind=notebook_kernel",
+    ],
+    { timeoutMs: 15_000, signal: opts.signal },
+  ).catch(() => null);
+  if (psRes?.exitCode !== 0 || psRes.timedOut || psRes.cancelled) {
+    return { swept: [] };
+  }
+  const ids = [
+    ...new Set(
+      psRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (ids.length === 0) return { swept: [] };
+
+  const swept: string[] = [];
+  const inspectRes = await exec([opts.engine, "inspect", ...ids], {
+    timeoutMs: 15_000,
+    signal: opts.signal,
+  }).catch(() => null);
+  const bootById = new Map<string, string>();
+  if (inspectRes && inspectRes.exitCode === 0) {
+    try {
+      const rows = JSON.parse(inspectRes.stdout) as unknown;
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (!row || typeof row !== "object") continue;
+          const obj = row as Record<string, unknown>;
+          const cid = typeof obj.Id === "string" ? obj.Id : undefined;
+          const name = typeof obj.Name === "string" ? obj.Name.replace(/^\/+/, "") : undefined;
+          const cfg = obj.Config as Record<string, unknown> | undefined;
+          const labels = (cfg?.Labels ?? obj.Labels) as Record<string, unknown> | undefined;
+          const bid =
+            typeof labels?.["thermite.boot_id"] === "string" ? labels["thermite.boot_id"] : "";
+          if (cid) {
+            bootById.set(cid, bid);
+            bootById.set(cid.slice(0, 12), bid);
+          }
+          if (name) bootById.set(name, bid);
+        }
+      }
+    } catch {
+      // Fall through: if inspect output cannot be parsed, treat unknown bootIds as stale.
+    }
+  }
+
+  for (const id of ids) {
+    const cidBoot = bootById.get(id) ?? bootById.get(id.slice(0, 12));
+    if (cidBoot && cidBoot === opts.currentBootId) continue;
+    // Never pass -v: persistent thermite-nbws-* workspace volumes MUST be preserved!
+    const rmRes = await exec([opts.engine, "rm", "-f", id], {
+      timeoutMs: 15_000,
+      signal: opts.signal,
+    }).catch(() => null);
+    if (rmRes && rmRes.exitCode === 0) {
+      swept.push(id);
+    }
+  }
+  return { swept };
+}
 export type ValidatedCacheMount = R<{
   volumeName: string;
   mountPath: string;
@@ -486,6 +848,10 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
   // --read-only for all non-CDI containers; CDI jobs stay isolated in an ephemeral overlay
   // with --network=none, --cap-drop=ALL, no-new-privileges, and :ro mounts.
   const a = ["--name", o.containerName, "--network=none"];
+  for (const [k, v] of Object.entries(o.labels ?? {})) {
+    if (!k || k.includes("\0") || v.includes("\0")) continue;
+    a.push("--label", `${k}=${v}`);
+  }
   if (!hasCdiDevice) a.push("--read-only");
   a.push("--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit");
   a.push(String(s.limits.maxProcs ?? DEFAULT_MAX_PROCS), "--memory", `${s.limits.memoryMb}m`);
@@ -505,7 +871,12 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
       : DEFAULT_TMPFS_MB;
   const tmpfsMode = s.tmpfsExec ? "exec" : "noexec";
   a.push(`--tmpfs=/tmp:rw,${tmpfsMode},nosuid,size=${tmpfsMb}m`);
-  a.push("-v", `${s.workspaceDir}:/workspace:rw`);
+  if (s.workspaceVolume) {
+    const validatedWs = validateWorkspaceVolumeMount(s.workspaceVolume);
+    a.push("-v", `${validatedWs.volumeName}:${validatedWs.containerPath}:rw`);
+  } else {
+    a.push("-v", `${s.workspaceDir}:/workspace:rw`);
+  }
   const blockedCacheTargets = new Set<string>(["/workspace", "/judge-hidden"]);
   for (const ro of s.readOnlyMounts ?? []) {
     if (typeof ro === "string") {
@@ -541,6 +912,27 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
       `${validated.hostPath}:${validated.containerPath}:${validated.readOnly ? "ro" : "rw"}`,
     );
   }
+  if (s.bridgeSocketMount) {
+    const root = resolveNotebookConfinementRoot(s, o.workRoot);
+    const validatedBridge = validateBridgeSocketMount(s.bridgeSocketMount, root);
+    if (seenSocketTargets.has(validatedBridge.containerPath)) {
+      throw new Error(`Duplicate socket mount path: ${validatedBridge.containerPath}`);
+    }
+    seenSocketTargets.add(validatedBridge.containerPath);
+    blockedCacheTargets.add(validatedBridge.containerPath);
+    a.push("-v", `${validatedBridge.hostDir}:${validatedBridge.containerPath}:rw`);
+  }
+  if (s.egressProxySocket) {
+    const root = resolveNotebookConfinementRoot(s, o.workRoot);
+    const validatedEgress = validateEgressProxySocketMount(s.egressProxySocket, root);
+    if (seenSocketTargets.has(validatedEgress.containerPath)) {
+      throw new Error(`Duplicate socket mount path: ${validatedEgress.containerPath}`);
+    }
+    seenSocketTargets.add(validatedEgress.containerPath);
+    blockedCacheTargets.add(validatedEgress.containerPath);
+    // --network=none stays unconditionally enforced even when egressProxySocket is mounted.
+    a.push("-v", `${validatedEgress.hostPath}:${validatedEgress.containerPath}:rw`);
+  }
   const seenCacheTargets = new Set<string>();
   for (const cm of s.cacheMounts ?? []) {
     const validated = validateCacheMount(cm, blockedCacheTargets);
@@ -557,6 +949,14 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
 export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
   const { flags, image } = buildCommonContainerFlags(s, o);
   return ["run", "--rm", ...flags, image, ...argv];
+}
+export function buildNotebookContainerRunArgs(
+  s: P.ZoneSpec,
+  argv: readonly string[],
+  o: R<B1>,
+): string[] {
+  const { flags, image } = buildCommonContainerFlags(s, o);
+  return ["run", "-d", ...flags, "--entrypoint", "", image, ...argv];
 }
 export function buildContainerCreateArgs(s: P.ZoneSpec, o: R<B1>): string[] {
   const { flags, image } = buildCommonContainerFlags(s, o);
@@ -597,6 +997,7 @@ async function makeZone(
   exec: ContainerZone["exec"],
   extras?: R<{
     openStepContainer?: ContainerZone["openStepContainer"];
+    startDetached?: ContainerZone["startDetached"];
     onDestroy?: () => Promise<void>;
   }>,
 ): Promise<ContainerZone> {
@@ -651,6 +1052,7 @@ async function makeZone(
     },
     exec,
     ...(extras?.openStepContainer ? { openStepContainer: extras.openStepContainer } : {}),
+    ...(extras?.startDetached ? { startDetached: extras.startDetached } : {}),
     destroy: async () => {
       try {
         await extras?.onDestroy?.();
@@ -753,6 +1155,20 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
     for (const sm of validatedSocketMounts) {
       blockedCacheTargets.add(sm.containerPath);
     }
+    if (spec.workspaceVolume) {
+      const validatedWs = validateWorkspaceVolumeMount(spec.workspaceVolume);
+      await ensureNotebookWorkspaceVolume(engine, exec, validatedWs.volumeName);
+    }
+    if (spec.bridgeSocketMount) {
+      const root = resolveNotebookConfinementRoot(spec, opts?.workRoot);
+      const validatedBridge = validateBridgeSocketMount(spec.bridgeSocketMount, root);
+      blockedCacheTargets.add(validatedBridge.containerPath);
+    }
+    if (spec.egressProxySocket) {
+      const root = resolveNotebookConfinementRoot(spec, opts?.workRoot);
+      const validatedEgress = validateEgressProxySocketMount(spec.egressProxySocket, root);
+      blockedCacheTargets.add(validatedEgress.containerPath);
+    }
     const validatedCacheMounts = (spec.cacheMounts ?? []).map((cm) =>
       validateCacheMount(cm, blockedCacheTargets),
     );
@@ -778,6 +1194,7 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
         image: spec.image?.trim() || image,
         containerName,
         env: sessionOpts?.env,
+        ...(opts?.workRoot ? { workRoot: opts.workRoot } : {}),
       });
       const cr = await exec([engine, ...createArgs], {
         timeoutMs: 30_000,
@@ -828,6 +1245,71 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
         close,
       };
     };
+    const startDetached = async (
+      argv: readonly string[],
+      detachedOpts?: ContainerDetachedOptions,
+    ): Promise<ContainerDetachedHandle> => {
+      const containerName = `thermite-nb-${tag(spec.runId)}-${randomBytes(4).toString("hex")}`;
+      const runArgs = buildNotebookContainerRunArgs(spec, argv, {
+        engine,
+        image: spec.image?.trim() || image,
+        containerName,
+        env: detachedOpts?.env,
+        ...(opts?.workRoot ? { workRoot: opts.workRoot } : {}),
+        ...(detachedOpts?.labels ? { labels: detachedOpts.labels } : {}),
+      });
+      const r = await exec([engine, ...runArgs], {
+        timeoutMs: 30_000,
+        signal: detachedOpts?.signal,
+      });
+      if (r.exitCode !== 0 || r.timedOut || r.cancelled) {
+        await forceRemoveContainer(containerName);
+        const detail = r.cancelled
+          ? "cancelled"
+          : r.timedOut
+            ? "timed out"
+            : (r.stderr || r.stdout).trim().split(/\r?\n/).pop()?.slice(0, 240) ||
+              `exit ${String(r.exitCode)}`;
+        throw new Error(`Failed to start notebook container ${containerName}: ${detail}`);
+      }
+      activeStepContainers.add(containerName);
+      let stopped = false;
+      const stop = async () => {
+        if (stopped) return;
+        stopped = true;
+        await forceRemoveContainer(containerName);
+      };
+      return {
+        containerName,
+        exec: async (execArgv, o) => {
+          const execArgs = buildContainerExecArgs(containerName, execArgv, o?.env);
+          return exec([engine, ...execArgs], {
+            ...o,
+            timeoutMs: o?.timeoutMs ?? spec.limits.timeoutMs,
+          });
+        },
+        interrupt: async (pid) => {
+          if (pid && Number.isInteger(pid) && pid > 0) {
+            await exec([engine, "exec", containerName, "kill", "-INT", String(pid)], {
+              timeoutMs: 5_000,
+            }).catch(ignErr);
+          } else {
+            await exec([engine, "kill", "--signal=SIGINT", containerName], {
+              timeoutMs: 5_000,
+            }).catch(ignErr);
+          }
+        },
+        isRunning: async () => {
+          if (stopped) return false;
+          const insp = await exec(
+            [engine, "inspect", "--format", "{{.State.Running}}", containerName],
+            { timeoutMs: 5_000 },
+          ).catch(() => null);
+          return Boolean(insp && insp.exitCode === 0 && insp.stdout.trim() === "true");
+        },
+        stop,
+      };
+    };
     return makeZone(
       spec,
       async (argv, o) => {
@@ -837,6 +1319,7 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
           image: spec.image?.trim() || image,
           containerName,
           env: o?.env,
+          ...(opts?.workRoot ? { workRoot: opts.workRoot } : {}),
         });
         const timeoutMs = o?.timeoutMs ?? spec.limits.timeoutMs;
         const r = await exec([engine, ...args], { ...o, timeoutMs });
@@ -846,6 +1329,7 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
       },
       {
         openStepContainer,
+        startDetached,
         onDestroy: async () => {
           for (const containerName of [...activeStepContainers]) {
             await forceRemoveContainer(containerName);
@@ -1044,18 +1528,146 @@ function prepareHostDeviceSocketFallback(spec: P.ZoneSpec): readonly HostCacheFa
   return mappings;
 }
 
+function validateHostNotebookMounts(spec: P.ZoneSpec, workRoot?: string): void {
+  if (spec.workspaceVolume) {
+    validateWorkspaceVolumeMount(spec.workspaceVolume);
+  }
+  if (spec.bridgeSocketMount) {
+    const root = resolveNotebookConfinementRoot(spec, workRoot);
+    validateBridgeSocketMount(spec.bridgeSocketMount, root);
+  }
+  if (spec.egressProxySocket) {
+    const root = resolveNotebookConfinementRoot(spec, workRoot);
+    validateEgressProxySocketMount(spec.egressProxySocket, root);
+  }
+}
+
+function signalProcessGroup(pid: number, sig: NodeJS.Signals | 0): boolean {
+  const posix = process.platform !== "win32";
+  for (const target of posix ? [-pid, pid] : [pid]) {
+    try {
+      process.kill(target, sig);
+      return true;
+    } catch (err) {
+      const code = err instanceof Error && "code" in err ? err.code : undefined;
+      if (code === "ESRCH" || (code === "EPERM" && target > 0)) return false;
+      if (code !== "EPERM") throw err;
+    }
+  }
+  return false;
+}
+
+function createHostDetachedLauncher(
+  s: P.ZoneSpec,
+  hostMappings: readonly HostCacheFallbackMapping[],
+  allowedHostEnv?: readonly string[],
+) {
+  const activeHandles = new Set<() => Promise<void>>();
+  const startDetached = async (
+    argv: readonly string[],
+    detachedOpts?: ContainerDetachedOptions,
+  ): Promise<ContainerDetachedHandle> => {
+    const [cmd, ...args] = argv;
+    if (!cmd) throw new Error("startDetached requires a command");
+    await fs.mkdir(s.workspaceDir, { recursive: true });
+    await fs.mkdir(s.scratchDir, { recursive: true });
+    const rewrittenExtra = rewriteEnvForHostCacheMounts(detachedOpts?.env, hostMappings);
+    const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, allowedHostEnv);
+    const posix = process.platform !== "win32";
+    const child = spawn(cmd, args, {
+      cwd: s.workspaceDir,
+      env,
+      detached: posix,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    // Drain child stdout/stderr so pipes never backpressure and stall the bridge process.
+    child.stdout?.resume();
+    child.stderr?.resume();
+    let exited = false;
+    const exitDone = new Promise<void>((resolve) => {
+      child.once("error", () => {
+        exited = true;
+        resolve();
+      });
+      child.once("close", (exitCode, signal) => {
+        exited = true;
+        detachedOpts?.onExit?.({ exitCode, signal });
+        resolve();
+      });
+    });
+    const stop = async (graceMs = 3_000) => {
+      activeHandles.delete(stop);
+      if (exited || !child.pid) return;
+      signalProcessGroup(child.pid, "SIGTERM");
+      const deadline = Date.now() + Math.max(50, graceMs);
+      while (!exited && Date.now() < deadline && signalProcessGroup(child.pid, 0)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!exited && child.pid && signalProcessGroup(child.pid, 0)) {
+        signalProcessGroup(child.pid, "SIGKILL");
+      }
+      await Promise.race([exitDone, new Promise((r) => setTimeout(r, 500))]);
+    };
+    activeHandles.add(stop);
+    return {
+      pid: child.pid,
+      interrupt: async (pid) => {
+        if (
+          pid &&
+          Number.isInteger(pid) &&
+          pid > 1 &&
+          pid !== process.pid &&
+          pid !== process.ppid
+        ) {
+          try {
+            process.kill(pid, "SIGINT");
+            return;
+          } catch {
+            // Fall through to process-group interrupt.
+          }
+        }
+        if (child.pid && !exited) {
+          signalProcessGroup(child.pid, "SIGINT");
+        }
+      },
+      isRunning: async () => !exited && Boolean(child.pid && signalProcessGroup(child.pid, 0)),
+      stop,
+    };
+  };
+  const destroyAll = async () => {
+    for (const stop of [...activeHandles]) {
+      await stop().catch(() => {});
+    }
+  };
+  return { startDetached, destroyAll };
+}
+
 export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
   const id = opts?.id ?? "wall-host";
   const createZone = async (s: P.ZoneSpec) => {
+    validateHostNotebookMounts(s, opts?.workRoot);
     const socketMappings = prepareHostDeviceSocketFallback(s);
     const cacheMappings = await prepareHostCacheFallback(s);
     const hostMappings = [...socketMappings, ...cacheMappings];
-    return makeZone(s, (a, o) => {
-      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
-      const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
-      const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
-      return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
-    });
+    const detached = createHostDetachedLauncher(s, hostMappings, opts?.allowedHostEnv);
+    return makeZone(
+      s,
+      (a, o) => {
+        const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
+        const env = scrubHostEnv(
+          s.scratchDir,
+          rewrittenExtra,
+          s.envAllowlist,
+          opts?.allowedHostEnv,
+        );
+        const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
+        return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
+      },
+      {
+        startDetached: detached.startDetached,
+        onDestroy: detached.destroyAll,
+      },
+    );
   };
   return {
     id,
@@ -1073,15 +1685,29 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
   const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
   const createZone = async (s: P.ZoneSpec) => {
+    validateHostNotebookMounts(s, opts?.workRoot);
     const socketMappings = prepareHostDeviceSocketFallback(s);
     const cacheMappings = await prepareHostCacheFallback(s);
     const hostMappings = [...socketMappings, ...cacheMappings];
-    return makeZone(s, (a, o) => {
-      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
-      const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
-      const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
-      return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
-    });
+    const detached = createHostDetachedLauncher(s, hostMappings, opts?.allowedHostEnv);
+    return makeZone(
+      s,
+      (a, o) => {
+        const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
+        const env = scrubHostEnv(
+          s.scratchDir,
+          rewrittenExtra,
+          s.envAllowlist,
+          opts?.allowedHostEnv,
+        );
+        const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
+        return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
+      },
+      {
+        startDetached: detached.startDetached,
+        onDestroy: detached.destroyAll,
+      },
+    );
   };
   return {
     id,
