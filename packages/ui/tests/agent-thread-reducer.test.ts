@@ -588,7 +588,7 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.ok(
       selectTurnsForLane(s, "lane-2").some((t) => t.attemptId === "a2" && t.badge === "Fallback"),
     );
-    assert.ok(selectTurnsForLane(s, "advisor").some((t) => t.badge === "3 directives"));
+    assert.ok(selectTurnsForLane(s, "teacher").some((t) => t.badge === "3 directives"));
   });
 
   it("hydrates completed/post-restart runs from persisted DomainEvents and deduplicates repeats", () => {
@@ -693,7 +693,7 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.deepEqual([s.turns.length, s.events.length], [tCount, eCount]);
     assert.deepEqual(
       selectLanes(s).map((l) => l.id),
-      ["lane-1", "advisor"],
+      ["lane-1", "teacher"],
     );
     // Historical planner.epoch_completed replays gracefully in Events without spawning a dead planner lane
     assert.ok(
@@ -715,7 +715,7 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.ok(s.events.some((e) => e.kind === "need.opened" && e.category === "needs"));
     assert.ok(s.events.some((e) => e.kind === "need.resolved" && e.category === "needs"));
     assert.ok(s.events.some((e) => e.kind === "run.status_changed" && e.category === "control"));
-    assert.ok(selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Unroll by 4")));
+    assert.ok(selectTurnsForLane(s, "teacher").some((t) => t.text.includes("Unroll by 4")));
   });
 
   it("hydrates from inline SSE snapshot without duplicating persisted DomainEvents or overlapping live frames", () => {
@@ -1520,7 +1520,7 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.equal(selectTurnsForLane(s, "bootstrap").length, 1);
     assert.equal(selectTurnsForLane(s, "bootstrap")[0]?.text, "Inspecting repo...");
     assert.equal(
-      selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Inspecting repo")),
+      selectTurnsForLane(s, "teacher").some((t) => t.text.includes("Inspecting repo")),
       false,
     );
     assert.equal(selectTurnsForLane(s, "agent").length, 0);
@@ -1544,12 +1544,12 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       ],
       2050,
     );
-    const advTurns = selectTurnsForLane(s, "advisor");
+    const teacherTurns = selectTurnsForLane(s, "teacher");
     assert.ok(
-      advTurns.some((t) => t.text.includes("Bank conflict on tile K=32")),
+      teacherTurns.some((t) => t.text.includes("Bank conflict on tile K=32")),
       "persisted full advisor finding must not be suppressed by live summary",
     );
-    assert.ok(advTurns.some((t) => t.text.includes("Pad shared memory stride by +8")));
+    assert.ok(teacherTurns.some((t) => t.text.includes("Pad shared memory stride by +8")));
   });
 
   it("tracks active runner job evaluation accurately via selectActiveRunnerJob", () => {
@@ -1912,5 +1912,205 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.equal(legacyLaneIds.includes("planner"), false);
     assert.equal(legacyLaneIds.includes("strategist"), false);
     assert.equal(legacyLaneIds.includes("advisor"), true);
+  });
+
+  it("keeps teacher, reviewer, auditor, combiner, and bootstrap on their real role lanes while retaining legacy advisor fallback", () => {
+    let s = createInitialThreadState();
+    s = reduceLiveBatch(
+      s,
+      [
+        msg(
+          {
+            type: "text_delta",
+            delta: "Mentoring workers...",
+            sessionId: "s-t",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          100,
+          "harness",
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "s-t",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          105,
+          "harness",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Grading research answer...",
+            sessionId: "s-r",
+            role: "reviewer",
+            laneId: "reviewer",
+          },
+          110,
+          "harness",
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "s-r",
+            role: "reviewer",
+            laneId: "reviewer",
+          },
+          115,
+          "harness",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Auditing promotion diff...",
+            sessionId: "s-a",
+            role: "auditor",
+            laneId: "auditor",
+          },
+          120,
+          "harness",
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "s-a",
+            role: "auditor",
+            laneId: "auditor",
+          },
+          125,
+          "harness",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Merging directives...",
+            sessionId: "s-c",
+            role: "combiner",
+            laneId: "combiner",
+          },
+          130,
+          "harness",
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "s-c",
+            role: "combiner",
+            laneId: "combiner",
+          },
+          135,
+          "harness",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Inspecting repository...",
+            sessionId: "boot-r1-1",
+            role: "bootstrap",
+            laneId: "bootstrap",
+          },
+          140,
+          "harness",
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "boot-r1-1",
+            role: "bootstrap",
+            laneId: "bootstrap",
+          },
+          145,
+          "harness",
+        ),
+        msg({ type: "advisor.started", role: "auditor", targetId: "att-7" }, 150, "control"),
+      ],
+      160,
+    );
+
+    s = seedPersistedEvents(s, [
+      {
+        seq: 10,
+        at: 200,
+        type: "advisor.completed",
+        payload: {
+          role: "teacher",
+          directives: [{ kind: "focus", instruction: "Wire native ITL timing" }],
+        },
+      },
+      {
+        seq: 11,
+        at: 210,
+        type: "advisor.completed",
+        payload: {
+          role: "auditor",
+          targetId: "att-7",
+          finding: { kind: "clean", summary: "Diff is clean" },
+        },
+      },
+      {
+        seq: 12,
+        at: 220,
+        type: "teacher.triggered",
+        payload: { reason: "periodic" },
+      },
+      {
+        seq: 13,
+        at: 230,
+        type: "research.grade_updated",
+        payload: { questionId: "q1", grade: "solid", rationale: "Verified" },
+      },
+      // Legacy persisted advisor event must still render cleanly under "advisor"
+      {
+        seq: 14,
+        at: 240,
+        type: "advisor.completed",
+        payload: {
+          role: "advisor",
+          finding: { kind: "note", summary: "Historical advisor finding" },
+        },
+      },
+    ]);
+
+    const lanes = selectLanes(s);
+    assert.deepEqual(
+      lanes.map((l) => `${l.id}:${l.label}`),
+      [
+        "teacher:Teacher",
+        "reviewer:Reviewer",
+        "auditor:Auditor",
+        "combiner:Combiner",
+        "advisor:Advisor",
+        "bootstrap:Bootstrap",
+      ],
+    );
+    assert.ok(
+      selectTurnsForLane(s, "teacher").some((t) => t.text.includes("Wire native ITL timing")),
+    );
+    assert.ok(selectTurnsForLane(s, "auditor").some((t) => t.text.includes("Diff is clean")));
+    assert.ok(
+      selectTurnsForLane(s, "reviewer").some((t) => t.text.includes("Grading research answer")),
+    );
+    assert.ok(selectTurnsForLane(s, "combiner").some((t) => t.text.includes("Merging directives")));
+    assert.ok(
+      selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Historical advisor finding")),
+    );
+
+    const teacherEvents = selectEventRows(s, { laneFilter: "teacher" }).rows;
+    assert.ok(teacherEvents.some((e) => e.kind === "teacher.triggered"));
+    const reviewerEvents = selectEventRows(s, { laneFilter: "reviewer" }).rows;
+    assert.ok(reviewerEvents.some((e) => e.kind === "research.grade_updated"));
+    const auditorEvents = selectEventRows(s, { laneFilter: "auditor" }).rows;
+    assert.ok(
+      auditorEvents.some(
+        (e) => e.kind === "advisor.started" && e.summary.startsWith("Auditor started"),
+      ),
+    );
   });
 });

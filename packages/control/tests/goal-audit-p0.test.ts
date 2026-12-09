@@ -1383,7 +1383,13 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
       },
       supportsAuth: () => true,
       async openSession(spec) {
-        if (spec.role === "advisor") {
+        if (
+          spec.role === "auditor" ||
+          spec.role === "teacher" ||
+          spec.role === "reviewer" ||
+          spec.role === "combiner" ||
+          spec.role === "advisor"
+        ) {
           throw new Error("Synthetic auditor transport crash");
         }
         return {

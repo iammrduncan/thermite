@@ -3536,7 +3536,13 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
               } as HarnessEvent;
               return;
             }
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               const reviewTool = spec.tools.find((t) => t.name === "submit_advisor_output");
               if (reviewTool) {
                 const isHyp2 = spec.attemptId === "hyp-2";

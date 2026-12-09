@@ -599,7 +599,13 @@ test("REQ-097: non-destructive live reconcileTopology across code & research mod
       return {
         sessionId: spec.sessionId,
         async *runTurn(_prompt, turnOpts) {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             const tool = spec.tools.find((t) => t.name === "submit_advisor_output");
             if (tool) {
               await tool.execute(
@@ -1072,7 +1078,13 @@ test("REQ-099 (Research): propose_research_question Need, Judge-only AnswerGrade
       return {
         sessionId: spec.sessionId,
         async *runTurn() {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
             if (sub) {
               await sub.execute(
@@ -1459,7 +1471,13 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
       return {
         sessionId: spec.sessionId,
         async *runTurn() {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
             if (sub) {
               await sub.execute(
@@ -2265,7 +2283,13 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
       return {
         sessionId: spec.sessionId,
         async *runTurn(_prompt, turnOpts) {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
             if (sub) {
               const defect = holdLane2Once;

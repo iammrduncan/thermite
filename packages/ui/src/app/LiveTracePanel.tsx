@@ -23,8 +23,11 @@ import {
   DEFAULT_VISIBLE_EVENT_LIMIT,
   type EventCategory,
   type EventRow,
+  formatAgentRoleLabel,
   type LaneDescriptor,
   type LaneStatus,
+  laneOrderTuple,
+  SPECIALIST_AGENT_ROLES,
   type SseStatus,
   selectActiveRunnerJob,
   selectEventCategoryCounts,
@@ -101,21 +104,10 @@ function writeStoredViewMode(mode: ThreadViewMode): void {
   }
 }
 
-function laneOrderTuple(id: string): [number, number, string] {
-  const m = /^lane-(\d+)$/.exec(id);
-  if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
-  if (id === "advisor") return [3, 0, id];
-  if (id === "bootstrap") return [4, 0, id];
-  if (id === "control") return [5, 0, id];
-  return [2, 0, id];
-}
-
-function formatLaneLabel(id: string): string {
-  if (id === "advisor") return "Advisor";
-  if (id === "bootstrap") return "Bootstrap";
-  if (id === "control") return "Control";
-  if (id === "agent") return "Agent";
-  return id;
+function isNonSteerableAgentLane(id: string): boolean {
+  return (
+    SPECIALIST_AGENT_ROLES.has(id) || id === "advisor" || id === "bootstrap" || id === "control"
+  );
 }
 
 function formatEventBadge(row: EventRow, compact: boolean): string | undefined {
@@ -352,8 +344,8 @@ export function LiveTracePanel({
       if (!id || id === "all" || id === "*" || byId.has(id)) continue;
       byId.set(id, {
         id,
-        label: formatLaneLabel(id),
-        role: id === "advisor" ? "advisor" : "worker",
+        label: formatAgentRoleLabel(id),
+        role: isNonSteerableAgentLane(id) ? id : "worker",
         streaming: false,
         status: "idle",
         lastActivityMs: 0,
@@ -413,7 +405,8 @@ export function LiveTracePanel({
         steering &&
         viewMode === "agent" &&
         !manualLaneOverrideRef.current &&
-        !steering.laneId
+        !steering.laneId &&
+        !isNonSteerableAgentLane(activeAgentLane.id)
       ) {
         steering.onLaneChange(activeAgentLane.id);
       }
@@ -424,7 +417,7 @@ export function LiveTracePanel({
     (laneId: string) => {
       setSelectedAgentLane(laneId);
       manualLaneOverrideRef.current = false;
-      if (!readOnly && steering) {
+      if (!readOnly && steering && !isNonSteerableAgentLane(laneId)) {
         steering.onLaneChange(laneId);
       }
     },
@@ -473,7 +466,10 @@ export function LiveTracePanel({
   );
 
   const composerLaneOptions = useMemo<readonly M.SteeringLaneOption[]>(
-    () => agentLanes.map((l) => ({ id: l.id, label: l.label })),
+    () =>
+      agentLanes
+        .filter((l) => !isNonSteerableAgentLane(l.id))
+        .map((l) => ({ id: l.id, label: l.label })),
     [agentLanes],
   );
 

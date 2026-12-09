@@ -3,6 +3,7 @@ import * as P from "@iammrduncan/magnesium/primitives";
 import type { UsageTotals } from "@thermite/core/machine";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
+import { formatAgentRoleLabel } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 
 export function notifyRunsChanged(): void {
@@ -403,22 +404,24 @@ export function formatEventSummary(
     }
     case "advisor.completed": {
       const role = strField(p, "role") || "advisor";
+      const roleLabel = formatAgentRoleLabel(role);
       const finding = objField(p, "finding");
       const fSummary = compactSummaryText(finding ? strField(finding, "summary") : "");
-      if (fSummary) return `${prefix}${role}: ${fSummary}`;
+      if (fSummary) return `${prefix}${roleLabel}: ${fSummary}`;
       const dirs = Array.isArray(p.directives) ? p.directives : [];
       if (dirs.length > 0 && dirs[0] && typeof dirs[0] === "object") {
         const first = dirs[0] as Record<string, unknown>;
         const instr = compactSummaryText(strField(first, "instruction"));
         const kind = strField(first, "kind");
-        if (instr) return `${prefix}${role} added [${kind || "directive"}]: ${instr}`;
+        if (instr) return `${prefix}${roleLabel} added [${kind || "directive"}]: ${instr}`;
       }
-      return `${prefix}Advisor (${role}) completed`;
+      return `${prefix}${roleLabel} completed`;
     }
     case "advisor.failed": {
       const role = strField(p, "role") || "advisor";
-      const err = compactSummaryText(strField(p, "error"));
-      return `${prefix}Advisor (${role}) failed${err ? `: ${err}` : ""}`;
+      const roleLabel = formatAgentRoleLabel(role);
+      const err = compactSummaryText(strField(p, "reason") || strField(p, "error"));
+      return `${prefix}${roleLabel} failed${err ? `: ${err}` : ""}`;
     }
     case "audit.timed_out":
       return `${prefix}Audit verification timed out`;

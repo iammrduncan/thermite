@@ -679,7 +679,13 @@ describe("Edit Existing Run (Control Wave 2)", () => {
         return {
           sessionId: spec.sessionId,
           async *runTurn(): AsyncIterable<HarnessEvent> {
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               yield {
                 type: "text_delta",
                 delta: JSON.stringify({ finding: { kind: "clean", summary: "ok" } }),
@@ -1233,7 +1239,13 @@ describe("Edit Existing Run (Control Wave 2)", () => {
         return {
           sessionId: spec.sessionId,
           async *runTurn(_prompt, turnOpts): AsyncIterable<HarnessEvent> {
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               yield {
                 type: "text_delta",
                 delta: JSON.stringify({ finding: { kind: "clean", summary: "ok" } }),
@@ -1453,7 +1465,13 @@ describe("Edit Existing Run (Control Wave 2)", () => {
         return {
           sessionId: spec.sessionId,
           async *runTurn(): AsyncIterable<HarnessEvent> {
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               yield {
                 type: "text_delta",
                 delta: JSON.stringify({ finding: { kind: "clean", summary: "ok" } }),
@@ -1720,7 +1738,13 @@ describe("Edit Existing Run (Control Wave 2)", () => {
         return {
           sessionId: spec.sessionId,
           async *runTurn(): AsyncIterable<HarnessEvent> {
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
               if (submit) {
                 await submit.execute(

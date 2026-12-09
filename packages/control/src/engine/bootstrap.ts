@@ -1485,7 +1485,8 @@ export async function runTeacherBootstrap(
       const bootSessionId = `boot-${sanitizeId(runId, "run")}-${attempt}`;
       session = await deps.harness.openSession({
         sessionId: bootSessionId,
-        role: "advisor",
+        role: "bootstrap",
+        laneId: "bootstrap",
         model,
         provider,
         credentials,
@@ -1519,7 +1520,8 @@ export async function runTeacherBootstrap(
         .dispatch({
           type: "usage.recorded",
           runId,
-          role: "advisor",
+          laneId: "bootstrap",
+          role: "bootstrap",
           model: provenance,
           usage,
         })

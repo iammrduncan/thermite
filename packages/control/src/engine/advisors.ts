@@ -889,6 +889,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
   async function recordUsage(
     runId: string,
     attemptId: string | undefined,
+    role: "teacher" | "reviewer" | "auditor" | "combiner",
     model: M.AttemptModelProvenance,
     usage: M.UsageTotals | undefined,
   ) {
@@ -896,8 +897,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     await deps.dispatch({
       type: "usage.recorded",
       runId,
+      laneId: role,
       ...(attemptId ? { attemptId } : {}),
-      role: "advisor",
+      role,
       model,
       usage,
     });
@@ -947,7 +949,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     // Defense-in-depth: Auditor MUST NEVER receive kb_write (prevents leaking hidden evidence to worker-readable KB).
     const kbTools =
       kbRole === "auditor" ? rawKbTools.filter((t) => t.name !== "kb_write") : rawKbTools;
-    const extRole: P.AgentExtensionRole =
+    const agentRole: "teacher" | "reviewer" | "auditor" | "combiner" =
       kbRole === "combiner"
         ? "combiner"
         : kbRole === "auditor"
@@ -955,6 +957,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           : kbRole === "reviewer"
             ? "reviewer"
             : "teacher";
+    const extRole: P.AgentExtensionRole = agentRole;
     const extStage: P.AgentExtensionStage = kbRole === "combiner" ? "synthesis" : "advisor";
     const meta = extractSafeManifestMeta(run.campaignYaml);
     const campaignExtensions =
@@ -999,8 +1002,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     try {
       session = await deps.harness.openSession({
         sessionId: safeSid(run.runId, sessionTag, String(++seq)),
-        role: "advisor",
-        laneId: "advisor",
+        role: agentRole,
+        laneId: agentRole,
         ...(attemptId ? { attemptId } : {}),
         model: config.model,
         provider: config.provider,
@@ -1012,8 +1015,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       deps.steering?.registerSession({
         runId: run.runId,
         sessionId: session.sessionId,
-        laneId: "advisor",
-        role: "advisor",
+        laneId: agentRole,
+        role: agentRole,
         ...(attemptId ? { attemptId } : {}),
         session,
       });
@@ -1034,7 +1037,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       }
     }
     const usage = aggregateModelUsage(events);
-    await recordUsage(run.runId, attemptId, provenance, usage).catch(() => undefined);
+    await recordUsage(run.runId, attemptId, agentRole, provenance, usage).catch(() => undefined);
     if (hasCaught) throw caught;
     if (turnEnd?.stopReason === "error" || turnEnd?.stopReason === "cancelled") {
       throw new ThermiteError(

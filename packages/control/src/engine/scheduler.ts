@@ -181,6 +181,19 @@ type InternalPendingSteer = {
   deliveredLaneIds: Set<string>;
 };
 const MAX_PENDING_STEERS_PER_RUN = 32;
+const NON_WORKER_STEER_ROLES: ReadonlySet<string> = new Set([
+  "advisor",
+  "teacher",
+  "reviewer",
+  "auditor",
+  "combiner",
+  "bootstrap",
+  "planner",
+]);
+
+function isNonWorkerSteerRole(role: string | undefined): boolean {
+  return role !== undefined && NON_WORKER_STEER_ROLES.has(role);
+}
 
 export class RunSteeringRegistry {
   readonly #sessionsByRun = new Map<string, Map<string, ActiveHarnessSessionEntry>>();
@@ -217,7 +230,7 @@ export class RunSteeringRegistry {
       this.#sessionsByRun.set(entry.runId, map);
     }
     map.set(entry.sessionId, entry);
-    if (entry.laneId && entry.role !== "advisor") {
+    if (entry.laneId && !isNonWorkerSteerRole(entry.role)) {
       this.#rememberLane(entry.runId, entry.laneId);
     }
   }
@@ -249,7 +262,9 @@ export class RunSteeringRegistry {
         `Run "${input.runId}" is ${input.runStatus} and cannot receive steering input.`,
       );
     }
-    for (const lid of input.knownLaneIds ?? []) this.#rememberLane(input.runId, lid);
+    for (const lid of input.knownLaneIds ?? []) {
+      if (!isNonWorkerSteerRole(lid)) this.#rememberLane(input.runId, lid);
+    }
     const targetLane = input.laneId?.trim() || undefined;
     const atMs = input.nowMs ?? Date.now();
 
@@ -266,8 +281,10 @@ export class RunSteeringRegistry {
 
     const activeAll = this.listActiveSessions(input.runId);
     if (targetLane !== undefined) {
-      const targets = activeAll.filter((s) => s.role !== "advisor" && s.laneId === targetLane);
-      if (targetLane === "advisor" && targets.length === 0) {
+      const targets = activeAll.filter(
+        (s) => !isNonWorkerSteerRole(s.role) && s.laneId === targetLane,
+      );
+      if (isNonWorkerSteerRole(targetLane) && targets.length === 0) {
         return { delivery: "queued", liveCount: 0, queued: false };
       }
       let deliveredAny = false;
@@ -294,8 +311,8 @@ export class RunSteeringRegistry {
       return { delivery: liveCount > 0 ? "live" : "queued", liveCount, queued: liveCount === 0 };
     }
 
-    // "All lanes" broadcast: steer every active non-advisor lane live and queue 1 turn for idle lanes.
-    const activeLanes = activeAll.filter((s) => s.role !== "advisor");
+    // "All lanes" broadcast: steer every active worker/research lane live and queue 1 turn for idle lanes.
+    const activeLanes = activeAll.filter((s) => !isNonWorkerSteerRole(s.role));
     const deliveredLanes = new Set<string>();
     let liveCount = 0;
     let deliveredAnyCount = 0;

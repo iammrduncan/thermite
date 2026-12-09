@@ -1059,7 +1059,13 @@ models:
               return;
             }
 
-            if (spec.role === "advisor") {
+            if (
+              spec.role === "teacher" ||
+              spec.role === "reviewer" ||
+              spec.role === "auditor" ||
+              spec.role === "combiner" ||
+              spec.role === "advisor"
+            ) {
               advisorSessions.push({
                 sessionId: spec.sessionId,
                 hasKbWrite: spec.tools.some((t) => t.name === "kb_write"),
@@ -2185,6 +2191,234 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
           /build_cache:.*ZIG_GLOBAL_CACHE_DIR/,
           "rendered bootstrap YAML must serialize runtime.build_cache losslessly",
         );
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
+    } finally {
+      await sql.end();
+    }
+  });
+
+  test("advisors and bootstrap propagate real roles (teacher/combiner/auditor/reviewer/bootstrap) into openSession, steering, and usage.recorded", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const opened: Array<{ role: string; laneId?: string; sessionId: string }> = [];
+      const registered: Array<{ role: string; laneId?: string }> = [];
+      const dispatched: Array<Record<string, unknown>> = [];
+
+      const harness = makeScriptedHarness(async function* (spec) {
+        opened.push({ role: spec.role, laneId: spec.laneId, sessionId: spec.sessionId });
+        const ac = new AbortController();
+        const comb = spec.tools.find((t) => t.name === "submit_combined_directives");
+        if (comb) {
+          await comb.execute(
+            {
+              directives: [
+                {
+                  kind: "focus",
+                  instruction: "Combine SIMD + tiling",
+                  coveredIds: ["t1_1", "t2_1"],
+                },
+              ],
+              summary: "Merged teacher advice.",
+            },
+            { signal: ac.signal, callId: "c-comb" },
+          );
+        } else {
+          const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
+          if (sub) {
+            await sub.execute(
+              {
+                finding: { kind: "clean", summary: `Verified by ${spec.role}` },
+                directives: [{ kind: "focus", instruction: `Guidance from ${spec.role}` }],
+              },
+              { signal: ac.signal, callId: "c-adv" },
+            );
+          }
+        }
+        yield usageEvent(spec.model.id, 100, 40);
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+
+      const steeringStub = {
+        registerSession(entry: { role: string; laneId?: string }) {
+          registered.push({ role: entry.role, laneId: entry.laneId });
+        },
+        unregisterSession() {},
+      };
+
+      const runner = createAdvisorRunner({
+        harness,
+        resolveModel: async () => ({
+          config: makeModelConfig("m1", "openai"),
+          provenance: { providerId: "openai", modelId: "m1", harness: "stub" },
+        }),
+        dispatch: async (ev) => {
+          dispatched.push(ev as unknown as Record<string, unknown>);
+          return record.dispatch(ev);
+        },
+        steering: steeringStub as unknown as Parameters<typeof createAdvisorRunner>[0]["steering"],
+        now: () => 5_000,
+      });
+
+      await record.dispatch({
+        type: "run.created",
+        runId: "r-roles",
+        campaignId: "cmp-roles",
+        mode: "hill_climb",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          models: {
+            default: { providerKind: "openai", modelId: "gpt-4o" },
+            advisors: {
+              teachers: [{ modelId: "t1" }, { modelId: "t2" }],
+              combiner: { modelId: "comb1" },
+              auditor: { modelId: "aud1" },
+              reviewer: { modelId: "rev1" },
+            },
+          },
+        },
+      });
+      const st = record.getState();
+
+      await runner.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "r-roles",
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: 60_000,
+        },
+        st,
+      );
+      await runner.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "r-roles",
+          role: "auditor",
+          targetId: "att-1",
+          reason: "promotion",
+          deadlineAt: 60_000,
+        },
+        st,
+      );
+      await runner.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "r-roles",
+          role: "reviewer",
+          targetId: "att-1",
+          reason: "review",
+          deadlineAt: 60_000,
+        },
+        st,
+      );
+
+      const openedRoles = opened.map((o) => o.role);
+      assert.deepEqual(openedRoles, ["teacher", "teacher", "combiner", "auditor", "reviewer"]);
+      for (const o of opened) {
+        assert.equal(o.laneId, o.role, `openSession laneId must match real role ${o.role}`);
+      }
+      assert.deepEqual(
+        registered.map((x) => `${x.role}:${x.laneId}`),
+        [
+          "teacher:teacher",
+          "teacher:teacher",
+          "combiner:combiner",
+          "auditor:auditor",
+          "reviewer:reviewer",
+        ],
+      );
+      const usageRoles = dispatched
+        .filter((e) => e.type === "usage.recorded")
+        .map((e) => `${String(e.role)}:${String(e.laneId)}`);
+      assert.deepEqual(usageRoles, [
+        "teacher:teacher",
+        "teacher:teacher",
+        "combiner:combiner",
+        "auditor:auditor",
+        "reviewer:reviewer",
+      ]);
+
+      // Verify bootstrap uses role='bootstrap' and laneId='bootstrap' for openSession and usage.recorded
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-boot-role-"));
+      try {
+        const sampleRepo = await createMatmulSampleBareRepo(path.join(tmp, "repo"));
+        const worktrees = createWorktreeManager({
+          mirrorsDir: path.join(tmp, "mirrors"),
+          worktreesDir: path.join(tmp, "worktrees"),
+        });
+        const wall = createWallToolsPlugin();
+        const yaml = [
+          "name: boot-role-test",
+          "mode: hill_climb",
+          `repo: ${sampleRepo.bareRepoPath}`,
+          "device: cpu",
+          "editable_paths: [src/matmul.mjs]",
+        ].join("\n");
+        const parsed = parseCampaignYaml(yaml);
+        assert.ok(parsed.manifest);
+        await record.dispatch({
+          type: "run.created",
+          runId: "run-boot-role",
+          campaignId: "cmp-boot-role",
+          mode: "hill_climb",
+          initialStatus: "bootstrapping",
+          campaignYaml: yaml,
+          bootstrap: {
+            status: "running",
+            attempt: 1,
+            stage: "inspecting",
+            startedAt: 1_000,
+            updatedAt: 1_000,
+          },
+          config: manifestToRunConfig(parsed.manifest),
+        });
+        let bootOpened: { role: string; laneId?: string } | null = null;
+        const bootHarness = makeScriptedHarness(async function* (spec) {
+          bootOpened = { role: spec.role, laneId: spec.laneId };
+          const prop = spec.tools.find((t) => t.name === "propose_campaign_config");
+          await prop?.execute(
+            {
+              run: "node bench.mjs",
+              score: { metric: "time_ms", direction: "min" },
+              summary: "Bootstrap proposal",
+              rationale: "Check role attribution",
+            },
+            { signal: new AbortController().signal, callId: "p-role" },
+          );
+          yield usageEvent(spec.model.id, 90, 35);
+          yield { type: "turn_end", stopReason: "end_turn" };
+        });
+        const bootRes = await runTeacherBootstrap(
+          {
+            record,
+            harness: bootHarness,
+            wall,
+            worktrees,
+            scratchRoot: path.join(tmp, "scratch"),
+            getCampaignYaml: async () => ({ yaml, repoUrl: sampleRepo.bareRepoPath }),
+            resolveModel: async () => ({
+              config: makeModelConfig("t1", "openai"),
+              provenance: { providerId: "openai", modelId: "t1", harness: "stub" },
+            }),
+          },
+          "run-boot-role",
+        );
+        assert.equal(bootRes.ok, true, bootRes.ok ? "" : bootRes.error);
+        assert.deepEqual(bootOpened, { role: "bootstrap", laneId: "bootstrap" });
+        const events = await record.listEvents(0);
+        const bootUsage = events.find(
+          (e) => e.event.type === "usage.recorded" && e.event.runId === "run-boot-role",
+        );
+        assert.ok(bootUsage, "expected bootstrap usage.recorded event");
+        const usageEv = bootUsage.event as { role?: string; laneId?: string };
+        assert.equal(usageEv.role, "bootstrap");
+        assert.equal(usageEv.laneId, "bootstrap");
       } finally {
         await fs.rm(tmp, { recursive: true, force: true });
       }

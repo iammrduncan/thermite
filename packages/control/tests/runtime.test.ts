@@ -68,7 +68,13 @@ function createScriptedMatmulHarness(): HarnessPlugin {
       return {
         sessionId: spec.sessionId,
         async *runTurn(): AsyncIterable<HarnessEvent> {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             yield {
               type: "text_delta",
               delta: JSON.stringify({

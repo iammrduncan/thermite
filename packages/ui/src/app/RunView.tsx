@@ -40,7 +40,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
+import { formatAgentRoleLabel, shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
 import { runtimePrepareFailureKey, shouldShowRuntimePrepareScreen } from "./bootstrap-helpers.ts";
@@ -4508,7 +4508,8 @@ export function RunView({
     for (const ev of persistedEvents) {
       if (ev.type !== "advisor.completed") continue;
       const dirs = Array.isArray(ev.payload.directives) ? ev.payload.directives : [];
-      const role = typeof ev.payload.role === "string" ? ev.payload.role : "advisor";
+      const rawRole = typeof ev.payload.role === "string" ? ev.payload.role : "advisor";
+      const role = formatAgentRoleLabel(rawRole);
       const age = Api.formatRelativeAge(new Date(ev.at).toISOString()) || `#${ev.seq}`;
       for (let i = 0; i < dirs.length; i += 1) {
         const d = dirs[i];

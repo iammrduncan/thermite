@@ -227,8 +227,49 @@ export type EventRowsWindow = R<{
   totalCount: number;
 }>;
 
-const ADVISOR_ROLES = new Set(["advisor", "teacher", "auditor", "reviewer", "combiner"]);
-const LEGACY_ADVISOR_ROLES = new Set(["strategist"]);
+export const SPECIALIST_AGENT_ROLES: ReadonlySet<string> = new Set([
+  "teacher",
+  "reviewer",
+  "auditor",
+  "combiner",
+]);
+const LEGACY_ADVISOR_ROLES = new Set(["advisor", "strategist"]);
+const ALL_ADVISOR_ROLES = new Set([...SPECIALIST_AGENT_ROLES, ...LEGACY_ADVISOR_ROLES]);
+
+export function normalizeSpecialistRole(role: string | undefined): string {
+  const clean = role?.trim().toLowerCase();
+  if (!clean) return "advisor";
+  if (SPECIALIST_AGENT_ROLES.has(clean) || clean === "bootstrap") return clean;
+  if (LEGACY_ADVISOR_ROLES.has(clean)) return "advisor";
+  return clean;
+}
+
+export function formatAgentRoleLabel(role: string): string {
+  const clean = role.trim().toLowerCase();
+  switch (clean) {
+    case "teacher":
+      return "Teacher";
+    case "reviewer":
+      return "Reviewer";
+    case "auditor":
+      return "Auditor";
+    case "combiner":
+      return "Combiner";
+    case "bootstrap":
+      return "Bootstrap";
+    case "synthesis":
+      return "Synthesis";
+    case "control":
+      return "Control";
+    case "agent":
+      return "Agent";
+    case "advisor":
+    case "strategist":
+      return "Advisor";
+    default:
+      return role;
+  }
+}
 const HARNESS_TYPES = new Set([
   "text_delta",
   "reasoning_delta",
@@ -448,17 +489,24 @@ function isBootstrapOrigin(
 
 function canonicalLane(laneId?: string, role?: string, channel?: string): string {
   const lid = laneId?.trim();
+  const r = role?.trim();
   if (lid && lid !== "all" && lid !== "*") {
     if (lid === "planner") return "control";
-    return ADVISOR_ROLES.has(lid) || LEGACY_ADVISOR_ROLES.has(lid) ? "advisor" : lid;
+    if (SPECIALIST_AGENT_ROLES.has(lid) || lid === "bootstrap") return lid;
+    if (LEGACY_ADVISOR_ROLES.has(lid)) {
+      if (r && (SPECIALIST_AGENT_ROLES.has(r) || r === "bootstrap")) return r;
+      return "advisor";
+    }
+    return lid;
   }
-  const r = role?.trim();
   if (r === "planner") return "control";
-  if (r && (ADVISOR_ROLES.has(r) || LEGACY_ADVISOR_ROLES.has(r))) return "advisor";
+  if (r && (SPECIALIST_AGENT_ROLES.has(r) || r === "bootstrap")) return r;
+  if (r && LEGACY_ADVISOR_ROLES.has(r)) return "advisor";
   if (r && r !== "worker" && r !== "agent") return r;
   const seg = channel?.split(".").at(-1)?.trim();
   if (seg) {
-    if (ADVISOR_ROLES.has(seg) || LEGACY_ADVISOR_ROLES.has(seg)) return "advisor";
+    if (SPECIALIST_AGENT_ROLES.has(seg) || seg === "bootstrap") return seg;
+    if (LEGACY_ADVISOR_ROLES.has(seg)) return "advisor";
     if (seg === "planner") return "control";
     if (!GENERIC_CHANS.has(seg)) return seg;
   }
@@ -858,7 +906,7 @@ function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
   const laneKey = canonicalLane(rawLaneId, rawRole, channel);
   const role =
     rawRole ??
-    (laneKey === "advisor" ? "advisor" : laneKey.startsWith("lane-") ? "worker" : "agent");
+    (ALL_ADVISOR_ROLES.has(laneKey) ? laneKey : laneKey.startsWith("lane-") ? "worker" : "agent");
   const laneId = rawLaneId ?? (laneKey.startsWith("lane-") ? laneKey : undefined);
   recordAttemptLane(d, attemptId, laneId);
   return {
@@ -867,7 +915,7 @@ function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
     laneId,
     attemptId,
     laneKey,
-    actor: rawRole && ADVISOR_ROLES.has(rawRole) && rawRole !== "advisor" ? rawRole : laneKey,
+    actor: rawRole && SPECIALIST_AGENT_ROLES.has(rawRole) ? rawRole : laneKey,
   };
 }
 
@@ -1496,10 +1544,11 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
   }
 
   if (obj && evType === "advisor.started") {
-    const roleName = str(obj.role) ?? "advisor";
+    const roleName = normalizeSpecialistRole(str(obj.role));
+    const roleLabel = formatAgentRoleLabel(roleName);
     const targetId = str(obj.targetId);
     const text = [
-      `Advisor (${roleName}) started`,
+      `${roleLabel} started`,
       (num(obj.teacherCount) ?? 0) > 1 ? `${num(obj.teacherCount)} teachers` : "",
       str(obj.reason) ?? "",
     ]
@@ -1509,7 +1558,7 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
       id: nextId(d, "ev"),
       atMs,
       subject: msg.subject,
-      laneKey: "advisor",
+      laneKey: roleName,
       actor: roleName,
       kind: evType,
       category: "agent",
@@ -2067,7 +2116,8 @@ function applyDomainEvent(
       category: "agent",
     });
   } else if (type === "advisor.completed") {
-    const roleName = str(p.role) ?? "advisor";
+    const roleName = normalizeSpecialistRole(str(p.role));
+    const roleLabel = formatAgentRoleLabel(roleName);
     const targetId = str(p.targetId);
     if (isObj(p.finding) || Array.isArray(p.directives)) {
       const fSum = isObj(p.finding) ? str(p.finding.summary) : undefined;
@@ -2081,15 +2131,15 @@ function applyDomainEvent(
           )
           .filter(Boolean),
       ];
-      const text = lines.length > 0 ? lines.join("\n") : `Advisor (${roleName}) completed review.`;
+      const text = lines.length > 0 ? lines.join("\n") : `${roleLabel} completed review.`;
       const badge =
-        dirs.length > 0 ? `${dirs.length} directive${dirs.length === 1 ? "" : "s"}` : "Advisor";
+        dirs.length > 0 ? `${dirs.length} directive${dirs.length === 1 ? "" : "s"}` : roleLabel;
       pushTurn(d, {
         id,
         kind: "agent",
         actor: roleName,
-        laneKey: "advisor",
-        role: "advisor",
+        laneKey: roleName,
+        role: roleName,
         ...(targetId ? { attemptId: targetId } : {}),
         source: "domain",
         startedAtMs: atMs,
@@ -2106,7 +2156,7 @@ function applyDomainEvent(
         id: eventId,
         atMs,
         subject,
-        laneKey: "advisor",
+        laneKey: roleName,
         actor: roleName,
         kind: type,
         category: "agent",
@@ -2118,7 +2168,7 @@ function applyDomainEvent(
     } else {
       const dc = num(p.directiveCount);
       const text = [
-        `Advisor (${roleName}) completed`,
+        `${roleLabel} completed`,
         dc !== undefined ? `${dc} directive${dc === 1 ? "" : "s"}` : "",
         str(p.findingKind) ? `finding: ${str(p.findingKind)}` : "",
       ]
@@ -2131,18 +2181,37 @@ function applyDomainEvent(
         evType: type,
         noticeKind: "advisor",
         actor: roleName,
-        role: "advisor",
-        laneKey: "advisor",
+        role: roleName,
+        laneKey: roleName,
         attemptId: targetId,
         source: "domain",
         atMs,
         text,
-        badge: dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : "Advisor",
+        badge: dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : roleLabel,
         tone: "good",
         body,
         category: "agent",
       });
     }
+  } else if (type === "advisor.failed") {
+    const roleName = normalizeSpecialistRole(str(p.role));
+    const roleLabel = formatAgentRoleLabel(roleName);
+    const targetId = str(p.targetId);
+    const errText = str(p.reason) ?? str(p.error);
+    const text = `${roleLabel} failed${errText ? `: ${errText}` : ""}`;
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: roleName,
+      actor: roleName,
+      kind: type,
+      category: "agent",
+      summary: singleLine(text),
+      body,
+      tone: "wrong",
+      ...(targetId ? { attemptId: targetId } : {}),
+    });
   } else if (type === "idea.enqueued") {
     const ideaId = str(p.ideaId);
     const title = str(p.title) ?? "Untitled idea";
@@ -2321,7 +2390,7 @@ function applyDomainEvent(
       id: eventId,
       atMs,
       subject,
-      laneKey: "advisor",
+      laneKey: "teacher",
       actor: "teacher",
       kind: type,
       category: "agent",
@@ -2425,7 +2494,7 @@ function applyDomainEvent(
       id: eventId,
       atMs,
       subject,
-      laneKey: "advisor",
+      laneKey: "reviewer",
       actor: "reviewer",
       kind: type,
       category: "agent",
@@ -2558,7 +2627,13 @@ function applyDomainEvent(
     const role = str(p.role);
     const attemptId = str(p.attemptId);
     const machineId = str(p.machineId);
-    const laneKey = laneId ?? (role && ADVISOR_ROLES.has(role) ? "advisor" : "*");
+    const resolvedRole = role ? normalizeSpecialistRole(role) : undefined;
+    const laneKey =
+      laneId && laneId !== "all" && laneId !== "*"
+        ? canonicalLane(laneId, role)
+        : resolvedRole && (ALL_ADVISOR_ROLES.has(resolvedRole) || resolvedRole === "bootstrap")
+          ? resolvedRole
+          : "*";
     appendEvent(d, {
       id: eventId,
       atMs,
@@ -2621,30 +2696,24 @@ export function handleSseStatusChange(
   return { ...state, connected: true, hasOpenedOnce: true, sseStatus: "open" };
 }
 
-function laneOrder(id: string): [number, number, string] {
+export function laneOrderTuple(id: string): [number, number, string] {
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
   const h = /^hyp-(\d+)$/.exec(id);
   if (h?.[1]) return [1, Number.parseInt(h[1], 10), id];
   if (id === "synthesis") return [2, 50, id];
-  if (id === "advisor") return [3, 0, id];
+  if (id === "teacher") return [3, 0, id];
+  if (id === "reviewer") return [3, 1, id];
+  if (id === "auditor") return [3, 2, id];
+  if (id === "combiner") return [3, 3, id];
+  if (id === "advisor") return [3, 9, id];
   if (id === "bootstrap") return [4, 0, id];
   if (id === "control") return [5, 0, id];
   return [2, 0, id];
 }
 
-const laneLabel = (id: string): string =>
-  id === "synthesis"
-    ? "Synthesis"
-    : id === "advisor"
-      ? "Advisor"
-      : id === "bootstrap"
-        ? "Bootstrap"
-        : id === "control"
-          ? "Control"
-          : id === "agent"
-            ? "Agent"
-            : id;
+const laneOrder = laneOrderTuple;
+const laneLabel = formatAgentRoleLabel;
 
 export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] {
   const map = new Map<
@@ -2675,7 +2744,7 @@ export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] 
       if (cur.role === "agent" && t.role && t.role !== "operator") cur.role = t.role;
     } else {
       const defRole =
-        t.laneKey === "advisor" || t.laneKey === "control"
+        ALL_ADVISOR_ROLES.has(t.laneKey) || t.laneKey === "bootstrap" || t.laneKey === "control"
           ? t.laneKey
           : t.laneKey.startsWith("lane-")
             ? "worker"

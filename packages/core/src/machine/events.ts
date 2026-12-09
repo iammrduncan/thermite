@@ -96,7 +96,7 @@ type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: s
 type UsageRec = {
   attemptId?: string;
   laneId?: string;
-  role?: T.ModelRole;
+  role?: T.ModelRole | T.AdvisorRole | "combiner" | "bootstrap";
   model?: T.AttemptModelProvenance;
   usage: T.UsageTotals;
 };

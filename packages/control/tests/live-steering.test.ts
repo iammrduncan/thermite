@@ -1366,7 +1366,7 @@ test("bootControlRuntime: libfx onLiveEvent returns emitRawLive promise so final
         "  - Does turn_end flush before stream close?",
       ].join("\n"),
     });
-    await client.call("runs.start", { campaignId: cmp.campaignId });
+    const started = await client.call("runs.start", { campaignId: cmp.campaignId });
 
     const end = Date.now() + 10_000;
     while (!completedSeen && Date.now() < end) {
@@ -1378,9 +1378,90 @@ test("bootControlRuntime: libfx onLiveEvent returns emitRawLive promise so final
       true,
       "runtime.ts onLiveEvent must return the emitRawLive promise so harness-libfx awaits turn_end before ending the turn",
     );
+    await rt.server.logIngestWriter?.flush();
+    const traceLogs = await client.call("logs.query", {
+      runId: started.runId,
+      sources: ["agent_trace"],
+      limit: 50,
+    });
+    assert.ok(
+      traceLogs.entries.some((e) => e.message.includes("[reviewer")),
+      `expected reviewer agent_trace entries, got: ${traceLogs.entries.map((e) => e.message).join(" | ")}`,
+    );
+    assert.equal(
+      traceLogs.entries.some((e) => e.message.includes("[advisor")),
+      false,
+      "reviewer agent_trace entries must not be prefixed with legacy [advisor]",
+    );
   } finally {
     await rt.close();
     await sql.end();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("RunSteeringRegistry never steers specialist agent roles (teacher/reviewer/auditor/combiner/bootstrap) on broadcast or direct target", async () => {
+  const registry = new RunSteeringRegistry();
+  const steered: string[] = [];
+  const makeSession = (sessionId: string): HarnessSession => ({
+    sessionId,
+    async *runTurn() {},
+    async steer(text) {
+      steered.push(`${sessionId}:${text}`);
+      return { id: `st-${sessionId}`, mode: "live" as const };
+    },
+    async cancel() {},
+    async close() {},
+  });
+
+  registry.registerSession({
+    runId: "r-roles",
+    sessionId: "s-worker-1",
+    laneId: "lane-1",
+    role: "worker",
+    session: makeSession("s-worker-1"),
+  });
+  for (const specialist of [
+    "teacher",
+    "reviewer",
+    "auditor",
+    "combiner",
+    "bootstrap",
+    "advisor",
+  ] as const) {
+    registry.registerSession({
+      runId: "r-roles",
+      sessionId: `s-${specialist}`,
+      laneId: specialist,
+      role: specialist as HarnessSessionSpec["role"],
+      session: makeSession(`s-${specialist}`),
+    });
+  }
+
+  // Broadcast to "All lanes" must only reach the worker lane, never specialist roles.
+  const broadcast = await registry.steer({
+    runId: "r-roles",
+    data: "Try vectorization",
+    actor: "owner",
+    runStatus: "running",
+  });
+  assert.equal(broadcast.delivery, "live");
+  assert.equal(broadcast.liveCount, 1);
+  assert.equal(broadcast.queued, false);
+  assert.deepEqual(steered, ["s-worker-1:Try vectorization"]);
+
+  // Direct steers addressed to specialist role lanes must never steer them or enqueue worker steers.
+  for (const specialist of ["teacher", "reviewer", "auditor", "combiner", "bootstrap", "advisor"]) {
+    const res = await registry.steer({
+      runId: "r-roles",
+      laneId: specialist,
+      data: `Do not steer ${specialist}`,
+      actor: "owner",
+      runStatus: "running",
+    });
+    assert.equal(res.liveCount, 0, `${specialist} must never receive live steers`);
+    assert.equal(res.queued, false, `${specialist} must not enqueue dead worker steers`);
+  }
+  assert.deepEqual(steered, ["s-worker-1:Try vectorization"]);
+  assert.equal(registry.peekPendingSteers("r-roles").length, 0);
 });

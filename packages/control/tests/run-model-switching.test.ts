@@ -71,7 +71,13 @@ function makeHarness(
       return {
         sessionId: spec.sessionId,
         runTurn(_input, opts) {
-          if (spec.role === "advisor") {
+          if (
+            spec.role === "teacher" ||
+            spec.role === "reviewer" ||
+            spec.role === "auditor" ||
+            spec.role === "combiner" ||
+            spec.role === "advisor"
+          ) {
             return (async function* (): AsyncIterable<HarnessEvent> {
               yield {
                 type: "text_delta",
