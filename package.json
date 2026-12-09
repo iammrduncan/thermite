@@ -26,6 +26,7 @@
     "ui:mockup:export": "node scripts/export-mockup.mjs",
     "ui:mockup:patch": "node scripts/mockup-patch.mjs",
     "build:ui": "npm --workspace=@thermite/ui run build",
+    "build:notebooks-ui": "node scripts/build-notebooks-ui.mjs",
     "dev:portal": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/dev-portal.mjs",
     "control": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/control/src/bin.ts",
     "runner": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts",

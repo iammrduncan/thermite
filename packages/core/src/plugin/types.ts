@@ -6,6 +6,7 @@ import {
   type DeviceInfo,
   type DeviceTelemetry,
   type DomainEvent,
+  type ExternalMachineLease,
   type FractionalCapabilities,
   type GpuIsolationMode,
   type JobOutcome,
@@ -29,6 +30,7 @@ import type { DeviceSocketMount, ReadOnlyMount, WallBoundary, WallPlugin } from 
 export type {
   DeviceInfo,
   DeviceSocketMount,
+  ExternalMachineLease,
   FractionalCapabilities,
   GpuIsolationMode,
   ModeRuntimePolicy,
@@ -52,12 +54,31 @@ export type RouteAuthMeta = R<{
   viaWebPairing?: boolean;
 }>;
 type Rq1 = { method: string; path: string; headers: StrMap; query: StrMap };
-export type RouteReq = Rq1 & { body?: unknown; signal: AbortSignal; auth?: RouteAuthMeta };
+export type RouteReq = Rq1 & {
+  params?: StrMap;
+  body?: unknown;
+  signal: AbortSignal;
+  auth?: RouteAuthMeta;
+  grant?: PolicyGrant;
+};
 export type RouteRes = { status: number; headers?: StrMap; body?: unknown };
 type Bytes = string | Uint8Array;
 type Sock1 = { send(d: Bytes): void; close(code?: number, reason?: string): void };
-type Sock = Sock1 & { onMessage(cb: (d: Bytes) => void): void; onClose(cb: () => void): void };
-type SockReq = { path: string; headers: StrMap; signal: AbortSignal };
+export type Sock = Sock1 & {
+  onMessage(cb: (d: Bytes) => void): void;
+  onClose(cb: () => void): void;
+};
+export type SockReq = {
+  path: string;
+  headers: StrMap;
+  signal: AbortSignal;
+  params?: StrMap;
+  query?: StrMap;
+  auth?: RouteAuthMeta;
+  grant?: PolicyGrant;
+  hasCapability?: (cap: Capability) => boolean;
+  subprotocol?: string;
+};
 type Ms1 = { jobId: string; deviceIds: Strs; workDir: string };
 type MeasSpec = Ms1 & { command: Strs; timeoutMs?: number };
 type MeasRes = { ok: boolean; metrics?: NumMap; exitCode?: number | null };
@@ -329,7 +350,19 @@ export type PluginEndpointAuth =
   | "authenticated"
   | "owner"
   | { readonly capability: Capability };
-export type PluginEndpointOptions = R<{ readonly auth?: PluginEndpointAuth }>;
+export type PluginEndpointOptions = R<{
+  readonly auth?: PluginEndpointAuth;
+  readonly acceptJupyterToken?: boolean;
+  readonly deferScopeToHandler?: boolean;
+}>;
+export type RouteOpts = PluginEndpointOptions;
+export type SocketOpts = R<
+  PluginEndpointOptions & {
+    readonly subprotocols?: Strs;
+    readonly maxPayloadBytes?: number;
+  }
+>;
+export type ResourceLeaseProvider = () => readonly ExternalMachineLease[];
 export type PluginRoute = (req: RouteReq) => RouteRes | P<RouteRes>;
 export type PluginSocketHandler = (ws: Sock, req: SockReq) => void | P<void>;
 type SetupRet = void | Cleanup | P<void> | P<Cleanup | undefined>;
@@ -341,9 +374,9 @@ type A3 = { log(...p: unknown[]): void; provide(api: Row): void };
 type A4 = { need<T = Row>(name: string): T | null; dependents(): readonly Dep[] };
 type A5 = { onEvent<K extends DomainEvent["type"] | "*">(f: K, fn: EvFn<K>): void };
 type A6 = { registerActions(a: readonly PluginActionBinding[]): void; callAction: Call };
-type A7 = { route(m: string, p: string, h: PluginRoute, o?: PluginEndpointOptions): void };
+type A7 = { route(m: string, p: string, h: PluginRoute, o?: RouteOpts): void };
 type A8 = {
-  socket(p: string, h: PluginSocketHandler, o?: PluginEndpointOptions): void;
+  socket(p: string, h: PluginSocketHandler, o?: SocketOpts): void;
   registerJudge(j: JudgePlugin): void;
 };
 type A9 = { registerHarness(h: HarnessPlugin): void; registerDevice(d: DevicePlugin): void };
@@ -355,6 +388,7 @@ type A10 = {
   registerArtifactPrepTokenProvider(providerId: string, provider: ArtifactPrepTokenProvider): void;
   registerBootstrapExtension(ext: BootstrapExtension): void;
   registerAgentExtension(ext: AgentRoleExtension): void;
+  registerResourceLeaseProvider(fn: ResourceLeaseProvider): () => void;
   isOfflineMode(): P<boolean>;
   dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;
 };

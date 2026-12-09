@@ -174,6 +174,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "settings:read",
       "kb:read",
       "dashboards:read",
+      "notebooks:read",
     ]);
     for (const cap of [
       "runs:read",
@@ -181,6 +182,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "settings:read",
       "kb:read",
       "dashboards:read",
+      "notebooks:read",
     ] as const) {
       assert.equal(check(viewer, cap).ok, true, `viewer should allow ${cap}`);
     }
@@ -195,6 +197,8 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "settings:write",
       "kb:write",
       "dashboards:write",
+      "notebooks:write",
+      "notebooks:execute",
       "terminal:input",
       "plugins:manage",
       "tokens:manage",
@@ -218,6 +222,9 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "kb:write",
       "dashboards:read",
       "dashboards:write",
+      "notebooks:read",
+      "notebooks:write",
+      "notebooks:execute",
       "distill:export",
     ] as const) {
       assert.equal(check(operator, cap).ok, true, `operator should allow ${cap}`);
@@ -260,6 +267,9 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "git-sync:sync_now",
       "dashboards:read",
       "dashboards:write",
+      "notebooks:read",
+      "notebooks:write",
+      "notebooks:execute",
     ] as const) {
       const res = check(delegate, cap);
       assert.equal(res.ok, true, `autonomous_delegate should allow ${cap}`);
@@ -526,6 +536,9 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "settings:read",
       "dashboards:read",
       "dashboards:write",
+      "notebooks:read",
+      "notebooks:write",
+      "notebooks:execute",
     ] as const) {
       const res = evaluatePolicy(
         colOnly,

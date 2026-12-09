@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
@@ -163,8 +163,196 @@ export type NatsAdminBus = R<{
   ): Promise<unknown>;
 }>;
 export type DispatchJobOptions = R<{ lane?: "job" | "ctrl" }>;
+export type NotebookCtrlErrorCode =
+  | "RUNNER_BUSY"
+  | "KERNEL_SPEC_MISSING"
+  | "IMAGE_DENIED"
+  | "EGRESS_DENIED"
+  | "NOT_FOUND"
+  | "WALL_FAILED"
+  | "INVALID_REQUEST"
+  | "TIMEOUT"
+  | "INTERNAL";
+export type NotebookRunnerSessionState =
+  | "starting"
+  | "idle"
+  | "busy"
+  | "restarting"
+  | "stopped"
+  | "disconnected";
+export type NotebookAttachRunSpec = R<{
+  runId: string;
+  repoId: string;
+  repoUrl: string;
+  commitRef: string;
+  jobToken: string;
+}>;
+export type NotebookCtrlCommand =
+  | R<{
+      reqId: string;
+      type: "session.start";
+      sessionId: string;
+      notebookId: string;
+      kernelSpec?: string;
+      deviceIds: readonly string[];
+      milliShare: number;
+      exclusive?: boolean;
+      cpuCores?: number;
+      memoryMb?: number;
+      wallId?: string;
+      image?: string;
+      networkMode: "none" | "egress";
+      workspaceMode: "persistent" | "ephemeral";
+      workspaceVolume?: string;
+      idleTimeoutSec: number;
+      attachRun?: NotebookAttachRunSpec;
+      mounts?: readonly CampaignRuntimeMount[];
+      artifactPrepToken?: string;
+      controlUrl?: string;
+      env?: R<Record<string, string>>;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.stop";
+      sessionId: string;
+      reason?: string;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.restart";
+      sessionId: string;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.interrupt";
+      sessionId: string;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.files_list";
+      sessionId: string;
+      path?: string;
+      maxDepth?: number;
+      maxEntries?: number;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.reset_workspace";
+      notebookId: string;
+      workspaceVolume?: string;
+    }>
+  | R<{
+      reqId: string;
+      type: "session.reconcile";
+      sessionIds?: readonly string[];
+    }>;
+export type NotebookWorkspaceFileEntry = R<{
+  path: string;
+  name: string;
+  kind: "file" | "dir";
+  sizeBytes: number;
+  modifiedAt?: string;
+}>;
+export type NotebookReconciledSession = R<{
+  sessionId: string;
+  notebookId: string;
+  state: NotebookRunnerSessionState;
+  bootId: string;
+  lastActivityAt: number;
+  deviceIds: readonly string[];
+  milliShare: number;
+}>;
+export type NotebookKernelSpecInfo = R<{
+  name: string;
+  displayName: string;
+  language?: string;
+}>;
+export type NotebookCtrlReply = R<{
+  reqId: string;
+  ok: boolean;
+  machineId?: string;
+  bootId?: string;
+  sessionId?: string;
+  errorCode?: NotebookCtrlErrorCode;
+  error?: string;
+  wallId?: string;
+  wallProofDigest?: string;
+  image?: string;
+  imageDigest?: string;
+  kernelSpec?: string;
+  kernelSpecs?: readonly NotebookKernelSpecInfo[];
+  state?: NotebookRunnerSessionState;
+  files?: readonly NotebookWorkspaceFileEntry[];
+  truncated?: boolean;
+  sessions?: readonly NotebookReconciledSession[];
+  removed?: boolean;
+}>;
+export type NotebookJupyterChannel = "shell" | "iopub" | "stdin" | "control" | "hb";
+export type NotebookJupyterFrame = R<{
+  v: 1;
+  kind: "jupyter";
+  sessionId: string;
+  channel: NotebookJupyterChannel;
+  header: R<Record<string, unknown>>;
+  parent_header: R<Record<string, unknown>>;
+  metadata: R<Record<string, unknown>>;
+  content: R<Record<string, unknown>>;
+  buffersB64?: readonly string[];
+}>;
+export type NotebookKernelTelemetryFrame = R<{
+  v: 1;
+  kind: "kernel.telemetry";
+  sessionId: string;
+  at: number;
+  state: NotebookRunnerSessionState;
+  rssBytes?: number;
+  vramUsedBytes?: number;
+  vramTotalBytes?: number;
+  idleSec: number;
+  lastActivityAt: number;
+}>;
+export type NotebookSessionStoppedFrame = R<{
+  v: 1;
+  kind: "session.stopped";
+  sessionId: string;
+  at: number;
+  reason: "stopped" | "idle_timeout" | "kernel_exited" | "runner_shutdown" | "error";
+  detail?: string;
+  exitCode?: number | null;
+}>;
+export type NotebookIoEnvelope =
+  | NotebookJupyterFrame
+  | NotebookKernelTelemetryFrame
+  | NotebookSessionStoppedFrame;
+export type NotebookWireChunk = R<{
+  v: 1;
+  kind: "chunk";
+  transferId: string;
+  index: number;
+  total: number;
+  sha256: string;
+  dataB64: string;
+}>;
+export type NotebookCtrlSendOptions = R<{
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}>;
+export type ControlNotebookBus = R<{
+  sendCtrl(
+    machineId: string,
+    cmd: NotebookCtrlCommand,
+    opts?: NotebookCtrlSendOptions,
+  ): Promise<NotebookCtrlReply>;
+  sendIn(machineId: string, sessionId: string, envelope: NotebookIoEnvelope): Promise<void>;
+  subscribeOut(
+    machineId: string,
+    sessionId: string,
+    handler: Handler<NotebookIoEnvelope>,
+  ): Promise<SubscriptionHandle>;
+}>;
 export type ControlBus = {
   readonly natsAdmin?: NatsAdminBus;
+  readonly notebookBus?: ControlNotebookBus;
   provisionStreams(): Promise<void>;
   ensureRunnerConsumer(machineId: string): Promise<void>;
   deleteRunnerConsumer?(machineId: string): Promise<void>;
@@ -189,6 +377,16 @@ export const RUNNER_CONSUMER_MAX_DELIVER = 5;
 export const RUNNER_CONSUMER_MAX_ACK_PENDING = 16;
 export const CONTROL_RESULTS_ACK_WAIT_NS = 30_000_000_000;
 export const CONTROL_RESULTS_MAX_DELIVER = 5;
+export const NOTEBOOK_MAX_CTRL_BYTES = 128 * 1024;
+export const NOTEBOOK_MAX_FRAME_BYTES = 512 * 1024;
+export const NOTEBOOK_CHUNK_SLICE_BYTES = 380 * 1024;
+export const NOTEBOOK_MAX_IN_BYTES = 2 * 1024 * 1024;
+export const NOTEBOOK_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+export const NOTEBOOK_MAX_SESSION_BUFFER_BYTES = 32 * 1024 * 1024;
+export const NOTEBOOK_STALE_TRANSFER_MS = 15_000;
+export const NOTEBOOK_CTRL_DEFAULT_TIMEOUT_MS = 30_000;
+const NOTEBOOK_MAX_CHUNKS_PER_TRANSFER = 512;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function isControlLaneJob(job: Pick<JobDispatchPayload, "kind" | "env">): boolean {
   return (
@@ -318,6 +516,465 @@ export function encodeJobPayload(job: JobDispatchPayload): Uint8Array {
     );
   }
   return data;
+}
+
+export type SplitNotebookWireOptions = R<{
+  maxFrameBytes?: number;
+  chunkSliceBytes?: number;
+  maxMessageBytes?: number;
+  transferId?: string;
+}>;
+
+export function splitNotebookWireFrames(
+  payload: unknown,
+  opts?: SplitNotebookWireOptions,
+): Uint8Array[] {
+  const maxFrameBytes = opts?.maxFrameBytes ?? NOTEBOOK_MAX_FRAME_BYTES;
+  const chunkSliceBytes = Math.max(
+    1,
+    Math.min(opts?.chunkSliceBytes ?? NOTEBOOK_CHUNK_SLICE_BYTES, maxFrameBytes),
+  );
+  const maxMessageBytes = opts?.maxMessageBytes ?? NOTEBOOK_MAX_MESSAGE_BYTES;
+  const raw = Buffer.from(JSON.stringify(payload), "utf8");
+  if (raw.byteLength > maxMessageBytes) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Notebook wire payload (${raw.byteLength} bytes) exceeds ${maxMessageBytes} byte limit.`,
+    );
+  }
+  if (raw.byteLength <= maxFrameBytes) {
+    return [new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)];
+  }
+  const sha256 = createHash("sha256").update(raw).digest("hex");
+  const transferId = opts?.transferId?.trim() || `nbx_${randomBytes(12).toString("hex")}`;
+  const total = Math.ceil(raw.byteLength / chunkSliceBytes);
+  if (total > NOTEBOOK_MAX_CHUNKS_PER_TRANSFER) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Notebook wire payload requires ${total} chunks (limit ${NOTEBOOK_MAX_CHUNKS_PER_TRANSFER}).`,
+    );
+  }
+  const frames: Uint8Array[] = [];
+  for (let index = 0; index < total; index += 1) {
+    const start = index * chunkSliceBytes;
+    const end = Math.min(raw.byteLength, start + chunkSliceBytes);
+    const chunk: NotebookWireChunk = {
+      v: 1,
+      kind: "chunk",
+      transferId,
+      index,
+      total,
+      sha256,
+      dataB64: raw.subarray(start, end).toString("base64"),
+    };
+    frames.push(enc.encode(JSON.stringify(chunk)));
+  }
+  return frames;
+}
+
+export type NotebookReassemblerOptions = R<{
+  maxMessageBytes?: number;
+  maxSessionBytes?: number;
+  staleMs?: number;
+  now?: () => number;
+  onDrop?: (reason: string, transferId?: string) => void;
+}>;
+
+export type NotebookFrameReassembler<T = unknown> = R<{
+  push(raw: Uint8Array): T | null;
+  evictStale(nowMs?: number): number;
+  clear(): void;
+  bufferedBytes(): number;
+  pendingTransfers(): number;
+}>;
+
+export function createNotebookFrameReassembler<T = unknown>(
+  opts?: NotebookReassemblerOptions,
+): NotebookFrameReassembler<T> {
+  const maxMessageBytes = opts?.maxMessageBytes ?? NOTEBOOK_MAX_MESSAGE_BYTES;
+  const maxSessionBytes = opts?.maxSessionBytes ?? NOTEBOOK_MAX_SESSION_BUFFER_BYTES;
+  const staleMs = opts?.staleMs ?? NOTEBOOK_STALE_TRANSFER_MS;
+  const now = opts?.now ?? Date.now;
+  const onDrop = opts?.onDrop;
+
+  type PendingTransfer = {
+    transferId: string;
+    total: number;
+    sha256: string;
+    createdAt: number;
+    receivedCount: number;
+    byteLength: number;
+    chunks: (Buffer | undefined)[];
+  };
+
+  const transfers = new Map<string, PendingTransfer>();
+  let totalBufferedBytes = 0;
+
+  const deleteTransfer = (transferId: string): void => {
+    const existing = transfers.get(transferId);
+    if (!existing) return;
+    totalBufferedBytes = Math.max(0, totalBufferedBytes - existing.byteLength);
+    transfers.delete(transferId);
+  };
+
+  const evictStale = (ts = now()): number => {
+    let evicted = 0;
+    for (const [id, tr] of transfers) {
+      if (ts - tr.createdAt > staleMs) {
+        deleteTransfer(id);
+        onDrop?.("stale_transfer", id);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  };
+
+  return {
+    evictStale,
+    clear() {
+      transfers.clear();
+      totalBufferedBytes = 0;
+    },
+    bufferedBytes: () => totalBufferedBytes,
+    pendingTransfers: () => transfers.size,
+    push(raw: Uint8Array): T | null {
+      const ts = now();
+      evictStale(ts);
+      if (raw.byteLength > maxMessageBytes) {
+        onDrop?.("frame_too_large");
+        return null;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(dec.decode(raw));
+      } catch {
+        onDrop?.("invalid_json");
+        return null;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        onDrop?.("invalid_envelope");
+        return null;
+      }
+      const rec = parsed as Record<string, unknown>;
+      if (rec.kind !== "chunk") {
+        return parsed as T;
+      }
+      if (
+        rec.v !== 1 ||
+        typeof rec.transferId !== "string" ||
+        !rec.transferId.trim() ||
+        typeof rec.index !== "number" ||
+        typeof rec.total !== "number" ||
+        !Number.isSafeInteger(rec.index) ||
+        !Number.isSafeInteger(rec.total) ||
+        rec.total < 1 ||
+        rec.total > NOTEBOOK_MAX_CHUNKS_PER_TRANSFER ||
+        rec.index < 0 ||
+        rec.index >= rec.total ||
+        typeof rec.sha256 !== "string" ||
+        !SHA256_HEX_RE.test(rec.sha256) ||
+        typeof rec.dataB64 !== "string"
+      ) {
+        onDrop?.("invalid_chunk", typeof rec.transferId === "string" ? rec.transferId : undefined);
+        return null;
+      }
+      const transferId = rec.transferId;
+      const sha256 = rec.sha256.toLowerCase();
+      const chunkBytes = Buffer.from(rec.dataB64, "base64");
+      let tr = transfers.get(transferId);
+      if (!tr) {
+        tr = {
+          transferId,
+          total: rec.total,
+          sha256,
+          createdAt: ts,
+          receivedCount: 0,
+          byteLength: 0,
+          chunks: new Array<Buffer | undefined>(rec.total),
+        };
+        transfers.set(transferId, tr);
+      } else if (tr.total !== rec.total || tr.sha256 !== sha256) {
+        deleteTransfer(transferId);
+        onDrop?.("chunk_metadata_mismatch", transferId);
+        return null;
+      }
+      if (tr.chunks[rec.index] !== undefined) {
+        return null;
+      }
+      if (tr.byteLength + chunkBytes.byteLength > maxMessageBytes) {
+        deleteTransfer(transferId);
+        onDrop?.("message_limit_exceeded", transferId);
+        return null;
+      }
+      if (totalBufferedBytes + chunkBytes.byteLength > maxSessionBytes) {
+        deleteTransfer(transferId);
+        onDrop?.("session_buffer_limit_exceeded", transferId);
+        return null;
+      }
+      tr.chunks[rec.index] = chunkBytes;
+      tr.receivedCount += 1;
+      tr.byteLength += chunkBytes.byteLength;
+      totalBufferedBytes += chunkBytes.byteLength;
+      if (tr.receivedCount < tr.total) {
+        return null;
+      }
+      deleteTransfer(transferId);
+      const assembled = Buffer.concat(tr.chunks as Buffer[]);
+      if (assembled.byteLength > maxMessageBytes) {
+        onDrop?.("message_limit_exceeded", transferId);
+        return null;
+      }
+      const actualSha = createHash("sha256").update(assembled).digest("hex");
+      if (actualSha !== tr.sha256) {
+        onDrop?.("sha256_mismatch", transferId);
+        return null;
+      }
+      try {
+        return JSON.parse(assembled.toString("utf8")) as T;
+      } catch {
+        onDrop?.("invalid_reassembled_json", transferId);
+        return null;
+      }
+    },
+  };
+}
+
+export type InMemoryNotebookRunnerHandlers = R<{
+  onCtrl?: (cmd: NotebookCtrlCommand) => Promise<NotebookCtrlReply> | NotebookCtrlReply;
+  onIn?: (sessionId: string, env: NotebookIoEnvelope) => void | Promise<void>;
+}>;
+
+export type InMemoryNotebookBusOptions = R<{
+  now?: () => number;
+  onWireFrame?: (subject: string, raw: Uint8Array) => void;
+  onDrop?: (reason: string, transferId?: string) => void;
+}>;
+
+export type InMemoryNotebookBusHandle = R<{
+  bus: ControlNotebookBus;
+  registerRunner(machineId: string, handlers: InMemoryNotebookRunnerHandlers): SubscriptionHandle;
+  publishOut(machineId: string, sessionId: string, env: NotebookIoEnvelope): Promise<void>;
+  publishRawOut(machineId: string, sessionId: string, raw: Uint8Array): Promise<void>;
+  close(): void;
+}>;
+
+export function createInMemoryNotebookBus(
+  opts?: InMemoryNotebookBusOptions,
+): InMemoryNotebookBusHandle {
+  const now = opts?.now ?? Date.now;
+  const onWireFrame = opts?.onWireFrame;
+  const onDrop = opts?.onDrop;
+  const runners = new Map<string, InMemoryNotebookRunnerHandlers>();
+  const runnerInReassemblers = new Map<string, NotebookFrameReassembler<NotebookIoEnvelope>>();
+  const outSubs = new Map<
+    string,
+    Set<{
+      sessionId: string;
+      reassembler: NotebookFrameReassembler<NotebookIoEnvelope>;
+      handler: Handler<NotebookIoEnvelope>;
+    }>
+  >();
+  const ctrlReplyReassemblers = new Map<string, NotebookFrameReassembler<NotebookCtrlReply>>();
+  const ctrlPending = new Map<
+    string,
+    {
+      resolve: (reply: NotebookCtrlReply) => void;
+      reject: (err: unknown) => void;
+      cleanup: () => void;
+    }
+  >();
+
+  const outKey = (machineId: string, sessionId: string) =>
+    B.machineNotebookOutSubject(machineId, sessionId);
+
+  const deliverCtrlReplyRaw = (machineId: string, raw: Uint8Array): void => {
+    let reassembler = ctrlReplyReassemblers.get(machineId);
+    if (!reassembler) {
+      reassembler = createNotebookFrameReassembler<NotebookCtrlReply>({ now, onDrop });
+      ctrlReplyReassemblers.set(machineId, reassembler);
+    }
+    const reply = reassembler.push(raw);
+    if (!reply || typeof reply.reqId !== "string") return;
+    const key = `${machineId}:${reply.reqId}`;
+    const waiter = ctrlPending.get(key);
+    if (!waiter) return;
+    ctrlPending.delete(key);
+    waiter.cleanup();
+    waiter.resolve(reply);
+  };
+
+  const publishRawOut = async (
+    machineId: string,
+    sessionId: string,
+    raw: Uint8Array,
+  ): Promise<void> => {
+    const subject = outKey(machineId, sessionId);
+    onWireFrame?.(subject, raw);
+    const set = outSubs.get(subject);
+    if (!set || set.size === 0) return;
+    for (const sub of [...set]) {
+      const env = sub.reassembler.push(raw);
+      if (!env || env.sessionId !== sub.sessionId) continue;
+      await sub.handler(env);
+    }
+  };
+
+  const bus: ControlNotebookBus = {
+    async sendCtrl(machineId, cmd, sendOpts) {
+      const subject = B.machineNotebookCtrlSubject(machineId);
+      const replySubject = B.machineNotebookCtrlReplySubject(machineId);
+      const frames = splitNotebookWireFrames(cmd, { maxMessageBytes: NOTEBOOK_MAX_CTRL_BYTES });
+      if (sendOpts?.signal?.aborted) {
+        throw new ThermiteError("SERVICE_UNAVAILABLE", "Notebook control command aborted.");
+      }
+      const timeoutMs = sendOpts?.timeoutMs ?? NOTEBOOK_CTRL_DEFAULT_TIMEOUT_MS;
+      const pendingKey = `${machineId}:${cmd.reqId}`;
+      const replyPromise = new Promise<NotebookCtrlReply>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          ctrlPending.delete(pendingKey);
+          cleanup();
+          reject(
+            new ThermiteError(
+              "SERVICE_UNAVAILABLE",
+              `Notebook control command "${cmd.type}" timed out on "${machineId}".`,
+              { code: "TIMEOUT" },
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+        const onAbort = () => {
+          ctrlPending.delete(pendingKey);
+          cleanup();
+          reject(new ThermiteError("SERVICE_UNAVAILABLE", "Notebook control command aborted."));
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          sendOpts?.signal?.removeEventListener("abort", onAbort);
+        };
+        sendOpts?.signal?.addEventListener("abort", onAbort, { once: true });
+        ctrlPending.set(pendingKey, { resolve, reject, cleanup });
+      });
+
+      const runner = runners.get(machineId);
+      for (const frame of frames) onWireFrame?.(subject, frame);
+      if (runner?.onCtrl) {
+        const runnerReassembler = createNotebookFrameReassembler<NotebookCtrlCommand>({
+          maxMessageBytes: NOTEBOOK_MAX_CTRL_BYTES,
+          now,
+          onDrop,
+        });
+        let decoded: NotebookCtrlCommand | null = null;
+        for (const frame of frames) {
+          decoded = runnerReassembler.push(frame);
+        }
+        if (decoded) {
+          void Promise.resolve(runner.onCtrl(decoded))
+            .then((reply) => {
+              const replyFrames = splitNotebookWireFrames(reply);
+              for (const rf of replyFrames) {
+                onWireFrame?.(replySubject, rf);
+                deliverCtrlReplyRaw(machineId, rf);
+              }
+            })
+            .catch((err) => {
+              const errReply: NotebookCtrlReply = {
+                reqId: decoded.reqId,
+                ok: false,
+                machineId,
+                errorCode: "INTERNAL",
+                error: err instanceof Error ? err.message : String(err),
+              };
+              const replyFrames = splitNotebookWireFrames(errReply);
+              for (const rf of replyFrames) {
+                onWireFrame?.(replySubject, rf);
+                deliverCtrlReplyRaw(machineId, rf);
+              }
+            });
+        }
+      }
+      return replyPromise;
+    },
+    async sendIn(machineId, sessionId, envelope) {
+      const subject = B.machineNotebookInSubject(machineId, sessionId);
+      const frames = splitNotebookWireFrames(envelope, { maxMessageBytes: NOTEBOOK_MAX_IN_BYTES });
+      const runner = runners.get(machineId);
+      const reassemblerKey = subject;
+      let runnerReassembler = runnerInReassemblers.get(reassemblerKey);
+      if (!runnerReassembler) {
+        runnerReassembler = createNotebookFrameReassembler<NotebookIoEnvelope>({
+          maxMessageBytes: NOTEBOOK_MAX_IN_BYTES,
+          now,
+          onDrop,
+        });
+        runnerInReassemblers.set(reassemblerKey, runnerReassembler);
+      }
+      for (const frame of frames) {
+        onWireFrame?.(subject, frame);
+        if (!runner?.onIn) continue;
+        const decoded = runnerReassembler.push(frame);
+        if (decoded) await runner.onIn(sessionId, decoded);
+      }
+    },
+    async subscribeOut(machineId, sessionId, handler) {
+      const subject = outKey(machineId, sessionId);
+      const entry = {
+        sessionId,
+        reassembler: createNotebookFrameReassembler<NotebookIoEnvelope>({ now, onDrop }),
+        handler,
+      };
+      let set = outSubs.get(subject);
+      if (!set) {
+        set = new Set();
+        outSubs.set(subject, set);
+      }
+      set.add(entry);
+      return {
+        unsubscribe() {
+          entry.reassembler.clear();
+          const cur = outSubs.get(subject);
+          if (!cur) return;
+          cur.delete(entry);
+          if (cur.size === 0) outSubs.delete(subject);
+        },
+      };
+    },
+  };
+
+  return {
+    bus,
+    registerRunner(machineId, handlers) {
+      const id = B.assertSubjectToken(machineId, "machineId");
+      runners.set(id, handlers);
+      return {
+        unsubscribe() {
+          if (runners.get(id) === handlers) runners.delete(id);
+        },
+      };
+    },
+    async publishOut(machineId, sessionId, env) {
+      const frames = splitNotebookWireFrames(env, { maxMessageBytes: NOTEBOOK_MAX_MESSAGE_BYTES });
+      for (const frame of frames) {
+        await publishRawOut(machineId, sessionId, frame);
+      }
+    },
+    publishRawOut,
+    close() {
+      for (const [key, waiter] of ctrlPending) {
+        ctrlPending.delete(key);
+        waiter.cleanup();
+        waiter.reject(new ThermiteError("SERVICE_UNAVAILABLE", "Notebook bus closed."));
+      }
+      for (const set of outSubs.values()) {
+        for (const sub of set) sub.reassembler.clear();
+      }
+      outSubs.clear();
+      for (const r of runnerInReassemblers.values()) r.clear();
+      runnerInReassemblers.clear();
+      for (const r of ctrlReplyReassemblers.values()) r.clear();
+      ctrlReplyReassemblers.clear();
+      runners.clear();
+    },
+  };
 }
 
 export function streamSpecToNatsConfig(
@@ -681,8 +1338,128 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
     };
   }
 
+  const nbCtrlPending = new Map<
+    string,
+    {
+      resolve: (reply: NotebookCtrlReply) => void;
+      reject: (err: unknown) => void;
+      cleanup: () => void;
+    }
+  >();
+  const nbCtrlReplyReassemblers = new Map<string, NotebookFrameReassembler<NotebookCtrlReply>>();
+  let nbCtrlReplySubReady: Promise<void> | null = null;
+
+  const ensureNbCtrlReplySub = (): Promise<void> => {
+    if (!nbCtrlReplySubReady) {
+      nbCtrlReplySubReady = (async () => {
+        trackSub(nc.subscribe("t.machine.*.nb.ctrl.reply"), async (subject, data) => {
+          const parts = subject.split(".");
+          const machineId = parts[2];
+          if (!machineId) return;
+          let reassembler = nbCtrlReplyReassemblers.get(machineId);
+          if (!reassembler) {
+            reassembler = createNotebookFrameReassembler<NotebookCtrlReply>({
+              onDrop: (reason, transferId) =>
+                reportErr(
+                  new Error(
+                    `Notebook ctrl.reply frame dropped for "${machineId}": ${reason}${transferId ? ` (${transferId})` : ""}`,
+                  ),
+                ),
+            });
+            nbCtrlReplyReassemblers.set(machineId, reassembler);
+          }
+          const reply = reassembler.push(data);
+          if (!reply || typeof reply.reqId !== "string") return;
+          const key = `${machineId}:${reply.reqId}`;
+          const waiter = nbCtrlPending.get(key);
+          if (!waiter) return;
+          nbCtrlPending.delete(key);
+          waiter.cleanup();
+          waiter.resolve(reply);
+        });
+        await nc.flush();
+      })().catch((err) => {
+        nbCtrlReplySubReady = null;
+        throw err;
+      });
+    }
+    return nbCtrlReplySubReady;
+  };
+
+  const notebookBus: ControlNotebookBus = {
+    async sendCtrl(machineId, cmd, sendOpts) {
+      const subject = B.machineNotebookCtrlSubject(machineId);
+      const frames = splitNotebookWireFrames(cmd, { maxMessageBytes: NOTEBOOK_MAX_CTRL_BYTES });
+      if (sendOpts?.signal?.aborted) {
+        throw new ThermiteError("SERVICE_UNAVAILABLE", "Notebook control command aborted.");
+      }
+      await ensureNbCtrlReplySub();
+      const timeoutMs = sendOpts?.timeoutMs ?? NOTEBOOK_CTRL_DEFAULT_TIMEOUT_MS;
+      const pendingKey = `${machineId}:${cmd.reqId}`;
+      const replyPromise = new Promise<NotebookCtrlReply>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          nbCtrlPending.delete(pendingKey);
+          cleanup();
+          reject(
+            new ThermiteError(
+              "SERVICE_UNAVAILABLE",
+              `Notebook control command "${cmd.type}" timed out on "${machineId}".`,
+              { code: "TIMEOUT" },
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+        const onAbort = () => {
+          nbCtrlPending.delete(pendingKey);
+          cleanup();
+          reject(new ThermiteError("SERVICE_UNAVAILABLE", "Notebook control command aborted."));
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          sendOpts?.signal?.removeEventListener("abort", onAbort);
+        };
+        sendOpts?.signal?.addEventListener("abort", onAbort, { once: true });
+        nbCtrlPending.set(pendingKey, { resolve, reject, cleanup });
+      });
+      for (const frame of frames) {
+        nc.publish(subject, frame);
+      }
+      return replyPromise;
+    },
+    async sendIn(machineId, sessionId, envelope) {
+      const subject = B.machineNotebookInSubject(machineId, sessionId);
+      const frames = splitNotebookWireFrames(envelope, { maxMessageBytes: NOTEBOOK_MAX_IN_BYTES });
+      for (const frame of frames) {
+        nc.publish(subject, frame);
+      }
+    },
+    async subscribeOut(machineId, sessionId, handler) {
+      const subject = B.machineNotebookOutSubject(machineId, sessionId);
+      const reassembler = createNotebookFrameReassembler<NotebookIoEnvelope>({
+        onDrop: (reason, transferId) =>
+          reportErr(
+            new Error(
+              `Notebook out frame dropped for "${machineId}/${sessionId}": ${reason}${transferId ? ` (${transferId})` : ""}`,
+            ),
+          ),
+      });
+      const handle = trackSub(nc.subscribe(subject), async (_subj, data) => {
+        const env = reassembler.push(data);
+        if (!env || env.sessionId !== sessionId) return;
+        await handler(env);
+      });
+      return {
+        unsubscribe() {
+          reassembler.clear();
+          handle.unsubscribe();
+        },
+      };
+    },
+  };
+
   const bus: ControlBus = {
     natsAdmin,
+    notebookBus,
     async provisionStreams() {
       await provisionJetStreamStreams(jsm.streams);
     },
@@ -804,6 +1581,13 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       await bus.reloadServer();
     },
     async close() {
+      for (const [key, waiter] of nbCtrlPending) {
+        nbCtrlPending.delete(key);
+        waiter.cleanup();
+        waiter.reject(new ThermiteError("SERVICE_UNAVAILABLE", "Control bus closed."));
+      }
+      for (const r of nbCtrlReplyReassemblers.values()) r.clear();
+      nbCtrlReplyReassemblers.clear();
       for (const iter of iters) iter.stop();
       iters.clear();
       for (const sub of subs) sub.unsubscribe();

@@ -59,6 +59,10 @@ import {
   resolveEffectivePluginDir,
   resolvePluginsDir,
 } from "../packages/control/src/plugins/loader.ts";
+import {
+  createNotebooksPlugin,
+  NOTEBOOKS_PLUGIN_MANIFEST,
+} from "../packages/control/src/plugins/notebooks/src/index.ts";
 
 /** @typedef {import("@thermite/core/api").DoorExecutor} DoorExecutor */
 /** @typedef {import("@thermite/core/plugin").PluginSql} PluginSql */
@@ -621,9 +625,33 @@ const loadDevDashboardsPlugin = async () => {
     description: dashboardsPlugin.manifest.description,
   };
 };
+const loadDevNotebooksPlugin = async () => {
+  if (!secretsRef) throw new Error("Secrets store not ready.");
+  const notebooksPlugin = createNotebooksPlugin({
+    getState: () => ctl.record.getState(),
+    bus,
+    getExternalMachineLeases: (machineId) => pluginHost.getExternalMachineLeases(machineId),
+    getControlUrl: () => ctl.url,
+    audit: async (entry) => {
+      await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date().toISOString()},${entry.action},${entry.capability},${entry.principalId},${entry.principalKind},${entry.grantId},${entry.ok},${entry.errorCode ?? null},${JSON.stringify(entry.scope ?? {})}::jsonb)`;
+    },
+  });
+  const pluginSql = await createPluginSql(sql, notebooksPlugin.manifest.name);
+  await pluginHost.load({
+    manifest: notebooksPlugin.manifest,
+    setup: notebooksPlugin.setup,
+    sql: pluginSql,
+    secrets: secretsRef.forPlugin(notebooksPlugin.manifest.name),
+  });
+  return {
+    name: notebooksPlugin.manifest.name,
+    version: notebooksPlugin.manifest.version,
+    description: notebooksPlugin.manifest.description,
+  };
+};
 
 const pluginsDir = resolvePluginsDir();
-const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards"]);
+const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards", "notebooks"]);
 const pluginMutex = createPluginSlugMutex();
 /** @param {string} source */
 const deriveBundledOrDiskSlug = (source) => {
@@ -661,8 +689,12 @@ const ctl = await createControlServer({
     systemPubKey: sysPubKey,
   },
   noAuthLoopback: false,
-  bundledPluginManifests: [NATS_PLUGIN_MANIFEST, DASHBOARDS_PLUGIN_MANIFEST],
-  corePluginSlugs: ["dashboards"],
+  bundledPluginManifests: [
+    NATS_PLUGIN_MANIFEST,
+    DASHBOARDS_PLUGIN_MANIFEST,
+    NOTEBOOKS_PLUGIN_MANIFEST,
+  ],
+  corePluginSlugs: ["dashboards", "notebooks"],
   onPluginInstall: async ({ source, settings }) => {
     const slug = deriveBundledOrDiskSlug(source);
     if (!slug) return null;
@@ -673,6 +705,10 @@ const ctl = await createControlServer({
     if (slug === "dashboards") {
       if (pluginHost.getPlugin("dashboards")) await pluginHost.unload("dashboards");
       return loadDevDashboardsPlugin();
+    }
+    if (slug === "notebooks") {
+      if (pluginHost.getPlugin("notebooks")) await pluginHost.unload("notebooks");
+      return loadDevNotebooksPlugin();
     }
     const effective = await resolveEffectivePluginDir(slug, {
       pluginsDir,
@@ -695,7 +731,7 @@ const ctl = await createControlServer({
     });
   },
   onPluginUninstall: async (pluginName) => {
-    if (pluginName === "dashboards") {
+    if (pluginName === "dashboards" || pluginName === "notebooks") {
       throw new ThermiteError(
         "FORBIDDEN",
         `Core plugin "${pluginName}" is required by Thermite and cannot be uninstalled.`,
@@ -705,7 +741,7 @@ const ctl = await createControlServer({
     await removePluginOverlay(tempDir, pluginName);
   },
   onPluginSetEnabled: async (pluginName, enabled) => {
-    if (!enabled && pluginName === "dashboards") {
+    if (!enabled && (pluginName === "dashboards" || pluginName === "notebooks")) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Core plugin "${pluginName}" is required by Thermite and cannot be disabled.`,
@@ -722,6 +758,10 @@ const ctl = await createControlServer({
     }
     if (pluginName === "dashboards") {
       await loadDevDashboardsPlugin();
+      return;
+    }
+    if (pluginName === "notebooks") {
+      await loadDevNotebooksPlugin();
       return;
     }
     if (!secretsRef) throw new Error("Secrets store not ready.");
@@ -952,6 +992,7 @@ await ctl.record.dispatch({
   runnerVersion: DEV_GPU_RUNNER_VERSION,
   devices: gpuTelemetry,
   activeJobs: [],
+  runtimeCapabilities: { notebooksSupported: true, allowNotebookEgress: false },
 });
 
 // 3b. Seed P1 multi-scope KB before campaign creation so autoGrantNewCampaigns wires automatically
@@ -1553,6 +1594,7 @@ await ctl.record.dispatch({
   runnerVersion: DEV_LOCAL_RUNNER_VERSION,
   devices: cpuTelemetry,
   activeJobs: [],
+  runtimeCapabilities: { notebooksSupported: true, allowNotebookEgress: false },
 });
 await ctl.record.dispatch({
   type: "machine.heartbeat",
@@ -1561,6 +1603,7 @@ await ctl.record.dispatch({
   runnerVersion: DEV_GPU_RUNNER_VERSION,
   devices: gpuTelemetry,
   activeJobs: [],
+  runtimeCapabilities: { notebooksSupported: true, allowNotebookEgress: false },
 });
 
 // Seed realistic durable telemetry (attempt/prepare/agent/system logs + LLM exchanges) for Explorer & Attempt Inspector
@@ -2554,8 +2597,12 @@ const devDashboards = await loadDevDashboardsPlugin();
 await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
   VALUES (${devDashboards.name},${devDashboards.version},${devDashboards.description},${"bundled:dashboards"},'{}'::jsonb,TRUE)
   ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+const devNotebooks = await loadDevNotebooksPlugin();
+await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+  VALUES (${devNotebooks.name},${devNotebooks.version},${devNotebooks.description},${"bundled:notebooks"},'{}'::jsonb,TRUE)
+  ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
 await sql`INSERT INTO thermite_settings (section, value, updated_at)
-  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards"], bundledSeededSlugs: ["nats", "dashboards"] })}::jsonb, NOW())
+  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards", "notebooks"], bundledSeededSlugs: ["nats", "dashboards", "notebooks"] })}::jsonb, NOW())
   ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`;
 
 const judgeCalibration = await registerDefaultJudge(pluginHost, {
@@ -2654,7 +2701,7 @@ ${buildNote}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)
   Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")}; playground test stubbed)
   Control Wall       : ${wallNote}
-  Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (${gitSyncActionNames}), ${devNats.name}@${devNats.version}, ${devDashboards.name}@${devDashboards.version} (Core)
+  Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (${gitSyncActionNames}), ${devNats.name}@${devNats.version}, ${devDashboards.name}@${devDashboards.version} (Core), ${devNotebooks.name}@${devNotebooks.version} (Core)
   Statistical Judge  : ${judgeCalibration.judgePlugin}@${judgeCalibration.judgeVersion} (A/A calibrated)
   Knowledge Engine   : PG 18 FTS + pg_trgm (8 kb_* tables, O(1) short-circuit)
 Press Ctrl+C to stop and clean up temporary state.

@@ -15,3 +15,6 @@ compose.gpu.yaml
 packages/design-system/node_modules
 packages/design-system/dist/
 dist-mockup/
+
+# Pinned Jupyter Notebook 7 static frontend bundle extracted at build time
+packages/control/src/plugins/notebooks/jupyter-ui/dist/

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-08T12:09:48Z",
+  "generatedAt": "2026-12-09T08:44:25Z",
   "plugins": [
     {
       "name": "compute-k8s",
@@ -176,6 +176,21 @@
       "defaultEnabled": false,
       "uiSlots": ["setup.section", "compute.add_machine"],
       "repoPath": "plugins/net-wireguard"
+    },
+    {
+      "name": "notebooks",
+      "version": "1.0.0",
+      "description": "Core remote Jupyter notebooks plugin executing isolated target-machine kernels over NATS with standard Jupyter Server REST/WebSocket API, embedded Notebook 7 canvas, and VS Code remote kernel support.",
+      "license": "Apache-2.0",
+      "bundled": true,
+      "core": true,
+      "category": "compute",
+      "provides": ["notebooks:read", "notebooks:write", "notebooks:execute"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": true,
+      "uiSlots": ["nav.item", "compute.machine.detail", "run.header.action"],
+      "repoPath": "packages/control/src/plugins/notebooks"
     },
     {
       "name": "p2p-webrtc",

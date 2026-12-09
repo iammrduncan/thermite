@@ -47,6 +47,14 @@ export const needLiveSubject = (id: string) => `t.need.${t(id, "needId")}.live`;
 export const publicLiveSubject = (id: string, ch: string) => `t.live.${r(id)}.${t(ch, "channel")}`;
 export const machineHeartbeatSubject = (id: string) => `t.machine.${m(id)}.hb`;
 export const machineCancelSubject = (id: string) => `t.machine.${m(id)}.cancel`;
+export const machineNotebookCtrlSubject = (id: string) => `t.machine.${m(id)}.nb.ctrl`;
+export const machineNotebookCtrlReplySubject = (id: string) => `t.machine.${m(id)}.nb.ctrl.reply`;
+export const machineNotebookInSubject = (id: string, sid: string) =>
+  `t.machine.${m(id)}.nb.${t(sid, "sessionId")}.in`;
+export const machineNotebookOutSubject = (id: string, sid: string) =>
+  `t.machine.${m(id)}.nb.${t(sid, "sessionId")}.out`;
+export const machineNotebookInWildcard = (id: string) => `t.machine.${m(id)}.nb.*.in`;
+export const machineNotebookOutWildcard = (id: string) => `t.machine.${m(id)}.nb.*.out`;
 export const jobMsgId = (mid: string, jid: string, phase: JobMsgPhase) =>
   `${m(mid)}:${t(jid, "jobId")}:${phase}`;
 

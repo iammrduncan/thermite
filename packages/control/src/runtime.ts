@@ -35,6 +35,7 @@ import {
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
   DEFAULT_PREWARM_TIMEOUT_MS,
   deviceMatchesPool,
+  type ExternalMachineLease,
   type GpuIsolationMode,
   getAllocationForMachine,
   getMachineAllocations,
@@ -179,7 +180,7 @@ import {
   type TransientRetryConfig,
 } from "./engine/index.ts";
 import { createGitCredentialStore, type GitPreflightCache } from "./git/index.ts";
-import { hiddenMirrorRepoId } from "./git-http.ts";
+import { hiddenMirrorRepoId, isHiddenMirrorRepoId } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import {
   abortSlotTurns,
@@ -221,6 +222,7 @@ import {
   NATS_PLUGIN_MANIFEST,
   type NatsPrincipalEntry,
 } from "./plugins/nats/index.ts";
+import { createNotebooksPlugin, NOTEBOOKS_PLUGIN_MANIFEST } from "./plugins/notebooks/src/index.ts";
 import {
   createProviderModelCache,
   createProviderStore,
@@ -432,8 +434,9 @@ function canAdmitExcludingJob(
   machine: MachineState,
   lease: ResourceLease,
   excludeJobId?: string,
+  externalLeases?: readonly ExternalMachineLease[],
 ) {
-  if (!excludeJobId) return canAdmitJobOnMachine(state, machine, lease);
+  if (!excludeJobId) return canAdmitJobOnMachine(state, machine, lease, externalLeases);
   const filteredJobs = Object.fromEntries(
     Object.entries(state.jobs).filter(([id]) => id !== excludeJobId),
   );
@@ -441,7 +444,7 @@ function canAdmitExcludingJob(
     ...machine,
     activeJobs: machine.activeJobs.filter((id) => id !== excludeJobId),
   };
-  return canAdmitJobOnMachine({ jobs: filteredJobs }, filteredMachine, lease);
+  return canAdmitJobOnMachine({ jobs: filteredJobs }, filteredMachine, lease, externalLeases);
 }
 
 function resolvePoolDeviceIds(
@@ -2941,6 +2944,7 @@ export async function bootControlRuntime(
       reloadServer: () => rawBus.reloadServer(),
       syncUsersConfig: (o) => rawBus.syncUsersConfig(o),
       ...(rawBus.natsAdmin ? { natsAdmin: rawBus.natsAdmin } : {}),
+      ...(rawBus.notebookBus ? { notebookBus: rawBus.notebookBus } : {}),
       close: () => rawBus.close(),
     };
 
@@ -4677,7 +4681,13 @@ export async function bootControlRuntime(
               executionRole: isCleanRoom ? "clean_room" : effExecRole,
               laneId: job.laneId,
             });
-          const admitCheck = canAdmitExcludingJob(curState, targetMachine, effectiveLease, jobId);
+          const admitCheck = canAdmitExcludingJob(
+            curState,
+            targetMachine,
+            effectiveLease,
+            jobId,
+            realPluginHost?.getExternalMachineLeases(targetMid),
+          );
           if (!admitCheck.ok) {
             return {
               outcome: "crash_infra",
@@ -7435,7 +7445,13 @@ export async function bootControlRuntime(
                 executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
                 laneId: innerJob.laneId,
               });
-            const admitCheck = canAdmitExcludingJob(stNow, targetMachine, rejudgeLease, innerJobId);
+            const admitCheck = canAdmitExcludingJob(
+              stNow,
+              targetMachine,
+              rejudgeLease,
+              innerJobId,
+              realPluginHost?.getExternalMachineLeases(targetMid),
+            );
             if (!admitCheck.ok) {
               return {
                 outcome: "crash_infra",
@@ -7620,7 +7636,13 @@ export async function bootControlRuntime(
             ...(job.deviceIds.length > 0 ? { deviceIds: [...job.deviceIds] } : {}),
             ...(job.deviceIds.length > 0 ? { exclusive: true } : {}),
           };
-          const admit = canAdmitExcludingJob(stNow, targetMachine, lease, job.jobId);
+          const admit = canAdmitExcludingJob(
+            stNow,
+            targetMachine,
+            lease,
+            job.jobId,
+            realPluginHost?.getExternalMachineLeases(machineId),
+          );
           if (!admit.ok) {
             log(
               `admission denied for enriched job ${job.jobId} on ${machineId}: ${admit.reason ?? "capacity_exceeded"}`,
@@ -7692,6 +7714,69 @@ export async function bootControlRuntime(
           defaultEnabled: true,
           core: true,
           create: () => createDashboardsPlugin(),
+        },
+      ],
+      [
+        NOTEBOOKS_PLUGIN_MANIFEST.name,
+        {
+          manifest: NOTEBOOKS_PLUGIN_MANIFEST,
+          defaultEnabled: true,
+          core: true,
+          create: () =>
+            createNotebooksPlugin({
+              getState: () => {
+                if (!recordRef) {
+                  throw new ThermiteError("INTERNAL", "Control record not initialized.");
+                }
+                return recordRef.getState();
+              },
+              bus: serverBus,
+              getExternalMachineLeases: (machineId) =>
+                realPluginHost?.getExternalMachineLeases(machineId) ?? [],
+              issueGitReadToken: ({ jobId, machineId, repoId, ttlMs }) => {
+                if (isHiddenMirrorRepoId(repoId)) {
+                  throw new ThermiteError(
+                    "FORBIDDEN",
+                    "Hidden mirrors cannot be attached to notebooks.",
+                  );
+                }
+                if (!server) {
+                  throw new ThermiteError("INTERNAL", "Control server not initialized.");
+                }
+                return server.jobTokens.issue({
+                  jobId,
+                  machineId,
+                  repoId,
+                  ...(ttlMs !== undefined ? { ttlMs } : {}),
+                  hidden: false,
+                });
+              },
+              revokeGitReadToken: (token) => {
+                server?.jobTokens.revoke(token);
+              },
+              resolveRunRepo: (runId) => {
+                const run = recordRef?.getState().runs[runId];
+                const repoId = resolveEffectiveRepoIdForRun(run);
+                if (!repoId || isHiddenMirrorRepoId(repoId)) return null;
+                return {
+                  repoId,
+                  repoUrl: `${gitBaseUrl()}/git/${encodeURIComponent(repoId)}.git`,
+                };
+              },
+              issueArtifactPrepToken: (providerId, req) =>
+                realPluginHost
+                  ? realPluginHost.issueArtifactPrepToken(providerId, req)
+                  : Promise.resolve(null),
+              revokeArtifactPrepToken: (jobId) =>
+                realPluginHost
+                  ? realPluginHost.revokeArtifactPrepTokensForJob(jobId)
+                  : Promise.resolve(),
+              getControlUrl: () => gitBaseUrl(),
+              now: () => clock.now(),
+              audit: async (entry) => {
+                await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date(clock.now()).toISOString()},${entry.action},${entry.capability},${entry.principalId},${entry.principalKind},${entry.grantId},${entry.ok},${entry.errorCode ?? null},${JSON.stringify(entry.scope ?? {})}::jsonb)`;
+              },
+            }),
         },
       ],
     ]);

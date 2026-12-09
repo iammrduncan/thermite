@@ -22,6 +22,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 const REPO_ROOT = process.cwd();
 const CODE_EXT = /\.(?:[cm]?[jt]sx?)$/;
 const DOCS_CATALOG_REL = "packages/ui/src/portal/docs-catalog.ts";
+const JUPYTER_UI_DIST_REL = "packages/control/src/plugins/notebooks/jupyter-ui/dist";
 
 /** @type {string[]} */
 const errors = [];
@@ -38,7 +39,10 @@ function walkCode(dir) {
   for (const entry of readdirSync(dir, { recursive: true })) {
     const rel = String(entry).split("\\").join("/");
     if (!CODE_EXT.test(rel)) continue;
-    out.push(join(dir, rel));
+    const full = join(dir, rel);
+    const repoRel = relative(REPO_ROOT, full).split("\\").join("/");
+    if (repoRel === JUPYTER_UI_DIST_REL || repoRel.startsWith(`${JUPYTER_UI_DIST_REL}/`)) continue;
+    out.push(full);
   }
   return out.sort();
 }

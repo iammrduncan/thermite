@@ -67,6 +67,7 @@ function copyFixtureRepo(): string {
   copyFile("packages/control/src/plugins/dashboards/plugin.json");
   copyFile("packages/control/src/plugins/git-sync/plugin.json");
   copyFile("packages/control/src/plugins/nats/plugin.json");
+  copyFile("packages/control/src/plugins/notebooks/plugin.json");
   copyDir("examples");
   copyFile("plugins/registry.json");
   for (const entry of readdirSync(join(REPO_ROOT, "plugins"), { withFileTypes: true })) {
@@ -94,7 +95,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /17 plugins \[3 bundled\]/);
+    assert.match(res.stdout, /18 plugins \[4 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -192,19 +193,19 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 17 plugins (14 external + 3 bundled dashboards/git-sync/nats) preserving live minThermite and sorted by name", () => {
+  it("includes all 18 plugins (14 external + 4 bundled dashboards/git-sync/nats/notebooks) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 17);
+    assert.equal(pluginsReg.plugins.length, 18);
 
     const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
     assert.equal(external.length, 14);
     assert.deepEqual(
       bundled.map((p) => p.name),
-      ["dashboards", "git-sync", "nats"],
+      ["dashboards", "git-sync", "nats", "notebooks"],
     );
 
     const sortedNames = [...pluginsReg.plugins.map((p) => p.name)].sort((a, b) =>
@@ -250,6 +251,17 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(dashboards.core, true);
     assert.equal(dashboards.defaultEnabled, true);
     assert.deepEqual(dashboards.uiSlots, ["nav.item"]);
+
+    const notebooks = pluginsReg.plugins.find((p) => p.name === "notebooks");
+    assert.ok(notebooks);
+    assert.equal(notebooks.bundled, true);
+    assert.equal(notebooks.core, true);
+    assert.equal(notebooks.defaultEnabled, true);
+    assert.deepEqual(notebooks.uiSlots, [
+      "nav.item",
+      "compute.machine.detail",
+      "run.header.action",
+    ]);
   });
 
   it("validates releases.json against root package.json and checks Cloudflare Pages _headers for all 3 paths", () => {

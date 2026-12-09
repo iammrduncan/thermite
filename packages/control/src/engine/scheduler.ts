@@ -2191,10 +2191,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
         return { outcome: "crash_infra" as const, passed: false, error: reason };
       }
+      const externalLeases = deps.pluginHost.getExternalMachineLeases?.(machineId) ?? [];
       const activeMachineJobs = Object.values(curState.jobs).filter(
         (j) => j.machineId === machineId && j.status !== "finished",
       ).length;
-      const hasActiveMachineJobs = activeMachineJobs > 0 || targetMachine.activeJobs.length > 0;
+      const hasActiveMachineJobs =
+        activeMachineJobs > 0 || targetMachine.activeJobs.length > 0 || externalLeases.length > 0;
       let busyReason: string | undefined;
       if (
         judgeConcurrencyLimit !== undefined &&
@@ -2214,23 +2216,43 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           busyReason = "judge_concurrency_busy";
         }
       }
-      if (!busyReason && effectiveLease !== undefined) {
-        const admission = M.canAdmitJobOnMachine(curState, targetMachine, effectiveLease);
-        if (!admission.ok) {
-          if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
-            busyReason = admission.reason;
-          } else {
-            const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
-            if (!spec.rejudgeOf && !isPreviewJob) {
-              await abortIfSubmitted(
-                spec.runId,
-                spec.attemptId,
-                spec.laneId,
-                "crash_infra",
-                reason,
-              );
+      if (!busyReason) {
+        const gpuDevIds = resolvedDeviceIds.filter((id) => {
+          const dev = targetMachine.devices.find((d) => d.id === id);
+          return dev ? dev.kind !== "cpu" : true;
+        });
+        const admissionLease: M.ResourceLease | undefined =
+          effectiveLease ??
+          (externalLeases.length > 0 && gpuDevIds.length > 0
+            ? {
+                gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * gpuDevIds.length,
+                deviceIds: gpuDevIds,
+                exclusive: true,
+              }
+            : undefined);
+        if (admissionLease !== undefined) {
+          const admission = M.canAdmitJobOnMachine(
+            curState,
+            targetMachine,
+            admissionLease,
+            externalLeases,
+          );
+          if (!admission.ok) {
+            if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
+              busyReason = admission.reason;
+            } else {
+              const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
+              if (!spec.rejudgeOf && !isPreviewJob) {
+                await abortIfSubmitted(
+                  spec.runId,
+                  spec.attemptId,
+                  spec.laneId,
+                  "crash_infra",
+                  reason,
+                );
+              }
+              return { outcome: "crash_infra" as const, passed: false, error: reason };
             }
-            return { outcome: "crash_infra" as const, passed: false, error: reason };
           }
         }
       }
@@ -2261,13 +2283,33 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       }
       const m = dispRes.state.machines[machineId];
       const postRun = dispRes.state.runs[spec.runId];
+      const retryExternalLeases = deps.pluginHost.getExternalMachineLeases?.(machineId) ?? [];
+      const retryGpuDevIds = m
+        ? resolvedDeviceIds.filter((id) => {
+            const dev = m.devices.find((d) => d.id === id);
+            return dev ? dev.kind !== "cpu" : true;
+          })
+        : [];
+      const retryAdmissionLease: M.ResourceLease | undefined =
+        effectiveLease ??
+        (retryExternalLeases.length > 0 && retryGpuDevIds.length > 0
+          ? {
+              gpuMilliShare: M.WHOLE_GPU_MILLI_SHARE * retryGpuDevIds.length,
+              deviceIds: retryGpuDevIds,
+              exclusive: true,
+            }
+          : undefined);
       const retryAdmission =
-        effectiveLease !== undefined && postRun?.status === "running" && m && M.isMachineEligible(m)
-          ? M.canAdmitJobOnMachine(dispRes.state, m, effectiveLease)
+        retryAdmissionLease !== undefined &&
+        postRun?.status === "running" &&
+        m &&
+        M.isMachineEligible(m)
+          ? M.canAdmitJobOnMachine(dispRes.state, m, retryAdmissionLease, retryExternalLeases)
           : null;
       const retryActive =
         m !== undefined &&
         (m.activeJobs.length > 0 ||
+          retryExternalLeases.length > 0 ||
           Object.values(dispRes.state.jobs).some(
             (j) => j.machineId === machineId && j.status !== "finished",
           ));
@@ -3154,6 +3196,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             kind: "experiment",
             commitRef: prev.commitRef,
             rejudgeOf: attemptId,
+            ...(job.resourceLease ? { resourceLease: job.resourceLease } : {}),
           },
           machineId,
           {

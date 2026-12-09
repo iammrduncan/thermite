@@ -85,6 +85,12 @@ export type ResourceLease = R<{
   exclusive?: boolean;
 }>;
 
+export type ExternalMachineLease = R<{
+  leaseId: string;
+  machineId: string;
+  resourceLease: ResourceLease;
+}>;
+
 export type GpuMilliShareValidation = R<{
   ok: boolean;
   milli: number;
@@ -659,6 +665,7 @@ export function deriveDeviceLeaseSummary(
   state: Pick<ControlState, "jobs">,
   machineId: string,
   deviceId: string,
+  externalLeases?: readonly ExternalMachineLease[],
 ): DeviceLeaseSummary {
   let allocatedMilli = 0;
   let hasExclusive = false;
@@ -685,6 +692,23 @@ export function deriveDeviceLeaseSummary(
       allocatedMilli += job.resourceLease.gpuMilliShare;
     }
   }
+  if (externalLeases?.length) {
+    for (const ext of externalLeases) {
+      if (ext.machineId !== machineId) continue;
+      const leasedIds = ext.resourceLease.deviceIds ?? [];
+      if (!leasedIds.includes(deviceId)) continue;
+      activeJobIds.push(ext.leaseId);
+      if (
+        ext.resourceLease.exclusive === true ||
+        ext.resourceLease.gpuMilliShare >= WHOLE_GPU_MILLI_SHARE
+      ) {
+        allocatedMilli += WHOLE_GPU_MILLI_SHARE;
+        hasExclusive = true;
+      } else if (ext.resourceLease.gpuMilliShare > 0) {
+        allocatedMilli += ext.resourceLease.gpuMilliShare;
+      }
+    }
+  }
   return { allocatedMilli, activeJobIds, hasExclusive };
 }
 
@@ -692,8 +716,9 @@ export function deriveDeviceAllocatedMilli(
   state: Pick<ControlState, "jobs">,
   machineId: string,
   deviceId: string,
+  externalLeases?: readonly ExternalMachineLease[],
 ): number {
-  return deriveDeviceLeaseSummary(state, machineId, deviceId).allocatedMilli;
+  return deriveDeviceLeaseSummary(state, machineId, deviceId, externalLeases).allocatedMilli;
 }
 
 export function canAdmitJobOnMachine(
@@ -703,6 +728,7 @@ export function canAdmitJobOnMachine(
     "machineId" | "status" | "wallPassed" | "degraded" | "devices" | "activeJobs"
   >,
   lease: ResourceLease,
+  externalLeases?: readonly ExternalMachineLease[],
 ): JobAdmissionResult {
   if (machine.status !== "online" || !machine.wallPassed || machine.degraded) {
     return { ok: false, reason: "machine_ineligible" };
@@ -715,6 +741,17 @@ export function canAdmitJobOnMachine(
     activeJobIds.add(job.jobId);
     if (job.resourceLease?.cpuCores) activeCpu += job.resourceLease.cpuCores;
     if (job.resourceLease?.memoryMb) activeMemoryMb += job.resourceLease.memoryMb;
+  }
+  if (externalLeases?.length) {
+    for (const ext of externalLeases) {
+      if (ext.machineId !== machine.machineId) continue;
+      if (ext.resourceLease.cpuCores && ext.resourceLease.cpuCores > 0) {
+        activeCpu += ext.resourceLease.cpuCores;
+      }
+      if (ext.resourceLease.memoryMb && ext.resourceLease.memoryMb > 0) {
+        activeMemoryMb += ext.resourceLease.memoryMb;
+      }
+    }
   }
   if (activeJobIds.size >= RUNNER_CONSUMER_MAX_ACK_PENDING) {
     return { ok: false, reason: "runner_max_ack_pending_reached" };
@@ -753,7 +790,7 @@ export function canAdmitJobOnMachine(
         lease.exclusive === true ||
         perDeviceMilli >= WHOLE_GPU_MILLI_SHARE ||
         (dev !== undefined && !supportsFractional);
-      const summary = deriveDeviceLeaseSummary(state, machine.machineId, deviceId);
+      const summary = deriveDeviceLeaseSummary(state, machine.machineId, deviceId, externalLeases);
       if (summary.hasExclusive) {
         return { ok: false, reason: `device_exclusively_leased:${deviceId}` };
       }

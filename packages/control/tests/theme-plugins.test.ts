@@ -122,7 +122,9 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
         // 1. All 3 bundled themes appear in `available` with theme metadata and are OFF by default
         const listed0 = await rt1.server.door.execute("plugins.list", {}, auth);
         assert.deepEqual(
-          listed0.plugins.filter((p) => p.name !== "nats" && p.name !== "dashboards"),
+          listed0.plugins.filter(
+            (p) => p.name !== "nats" && p.name !== "dashboards" && p.name !== "notebooks",
+          ),
           [],
         );
         const availByName = new Map((listed0.available ?? []).map((p) => [p.name, p]));

@@ -12,6 +12,12 @@ export const SAFE_BUILD_CACHE_VOLUME_RE = /^thermite-bcache-[a-z0-9][a-z0-9._-]{
 export function isSafeBuildCacheVolumeName(name: string): boolean {
   return typeof name === "string" && !name.includes("..") && SAFE_BUILD_CACHE_VOLUME_RE.test(name);
 }
+export const SAFE_NOTEBOOK_WORKSPACE_VOLUME_RE = /^thermite-nbws-[a-z0-9][a-z0-9._-]{0,111}$/;
+export function isSafeNotebookWorkspaceVolumeName(name: string): boolean {
+  return (
+    typeof name === "string" && !name.includes("..") && SAFE_NOTEBOOK_WORKSPACE_VOLUME_RE.test(name)
+  );
+}
 export type WallCacheMount = Readonly<{
   volumeName: string;
   mountPath: string;
@@ -22,6 +28,18 @@ export type DeviceSocketMount = Readonly<{
   hostPath: string;
   containerPath: string;
   readOnly?: boolean;
+}>;
+export type BridgeSocketMount = Readonly<{
+  hostDir: string;
+  containerPath: string;
+}>;
+export type WorkspaceVolumeMount = Readonly<{
+  volumeName: string;
+  containerPath: string;
+}>;
+export type EgressProxySocketMount = Readonly<{
+  hostPath: string;
+  containerPath: string;
 }>;
 type Zs1 = { runId: string; laneId: string; workspaceDir: string; scratchDir: string };
 type Zs2 = {
@@ -34,6 +52,9 @@ type Zs2 = {
   readOnlyMounts?: readonly ReadOnlyMount[];
   cacheMounts?: readonly WallCacheMount[];
   deviceSocketMounts?: readonly DeviceSocketMount[];
+  bridgeSocketMount?: BridgeSocketMount;
+  workspaceVolume?: WorkspaceVolumeMount;
+  egressProxySocket?: EgressProxySocketMount;
   proxySocketOrUrl?: string;
   limits: ZoneLimits;
 };

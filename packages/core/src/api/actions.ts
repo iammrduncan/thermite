@@ -1018,6 +1018,8 @@ export const MachineRuntimeCapabilitiesSchema = o({
   artifactCacheLimitBytes: uInt,
   artifactProviders: oss,
   ctrlLane: ob,
+  notebooksSupported: ob,
+  allowNotebookEgress: ob,
 });
 export const MachineArtifactInfoSchema = o({
   name: s,

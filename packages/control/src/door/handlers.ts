@@ -947,12 +947,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "git-sync",
     "nats",
     "dashboards",
+    "notebooks",
     ...(deps.bundledPluginManifests ?? []).map((m) => m.name),
   ]);
   const bundledManifestsByName = new Map<S, PluginManifest>(
     (deps.bundledPluginManifests ?? []).map((m) => [m.name, m]),
   );
-  const corePluginSlugs = new Set<S>(["dashboards", ...(deps.corePluginSlugs ?? [])]);
+  const corePluginSlugs = new Set<S>(["dashboards", "notebooks", ...(deps.corePluginSlugs ?? [])]);
   const restartRecommendedPlugins = new Set<S>();
   const getPluginSecrets = (): SecretsStore => {
     if (deps.secrets) return deps.secrets;
@@ -1191,32 +1192,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ? { activeJobs: [...new Set([...l.activeJobs, ...(l.reportedActiveJobs ?? [])])] }
         : {}),
       ...(l
-        ? {
-            telemetry: l.telemetry.map((t) => {
-              const leaseSum = M.deriveDeviceLeaseSummary(st(), machineId, t.id);
-              const allocatedMilliShare = t.allocatedMilliShare ?? leaseSum.allocatedMilli;
-              const activeSlots = t.activeSlots ?? leaseSum.activeJobIds.length;
-              return {
-                id: t.id,
-                ...(t.utilizationPct !== undefined ? { utilizationPct: t.utilizationPct } : {}),
-                ...(t.memoryUsedBytes !== undefined
-                  ? { memoryUsedBytes: Math.max(0, Math.trunc(t.memoryUsedBytes)) }
-                  : {}),
-                ...(t.memoryFreeBytes !== undefined
-                  ? { memoryFreeBytes: Math.max(0, Math.trunc(t.memoryFreeBytes)) }
-                  : {}),
-                ...(t.temperatureC !== undefined ? { temperatureC: t.temperatureC } : {}),
-                ...(allocatedMilliShare > 0 || t.allocatedMilliShare !== undefined
-                  ? { allocatedMilliShare: Math.max(0, Math.trunc(allocatedMilliShare)) }
-                  : {}),
-                ...(activeSlots > 0 || t.activeSlots !== undefined
-                  ? { activeSlots: Math.max(0, Math.trunc(activeSlots)) }
-                  : {}),
-                ...(t.isolationMode !== undefined ? { isolationMode: t.isolationMode } : {}),
-                drained: t.drained,
-              };
-            }),
-          }
+        ? (() => {
+            const externalLeases = deps.pluginHost?.getExternalMachineLeases?.(machineId);
+            return {
+              telemetry: l.telemetry.map((t) => {
+                const leaseSum = M.deriveDeviceLeaseSummary(st(), machineId, t.id, externalLeases);
+                const allocatedMilliShare = t.allocatedMilliShare ?? leaseSum.allocatedMilli;
+                const activeSlots = t.activeSlots ?? leaseSum.activeJobIds.length;
+                return {
+                  id: t.id,
+                  ...(t.utilizationPct !== undefined ? { utilizationPct: t.utilizationPct } : {}),
+                  ...(t.memoryUsedBytes !== undefined
+                    ? { memoryUsedBytes: Math.max(0, Math.trunc(t.memoryUsedBytes)) }
+                    : {}),
+                  ...(t.memoryFreeBytes !== undefined
+                    ? { memoryFreeBytes: Math.max(0, Math.trunc(t.memoryFreeBytes)) }
+                    : {}),
+                  ...(t.temperatureC !== undefined ? { temperatureC: t.temperatureC } : {}),
+                  ...(allocatedMilliShare > 0 || t.allocatedMilliShare !== undefined
+                    ? { allocatedMilliShare: Math.max(0, Math.trunc(allocatedMilliShare)) }
+                    : {}),
+                  ...(activeSlots > 0 || t.activeSlots !== undefined
+                    ? { activeSlots: Math.max(0, Math.trunc(activeSlots)) }
+                    : {}),
+                  ...(t.isolationMode !== undefined ? { isolationMode: t.isolationMode } : {}),
+                  drained: t.drained,
+                };
+              }),
+            };
+          })()
         : {}),
       ...(l?.deviceProbes
         ? {

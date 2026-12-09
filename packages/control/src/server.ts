@@ -20,7 +20,9 @@ import type {
   PluginHost,
   PluginManifest,
   PluginSql,
+  RegisteredPluginSocket,
 } from "@thermite/core/plugin";
+import { type Capability, checkPolicyAccess } from "@thermite/core/policy";
 import {
   resolveSystemRegistriesSettings,
   type SystemRegistriesSettings,
@@ -46,7 +48,6 @@ import {
   flatHeaders,
   type GetActiveCampaignRevision,
   type GetBootstrapLog,
-  matchPath,
   type OnPluginInstall,
   type OnPluginSetEnabled,
   type OnPluginUninstall,
@@ -56,8 +57,10 @@ import {
   type OnSetMachineArtifactStorage,
   type OnTerminalInput,
   type ResolveProviderHost,
+  selectBestPluginEndpoint,
   type TestProviderInput,
   type TestProviderResult,
+  toRouteAuthMeta,
 } from "./door/index.ts";
 import { loadAgentExtensionApprovals } from "./engine/agent-extensions.ts";
 import { sanitizeJobStepResults } from "./engine/diagnostics.ts";
@@ -350,6 +353,7 @@ export function parsePrepareRuntimeLine(
   };
 }
 
+const DEFAULT_PLUGIN_WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const writeErr = (res: ServerResponse, status: number, code: S, message: S) => {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify({ error: { code, message, status } }));
@@ -357,10 +361,10 @@ const writeErr = (res: ServerResponse, status: number, code: S, message: S) => {
 const endWs = (s: Duplex, st: S) => {
   if (!s.destroyed) s.end(`HTTP/1.1 ${st}\r\n\r\n`);
 };
-function isAllowedWsOrigin(req: IncomingMessage): boolean {
+function isAllowedWsOrigin(req: IncomingMessage, requireOrigin = false): boolean {
   const raw = req.headers.origin;
   const origin = (Array.isArray(raw) ? raw[0] : raw)?.trim();
-  if (!origin) return true;
+  if (!origin) return !requireOrigin;
   if (origin === "null") return false;
   const host = (Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host)
     ?.trim()
@@ -372,6 +376,38 @@ function isAllowedWsOrigin(req: IncomingMessage): boolean {
     return false;
   }
 }
+function parseRequestedWsProtocols(req: IncomingMessage): Set<S> {
+  const raw = req.headers["sec-websocket-protocol"];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const out = new Set<S>();
+  for (const item of list) {
+    for (const part of item.split(",")) {
+      const p = part.trim();
+      if (p) out.add(p);
+    }
+  }
+  return out;
+}
+function negotiateWsSubprotocol(
+  requested: ReadonlySet<S>,
+  supported: readonly S[] | undefined,
+): S | false {
+  if (!supported?.length || requested.size === 0) return false;
+  for (const proto of supported) {
+    if (requested.has(proto)) return proto;
+  }
+  return false;
+}
+function toWsMessagePayload(raw: Buffer | ArrayBuffer | Buffer[], bin: boolean): S | Uint8Array {
+  if (bin) {
+    if (Buffer.isBuffer(raw)) return raw;
+    if (Array.isArray(raw)) return Buffer.concat(raw);
+    return Buffer.from(raw);
+  }
+  if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
+  return Buffer.from(raw).toString("utf8");
+}
 function attachPluginWs(
   server: Server,
   host: PluginHost | undefined,
@@ -379,17 +415,32 @@ function attachPluginWs(
   proxied: boolean,
   authCtx: { sql: PluginSql; noAuthLoopback: boolean; now: () => number },
 ) {
-  const wss = new WebSocketServer({ noServer: true });
+  const matchedSocketByReq = new WeakMap<IncomingMessage, RegisteredPluginSocket>();
+  const wssByMaxPayload = new Map<number, WebSocketServer>();
+  const getWss = (maxPayload: number): WebSocketServer => {
+    let wss = wssByMaxPayload.get(maxPayload);
+    if (!wss) {
+      wss = new WebSocketServer({
+        noServer: true,
+        maxPayload,
+        handleProtocols: (protocols, req) =>
+          negotiateWsSubprotocol(protocols, matchedSocketByReq.get(req)?.subprotocols),
+      });
+      wssByMaxPayload.set(maxPayload, wss);
+    }
+    return wss;
+  };
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const rawUrl = req.url ?? "/";
     if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.startsWith("/\\"))
       return endWs(socket, "400 Bad Request");
-    let p: S;
+    let parsedUrl: URL;
     try {
-      p = new URL(rawUrl, "http://localhost").pathname;
+      parsedUrl = new URL(rawUrl, "http://localhost");
     } catch {
       return endWs(socket, "400 Bad Request");
     }
+    const p = parsedUrl.pathname;
     if (proxied && p === wsPath) return;
     if (!host || !p.startsWith("/v1/plugins/")) return endWs(socket, "404 Not Found");
     try {
@@ -397,43 +448,107 @@ function attachPluginWs(
     } catch {
       return endWs(socket, "403 Forbidden");
     }
-    let ep: ReturnType<PluginHost["sockets"]["values"]> extends Iterable<infer V>
-      ? V | undefined
-      : never;
+    let matched: { ep: RegisteredPluginSocket; params: Record<S, S> } | null;
     try {
-      ep = [...host.sockets.values()].find((e) => matchPath(e.fullPath, p));
+      matched = selectBestPluginEndpoint(host.sockets.values(), p);
     } catch {
       return endWs(socket, "400 Bad Request");
     }
-    if (!ep) return endWs(socket, "404 Not Found");
+    if (!matched) return endWs(socket, "404 Not Found");
+    const { ep, params } = matched;
     if (!ep.auth) return endWs(socket, "403 Forbidden");
-    if (ep.auth !== "public" && !isAllowedWsOrigin(req)) return endWs(socket, "403 Forbidden");
+    if (ep.auth !== "public" && !isAllowedWsOrigin(req, false))
+      return endWs(socket, "403 Forbidden");
+    const query = Object.fromEntries(parsedUrl.searchParams);
+    const queryToken = parsedUrl.searchParams.get("token") ?? undefined;
     void (async () => {
+      let pluginAuth: Awaited<ReturnType<typeof authorizePluginEndpoint>>;
       try {
-        await authorizePluginEndpoint(
+        pluginAuth = await authorizePluginEndpoint(
           req,
           authCtx.sql,
           { noAuthLoopback: authCtx.noAuthLoopback, nowMs: authCtx.now() },
           ep.auth,
           ep.pluginName,
+          {
+            acceptJupyterToken: ep.acceptJupyterToken === true,
+            deferScopeToHandler: ep.deferScopeToHandler === true,
+            ...(queryToken !== undefined ? { queryToken } : {}),
+          },
         );
       } catch (err) {
         if (isThermiteError(err) && err.code === "UNAUTHORIZED")
           return endWs(socket, "401 Unauthorized");
         return endWs(socket, "403 Forbidden");
       }
+      if (
+        ep.auth !== "public" &&
+        pluginAuth?.grant?.id.startsWith("session:") &&
+        !isAllowedWsOrigin(req, true)
+      ) {
+        return endWs(socket, "403 Forbidden");
+      }
+      const negotiatedSubprotocol = negotiateWsSubprotocol(
+        parseRequestedWsProtocols(req),
+        ep.subprotocols,
+      );
+      if (pluginAuth?.grant) {
+        const authLabel =
+          ep.auth === "owner"
+            ? "owner"
+            : typeof ep.auth === "object" && ep.auth !== null
+              ? ep.auth.capability
+              : String(ep.auth ?? "unknown");
+        const scope = {
+          actor: pluginAuth.principalId,
+          method: "WS",
+          path: p,
+          pluginName: ep.pluginName,
+          auth: authLabel,
+          ...(negotiatedSubprotocol ? { subprotocol: negotiatedSubprotocol } : {}),
+        };
+        await authCtx.sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date(pluginAuth.nowMs).toISOString()},${`plugin.socket.${ep.pluginName}`},${authLabel},${pluginAuth.principalId},${pluginAuth.grant.principalKind},${pluginAuth.grant.id},${true},${null},${JSON.stringify(scope)}::jsonb)`.catch(
+          () => {},
+        );
+      }
       if (socket.destroyed) return;
-      wss.handleUpgrade(req, socket, head, (ws) => {
+      matchedSocketByReq.set(req, ep);
+      const maxPayload = ep.maxPayloadBytes ?? DEFAULT_PLUGIN_WS_MAX_PAYLOAD_BYTES;
+      getWss(maxPayload).handleUpgrade(req, socket, head, (ws) => {
         const ac = new AbortController();
+        ws.on("error", () => {
+          ac.abort();
+        });
         ws.on("close", () => ac.abort());
         const sock = {
           send: (d: S | Uint8Array) => ws.send(d),
           close: (c?: number, r?: S) => ws.close(c, r),
           onMessage: (cb: (d: S | Uint8Array) => void) =>
-            ws.on("message", (raw, bin) => cb(bin ? (raw as Buffer) : String(raw))),
+            ws.on("message", (raw, bin) =>
+              cb(toWsMessagePayload(raw as Buffer | ArrayBuffer | Buffer[], bin)),
+            ),
           onClose: (cb: () => void) => ws.on("close", cb),
         };
-        const out = ep.handler(sock, { path: p, headers: flatHeaders(req), signal: ac.signal });
+        const routeAuth = toRouteAuthMeta(pluginAuth);
+        const hasCapability = (cap: Capability): boolean =>
+          Boolean(
+            pluginAuth?.grant &&
+              checkPolicyAccess(pluginAuth.grant, cap, authCtx.now(), {
+                installedPluginPrefixes: [ep.pluginName],
+                ...(pluginAuth.callerKind ? { callerKind: pluginAuth.callerKind } : {}),
+              }).ok,
+          );
+        const out = ep.handler(sock, {
+          path: p,
+          headers: flatHeaders(req),
+          signal: ac.signal,
+          params,
+          query,
+          ...(routeAuth ? { auth: routeAuth } : {}),
+          ...(pluginAuth?.grant ? { grant: pluginAuth.grant } : {}),
+          hasCapability,
+          ...(ws.protocol ? { subprotocol: ws.protocol } : {}),
+        });
         void Promise.resolve(out).catch(() => ws.close(1011));
       });
     })();
@@ -441,7 +556,12 @@ function attachPluginWs(
   server.on("upgrade", onUpgrade);
   return async () => {
     server.off("upgrade", onUpgrade);
-    await new Promise<void>((r) => wss.close(() => r()));
+    await Promise.all(
+      [...wssByMaxPayload.values()].map(
+        (wss) => new Promise<void>((resolve) => wss.close(() => resolve())),
+      ),
+    );
+    wssByMaxPayload.clear();
   };
 }
 export async function createControlServer(opts: ControlServerOptions): Promise<ControlServer> {
@@ -657,6 +777,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       ? {
           ...bus,
           ...(bus.natsAdmin ? { natsAdmin: bus.natsAdmin } : {}),
+          ...(bus.notebookBus ? { notebookBus: bus.notebookBus } : {}),
           publishLive: (subject, payload) => {
             const seq = liveBuffer.recordSubject(subject, payload, now());
             const wirePayload =

@@ -1,7 +1,7 @@
 import type * as A from "../api/index.ts";
 import { assertPluginCapability } from "../api/index.ts";
 import { ThermiteError, type ThermiteErrorCode } from "../errors.ts";
-import type { DomainEvent } from "../machine/index.ts";
+import type { DomainEvent, ExternalMachineLease } from "../machine/index.ts";
 import { type Capability, CORE_CAPABILITIES, type PolicyGrant } from "../policy/index.ts";
 import {
   type AgentExtensionContext,
@@ -27,13 +27,21 @@ type WT = W.WallSelfTestTargets;
 type Ok = { ok: boolean };
 type Proof<V, R> = { value: V; verified: boolean; report: R | null };
 type PM<V, R> = Map<string, Proof<V, R>>;
-type Ep<H> = {
+type EpBase<H> = {
   pluginName: string;
-  method?: string;
   path: string;
   fullPath: string;
   handler: H;
   auth?: T.PluginEndpointAuth;
+  acceptJupyterToken?: boolean;
+  deferScopeToHandler?: boolean;
+};
+export type RegisteredPluginRoute = EpBase<T.PluginRoute> & {
+  method: string;
+};
+export type RegisteredPluginSocket = EpBase<T.PluginSocketHandler> & {
+  subprotocols?: readonly string[];
+  maxPayloadBytes?: number;
 };
 type EvFn = (ev: DomainEvent) => void | Promise<void>;
 type Cleanup = () => void | Promise<void>;
@@ -83,27 +91,103 @@ function normalizeEndpointAuth(
   throw err("VALIDATION_ERROR", "Invalid plugin endpoint auth option.");
 }
 
-function mount<H>(
-  plugin: string,
-  raw: string,
-  handler: H,
-  method?: string,
-  opts?: T.PluginEndpointOptions,
-) {
+const BAD_WS_SUBPROTOCOL_RE = /[\s,\p{Cc}]/u;
+
+function normalizeSubprotocols(
+  subprotocols: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (subprotocols === undefined) return undefined;
+  if (!Array.isArray(subprotocols)) {
+    throw err("VALIDATION_ERROR", "Socket subprotocols must be an array of strings.");
+  }
+  const normalized: string[] = [];
+  for (const raw of subprotocols) {
+    if (typeof raw !== "string") {
+      throw err("VALIDATION_ERROR", "Socket subprotocol must be a string.");
+    }
+    const proto = raw.trim();
+    if (!proto || BAD_WS_SUBPROTOCOL_RE.test(proto)) {
+      throw err("VALIDATION_ERROR", `Invalid WebSocket subprotocol "${raw}".`);
+    }
+    if (!normalized.includes(proto)) normalized.push(proto);
+  }
+  return Object.freeze(normalized);
+}
+
+function normalizeMaxPayloadBytes(maxPayloadBytes: number | undefined): number | undefined {
+  if (maxPayloadBytes === undefined) return undefined;
+  if (
+    typeof maxPayloadBytes !== "number" ||
+    !Number.isSafeInteger(maxPayloadBytes) ||
+    maxPayloadBytes <= 0
+  ) {
+    throw err("VALIDATION_ERROR", "Socket maxPayloadBytes must be a positive integer.");
+  }
+  return maxPayloadBytes;
+}
+
+function normalizeAcceptJupyterToken(value: boolean | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw err("VALIDATION_ERROR", "Endpoint acceptJupyterToken must be a boolean.");
+  }
+  return value;
+}
+
+function normalizeDeferScopeToHandler(value: boolean | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw err("VALIDATION_ERROR", "Endpoint deferScopeToHandler must be a boolean.");
+  }
+  return value;
+}
+
+function mountBase(plugin: string, raw: string, opts?: T.RouteOpts) {
   const path = raw.trim().replace(/^\/?/, "/");
   if (/\0|(?:^|\/)\.\.(?:\/|$)/.test(path)) throw err("VALIDATION_ERROR", `Bad path "${raw}"`);
   const auth = normalizeEndpointAuth(plugin, opts?.auth);
+  const acceptJupyterToken = normalizeAcceptJupyterToken(opts?.acceptJupyterToken);
+  const deferScopeToHandler = normalizeDeferScopeToHandler(opts?.deferScopeToHandler);
   const fullPath = `/v1/plugins/${plugin}${path === "/" ? "" : path}`;
-  const m = method?.toUpperCase();
-  const entry: Ep<H> = {
+  return {
     pluginName: plugin,
-    ...(m ? { method: m } : {}),
     path,
     fullPath,
-    handler,
     ...(auth !== undefined ? { auth } : {}),
+    ...(acceptJupyterToken !== undefined ? { acceptJupyterToken } : {}),
+    ...(deferScopeToHandler !== undefined ? { deferScopeToHandler } : {}),
   };
-  return { key: m ? `${m} ${fullPath}` : fullPath, entry };
+}
+
+function mountRoute(
+  plugin: string,
+  method: string,
+  raw: string,
+  handler: T.PluginRoute,
+  opts?: T.RouteOpts,
+) {
+  const base = mountBase(plugin, raw, opts);
+  const m = method.toUpperCase();
+  const entry: RegisteredPluginRoute = { ...base, method: m, handler };
+  return { key: `${m} ${base.fullPath}`, entry };
+}
+
+function mountSocket(
+  plugin: string,
+  raw: string,
+  handler: T.PluginSocketHandler,
+  opts?: T.SocketOpts,
+) {
+  const base = mountBase(plugin, raw, opts);
+  const subprotocols = normalizeSubprotocols(opts?.subprotocols);
+  const maxPayloadBytes = normalizeMaxPayloadBytes(opts?.maxPayloadBytes);
+  const entry: RegisteredPluginSocket = {
+    ...base,
+    handler,
+    ...(subprotocols !== undefined ? { subprotocols } : {}),
+    ...(maxPayloadBytes !== undefined ? { maxPayloadBytes } : {}),
+  };
+  return { key: base.fullPath, entry };
 }
 function satisfiesRange(ver: string, range: string): boolean {
   const r = range.trim();
@@ -164,10 +248,14 @@ export function createPluginHost(opts: PluginHostOptions) {
   const loaded = new Map<string, Loaded>();
   const kbIndexed: ((ev: K.KbItemIndexedEvent) => Promise<void>)[] = [];
   const eventSubs: { filter: DomainEvent["type"] | "*"; handler: EvFn }[] = [];
+  const resourceLeaseProviders = new Set<{
+    readonly pluginName: string;
+    readonly fn: T.ResourceLeaseProvider;
+  }>();
   const reg = {
     actions: new Map<string, A.PluginActionBinding>(),
-    routes: new Map<string, Ep<T.PluginRoute>>(),
-    sockets: new Map<string, Ep<T.PluginSocketHandler>>(),
+    routes: new Map<string, RegisteredPluginRoute>(),
+    sockets: new Map<string, RegisteredPluginSocket>(),
     kb: { lanes: new Map<string, K.KbSearchLane>(), extractors: [] as K.KbExtractor[] },
     harnesses: new Map<string, HarnessPlugin>(),
     devices: new Map<string, T.DevicePlugin>(),
@@ -218,7 +306,7 @@ export function createPluginHost(opts: PluginHostOptions) {
         if (i >= 0) a.splice(i, 1);
       });
     };
-    const putEp = <H>(m: Map<string, Ep<H>>, r: { key: string; entry: Ep<H> }, lbl: string) =>
+    const putEp = <E>(m: Map<string, E>, r: { key: string; entry: E }, lbl: string) =>
       put(m, r.key, r.entry, lbl);
 
     const api: T.PluginApi = {
@@ -258,8 +346,8 @@ export function createPluginHost(opts: PluginHostOptions) {
         rec.undo.push(() => opts.unregisterPluginActions?.(name));
         for (const b of bindings) put(reg.actions, b.def.name, b, "Action");
       },
-      route: (m, raw, h, o) => putEp(reg.routes, mount(name, raw, h, m, o), "Route"),
-      socket: (raw, h, o) => putEp(reg.sockets, mount(name, raw, h, undefined, o), "Socket"),
+      route: (m, raw, h, o) => putEp(reg.routes, mountRoute(name, m, raw, h, o), "Route"),
+      socket: (raw, h, o) => putEp(reg.sockets, mountSocket(name, raw, h, o), "Socket"),
       callAction: async (act, input, callerGrant) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
         if (callerGrant !== undefined) {
@@ -308,6 +396,19 @@ export function createPluginHost(opts: PluginHostOptions) {
           { ...ext, id: extId, pluginName: name },
           "AgentRoleExtension",
         );
+      },
+      registerResourceLeaseProvider: (fn) => {
+        if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        if (typeof fn !== "function") {
+          throw err("VALIDATION_ERROR", "ResourceLeaseProvider must be a function.");
+        }
+        const entry = { pluginName: name, fn };
+        resourceLeaseProviders.add(entry);
+        const unregister = () => {
+          resourceLeaseProviders.delete(entry);
+        };
+        rec.undo.push(unregister);
+        return unregister;
       },
       isOfflineMode: async () => Boolean(await opts.isOfflineMode?.()),
       dispatchMachineArtifactOp: async (req) => {
@@ -393,6 +494,19 @@ export function createPluginHost(opts: PluginHostOptions) {
     ],
     agentExtensions: reg.agentExtensions as ReadonlyMap<string, AgentRoleExtension>,
     getAgentExtensions: (): readonly AgentRoleExtension[] => [...reg.agentExtensions.values()],
+    getExternalMachineLeases: (machineId?: string): readonly ExternalMachineLease[] => {
+      const out: ExternalMachineLease[] = [];
+      for (const entry of [...resourceLeaseProviders]) {
+        const leases = entry.fn();
+        if (!Array.isArray(leases)) continue;
+        for (const lease of leases) {
+          if (!lease) continue;
+          if (machineId !== undefined && lease.machineId !== machineId) continue;
+          out.push(lease);
+        }
+      }
+      return out;
+    },
     isOfflineMode: async (): Promise<boolean> => Boolean(await opts.isOfflineMode?.()),
     resolveAgentExtensions: async (
       ctx: Omit<AgentExtensionContext, "offlineMode"> & { readonly offlineMode?: boolean },

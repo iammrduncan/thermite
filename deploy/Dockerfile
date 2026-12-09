@@ -15,6 +15,9 @@ COPY packages/design-system/package.json ./packages/design-system/
 
 RUN npm ci
 
+COPY scripts/build-notebooks-ui.mjs ./scripts/build-notebooks-ui.mjs
+RUN node scripts/build-notebooks-ui.mjs --out /tmp/notebooks-ui-dist
+
 COPY packages ./packages
 COPY plugins ./plugins
 COPY examples ./examples
@@ -23,7 +26,7 @@ COPY docs/v1-quickstart.md ./docs/
 COPY docs/reference ./docs/reference
 COPY docs/plan/v1 ./docs/plan/v1
 
-RUN npm run build:ui && npm prune --omit=dev
+RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runtime
 
@@ -48,6 +51,7 @@ ENV NODE_ENV=production \
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages ./packages
+COPY --from=builder /tmp/notebooks-ui-dist ./packages/control/src/plugins/notebooks/jupyter-ui/dist
 COPY --from=builder /app/plugins ./plugins
 COPY --from=builder /app/examples ./examples
 

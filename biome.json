@@ -11,6 +11,7 @@
       "!node_modules",
       "!packages/*/dist",
       "!packages/*/node_modules",
+      "!!packages/control/src/plugins/notebooks/jupyter-ui/dist",
       "!plugins/*/dist",
       "!plugins/*/node_modules",
       "!packages/design-system/src/primitives",

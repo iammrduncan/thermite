@@ -46,6 +46,7 @@ import { handleMcpRpc, rpcError, stripLegacyActionInput } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_JUPYTER_BODY = 10 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
   VALIDATION_ERROR: -32700,
   FORBIDDEN: -32003,
@@ -757,12 +758,19 @@ async function readJson(req: IncomingMessage, maxBytes = MAX_BODY): Promise<unkn
 }
 export function matchPath(tpl: S, path: S): StrMap | null {
   const [ts, ps] = [tpl.split("/").filter(Boolean), path.split("/").filter(Boolean)];
-  if (ts.length !== ps.length) return null;
-  for (let i = 0; i < ts.length; i++) {
+  const lastTpl = ts[ts.length - 1];
+  const hasWildcard = typeof lastTpl === "string" && lastTpl.startsWith("*");
+  if (hasWildcard) {
+    if (ps.length < ts.length) return null;
+  } else if (ts.length !== ps.length) {
+    return null;
+  }
+  const fixedLen = hasWildcard ? ts.length - 1 : ts.length;
+  for (let i = 0; i < fixedLen; i++) {
     if (!ts[i]?.startsWith(":") && ts[i] !== ps[i]) return null;
   }
   const out: StrMap = {};
-  for (let i = 0; i < ts.length; i++) {
+  for (let i = 0; i < fixedLen; i++) {
     const [t = "", p = ""] = [ts[i], ps[i]];
     if (!t.startsWith(":")) continue;
     try {
@@ -771,7 +779,50 @@ export function matchPath(tpl: S, path: S): StrMap | null {
       throw new ThermiteError("VALIDATION_ERROR", "Malformed URI encoding in route parameter.");
     }
   }
+  if (hasWildcard && lastTpl) {
+    const key = lastTpl.length > 1 ? lastTpl.slice(1) : "*";
+    const tail: string[] = [];
+    for (let i = fixedLen; i < ps.length; i++) {
+      try {
+        tail.push(decodeURIComponent(ps[i] ?? ""));
+      } catch {
+        throw new ThermiteError("VALIDATION_ERROR", "Malformed URI encoding in route parameter.");
+      }
+    }
+    out[key] = tail.join("/");
+  }
   return out;
+}
+
+export function selectBestPluginEndpoint<T extends Readonly<{ fullPath: S }>>(
+  endpoints: Iterable<T>,
+  path: S,
+  predicate?: (ep: T) => boolean,
+): { ep: T; params: StrMap } | null {
+  let best: {
+    ep: T;
+    params: StrMap;
+    wildcard: boolean;
+    literalCount: number;
+    segmentCount: number;
+  } | null = null;
+  for (const ep of endpoints) {
+    if (predicate && !predicate(ep)) continue;
+    const params = matchPath(ep.fullPath, path);
+    if (!params) continue;
+    const segs = ep.fullPath.split("/").filter(Boolean);
+    const wildcard = segs.length > 0 && (segs[segs.length - 1]?.startsWith("*") ?? false);
+    const literalCount = segs.filter((s) => !s.startsWith(":") && !s.startsWith("*")).length;
+    const segmentCount = segs.length;
+    const isBetter =
+      !best ||
+      (best.wildcard && !wildcard) ||
+      (best.wildcard === wildcard &&
+        (literalCount > best.literalCount ||
+          (literalCount === best.literalCount && segmentCount > best.segmentCount)));
+    if (isBetter) best = { ep, params, wildcard, literalCount, segmentCount };
+  }
+  return best ? { ep: best.ep, params: best.params } : null;
 }
 function coerceQuery(def: Api.ActionDef, sp: URLSearchParams): Obj {
   const props = (Api.actionToJsonSchema(def).properties ?? {}) as Record<S, Obj>;
@@ -799,7 +850,7 @@ async function peekJoin(sql: PluginSql, b: Obj, nowMs: number) {
 
 export { isDirectOwnerSessionAuth, isOwnerSessionAuth } from "@thermite/core/api";
 
-function toRouteAuthMeta(auth: Api.DoorAuth | null): RouteAuthMeta | undefined {
+export function toRouteAuthMeta(auth: Api.DoorAuth | null): RouteAuthMeta | undefined {
   if (!auth) return undefined;
   const role = auth.callerKind ?? auth.grant?.principalKind;
   const authMethod = auth.principalId.startsWith("token:")
@@ -817,12 +868,59 @@ function toRouteAuthMeta(auth: Api.DoorAuth | null): RouteAuthMeta | undefined {
   };
 }
 
+export type AuthorizePluginEndpointOptions = Readonly<{
+  acceptJupyterToken?: boolean;
+  deferScopeToHandler?: boolean;
+  queryToken?: S;
+}>;
+
+function extractQueryToken(req: A.RequestLike & { readonly url?: S }, explicit?: S): S | undefined {
+  if (explicit !== undefined) return explicit.trim() || undefined;
+  const rawUrl = req.url;
+  if (!rawUrl?.includes("?")) return undefined;
+  try {
+    const tok = new URL(rawUrl, "http://localhost").searchParams.get("token")?.trim();
+    return tok || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeJupyterTokenRequest(
+  req: A.RequestLike & { readonly url?: S },
+  opts?: AuthorizePluginEndpointOptions,
+): A.RequestLike {
+  if (opts?.acceptJupyterToken !== true) return req;
+  const rawAuth = Array.isArray(req.headers.authorization)
+    ? req.headers.authorization[0]
+    : req.headers.authorization;
+  const authHdr = rawAuth?.trim();
+  if (authHdr) {
+    if (/^Bearer\s+/i.test(authHdr)) return req;
+    const jupTok = /^token\s+(.+)$/i.exec(authHdr)?.[1]?.trim();
+    if (!jupTok) return req;
+    return {
+      headers: { ...req.headers, authorization: `Bearer ${jupTok}` },
+      socket: req.socket,
+    };
+  }
+  const rawCookie = Array.isArray(req.headers.cookie) ? req.headers.cookie[0] : req.headers.cookie;
+  if (A.parseCookies(rawCookie)[A.SESSION_COOKIE_NAME]) return req;
+  const queryTok = extractQueryToken(req, opts.queryToken);
+  if (!queryTok) return req;
+  return {
+    headers: { ...req.headers, authorization: `Bearer ${queryTok}` },
+    socket: req.socket,
+  };
+}
+
 export async function authorizePluginEndpoint(
-  req: A.RequestLike,
+  req: A.RequestLike & { readonly url?: S },
   sql: PluginSql,
   authOpts: A.AuthenticateOptions,
   endpointAuth: PluginEndpointAuth | undefined,
   pluginName?: S,
+  opts?: AuthorizePluginEndpointOptions,
 ): Promise<Api.DoorAuth | null> {
   A.assertNotInternalCaller(req);
   if (!endpointAuth) {
@@ -832,7 +930,8 @@ export async function authorizePluginEndpoint(
     );
   }
   if (endpointAuth === "public") return null;
-  const auth = await A.authenticateRequest(req, sql, authOpts);
+  const effReq = normalizeJupyterTokenRequest(req, opts);
+  const auth = await A.authenticateRequest(effReq, sql, authOpts);
   if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Authentication required.");
   if (endpointAuth === "authenticated") return auth;
   if (endpointAuth === "owner") {
@@ -846,11 +945,32 @@ export async function authorizePluginEndpoint(
     }
     return auth;
   }
+  const mOpts = pluginName ? { installedPluginPrefixes: [pluginName] } : undefined;
+  const caller = auth.callerKind ? { callerKind: auth.callerKind } : {};
+  if (opts?.deferScopeToHandler === true) {
+    const access = checkPolicyAccess(auth.grant, endpointAuth.capability, auth.nowMs, {
+      ...mOpts,
+      ...caller,
+    });
+    if (!access.ok) throw new ThermiteError(access.code, access.reason);
+    if (
+      !endpointAuth.capability.startsWith("kb:") &&
+      access.grant.scope?.collectionIds !== undefined &&
+      access.grant.scope.runIds === undefined &&
+      access.grant.scope.campaignIds === undefined
+    ) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        "Collection-scoped grant cannot access non-KB capabilities.",
+      );
+    }
+    return auth;
+  }
   const dec = evaluatePolicy(
     auth.grant,
-    { capability: endpointAuth.capability, principalId: auth.principalId },
+    { capability: endpointAuth.capability, principalId: auth.principalId, ...caller },
     auth.nowMs,
-    pluginName ? { installedPluginPrefixes: [pluginName] } : undefined,
+    mOpts,
   );
   if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
   return auth;
@@ -1473,18 +1593,31 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return send(status, out, headers);
       }
       if (pluginHost && p.startsWith("/v1/plugins/")) {
-        for (const ep of pluginHost.routes.values()) {
-          if (ep.method !== method || !matchPath(ep.fullPath, p)) continue;
+        const matched = selectBestPluginEndpoint(
+          pluginHost.routes.values(),
+          p,
+          (ep) => ep.method === method,
+        );
+        if (matched) {
+          const { ep, params } = matched;
+          const queryToken = url.searchParams.get("token") ?? undefined;
           const pluginAuth = await authorizePluginEndpoint(
             req,
             sql,
             authOpts(),
             ep.auth,
             ep.pluginName,
+            {
+              acceptJupyterToken: ep.acceptJupyterToken === true,
+              deferScopeToHandler: ep.deferScopeToHandler === true,
+              ...(queryToken !== undefined ? { queryToken } : {}),
+            },
           );
           const ac = new AbortController();
           res.on("close", () => ac.abort());
-          const body = method === "GET" || method === "HEAD" ? undefined : await readJson(req);
+          const maxBodyBytes = ep.acceptJupyterToken === true ? MAX_JUPYTER_BODY : MAX_BODY;
+          const body =
+            method === "GET" || method === "HEAD" ? undefined : await readJson(req, maxBodyBytes);
           const [headers, query] = [flatHeaders(req), Object.fromEntries(url.searchParams)];
           const { signal } = ac;
           const isMutating =
@@ -1519,9 +1652,11 @@ export function createRestHandler(opts: RestHandlerOptions) {
               path: p,
               headers,
               query,
+              params,
               body,
               signal,
               ...(routeAuth ? { auth: routeAuth } : {}),
+              ...(pluginAuth?.grant ? { grant: pluginAuth.grant } : {}),
             });
           } catch (handlerErr) {
             const errStatus = isThermiteError(handlerErr) ? handlerErr.status : 500;

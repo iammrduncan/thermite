@@ -241,6 +241,8 @@ export type MachineRuntimeCapabilities = R<{
   artifactCacheLimitBytes?: number;
   artifactProviders?: Strs;
   ctrlLane?: boolean;
+  notebooksSupported?: boolean;
+  allowNotebookEgress?: boolean;
 }>;
 export type MachineArtifactInfo = R<{
   name: string;

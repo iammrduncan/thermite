@@ -64,10 +64,17 @@ export function runnerPrincipal(machineId: string): NKeyPrincipalSpec {
       `t.machine.${id}.hb`,
       `t.machine.${id}.job.result`,
       `t.machine.${id}.job.*.live`,
+      `t.machine.${id}.nb.ctrl.reply`,
+      `t.machine.${id}.nb.*.out`,
       ...jsConsumer("JOBS", `runner-${id}`),
       ...jsConsumer("JOBS", `runner-${id}-ctrl`),
     ],
-    [`_INBOX.m.${id}.>`, `t.machine.${id}.cancel`],
+    [
+      `_INBOX.m.${id}.>`,
+      `t.machine.${id}.cancel`,
+      `t.machine.${id}.nb.ctrl`,
+      `t.machine.${id}.nb.*.in`,
+    ],
   );
 }
 
