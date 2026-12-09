@@ -1933,8 +1933,10 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       });
 
       let seenPrompt = "";
+      let seenTeacherInstructions = "";
       const harness = makeScriptedHarness(async function* (spec, prompt) {
         seenPrompt = prompt;
+        if (spec.sessionId.includes("teacher")) seenTeacherInstructions = spec.instructions;
         const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
         if (submit) {
           await submit.execute(
@@ -1975,6 +1977,22 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       assert.ok(
         !seenPrompt.includes("EXPIRED_DIRECTIVE_TEXT"),
         "expired directive must be excluded from advisor prompt",
+      );
+      await runner.runAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "teacher",
+          targetId: "att-1",
+          reason: "periodic",
+          deadlineAt: 5_000,
+        },
+        record.getState(),
+      );
+      assert.match(
+        seenTeacherInstructions,
+        /refusal stubs?|missing-interface/i,
+        "teacher instructions must tell Teacher to turn refusal stubs / missing-interface stalls into concrete implementation ideas",
       );
 
       // MED-03: bootstrap harness events carry sessionId and role="teacher"

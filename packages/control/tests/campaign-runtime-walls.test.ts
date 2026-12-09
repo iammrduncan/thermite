@@ -1259,6 +1259,16 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
     assert.match(prompt, /Recent runner feedback \(Epoch 2\):/);
     assert.match(prompt, /Feature '\.bf16' requires \.target sm_80 or higher/);
     assert.doesNotMatch(prompt, /old epoch failure/);
+
+    // Anti-refusal + virtual-bash run_experiment guidance when enableWorkerPreview is active
+    assert.match(instructions, /refusal stubs?/i);
+    assert.match(instructions, /implement.*missing.*(?:runtime|CLI|telemetry|features|hooks)/i);
+    const { instructions: previewInstr } = buildWorkerPrompts(parsed.manifest, run, 3, state, {
+      enableWorkerPreview: true,
+    });
+    assert.match(previewInstr, /virtual shell/i);
+    assert.match(previewInstr, /run_experiment/);
+    assert.match(previewInstr, /build.*check.*goalIds|goalIds/i);
   });
 
   test("HIGH-12: failed Epoch 2 epochBaseline retries on runs.resume before any worker trial runs", async () => {

@@ -1513,11 +1513,11 @@ export function buildWorkerPrompts(
 ) {
   const editable = manifest.editable_paths.join(", ");
   const previewNote = extra?.enableWorkerPreview
-    ? " You may call run_experiment mid-turn to run a fast advisory preview against public checks on your current edits before finishing."
+    ? " Local bash is a lightweight virtual shell without compilers, Python, or GPUs; call run_experiment (passing build, check, and/or goalIds) mid-turn to compile, syntax-check, and validate targeted public checks inside the provisioned container before ending your turn instead of submitting blind."
     : "";
   const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with read_attempt_diff/read_attempt_logs, enqueue follow-up leads with propose_idea, and apply concrete changes to the editable paths using edit_file or write_file before ending your turn.${previewNote} Do not finish without modifying files.`;
   const remoteExecNote =
-    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). After you finish editing files, Thermite automatically commits your patch and runs build, check, and evaluation commands remotely inside the provisioned runner container. Never stop or submit blocker documents because tools, GPUs, or mounted paths are absent locally — diagnose the code and runner feedback and apply concrete code fixes.";
+    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). After you finish editing files, Thermite automatically commits your patch and runs build, check, and evaluation commands remotely inside the provisioned runner container. Never stop or submit blocker documents because tools, GPUs, or mounted paths are absent locally — diagnose the code and runner feedback and apply concrete code fixes. Never fabricate fake metrics or synthetic receipts, AND never submit refusal stubs that unconditionally raise/exit because a runtime, CLI, or telemetry hook does not exist yet: you own the code inside editable_paths, so implement any missing runtime, CLI, or telemetry hooks directly in source and wire the harness to execute real verification.";
 
   const envParts: string[] = [];
   for (const m of manifest.runtime?.mounts ?? []) {

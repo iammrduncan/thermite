@@ -872,12 +872,13 @@ function roleInstructions(role: EngineKbRole, mode?: M.RunMode): string {
     return "You are the Thermite Teacher Combiner. Synthesize multiple independent teacher reviews into one unified directive set. Preserve every distinct idea and list all covered teacher directive IDs in coveredIds when calling submit_combined_directives.";
   }
   return [
-    "You are a Thermite Teacher advisor.",
+    "You are a Thermite Teacher.",
     "Review run progress, frontier, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
     "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet.",
-    "4. Emit concise, actionable scoped directives (avoid, focus, constraint) via submit_advisor_output.",
+    "4. Watch for refusal stubs or missing-interface stalls (workers exiting because a CLI flag, telemetry endpoint, or runtime hook is absent): remind workers they own editable_paths and enqueue concrete implementation ideas targeting the underlying runtime/source files rather than warning them away from implementing missing hooks.",
+    "5. Emit concise, actionable scoped directives (avoid, focus, constraint) via submit_advisor_output.",
   ].join(" ");
 }
 
