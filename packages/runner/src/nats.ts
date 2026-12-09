@@ -1,4 +1,4 @@
-import { type Consumer, jetstream } from "@nats-io/jetstream";
+import { type Consumer, type ConsumerMessages, jetstream } from "@nats-io/jetstream";
 import type * as NC from "@nats-io/nats-core";
 import { nkeyAuthenticator, wsconnect } from "@nats-io/nats-core";
 import { fromSeed } from "@nats-io/nkeys";
@@ -8,6 +8,12 @@ import type * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import WsWebSocket from "ws";
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
+
+export const DEFAULT_RUNNER_PING_INTERVAL_MS = 10_000;
+export const DEFAULT_RUNNER_MAX_PING_OUT = 2;
+export const DEFAULT_RUNNER_RECONNECT_WAIT_MS = 1_000;
+export const DEFAULT_RUNNER_MAX_RECONNECT_DELAY_MS = 10_000;
+export const DEFAULT_RUNNER_MAX_RECONNECT_ATTEMPTS = -1;
 
 type R<T> = Readonly<T>;
 type Limits = R<{
@@ -149,7 +155,15 @@ type N5 = {
   runnerVersion?: string;
   signal?: AbortSignal;
 };
-export type NatsRunnerBusOptions = R<N1 & N2 & N3 & N4 & N5>;
+type N6 = {
+  pingIntervalMs?: number;
+  maxPingOut?: number;
+  reconnectTimeWaitMs?: number;
+  maxReconnectDelayMs?: number;
+  maxReconnectAttempts?: number;
+  onReconnect?: () => void | Promise<void>;
+};
+export type NatsRunnerBusOptions = R<N1 & N2 & N3 & N4 & N5 & N6>;
 
 const [enc, dec] = [new TextEncoder(), new TextDecoder()];
 const encodeJson = (data: unknown, max?: number) => {
@@ -168,11 +182,41 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const mid = opts.machineId;
   const defaultRunnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
   const auth = nkeyAuthenticator(seedBytes);
+  const connectTimeoutMs = Math.max(50, Math.round(opts.connectTimeoutMs ?? 3_000));
+  const reconnectBaseMs = Math.max(
+    10,
+    Math.round(opts.reconnectTimeWaitMs ?? DEFAULT_RUNNER_RECONNECT_WAIT_MS),
+  );
+  const reconnectMaxMs = Math.max(
+    reconnectBaseMs,
+    Math.round(opts.maxReconnectDelayMs ?? DEFAULT_RUNNER_MAX_RECONNECT_DELAY_MS),
+  );
+  const pingInterval = Math.max(
+    50,
+    Math.round(opts.pingIntervalMs ?? DEFAULT_RUNNER_PING_INTERVAL_MS),
+  );
+  const maxPingOut = Math.max(1, Math.round(opts.maxPingOut ?? DEFAULT_RUNNER_MAX_PING_OUT));
+  const maxReconnectAttempts = opts.maxReconnectAttempts ?? DEFAULT_RUNNER_MAX_RECONNECT_ATTEMPTS;
+
+  let reconnectAttempts = 0;
+  const computeReconnectDelayMs = (attempt: number): number => {
+    const raw = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.min(Math.max(0, attempt), 6));
+    const jitter = Math.floor(Math.random() * Math.max(1, Math.round(raw * 0.2)));
+    return Math.min(reconnectMaxMs, raw + jitter);
+  };
+
   const base = {
     name: `runner:${mid}`,
     authenticator: auth,
     inboxPrefix: `_INBOX.m.${mid}`,
-    timeout: opts.connectTimeoutMs ?? 3_000,
+    timeout: connectTimeoutMs,
+    reconnect: true,
+    maxReconnectAttempts,
+    reconnectTimeWait: reconnectBaseMs,
+    reconnectDelayHandler: () => computeReconnectDelayMs(reconnectAttempts),
+    pingInterval,
+    maxPingOut,
+    ignoreAuthErrorAbort: true,
   };
   const active = opts.transportFactory
     ? await opts.transportFactory({
@@ -191,13 +235,23 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const tryTls = () =>
     (opts.tlsConnect ?? connect)({ ...base, servers: [natsUrl], ...(tls ? { tls } : {}) });
   const tryWs = (url: string, factory?: NC.WsSocketFactory) => {
-    const wsOpts = opts.caPem ? { ca: opts.caPem } : undefined;
+    const wsOpts: WsWebSocket.ClientOptions = {
+      handshakeTimeout: connectTimeoutMs,
+      ...(opts.caPem ? { ca: opts.caPem } : {}),
+    };
     // Safety: `ws` implements the DOM WebSocket surface (`binaryType`, `on*`, `send`, `close`) expected by `@nats-io/nats-core`.
     const inner: NC.WsSocketFactory =
       factory ??
-      (async (u) => ({ socket: new WsWebSocket(u, wsOpts) as unknown as globalThis.WebSocket }));
+      (async (u) => {
+        const sock = new WsWebSocket(u, wsOpts);
+        // Guard against uncaught EventEmitter 'error' crashes if WsTransport._cleanup()
+        // detaches sock.onerror while ws is still aborting a CONNECTING handshake.
+        sock.on("error", () => {});
+        return { socket: sock as unknown as globalThis.WebSocket };
+      });
     let factoryErr: unknown;
     const wsFactory: NC.WsSocketFactory = async (u, o) => {
+      factoryErr = undefined;
       try {
         return await inner(u, o);
       } catch (err) {
@@ -232,33 +286,252 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
         return [await tryWs(opts.wsFallbackUrl), "wss"];
       });
   };
-  const [nc, transport] = await dial().catch(async (err) => {
+  const [initialNc, initialTransport] = await dial().catch(async (err) => {
     await active?.close().catch(() => {});
     throw err;
   });
-  const js = jetstream(nc);
-  const subs = new Set<NC.Subscription>();
+
+  let nc: NC.NatsConnection = initialNc;
+  let js = jetstream(initialNc);
+  let currentTransport: "tls" | "wss" = initialTransport;
+  let connected = true;
+  let closing = false;
   let consumer: Consumer | null = null;
   let ctrlConsumer: Consumer | null = null;
-  let closing = false;
+  let lastHeartbeat: RunnerHeartbeat | null = null;
+  let redialPromise: Promise<void> | null = null;
+  let cancelRedialSleep: (() => void) | null = null;
+  let closePromise: Promise<void> | null = null;
+
+  type CancelRegistration = {
+    handler: CancelFn;
+    sub: NC.Subscription | null;
+    active: boolean;
+  };
+  const cancelRegs = new Set<CancelRegistration>();
+  const activePulls = new Set<ConsumerMessages>();
+
+  const buildHeartbeatPayload = (hb: RunnerHeartbeat): RunnerHeartbeat => {
+    const hbVersion = normalizeRunnerVersion(hb.runnerVersion) ?? defaultRunnerVersion;
+    return {
+      ...hb,
+      runnerVersion: hbVersion,
+      ...(!hb.transport && tLabel ? { transport: tLabel } : {}),
+    };
+  };
+
+  const abortActivePulls = (reason: string) => {
+    consumer = null;
+    ctrlConsumer = null;
+    for (const iter of [...activePulls]) {
+      activePulls.delete(iter);
+      iter.stop(new Error(reason));
+    }
+  };
+
+  const attachCancelReg = (reg: CancelRegistration, conn: NC.NatsConnection) => {
+    if (!reg.active || closing) return;
+    if (reg.sub) {
+      reg.sub.unsubscribe();
+      reg.sub = null;
+    }
+    const sub = conn.subscribe(Bus.machineCancelSubject(mid));
+    reg.sub = sub;
+    void (async () => {
+      for await (const msg of sub) {
+        if (!reg.active || closing) break;
+        try {
+          await reg.handler(JSON.parse(dec.decode(msg.data)) as RunnerCancelMessage);
+        } catch (err) {
+          opts.onError?.(err, "cancel");
+        }
+      }
+    })().catch((err) => {
+      if (!closing) opts.onError?.(err, "cancel");
+    });
+  };
+
+  const emitReconnectHeartbeat = (conn: NC.NatsConnection) => {
+    if (closing || !connected || conn.isClosed()) return;
+    if (lastHeartbeat) {
+      try {
+        conn.publish(
+          Bus.machineHeartbeatSubject(mid),
+          encodeJson(buildHeartbeatPayload({ ...lastHeartbeat, at: Date.now() })),
+        );
+      } catch (err) {
+        opts.onError?.(err, "hb");
+      }
+    }
+    if (opts.onReconnect) {
+      void Promise.resolve(opts.onReconnect()).catch((err) => opts.onError?.(err, "reconnect"));
+    }
+  };
+
+  const sleepRedial = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (closing) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        clearTimeout(timer);
+        if (cancelRedialSleep === done) cancelRedialSleep = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      cancelRedialSleep = done;
+    });
+
+  const ensureRedialLoop = () => {
+    if (closing || redialPromise) return;
+    redialPromise = (async () => {
+      let attempt = 0;
+      while (!closing) {
+        try {
+          const [nextNc, nextTransport] = await dial();
+          if (closing) {
+            await nextNc.close().catch(() => {});
+            return;
+          }
+          nc = nextNc;
+          js = jetstream(nextNc);
+          currentTransport = nextTransport;
+          reconnectAttempts = 0;
+          connected = true;
+          consumer = null;
+          ctrlConsumer = null;
+          for (const reg of cancelRegs) attachCancelReg(reg, nextNc);
+          attachConnectionLifecycle(nextNc);
+          emitReconnectHeartbeat(nextNc);
+          return;
+        } catch (err) {
+          if (closing) return;
+          opts.onError?.(err, "nats");
+          const waitMs = computeReconnectDelayMs(attempt);
+          attempt += 1;
+          await sleepRedial(waitMs);
+        }
+      }
+    })().finally(() => {
+      redialPromise = null;
+    });
+  };
+
+  const attachConnectionLifecycle = (conn: NC.NatsConnection) => {
+    if (typeof conn.status === "function") {
+      void (async () => {
+        try {
+          for await (const s of conn.status()) {
+            if (conn !== nc) break;
+            if (s.type === "error") {
+              opts.onError?.(s.error, "nats");
+            } else if (s.type === "disconnect" || s.type === "staleConnection") {
+              connected = false;
+              abortActivePulls(`NATS ${s.type}`);
+              if (!closing) {
+                const msg =
+                  s.type === "disconnect"
+                    ? `disconnected from ${s.server}`
+                    : "stale NATS connection";
+                opts.onError?.(new Error(msg), "nats");
+              }
+            } else if (s.type === "reconnecting") {
+              connected = false;
+              reconnectAttempts += 1;
+            } else if (s.type === "reconnect") {
+              reconnectAttempts = 0;
+              connected = true;
+              consumer = null;
+              ctrlConsumer = null;
+              for (const reg of cancelRegs) {
+                if (!reg.sub) attachCancelReg(reg, conn);
+              }
+              emitReconnectHeartbeat(conn);
+            }
+          }
+        } catch {
+          // status iterator closed
+        }
+      })();
+    }
+    if (typeof conn.closed === "function") {
+      void conn
+        .closed()
+        .then((closeErr) => {
+          if (closing || conn !== nc) return;
+          connected = false;
+          abortActivePulls("NATS connection closed");
+          if (closeErr) opts.onError?.(closeErr, "nats");
+          ensureRedialLoop();
+        })
+        .catch((err) => {
+          if (closing || conn !== nc) return;
+          connected = false;
+          abortActivePulls("NATS connection closed");
+          opts.onError?.(err, "nats");
+          ensureRedialLoop();
+        });
+    }
+  };
+
+  attachConnectionLifecycle(nc);
+
+  const assertConnected = () => {
+    if (closing) throw new Error("NATS runner bus closed");
+    if (!connected || nc.isClosed()) {
+      if (nc.isClosed()) ensureRedialLoop();
+      throw new Error("NATS runner bus disconnected; reconnecting");
+    }
+  };
+
   async function pullFromDurable(
     durableName: string,
     getCached: () => Consumer | null,
     setCached: (next: Consumer | null) => void,
     timeoutMs = 1_000,
   ): Promise<PulledJob | null> {
+    if (closing) return null;
+    if (!connected || nc.isClosed()) {
+      setCached(null);
+      if (nc.isClosed()) ensureRedialLoop();
+      throw new Error("NATS runner bus disconnected; reconnecting");
+    }
+    const conn = nc;
     const expires = clampPullExpiresMs(timeoutMs);
-    let msg: Awaited<ReturnType<Consumer["next"]>>;
+    let msg: Awaited<ReturnType<Consumer["next"]>> = null;
+    let iter: ConsumerMessages | null = null;
     try {
       let c = getCached();
       if (!c) {
         c = await js.consumers.get("JOBS", durableName);
+        if (conn !== nc || closing || !connected || conn.isClosed()) {
+          setCached(null);
+          throw new Error("NATS runner bus disconnected; reconnecting");
+        }
         setCached(c);
       }
-      msg = await c.next({ expires });
+      iter = await c.fetch({ max_messages: 1, expires });
+      if (conn !== nc || closing || !connected || conn.isClosed()) {
+        iter.stop();
+        iter = null;
+        setCached(null);
+        throw new Error("NATS runner bus disconnected; reconnecting");
+      }
+      activePulls.add(iter);
+      for await (const m of iter) {
+        msg = m;
+        break;
+      }
     } catch (err) {
       setCached(null);
       throw err;
+    } finally {
+      if (iter) {
+        activePulls.delete(iter);
+        iter.stop();
+      }
     }
     if (!msg) return null;
     const msgId = msg.headers?.get("Nats-Msg-Id") || undefined;
@@ -270,23 +543,11 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
       working: () => void msg.working(),
     };
   }
-  if (opts.onError && typeof nc.status === "function") {
-    void (async () => {
-      try {
-        for await (const s of nc.status()) {
-          if (s.type === "error") {
-            opts.onError?.(s.error, "nats");
-          } else if (!closing && s.type === "disconnect") {
-            opts.onError?.(new Error(`disconnected from ${s.server}`), "nats");
-          }
-        }
-      } catch {
-        // connection closed
-      }
-    })();
-  }
+
   return {
-    transport,
+    get transport() {
+      return currentTransport;
+    },
     pullJob: (timeoutMs = 1_000) =>
       pullFromDurable(
         Bus.runnerConsumerName(mid),
@@ -306,45 +567,85 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
         timeoutMs,
       ),
     publishJobResult(result, msgId) {
+      if (closing) return Promise.reject(new Error("NATS runner bus closed"));
+      if (nc.isClosed()) {
+        ensureRedialLoop();
+        return Promise.reject(new Error("NATS runner bus disconnected; reconnecting"));
+      }
       const id = msgId ?? Bus.jobMsgId(mid, result.jobId, "result");
       const data = encodeJson(result, Bus.MAX_JOB_PAYLOAD_BYTES);
       return js.publish(Bus.jobResultSubject(mid), data, { msgID: id });
     },
-    publishLive: (jobId, chunk) =>
-      js.publish(Bus.jobLiveSubject(mid, jobId), encodeJson(chunk)).then(() => {}),
+    publishLive: async (jobId, chunk) => {
+      assertConnected();
+      await js.publish(Bus.jobLiveSubject(mid, jobId), encodeJson(chunk));
+    },
     publishHeartbeat: async (hb) => {
-      const hbVersion = normalizeRunnerVersion(hb.runnerVersion) ?? defaultRunnerVersion;
-      const payload: RunnerHeartbeat = {
-        ...hb,
-        runnerVersion: hbVersion,
-        ...(!hb.transport && tLabel ? { transport: tLabel } : {}),
-      };
+      const payload = buildHeartbeatPayload(hb);
+      lastHeartbeat = payload;
+      if (closing) return;
+      assertConnected();
       nc.publish(Bus.machineHeartbeatSubject(mid), encodeJson(payload));
     },
     async subscribeCancel(handler) {
-      const sub = nc.subscribe(Bus.machineCancelSubject(mid));
-      subs.add(sub);
-      void (async () => {
-        for await (const msg of sub) {
-          try {
-            await handler(JSON.parse(dec.decode(msg.data)) as RunnerCancelMessage);
-          } catch (err) {
-            opts.onError?.(err, "cancel");
-          }
-        }
-      })();
+      const reg: CancelRegistration = { handler, sub: null, active: true };
+      cancelRegs.add(reg);
+      if (connected && !nc.isClosed() && !closing) {
+        attachCancelReg(reg, nc);
+      }
       return {
         unsubscribe: () => {
-          subs.delete(sub);
-          sub.unsubscribe();
+          reg.active = false;
+          cancelRegs.delete(reg);
+          reg.sub?.unsubscribe();
+          reg.sub = null;
         },
       };
     },
-    async close() {
-      closing = true;
-      for (const sub of subs) sub.unsubscribe();
-      subs.clear();
-      await nc.drain().finally(() => active?.close());
+    close() {
+      if (!closePromise) {
+        closing = true;
+        closePromise = (async () => {
+          cancelRedialSleep?.();
+          abortActivePulls("NATS runner bus closed");
+          for (const reg of cancelRegs) {
+            reg.active = false;
+            reg.sub?.unsubscribe();
+            reg.sub = null;
+          }
+          cancelRegs.clear();
+          const conn = nc;
+          const closeConn = async () => {
+            if (conn.isClosed()) return;
+            if (!connected) {
+              await conn.close().catch(() => {});
+              return;
+            }
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              await Promise.race([
+                conn.drain(),
+                new Promise<void>((resolve) => {
+                  timer = setTimeout(() => {
+                    void conn.close().catch(() => {});
+                    resolve();
+                  }, 2_000);
+                  timer.unref?.();
+                }),
+              ]);
+            } catch {
+              await conn.close().catch(() => {});
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          };
+          await closeConn().finally(async () => {
+            if (redialPromise) await redialPromise.catch(() => {});
+            await active?.close();
+          });
+        })();
+      }
+      return closePromise;
     },
   };
 }

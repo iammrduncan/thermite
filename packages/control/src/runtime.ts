@@ -271,6 +271,7 @@ import {
 } from "./walls/index.ts";
 
 export const CONTROL_CLOCK_TICK_MS = 5_000;
+export const DEFAULT_BOOT_GRACE_MS = Math.max(60_000, DEFAULT_HEARTBEAT_TIMEOUT_MS * 2);
 
 export type ControlWallMode = "wall-tools" | "wall-os" | "wall-microsandbox";
 
@@ -1985,10 +1986,15 @@ export async function bootControlRuntime(
     >();
     const probedMachines = new Set<string>();
     const runsAwaitingReverify = new Set<string>();
+    const bootPreexistingMachineIds = new Set<string>();
+    const runsAwaitingBootReconnect = new Set<string>();
+    const runsAutoPausedOfflineMachine = new Map<string, { needId: string; device: string }>();
     const bootOrphanJobsByMachine = new Map<string, Set<string>>();
     const bootOrphanCancelIds = new Set<string>();
     const cancelledJobMirror = new Map<string, number>();
     const hbWaiters = new Set<() => void>();
+    let bootGraceUntil = 0;
+    let inBusHeartbeat = 0;
     const worktrees = createWorktreeManager({
       mirrorsDir: reposDir,
       worktreesDir,
@@ -2052,20 +2058,24 @@ export async function bootControlRuntime(
         ...payload,
       }).catch(() => {});
     };
-    const openNeed = async (runId: string, summary: string, tag: string) => {
+    const openNeed = async (
+      runId: string,
+      summary: string,
+      tag: string,
+    ): Promise<string | undefined> => {
       const rec = recordRef;
-      if (!rec || closed) return;
+      if (!rec || closed) return undefined;
       const st = rec.getState();
-      if (!st.runs[runId]) return;
+      if (!st.runs[runId]) return undefined;
       const tagPrefix = `need_${sanitizeId(runId, "run")}_${tag}_`;
-      const hasSameTag = Object.values(st.needs).some(
+      const existingSameTag = Object.values(st.needs).find(
         (n) =>
           n.status === "open" &&
           n.runId === runId &&
           n.kind === "custom" &&
           n.needId.startsWith(tagPrefix),
       );
-      if (hasSameTag) return;
+      if (existingSameTag) return existingSameTag.needId;
       const needId = `${tagPrefix}${randomBytes(3).toString("hex")}`;
       await rec.dispatch({
         type: "need.opened",
@@ -2075,20 +2085,256 @@ export async function bootControlRuntime(
         scope: {},
         summary,
       });
+      return needId;
     };
-    const blockRun = async (runId: string, summary: string, tag: string, reason: string) => {
+    const blockRun = async (
+      runId: string,
+      summary: string,
+      tag: string,
+      reason: string,
+    ): Promise<{ needId?: string; pausedByControl: boolean }> => {
       const rec = recordRef;
-      if (!rec || closed) return;
-      await openNeed(runId, summary, tag);
-      if (closed) return;
+      if (!rec || closed) return { pausedByControl: false };
+      const needId = await openNeed(runId, summary, tag);
+      if (closed) return { ...(needId ? { needId } : {}), pausedByControl: false };
+      let pausedByControl = false;
       if (rec.getState().runs[runId]?.status === "running") {
-        await rec.dispatch({
+        const res = await rec.dispatch({
           type: "run.status_changed",
           runId,
           status: "paused",
           reason,
           actor: CONTROL_ACTOR,
         });
+        pausedByControl = res.effects.some((ef) => ef.kind === "persist_pg");
+      }
+      return { ...(needId ? { needId } : {}), pausedByControl };
+    };
+
+    const isMachineAwaitingBootReconnect = (m: MachineState): boolean =>
+      bootPreexistingMachineIds.has(m.machineId) &&
+      m.lastHeartbeatAt === undefined &&
+      m.status !== "retired" &&
+      m.status !== "draining" &&
+      m.wallPassed &&
+      !m.degraded;
+
+    const hasOfflineReconnectableCandidate = (
+      state: ControlState,
+      device: string,
+      resources?: ResourceAllocation,
+    ): boolean => {
+      const allocs = getMachineAllocations(resources);
+      const candidates =
+        allocs.length > 0
+          ? allocs
+              .map((a) => ({ machine: state.machines[a.machineId], slice: a }))
+              .filter(
+                (x): x is { machine: MachineState; slice: MachineResourceAllocation } =>
+                  x.machine !== undefined,
+              )
+          : Object.values(state.machines).map((machine) => ({ machine, slice: resources }));
+      return candidates.some(
+        ({ machine, slice }) =>
+          machine.status === "offline" &&
+          machine.wallPassed &&
+          !machine.degraded &&
+          deviceMatches(machine, device) &&
+          machineMatchesResources(machine, device, slice),
+      );
+    };
+
+    const resolveRunManifestForBootCheck = (run: RunState): CampaignManifest | undefined => {
+      if (!run.campaignYaml) return undefined;
+      try {
+        return parseCampaignYaml(run.campaignYaml).manifest;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const runNeedsBootReconnect = (state: ControlState, run: RunState): boolean => {
+      if (run.status !== "running" || run.mode === "research" || clock.now() >= bootGraceUntil) {
+        return false;
+      }
+      const manifest = resolveRunManifestForBootCheck(run);
+      const device = manifest?.device;
+      const effectiveResources = run.config.resources ?? manifest?.resources;
+      const allocs = getMachineAllocations(effectiveResources);
+      if (allocs.length > 0) {
+        const pinned = allocs
+          .map((a) => ({ machine: state.machines[a.machineId], slice: a }))
+          .filter(
+            (x): x is { machine: MachineState; slice: MachineResourceAllocation } =>
+              x.machine !== undefined &&
+              (!device || deviceMatches(x.machine, device)) &&
+              (!device || machineMatchesResources(x.machine, device, x.slice)),
+          )
+          .map((x) => x.machine);
+        const awaiting = pinned.filter((m) => isMachineAwaitingBootReconnect(m));
+        if (awaiting.length === 0) return false;
+        const hasLiveEligible = pinned.some(
+          (m) => isMachineEligible(m) && !isMachineAwaitingBootReconnect(m),
+        );
+        if (!hasLiveEligible) return true;
+        const pools = run.config.resources?.pools ?? manifest?.resources?.pools ?? [];
+        const judgePoolMachineIds = new Set(
+          pools
+            .filter((p) => p.role === "judge" && typeof p.machineId === "string" && p.machineId)
+            .map((p) => p.machineId as string),
+        );
+        if (judgePoolMachineIds.size > 0) {
+          const judgeMachines = pinned.filter((m) => judgePoolMachineIds.has(m.machineId));
+          const hasLiveJudge = judgeMachines.some(
+            (m) => isMachineEligible(m) && !isMachineAwaitingBootReconnect(m),
+          );
+          const hasAwaitingJudge = judgeMachines.some((m) => isMachineAwaitingBootReconnect(m));
+          if (!hasLiveJudge && hasAwaitingJudge) return true;
+        }
+        return false;
+      }
+      const candidates = Object.values(state.machines).filter(
+        (m) =>
+          (!device || deviceMatches(m, device)) &&
+          (!device || machineMatchesResources(m, device, effectiveResources)),
+      );
+      const hasAwaiting = candidates.some((m) => isMachineAwaitingBootReconnect(m));
+      if (!hasAwaiting) return false;
+      const hasLiveEligible = candidates.some(
+        (m) => isMachineEligible(m) && !isMachineAwaitingBootReconnect(m),
+      );
+      return !hasLiveEligible;
+    };
+
+    const resumeWaitingBootReconnectRuns = (state: ControlState) => {
+      if (runsAwaitingBootReconnect.size === 0 || closed) return;
+      for (const rid of [...runsAwaitingBootReconnect]) {
+        const r = state.runs[rid];
+        if (r?.status !== "running") {
+          runsAwaitingBootReconnect.delete(rid);
+          continue;
+        }
+        if (!runNeedsBootReconnect(state, r)) {
+          runsAwaitingBootReconnect.delete(rid);
+          startRunLoop(rid);
+        }
+      }
+    };
+
+    const scheduleAutoRecoverNoMachineRuns = (state: ControlState) => {
+      if (
+        runsAutoPausedOfflineMachine.size === 0 ||
+        closed ||
+        !recordRef ||
+        opts.autoResumeRuns === false
+      ) {
+        return;
+      }
+      const rec = recordRef;
+      for (const [rid, info] of [...runsAutoPausedOfflineMachine.entries()]) {
+        const run = state.runs[rid];
+        const need = state.needs[info.needId];
+        if (run?.status !== "paused" || need?.status !== "open") {
+          runsAutoPausedOfflineMachine.delete(rid);
+          continue;
+        }
+        const otherOpenNeeds = Object.values(state.needs).some(
+          (n) => n.runId === rid && n.status === "open" && n.needId !== info.needId,
+        );
+        if (otherOpenNeeds) continue;
+        const eligible = selectMachineForDevice(state, info.device, run.config.resources, rid);
+        if (!eligible) continue;
+        runsAutoPausedOfflineMachine.delete(rid);
+        void rootScope.spawn(
+          `auto-recover-no-machine:${rid}`,
+          async () => {
+            if (closed) return;
+            const liveState = rec.getState();
+            const liveRun = liveState.runs[rid];
+            const liveNeed = liveState.needs[info.needId];
+            if (liveRun?.status !== "paused" || liveNeed?.status !== "open") {
+              return;
+            }
+            await rec.dispatch({
+              type: "need.resolved",
+              runId: rid,
+              needId: info.needId,
+              resolution: "approve",
+              note: "Runner reconnected; auto-resuming run.",
+              actor: CONTROL_ACTOR,
+            });
+          },
+          {
+            onError: (err) => {
+              if (!closed) {
+                log(`auto-recover no_machine failed for run ${rid}: ${errMsg(err)}`);
+              }
+            },
+          },
+        );
+      }
+    };
+
+    const waitForMachineDuringBootGrace = async (
+      device: string,
+      resources: ResourceAllocation | undefined,
+      runId: string,
+      preferredMid: string | undefined,
+      sig: AbortSignal,
+    ): Promise<MachineState | undefined> => {
+      const rec = recordRef;
+      if (!rec) return undefined;
+      let found = selectMachineForDevice(rec.getState(), device, resources, runId, preferredMid);
+      if (found) return found;
+      while (
+        !closed &&
+        !sig.aborted &&
+        clock.now() < bootGraceUntil &&
+        hasOfflineReconnectableCandidate(rec.getState(), device, resources)
+      ) {
+        const remaining = bootGraceUntil - clock.now();
+        if (remaining <= 0) break;
+        const wakeAc = new AbortController();
+        const onAbort = () => wakeAc.abort();
+        const onHb = () => wakeAc.abort();
+        sig.addEventListener("abort", onAbort, { once: true });
+        hbWaiters.add(onHb);
+        try {
+          await clock.sleep(remaining, wakeAc.signal);
+        } finally {
+          hbWaiters.delete(onHb);
+          sig.removeEventListener("abort", onAbort);
+        }
+        if (closed || sig.aborted) return undefined;
+        found = selectMachineForDevice(rec.getState(), device, resources, runId, preferredMid);
+        if (found) return found;
+      }
+      return selectMachineForDevice(rec.getState(), device, resources, runId, preferredMid);
+    };
+
+    const blockRunNoMachine = async (
+      runId: string,
+      device: string,
+      resources: ResourceAllocation | undefined,
+      summary: string,
+    ) => {
+      const rec = recordRef;
+      if (!rec || closed) return;
+      const stBefore = rec.getState();
+      const canAutoRecover =
+        opts.autoResumeRuns !== false &&
+        stBefore.runs[runId]?.status === "running" &&
+        hasOfflineReconnectableCandidate(stBefore, device, resources);
+      const { needId, pausedByControl } = await blockRun(runId, summary, "machine", "no_machine");
+      if (
+        canAutoRecover &&
+        pausedByControl &&
+        needId &&
+        !closed &&
+        rec.getState().runs[runId]?.status === "paused"
+      ) {
+        runsAutoPausedOfflineMachine.set(runId, { needId, device });
+        scheduleAutoRecoverNoMachineRuns(rec.getState());
       }
     };
 
@@ -2586,93 +2832,103 @@ export async function bootControlRuntime(
         }),
       subscribeHeartbeats: (handler) =>
         rawBus.subscribeHeartbeats(async (hb: MachineHeartbeatMessage) => {
-          await handler(hb);
-          for (const wake of [...hbWaiters]) wake();
-          if (recordRef && !closed) {
-            const orphans = bootOrphanJobsByMachine.get(hb.machineId);
-            if (orphans) {
-              bootOrphanJobsByMachine.delete(hb.machineId);
-              const reported = new Set(hb.activeJobs ?? []);
-              for (const jid of orphans) {
-                const curJob = recordRef.getState().jobs[jid];
-                if (!curJob || curJob.status === "finished") continue;
-                if (reported.has(jid)) {
-                  bootOrphanCancelIds.add(jid);
-                  cancelledJobMirror.set(jid, clock.now());
-                  void rawBus.cancelJob(hb.machineId, jid, "control_restarted").catch(() => {});
-                } else {
-                  await recordRef
-                    .dispatch({
-                      type: "job.finished",
-                      jobId: jid,
-                      runId: curJob.runId,
-                      machineId: hb.machineId,
-                      outcome: "cancelled",
-                      error: "orphaned_across_control_restart",
-                    })
-                    .catch((err) => {
-                      if (!closed) {
-                        log(`boot orphan job.finished dispatch failed for ${jid}: ${errMsg(err)}`);
-                      }
-                    });
-                }
-              }
-            }
-            if (hb.activeJobs?.length) {
-              const stJobs = recordRef.getState().jobs;
-              const nowTs = clock.now();
-              for (const jid of hb.activeJobs) {
-                const curJob = stJobs[jid];
-                if (!curJob) {
-                  // Cancel orphaned preview:* jobs (e.g. from prior Control process before restart)
-                  if (jid.startsWith("preview:") && !pendingJobs.has(jid)) {
-                    const lastSent = cancelledJobMirror.get(jid) ?? 0;
-                    if (nowTs - lastSent >= 4_000) {
-                      cancelledJobMirror.set(jid, nowTs);
-                      void rawBus
-                        .cancelJob(hb.machineId, jid, "orphaned_worker_preview")
-                        .catch(() => {});
-                    }
+          inBusHeartbeat += 1;
+          try {
+            await handler(hb);
+            for (const wake of [...hbWaiters]) wake();
+            if (recordRef && !closed) {
+              const orphans = bootOrphanJobsByMachine.get(hb.machineId);
+              if (orphans) {
+                bootOrphanJobsByMachine.delete(hb.machineId);
+                const reported = new Set(hb.activeJobs ?? []);
+                for (const jid of orphans) {
+                  const curJob = recordRef.getState().jobs[jid];
+                  if (!curJob || curJob.status === "finished") continue;
+                  if (reported.has(jid)) {
+                    bootOrphanCancelIds.add(jid);
+                    cancelledJobMirror.set(jid, clock.now());
+                    void rawBus.cancelJob(hb.machineId, jid, "control_restarted").catch(() => {});
+                  } else {
+                    await recordRef
+                      .dispatch({
+                        type: "job.finished",
+                        jobId: jid,
+                        runId: curJob.runId,
+                        machineId: hb.machineId,
+                        outcome: "cancelled",
+                        error: "orphaned_across_control_restart",
+                      })
+                      .catch((err) => {
+                        if (!closed) {
+                          log(
+                            `boot orphan job.finished dispatch failed for ${jid}: ${errMsg(err)}`,
+                          );
+                        }
+                      });
                   }
-                  continue;
-                }
-                if (curJob.status === "finished") {
-                  bootOrphanCancelIds.delete(jid);
-                }
-                const isOrphanCancel = bootOrphanCancelIds.has(jid);
-                if (
-                  !isOrphanCancel &&
-                  curJob.status !== "cancelling" &&
-                  curJob.status !== "finished"
-                ) {
-                  continue;
-                }
-                const lastSent = cancelledJobMirror.get(jid) ?? 0;
-                if (nowTs - lastSent >= 4_000) {
-                  cancelledJobMirror.set(jid, nowTs);
-                  void rawBus
-                    .cancelJob(
-                      hb.machineId,
-                      jid,
-                      curJob.status === "finished"
-                        ? "already_finished"
-                        : isOrphanCancel
-                          ? "control_restarted"
-                          : "cancel_mirror",
-                    )
-                    .catch(() => {});
                 }
               }
-              if (cancelledJobMirror.size > 512) {
-                for (const [k, ts] of cancelledJobMirror) {
-                  if (nowTs - ts > 300_000) cancelledJobMirror.delete(k);
+              if (hb.activeJobs?.length) {
+                const stJobs = recordRef.getState().jobs;
+                const nowTs = clock.now();
+                for (const jid of hb.activeJobs) {
+                  const curJob = stJobs[jid];
+                  if (!curJob) {
+                    // Cancel orphaned preview:* jobs (e.g. from prior Control process before restart)
+                    if (jid.startsWith("preview:") && !pendingJobs.has(jid)) {
+                      const lastSent = cancelledJobMirror.get(jid) ?? 0;
+                      if (nowTs - lastSent >= 4_000) {
+                        cancelledJobMirror.set(jid, nowTs);
+                        void rawBus
+                          .cancelJob(hb.machineId, jid, "orphaned_worker_preview")
+                          .catch(() => {});
+                      }
+                    }
+                    continue;
+                  }
+                  if (curJob.status === "finished") {
+                    bootOrphanCancelIds.delete(jid);
+                  }
+                  const isOrphanCancel = bootOrphanCancelIds.has(jid);
+                  if (
+                    !isOrphanCancel &&
+                    curJob.status !== "cancelling" &&
+                    curJob.status !== "finished"
+                  ) {
+                    continue;
+                  }
+                  const lastSent = cancelledJobMirror.get(jid) ?? 0;
+                  if (nowTs - lastSent >= 4_000) {
+                    cancelledJobMirror.set(jid, nowTs);
+                    void rawBus
+                      .cancelJob(
+                        hb.machineId,
+                        jid,
+                        curJob.status === "finished"
+                          ? "already_finished"
+                          : isOrphanCancel
+                            ? "control_restarted"
+                            : "cancel_mirror",
+                      )
+                      .catch(() => {});
+                  }
+                }
+                if (cancelledJobMirror.size > 512) {
+                  for (const [k, ts] of cancelledJobMirror) {
+                    if (nowTs - ts > 300_000) cancelledJobMirror.delete(k);
+                  }
                 }
               }
+              const postHbState = recordRef.getState();
+              resumeWaitingBootReconnectRuns(postHbState);
+              scheduleAutoRecoverNoMachineRuns(postHbState);
             }
-          }
-          const m = recordRef?.getState().machines[hb.machineId];
-          if (m && m.status === "online" && !m.wallPassed) {
-            void probeMachineWall(hb.machineId).catch(() => {});
+            const m = recordRef?.getState().machines[hb.machineId];
+            if (m && m.status === "online" && !m.wallPassed) {
+              void probeMachineWall(hb.machineId).catch(() => {});
+            }
+          } finally {
+            inBusHeartbeat -= 1;
           }
         }),
       subscribeLive: (pat, h) => rawBus.subscribeLive(pat, h),
@@ -4211,13 +4467,14 @@ export async function bootControlRuntime(
       const judgePreferredMid = initialPools.length
         ? resolvePoolPrecedence(initialPools, { role: "judge" }).find((p) => p.machineId)?.machineId
         : undefined;
-      const machine = selectMachineForDevice(
-        rec.getState(),
+      const machine = await waitForMachineDuringBootGrace(
         epochManifest.device,
         initialRun.config.resources,
         runId,
         judgePreferredMid,
+        signal,
       );
+      if (signal.aborted || closed) return;
       if (!machine) {
         const summary = explainNoMachine(
           rec.getState(),
@@ -4232,7 +4489,7 @@ export async function bootControlRuntime(
           device: epochManifest.device,
           summary,
         });
-        await blockRun(runId, summary, "machine", "no_machine");
+        await blockRunNoMachine(runId, epochManifest.device, initialRun.config.resources, summary);
         return;
       }
       const repo = await resolveRepo(campaign, epochManifest, initialRun.repoId, initialRun);
@@ -5407,13 +5664,14 @@ export async function bootControlRuntime(
               ? (resolvePoolPrecedence(curPools, { role: "judge" }).find((p) => p.machineId)
                   ?.machineId ?? handle.preferredMachineId)
               : handle.preferredMachineId;
-            const curMachine = selectMachineForDevice(
-              rec.getState(),
+            const curMachine = await waitForMachineDuringBootGrace(
               epochManifest.device,
               curRun.config.resources,
               runId,
               laneJudgePreferredMid,
+              laneSignal,
             );
+            if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
             if (!curMachine) {
               const summary = explainNoMachine(
                 rec.getState(),
@@ -5423,7 +5681,12 @@ export async function bootControlRuntime(
                 runId,
               );
               publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
-              await blockRun(runId, summary, "machine", "no_machine");
+              await blockRunNoMachine(
+                runId,
+                epochManifest.device,
+                curRun.config.resources,
+                summary,
+              );
               break;
             }
             const workerMachine =
@@ -6331,9 +6594,15 @@ export async function bootControlRuntime(
           startRunLoop(ev.runId);
         } else if (ev.type === "run.status_changed") {
           if (ev.status === "running") {
+            runsAwaitingBootReconnect.delete(ev.runId);
+            runsAutoPausedOfflineMachine.delete(ev.runId);
             ensureAllLanesSpawned(ev.runId);
           } else {
             runsAwaitingReverify.delete(ev.runId);
+            runsAwaitingBootReconnect.delete(ev.runId);
+            if (ev.status !== "paused" || ev.actor?.principalId !== CONTROL_ACTOR.principalId) {
+              runsAutoPausedOfflineMachine.delete(ev.runId);
+            }
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
             const scheduleRunBuildCachePrune = (targetRunId: string) => {
@@ -6597,6 +6866,9 @@ export async function bootControlRuntime(
           const rec = recordRef;
           const resolvedNeed = postState.needs[ev.needId];
           const runId = resolvedNeed?.runId ?? ev.runId;
+          if (runId && runsAutoPausedOfflineMachine.get(runId)?.needId === ev.needId) {
+            runsAutoPausedOfflineMachine.delete(runId);
+          }
           if (!rec || !runId) continue;
           const run = postState.runs[runId];
           const isResumeResolution =
@@ -7626,7 +7898,21 @@ export async function bootControlRuntime(
         fileMode: 0o644,
       },
       now: () => clock.now(),
-      executeEffect: (ef, st) => effectRouter.execute(ef, st),
+      executeEffect: (ef, st) => {
+        if (
+          inBusHeartbeat === 0 &&
+          ef.kind === "notify_live" &&
+          ef.scope.startsWith("machine.") &&
+          ef.delta &&
+          typeof ef.delta === "object" &&
+          (ef.delta as { type?: unknown }).type === "machine.heartbeat"
+        ) {
+          for (const wake of [...hbWaiters]) wake();
+          resumeWaitingBootReconnectRuns(st);
+          scheduleAutoRecoverNoMachineRuns(st);
+        }
+        return effectRouter.execute(ef, st);
+      },
       normalizeJobResult,
       onRunConfigUpdated: () => undefined,
       onPluginInstall,
@@ -7652,6 +7938,11 @@ export async function bootControlRuntime(
     // 10b. HIGH-08: Reconcile thermite_machines table with authoritative replayed ControlState & snapshot pre-restart jobs
     {
       const bootState = server.record.getState();
+      for (const m of Object.values(bootState.machines)) {
+        if (m.status !== "retired" && m.lastHeartbeatAt === undefined) {
+          bootPreexistingMachineIds.add(m.machineId);
+        }
+      }
       const dbMachineRows = await sql<{
         machine_id: string;
         public_key: string;
@@ -8095,7 +8386,7 @@ export async function bootControlRuntime(
       }
     }
 
-    const bootGraceUntil = clock.now() + (opts.bootGraceMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS);
+    bootGraceUntil = clock.now() + Math.max(0, opts.bootGraceMs ?? DEFAULT_BOOT_GRACE_MS);
     rootScope.interval(
       "control-clock-tick",
       opts.clockTickMs ?? CONTROL_CLOCK_TICK_MS,
@@ -8107,6 +8398,9 @@ export async function bootControlRuntime(
           now,
           ...(now < bootGraceUntil ? { skipHeartbeatExpiry: true } : {}),
         });
+        if (now >= bootGraceUntil && runsAwaitingBootReconnect.size > 0) {
+          resumeWaitingBootReconnectRuns(recordRef.getState());
+        }
       },
       {
         onError: (err) => {
@@ -8132,9 +8426,46 @@ export async function bootControlRuntime(
     });
 
     if (opts.autoResumeRuns !== false) {
-      for (const r of Object.values(server.record.getState().runs)) {
-        if (r.status === "running") startRunLoop(r.runId);
-        else if (r.status === "bootstrapping") startBootstrapLoop(r.runId);
+      const bootNowState = server.record.getState();
+      for (const r of Object.values(bootNowState.runs)) {
+        if (r.status === "running") {
+          if (runNeedsBootReconnect(bootNowState, r)) {
+            runsAwaitingBootReconnect.add(r.runId);
+            const summary =
+              "Waiting for runner reconnect after Control restart before resuming run.";
+            log(`run ${r.runId}: ${summary}`);
+            publishLive(r.runId, { type: "control.waiting_reconnect", summary });
+          } else {
+            startRunLoop(r.runId);
+          }
+        } else if (r.status === "bootstrapping") {
+          startBootstrapLoop(r.runId);
+        }
+      }
+      if (runsAwaitingBootReconnect.size > 0) {
+        void rootScope.spawn(
+          "boot-reconnect-deadline",
+          async (sig) => {
+            while (
+              !closed &&
+              !sig.aborted &&
+              runsAwaitingBootReconnect.size > 0 &&
+              clock.now() < bootGraceUntil
+            ) {
+              const waitMs = Math.max(1, bootGraceUntil - clock.now());
+              const completed = await clock.sleep(waitMs, sig);
+              if (!completed) return;
+            }
+            if (closed || sig.aborted || !recordRef || runsAwaitingBootReconnect.size === 0) return;
+            await recordRef.dispatch({ type: "clock.tick", now: clock.now() });
+            resumeWaitingBootReconnectRuns(recordRef.getState());
+          },
+          {
+            onError: (err) => {
+              if (!closed) log(`boot-reconnect-deadline error: ${errMsg(err)}`);
+            },
+          },
+        );
       }
     }
 
@@ -8148,6 +8479,9 @@ export async function bootControlRuntime(
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
           runsAwaitingReverify.clear();
+          runsAwaitingBootReconnect.clear();
+          runsAutoPausedOfflineMachine.clear();
+          bootPreexistingMachineIds.clear();
           bootOrphanJobsByMachine.clear();
           bootOrphanCancelIds.clear();
           cancelledJobMirror.clear();

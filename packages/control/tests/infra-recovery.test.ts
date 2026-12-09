@@ -1149,4 +1149,302 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("A1: Control restart holds auto-resumed runs across boot-reconnect grace until pinned runner heartbeats, avoiding wasted turns/aborts, and auto-recovers offline-paused runs on reconnect", async () => {
+    const mod = (await import("../src/index.ts")) as Record<string, unknown>;
+    assert.equal(
+      mod.DEFAULT_BOOT_GRACE_MS,
+      60_000,
+      "DEFAULT_BOOT_GRACE_MS must be exported as 60_000ms (longer than 30s steady-state heartbeat timeout)",
+    );
+
+    const dir = await mkdtemp(join(tmpdir(), "thermite-a1-bootgrace-"));
+    const sql = await createTestPgSql();
+    let nowMs = 2_000_000;
+    const makeFakeClock = () => {
+      const waiters: Array<{
+        wakeAt: number;
+        resolve: (ok: boolean) => void;
+        cleanup: () => void;
+      }> = [];
+      const clock: Clock = {
+        now: () => nowMs,
+        sleep(ms, signal) {
+          if (signal?.aborted) return Promise.resolve(false);
+          return new Promise<boolean>((resolve) => {
+            const entry = {
+              wakeAt: nowMs + Math.max(0, ms),
+              resolve,
+              cleanup: () => signal?.removeEventListener("abort", onAbort),
+            };
+            const onAbort = () => {
+              const idx = waiters.indexOf(entry);
+              if (idx >= 0) waiters.splice(idx, 1);
+              resolve(false);
+            };
+            waiters.push(entry);
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        },
+      };
+      const advance = async (ms: number) => {
+        nowMs += ms;
+        const ready = waiters.filter((w) => w.wakeAt <= nowMs);
+        for (const w of ready) {
+          const idx = waiters.indexOf(w);
+          if (idx >= 0) waiters.splice(idx, 1);
+          w.cleanup();
+          w.resolve(true);
+        }
+        for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r));
+      };
+      return { clock, advance };
+    };
+
+    const makeCountingHarness = (onTurn: () => void): HarnessPlugin => ({
+      id: "counting-a1-harness",
+      name: "Counting A1 Harness",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(_prompt, turnOpts) {
+            onTurn();
+            await new Promise<void>((resolve) => {
+              const sig = turnOpts?.signal;
+              if (sig?.aborted) return resolve();
+              sig?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            yield { type: "turn_end", stopReason: "cancelled" };
+          },
+          async steer() {
+            return { id: "s1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    });
+
+    const dataDir = join(dir, "data");
+    const auth = ownerAuth();
+    let machineId = "";
+    let runId = "";
+
+    // Phase 1: Boot Control #1, enroll & wall-verify pinned machine, create a running run, then shut down Control #1.
+    const bus1 = createTestBus();
+    const clk1 = makeFakeClock();
+    const rt1 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus1,
+      clock: clk1.clock,
+      harness: makeCountingHarness(() => {}),
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+    });
+    try {
+      assert.ok(rt1.server.providerStore);
+      const prov = await rt1.server.providerStore.connectProvider({
+        id: "prv_a1_boot",
+        kind: "ollama",
+        name: "Local Test Provider",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt1.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+      const tok = await rt1.server.door.execute(
+        "machines.token_create",
+        { label: "pinned-gpu-box", ttlSeconds: 300 },
+        auth,
+      );
+      const enrolled = await rt1.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "pinned-gpu-box",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 4 }],
+        },
+        auth,
+      );
+      machineId = enrolled.machineId;
+      await rt1.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: "7".repeat(64),
+      });
+      const cmp = await rt1.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      runId = "run-a1-restart";
+      await rt1.server.record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        repoId: "matmul-cpu",
+        campaignYaml: MATMUL_CPU_SAMPLE_YAML,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: { machineId },
+        },
+      });
+      assert.equal(rt1.server.record.getState().runs[runId]?.status, "running");
+    } finally {
+      await rt1.close();
+      await bus1.close();
+    }
+
+    // Phase 2: Restart Control #2 with autoResumeRuns enabled -> must hold run until pinned runner heartbeats!
+    nowMs += 30_000;
+    const bus2 = createTestBus();
+    const clk2 = makeFakeClock();
+    let rt2Turns = 0;
+    const rt2 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus2,
+      clock: clk2.clock,
+      clockTickMs: 5_000,
+      bootGraceMs: 60_000,
+      harness: makeCountingHarness(() => {
+        rt2Turns += 1;
+      }),
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: true,
+      trialPollMs: 25,
+    });
+    try {
+      // Advance 25s inside 60s boot grace BEFORE runner reconnects: ZERO turns launched, ZERO aborts, run still running!
+      await clk2.advance(25_000);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(rt2.server.record.getState().machines[machineId]?.status, "online");
+      assert.equal(rt2.server.record.getState().runs[runId]?.status, "running");
+      assert.equal(
+        rt2Turns,
+        0,
+        "Control must NOT launch worker turns before pinned runner sends its post-boot heartbeat",
+      );
+      assert.equal(Object.keys(rt2.server.record.getState().attempts).length, 0);
+
+      // Pinned runner reconnects and emits post-boot heartbeat -> Control immediately resumes run and starts worker turn!
+      const port2 = bus2.createRunnerPort(machineId);
+      try {
+        await port2.publishHeartbeat({
+          devices: [{ id: "cpu-0", drained: true }],
+          activeJobs: [],
+        });
+        await waitFor(() => rt2Turns >= 1, 5_000);
+        assert.equal(rt2.server.record.getState().runs[runId]?.status, "running");
+        const noMachineNeeds = Object.values(rt2.server.record.getState().needs).filter(
+          (n) => n.runId === runId && n.status === "open",
+        );
+        assert.equal(noMachineNeeds.length, 0);
+      } finally {
+        await port2.close();
+      }
+    } finally {
+      await rt2.close();
+      await bus2.close();
+    }
+
+    // Phase 3: Restart Control #3 where pinned runner stays offline past boot grace (60s), then reconnects at 75s ->
+    // must pause cleanly with ZERO wasted turns/aborts at 60s, and auto-recover when runner reconnects at 75s!
+    nowMs += 30_000;
+    const bus3 = createTestBus();
+    const clk3 = makeFakeClock();
+    let rt3Turns = 0;
+    const rt3 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus3,
+      clock: clk3.clock,
+      clockTickMs: 5_000,
+      bootGraceMs: 60_000,
+      harness: makeCountingHarness(() => {
+        rt3Turns += 1;
+      }),
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: true,
+      trialPollMs: 25,
+    });
+    try {
+      // Advance past 60s boot grace with no heartbeat -> machine goes offline, run pauses cleanly with ZERO wasted turns.
+      await clk3.advance(65_000);
+      await waitFor(() => rt3.server.record.getState().runs[runId]?.status === "paused", 5_000);
+      assert.equal(rt3.server.record.getState().machines[machineId]?.status, "offline");
+      assert.equal(rt3Turns, 0, "must not burn LLM turns while pinned runner never reconnected");
+      const openMachineNeed = Object.values(rt3.server.record.getState().needs).find(
+        (n) => n.runId === runId && n.status === "open" && n.needId.includes("_machine_"),
+      );
+      assert.ok(openMachineNeed, "expected open no_machine Need once boot grace expires");
+
+      // Runner comes back at t+75s -> Control auto-resolves the no_machine Need and auto-resumes the run!
+      await clk3.advance(10_000);
+      const port3 = bus3.createRunnerPort(machineId);
+      try {
+        await port3.publishHeartbeat({
+          devices: [{ id: "cpu-0", drained: true }],
+          activeJobs: [],
+        });
+        await waitFor(
+          () => rt3.server.record.getState().runs[runId]?.status === "running" && rt3Turns >= 1,
+          5_000,
+        );
+        const resolvedNeed = rt3.server.record.getState().needs[openMachineNeed.needId];
+        assert.equal(resolvedNeed?.status, "resolved");
+
+        // Operator-paused run must NOT auto-resume on subsequent heartbeats.
+        await rt3.server.door.execute(
+          "runs.pause",
+          { runId, reason: "operator_pause_check" },
+          auth,
+        );
+        await waitFor(() => rt3.server.record.getState().runs[runId]?.status === "paused", 3_000);
+        await port3.publishHeartbeat({
+          devices: [{ id: "cpu-0", drained: true }],
+          activeJobs: [],
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(
+          rt3.server.record.getState().runs[runId]?.status,
+          "paused",
+          "operator-paused run must never be auto-resumed by heartbeats",
+        );
+      } finally {
+        await port3.close();
+      }
+    } finally {
+      await rt3.close();
+      await bus3.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -757,3 +757,107 @@ test("HIGH-09 & MED-01: runner consumer configs, control-job-results backoff/ter
     await new Promise<void>((res) => stallTcp.close(() => res()));
   }
 });
+
+test("attachNatsWsProxy closes clients cleanly with 1001 on shutdown, 1013 on upstream connect error, and terminates dead half-open peers", async () => {
+  // 1. Clean 1001 close on proxy.close() so remote runners detect Control restart immediately.
+  const upstreamWss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  await new Promise<void>((resolve) => upstreamWss.once("listening", () => resolve()));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+  upstreamWss.on("connection", (ws) => {
+    ws.on("message", (data, isBin) => ws.send(data, { binary: isBin }));
+  });
+
+  const proxyServer1 = createServer();
+  const proxy1 = attachNatsWsProxy(proxyServer1, {
+    upstreamUrl: `ws://127.0.0.1:${upstreamPort}`,
+    path: "/nats",
+  });
+  const proxyPort1 = await listenServer(proxyServer1);
+  try {
+    const client = new WebSocket(`ws://127.0.0.1:${proxyPort1}/nats`);
+    await new Promise<void>((resolve, reject) => {
+      client.once("open", () => resolve());
+      client.once("error", reject);
+    });
+    const closeInfo = new Promise<{ code: number; reason: string }>((resolve) => {
+      client.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") }));
+    });
+    await proxy1.close();
+    const closed = await closeInfo;
+    assert.equal(
+      closed.code,
+      1001,
+      `expected 1001 Going Away on proxy shutdown, got ${closed.code} (${closed.reason})`,
+    );
+  } finally {
+    await proxy1.close();
+    await closeServer(proxyServer1);
+    await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+  }
+
+  // 2. Upstream refusing TCP connect (e.g. NATS restarting) closes client with transient 1013 (Try Again Later).
+  const closedPortSrv = createTcpServer();
+  await new Promise<void>((resolve) => closedPortSrv.listen(0, "127.0.0.1", () => resolve()));
+  const unusedPort = (closedPortSrv.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => closedPortSrv.close(() => resolve()));
+
+  const proxyServer2 = createServer();
+  const proxy2 = attachNatsWsProxy(proxyServer2, {
+    upstreamUrl: `ws://127.0.0.1:${unusedPort}`,
+    path: "/nats",
+  });
+  const proxyPort2 = await listenServer(proxyServer2);
+  try {
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${proxyPort2}/nats`);
+      ws.on("close", (code) => resolve(code));
+      ws.on("error", reject);
+    });
+    assert.equal(closeCode, 1013, "refused initial upstream connect should signal transient 1013");
+  } finally {
+    await proxy2.close();
+    await closeServer(proxyServer2);
+  }
+
+  // 3. Half-open dead client (stops answering WS pings) is terminated by ws-proxy keepalive so upstream is freed.
+  let upstreamClosedCount = 0;
+  const keepaliveUpstream = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  await new Promise<void>((resolve) => keepaliveUpstream.once("listening", () => resolve()));
+  const keepaliveUpPort = (keepaliveUpstream.address() as AddressInfo).port;
+  keepaliveUpstream.on("connection", (ws) => {
+    ws.on("close", () => {
+      upstreamClosedCount += 1;
+    });
+  });
+
+  const proxyServer3 = createServer();
+  const proxy3 = attachNatsWsProxy(proxyServer3, {
+    upstreamUrl: `ws://127.0.0.1:${keepaliveUpPort}`,
+    path: "/nats",
+    pingIntervalMs: 60,
+  } as Parameters<typeof attachNatsWsProxy>[1]);
+  const proxyPort3 = await listenServer(proxyServer3);
+  try {
+    const client = new WebSocket(`ws://127.0.0.1:${proxyPort3}/nats`, { autoPong: false });
+    await new Promise<void>((resolve, reject) => {
+      client.once("open", () => resolve());
+      client.once("error", reject);
+    });
+    const clientClosed = new Promise<void>((resolve) => client.once("close", () => resolve()));
+    await Promise.race([
+      clientClosed,
+      new Promise<never>((_, rej) =>
+        setTimeout(
+          () => rej(new Error("ws-proxy failed to terminate unresponsive half-open client")),
+          1_500,
+        ),
+      ),
+    ]);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(upstreamClosedCount, 1, "upstream NATS WS must close when half-open client dies");
+  } finally {
+    await proxy3.close();
+    await closeServer(proxyServer3);
+    await new Promise<void>((resolve) => keepaliveUpstream.close(() => resolve()));
+  }
+});
