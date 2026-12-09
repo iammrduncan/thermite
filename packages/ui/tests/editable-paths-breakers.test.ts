@@ -244,8 +244,22 @@ describe("RunView Noise & Breakers status helper", () => {
     assert.equal(running.value, "Healthy");
     assert.equal(running.delta, undefined);
     assert.equal(running.deltaTone, "none");
-    assert.equal(running.sub, "0/3 infra · 0/5 invalid");
+    assert.equal(running.sub, "0/3 infra · 0 invalid");
     assert.equal(running.tripped, false);
+
+    const explicitBuildCap = evaluateNoiseBreakers({
+      run: { status: "running", infraCrashStreak: 0 },
+      invalidCount: 2,
+      identicalBuildLimit: 4,
+    });
+    assert.equal(explicitBuildCap.sub, "0/3 infra · 2/4 invalid");
+
+    const disabledBuildCap = evaluateNoiseBreakers({
+      run: { status: "running", infraCrashStreak: 0 },
+      invalidCount: 2,
+      identicalBuildLimit: 0,
+    });
+    assert.equal(disabledBuildCap.sub, "0/3 infra · 2 invalid");
 
     const manualDefault = evaluateNoiseBreakers({
       run: { status: "paused", infraCrashStreak: 0 },
@@ -291,7 +305,7 @@ describe("RunView Noise & Breakers status helper", () => {
       invalidCount: 1,
     });
     assert.equal(completed.value, "Healthy");
-    assert.equal(completed.sub, "0/3 infra · 1/5 invalid");
+    assert.equal(completed.sub, "0/3 infra · 1 invalid");
     assert.equal(completed.tripped, false);
 
     const approvalOnly = evaluateNoiseBreakers({
@@ -329,7 +343,7 @@ describe("RunView Noise & Breakers status helper", () => {
     assert.equal(exactBug.value, "Tripped");
     assert.equal(exactBug.delta, "trial errors");
     assert.equal(exactBug.deltaTone, "wrong");
-    assert.equal(exactBug.sub, "3 trial errors · 0/3 infra · 0/5 invalid");
+    assert.equal(exactBug.sub, "3 trial errors · 0/3 infra · 0 invalid");
     assert.match(exactBug.detail ?? "", /Disallowed editable path/);
     assert.equal(exactBug.tripped, true);
 
@@ -362,7 +376,7 @@ describe("RunView Noise & Breakers status helper", () => {
     assert.equal(withNeed.value, "Tripped");
     assert.equal(withNeed.delta, "model errors");
     assert.equal(withNeed.deltaTone, "wrong");
-    assert.equal(withNeed.sub, "4 model errors · 0/3 infra · 0/5 invalid");
+    assert.equal(withNeed.sub, "4 model errors · 0/3 infra · 0 invalid");
     assert.equal(withNeed.tripped, true);
 
     const viaLive = evaluateNoiseBreakers({

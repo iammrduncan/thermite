@@ -1,12 +1,50 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type * as Api from "./api.ts";
 
+export const NON_BLOCKING_NEED_KINDS: ReadonlySet<string> = new Set([
+  "audit_hold",
+  "audit_timeout",
+  "goal_stalled",
+  "low_confidence",
+  "research_oscillation",
+  "research_question_proposal",
+]);
+
+export function isNonBlockingNeedKind(kind: string): boolean {
+  return NON_BLOCKING_NEED_KINDS.has(kind);
+}
+
+/**
+ * Computes the set of open runs that are genuinely blocked by open Needs:
+ * a run is blocked if it is paused with an open Need, or if it has an open Need
+ * whose kind is not in `NON_BLOCKING_NEED_KINDS`.
+ */
+export function computeBlockedRunIds(
+  needs: readonly Pick<Api.NeedSummary, "runId" | "kind" | "status">[],
+  runs: readonly Pick<Api.RunSummary, "runId" | "status">[] = [],
+): Set<string> {
+  const statusByRunId = new Map<string, string>();
+  for (const r of runs) statusByRunId.set(r.runId, r.status);
+  const blocked = new Set<string>();
+  for (const n of needs) {
+    if (!n.runId || (n.status && n.status !== "open")) continue;
+    const runStatus = statusByRunId.get(n.runId);
+    if (runStatus === "completed" || runStatus === "closed") continue;
+    if (runStatus === "paused" || !isNonBlockingNeedKind(n.kind)) {
+      blocked.add(n.runId);
+    }
+  }
+  return blocked;
+}
+
 export interface NoiseBreakersInput {
   run: Pick<Api.RunDetail, "status" | "infraCrashStreak" | "lanes"> | null;
   openNeeds?: readonly Api.NeedSummary[];
   events?: readonly Api.EventListItem[];
   liveMessages?: readonly Api.LiveMessage[];
   invalidCount?: number;
+  /** Optional explicit identical-build breaker limit configured on the run. */
+  identicalBuildLimit?: number;
   /** Optional explicit pause reason override (e.g. from run metadata or unit tests). */
   pauseReason?: string;
 }
@@ -127,7 +165,16 @@ export function evaluateNoiseBreakers(input: NoiseBreakersInput): NoiseBreakersS
   const { run } = input;
   const infraStreak = Math.max(0, run?.infraCrashStreak ?? 0);
   const invalidCount = Math.max(0, input.invalidCount ?? 0);
-  const baseCounters = `${infraStreak}/3 infra · ${invalidCount}/5 invalid`;
+  const rawBuildLimit = input.identicalBuildLimit;
+  const explicitBuildLimit =
+    rawBuildLimit !== undefined && Number.isFinite(rawBuildLimit) && Math.trunc(rawBuildLimit) >= 1
+      ? Math.trunc(rawBuildLimit)
+      : undefined;
+  const invalidCounter =
+    explicitBuildLimit !== undefined
+      ? `${invalidCount}/${explicitBuildLimit} invalid`
+      : `${invalidCount} invalid`;
+  const baseCounters = `${infraStreak}/3 infra · ${invalidCounter}`;
 
   if (!run || run.status === "completed" || run.status === "closed") {
     return {

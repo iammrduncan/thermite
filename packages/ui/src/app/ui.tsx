@@ -753,8 +753,17 @@ export function RunList({
   return (
     <M.HairlineList>
       {runs.map((r) => {
+        const hasOpenNeeds = Api.isOpenRun(r) && (r.openNeedsCount ?? 0) > 0;
         const isBlocked =
-          Api.isOpenRun(r) && Boolean(blockedRunIds?.has(r.runId) || (r.openNeedsCount ?? 0) > 0);
+          Api.isOpenRun(r) &&
+          (Boolean(blockedRunIds?.has(r.runId)) || (r.status === "paused" && hasOpenNeeds));
+        const needsReview = !isBlocked && r.status === "running" && hasOpenNeeds;
+        const statusLabel = isBlocked
+          ? "Blocked"
+          : needsReview
+            ? "Running · Needs review"
+            : capitalizeStatus(r.status);
+        const statusTone: M.Tone = isBlocked || needsReview ? "needs" : Api.runTone(r.status);
         const alloc = Api.formatResourceAllocation(r.resources);
         const machineText = `${r.assignedMachineName ?? "auto"}${r.assignedDeviceLabel ? ` > ${r.assignedDeviceLabel}` : ""}`;
         const subParts = [
@@ -791,9 +800,7 @@ export function RunList({
                 <span className="truncate text-sm font-semibold text-foreground">
                   {r.campaignName || r.runId}
                 </span>
-                <M.Status tone={isBlocked ? "needs" : Api.runTone(r.status)}>
-                  {isBlocked ? "Blocked" : capitalizeStatus(r.status)}
-                </M.Status>
+                <M.Status tone={statusTone}>{statusLabel}</M.Status>
                 {isArchived && <M.Chip tone="none">Archived</M.Chip>}
               </div>
               <div className="truncate font-mono text-xs text-quiet">{subParts.join(" · ")}</div>

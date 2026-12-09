@@ -774,9 +774,9 @@ describe("P1.3 Periodic Bounded Teacher, Frontier Pinning, Directives & worker_p
     assert.equal(Object.keys(s.needs).length, 0);
   });
 
-  it("triggers Teacher rescue on Goal rollback and opens goal_stalled Need after 2 * K stalled attempts", () => {
+  it("triggers Teacher rescue on Goal rollback and opens goal_stalled Need when explicit goalStallLimit is reached", () => {
     let s = setupRun({
-      config: { mode: "goal", goalWipRepairLimit: 1, advisorCooldownMs: 0 },
+      config: { mode: "goal", goalWipRepairLimit: 1, goalStallLimit: 2, advisorCooldownMs: 0 },
       now: 1_000,
     });
 
@@ -809,7 +809,7 @@ describe("P1.3 Periodic Bounded Teacher, Frontier Pinning, Directives & worker_p
       1_200,
     ).state;
 
-    // 2 consecutive no-progress rollbacks (2 * goalWipRepairLimit = 2):
+    // 2 consecutive no-progress rollbacks (explicit goalStallLimit = 2):
     // 1st rollback triggers teacher rescue; 2nd opens goal_stalled Need
     s = reduce(
       s,

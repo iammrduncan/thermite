@@ -481,10 +481,19 @@ function buildResearchProgress(
   const latest = [...(ep.length ? ep : all)].reverse().find((a) => a.verdict);
   const res = asObj(asObj(latest?.verdict?.details).research);
   const extra = latest?.verdict?.metrics?.extra;
+  const rawOsc = run.config.oscillationRounds;
+  const oscWindow =
+    rawOsc !== undefined && Number.isFinite(rawOsc) && Math.trunc(rawOsc) >= 1
+      ? Math.max(3, Math.trunc(rawOsc))
+      : M.DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW;
   const hypotheses: Api.ResearchProgress["hypotheses"] = Object.values(run.hypotheses)
     .slice(0, 50)
     .map((h) => {
       const l = h.history.at(-1);
+      const slice = h.resumedAtRound ? h.history.slice(h.resumedAtRound) : h.history;
+      const isOscillating =
+        h.status === "stalled" ||
+        (h.status === "active" && M.detectResearchOscillation(slice, oscWindow) !== null);
       return clean({
         hypothesisId: h.hypothesisId,
         status: h.status,
@@ -492,7 +501,7 @@ function buildResearchProgress(
         latestDecision: l?.decision,
         latestCertainty: l?.certainty,
         latestSummary: l?.summary.slice(0, 240),
-        oscillating: h.status === "stalled" ? true : undefined,
+        oscillating: isOscillating ? true : undefined,
       });
     });
   const qBySrc = new Map<string, number>();

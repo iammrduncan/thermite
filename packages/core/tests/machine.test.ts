@@ -1107,8 +1107,8 @@ test("Breaker 1: infra crash loop pauses run/lane/advisors, degrades host, reset
   assert.equal(s.machines.m2?.degraded, false);
 });
 
-test("Breaker 2: identical build failure loop pauses ONLY that lane and triggers teacher advisor", () => {
-  let s = setupMachineAndRun({ config: { advisorCooldownMs: 1000 } });
+test("Breaker 2: explicit identicalBuildLimit pauses ONLY that lane and triggers teacher advisor", () => {
+  let s = setupMachineAndRun({ config: { identicalBuildLimit: 5, advisorCooldownMs: 1000 } });
   let t = 2000;
 
   const finishBuild = (

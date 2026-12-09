@@ -994,7 +994,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         runId: "run-res",
         campaignId: "alloc-research",
         mode: "research",
-        config: { mode: "research", live: true, gitPolicy: { onChampion: "none" } },
+        config: {
+          mode: "research",
+          live: true,
+          oscillationRounds: 3,
+          gitPolicy: { onChampion: "none" },
+        },
       });
 
       const out = await engine.runResearchSession({
@@ -1187,7 +1192,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         runId: "run-cb",
         campaignId: "cb-camp",
         mode: "goal",
-        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+        config: {
+          mode: "goal",
+          live: false,
+          identicalBuildLimit: 5,
+          gitPolicy: { onChampion: "none" },
+        },
       });
       await engine.dispatch({
         type: "machine.enrolled",
@@ -3696,7 +3706,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       );
       const started = await rt.server.door.execute(
         "runs.start",
-        { campaignId: cmp.campaignId },
+        { campaignId: cmp.campaignId, configOverrides: { oscillationRounds: 3 } },
         auth,
       );
 

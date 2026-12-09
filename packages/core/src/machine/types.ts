@@ -120,10 +120,10 @@ export const DEFAULT_ARTIFACT_OP_TIMEOUT_MS = 60_000;
 export const PREP_TOKEN_GRACE_MS = 60_000;
 export const DEFAULT_TEACHER_INTERVAL_MS = 3_600_000;
 export const DEFAULT_TEACHER_LEASE_MS = 300_000;
+export const DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE = 5;
+export const DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW = 3;
 export const DEFAULT_BREAKER_CONFIG = {
   infraCrashLimit: 3,
-  identicalBuildLimit: 5,
-  oscillationRounds: 3,
   auditTimeoutMs: 300_000,
   onAuditTimeout: "need_owner" as AuditTimeoutAction,
   advisorCooldownMs: 60_000,
@@ -589,6 +589,7 @@ type Cfg4 = {
   onAuditTimeout?: AuditTimeoutAction;
   defaultJobTimeoutMs?: number;
   goalWipRepairLimit?: number;
+  goalStallLimit?: number;
   teacherIntervalMs?: number;
   teacherLeaseMs?: number;
   ideaLeaseMs?: number;

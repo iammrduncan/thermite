@@ -8,6 +8,8 @@ import type * as Api from "../src/app/api.ts";
 import type * as CampaignFieldsMod from "../src/app/CampaignFields.tsx";
 import type * as RunSummaryMod from "../src/app/RunSummaryViews.tsx";
 import type * as RunViewMod from "../src/app/RunView.tsx";
+import type * as RunBreakersMod from "../src/app/run-breakers.ts";
+import type * as UiMod from "../src/app/ui.tsx";
 import { createRunLiveStore } from "../src/app/useRunLiveStream.ts";
 
 const UI_ROOT = resolve(import.meta.dirname, "..");
@@ -15,8 +17,10 @@ const UI_ROOT = resolve(import.meta.dirname, "..");
 describe("RunView P3 state-machine hardening UI contracts (HIGH-04, HIGH-05, MED-06)", () => {
   let vite: ViteDevServer;
   let runViewMod: typeof RunViewMod;
+  let runBreakersMod: typeof RunBreakersMod;
   let runSummaryMod: typeof RunSummaryMod;
   let campaignFieldsMod: typeof CampaignFieldsMod;
+  let uiMod: typeof UiMod;
 
   before(async () => {
     vite = await createServer({
@@ -27,12 +31,16 @@ describe("RunView P3 state-machine hardening UI contracts (HIGH-04, HIGH-05, MED
       optimizeDeps: { noDiscovery: true },
     });
     runViewMod = (await vite.ssrLoadModule("/src/app/RunView.tsx")) as typeof runViewMod;
+    runBreakersMod = (await vite.ssrLoadModule(
+      "/src/app/run-breakers.ts",
+    )) as typeof runBreakersMod;
     runSummaryMod = (await vite.ssrLoadModule(
       "/src/app/RunSummaryViews.tsx",
     )) as typeof runSummaryMod;
     campaignFieldsMod = (await vite.ssrLoadModule(
       "/src/app/CampaignFields.tsx",
     )) as typeof CampaignFieldsMod;
+    uiMod = (await vite.ssrLoadModule("/src/app/ui.tsx")) as typeof UiMod;
   });
 
   after(async () => {
@@ -61,6 +69,13 @@ describe("RunView P3 state-machine hardening UI contracts (HIGH-04, HIGH-05, MED
     assert.equal(osc.needsReview, true);
     assert.equal(osc.label, "Running · Needs review");
 
+    // Running + goal_stalled -> Running · Needs review (lane is still active, not Blocked)
+    const goalStalled = classify("running", [{ kind: "goal_stalled" }]);
+    assert.equal(goalStalled.isBlocked, false);
+    assert.equal(goalStalled.needsReview, true);
+    assert.equal(goalStalled.label, "Running · Needs review");
+    assert.equal(goalStalled.tone, "needs");
+
     // Running + infra_paused alongside audit_hold -> genuinely Blocked
     const mixed = classify("running", [{ kind: "audit_hold" }, { kind: "infra_paused" }]);
     assert.equal(mixed.isBlocked, true);
@@ -75,6 +90,108 @@ describe("RunView P3 state-machine hardening UI contracts (HIGH-04, HIGH-05, MED
     // Terminal runs are never Blocked or Needs review
     assert.equal(classify("completed", [{ kind: "audit_hold" }]).isBlocked, false);
     assert.equal(classify("closed", [{ kind: "infra_paused" }]).isBlocked, false);
+  });
+
+  it("excludes non-blocking open Needs on running runs from HomeView blockedRunIds and renders RunList status honestly", () => {
+    const goalReviewRun: Api.RunSummary = {
+      runId: "run-goal-review",
+      campaignId: "c1",
+      campaignName: "Goal Review Run",
+      mode: "goal",
+      status: "running",
+      live: false,
+      createdAt: "2026-12-01T00:00:00Z",
+      openNeedsCount: 1,
+    };
+    const infraBlockedRun: Api.RunSummary = {
+      runId: "run-infra-blocked",
+      campaignId: "c2",
+      campaignName: "Infra Blocked Run",
+      mode: "goal",
+      status: "running",
+      live: false,
+      createdAt: "2026-12-01T00:00:00Z",
+      openNeedsCount: 1,
+    };
+    const pausedNeedRun: Api.RunSummary = {
+      runId: "run-paused-need",
+      campaignId: "c3",
+      campaignName: "Paused With Need",
+      mode: "hill_climb",
+      status: "paused",
+      live: false,
+      createdAt: "2026-12-01T00:00:00Z",
+      openNeedsCount: 1,
+    };
+    const runs: Api.RunSummary[] = [goalReviewRun, infraBlockedRun, pausedNeedRun];
+    const needs: Api.NeedSummary[] = [
+      {
+        needId: "n1",
+        runId: "run-goal-review",
+        kind: "goal_stalled",
+        summary: "stalled",
+        status: "open",
+      },
+      {
+        needId: "n2",
+        runId: "run-infra-blocked",
+        kind: "infra_paused",
+        summary: "infra",
+        status: "open",
+      },
+      {
+        needId: "n3",
+        runId: "run-paused-need",
+        kind: "audit_hold",
+        summary: "held",
+        status: "open",
+      },
+    ];
+
+    const blockedIds = runBreakersMod.computeBlockedRunIds(needs, runs);
+    assert.equal(blockedIds.has("run-goal-review"), false);
+    assert.equal(blockedIds.has("run-infra-blocked"), true);
+    assert.equal(blockedIds.has("run-paused-need"), true);
+
+    // HomeView path (passes blockedRunIds): running + goal_stalled shows Running · Needs review
+    const homeHtml = renderToStaticMarkup(
+      createElement(uiMod.RunList, {
+        runs: [goalReviewRun],
+        blockedRunIds: blockedIds,
+        emptyText: "none",
+      }),
+    );
+    assert.match(homeHtml, /Running · Needs review/);
+    assert.doesNotMatch(homeHtml, />Blocked</);
+
+    // HomeView path with genuinely blocking Need shows Blocked
+    const blockedHtml = renderToStaticMarkup(
+      createElement(uiMod.RunList, {
+        runs: [infraBlockedRun],
+        blockedRunIds: blockedIds,
+        emptyText: "none",
+      }),
+    );
+    assert.match(blockedHtml, />Blocked</);
+
+    // CampaignsView path (omits blockedRunIds): running + openNeedsCount shows Running · Needs review,
+    // while paused + openNeedsCount shows Blocked
+    const campaignsRunningHtml = renderToStaticMarkup(
+      createElement(uiMod.RunList, {
+        runs: [goalReviewRun],
+        emptyText: "none",
+      }),
+    );
+    assert.match(campaignsRunningHtml, /Running · Needs review/);
+    assert.doesNotMatch(campaignsRunningHtml, />Blocked</);
+
+    const campaignsPausedHtml = renderToStaticMarkup(
+      createElement(uiMod.RunList, {
+        runs: [pausedNeedRun],
+        emptyText: "none",
+      }),
+    );
+    assert.match(campaignsPausedHtml, />Blocked</);
   });
 
   it("enables manual Promote CTA on judged passing Goal attempts matching Hill-Climb (HIGH-05)", () => {

@@ -636,7 +636,7 @@ function resolveNeedRun(
         noProgressStreak: 0,
         wipStreak: 0,
       };
-      return { ...run, noProgressStreak: 0, lanes: S.put(run.lanes, l.laneId, res) };
+      return { ...run, noProgressStreak: 0, wipStreak: 0, lanes: S.put(run.lanes, l.laneId, res) };
     }
     return { ...run, noProgressStreak: 0, wipStreak: 0 };
   }
@@ -861,20 +861,44 @@ function reducePersisted(
       if (e.status === "running") {
         let lanes = run.lanes;
         for (const l of Object.values(run.lanes)) {
-          if (l.status !== "paused") continue;
-          if (
+          const isAuditHeld =
+            l.status === "paused" &&
             (l.pauseReason === "audit_hold" || l.pauseReason === "audit_timeout") &&
-            hasOpenAuditHoldOnLane(s, e.runId, l.laneId)
-          ) {
+            hasOpenAuditHoldOnLane(s, e.runId, l.laneId);
+          if (isAuditHeld) {
+            if (l.noProgressStreak || l.wipStreak) {
+              lanes = S.put(lanes, l.laneId, {
+                ...l,
+                ...(l.noProgressStreak ? { noProgressStreak: 0 } : {}),
+                ...(l.wipStreak ? { wipStreak: 0 } : {}),
+              });
+            }
             continue;
           }
-          lanes = S.put(lanes, l.laneId, {
-            ...l,
-            status: "active",
-            pauseReason: undefined,
-            identicalInvalidStreak: 0,
-            lastInvalidHash: undefined,
-          });
+          if (l.status === "paused") {
+            lanes = S.put(lanes, l.laneId, {
+              ...l,
+              status: "active",
+              pauseReason: undefined,
+              identicalInvalidStreak: 0,
+              lastInvalidHash: undefined,
+              ...(l.noProgressStreak ? { noProgressStreak: 0 } : {}),
+              ...(l.wipStreak ? { wipStreak: 0 } : {}),
+            });
+          } else if (
+            l.noProgressStreak ||
+            l.wipStreak ||
+            l.identicalInvalidStreak ||
+            l.lastInvalidHash !== undefined
+          ) {
+            lanes = S.put(lanes, l.laneId, {
+              ...l,
+              identicalInvalidStreak: 0,
+              lastInvalidHash: undefined,
+              ...(l.noProgressStreak ? { noProgressStreak: 0 } : {}),
+              ...(l.wipStreak ? { wipStreak: 0 } : {}),
+            });
+          }
         }
         const nextClock =
           run.mode === "research" && run.status !== "running" && run.researchProgressClock
@@ -885,6 +909,8 @@ function reducePersisted(
           startedAt: run.startedAt ?? now,
           advisorsPaused: false,
           infraCrashStreak: 0,
+          ...(run.noProgressStreak ? { noProgressStreak: 0 } : {}),
+          ...(run.wipStreak ? { wipStreak: 0 } : {}),
           lanes,
           ...(nextClock ? { researchProgressClock: nextClock } : {}),
         };
@@ -1729,10 +1755,18 @@ function reducePersisted(
             extra,
             synEvents,
           );
-          const stallThreshold =
-            Math.max(S.resolveBreakerConfig(r.config).goalWipRepairLimit, 1) * 2;
+        }
+        if (!replayingPersisted) {
+          const rawGoalStall = r.config.goalStallLimit;
+          const goalStallLimit =
+            rawGoalStall !== undefined &&
+            Number.isFinite(rawGoalStall) &&
+            Math.trunc(rawGoalStall) >= 1
+              ? Math.trunc(rawGoalStall)
+              : undefined;
           if (
-            goalOut.laneNoProgressStreak >= stallThreshold &&
+            goalStallLimit !== undefined &&
+            goalOut.laneNoProgressStreak >= goalStallLimit &&
             !S.hasOpenNeed(s, r.runId, "goal_stalled", { laneId: a.laneId })
           ) {
             synNeeds.push(
@@ -2334,6 +2368,36 @@ function reducePersisted(
           };
         }
       }
+      if (kind === "build_loop" && scope.laneId && !S.isTerminalRun(run)) {
+        const curR = r ?? run;
+        const curL = S.ensureLane(curR, scope.laneId);
+        if (
+          curL.status !== "paused" ||
+          (curL.pauseReason !== "audit_hold" && curL.pauseReason !== "audit_timeout")
+        ) {
+          r = {
+            ...curR,
+            lanes: S.put(curR.lanes, scope.laneId, {
+              ...curL,
+              status: "paused",
+              pauseReason: "build_loop",
+            }),
+          };
+        }
+      }
+      if (kind === "research_oscillation" && scope.hypothesisId && !S.isTerminalRun(run)) {
+        const curR = r ?? run;
+        const curH = curR.hypotheses[scope.hypothesisId];
+        if (curH && curH.status === "active") {
+          r = {
+            ...curR,
+            hypotheses: S.put(curR.hypotheses, scope.hypothesisId, {
+              ...curH,
+              status: "stalled",
+            }),
+          };
+        }
+      }
       return fin("need", { p: { n: { ...base, status: "open", openedAt: now }, a, r } });
     }
     case "need.resolved": {
@@ -2344,6 +2408,7 @@ function reducePersisted(
       const rel = resolution === "approve" || resolution === "override" || resolution === "resume";
       const unstall =
         rel ||
+        (prev.kind === "goal_stalled" && resolution === "dismiss") ||
         (prev.kind === "research_oscillation" && resolution === "dismiss") ||
         prev.kind === "audit_hold" ||
         prev.kind === "audit_timeout";

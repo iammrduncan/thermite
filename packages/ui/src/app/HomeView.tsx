@@ -4,6 +4,7 @@ import { addUsage, type UsageTotals } from "@thermite/core/machine";
 import { MessageSquareIcon, PlusIcon } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 import * as Api from "./api.ts";
+import { computeBlockedRunIds } from "./run-breakers.ts";
 import {
   eventTone,
   formatCostUsd,
@@ -97,9 +98,13 @@ export function HomeView({
       ]
     : [];
 
-  const blockedRunIds = useMemo(
+  const waitingRunIds = useMemo(
     () => new Set(d?.needs.map((n) => n.runId).filter((id): id is string => Boolean(id)) ?? []),
     [d?.needs],
+  );
+  const blockedRunIds = useMemo(
+    () => computeBlockedRunIds(d?.needs ?? [], d?.runs ?? []),
+    [d?.needs, d?.runs],
   );
   const sortedRuns = useMemo(() => sortRunsActiveFirst(d?.runs ?? []), [d?.runs]);
   const visibleRuns = useMemo(() => sortedRuns.filter((r) => !r.archivedAt), [sortedRuns]);
@@ -203,7 +208,7 @@ export function HomeView({
             deltaTone={open > 0 ? "needs" : "good"}
             sub={
               open > 0
-                ? `${blockedRunIds.size} ${blockedRunIds.size === 1 ? "run" : "runs"} waiting`
+                ? `${waitingRunIds.size} ${waitingRunIds.size === 1 ? "run" : "runs"} waiting`
                 : "All lanes autonomous"
             }
           />

@@ -2,7 +2,13 @@ import { buildEventPublishEffect, type Effect, liveEffect } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
-import { ANSWER_GRADE_RANK, CERTAINTY_RANK, DEFAULT_BREAKER_CONFIG } from "./types.ts";
+import {
+  ANSWER_GRADE_RANK,
+  CERTAINTY_RANK,
+  DEFAULT_BREAKER_CONFIG,
+  DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE,
+  DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW,
+} from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
 type JobDispEv = Extract<PersistedDomainEvent, { readonly type: "job.dispatched" }>;
@@ -175,12 +181,29 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
           putL({ ...lane, lastInvalidHash: undefined, identicalInvalidStreak: 0 });
       } else {
         const n = lane.lastInvalidHash === h ? lane.identicalInvalidStreak + 1 : 1;
-        const trip = n >= cfg.identicalBuildLimit;
+        const rawLimit = run.config.identicalBuildLimit;
+        const explicitLimit =
+          rawLimit !== undefined && Number.isFinite(rawLimit) && Math.trunc(rawLimit) >= 1
+            ? Math.trunc(rawLimit)
+            : undefined;
+        const trip = explicitLimit !== undefined && n >= explicitLimit;
         const upd: S.LaneState = { ...lane, lastInvalidHash: h, identicalInvalidStreak: n };
         putL(trip ? { ...upd, status: "paused", pauseReason: "build_loop" } : upd);
         if (trip) {
-          const summary = `Lane ${lid} paused: ${n} identical builds (${h})`;
+          const isBuildFailure =
+            job.kind === "build" ||
+            (ev.stepResults?.some((sr) => sr.kind === "build" && sr.outcome !== "ok") ?? false);
+          const kindLabel = isBuildFailure ? "identical builds" : "identical failures";
+          const summary = `Lane ${lid} paused: ${n} ${kindLabel} (${h})`;
           addNeed(ctx, needs, { runId, kind: "build_loop", scope: { laneId: lid }, summary });
+          run = pushTeacherTrigger(
+            ctx,
+            run,
+            { reason: "build_loop", targetId: lid },
+            effects,
+            syntheticEvents,
+          );
+        } else if (n > 0 && n % DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE === 0) {
           run = pushTeacherTrigger(
             ctx,
             run,
@@ -459,9 +482,43 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
   const prevLast = prev?.history.at(-1);
   const history = [...(prev?.history ?? []), { decision, certainty, summary, recordedAt: ctx.now }];
   const slice = prev?.resumedAtRound ? history.slice(prev.resumedAtRound) : history;
-  const win = S.resolveBreakerConfig(run.config).oscillationRounds;
-  const trace = detectResearchOscillation(slice, win);
-  const stalled = trace !== null || prev?.status === "stalled";
+  const rawOsc = run.config.oscillationRounds;
+  const explicitOsc =
+    rawOsc !== undefined && Number.isFinite(rawOsc) && Math.trunc(rawOsc) >= 1
+      ? Math.max(3, Math.trunc(rawOsc))
+      : undefined;
+  const needs: SyntheticNeed[] = [];
+  const effects: Effect[] = [];
+  const syntheticEvents: SyntheticEvent[] = [];
+  let stalled: boolean;
+  if (explicitOsc !== undefined) {
+    const trace = detectResearchOscillation(slice, explicitOsc);
+    stalled = trace !== null || prev?.status === "stalled";
+    if (trace !== null) {
+      const msg = `Hypothesis ${hid} stalled due to oscillation: ${trace}`;
+      const scope = { hypothesisId: hid };
+      addNeed(ctx, needs, { runId, kind: "research_oscillation", scope, summary: msg });
+    } else if (!stalled) {
+      const reason = "research_round_recorded";
+      run = pushAdvisor(run, { role: "reviewer", reason, now: ctx.now, tid: hid }, effects);
+    }
+  } else {
+    stalled = prev?.status === "stalled";
+    const trace = detectResearchOscillation(slice, DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW);
+    if (!stalled) {
+      if (trace !== null) {
+        run = pushTeacherTrigger(
+          ctx,
+          run,
+          { reason: "research_oscillation", targetId: hid },
+          effects,
+          syntheticEvents,
+        );
+      }
+      const reason = "research_round_recorded";
+      run = pushAdvisor(run, { role: "reviewer", reason, now: ctx.now, tid: hid }, effects);
+    }
+  }
   // REQ-099: Workers can NEVER self-settle a research question via `settled: true` or certainty.
   // Only Judge `research.grade_updated` (`grade >= targetGrade`) or owner `dismiss` settles it.
   const status: S.HypothesisStatus = stalled
@@ -471,16 +528,6 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
       : "active";
   const rAt = prev?.resumedAtRound;
   const hyp: S.HypothesisState = { hypothesisId: hid, status, resumedAtRound: rAt, history };
-  const needs: SyntheticNeed[] = [];
-  const effects: Effect[] = [];
-  if (trace !== null) {
-    const msg = `Hypothesis ${hid} stalled due to oscillation: ${trace}`;
-    const scope = { hypothesisId: hid };
-    addNeed(ctx, needs, { runId, kind: "research_oscillation", scope, summary: msg });
-  } else if (!stalled) {
-    const reason = "research_round_recorded";
-    run = pushAdvisor(run, { role: "reviewer", reason, now: ctx.now, tid: hid }, effects);
-  }
   const certaintyImproved =
     !stalled &&
     (prevLast === undefined || CERTAINTY_RANK[certainty] > CERTAINTY_RANK[prevLast.certainty]);
@@ -493,7 +540,12 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
     hypotheses: S.put(run.hypotheses, hid, hyp),
     ...(nextClock ? { researchProgressClock: nextClock } : {}),
   };
-  return { run: nextRun, syntheticNeeds: needs, effects };
+  return {
+    run: nextRun,
+    syntheticNeeds: needs,
+    effects,
+    ...(syntheticEvents.length ? { syntheticEvents } : {}),
+  };
 }
 
 export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv) {

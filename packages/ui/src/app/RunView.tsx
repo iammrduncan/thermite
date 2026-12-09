@@ -61,7 +61,7 @@ import {
   HillClimbSummaryMain,
   registerBuiltInRunSummaryViews,
 } from "./RunSummaryViews.tsx";
-import { evaluateNoiseBreakers } from "./run-breakers.ts";
+import { evaluateNoiseBreakers, NON_BLOCKING_NEED_KINDS } from "./run-breakers.ts";
 import {
   buildCloneCampaignPayload,
   type ConfigFocusSection,
@@ -855,14 +855,6 @@ function isPrepareBlockingNeed(need: Api.NeedSummary): boolean {
   );
 }
 
-const NON_BLOCKING_NEED_KINDS: ReadonlySet<string> = new Set([
-  "audit_hold",
-  "audit_timeout",
-  "low_confidence",
-  "research_oscillation",
-  "research_question_proposal",
-]);
-
 /**
  * Pure selection resolver unifying `#/runs/:id?attempt=<id>` deep-link selection and default
  * attempt fallback so initial deep links are never clobbered by a second effect.
@@ -917,7 +909,7 @@ export function resolveAttemptSelection(
 
 /**
  * Classifies run header status when open Needs exist so non-blocking review Needs
- * (`audit_hold`, `audit_timeout`, `research_oscillation`) on an active running run
+ * (`audit_hold`, `audit_timeout`, `goal_stalled`, `research_oscillation`) on an active running run
  * surface as calm "Running · Needs review" rather than falsely labelling it "Blocked" (HIGH-05).
  */
 export function classifyRunNeedStatus(
