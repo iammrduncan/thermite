@@ -472,6 +472,30 @@ thermite analytics query --dataset llm_requests --measures '[{"agg":"sum","field
 
 - **Core Dashboards (`#/plugins/dashboards`):** Ships as an always-enabled Core bundled plugin (`core: true`) in the main sidebar with three protected built-in starters (**Token & LLM Request Analytics**, **Run Reliability**, and **Compute & GPU Utilization**). Every chart renders via lazy-loaded `@iammrduncan/magnesium/charts` (`Chart.js`, zero initial-bundle weight outside Dashboards) over typed `analytics.query` rollups and `thermite_metric_samples`, while `Table` widgets support both live Explorer `logs.query` rows (with inline LLM prompt/response previews) and grouped `analytics.query` rollups. Click any chart bar or table row to drill straight into pre-filtered `#/explorer` logs, or click **Duplicate & edit** on a starter to customize a 12-column drag-and-drop dashboard (`thermite plugin dashboards list`).
 
+### Core Notebooks (`#/plugins/notebooks`) & VS Code Remote Kernels
+
+Thermite ships **Notebooks** as a Core bundled plugin (`core: true`) that runs isolated Jupyter kernels (`ipykernel` or any installed kernelspec) directly on enrolled Linux CUDA, Apple Silicon MLX, or CPU runners over NATS — with zero exposed runner ports, zero JupyterLab installed on runners, and coordinated GPU leases so active notebooks never corrupt Hill-Climb Judge timing. See [`packages/control/src/plugins/notebooks/README.md`](../packages/control/src/plugins/notebooks/README.md) for the complete action and Jupyter Server API reference.
+
+- **In the Web UI:** Open **Notebooks** (`#/plugins/notebooks`) from the sidebar — or click **`⋯ → Open in Notebooks`** on any run (`#/runs/:runId`) to launch a notebook pre-wired with that run's frontier commit (`/workspace/repo:ro`), target machine, and container image. Select a target `machine › device` (whole or fractional GPU share), optionally attach pinned `:ro` model/artifact mounts, and work inside the embedded **Jupyter Notebook 7** canvas (synced to Light/Dark mode). Kernels run with `--network=none` by default, persist `/workspace` in a per-notebook volume (`thermite-nbws-<id>`), and auto-stop after `30m` idle.
+- **From VS Code ("Existing Jupyter Server"):**
+  1. Create a `PolicyGrant` token with `operator` (or `notebooks:{read,write,execute}`) capabilities in **Setup › Access tokens**.
+  2. In VS Code's Jupyter extension, pick **Select Another Kernel → Existing Jupyter Server** and enter `https://<control>/v1/plugins/notebooks/jupyter-api` with your token.
+  3. Choose any enrolled online machine from the synthesized kernelspec list (for example `thermite-gpu-box-1-cuda0`). Active VS Code kernels register the same GPU leases and appear in **Compute › Machine Detail**.
+- **From the CLI & MCP:**
+
+```sh
+# List notebooks, create one from a starter template, and start a kernel on a target runner
+thermite notebooks list --json
+thermite notebooks create --title "Profile champion" --template champion_inspect --json
+thermite notebooks kernel-start <notebookId> --machine-id <machineId> --device-ids cuda-0 --json
+
+# Execute a cell synchronously from CLI or MCP (bounded <= 300s) and snapshot findings into Knowledge
+thermite notebooks cell-execute <sessionId> --code "import torch; print(torch.cuda.get_device_name(0))" --json
+thermite notebooks snapshot-kb <notebookId> --collection-id <collectionId> --json
+```
+
+> **Upgrading older runners:** Existing runners continue executing campaign jobs normally and return `409 RUNNER_UPGRADE_REQUIRED` if targeted by a notebook kernel until updated with `join.sh --upgrade`. Opt-in filtered egress (`networkMode: "egress"`) is OFF by default and requires `"allowNotebookEgress": true` in the runner's config (still keeping `--network=none` via a runner-hosted SSRF-filtered Unix-socket HTTP proxy, and blocked over `viaWebPairing`).
+
 ### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)
 
 **Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.
@@ -554,9 +578,10 @@ When installed via `setup.sh`, `/usr/local/bin/thermite` wraps both host lifecyc
 Prerequisites: **Node.js `>= 22.19`** (`22.22+` recommended), `git`, and Docker or Podman for backing services.
 
 ```sh
-# Install workspace dependencies and build both Magnesium bundles (/ and /docs)
+# Install workspace dependencies, build Magnesium bundles (/ and /docs), and extract pinned Notebook 7 static UI assets
 npm ci
 npm run build:ui
+npm run build:notebooks-ui
 ```
 
 ### Option A: Zero-container Dev Playground (fastest UI/API/CLI loop)
@@ -649,7 +674,8 @@ Append `--signal-url wss://signal.example/signal` when using a self-hosted signa
 ### Useful dev scripts
 
 ```sh
-npm run check -- --all     # typecheck, Biome lint, check:public, check:design, all tests, build:ui
-npm run docs:generate      # regenerate docs/reference/api-mcp-cli.md from CORE_ACTIONS
-npm run design:dev         # dev-only @iammrduncan/magnesium design system gallery (:5174)
+npm run check -- --all             # typecheck, Biome lint, check:public, check:design, all tests, build:ui
+npm run build:notebooks-ui -- --check  # verify SHA-256-pinned BSD-3-Clause Notebook 7 static bundle
+npm run docs:generate              # regenerate docs/reference/api-mcp-cli.md from CORE_ACTIONS
+npm run design:dev                 # dev-only @iammrduncan/magnesium design system gallery (:5174)
 ```
