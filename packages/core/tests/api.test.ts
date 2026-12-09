@@ -285,6 +285,12 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "runs.pause": (i) => ({ runId: i.runId, status: "paused" }),
     "runs.resume": (i) => ({ runId: i.runId, status: "running" }),
     "runs.close": (i) => ({ runId: i.runId, status: "closed" }),
+    "runs.archive": (i) => ({
+      runId: i.runId,
+      archived: true,
+      archivedAt: "2026-12-09T00:00:00.000Z",
+    }),
+    "runs.unarchive": (i) => ({ runId: i.runId, archived: false, archivedAt: null }),
     "runs.update_config": (i) => ({ runId: i.runId, config: i.patch }),
     "runs.get_campaign": (i) => ({
       runId: i.runId,
@@ -898,6 +904,8 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.update_config": { runId: "run-1", patch: { live: true } },
   "runs.get_campaign": { runId: "run-1", includeHistory: true },
   "runs.update_campaign": { runId: "run-1", patch: { editable_paths: ["src/**"] } },
+  "runs.archive": { runId: "run-1" },
+  "runs.unarchive": { runId: "run-1" },
   "runs.directives_mutate": {
     runId: "run-1",
     action: "add",
@@ -1010,7 +1018,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 84);
+    assert.equal(CORE_ACTIONS.length, 86);
 
     const names = new Set<string>();
     const routes = new Set<string>();

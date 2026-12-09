@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 49 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 49);
+test("all 50 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 50);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -215,6 +215,15 @@ test("all 49 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
         type: "run.bootstrap_confirmed",
         runId: "r-priv",
         yaml: "name: c1\nmode: hill_climb\n",
+        actor: OWNER,
+      },
+    },
+    {
+      now: 1009,
+      event: {
+        type: "run.archived_changed",
+        runId: "r-priv",
+        archived: true,
         actor: OWNER,
       },
     },
@@ -4805,4 +4814,89 @@ test("Wave B replay-safe runnerVersion plumbing across enrolled, wall_checked, v
     1090,
   );
   assert.deepEqual(unknownRes.effects, []);
+});
+
+test("run.archived_changed archives and unarchives active or closed runs idempotently without changing run status", () => {
+  const actor = { principalId: "owner-1", principalKind: "owner_session" as const };
+  let s = createInitialState();
+  s = step(
+    s,
+    {
+      type: "run.created",
+      runId: "r-arch",
+      campaignId: "cmp-arch",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+      actor,
+    },
+    1_000,
+  ).state;
+
+  // Archive an active run: sets archivedAt without mutating status
+  const r1 = step(
+    s,
+    { type: "run.archived_changed", runId: "r-arch", archived: true, actor },
+    2_000,
+  );
+  s = r1.state;
+  assert.equal(s.runs["r-arch"]?.archivedAt, 2_000);
+  assert.equal(s.runs["r-arch"]?.status, "running");
+  assert.ok(
+    r1.effects.some(
+      (ef) => ef.kind === "persist_pg" && ef.projections.some((p) => p.table === "runs"),
+    ),
+  );
+
+  // Repeating archive is idempotent noop (preserves original archivedAt)
+  const r2 = step(
+    s,
+    { type: "run.archived_changed", runId: "r-arch", archived: true, actor },
+    3_000,
+  );
+  assert.equal(r2.state, s);
+  assert.equal(r2.effects.length, 0);
+  assert.equal(s.runs["r-arch"]?.archivedAt, 2_000);
+
+  // Unarchive clears archivedAt cleanly
+  const r3 = step(
+    s,
+    { type: "run.archived_changed", runId: "r-arch", archived: false, actor },
+    4_000,
+  );
+  s = r3.state;
+  assert.equal(s.runs["r-arch"]?.archivedAt, undefined);
+  assert.equal(s.runs["r-arch"]?.status, "running");
+
+  // Repeating unarchive is idempotent noop
+  const r4 = step(
+    s,
+    { type: "run.archived_changed", runId: "r-arch", archived: false, actor },
+    5_000,
+  );
+  assert.equal(r4.state, s);
+  assert.equal(r4.effects.length, 0);
+
+  // Archiving a closed run works and preserves status === "closed"
+  s = step(
+    s,
+    { type: "run.status_changed", runId: "r-arch", status: "closed", reason: "done", actor },
+    6_000,
+  ).state;
+  const r5 = step(
+    s,
+    { type: "run.archived_changed", runId: "r-arch", archived: true, actor },
+    7_000,
+  );
+  s = r5.state;
+  assert.equal(s.runs["r-arch"]?.status, "closed");
+  assert.equal(s.runs["r-arch"]?.archivedAt, 7_000);
+
+  // Unknown runId is a pure noop
+  const rMissing = step(
+    s,
+    { type: "run.archived_changed", runId: "r-unknown", archived: true, actor },
+    8_000,
+  );
+  assert.equal(rMissing.state, s);
+  assert.equal(rMissing.effects.length, 0);
 });

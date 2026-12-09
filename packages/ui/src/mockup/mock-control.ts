@@ -1128,9 +1128,11 @@ function handleCoreAction(
     case "runs.list": {
       const campaignId = str(input.campaignId);
       const status = str(input.status);
+      const archived = typeof input.archived === "boolean" ? input.archived : undefined;
       let runs = Object.values(state.runs);
       if (campaignId) runs = runs.filter((r) => r.campaignId === campaignId);
       if (status) runs = runs.filter((r) => r.status === status);
+      if (archived !== undefined) runs = runs.filter((r) => Boolean(r.archivedAt) === archived);
       return { body: { runs } };
     }
 
@@ -1203,6 +1205,24 @@ function handleCoreAction(
         return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
       state.runs[run.runId] = { ...run, status: "closed", live: false };
       return { body: { runId: run.runId, status: "closed" } };
+    }
+
+    case "runs.archive": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const archivedAt = run.archivedAt ?? nowIso;
+      state.runs[run.runId] = { ...run, archivedAt };
+      return { body: { runId: run.runId, archived: true, archivedAt } };
+    }
+
+    case "runs.unarchive": {
+      const run = state.runs[str(input.runId)];
+      if (!run)
+        return { status: 404, body: { error: { code: "NOT_FOUND", message: "Run not found." } } };
+      const { archivedAt: _drop, ...rest } = run;
+      state.runs[run.runId] = rest;
+      return { body: { runId: run.runId, archived: false, archivedAt: null } };
     }
 
     case "runs.update_config": {

@@ -1221,8 +1221,8 @@ describe("P2 Handoff v1, Plugin Seams (0 breaks) & CORE_ACTIONS === 84", () => {
     assert.equal(s.runs.run_02?.handoffSummary, "Completed all 4 goals");
   });
 
-  it("keeps CORE_ACTIONS.length === 84, plugin-breaks.json === [], and validates enriched P2 action/plugin seams", async () => {
-    assert.equal(CORE_ACTIONS.length, 84);
+  it("keeps CORE_ACTIONS.length === 86, plugin-breaks.json === [], and validates enriched P2 action/plugin seams", async () => {
+    assert.equal(CORE_ACTIONS.length, 86);
 
     const breaksRaw = JSON.parse(
       readFileSync(new URL("../src/plugin/plugin-breaks.json", import.meta.url), "utf8"),

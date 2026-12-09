@@ -701,6 +701,27 @@ export const changeOwnerPassword = (currentPassword: S, newPassword: S) =>
   post<{ ok: true }>("/v1/auth/password", { currentPassword, newPassword });
 
 /** Reads ONLY optional dev ownerLogin credentials; never reads or exposes any raw tokens. */
+export type SetRunArchivedResult = OutputOf<"runs.archive">;
+
+export function listRuns(
+  client: ThermiteClient,
+  input: InputOf<"runs.list"> = {},
+): Promise<OutputOf<"runs.list">> {
+  return client.call("runs.list", input);
+}
+
+export function getRun(client: ThermiteClient, runId: S): Promise<RunDetail> {
+  return client.call("runs.get", { runId });
+}
+
+export function setRunArchived(
+  client: ThermiteClient,
+  runId: S,
+  archived: B,
+): Promise<SetRunArchivedResult> {
+  return client.call(archived ? "runs.archive" : "runs.unarchive", { runId });
+}
+
 export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
   try {
     const res = await fetch("/v1/dev/demo-tokens", { credentials: "same-origin" });

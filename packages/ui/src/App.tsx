@@ -1,7 +1,9 @@
 import * as M from "@iammrduncan/magnesium/parts";
+import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
+  ArchiveIcon,
   BookMarkedIcon,
   BookOpenIcon,
   CpuIcon,
@@ -31,8 +33,9 @@ import {
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
 import { RunView } from "./app/RunView.tsx";
+import { canGrantEditRun } from "./app/run-config-errors.ts";
 import { SetupView } from "./app/SetupView.tsx";
-import { formatRunSidebarWord, sortRunsActiveFirst } from "./app/ui.tsx";
+import { formatRunSidebarWord, notifyRunsChanged, sortRunsActiveFirst } from "./app/ui.tsx";
 import { Mark } from "./brand/index.ts";
 import "./portal/theme.css";
 
@@ -386,12 +389,15 @@ export function App() {
   const syncSidebar = useCallback(() => {
     const seq = ++sidebarSyncSeq.current;
     void Promise.all([
-      client.call("runs.list", {}).catch(() => null),
+      Api.listRuns(client, { archived: false }).catch(() => null),
       client.call("machines.list", {}).catch(() => null),
       client.call("needs.list", { status: "open" }).catch(() => null),
     ]).then(([runsRes, machinesRes, needsRes]) => {
       if (seq !== sidebarSyncSeq.current) return;
-      if (runsRes) setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
+      if (runsRes) {
+        const visible = runsRes.runs.filter((r) => !r.archivedAt);
+        setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
+      }
       if (machinesRes) {
         setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
       }
@@ -402,8 +408,23 @@ export function App() {
   const applySidebarSnapshot = useCallback((snap: SidebarSnapshot) => {
     setOpenNeeds(snap.openNeeds);
     setOnlineMachines(snap.onlineMachines);
-    setRecentRuns(sortRunsActiveFirst(snap.runs).slice(0, 8));
+    const visible = snap.runs.filter((r) => !r.archivedAt);
+    setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
   }, []);
+
+  const handleArchiveFromNav = useCallback(
+    (run: Api.RunSummary) => {
+      setRecentRuns((prev) => prev.filter((item) => item.runId !== run.runId));
+      void Api.setRunArchived(client, run.runId, true)
+        .then(() => {
+          notifyRunsChanged();
+        })
+        .catch(() => {
+          syncSidebar();
+        });
+    },
+    [client, syncSidebar],
+  );
 
   useEffect(() => {
     installPluginRuntimeBridge(client);
@@ -768,16 +789,37 @@ export function App() {
           />
           {recentRuns.length > 0 && (
             <M.NavList>
-              {recentRuns.map((r) => (
-                <M.NavItem
-                  key={r.runId}
-                  href={`#/runs/${encodeURIComponent(r.runId)}`}
-                  tone={r.openNeedsCount ? "needs" : Api.runTone(r.status)}
-                  label={r.campaignName || r.runId}
-                  word={formatRunSidebarWord(r)}
-                  chosen={route.kind === "run" && route.runId === r.runId}
-                />
-              ))}
+              {recentRuns.map((r) => {
+                const canArchive =
+                  !authMe?.grant || canGrantEditRun(authMe.grant, r.runId, r.campaignId);
+                return (
+                  <M.NavItem
+                    key={r.runId}
+                    href={`#/runs/${encodeURIComponent(r.runId)}`}
+                    tone={r.openNeedsCount ? "needs" : Api.runTone(r.status)}
+                    label={r.campaignName || r.runId}
+                    word={formatRunSidebarWord(r)}
+                    chosen={route.kind === "run" && route.runId === r.runId}
+                    contextMenu={
+                      canArchive ? (
+                        <P.ContextMenuContent
+                          data-testid={`nav-run-context-menu-${r.runId}`}
+                          className="min-w-[168px] rounded-md border border-edge px-0 py-1 ring-0"
+                        >
+                          <P.ContextMenuItem
+                            data-testid={`nav-archive-run-${r.runId}`}
+                            onSelect={() => handleArchiveFromNav(r)}
+                            className="h-8 gap-2 rounded-none px-3 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+                          >
+                            <ArchiveIcon aria-hidden="true" />
+                            <span>Archive</span>
+                          </P.ContextMenuItem>
+                        </P.ContextMenuContent>
+                      ) : undefined
+                    }
+                  />
+                );
+              })}
             </M.NavList>
           )}
           {visiblePluginTabs.length > 0 && (
@@ -841,7 +883,12 @@ export function App() {
         />
       )}
       {route.kind === "campaigns" && (
-        <CampaignsView client={client} onNavigate={navigate} isNew={route.isNew} />
+        <CampaignsView
+          client={client}
+          grant={authMe?.grant ?? null}
+          onNavigate={navigate}
+          isNew={route.isNew}
+        />
       )}
       {route.kind === "run" && (
         <RunView

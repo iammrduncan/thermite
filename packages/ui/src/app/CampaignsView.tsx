@@ -82,8 +82,12 @@ import {
   defaultMultiMachineAllocation,
   ResourceAllocationPicker,
 } from "./ResourceAllocationPicker.tsx";
-import { CLONE_DRAFT_STORAGE_KEY, consumeCloneCampaignDraft } from "./run-config-errors.ts";
-import { RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
+import {
+  CLONE_DRAFT_STORAGE_KEY,
+  canGrantEditRun,
+  consumeCloneCampaignDraft,
+} from "./run-config-errors.ts";
+import { notifyRunsChanged, RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
 
 export type GitAuthChoice = "auto" | "none" | string;
 
@@ -1157,19 +1161,65 @@ export function filterCampaignIndexRuns(
   });
 }
 
-function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+function CampaignsIndexView({
+  client,
+  grant,
+}: {
+  client: ThermiteClient;
+  grant?: Api.CorePolicyGrant | null;
+}) {
   const [modeFilter, setModeFilter] = useState<CampaignIndexModeFilter>("all");
   const [query, setQuery] = useState("");
-  const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
+  const [archivingRunId, setArchivingRunId] = useState("");
+  const [archiveErr, setArchiveErr] = useState("");
+  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
+
+  useEffect(() => {
+    const onChanged = () => void runs.refresh();
+    window.addEventListener("thermite:runs-changed", onChanged);
+    return () => window.removeEventListener("thermite:runs-changed", onChanged);
+  }, [runs.refresh]);
+
+  const handleToggleArchive = (run: Api.RunSummary) => {
+    setArchivingRunId(run.runId);
+    setArchiveErr("");
+    void Api.setRunArchived(client, run.runId, !run.archivedAt)
+      .then(() => {
+        notifyRunsChanged();
+        return runs.refresh();
+      })
+      .catch((err) => setArchiveErr(Api.errMsg(err)))
+      .finally(() => setArchivingRunId(""));
+  };
+
+  const canArchiveRun = (run: Api.RunSummary) =>
+    !grant || canGrantEditRun(grant, run.runId, run.campaignId);
 
   const allRuns = runs.data ?? [];
   const filteredRuns = useMemo(
     () => filterCampaignIndexRuns(allRuns, { mode: modeFilter, query }),
     [allRuns, modeFilter, query],
   );
-  const activeRuns = useMemo(() => filteredRuns.filter(Api.isOpenRun), [filteredRuns]);
-  const pastRuns = useMemo(() => filteredRuns.filter((r) => !Api.isOpenRun(r)), [filteredRuns]);
-  const totalActiveCount = useMemo(() => allRuns.filter(Api.isOpenRun).length, [allRuns]);
+  const activeRuns = useMemo(
+    () => filteredRuns.filter((r) => !r.archivedAt && Api.isOpenRun(r)),
+    [filteredRuns],
+  );
+  const pastRuns = useMemo(
+    () => filteredRuns.filter((r) => !r.archivedAt && !Api.isOpenRun(r)),
+    [filteredRuns],
+  );
+  const archivedRuns = useMemo(
+    () => filteredRuns.filter((r) => Boolean(r.archivedAt)),
+    [filteredRuns],
+  );
+  const totalActiveCount = useMemo(
+    () => allRuns.filter((r) => !r.archivedAt && Api.isOpenRun(r)).length,
+    [allRuns],
+  );
+  const totalArchivedCount = useMemo(
+    () => allRuns.filter((r) => Boolean(r.archivedAt)).length,
+    [allRuns],
+  );
   const isFiltered = modeFilter !== "all" || query.trim().length > 0;
 
   const barMeta = runs.data ? (
@@ -1179,6 +1229,12 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
       <span className="whitespace-nowrap">
         {allRuns.length} {allRuns.length === 1 ? "run" : "runs"}
       </span>
+      {totalArchivedCount > 0 && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span className="whitespace-nowrap">{totalArchivedCount} archived</span>
+        </>
+      )}
     </span>
   ) : (
     "Loading campaigns"
@@ -1223,6 +1279,7 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
 
           {runs.loading && <M.Loading what="Loading campaigns" />}
           {runs.error && <M.Failure said={runs.error} again={() => void runs.reload()} />}
+          {archiveErr && <M.Wrong said={archiveErr} />}
 
           {!runs.loading &&
             !runs.error &&
@@ -1256,13 +1313,25 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
               </M.Callout>
             ) : isFiltered ? (
               <M.Section title="Matching runs" count={filteredRuns.length}>
-                <RunList runs={filteredRuns} emptyText="No matching runs." />
+                <RunList
+                  runs={filteredRuns}
+                  emptyText="No matching runs."
+                  onToggleArchive={handleToggleArchive}
+                  canToggleArchive={canArchiveRun}
+                  archivingRunId={archivingRunId}
+                />
               </M.Section>
             ) : (
               <>
                 {activeRuns.length > 0 && (
                   <M.Section title="Active runs" count={activeRuns.length}>
-                    <RunList runs={activeRuns} emptyText="No active runs." />
+                    <RunList
+                      runs={activeRuns}
+                      emptyText="No active runs."
+                      onToggleArchive={handleToggleArchive}
+                      canToggleArchive={canArchiveRun}
+                      archivingRunId={archivingRunId}
+                    />
                   </M.Section>
                 )}
                 {pastRuns.length > 0 && (
@@ -1270,7 +1339,24 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
                     title={activeRuns.length > 0 ? "Completed & closed" : "Recent runs"}
                     count={pastRuns.length}
                   >
-                    <RunList runs={pastRuns} emptyText="No completed runs." />
+                    <RunList
+                      runs={pastRuns}
+                      emptyText="No completed runs."
+                      onToggleArchive={handleToggleArchive}
+                      canToggleArchive={canArchiveRun}
+                      archivingRunId={archivingRunId}
+                    />
+                  </M.Section>
+                )}
+                {archivedRuns.length > 0 && (
+                  <M.Section title="Archived" count={archivedRuns.length}>
+                    <RunList
+                      runs={archivedRuns}
+                      emptyText="No archived runs."
+                      onToggleArchive={handleToggleArchive}
+                      canToggleArchive={canArchiveRun}
+                      archivingRunId={archivingRunId}
+                    />
                   </M.Section>
                 )}
               </>
@@ -1283,15 +1369,17 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
 
 export function CampaignsView({
   client,
+  grant,
   onNavigate,
   isNew,
 }: {
   client: ThermiteClient;
+  grant?: Api.CorePolicyGrant | null;
   onNavigate: (hash: string) => void;
   isNew?: boolean;
 }) {
   if (!isNew) {
-    return <CampaignsIndexView client={client} />;
+    return <CampaignsIndexView client={client} grant={grant} />;
   }
   return <NewCampaignWorkbench client={client} onNavigate={onNavigate} isNew={isNew} />;
 }
@@ -1388,7 +1476,7 @@ function NewCampaignWorkbench({
     prevIsNewRef.current = Boolean(isNew);
   }, [isNew]);
 
-  const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
+  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
   const compute = useAsync(async () => {
     const [m, localHost, p, c, kbCols, gitCreds] = await Promise.all([
       client.call("machines.list", {}).catch(() => ({ machines: [] })),

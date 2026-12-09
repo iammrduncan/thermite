@@ -657,7 +657,7 @@ describe("parseLogQuery & buildLogHistogramBuckets", () => {
 
 describe("Phase A CORE_ACTIONS (60 -> 84) & deferScopeToHandler / observability settings", () => {
   it("registers all 6 Phase A telemetry actions with exact routes, CLI paths, MCP readOnly & deferScopeToHandler", () => {
-    assert.equal(CORE_ACTIONS.length, 84);
+    assert.equal(CORE_ACTIONS.length, 86);
 
     const expected: readonly {
       name:
@@ -1426,7 +1426,7 @@ describe("Wave D Pure Sans-I/O Telemetry Primitives (query, analytics, dashboard
   });
 
   it("registers Wave D CORE_ACTIONS (80 -> 84), additive logs.query fields, and Core dashboards Door prefix", async () => {
-    assert.equal(CORE_ACTIONS.length, 84);
+    assert.equal(CORE_ACTIONS.length, 86);
     assert.equal(CORE_BUNDLED_PLUGIN_PREFIXES.includes("dashboards"), true);
 
     // Additive logs.query fields & LogEntrySchema output fields

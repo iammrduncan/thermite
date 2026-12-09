@@ -5,6 +5,7 @@ import type * as T from "./types.ts";
 export const DOMAIN_EVENT_TYPES = [
   "run.created",
   "run.status_changed",
+  "run.archived_changed",
   "run.config_updated",
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
@@ -135,6 +136,7 @@ export type DomainEvent =
       }
     >
   | REv<"run.status_changed", { status: T.RunStatus; reason: string; actor: ActorRef }>
+  | REv<"run.archived_changed", { archived: boolean; actor: ActorRef }>
   | REv<
       "run.config_updated",
       { patch: T.RunConfigPatch; applyMode?: T.ModelApplyMode; actor: ActorRef }

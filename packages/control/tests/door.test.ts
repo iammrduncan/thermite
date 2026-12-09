@@ -1419,3 +1419,141 @@ test("Gate 6 M1: providers.{list,models,update}, model selection/switching, cach
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("runs.archive & runs.unarchive: REST, MCP, ThermiteClient, runs.list archived filter, PolicyGrant & agent wall", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-door-archive-"));
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+  const ctl = await createControlServer({
+    sql,
+    bus,
+    port: 0,
+    secretKeyPath: join(dir, "secret.key"),
+    noAuthLoopback: false,
+  });
+
+  try {
+    const boot = await postJson(`${ctl.url}/v1/auth/bootstrap`, {
+      username: "owner",
+      password: "ArchivePassword123!",
+    });
+    assert.equal(boot.status, 201);
+    const cookie = (boot.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    assert.ok(cookie.length > 0);
+
+    const ownerClient = createThermiteClient({ baseUrl: ctl.url, headers: { cookie } });
+    const yaml = [
+      "name: archive-demo",
+      "mode: hill_climb",
+      "device: cpu",
+      "editable_paths: [kernel.c]",
+      'run: "./bench"',
+      "score: { metric: time_ms, direction: min }",
+    ].join("\n");
+    const cmp = await ownerClient.call("campaigns.create", { name: "archive-demo", yaml });
+    const run1 = await ownerClient.call("runs.start", { campaignId: cmp.campaignId });
+    const run2 = await ownerClient.call("runs.start", { campaignId: cmp.campaignId });
+
+    // Mint viewer and scoped operator tokens via ThermiteClient
+    const viewerTok = await ownerClient.call("tokens.create", {
+      label: "viewer-arch",
+      principalKind: "operator_token",
+      profile: "viewer",
+    });
+    const scopedOpTok = await ownerClient.call("tokens.create", {
+      label: "op-arch",
+      principalKind: "operator_token",
+      profile: "operator",
+      scope: { runIds: [run1.runId] },
+    });
+    const scopedOpClient = createThermiteClient({ baseUrl: ctl.url, token: scopedOpTok.token });
+
+    // Viewer cannot archive (403)
+    const viewerRes = await fetch(`${ctl.url}/v1/runs/${run1.runId}/archive`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerTok.token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(viewerRes.status, 403);
+
+    // Scoped operator cannot archive out-of-scope run2 (403)
+    await assert.rejects(
+      () => scopedOpClient.call("runs.archive", { runId: run2.runId }),
+      (e) => isThermiteError(e) && e.code === "FORBIDDEN",
+    );
+
+    // Internal worker/advisor principals are structurally denied (403)
+    for (const role of ["run_worker", "run_advisor"] as const) {
+      const blocked = await fetch(`${ctl.url}/v1/runs/${run1.runId}/archive`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scopedOpTok.token}`,
+          "content-type": "application/json",
+          "x-thermite-internal-role": role,
+        },
+        body: "{}",
+      });
+      assert.equal(blocked.status, 403);
+    }
+
+    // Scoped operator archives in-scope run1 via ThermiteClient (idempotent!)
+    const arch1 = await scopedOpClient.call("runs.archive", { runId: run1.runId });
+    assert.equal(arch1.archived, true);
+    assert.ok(typeof arch1.archivedAt === "string" && arch1.archivedAt.length > 0);
+
+    // Repeat archive returns same archivedAt (idempotent)
+    const archAgain = await scopedOpClient.call("runs.archive", { runId: run1.runId });
+    assert.equal(archAgain.archivedAt, arch1.archivedAt);
+
+    // runs.get reflects archivedAt and preserves run status
+    const detail = await ownerClient.call("runs.get", { runId: run1.runId });
+    assert.equal(detail.status, "running");
+    assert.equal(detail.archivedAt, arch1.archivedAt);
+
+    // runs.list default returns both runs; archived=false hides run1; archived=true returns only run1
+    const listAll = await ownerClient.call("runs.list", {});
+    assert.equal(listAll.runs.length, 2);
+
+    const listVisible = await ownerClient.call("runs.list", { archived: false });
+    assert.deepEqual(
+      listVisible.runs.map((r) => r.runId),
+      [run2.runId],
+    );
+
+    const listArchived = await ownerClient.call("runs.list", { archived: true });
+    assert.deepEqual(
+      listArchived.runs.map((r) => r.runId),
+      [run1.runId],
+    );
+    assert.equal(listArchived.runs[0]?.archivedAt, arch1.archivedAt);
+
+    // Unarchive via MCP tools/call (runs_unarchive)
+    const mcpUnarch = await postJson(
+      `${ctl.url}/mcp`,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "runs_unarchive", arguments: { runId: run1.runId } },
+      },
+      { authorization: `Bearer ${scopedOpTok.token}` },
+    );
+    assert.equal(mcpUnarch.status, 200);
+    const mcpContent =
+      (mcpUnarch.body.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "{}";
+    const parsedMcp = JSON.parse(mcpContent) as { archived?: boolean; archivedAt?: string | null };
+    assert.equal(parsedMcp.archived, false);
+    assert.equal(parsedMcp.archivedAt, null);
+
+    // Audit rows recorded for archive + unarchive
+    const audits = await sql<{ action: string; ok: boolean }>`
+      SELECT action, ok FROM thermite_audit WHERE action IN ('runs.archive', 'runs.unarchive')
+    `;
+    assert.ok(audits.some((a) => a.action === "runs.archive" && a.ok));
+    assert.ok(audits.some((a) => a.action === "runs.unarchive" && a.ok));
+  } finally {
+    await ctl.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

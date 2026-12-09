@@ -42,7 +42,7 @@ export function HomeView({
   const view = useAsync(async () => {
     const [n, r, m, p, ev] = await Promise.all([
       client.call("needs.list", { status: "open" }),
-      client.call("runs.list", {}),
+      Api.listRuns(client),
       client.call("machines.list", {}),
       Api.listProviders().catch(() => ({ providers: [] })),
       Api.listEvents({ limit: 12 }).catch(() => ({ events: [] })),
@@ -102,8 +102,9 @@ export function HomeView({
     [d?.needs],
   );
   const sortedRuns = useMemo(() => sortRunsActiveFirst(d?.runs ?? []), [d?.runs]);
-  const activeRuns = useMemo(() => sortedRuns.filter(Api.isOpenRun), [sortedRuns]);
-  const shownRuns = activeRuns.length > 0 ? activeRuns : sortedRuns.slice(0, 6);
+  const visibleRuns = useMemo(() => sortedRuns.filter((r) => !r.archivedAt), [sortedRuns]);
+  const activeRuns = useMemo(() => visibleRuns.filter(Api.isOpenRun), [visibleRuns]);
+  const shownRuns = activeRuns.length > 0 ? activeRuns : visibleRuns.slice(0, 6);
   const totalUsage = useMemo(() => {
     let acc: UsageTotals | undefined;
     for (const r of d?.runs ?? []) {

@@ -292,7 +292,7 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.handoff_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.archived_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.handoff_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
 );
@@ -306,6 +306,7 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "need.opened",
   "need.resolved",
   "run.status_changed",
+  "run.archived_changed",
   "run.config_updated",
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
@@ -1873,6 +1874,9 @@ function domainSemKey(type: string, p: Obj, atMs: number): SemKeySpec | null {
   if (type === "research.wrap_up_requested") {
     return bucketedSemKey(`sem:${type}:${str(p.reason) ?? ""}`, atMs);
   }
+  if (type === "run.archived_changed") {
+    return bucketedSemKey(`sem:${type}:${p.archived === true ? "1" : "0"}`, atMs);
+  }
   if (type === "run.status_changed") {
     return bucketedSemKey(`sem:${type}:${str(p.status) ?? ""}:${str(p.reason) ?? ""}`, atMs);
   }
@@ -2540,6 +2544,20 @@ function applyDomainEvent(
       summary: singleLine(text),
       body,
       tone: opened ? "needs" : "good",
+    });
+  } else if (type === "run.archived_changed") {
+    const archived = p.archived === true;
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: archived ? "Run archived" : "Run unarchived",
+      body,
+      tone: "none",
     });
   } else if (type === "run.status_changed") {
     const nextSt = str(p.status) ?? "updated";

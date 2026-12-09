@@ -1,6 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { UsageTotals } from "@thermite/core/machine";
+import { ArchiveIcon, ArchiveRestoreIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
 import { formatAgentRoleLabel } from "./agentThreadReducer.ts";
@@ -357,6 +358,8 @@ export function formatEventSummary(
       const reason = compactSummaryText(strField(p, "reason"));
       return `${prefix}Run ${status || "updated"}${reason && reason !== status ? ` (${reason})` : ""}`;
     }
+    case "run.archived_changed":
+      return `${prefix}${p.archived === true ? "Run archived" : "Run unarchived"}`;
     case "run.config_updated":
       return `${prefix}Run configuration updated`;
     case "run.campaign_updated": {
@@ -728,11 +731,17 @@ export function RunList({
   blockedRunIds,
   emptyText,
   emptyAction,
+  onToggleArchive,
+  canToggleArchive,
+  archivingRunId,
 }: {
   runs: readonly Api.RunSummary[];
   blockedRunIds?: ReadonlySet<string>;
   emptyText: string;
   emptyAction?: ReactNode;
+  onToggleArchive?: (run: Api.RunSummary) => void;
+  canToggleArchive?: (run: Api.RunSummary) => boolean;
+  archivingRunId?: string;
 }) {
   if (!runs.length) {
     return (
@@ -770,12 +779,13 @@ export function RunList({
           ? Math.max(0, usage.inputTokens) + Math.max(0, usage.outputTokens)
           : 0;
 
-        return (
-          <M.HairlineRow
-            key={r.runId}
-            href={`#/runs/${encodeURIComponent(r.runId)}`}
-            className="flex-col items-stretch gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:gap-4"
-          >
+        const isArchived = Boolean(r.archivedAt);
+        const allowArchiveToggle = Boolean(
+          onToggleArchive && (!canToggleArchive || canToggleArchive(r)),
+        );
+        const isBusyArchive = archivingRunId === r.runId;
+        const rowBody = (
+          <>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="truncate text-sm font-semibold text-foreground">
@@ -784,6 +794,7 @@ export function RunList({
                 <M.Status tone={isBlocked ? "needs" : Api.runTone(r.status)}>
                   {isBlocked ? "Blocked" : capitalizeStatus(r.status)}
                 </M.Status>
+                {isArchived && <M.Chip tone="none">Archived</M.Chip>}
               </div>
               <div className="truncate font-mono text-xs text-quiet">{subParts.join(" · ")}</div>
               {usage && (
@@ -881,7 +892,66 @@ export function RunList({
                 )}
               </div>
             </div>
-          </M.HairlineRow>
+          </>
+        );
+
+        if (!allowArchiveToggle) {
+          return (
+            <M.HairlineRow
+              key={r.runId}
+              href={`#/runs/${encodeURIComponent(r.runId)}`}
+              className="flex-col items-stretch gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:gap-4"
+            >
+              {rowBody}
+            </M.HairlineRow>
+          );
+        }
+
+        return (
+          <P.ContextMenu key={r.runId}>
+            <P.ContextMenuTrigger asChild>
+              <M.HairlineRow className="flex-col items-stretch gap-2 px-3 py-3 transition-colors hover:bg-muted/40 sm:flex-row sm:items-center sm:gap-3">
+                <a
+                  href={`#/runs/${encodeURIComponent(r.runId)}`}
+                  className="flex min-w-0 flex-1 flex-col items-stretch gap-2.5 text-inherit no-underline outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-row sm:items-center sm:gap-4"
+                >
+                  {rowBody}
+                </a>
+                <div className="flex flex-none justify-end sm:pl-1">
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    data-testid={isArchived ? `unarchive-run-${r.runId}` : `archive-run-${r.runId}`}
+                    disabled={isBusyArchive}
+                    onClick={() => onToggleArchive?.(r)}
+                    className="h-7 gap-1.5 px-2 text-xs text-quiet hover:text-foreground"
+                  >
+                    {isArchived ? (
+                      <ArchiveRestoreIcon className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>{isArchived ? "Unarchive" : "Archive"}</span>
+                  </P.Button>
+                </div>
+              </M.HairlineRow>
+            </P.ContextMenuTrigger>
+            <P.ContextMenuContent className="min-w-[168px] rounded-md border border-edge px-0 py-1 ring-0">
+              <P.ContextMenuItem
+                disabled={isBusyArchive}
+                onSelect={() => onToggleArchive?.(r)}
+                className="h-8 gap-2 rounded-none px-3 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+              >
+                {isArchived ? (
+                  <ArchiveRestoreIcon aria-hidden="true" />
+                ) : (
+                  <ArchiveIcon aria-hidden="true" />
+                )}
+                <span>{isArchived ? "Unarchive" : "Archive"}</span>
+              </P.ContextMenuItem>
+            </P.ContextMenuContent>
+          </P.ContextMenu>
         );
       })}
     </M.HairlineList>

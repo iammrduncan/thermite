@@ -377,7 +377,7 @@ describe("Machine storage/capability schemas, prepare_artifacts & CORE_ACTIONS p
   });
 
   it("registers machines.set_artifact_storage in CORE_ACTIONS (84) with scope, MCP/CLI parity, and PolicyGrant enforcement", async () => {
-    assert.equal(CORE_ACTIONS.length, 84);
+    assert.equal(CORE_ACTIONS.length, 86);
     const def = getCoreAction("machines.set_artifact_storage");
     assert.equal(def.http.method, "PATCH");
     assert.equal(def.http.path, "/v1/machines/:machineId/artifact-storage");

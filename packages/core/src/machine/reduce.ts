@@ -845,6 +845,16 @@ function reducePersisted(
       };
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
     }
+    case "run.archived_changed": {
+      if (!run) return noop(s);
+      const isArchived = run.archivedAt !== undefined;
+      if (isArchived === e.archived) return noop(s);
+      if (e.archived) {
+        return fin("archived", { p: { r: { ...run, archivedAt: now } } });
+      }
+      const { archivedAt: _drop, ...rest } = run;
+      return fin("archived", { p: { r: rest } });
+    }
     case "run.status_changed": {
       if (!run || S.isTerminalRun(run)) return noop(s);
       let nextRun: S.RunState = { ...run, status: e.status };

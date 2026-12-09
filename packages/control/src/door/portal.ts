@@ -570,6 +570,8 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
     limit: 50,
   },
   "runs.start": { campaignId: "cmp_demo", live: true },
+  "runs.archive": { runId: "run_demo" },
+  "runs.unarchive": { runId: "run_demo" },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
   "runs.get_campaign": { runId: "run_demo" },
   "runs.update_campaign": {

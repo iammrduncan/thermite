@@ -5,6 +5,8 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   BookOpenIcon,
@@ -3889,7 +3891,7 @@ export function RunView({
 
   const view = useAsync(async () => {
     const [run, a, n, ev, pv, cat, idRes, gitCreds] = await Promise.all([
-      client.call("runs.get", { runId }),
+      Api.getRun(client, runId),
       client.call("attempts.list", { runId, order: "desc" }),
       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
@@ -4817,6 +4819,19 @@ export function RunView({
     return null;
   }, [run, chronologicalAttempts, persistedEvents, localPendingRev]);
 
+  const handleToggleArchive = act("runs.archive", async () => {
+    if (!run) return;
+    await Api.setRunArchived(client, runId, !run.archivedAt);
+  });
+
+  useEffect(() => {
+    const onRunsChanged = () => {
+      void view.refresh();
+    };
+    window.addEventListener("thermite:runs-changed", onRunsChanged);
+    return () => window.removeEventListener("thermite:runs-changed", onRunsChanged);
+  }, [view.refresh]);
+
   const handleCloneRun = useCallback(() => {
     setBusy("clone");
     setActErr("");
@@ -5216,18 +5231,33 @@ export function RunView({
             </P.DropdownMenuItem>
           </>
         )}
-        {run.status !== "closed" && canWriteRun && (
+        {canWriteRun && (
           <>
             <P.DropdownMenuSeparator />
             <P.DropdownMenuItem
-              data-testid="menu-item-close-run"
+              data-testid={run.archivedAt ? "menu-item-unarchive-run" : "menu-item-archive-run"}
               disabled={Boolean(busy)}
-              onSelect={() => setConfirmClose(true)}
-              className="h-9 gap-2 rounded-none px-3.5 text-xs text-wrong focus:bg-wrong-tint focus:text-wrong [&_svg]:size-3.5 [&_svg]:text-wrong"
+              onSelect={handleToggleArchive}
+              className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
             >
-              <XIcon aria-hidden="true" />
-              <span>Close run</span>
+              {run.archivedAt ? (
+                <ArchiveRestoreIcon aria-hidden="true" />
+              ) : (
+                <ArchiveIcon aria-hidden="true" />
+              )}
+              <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
             </P.DropdownMenuItem>
+            {run.status !== "closed" && (
+              <P.DropdownMenuItem
+                data-testid="menu-item-close-run"
+                disabled={Boolean(busy)}
+                onSelect={() => setConfirmClose(true)}
+                className="h-9 gap-2 rounded-none px-3.5 text-xs text-wrong focus:bg-wrong-tint focus:text-wrong [&_svg]:size-3.5 [&_svg]:text-wrong"
+              >
+                <XIcon aria-hidden="true" />
+                <span>Close run</span>
+              </P.DropdownMenuItem>
+            )}
           </>
         )}
       </P.DropdownMenuContent>
@@ -5314,16 +5344,30 @@ export function RunView({
         >
           Open in Explorer
         </P.DropdownMenuItem>
-        {run.status !== "closed" && canWriteRun && (
+        {canWriteRun && (
           <>
             <P.DropdownMenuSeparator />
             <P.DropdownMenuItem
+              data-testid={run.archivedAt ? "menu-item-unarchive-run" : "menu-item-archive-run"}
               disabled={Boolean(busy)}
-              onSelect={() => setConfirmClose(true)}
-              className="text-wrong focus:bg-wrong-tint focus:text-wrong"
+              onSelect={handleToggleArchive}
             >
-              Close run
+              {run.archivedAt ? (
+                <ArchiveRestoreIcon className="size-3.5 text-quiet" aria-hidden="true" />
+              ) : (
+                <ArchiveIcon className="size-3.5 text-quiet" aria-hidden="true" />
+              )}
+              <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
             </P.DropdownMenuItem>
+            {run.status !== "closed" && (
+              <P.DropdownMenuItem
+                disabled={Boolean(busy)}
+                onSelect={() => setConfirmClose(true)}
+                className="text-wrong focus:bg-wrong-tint focus:text-wrong"
+              >
+                Close run
+              </P.DropdownMenuItem>
+            )}
           </>
         )}
       </P.DropdownMenuContent>
@@ -5503,6 +5547,11 @@ export function RunView({
                 <M.Status tone={needStatus.tone} data-testid="run-header-status">
                   {needStatus.label}
                 </M.Status>
+              )}
+              {run.archivedAt && (
+                <span data-testid="run-archived-chip" className="inline-flex">
+                  <M.Chip tone="none">Archived</M.Chip>
+                </span>
               )}
               <span
                 className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"

@@ -9,8 +9,8 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.0` |
-| Core actions (`CORE_ACTIONS`) | **84** |
-| MCP tool coverage | **84 / 84 (100%)** |
+| Core actions (`CORE_ACTIONS`) | **86** |
+| MCP tool coverage | **86 / 86 (100%)** |
 | Special non-MCP endpoints | **31** |
 | First-class ergonomic CLI commands | **20** |
 
@@ -20,15 +20,15 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 | Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **37 / 84** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **70 / 84** | 83% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **78 / 84** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **84 / 84** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 84** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 84** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **37 / 86** | 43% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **72 / 86** | 84% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **80 / 86** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **86 / 86** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 86** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 86** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (84 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (86 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -48,6 +48,8 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 | `runs.pause` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.resume` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.close` | `runs:close` | — | — | Yes | Yes | — | — |
+| `runs.archive` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `runs.unarchive` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.update_config` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.get_campaign` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `runs.update_campaign` | `runs:write` | — | Yes | Yes | Yes | — | — |
@@ -119,7 +121,7 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 </details>
 
-## Core Actions (84)
+## Core Actions (86)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -132,16 +134,18 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`campaigns.dry_run`**<br>Dry-run campaign plan. | `POST /v1/campaigns/dry-run` | `campaigns_dry_run` | `thermite campaigns dry-run` | `runs:read`<br>read-only | `yaml` (string, required)<br>`machineIds` (string[], optional)<br>`repoUrl` (string, optional)<br>`gitCredentialId` (string, optional) |
 | **`campaigns.create`**<br>Create a campaign. | `POST /v1/campaigns` | `campaigns_create` | `thermite campaigns create` | `runs:write`<br>mutating | `name` (string, required)<br>`yaml` (string, required)<br>`repoUrl` (string, optional)<br>`gitCredentialId` (string, optional)<br>`readableCollectionIds` (string[], optional) |
 
-### `runs` (14)
+### `runs` (16)
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
-| **`runs.list`**<br>List campaign runs. | `GET /v1/runs` | `runs_list` | `thermite runs list` | `runs:read`<br>read-only | `campaignId` (string, optional)<br>`status` (`bootstrapping` \| `awaiting_confirmation` \| `running` \| `paused` \| `completed` \| `closed`, optional)<br>`limit` (integer, optional) |
+| **`runs.list`**<br>List campaign runs. | `GET /v1/runs` | `runs_list` | `thermite runs list` | `runs:read`<br>read-only | `campaignId` (string, optional)<br>`status` (`bootstrapping` \| `awaiting_confirmation` \| `running` \| `paused` \| `completed` \| `closed`, optional)<br>`archived` (boolean, optional)<br>`limit` (integer, optional) |
 | **`runs.get`**<br>Get run details and config. | `GET /v1/runs/:runId` | `runs_get` | `thermite runs get` | `runs:read`<br>read-only | `runId` (string, required) |
 | **`runs.start`**<br>Start a campaign run. | `POST /v1/campaigns/:campaignId/runs` | `runs_start` | `thermite runs start` | `runs:write`<br>mutating | `campaignId` (string, required)<br>`live` (boolean, optional)<br>`resources` (object, optional)<br>`parallelism` (object, optional)<br>`models` (object, optional)<br>`configOverrides` (Record<string, unknown>, optional)<br>`readableCollectionIds` (string[], optional)<br>`briefingItemIds` (integer[], optional)<br>`briefingText` (string, optional)<br>`ownRunOnly` (boolean, optional)<br>`parentRunId` (string, optional)<br>`parentHandoffRef` (string, optional)<br>`workflowGroupId` (string, optional)<br>`requireRemotePush` (boolean, optional) |
 | **`runs.pause`**<br>Pause an active run. | `POST /v1/runs/:runId/pause` | `runs_pause` | `thermite runs pause` | `runs:write`<br>idempotent | `runId` (string, required)<br>`reason` (string, optional) |
 | **`runs.resume`**<br>Resume a paused run. | `POST /v1/runs/:runId/resume` | `runs_resume` | `thermite runs resume` | `runs:write`<br>idempotent | `runId` (string, required)<br>`reason` (string, optional) |
 | **`runs.close`**<br>Permanently close a run. | `POST /v1/runs/:runId/close` | `runs_close` | `thermite runs close` | `runs:close`<br>idempotent, destructive | `runId` (string, required)<br>`reason` (string, optional) |
+| **`runs.archive`**<br>Archive a run to hide it from the left navigation rail. | `POST /v1/runs/:runId/archive` | `runs_archive` | `thermite runs archive` | `runs:write`<br>idempotent | `runId` (string, required) |
+| **`runs.unarchive`**<br>Restore an archived run to the left navigation rail. | `POST /v1/runs/:runId/unarchive` | `runs_unarchive` | `thermite runs unarchive` | `runs:write`<br>idempotent | `runId` (string, required) |
 | **`runs.update_config`**<br>Patch run config. | `PATCH /v1/runs/:runId/config` | `runs_update_config` | `thermite runs update-config` | `runs:write`<br>idempotent | `runId` (string, required)<br>`patch` (Record<string, unknown>, required)<br>`applyMode` (`next_attempt` \| `apply_now`, optional) |
 | **`runs.get_campaign`**<br>Inspect run campaign manifest, mutability, and history. | `GET /v1/runs/:runId/campaign` | `runs_get_campaign` | `thermite runs get-campaign` | `runs:read`<br>read-only | `runId` (string, required)<br>`includeHistory` (boolean, optional) |
 | **`runs.update_campaign`**<br>Edit a run campaign manifest in place with tiered mutability. | `PATCH /v1/runs/:runId/campaign` | `runs_update_campaign` | `thermite runs update-campaign` | `runs:write`<br>idempotent | `runId` (string, required)<br>`yaml` (string, optional)<br>`patch` (object, optional)<br>`expectedRevision` (integer, optional)<br>`applyMode` (`next_attempt` \| `apply_now`, optional)<br>`confirmComparabilityBreak` (boolean, optional)<br>`calibrateAA` (boolean, optional)<br>`resume` (boolean, optional)<br>`resolveBlockingNeeds` (boolean, optional)<br>`reason` (string, optional)<br>`dryRun` (boolean, optional) |
@@ -352,7 +356,7 @@ The Control server exposes 31 non-MCP HTTP/WebSocket endpoints for unauthenticat
 
 ## First-Class Ergonomic CLI Commands (20)
 
-In addition to auto-generating commands for all 84 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 86 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

@@ -1,6 +1,7 @@
 import { ArrowUpRightIcon, LogOutIcon, type LucideIcon, MenuIcon } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
+import { ContextMenu, ContextMenuTrigger } from "../primitives/context-menu.tsx";
 import {
   Sidebar,
   SidebarContent,
@@ -242,33 +243,50 @@ export function NavItem({
   label,
   word,
   chosen = false,
+  contextMenu,
   ...leads
-}: Leads & { tone: Tone; label: string; word?: string; chosen?: boolean }) {
-  return (
-    <li>
-      <Closing>
-        <a
-          {...leads}
-          aria-current={chosen ? "page" : undefined}
+}: Leads & {
+  tone: Tone;
+  label: string;
+  word?: string;
+  chosen?: boolean;
+  contextMenu?: ReactNode;
+}) {
+  const link = (
+    <a
+      {...leads}
+      aria-current={chosen ? "page" : undefined}
+      className={cn(
+        "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[13px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+        chosen && CHOSEN,
+      )}
+    >
+      <Dot tone={tone} className="size-1.5" />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {word && (
+        <span
           className={cn(
-            "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[13px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-            chosen && CHOSEN,
+            "flex-none font-mono text-[11.5px] font-medium tabular-nums",
+            toneText[tone],
           )}
         >
-          <Dot tone={tone} className="size-1.5" />
-          <span className="min-w-0 flex-1 truncate">{label}</span>
-          {word && (
-            <span
-              className={cn(
-                "flex-none font-mono text-[11.5px] font-medium tabular-nums",
-                toneText[tone],
-              )}
-            >
-              {word}
-            </span>
-          )}
-        </a>
-      </Closing>
+          {word}
+        </span>
+      )}
+    </a>
+  );
+  return (
+    <li>
+      {contextMenu ? (
+        <ContextMenu>
+          <Closing>
+            <ContextMenuTrigger asChild>{link}</ContextMenuTrigger>
+          </Closing>
+          {contextMenu}
+        </ContextMenu>
+      ) : (
+        <Closing>{link}</Closing>
+      )}
     </li>
   );
 }

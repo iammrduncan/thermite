@@ -1334,6 +1334,7 @@ const Run = o({
   status: RunSt,
   live: b,
   createdAt: s,
+  archivedAt: opt,
   resources: ResAlloc.optional(),
   metricName: opt,
   metricDirection: MetricDir.optional(),
@@ -1609,7 +1610,7 @@ const cI = o({
   readableCollectionIds: arr(id).optional(),
 });
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s, collectionId: opt });
-const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
+const rlI = o({ campaignId: opt, status: RunSt.optional(), archived: ob, limit: lim });
 const rO = Run.extend({
   config: rec,
   championAttemptId: opt,
@@ -1707,6 +1708,8 @@ const rbO = o({ runId: s, status: RunSt, attempt: z.number().int().positive() })
 const rWhy = o({ runId: id, reason: opt });
 const rSt = o({ runId: s, status: RunSt });
 const rCl = o({ runId: s, status: lit("closed") });
+const rArchI = o({ runId: id });
+const rArchO = o({ runId: s, archived: b, archivedAt: s.nullable() });
 const cfI = o({
   runId: id,
   patch: z.looseObject({
@@ -2853,6 +2856,18 @@ export const CORE_ACTIONS = [
   idem("runs.pause", "POST /runs/:runId/pause|runs:write|Pause an active run.", rWhy, rSt),
   idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
   ds("runs.close", "POST /runs/:runId/close|runs:close|Permanently close a run.", rWhy, rCl),
+  idem(
+    "runs.archive",
+    "POST /runs/:runId/archive|runs:write|Archive a run to hide it from the left navigation rail.",
+    rArchI,
+    rArchO,
+  ),
+  idem(
+    "runs.unarchive",
+    "POST /runs/:runId/unarchive|runs:write|Restore an archived run to the left navigation rail.",
+    rArchI,
+    rArchO,
+  ),
   idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
   roNoStore(
     "runs.get_campaign",

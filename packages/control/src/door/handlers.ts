@@ -1503,6 +1503,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       status,
       live: r.config.live,
       createdAt: runAt.get(runId) ?? iso(0),
+      ...(r.archivedAt !== undefined ? { archivedAt: iso(r.archivedAt) } : {}),
       ...(r.config.resources ? { resources: { ...r.config.resources } } : {}),
       ...(metricName ? { metricName } : {}),
       ...(metricDirection ? { metricDirection } : {}),
@@ -1598,6 +1599,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     reqRun(id);
     await disp({ type: "run.status_changed", runId: id, status: s, reason: why ?? s, actor });
     return { runId: id, status: s };
+  };
+  const setRunArchived = async (id: S, archived: boolean, actor: ActorRef) => {
+    reqRun(id);
+    await disp({ type: "run.archived_changed", runId: id, archived, actor });
+    const next = st().runs[id];
+    const archivedAt = next?.archivedAt !== undefined ? iso(next.archivedAt) : null;
+    return { runId: id, archived: archivedAt !== null, archivedAt };
   };
   const setMach = async <K extends "draining" | "retired">(machineId: S, status: K) => {
     const [existing] = await q<{ machine_id: S; status: S }>`
@@ -3207,11 +3215,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       return res.data;
     },
-    "runs.list": async ({ campaignId: c, status: s, limit }) => {
+    "runs.list": async ({ campaignId: c, status: s, archived, limit }) => {
       const curState = st();
       const runs = filt(
         curState.runs,
-        (r) => (!c || r.campaignId === c) && (!s || r.status === s),
+        (r) =>
+          (!c || r.campaignId === c) &&
+          (!s || r.status === s) &&
+          (archived === undefined || (r.archivedAt !== undefined) === archived),
       ).slice(0, limit ?? 1e9);
       const [campaigns, machineNames, providersById] = await Promise.all([
         loadCampaignMeta(c),
@@ -3672,6 +3683,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
     "runs.close": (i, c) => setRun(i.runId, "closed", c.actor, i.reason),
+    "runs.archive": (i, c) => setRunArchived(i.runId, true, c.actor),
+    "runs.unarchive": (i, c) => setRunArchived(i.runId, false, c.actor),
     "runs.update_config": async ({ runId, patch, applyMode }, { actor }) => {
       const run = reqRun(runId);
       for (const k of Object.keys(patch)) {

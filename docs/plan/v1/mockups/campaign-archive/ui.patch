@@ -1,0 +1,794 @@
+diff --git a/packages/design-system/src/parts/frame.tsx b/packages/design-system/src/parts/frame.tsx
+index 8cb7f65..482c609 100644
+--- a/packages/design-system/src/parts/frame.tsx
++++ b/packages/design-system/src/parts/frame.tsx
+@@ -1,6 +1,7 @@
+ import { ArrowUpRightIcon, LogOutIcon, type LucideIcon, MenuIcon } from "lucide-react";
+ import type { MouseEvent, ReactNode } from "react";
+ import { cn } from "../lib/utils.ts";
++import { ContextMenu, ContextMenuTrigger } from "../primitives/context-menu.tsx";
+ import {
+   Sidebar,
+   SidebarContent,
+@@ -242,33 +243,50 @@ export function NavItem({
+   label,
+   word,
+   chosen = false,
++  contextMenu,
+   ...leads
+-}: Leads & { tone: Tone; label: string; word?: string; chosen?: boolean }) {
+-  return (
+-    <li>
+-      <Closing>
+-        <a
+-          {...leads}
+-          aria-current={chosen ? "page" : undefined}
++}: Leads & {
++  tone: Tone;
++  label: string;
++  word?: string;
++  chosen?: boolean;
++  contextMenu?: ReactNode;
++}) {
++  const link = (
++    <a
++      {...leads}
++      aria-current={chosen ? "page" : undefined}
++      className={cn(
++        "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[13px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
++        chosen && CHOSEN,
++      )}
++    >
++      <Dot tone={tone} className="size-1.5" />
++      <span className="min-w-0 flex-1 truncate">{label}</span>
++      {word && (
++        <span
+           className={cn(
+-            "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[13px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+-            chosen && CHOSEN,
++            "flex-none font-mono text-[11.5px] font-medium tabular-nums",
++            toneText[tone],
+           )}
+         >
+-          <Dot tone={tone} className="size-1.5" />
+-          <span className="min-w-0 flex-1 truncate">{label}</span>
+-          {word && (
+-            <span
+-              className={cn(
+-                "flex-none font-mono text-[11.5px] font-medium tabular-nums",
+-                toneText[tone],
+-              )}
+-            >
+-              {word}
+-            </span>
+-          )}
+-        </a>
+-      </Closing>
++          {word}
++        </span>
++      )}
++    </a>
++  );
++  return (
++    <li>
++      {contextMenu ? (
++        <ContextMenu>
++          <Closing>
++            <ContextMenuTrigger asChild>{link}</ContextMenuTrigger>
++          </Closing>
++          {contextMenu}
++        </ContextMenu>
++      ) : (
++        <Closing>{link}</Closing>
++      )}
+     </li>
+   );
+ }
+diff --git a/packages/design-system/src/parts/hairline.tsx b/packages/design-system/src/parts/hairline.tsx
+index dad639a..55a86a5 100644
+--- a/packages/design-system/src/parts/hairline.tsx
++++ b/packages/design-system/src/parts/hairline.tsx
+@@ -27,6 +27,7 @@ export function HairlineList({
+ export function HairlineRow({
+   children,
+   onClick,
++  onContextMenu,
+   href,
+   selected = false,
+   title,
+@@ -34,6 +35,7 @@ export function HairlineRow({
+ }: {
+   children: ReactNode;
+   onClick?: (event: MouseEvent<HTMLElement>) => void;
++  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
+   href?: string;
+   /** Highlights the row with a muted surface and a 2 px brand-accent left rule. */
+   selected?: boolean;
+@@ -50,20 +52,26 @@ export function HairlineRow({
+ 
+   if (href !== undefined) {
+     return (
+-      <a href={href} onClick={onClick} title={title} className={looks}>
++      <a href={href} onClick={onClick} onContextMenu={onContextMenu} title={title} className={looks}>
+         {children}
+       </a>
+     );
+   }
+   if (onClick !== undefined) {
+     return (
+-      <button type="button" onClick={onClick} title={title} className={looks}>
++      <button
++        type="button"
++        onClick={onClick}
++        onContextMenu={onContextMenu}
++        title={title}
++        className={looks}
++      >
+         {children}
+       </button>
+     );
+   }
+   return (
+-    <div title={title} className={looks}>
++    <div onContextMenu={onContextMenu} title={title} className={looks}>
+       {children}
+     </div>
+   );
+diff --git a/packages/ui/src/App.tsx b/packages/ui/src/App.tsx
+index 74d706b..35d5880 100644
+--- a/packages/ui/src/App.tsx
++++ b/packages/ui/src/App.tsx
+@@ -1,7 +1,9 @@
+ import * as M from "@iammrduncan/magnesium/parts";
++import * as P from "@iammrduncan/magnesium/primitives";
+ import type { ThermiteClient } from "@thermite/core/client";
+ import {
+   ActivityIcon,
++  ArchiveIcon,
+   BookMarkedIcon,
+   BookOpenIcon,
+   CpuIcon,
+@@ -30,9 +32,10 @@ import {
+   unregisterPlugin,
+   usePluginTabs,
+ } from "./app/plugin-bridge.ts";
++import { canGrantEditRun } from "./app/run-config-errors.ts";
+ import { RunView } from "./app/RunView.tsx";
+ import { SetupView } from "./app/SetupView.tsx";
+-import { formatRunSidebarWord, sortRunsActiveFirst } from "./app/ui.tsx";
++import { formatRunSidebarWord, notifyRunsChanged, sortRunsActiveFirst } from "./app/ui.tsx";
+ import { Mark } from "./brand/index.ts";
+ import "./portal/theme.css";
+ 
+@@ -386,12 +389,15 @@ export function App() {
+   const syncSidebar = useCallback(() => {
+     const seq = ++sidebarSyncSeq.current;
+     void Promise.all([
+-      client.call("runs.list", {}).catch(() => null),
++      Api.listRuns(client).catch(() => null),
+       client.call("machines.list", {}).catch(() => null),
+       client.call("needs.list", { status: "open" }).catch(() => null),
+     ]).then(([runsRes, machinesRes, needsRes]) => {
+       if (seq !== sidebarSyncSeq.current) return;
+-      if (runsRes) setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
++      if (runsRes) {
++        const visible = runsRes.runs.filter((r) => !(r as Api.RunSummary).archivedAt);
++        setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
++      }
+       if (machinesRes) {
+         setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
+       }
+@@ -402,9 +408,24 @@ export function App() {
+   const applySidebarSnapshot = useCallback((snap: SidebarSnapshot) => {
+     setOpenNeeds(snap.openNeeds);
+     setOnlineMachines(snap.onlineMachines);
+-    setRecentRuns(sortRunsActiveFirst(snap.runs).slice(0, 8));
++    const visible = snap.runs.filter((r) => !r.archivedAt);
++    setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
+   }, []);
+ 
++  const handleArchiveFromNav = useCallback(
++    (run: Api.RunSummary) => {
++      setRecentRuns((prev) => prev.filter((item) => item.runId !== run.runId));
++      void Api.setRunArchived(client, run.runId, true)
++        .then(() => {
++          notifyRunsChanged();
++        })
++        .catch(() => {
++          syncSidebar();
++        });
++    },
++    [syncSidebar],
++  );
++
+   useEffect(() => {
+     installPluginRuntimeBridge(client);
+   }, [client]);
+@@ -768,16 +789,36 @@ export function App() {
+           />
+           {recentRuns.length > 0 && (
+             <M.NavList>
+-              {recentRuns.map((r) => (
+-                <M.NavItem
+-                  key={r.runId}
+-                  href={`#/runs/${encodeURIComponent(r.runId)}`}
+-                  tone={r.openNeedsCount ? "needs" : Api.runTone(r.status)}
+-                  label={r.campaignName || r.runId}
+-                  word={formatRunSidebarWord(r)}
+-                  chosen={route.kind === "run" && route.runId === r.runId}
+-                />
+-              ))}
++              {recentRuns.map((r) => {
++                const canArchive = !authMe?.grant || canGrantEditRun(authMe.grant, r.runId, r.campaignId);
++                return (
++                  <M.NavItem
++                    key={r.runId}
++                    href={`#/runs/${encodeURIComponent(r.runId)}`}
++                    tone={r.openNeedsCount ? "needs" : Api.runTone(r.status)}
++                    label={r.campaignName || r.runId}
++                    word={formatRunSidebarWord(r)}
++                    chosen={route.kind === "run" && route.runId === r.runId}
++                    contextMenu={
++                      canArchive ? (
++                        <P.ContextMenuContent
++                          data-testid={`nav-run-context-menu-${r.runId}`}
++                          className="min-w-[168px] rounded-md border border-edge px-0 py-1 ring-0"
++                        >
++                          <P.ContextMenuItem
++                            data-testid={`nav-archive-run-${r.runId}`}
++                            onSelect={() => handleArchiveFromNav(r)}
++                            className="h-8 gap-2 rounded-none px-3 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
++                          >
++                            <ArchiveIcon aria-hidden="true" />
++                            <span>Archive</span>
++                          </P.ContextMenuItem>
++                        </P.ContextMenuContent>
++                      ) : undefined
++                    }
++                  />
++                );
++              })}
+             </M.NavList>
+           )}
+           {visiblePluginTabs.length > 0 && (
+@@ -841,7 +882,12 @@ export function App() {
+         />
+       )}
+       {route.kind === "campaigns" && (
+-        <CampaignsView client={client} onNavigate={navigate} isNew={route.isNew} />
++        <CampaignsView
++          client={client}
++          grant={authMe?.grant ?? null}
++          onNavigate={navigate}
++          isNew={route.isNew}
++        />
+       )}
+       {route.kind === "run" && (
+         <RunView
+diff --git a/packages/ui/src/app/CampaignsView.tsx b/packages/ui/src/app/CampaignsView.tsx
+index 2a4b5b0..f06658b 100644
+--- a/packages/ui/src/app/CampaignsView.tsx
++++ b/packages/ui/src/app/CampaignsView.tsx
+@@ -82,8 +82,12 @@ import {
+   defaultMultiMachineAllocation,
+   ResourceAllocationPicker,
+ } from "./ResourceAllocationPicker.tsx";
+-import { CLONE_DRAFT_STORAGE_KEY, consumeCloneCampaignDraft } from "./run-config-errors.ts";
+-import { RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
++import {
++  canGrantEditRun,
++  CLONE_DRAFT_STORAGE_KEY,
++  consumeCloneCampaignDraft,
++} from "./run-config-errors.ts";
++import { notifyRunsChanged, RunList, sortRunsActiveFirst, useAsync } from "./ui.tsx";
+ 
+ export type GitAuthChoice = "auto" | "none" | string;
+ 
+@@ -1157,19 +1161,65 @@ export function filterCampaignIndexRuns(
+   });
+ }
+ 
+-function CampaignsIndexView({ client }: { client: ThermiteClient }) {
++function CampaignsIndexView({
++  client,
++  grant,
++}: {
++  client: ThermiteClient;
++  grant?: Api.CorePolicyGrant | null;
++}) {
+   const [modeFilter, setModeFilter] = useState<CampaignIndexModeFilter>("all");
+   const [query, setQuery] = useState("");
+-  const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
++  const [archivingRunId, setArchivingRunId] = useState("");
++  const [archiveErr, setArchiveErr] = useState("");
++  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
+ 
+-  const allRuns = runs.data ?? [];
++  useEffect(() => {
++    const onChanged = () => void runs.refresh();
++    window.addEventListener("thermite:runs-changed", onChanged);
++    return () => window.removeEventListener("thermite:runs-changed", onChanged);
++  }, [runs.refresh]);
++
++  const handleToggleArchive = (run: Api.RunSummary) => {
++    setArchivingRunId(run.runId);
++    setArchiveErr("");
++    void Api.setRunArchived(client, run.runId, !run.archivedAt)
++      .then(() => {
++        notifyRunsChanged();
++        return runs.refresh();
++      })
++      .catch((err) => setArchiveErr(Api.errMsg(err)))
++      .finally(() => setArchivingRunId(""));
++  };
++
++  const canArchiveRun = (run: Api.RunSummary) =>
++    !grant || canGrantEditRun(grant, run.runId, run.campaignId);
++
++  const allRuns = (runs.data ?? []) as readonly Api.RunSummary[];
+   const filteredRuns = useMemo(
+     () => filterCampaignIndexRuns(allRuns, { mode: modeFilter, query }),
+     [allRuns, modeFilter, query],
+   );
+-  const activeRuns = useMemo(() => filteredRuns.filter(Api.isOpenRun), [filteredRuns]);
+-  const pastRuns = useMemo(() => filteredRuns.filter((r) => !Api.isOpenRun(r)), [filteredRuns]);
+-  const totalActiveCount = useMemo(() => allRuns.filter(Api.isOpenRun).length, [allRuns]);
++  const activeRuns = useMemo(
++    () => filteredRuns.filter((r) => !r.archivedAt && Api.isOpenRun(r)),
++    [filteredRuns],
++  );
++  const pastRuns = useMemo(
++    () => filteredRuns.filter((r) => !r.archivedAt && !Api.isOpenRun(r)),
++    [filteredRuns],
++  );
++  const archivedRuns = useMemo(
++    () => filteredRuns.filter((r) => Boolean(r.archivedAt)),
++    [filteredRuns],
++  );
++  const totalActiveCount = useMemo(
++    () => allRuns.filter((r) => !r.archivedAt && Api.isOpenRun(r)).length,
++    [allRuns],
++  );
++  const totalArchivedCount = useMemo(
++    () => allRuns.filter((r) => Boolean(r.archivedAt)).length,
++    [allRuns],
++  );
+   const isFiltered = modeFilter !== "all" || query.trim().length > 0;
+ 
+   const barMeta = runs.data ? (
+@@ -1179,6 +1229,12 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+       <span className="whitespace-nowrap">
+         {allRuns.length} {allRuns.length === 1 ? "run" : "runs"}
+       </span>
++      {totalArchivedCount > 0 && (
++        <>
++          <span aria-hidden="true">·</span>
++          <span className="whitespace-nowrap">{totalArchivedCount} archived</span>
++        </>
++      )}
+     </span>
+   ) : (
+     "Loading campaigns"
+@@ -1223,6 +1279,7 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+ 
+           {runs.loading && <M.Loading what="Loading campaigns" />}
+           {runs.error && <M.Failure said={runs.error} again={() => void runs.reload()} />}
++          {archiveErr && <M.Wrong said={archiveErr} />}
+ 
+           {!runs.loading &&
+             !runs.error &&
+@@ -1256,13 +1313,25 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+               </M.Callout>
+             ) : isFiltered ? (
+               <M.Section title="Matching runs" count={filteredRuns.length}>
+-                <RunList runs={filteredRuns} emptyText="No matching runs." />
++                <RunList
++                  runs={filteredRuns}
++                  emptyText="No matching runs."
++                  onToggleArchive={handleToggleArchive}
++                  canToggleArchive={canArchiveRun}
++                  archivingRunId={archivingRunId}
++                />
+               </M.Section>
+             ) : (
+               <>
+                 {activeRuns.length > 0 && (
+                   <M.Section title="Active runs" count={activeRuns.length}>
+-                    <RunList runs={activeRuns} emptyText="No active runs." />
++                    <RunList
++                      runs={activeRuns}
++                      emptyText="No active runs."
++                      onToggleArchive={handleToggleArchive}
++                      canToggleArchive={canArchiveRun}
++                      archivingRunId={archivingRunId}
++                    />
+                   </M.Section>
+                 )}
+                 {pastRuns.length > 0 && (
+@@ -1270,7 +1339,24 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+                     title={activeRuns.length > 0 ? "Completed & closed" : "Recent runs"}
+                     count={pastRuns.length}
+                   >
+-                    <RunList runs={pastRuns} emptyText="No completed runs." />
++                    <RunList
++                      runs={pastRuns}
++                      emptyText="No completed runs."
++                      onToggleArchive={handleToggleArchive}
++                      canToggleArchive={canArchiveRun}
++                      archivingRunId={archivingRunId}
++                    />
++                  </M.Section>
++                )}
++                {archivedRuns.length > 0 && (
++                  <M.Section title="Archived" count={archivedRuns.length}>
++                    <RunList
++                      runs={archivedRuns}
++                      emptyText="No archived runs."
++                      onToggleArchive={handleToggleArchive}
++                      canToggleArchive={canArchiveRun}
++                      archivingRunId={archivingRunId}
++                    />
+                   </M.Section>
+                 )}
+               </>
+@@ -1283,15 +1369,17 @@ function CampaignsIndexView({ client }: { client: ThermiteClient }) {
+ 
+ export function CampaignsView({
+   client,
++  grant,
+   onNavigate,
+   isNew,
+ }: {
+   client: ThermiteClient;
++  grant?: Api.CorePolicyGrant | null;
+   onNavigate: (hash: string) => void;
+   isNew?: boolean;
+ }) {
+   if (!isNew) {
+-    return <CampaignsIndexView client={client} />;
++    return <CampaignsIndexView client={client} grant={grant} />;
+   }
+   return <NewCampaignWorkbench client={client} onNavigate={onNavigate} isNew={isNew} />;
+ }
+@@ -1388,7 +1476,7 @@ function NewCampaignWorkbench({
+     prevIsNewRef.current = Boolean(isNew);
+   }, [isNew]);
+ 
+-  const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
++  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
+   const compute = useAsync(async () => {
+     const [m, localHost, p, c, kbCols, gitCreds] = await Promise.all([
+       client.call("machines.list", {}).catch(() => ({ machines: [] })),
+diff --git a/packages/ui/src/app/HomeView.tsx b/packages/ui/src/app/HomeView.tsx
+index deb85da..a3c1459 100644
+--- a/packages/ui/src/app/HomeView.tsx
++++ b/packages/ui/src/app/HomeView.tsx
+@@ -42,7 +42,7 @@ export function HomeView({
+   const view = useAsync(async () => {
+     const [n, r, m, p, ev] = await Promise.all([
+       client.call("needs.list", { status: "open" }),
+-      client.call("runs.list", {}),
++      Api.listRuns(client),
+       client.call("machines.list", {}),
+       Api.listProviders().catch(() => ({ providers: [] })),
+       Api.listEvents({ limit: 12 }).catch(() => ({ events: [] })),
+@@ -102,8 +102,12 @@ export function HomeView({
+     [d?.needs],
+   );
+   const sortedRuns = useMemo(() => sortRunsActiveFirst(d?.runs ?? []), [d?.runs]);
+-  const activeRuns = useMemo(() => sortedRuns.filter(Api.isOpenRun), [sortedRuns]);
+-  const shownRuns = activeRuns.length > 0 ? activeRuns : sortedRuns.slice(0, 6);
++  const visibleRuns = useMemo(
++    () => sortedRuns.filter((r) => !(r as Api.RunSummary).archivedAt),
++    [sortedRuns],
++  );
++  const activeRuns = useMemo(() => visibleRuns.filter(Api.isOpenRun), [visibleRuns]);
++  const shownRuns = activeRuns.length > 0 ? activeRuns : visibleRuns.slice(0, 6);
+   const totalUsage = useMemo(() => {
+     let acc: UsageTotals | undefined;
+     for (const r of d?.runs ?? []) {
+diff --git a/packages/ui/src/app/RunView.tsx b/packages/ui/src/app/RunView.tsx
+index defc094..e379dbe 100644
+--- a/packages/ui/src/app/RunView.tsx
++++ b/packages/ui/src/app/RunView.tsx
+@@ -5,6 +5,8 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
+ import type { ThermiteClient } from "@thermite/core/client";
+ import {
+   ActivityIcon,
++  ArchiveIcon,
++  ArchiveRestoreIcon,
+   ArrowDownIcon,
+   ArrowUpIcon,
+   BookOpenIcon,
+@@ -3889,7 +3891,7 @@ export function RunView({
+ 
+   const view = useAsync(async () => {
+     const [run, a, n, ev, pv, cat, idRes, gitCreds] = await Promise.all([
+-      client.call("runs.get", { runId }),
++      Api.getRun(client, runId),
+       client.call("attempts.list", { runId, order: "desc" }),
+       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
+       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
+@@ -4817,6 +4819,19 @@ export function RunView({
+     return null;
+   }, [run, chronologicalAttempts, persistedEvents, localPendingRev]);
+ 
++  const handleToggleArchive = act("runs.archive", async () => {
++    if (!run) return;
++    await Api.setRunArchived(client, runId, !run.archivedAt);
++  });
++
++  useEffect(() => {
++    const onRunsChanged = () => {
++      void view.refresh();
++    };
++    window.addEventListener("thermite:runs-changed", onRunsChanged);
++    return () => window.removeEventListener("thermite:runs-changed", onRunsChanged);
++  }, [view.refresh]);
++
+   const handleCloneRun = useCallback(() => {
+     setBusy("clone");
+     setActErr("");
+@@ -5216,18 +5231,33 @@ export function RunView({
+             </P.DropdownMenuItem>
+           </>
+         )}
+-        {run.status !== "closed" && canWriteRun && (
++        {canWriteRun && (
+           <>
+             <P.DropdownMenuSeparator />
+             <P.DropdownMenuItem
+-              data-testid="menu-item-close-run"
++              data-testid={run.archivedAt ? "menu-item-unarchive-run" : "menu-item-archive-run"}
+               disabled={Boolean(busy)}
+-              onSelect={() => setConfirmClose(true)}
+-              className="h-9 gap-2 rounded-none px-3.5 text-xs text-wrong focus:bg-wrong-tint focus:text-wrong [&_svg]:size-3.5 [&_svg]:text-wrong"
++              onSelect={handleToggleArchive}
++              className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+             >
+-              <XIcon aria-hidden="true" />
+-              <span>Close run</span>
++              {run.archivedAt ? (
++                <ArchiveRestoreIcon aria-hidden="true" />
++              ) : (
++                <ArchiveIcon aria-hidden="true" />
++              )}
++              <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
+             </P.DropdownMenuItem>
++            {run.status !== "closed" && (
++              <P.DropdownMenuItem
++                data-testid="menu-item-close-run"
++                disabled={Boolean(busy)}
++                onSelect={() => setConfirmClose(true)}
++                className="h-9 gap-2 rounded-none px-3.5 text-xs text-wrong focus:bg-wrong-tint focus:text-wrong [&_svg]:size-3.5 [&_svg]:text-wrong"
++              >
++                <XIcon aria-hidden="true" />
++                <span>Close run</span>
++              </P.DropdownMenuItem>
++            )}
+           </>
+         )}
+       </P.DropdownMenuContent>
+@@ -5314,16 +5344,30 @@ export function RunView({
+         >
+           Open in Explorer
+         </P.DropdownMenuItem>
+-        {run.status !== "closed" && canWriteRun && (
++        {canWriteRun && (
+           <>
+             <P.DropdownMenuSeparator />
+             <P.DropdownMenuItem
++              data-testid={run.archivedAt ? "menu-item-unarchive-run" : "menu-item-archive-run"}
+               disabled={Boolean(busy)}
+-              onSelect={() => setConfirmClose(true)}
+-              className="text-wrong focus:bg-wrong-tint focus:text-wrong"
++              onSelect={handleToggleArchive}
+             >
+-              Close run
++              {run.archivedAt ? (
++                <ArchiveRestoreIcon className="size-3.5 text-quiet" aria-hidden="true" />
++              ) : (
++                <ArchiveIcon className="size-3.5 text-quiet" aria-hidden="true" />
++              )}
++              <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
+             </P.DropdownMenuItem>
++            {run.status !== "closed" && (
++              <P.DropdownMenuItem
++                disabled={Boolean(busy)}
++                onSelect={() => setConfirmClose(true)}
++                className="text-wrong focus:bg-wrong-tint focus:text-wrong"
++              >
++                Close run
++              </P.DropdownMenuItem>
++            )}
+           </>
+         )}
+       </P.DropdownMenuContent>
+@@ -5504,6 +5548,11 @@ export function RunView({
+                   {needStatus.label}
+                 </M.Status>
+               )}
++              {run.archivedAt && (
++                <span data-testid="run-archived-chip" className="inline-flex">
++                  <M.Chip tone="none">Archived</M.Chip>
++                </span>
++              )}
+               <span
+                 className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"
+                 title={`${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
+diff --git a/packages/ui/src/app/api.ts b/packages/ui/src/app/api.ts
+index ad55452..67b5d08 100644
+--- a/packages/ui/src/app/api.ts
++++ b/packages/ui/src/app/api.ts
+@@ -299,8 +299,8 @@ export {
+ 
+ type S = string;
+ type B = boolean;
+-export type RunSummary = OutputOf<"runs.list">["runs"][number];
+-export type RunDetail = OutputOf<"runs.get">;
++export type RunSummary = OutputOf<"runs.list">["runs"][number] & { archivedAt?: S };
++export type RunDetail = OutputOf<"runs.get"> & { archivedAt?: S };
+ export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
+ export type AttemptRow = AttemptSummary;
+ export type StartRunInput = InputOf<"runs.start">;
+@@ -701,6 +701,32 @@ export const changeOwnerPassword = (currentPassword: S, newPassword: S) =>
+   post<{ ok: true }>("/v1/auth/password", { currentPassword, newPassword });
+ 
+ /** Reads ONLY optional dev ownerLogin credentials; never reads or exposes any raw tokens. */
++export type SetRunArchivedResult = Readonly<{
++  runId: S;
++  archived: B;
++  archivedAt: S | null;
++}>;
++
++export function listRuns(_client: ThermiteClient): Promise<{ runs: RunSummary[] }> {
++  return reqJson<{ runs: RunSummary[] }>("/v1/runs");
++}
++
++export function getRun(_client: ThermiteClient, runId: S): Promise<RunDetail> {
++  return reqJson<RunDetail>(`/v1/runs/${encodeURIComponent(runId)}`);
++}
++
++export function setRunArchived(
++  _client: ThermiteClient,
++  runId: S,
++  archived: B,
++): Promise<SetRunArchivedResult> {
++  const verb = archived ? "archive" : "unarchive";
++  return reqJson<SetRunArchivedResult>(`/v1/runs/${encodeURIComponent(runId)}/${verb}`, {
++    method: "POST",
++    body: JSON.stringify({}),
++  });
++}
++
+ export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
+   try {
+     const res = await fetch("/v1/dev/demo-tokens", { credentials: "same-origin" });
+diff --git a/packages/ui/src/app/ui.tsx b/packages/ui/src/app/ui.tsx
+index ec80956..40afb4f 100644
+--- a/packages/ui/src/app/ui.tsx
++++ b/packages/ui/src/app/ui.tsx
+@@ -1,6 +1,7 @@
+ import * as M from "@iammrduncan/magnesium/parts";
+ import * as P from "@iammrduncan/magnesium/primitives";
+ import type { UsageTotals } from "@thermite/core/machine";
++import { ArchiveIcon, ArchiveRestoreIcon } from "lucide-react";
+ import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+ import { Thermy } from "../brand/index.ts";
+ import { formatAgentRoleLabel } from "./agentThreadReducer.ts";
+@@ -728,11 +729,17 @@ export function RunList({
+   blockedRunIds,
+   emptyText,
+   emptyAction,
++  onToggleArchive,
++  canToggleArchive,
++  archivingRunId,
+ }: {
+   runs: readonly Api.RunSummary[];
+   blockedRunIds?: ReadonlySet<string>;
+   emptyText: string;
+   emptyAction?: ReactNode;
++  onToggleArchive?: (run: Api.RunSummary) => void;
++  canToggleArchive?: (run: Api.RunSummary) => boolean;
++  archivingRunId?: string;
+ }) {
+   if (!runs.length) {
+     return (
+@@ -770,12 +777,11 @@ export function RunList({
+           ? Math.max(0, usage.inputTokens) + Math.max(0, usage.outputTokens)
+           : 0;
+ 
+-        return (
+-          <M.HairlineRow
+-            key={r.runId}
+-            href={`#/runs/${encodeURIComponent(r.runId)}`}
+-            className="flex-col items-stretch gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:gap-4"
+-          >
++        const isArchived = Boolean(r.archivedAt);
++        const allowArchiveToggle = Boolean(onToggleArchive && (!canToggleArchive || canToggleArchive(r)));
++        const isBusyArchive = archivingRunId === r.runId;
++        const rowBody = (
++          <>
+             <div className="flex min-w-0 flex-1 flex-col gap-1">
+               <div className="flex flex-wrap items-center gap-2.5">
+                 <span className="truncate text-sm font-semibold text-foreground">
+@@ -784,6 +790,7 @@ export function RunList({
+                 <M.Status tone={isBlocked ? "needs" : Api.runTone(r.status)}>
+                   {isBlocked ? "Blocked" : capitalizeStatus(r.status)}
+                 </M.Status>
++                {isArchived && <M.Chip tone="none">Archived</M.Chip>}
+               </div>
+               <div className="truncate font-mono text-xs text-quiet">{subParts.join(" · ")}</div>
+               {usage && (
+@@ -881,7 +888,70 @@ export function RunList({
+                 )}
+               </div>
+             </div>
+-          </M.HairlineRow>
++          </>
++        );
++
++        if (!allowArchiveToggle) {
++          return (
++            <M.HairlineRow
++              key={r.runId}
++              href={`#/runs/${encodeURIComponent(r.runId)}`}
++              className="flex-col items-stretch gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:gap-4"
++            >
++              {rowBody}
++            </M.HairlineRow>
++          );
++        }
++
++        return (
++          <P.ContextMenu key={r.runId}>
++            <P.ContextMenuTrigger asChild>
++              <M.HairlineRow
++                className="flex-col items-stretch gap-2 px-3 py-3 transition-colors hover:bg-muted/40 sm:flex-row sm:items-center sm:gap-3"
++              >
++                <a
++                  href={`#/runs/${encodeURIComponent(r.runId)}`}
++                  className="flex min-w-0 flex-1 flex-col items-stretch gap-2.5 text-inherit no-underline outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-row sm:items-center sm:gap-4"
++                >
++                  {rowBody}
++                </a>
++                <div className="flex flex-none justify-end sm:pl-1">
++                  <P.Button
++                    type="button"
++                    size="xs"
++                    variant="ghost"
++                    data-testid={
++                      isArchived ? `unarchive-run-${r.runId}` : `archive-run-${r.runId}`
++                    }
++                    disabled={isBusyArchive}
++                    onClick={() => onToggleArchive?.(r)}
++                    className="h-7 gap-1.5 px-2 text-xs text-quiet hover:text-foreground"
++                  >
++                    {isArchived ? (
++                      <ArchiveRestoreIcon className="size-3.5" aria-hidden="true" />
++                    ) : (
++                      <ArchiveIcon className="size-3.5" aria-hidden="true" />
++                    )}
++                    <span>{isArchived ? "Unarchive" : "Archive"}</span>
++                  </P.Button>
++                </div>
++              </M.HairlineRow>
++            </P.ContextMenuTrigger>
++            <P.ContextMenuContent className="min-w-[168px] rounded-md border border-edge px-0 py-1 ring-0">
++              <P.ContextMenuItem
++                disabled={isBusyArchive}
++                onSelect={() => onToggleArchive?.(r)}
++                className="h-8 gap-2 rounded-none px-3 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
++              >
++                {isArchived ? (
++                  <ArchiveRestoreIcon aria-hidden="true" />
++                ) : (
++                  <ArchiveIcon aria-hidden="true" />
++                )}
++                <span>{isArchived ? "Unarchive" : "Archive"}</span>
++              </P.ContextMenuItem>
++            </P.ContextMenuContent>
++          </P.ContextMenu>
+         );
+       })}
+     </M.HairlineList>

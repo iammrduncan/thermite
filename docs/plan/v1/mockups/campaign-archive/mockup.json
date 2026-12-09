@@ -1,0 +1,81 @@
+{
+  "id": "campaign-archive",
+  "title": "Campaign / Run Archive (Left Nav & Overflow Menu)",
+  "summary": "Archive campaigns/runs by right-clicking an item in the left nav or via the ... overflow menu on the campaign page. Archived runs stay hidden from the left nav rail and remain findable and restorable on the Campaigns list.",
+  "phaseDoc": "docs/plan/v1/phases/campaign-archive.md",
+  "baseCommit": "d464100dd1012c4bd75b87d965d23d615542f9d6",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "run-page",
+      "label": "1. Campaign Page (... menu)",
+      "hash": "#/runs/run_closed_matmul_v0"
+    },
+    {
+      "id": "campaigns-list",
+      "label": "2. Campaigns List (Archived)",
+      "hash": "#/campaigns"
+    },
+    {
+      "id": "home",
+      "label": "3. Home (Clean Rail)",
+      "hash": "#/"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "archivedSeed",
+      "label": "Archived runs",
+      "options": [
+        { "value": "with-archived", "label": "1 archived + 1 closed" },
+        { "value": "none", "label": "0 archived" }
+      ],
+      "defaultValue": "with-archived"
+    }
+  ],
+  "notes": [
+    {
+      "paths": ["#/runs/run_closed_matmul_v0", "#/runs/run_goal_cuda", "#/runs/run_archived_fft_port"],
+      "pathPrefix": "#/runs/",
+      "title": "Archive / Unarchive in Left Nav & Campaign ... Menu",
+      "req": "REQ-106",
+      "surface": "packages/ui/src/App.tsx · packages/ui/src/app/RunView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Campaigns (left nav rail + run overflow menu)"],
+      "whatChanges": "Adds right-click Archive context menu on every left-nav campaign item (via Magnesium ContextMenu on M.NavItem) and adds an Archive / Unarchive action inside both desktop and mobile ... overflow menus on the campaign page. Archiving hides the run from the left pane immediately and stamps a calm neutral Archived chip beside the run status when viewing an archived run.",
+      "why": "Closed or older runs accumulate in the left sidebar and crowd out active work. Archiving keeps the left rail calm without deleting run history or interrupting execution.",
+      "checks": [
+        "Right-click matmul-cpu-v0 (closed) in the left nav and click Archive — confirm it disappears immediately from the left rail while remaining openable from Campaigns.",
+        "Open the ... overflow menu in the campaign header and toggle Archive / Unarchive — verify the neutral Archived chip appears/clears and the left nav updates in lockstep.",
+        "Check mobile (390px) Light & Dark: verify the ... menu offers Archive / Unarchive cleanly with 0 horizontal overflow."
+      ],
+      "openQuestion": "Confirm whether archiving is allowed on any run (hiding from left nav without stopping execution) or restricted to completed/closed runs only."
+    },
+    {
+      "paths": ["#/campaigns"],
+      "title": "Find & Restore Archived Campaigns on Campaigns Index",
+      "req": "REQ-106",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · packages/ui/src/app/ui.tsx (inline ui.patch)",
+      "slots": ["Core IA: Campaigns"],
+      "whatChanges": "Clicking Campaigns in the left nav always shows all runs, grouping archived runs into a dedicated Archived section below Completed & closed (hidden completely when 0 runs are archived). Each row supports right-click Archive / Unarchive plus a subtle inline Archive / Unarchive ghost action for mobile and single-click restore.",
+      "why": "Every archived run remains one click away under Campaigns without adding a 6th core nav item or cluttering the sidebar.",
+      "checks": [
+        "Verify fft-sm80-port appears under Archived (1) with a neutral Archived chip and is hidden from the left nav.",
+        "Click Unarchive (or right-click -> Unarchive) on fft-sm80-port and confirm it moves back into Completed & closed and reappears in the left nav.",
+        "Switch Archived runs toggle to 0 archived and confirm the Archived section renders 0 DOM."
+      ]
+    },
+    {
+      "paths": ["#/", "#/home"],
+      "title": "Home Overview & Clean Sidebar Rail",
+      "req": "REQ-106",
+      "surface": "packages/ui/src/app/HomeView.tsx · packages/ui/src/App.tsx (inline ui.patch)",
+      "slots": ["Core IA: Home", "Core IA: Campaigns"],
+      "whatChanges": "Archived runs are excluded from the left sidebar rail and from Home's Recent runs fallback while remaining accessible under Campaigns.",
+      "why": "Keeps Home and the left nav focused on current work while preserving full run history under Campaigns.",
+      "checks": [
+        "Confirm fft-sm80-port does not clutter the left nav or Home recent runs when archived.",
+        "Right-click any left-nav campaign from Home to archive it in place."
+      ]
+    }
+  ]
+}

@@ -2113,4 +2113,34 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       ),
     );
   });
+
+  it("handles run.archived_changed in refresh set and persisted event stream", () => {
+    assert.equal(RUN_REFRESH_EVENT_KINDS.has("run.archived_changed"), true);
+    assert.equal(
+      shouldTriggerRunRefresh(
+        msg({ type: "run.archived_changed", archived: true }, 100, "control"),
+      ),
+      true,
+    );
+    const s = seedPersistedEvents(createInitialThreadState(), [
+      {
+        seq: 1,
+        at: 100,
+        type: "run.archived_changed",
+        payload: { archived: true },
+      },
+      {
+        seq: 2,
+        at: 200,
+        type: "run.archived_changed",
+        payload: { archived: false },
+      },
+    ]);
+    assert.ok(
+      s.events.some((e) => e.kind === "run.archived_changed" && /archived/i.test(e.summary)),
+    );
+    assert.ok(
+      s.events.some((e) => e.kind === "run.archived_changed" && /unarchived/i.test(e.summary)),
+    );
+  });
 });

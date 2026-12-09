@@ -68,6 +68,7 @@ export type RunState = R<
       latestRuntimeImageDigest?: string;
       pendingArtifactSync?: T.PendingArtifactSyncState;
       startedAt?: number;
+      archivedAt?: number;
       pendingAACalibrationEpoch?: number;
       aaCalibratedEpoch?: number;
       frontierAttemptId?: string;

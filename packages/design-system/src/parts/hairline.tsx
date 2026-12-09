@@ -27,6 +27,7 @@ export function HairlineList({
 export function HairlineRow({
   children,
   onClick,
+  onContextMenu,
   href,
   selected = false,
   title,
@@ -34,6 +35,7 @@ export function HairlineRow({
 }: {
   children: ReactNode;
   onClick?: (event: MouseEvent<HTMLElement>) => void;
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   href?: string;
   /** Highlights the row with a muted surface and a 2 px brand-accent left rule. */
   selected?: boolean;
@@ -50,20 +52,33 @@ export function HairlineRow({
 
   if (href !== undefined) {
     return (
-      <a href={href} onClick={onClick} title={title} className={looks}>
+      <a
+        href={href}
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        title={title}
+        className={looks}
+      >
         {children}
       </a>
     );
   }
   if (onClick !== undefined) {
     return (
-      <button type="button" onClick={onClick} title={title} className={looks}>
+      <button
+        type="button"
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        title={title}
+        className={looks}
+      >
         {children}
       </button>
     );
   }
   return (
-    <div title={title} className={looks}>
+    // biome-ignore lint/a11y/noStaticElementInteractions: forwards context-menu events when wrapped in ContextMenuTrigger asChild
+    <div onContextMenu={onContextMenu} title={title} className={looks}>
       {children}
     </div>
   );
