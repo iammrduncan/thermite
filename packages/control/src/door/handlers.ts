@@ -342,6 +342,7 @@ const toIdeaPayloadOut = (p: M.IdeaPayload) => {
       mode: "goal" as const,
       ...(p.targetGoalIds ? { targetGoalIds: [...p.targetGoalIds] } : {}),
       ...(p.baseAttemptId !== undefined ? { baseAttemptId: p.baseAttemptId } : {}),
+      ...(p.forceBase === true ? { forceBase: true } : {}),
       ...(p.filesHint ? { filesHint: [...p.filesHint] } : {}),
       ...(p.strategyTag !== undefined ? { strategyTag: p.strategyTag } : {}),
     };
@@ -3392,7 +3393,29 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ovRes || topRes ? ({ ...ovRes, ...topRes } as M.ResourceAllocation) : undefined;
       const ovPar = sanitizeParallelism(ov?.parallelism);
       const topPar = sanitizeParallelism(parallelism);
-      const { resources: _dropRes, parallelism: _dropPar, models: ovModels, ...ovRest } = ov ?? {};
+      const {
+        resources: _dropRes,
+        parallelism: _dropPar,
+        models: ovModels,
+        goalWipRepairLimit: rawOvWip,
+        ...ovRestBase
+      } = (ov ?? {}) as Partial<M.RunConfig> & { goalWipRepairLimit?: unknown };
+      let validatedOvWip: number | undefined;
+      if (rawOvWip !== undefined && rawOvWip !== null) {
+        check(
+          typeof rawOvWip === "number" &&
+            Number.isInteger(rawOvWip) &&
+            rawOvWip >= 0 &&
+            rawOvWip <= 100,
+          "VALIDATION_ERROR",
+          "goalWipRepairLimit must be an integer between 0 and 100.",
+        );
+        validatedOvWip = rawOvWip;
+      }
+      const ovRest: Partial<M.RunConfig> = {
+        ...ovRestBase,
+        ...(validatedOvWip !== undefined ? { goalWipRepairLimit: validatedOvWip } : {}),
+      };
       const mf = parsed.manifest;
       const mergedPar =
         mf?.parallelism || ovPar || topPar
@@ -4786,6 +4809,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           mode: "goal",
           ...(input.targetGoalIds?.length ? { targetGoalIds: [...input.targetGoalIds] } : {}),
           ...(input.baseAttemptId !== undefined ? { baseAttemptId: input.baseAttemptId } : {}),
+          ...(input.forceBase === true ? { forceBase: true } : {}),
           ...(input.filesHint?.length ? { filesHint: [...input.filesHint] } : {}),
           ...(input.strategyTag !== undefined ? { strategyTag: input.strategyTag } : {}),
         };

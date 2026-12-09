@@ -90,6 +90,7 @@ export type TeacherMemberResult = R<{
   ok: boolean;
   summary?: string;
   directives: readonly M.ScopedDirective[];
+  hasStructuredDirectives?: boolean;
   error?: string;
   usage?: M.UsageTotals;
 }>;
@@ -590,6 +591,36 @@ export async function evaluateSystem1Advisor(params: {
   return { handled: false, escalated: true };
 }
 
+const BUILD_ONLY_GOAL_ID_RE = /(?:^|[-_])(build|compile)(?:$|[-_])/i;
+
+export function isGoalZeroFunctionalPassing(run: M.RunState, target?: M.AttemptState): boolean {
+  if (run.mode !== "goal") return false;
+  const stage = run.frontierStage ?? run.epochBaseline?.stage;
+  if (stage === "pass" || stage === "all_det_pass") return false;
+  const metSet = new Set<string>(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
+  for (const lane of Object.values(run.lanes)) {
+    for (const gid of lane.frontierMetMask ?? []) metSet.add(gid);
+  }
+  if (metSet.size === 0) return true;
+  const allMetAreBuildOnly = [...metSet].every((gid) => BUILD_ONLY_GOAL_ID_RE.test(gid));
+  if (!allMetAreBuildOnly) return false;
+
+  if (run.campaignYaml) {
+    const parsed = parseCampaignYaml(run.campaignYaml);
+    const publicGoals = (parsed.manifest?.goals ?? []).filter((g) => g.hidden !== true);
+    if (publicGoals.length > 0) {
+      return publicGoals.some((g) => !metSet.has(g.id));
+    }
+  }
+  const rawDetails = isObj(target?.verdict?.details) ? target.verdict.details : undefined;
+  const rawChecks = Array.isArray(rawDetails?.goalChecks) ? rawDetails.goalChecks : [];
+  const visibleChecks = rawChecks.filter((c): c is Obj => isObj(c) && c.hidden !== true);
+  if (visibleChecks.length > 0) {
+    return visibleChecks.some((c) => c.passed !== true);
+  }
+  return true;
+}
+
 function buildAdvisorSubmitTool(
   role: M.AdvisorRole,
   mode: M.RunMode,
@@ -610,7 +641,9 @@ function buildAdvisorSubmitTool(
       ? "Submit structured research review finding, independent AnswerGrade (unanswered | minimal | solid | thorough | verified), and optional directives."
       : needsFinding
         ? `Submit structured ${role} audit finding and optional directives.`
-        : `Submit structured ${role} summary and scoped directives.`,
+        : role === "teacher"
+          ? "Submit structured teacher summary and the current concise set of scoped directives (replaces prior teacher directives; owner directives remain sticky)."
+          : `Submit structured ${role} summary and scoped directives.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -723,13 +756,26 @@ function buildRunSummaryContext(
     .slice(-10);
   const target = ef.targetId ? state.attempts[ef.targetId] : undefined;
   const includeHidden = ef.role === "auditor";
+  const goalWipLimit = M.resolveBreakerConfig(run.config).goalWipRepairLimit;
+  const laneWips =
+    run.mode === "goal"
+      ? Object.values(run.lanes)
+          .filter((l) => l.wipHeadAttemptId !== undefined)
+          .map((l) => `${l.laneId}:${l.wipHeadAttemptId}(${l.wipStreak ?? 0}/${goalWipLimit})`)
+      : [];
+  const hasGoalFrontierLine =
+    run.mode === "goal" &&
+    (run.frontierAttemptId !== undefined ||
+      run.frontierStage !== undefined ||
+      run.wipHeadAttemptId !== undefined ||
+      laneWips.length > 0);
   const lines = [
     `Run: ${run.runId} (campaign=${run.campaignId}, mode=${run.mode}, status=${run.status}, epoch=${run.judgeEpoch ?? 1})`,
     `Trigger reason: ${ef.reason}`,
     ...(run.championAttemptId ? [`Current champion: ${run.championAttemptId}`] : []),
-    ...(run.mode === "goal" && run.frontierAttemptId
+    ...(hasGoalFrontierLine
       ? [
-          `Goal frontier: ${run.frontierAttemptId} (stage=${run.frontierStage ?? "unknown"}, met=[${(run.frontierMetMask ?? []).join(", ")}], gen=${run.frontierGeneration ?? 0})`,
+          `Goal frontier: ${run.frontierAttemptId ?? "none"} (stage=${run.frontierStage ?? run.epochBaseline?.stage ?? "unmeasured"}, met=[${(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []).join(", ")}], gen=${run.frontierGeneration ?? 0}, wipHead=${run.wipHeadAttemptId ?? "none"}, wipStreak=${run.wipStreak ?? 0}/${goalWipLimit}${laneWips.length ? `, laneWips=[${laneWips.join(", ")}]` : ""})`,
         ]
       : []),
     ...(run.epochBaseCommitRef ? [`Epoch base commit: ${run.epochBaseCommitRef}`] : []),
@@ -835,13 +881,18 @@ function buildRunSummaryContext(
   if (activeDirs.length) {
     lines.push("", "Active directives:");
     for (const d of activeDirs) {
-      lines.push(`- [${d.id}] (${d.kind}) ${d.instruction}`);
+      const src = d.sourceRole ? `, source=${d.sourceRole}` : "";
+      lines.push(`- [${d.id}] (${d.kind}${src}) ${d.instruction}`);
     }
   }
   return lines.join("\n");
 }
 
-function roleInstructions(role: EngineKbRole, mode?: M.RunMode): string {
+function roleInstructions(
+  role: EngineKbRole,
+  mode?: M.RunMode,
+  opts?: R<{ goalZeroFunctionalPassing?: boolean }>,
+): string {
   if (role === "auditor") {
     return [
       "You are the Thermite Auditor.",
@@ -871,14 +922,20 @@ function roleInstructions(role: EngineKbRole, mode?: M.RunMode): string {
   if (role === "combiner") {
     return "You are the Thermite Teacher Combiner. Synthesize multiple independent teacher reviews into one unified directive set. Preserve every distinct idea and list all covered teacher directive IDs in coveredIds when calling submit_combined_directives.";
   }
+  const step3 =
+    mode === "goal" && opts?.goalZeroFunctionalPassing
+      ? "3. Bring-up mode (0 functional goals passing after build): do NOT split work into disconnected novel: true micro-tasks or pin ideas to an older frontier with baseAttemptId. Drive cumulative end-to-end integration on the active WIP chain toward the first real execution error (wiring missing interfaces, build targets, and runtime paths end-to-end so the first functional goal executes and surfaces concrete errors). Omit baseAttemptId on propose_idea so workers continue the active WIP repair head; only pass baseAttemptId with forceBase: true when intentionally abandoning a broken WIP chain."
+      : mode === "goal"
+        ? "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet. Omit baseAttemptId unless deliberately branching from a specific attempt, and pass forceBase: true only when intentionally abandoning an active WIP chain."
+        : "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet.";
   return [
     "You are a Thermite Teacher.",
-    "Review run progress, frontier, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
+    "Review run progress, frontier, active WIP head, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
-    "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet.",
+    step3,
     "4. Watch for refusal stubs or missing-interface stalls (workers exiting because a CLI flag, telemetry endpoint, or runtime hook is absent): remind workers they own editable_paths and enqueue concrete implementation ideas targeting the underlying runtime/source files rather than warning them away from implementing missing hooks.",
-    "5. Emit concise, actionable scoped directives (avoid, focus, constraint) via submit_advisor_output.",
+    "5. Emit a concise, self-contained set of current scoped directives (avoid, focus, constraint) via submit_advisor_output. Your new directives supersede prior teacher directives while owner/operator directives stay sticky.",
   ].join(" ");
 }
 
@@ -915,6 +972,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     extraTools: readonly P.HarnessTool[];
     deadlineAt?: number;
     signal?: AbortSignal;
+    goalZeroFunctionalPassing?: boolean;
   }) {
     const {
       run,
@@ -926,6 +984,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       extraTools,
       deadlineAt,
       signal,
+      goalZeroFunctionalPassing,
     } = params;
     const sigs: AbortSignal[] = [];
     if (deps.runSignal) sigs.push(deps.runSignal);
@@ -986,7 +1045,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ...kbTools.map((t) => t.name),
       ],
     });
-    const baseInstr = roleInstructions(kbRole, run.mode);
+    const baseInstr = roleInstructions(kbRole, run.mode, {
+      ...(goalZeroFunctionalPassing !== undefined ? { goalZeroFunctionalPassing } : {}),
+    });
     const instrWithKb = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
     const instructions = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
     const events: P.HarnessEvent[] = [];
@@ -1061,8 +1122,30 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     stepDiagnostics: string | null;
     hiddenEvidence: string | null;
   }> {
+    const validAtt = (aid: string | undefined): M.AttemptState | undefined => {
+      if (!aid) return undefined;
+      const a = state.attempts[aid];
+      return a && a.runId === run.runId && a.status !== "invalidated" && a.status !== "aborted"
+        ? a
+        : undefined;
+    };
+    const targetLane =
+      ef.role === "teacher" && run.mode === "goal" && ef.targetId
+        ? run.lanes[ef.targetId]
+        : undefined;
+    const teacherGoalTarget =
+      ef.role === "teacher" && run.mode === "goal"
+        ? targetLane
+          ? (validAtt(targetLane.wipHeadAttemptId) ??
+            validAtt(targetLane.lastAttemptId) ??
+            validAtt(targetLane.frontierAttemptId) ??
+            validAtt(run.wipHeadAttemptId) ??
+            validAtt(run.frontierAttemptId))
+          : (validAtt(run.wipHeadAttemptId) ?? validAtt(run.frontierAttemptId))
+        : undefined;
     const target =
       (ef.targetId ? state.attempts[ef.targetId] : undefined) ??
+      teacherGoalTarget ??
       (run.frontierAttemptId ? state.attempts[run.frontierAttemptId] : undefined) ??
       (run.championAttemptId ? state.attempts[run.championAttemptId] : undefined);
     const [cumulativeDiff, stepDiagnostics, hiddenEvidence] = await Promise.all([
@@ -1303,6 +1386,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const nowMs = now();
     const teacherSpecs = M.resolveTeacherModelSpecs(run.config);
     const ctxExtras = await resolveContextExtras(ef, run, state);
+    const goalZeroFunctionalPassing = isGoalZeroFunctionalPassing(run, ctxExtras.target);
     const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
     const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
     const wsHandle = deps.buildWorkspaceTools
@@ -1329,7 +1413,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           const tool = buildAdvisorSubmitTool("teacher", run.mode, nowMs, idPrefix, (out) => {
             captured = out;
           });
-          const prompt = `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, and enqueue at least 1 novel idea via propose_idea.`;
+          const prompt = goalZeroFunctionalPassing
+            ? `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Zero functional goals are passing after build: drive cumulative end-to-end integration on the active WIP chain toward the first real execution error rather than splitting work into disconnected novel micro-tasks or pinning baseAttemptId to an old frontier. Curate the Priority Idea Queue (dismiss stale/disconnected ideas), update KB lessons/plans if warranted, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`
+            : `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, enqueue at least 1 novel idea via propose_idea, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`;
           const turn = await execAdvisorSession({
             run,
             kbRole: "teacher",
@@ -1340,18 +1426,22 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             extraTools: [tool, ...(wsHandle?.tools ?? []), ...ideaTools],
             deadlineAt: ef.deadlineAt,
             signal,
+            goalZeroFunctionalPassing,
           });
           let directives: M.ScopedDirective[] = [];
           let summary: string | undefined;
+          let hasStructuredDirectives = false;
           if (captured) {
             const c = captured as { directives: M.ScopedDirective[]; summary?: string };
             directives = c.directives;
             summary = c.summary;
+            hasStructuredDirectives = true;
           } else {
             const fallback = tryParseJsonObject(turn.text);
             if (fallback) {
               directives = parseDirectives(fallback.directives, "teacher", nowMs, idPrefix);
               summary = str(fallback.summary) || undefined;
+              hasStructuredDirectives = Array.isArray(fallback.directives);
             } else if (turn.text.trim()) {
               summary = turn.text.trim().slice(0, 500);
             }
@@ -1362,6 +1452,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             ok: true,
             ...(summary ? { summary } : {}),
             directives: dedupeDirectives(directives),
+            hasStructuredDirectives,
             ...(turn.usage ? { usage: turn.usage } : {}),
           };
         }),
@@ -1386,6 +1477,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       let finalDirectives: readonly M.ScopedDirective[] = allTeacherDirectives;
       let preservedDirectives: readonly M.ScopedDirective[] = [];
       let combinerUsed = false;
+      let combinerStructured = false;
       let combinerModel: M.AttemptModelProvenance | undefined;
       let combinerError: string | undefined;
       let summary = succeeded.find((t) => t.summary)?.summary;
@@ -1435,6 +1527,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             combDirectives = cc.directives;
             coveredIds = cc.coveredIds;
             if (cc.summary) summary = cc.summary;
+            combinerStructured = true;
           } else {
             const fallback = tryParseJsonObject(turn.text);
             if (fallback) {
@@ -1444,6 +1537,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
                 : [];
               const fs = str(fallback.summary);
               if (fs) summary = fs;
+              combinerStructured = Array.isArray(fallback.directives);
             }
           }
           const merged = preserveOmittedDirectives(
@@ -1484,8 +1578,11 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ).catch(() => undefined);
       }
 
+      const hasStructuredDirectives =
+        combinerStructured || succeeded.some((t) => t.hasStructuredDirectives === true);
+
       return {
-        directives: finalDirectives,
+        ...(hasStructuredDirectives ? { directives: finalDirectives } : {}),
         ...(summary ? { summary } : {}),
         teachers,
         combinerUsed,
@@ -1520,7 +1617,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     if (!res) return null;
     return {
       ...(res.finding ? { finding: res.finding } : {}),
-      ...(res.directives ? { directives: res.directives } : {}),
+      ...(res.directives !== undefined ? { directives: res.directives } : {}),
       ...(res.answerGrade ? { answerGrade: res.answerGrade } : {}),
     };
   };

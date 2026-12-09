@@ -682,8 +682,26 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
     cleanPatch.models !== undefined
       ? S.patchRunModelConfig(c0.models, cleanPatch.models)
       : c0.models;
-  const { models: _dropM, ...base } = { ...c0, ...cleanPatch, gitPolicy };
+  const {
+    models: _dropM,
+    goalWipRepairLimit: _dropWip,
+    ...base
+  } = {
+    ...c0,
+    ...cleanPatch,
+    gitPolicy,
+  };
+  const hasWipPatch =
+    Object.hasOwn(cleanPatch, "goalWipRepairLimit") && cleanPatch.goalWipRepairLimit !== undefined;
+  const rawWipLimit = hasWipPatch ? cleanPatch.goalWipRepairLimit : c0.goalWipRepairLimit;
+  const nextWipLimit =
+    rawWipLimit === null || rawWipLimit === undefined
+      ? undefined
+      : typeof rawWipLimit === "number" && Number.isFinite(rawWipLimit)
+        ? Math.max(0, Math.trunc(rawWipLimit))
+        : c0.goalWipRepairLimit;
   const rest = {
+    ...(nextWipLimit !== undefined ? { goalWipRepairLimit: nextWipLimit } : {}),
     ...(caps && { caps }),
     ...(resources && { resources }),
     ...(parallelism && { parallelism }),
@@ -2290,7 +2308,14 @@ function reducePersisted(
     case "advisor.completed": {
       if (!run) return noop(s);
       const cur = run.activeDirectives;
-      const dirs = e.directives?.length ? S.mergeDirectives(cur, e.directives, e.role, now) : cur;
+      const dirs =
+        e.role === "teacher"
+          ? e.directives !== undefined
+            ? S.mergeDirectives(cur, e.directives, "teacher", now, { replaceRoles: ["teacher"] })
+            : cur
+          : e.directives?.length
+            ? S.mergeDirectives(cur, e.directives, e.role, now)
+            : cur;
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
       const clearedTeacher =
         e.role === "teacher" && withDir.teacherRun !== undefined

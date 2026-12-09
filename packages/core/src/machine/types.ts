@@ -602,5 +602,5 @@ type Cfg4 = {
   requireRemotePush?: boolean;
 };
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4>;
-export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &
-  R<{ models?: RunModelConfigPatch | null }>;
+export type RunConfigPatch = Omit<Partial<RunConfig>, "models" | "goalWipRepairLimit"> &
+  R<{ models?: RunModelConfigPatch | null; goalWipRepairLimit?: number | null }>;

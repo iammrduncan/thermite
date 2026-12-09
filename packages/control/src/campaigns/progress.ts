@@ -174,7 +174,7 @@ export function buildGoalFrontierSummary(run: M.RunState): Api.GoalFrontierSumma
     frontierGeneration: run.frontierGeneration ?? 0,
     wipHeadAttemptId: run.wipHeadAttemptId,
     wipStreak: run.wipStreak ?? 0,
-    wipLimit: wipLimit > 0 ? wipLimit : undefined,
+    wipLimit,
     noProgressStreak: run.noProgressStreak ?? 0,
     bestFrontierAttemptId: run.bestFrontierAttemptId,
     pinnedBaseAttemptId: run.pinnedBaseAttemptId,

@@ -263,7 +263,14 @@ export function diffProjections(prev: ControlState, next: ControlState): T.Proje
   return ops;
 }
 
-export const resolveBreakerConfig = (c: T.RunConfig) => ({ ...DEFAULT_BREAKER_CONFIG, ...c });
+export const resolveBreakerConfig = (c: T.RunConfig) => {
+  const rawWip = c.goalWipRepairLimit;
+  const goalWipRepairLimit =
+    typeof rawWip === "number" && Number.isFinite(rawWip)
+      ? Math.max(0, Math.trunc(rawWip))
+      : DEFAULT_BREAKER_CONFIG.goalWipRepairLimit;
+  return { ...DEFAULT_BREAKER_CONFIG, ...c, goalWipRepairLimit };
+};
 export const isPublicLiveRun = (run: RunState | undefined): boolean => run?.config.live === true;
 export const isTerminalRunStatus = (status: T.RunStatus): boolean =>
   status === "closed" || status === "completed";
@@ -329,12 +336,20 @@ export function mergeDirectives(
   incoming: Dirs,
   role: T.LegacyAdvisorRole | "owner",
   now: number,
+  opts?: Readonly<{ replaceRoles?: readonly (T.LegacyAdvisorRole | "owner")[] }>,
 ) {
+  const replaceSet = opts?.replaceRoles?.length ? new Set(opts.replaceRoles) : null;
   const map = new Map<string, T.ScopedDirective>();
-  for (const d of existing) if (!d.expiresAt || d.expiresAt > now) map.set(d.id, d);
+  for (const d of existing) {
+    if (d.expiresAt !== undefined && d.expiresAt <= now) continue;
+    if (replaceSet && d.sourceRole !== undefined && replaceSet.has(d.sourceRole)) continue;
+    map.set(d.id, d);
+  }
   for (const d of incoming) {
     if (d.expiresAt !== undefined && d.expiresAt <= now) continue;
-    map.set(d.id, { ...d, sourceRole: d.sourceRole ?? role, createdAt: d.createdAt ?? now });
+    const nextRole = replaceSet?.has(role) ? role : (d.sourceRole ?? role);
+    if (nextRole !== "owner" && map.get(d.id)?.sourceRole === "owner") continue;
+    map.set(d.id, { ...d, sourceRole: nextRole, createdAt: d.createdAt ?? now });
   }
   return Array.from(map.values());
 }

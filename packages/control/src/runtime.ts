@@ -67,6 +67,7 @@ import {
   resolveBreakerConfig,
   resolveGoalBaseAttemptId,
   resolveGoalBaseCommitRef,
+  resolveGoalExecutionBase,
   resolveModeRuntimeRequirements,
   resolvePoolPrecedence,
   resolveRunModelSpec,
@@ -1556,7 +1557,9 @@ export function buildWorkerPrompts(
         ? `WIP repair head ${wipHeadAttemptId} (prior attempt edits are present in your workspace; build on them to fix remaining errors)`
         : frontierAttemptId && baseAttemptId === frontierAttemptId
           ? `verified frontier ${frontierAttemptId} (frontier edits are present in your workspace)`
-          : "epoch base (clean baseline commit)";
+          : baseAttemptId && baseAttemptId !== run.epochBaseAttemptId
+            ? `explicit base attempt ${baseAttemptId} (edits from ${baseAttemptId} are present in your workspace)`
+            : "epoch base (clean baseline commit)";
     contextLines.push(
       `Goal frontier status: frontierAttemptId=${frontierAttemptId ?? "none"}, frontierStage=${frontierStage ?? "unmeasured"}, frontierMetMask=[${frontierMetMask.join(", ")}], wipHeadAttemptId=${wipHeadAttemptId ?? "none"}, wipStreak=${wipStreak}/${wipLimit}`,
     );
@@ -5836,9 +5839,16 @@ export async function bootControlRuntime(
 
             let baseRef: string;
             let parentId: string | undefined;
+            let goalBaseSource:
+              | "pinned"
+              | "idea_forced"
+              | "wip_head"
+              | "idea_base"
+              | "frontier"
+              | "epoch_base"
+              | undefined;
             const ideaBaseAttemptId =
-              claimedIdea &&
-              (claimedIdea.payload.mode === "goal" || claimedIdea.payload.mode === "hill_climb")
+              claimedIdea && claimedIdea.payload.mode === "hill_climb"
                 ? claimedIdea.payload.baseAttemptId
                 : undefined;
             const ideaBaseAtt = ideaBaseAttemptId
@@ -5854,20 +5864,14 @@ export async function bootControlRuntime(
                 : undefined;
 
             if (epochManifest.mode === "goal") {
-              const lanePinned = liveRunForIdea.lanes[laneId]?.pinnedBaseAttemptId;
-              const runPinned = liveRunForIdea.pinnedBaseAttemptId;
-              if (!lanePinned && !runPinned && validIdeaBase?.commitRef) {
-                baseRef = validIdeaBase.commitRef;
-                parentId = validIdeaBase.attemptId;
-              } else {
-                baseRef = resolveGoalBaseCommitRef(curStateSnap, liveRunForIdea, laneId);
-                const goalBaseAid = resolveGoalBaseAttemptId(liveRunForIdea, laneId);
-                const goalBaseAtt = goalBaseAid ? curStateSnap.attempts[goalBaseAid] : undefined;
-                parentId =
-                  goalBaseAtt && goalBaseAtt.runId === runId && goalBaseAtt.status !== "invalidated"
-                    ? goalBaseAid
-                    : undefined;
-              }
+              const resolved = resolveGoalExecutionBase(curStateSnap, liveRunForIdea, {
+                laneId,
+                ...(claimedIdea ? { idea: claimedIdea } : {}),
+                judgeEpoch: coordinatorEpoch,
+              });
+              baseRef = resolved.baseCommitRef;
+              parentId = resolved.baseAttemptId;
+              goalBaseSource = resolved.source;
             } else {
               const champId = liveRunForIdea.championAttemptId;
               if (validIdeaBase?.commitRef) {
@@ -5881,14 +5885,18 @@ export async function bootControlRuntime(
                 parentId = champId ?? liveRunForIdea.epochBaseAttemptId;
               }
             }
-            // Detect Goal frontier rollback / owner frontier pin change -> reset lane session generation
+            // Detect Goal frontier rollback / owner frontier pin change / forced base switch -> reset lane session generation
             const curFrontierGen = liveRunForIdea.frontierGeneration ?? 0;
             if (
               curFrontierGen !== lastSeenFrontierGen ||
               (epochManifest.mode === "goal" &&
                 lastAttemptCommitRef !== undefined &&
                 baseRef !== lastAttemptCommitRef &&
-                baseRef === (liveRunForIdea.epochBaseCommitRef ?? "HEAD"))
+                (baseRef === (liveRunForIdea.epochBaseCommitRef ?? "HEAD") ||
+                  goalBaseSource === "idea_forced" ||
+                  goalBaseSource === "idea_base" ||
+                  goalBaseSource === "frontier" ||
+                  goalBaseSource === "pinned"))
             ) {
               bumpLaneSessionGen(runId, laneId);
               lastSeenFrontierGen = curFrontierGen;

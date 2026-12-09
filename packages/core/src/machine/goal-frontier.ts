@@ -1,3 +1,4 @@
+import type { IdeaState } from "./ideas.ts";
 import type * as S from "./state.ts";
 import { ensureLane, put, resolveBreakerConfig } from "./state.ts";
 import type * as T from "./types.ts";
@@ -310,7 +311,9 @@ export function evaluateGoalFrontierStep(
   opts?: Readonly<{ maxWipStreak?: number }>,
 ): GoalFrontierStepResult {
   const maxWipRaw = opts?.maxWipStreak ?? DEFAULT_GOAL_WIP_REPAIR_LIMIT;
-  const maxWip = Number.isFinite(maxWipRaw) ? Math.max(0, Math.trunc(maxWipRaw)) : 0;
+  const maxWip = Number.isFinite(maxWipRaw)
+    ? Math.max(0, Math.trunc(maxWipRaw))
+    : DEFAULT_GOAL_WIP_REPAIR_LIMIT;
 
   const baseVec: GoalProgressVector = {
     stage: current.frontierStage ?? "build_fail",
@@ -988,4 +991,180 @@ export function resolveGoalBaseCommitRef(
     }
   }
   return run.epochBaseCommitRef ?? "HEAD";
+}
+
+export type GoalExecutionBaseSource =
+  | "pinned"
+  | "idea_forced"
+  | "wip_head"
+  | "idea_base"
+  | "frontier"
+  | "epoch_base";
+
+export type GoalExecutionBase = Readonly<{
+  baseCommitRef: string;
+  baseAttemptId?: string;
+  source: GoalExecutionBaseSource;
+  ignoredIdeaBaseAttemptId?: string;
+}>;
+
+function findGoalAttemptStepResults(
+  state: S.ControlState,
+  runId: string,
+  attemptId: string,
+): readonly T.JobStepResult[] | undefined {
+  return Object.values(state.jobs).find(
+    (j) =>
+      j.runId === runId &&
+      j.attemptId === attemptId &&
+      j.rejudgeOf === undefined &&
+      j.kind !== "worker_preview" &&
+      j.executionRole !== "worker_preview" &&
+      j.stepResults !== undefined,
+  )?.stepResults;
+}
+
+/**
+ * Resolves the concrete Goal execution base (commit ref + parent attempt ID) for a lane,
+ * protecting active cumulative WIP chains and verified frontiers from stale non-forced
+ * idea `baseAttemptId` overrides:
+ * 1. Explicit operator pin (`lane.pinnedBaseAttemptId` / `run.pinnedBaseAttemptId`) always wins.
+ * 2. Active WIP repair head (`lane.wipHeadAttemptId` when `laneId` given, else `run.wipHeadAttemptId`)
+ *    is preserved unless the claimed Goal idea explicitly sets `forceBase: true` with a valid `baseAttemptId`.
+ * 3. When no active WIP head exists (fresh lane, post-rollback, or right after frontier advance),
+ *    a valid `idea.payload.baseAttemptId` is honored if `forceBase: true` or it is not strictly behind
+ *    the current verified frontier.
+ * 4. Otherwise falls back to `resolveGoalBaseAttemptId` / `resolveGoalBaseCommitRef`.
+ */
+export function resolveGoalExecutionBase(
+  state: S.ControlState,
+  run: S.RunState,
+  opts?: Readonly<{
+    laneId?: string;
+    idea?: IdeaState;
+    judgeEpoch?: number;
+  }>,
+): GoalExecutionBase {
+  const laneId = opts?.laneId;
+  const lane = laneId !== undefined ? run.lanes[laneId] : undefined;
+  const judgeEpoch = opts?.judgeEpoch ?? run.judgeEpoch ?? 1;
+  const epochBaseCommitRef = run.epochBaseCommitRef ?? "HEAD";
+
+  const resolveValidAttempt = (
+    attemptId: string | undefined,
+    requireSameEpoch: boolean,
+  ): S.AttemptState | undefined => {
+    if (!attemptId) return undefined;
+    const att = state.attempts[attemptId];
+    if (!att || att.runId !== run.runId) return undefined;
+    if (att.status === "invalidated" || att.status === "aborted") return undefined;
+    if (requireSameEpoch && (att.judgeEpoch ?? 1) !== judgeEpoch) return undefined;
+    if (!att.commitRef) return undefined;
+    return att;
+  };
+
+  const goalPayload = opts?.idea?.payload.mode === "goal" ? opts.idea.payload : undefined;
+  const ideaBaseAtt = resolveValidAttempt(goalPayload?.baseAttemptId, true);
+  const forceBase = goalPayload?.forceBase === true;
+
+  // 1. Explicit operator frontier pin always wins over WIP heads and idea overrides.
+  const pinnedId = lane?.pinnedBaseAttemptId ?? run.pinnedBaseAttemptId;
+  if (pinnedId !== undefined) {
+    const pinnedAtt = resolveValidAttempt(pinnedId, false);
+    return {
+      baseCommitRef: pinnedAtt?.commitRef ?? epochBaseCommitRef,
+      ...(pinnedAtt ? { baseAttemptId: pinnedAtt.attemptId } : {}),
+      source: pinnedAtt ? "pinned" : "epoch_base",
+      ...(ideaBaseAtt && ideaBaseAtt.attemptId !== pinnedAtt?.attemptId
+        ? { ignoredIdeaBaseAttemptId: ideaBaseAtt.attemptId }
+        : {}),
+    };
+  }
+
+  // 2. Preserve an active cumulative Goal WIP chain unless explicitly forced (`forceBase: true`).
+  const activeWipId = laneId !== undefined ? lane?.wipHeadAttemptId : run.wipHeadAttemptId;
+  const activeWipAtt = resolveValidAttempt(activeWipId, true);
+  if (activeWipAtt !== undefined) {
+    if (forceBase && ideaBaseAtt !== undefined) {
+      return {
+        baseCommitRef: ideaBaseAtt.commitRef,
+        baseAttemptId: ideaBaseAtt.attemptId,
+        source: "idea_forced",
+      };
+    }
+    return {
+      baseCommitRef: activeWipAtt.commitRef,
+      baseAttemptId: activeWipAtt.attemptId,
+      source: "wip_head",
+      ...(ideaBaseAtt && ideaBaseAtt.attemptId !== activeWipAtt.attemptId
+        ? { ignoredIdeaBaseAttemptId: ideaBaseAtt.attemptId }
+        : {}),
+    };
+  }
+
+  // 3. No active WIP head (fresh lane, post-rollback, or right after frontier advance).
+  if (ideaBaseAtt !== undefined) {
+    if (forceBase) {
+      return {
+        baseCommitRef: ideaBaseAtt.commitRef,
+        baseAttemptId: ideaBaseAtt.attemptId,
+        source: "idea_forced",
+      };
+    }
+    const track = lane !== undefined ? trackFromLane(lane, run) : trackFromRun(run);
+    const hasFrontierSignal =
+      track.frontierAttemptId !== undefined ||
+      track.frontierStage !== undefined ||
+      (track.frontierMetMask?.length ?? 0) > 0;
+    let staleBehindFrontier = false;
+    if (
+      hasFrontierSignal &&
+      ideaBaseAtt.attemptId !== track.frontierAttemptId &&
+      ideaBaseAtt.verdict !== undefined
+    ) {
+      const frontierVec: GoalProgressVector = {
+        stage: track.frontierStage ?? "build_fail",
+        metGoalIds: track.frontierMetMask ?? [],
+        thresholdProximity: track.frontierProximity ?? 0,
+      };
+      const ideaVec = extractGoalProgressVector(
+        ideaBaseAtt.verdict,
+        findGoalAttemptStepResults(state, run.runId, ideaBaseAtt.attemptId),
+      );
+      if (compareGoalProgress(frontierVec, ideaVec).improved) {
+        staleBehindFrontier = true;
+      }
+    }
+    if (!staleBehindFrontier) {
+      return {
+        baseCommitRef: ideaBaseAtt.commitRef,
+        baseAttemptId: ideaBaseAtt.attemptId,
+        source: "idea_base",
+      };
+    }
+  }
+
+  // 4. Default Goal base resolution (lane frontier -> run best/frontier -> epoch base).
+  const fallbackAid = resolveGoalBaseAttemptId(run, laneId);
+  const fallbackAtt = resolveValidAttempt(fallbackAid, false);
+  if (fallbackAtt !== undefined) {
+    const isEpochBase =
+      fallbackAid === run.epochBaseAttemptId &&
+      fallbackAid !== lane?.frontierAttemptId &&
+      fallbackAid !== run.bestFrontierAttemptId &&
+      fallbackAid !== run.frontierAttemptId;
+    return {
+      baseCommitRef: fallbackAtt.commitRef,
+      baseAttemptId: fallbackAtt.attemptId,
+      source: isEpochBase ? "epoch_base" : "frontier",
+      ...(ideaBaseAtt && ideaBaseAtt.attemptId !== fallbackAtt.attemptId
+        ? { ignoredIdeaBaseAttemptId: ideaBaseAtt.attemptId }
+        : {}),
+    };
+  }
+  return {
+    baseCommitRef: epochBaseCommitRef,
+    source: "epoch_base",
+    ...(ideaBaseAtt ? { ignoredIdeaBaseAttemptId: ideaBaseAtt.attemptId } : {}),
+  };
 }

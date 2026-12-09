@@ -49,6 +49,7 @@ export type GoalIdeaPayload = R<{
   mode: "goal";
   targetGoalIds?: Strs;
   baseAttemptId?: string;
+  forceBase?: boolean;
   filesHint?: Strs;
   strategyTag?: string;
 }>;

@@ -1227,11 +1227,13 @@ function buildIdeaPayloadForMode(mode: M.RunMode, o: Obj): M.IdeaPayload {
     const targetGoalIds = parseIdeaStringArray(o.targetGoalIds ?? o.target_goal_ids, 64);
     const filesHint = parseIdeaStringArray(o.filesHint ?? o.files_hint, 64);
     const baseAttemptId = str(o.baseAttemptId ?? o.base_attempt_id).trim() || undefined;
+    const forceBase = o.forceBase === true || o.force_base === true ? true : undefined;
     const strategyTag = str(o.strategyTag ?? o.strategy_tag).trim() || undefined;
     return {
       mode: "goal",
       ...(targetGoalIds ? { targetGoalIds } : {}),
       ...(baseAttemptId ? { baseAttemptId } : {}),
+      ...(forceBase ? { forceBase } : {}),
       ...(filesHint ? { filesHint } : {}),
       ...(strategyTag ? { strategyTag } : {}),
     };
@@ -1295,7 +1297,16 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
         score: { type: "number", minimum: 0, maximum: 1000 },
         laneId: { type: "string" },
         targetGoalIds: { type: "array", items: { type: "string" } },
-        baseAttemptId: { type: "string" },
+        baseAttemptId: {
+          type: "string",
+          description:
+            "Optional base attempt ID. In Goal mode, omit this to continue the active WIP repair chain (or frontier after rollback); a non-forced baseAttemptId never overrides an active Goal wipHeadAttemptId.",
+        },
+        forceBase: {
+          type: "boolean",
+          description:
+            "Goal mode only: set true with baseAttemptId to intentionally reset/branch from an older attempt even when an active Goal WIP repair head exists.",
+        },
         filesHint: { type: "array", items: { type: "string" } },
         strategyTag: { type: "string" },
         hypothesis: { type: "string" },
@@ -3639,6 +3650,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     payload: {
                       mode: "goal",
                       baseAttemptId: attemptId,
+                      forceBase: true,
                       strategyTag: "clean_room_hidden_failure",
                     },
                     provenance: {
@@ -3664,6 +3676,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       mode: "goal",
                       ...(failedIds.length ? { targetGoalIds: failedIds } : {}),
                       baseAttemptId: attemptId,
+                      forceBase: true,
                       strategyTag: "clean_room_divergence",
                     },
                     provenance: {
