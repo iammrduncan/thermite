@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 // Real headless Playwright Chromium E2E verification for
-// `docs/plan/v1/phases/campaign-runtime-and-device-walls.md`.
+// `docs/plan/v1/phases/_completed/campaign-runtime-and-device-walls.md`.
 // Runs outside `packages/*/tests/**/*.test.ts` so `npm test` stays fast and Node-only.
 import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";

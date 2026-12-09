@@ -1,9 +1,9 @@
 # Machine Learning Models Plugin (`plugins/machinelearning-models`) & Generic Core Artifact Staging System
 
 **Track:** `Phase / Architecture` + `Feature / Plugin`  
-**Status:** `Built (Gate 6 verified — awaiting owner Human Checks)` — *M1–M3 automated checks & Playwright E2E green; Human Checks left unchecked for owner verification before `_completed/` archival*  
-**Intake (Gate 1):** Issue `#TBD` *(link before Gate 6 merge per [`process.md`](../process.md))* · Requirements `REQ-072`–`REQ-075` *(drafted in §3.1 below for [`requirements.md`](../requirements.md), which currently ends at `REQ-071`)* · Wave / Goal `v1.1 / Generic Core Artifact Staging System + Optional ML Models Plugin`  
-**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/machinelearning-models-plugin.html`](../mockups/machinelearning-models-plugin.html) *(interactive offline Magnesium mockup at `1440px` & `390px`, Light & Dark, **8 screens** + live `Plugin: Enabled | Disabled` toggle)* · **LOC bound:** `<= 3,400` prod LOC (`Core generic artifact staging & Machine Detail <= 1,150`, `plugins/machinelearning-models <= 2,250`; est. `~3,100`) + `<= 1,650` test LOC (est. `~1,420`) *(excluding generated `docs/reference/api-mcp-cli.md` and governance docs)*
+**Status:** `Completed & Verified (2026-12-09)` *(M1–M3 automated checks & Playwright E2E green 2026-12-05; deployed & archived 2026-12-09)*  
+**Intake (Gate 1):** Issue `#TBD` *(link before Gate 6 merge per [`process.md`](../../process.md))* · Requirements `REQ-072`–`REQ-075` *(drafted in §3.1 below for [`requirements.md`](../../requirements.md), which currently ends at `REQ-071`)* · Wave / Goal `v1.1 / Generic Core Artifact Staging System + Optional ML Models Plugin`  
+**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/_completed/machinelearning-models-plugin.html`](../../mockups/_completed/machinelearning-models-plugin.html) *(interactive offline Magnesium mockup at `1440px` & `390px`, Light & Dark, **8 screens** + live `Plugin: Enabled | Disabled` toggle)* · **LOC bound:** `<= 3,400` prod LOC (`Core generic artifact staging & Machine Detail <= 1,150`, `plugins/machinelearning-models <= 2,250`; est. `~3,100`) + `<= 1,650` test LOC (est. `~1,420`) *(excluding generated `docs/reference/api-mcp-cli.md` and governance docs)*
 
 - **First-class generic Core Artifact Staging System:** Thermite Core ships a domain-agnostic **Pluggable Artifact Staging System** — provider-keyed `RuntimeArtifactProvider` registry, generic `runtime.mounts[]`, generic runner CAS / named container-volume staging (`container_volume` vs `runner_host`), generic `artifact_op` NATS jobs, generic `prepare_artifacts` (`Stage 1: Stage & verify artifacts`) with automatic Edit Run Config resync before Judge Epoch `E+1` baseline, dedicated Machine Detail page (`#/compute/:machineId`), and 3 generic UI slots (`8 → 11`). Future plugins (`artifact-s3`, `artifact-gcs`, `artifact-oci`, `artifact-wasm`, `bio-datasets`) plug into the exact same Core seams with **`0` Core changes**; `plugins/machinelearning-models` is simply the first consumer.
 - **Zero-SSH pinned ML model provisioning inside `--network=none` walls:** Operators and delegated agents pin Hugging Face repos or direct URLs to immutable `commitSha` + SHA-256 digests (`manifest.json`), stream-verify weights into either isolated container-engine named volumes (`container_volume`, default for `--wall container`) or runner-host CAS storage (`runner_host`, enabling opt-in local `$HF_HOME/hub`, `~/.ollama/models`, and `scanRoots` discovery), and mount self-contained `:ro` snapshots into offline execution containers with zero raw HF tokens ever touching NATS `JOBS`, runner disk, or container environments.
@@ -17,7 +17,7 @@
 
 **Placement:** **Generic Core Artifact Staging System** (`@thermite/core`, `control`, `runner`, `ui`) + **`plugins/machinelearning-models`** as the first optional plugin consuming those seams.
 
-Why this split satisfies [`README.md`](../README.md) §1 and [`decisions.md`](../decisions.md) §1:
+Why this split satisfies [`README.md`](../../README.md) §1 and [`decisions.md`](../../decisions.md) §1:
 1. **Core owns the domain-agnostic Pluggable Artifact Staging System:** Every artifact-backed campaign (ML weights, S3/GCS corpora, OCI/Docker artifact bundles, WASM modules, bioinformatics datasets, compiler test suites) needs the same structural plumbing: declarative `runtime.mounts[]`, a provider-keyed `RuntimeArtifactProvider` registry on runners, runner storage-target policy (`container_volume` vs `runner_host`), generic `artifact_op` NATS job dispatch, generic `prepare_artifacts` (`Stage 1`) + automatic Edit Run Config resync before Judge Epoch `E+1` baseline, read-only bootstrap extensions, audited `auth: "owner"` plugin routes, a clean Machine List + dedicated Machine Detail (`#/compute/:machineId`) page, dynamic nav visibility on `PluginTabSpec`, and 3 generic UI slots (`runtime.artifacts`, `compute.machine.summary`, `compute.machine.detail`).
 2. **Core has zero domain coupling:** Core never imports, names, or branches on `machinelearning-models`, Hugging Face, GGUF, safetensors, Ollama, S3, GCS, or WASM. Existing ML string leaks in Core are neutralized.
 3. **`plugins/machinelearning-models` is simply the first plugin on top of Core:** Hugging Face Hub REST APIs, gated HF tokens, `.safetensors`/`.gguf`/pickle classification, `$HF_HOME/hub` and `~/.ollama/models` discovery, and the `Models` catalog workspace live strictly inside `plugins/machinelearning-models`. Future plugins (`artifact-s3`, `artifact-gcs`, `artifact-oci`, `artifact-wasm`, `bio-datasets`) reuse the exact same Core seams with **`0` Core changes**.
@@ -148,7 +148,7 @@ Inspected directly on branch `v1` (`thermite@1.0.0-alpha.0`, post-`campaign-runt
 
 ### 3.1 Gate 1 Requirements (`REQ-072`–`REQ-075`), Scope & Non-Goals
 
-Ready to append to [`docs/plan/v1/requirements.md`](../requirements.md) (`§5.17`) at Gate 6 close-out (`requirements.md` currently ends at `REQ-071`):
+Ready to append to [`docs/plan/v1/requirements.md`](../../requirements.md) (`§5.17`) at Gate 6 close-out (`requirements.md` currently ends at `REQ-071`):
 
 | ID | Wave · Goal · Status | User Story | Verifiable Acceptance Criteria (Surface Parity) | Provenance |
 | --- | --- | --- | --- | --- |
@@ -426,7 +426,7 @@ Because `autonomous_delegate` holds `"plugin:*"` (`packages/core/src/policy/prof
 
 ### 3.4 UX & IA Check (Gate 4)
 
-**Interactive HTML Mockup:** [`docs/plan/v1/mockups/machinelearning-models-plugin.html`](../mockups/machinelearning-models-plugin.html) (100% offline self-contained HTML; `36px` top preview bar with **8 scenarios**, live **`Plugin: Enabled | Disabled`** toggle, **`Light | Dark`**, **`1440px | 390px`**, and URL query params `?scenario=&machine=&theme=&viewport=&plugin=`).
+**Interactive HTML Mockup:** [`docs/plan/v1/mockups/_completed/machinelearning-models-plugin.html`](../../mockups/_completed/machinelearning-models-plugin.html) (100% offline self-contained HTML; `36px` top preview bar with **8 scenarios**, live **`Plugin: Enabled | Disabled`** toggle, **`Light | Dark`**, **`1440px | 390px`**, and URL query params `?scenario=&machine=&theme=&viewport=&plugin=`).
 
 #### Generic Core UI Extensions (`8 → 11` Slots + Machine Detail Route + Dynamic Nav Visibility + Workbench Layout + Generic Stage 1)
 

@@ -2,7 +2,8 @@
   "id": "v1-mockup-parity",
   "title": "v1 Mockup Parity (Waves A–E)",
   "summary": "Real inline patches for curated templates (Wave A), inline plugin/Control/runner updates (Wave B), optional Skills & MCP (Wave C), Explorer Saved Views & streaming export + bundled default-ON Dashboards plugin in side nav (Wave D), and Magnesium/UI parity fixes (Wave E).",
-  "phaseDoc": "docs/plan/v1/phases/v1-mockup-parity.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/v1-mockup-parity.md",
+  "archivedAt": "2026-12-09",
   "baseCommit": "7002a8d0cfcec163a8aa9ce2d8aaf9501b9260a9",
   "defaultScenario": "active-lab",
   "tabs": [

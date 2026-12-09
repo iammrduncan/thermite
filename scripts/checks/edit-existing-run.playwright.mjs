@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 // Real headless Playwright Chromium verification for Edit Existing Run
-// (`docs/plan/v1/phases/edit-existing-run.md`).
+// (`docs/plan/v1/phases/_completed/edit-existing-run.md`).
 // Runs outside `packages/*/tests/**/*.test.ts` so `npm test` stays fast and Node-only.
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";

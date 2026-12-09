@@ -1,9 +1,9 @@
 # Campaign-Customizable Run Home & `CampaignPlugin` Progress Contract
 
 **Track:** `Phase / Architecture`  
-**Status:** `Built (2026-12-04 — Pending Owner Human Checks)`  
-**Intake (Gate 1):** Owner ask (`2026-12-04`) · GitHub Issue `#TBD` *(link before Gate 6 merge per [`process.md`](../process.md))* · Requirements `REQ-062`–`REQ-064` *(drafted in §3 below for [`requirements.md`](../requirements.md); `requirements.md` ends at `REQ-057` after [`_completed/agent-thread.md`](_completed/agent-thread.md) shipped, and approved [`edit-existing-run.md`](edit-existing-run.md) claims `REQ-058`–`REQ-061`)* · Wave / Goal `v1.0 / Post-MVP Core`  
-**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/campaign-run-home.html`](../mockups/campaign-run-home.html) *(interactive offline Light, Dark, and Dracula mockup at `1440×900` & `390×844` covering Goal, Deep Research, Hill Climb, Custom Plugin + Generic Fallback + ErrorBoundary recovery, Direction A vs. B, and 5 run states)* · **LOC bound:** `<= 1,050` prod LOC (`core <= 150`, `control <= 350`, `cli <= 10`, `design-system = 0`, `ui <= 540`; est. `~810`) + `<= 800` test LOC (est. `~650`) *(excluding regenerated `docs/reference/api-mcp-cli.md` and governance doc updates)*
+**Status:** `Completed & Verified (2026-12-09)` *(Built 2026-12-04; deployed & archived 2026-12-09)*  
+**Intake (Gate 1):** Owner ask (`2026-12-04`) · GitHub Issue `#TBD` *(link before Gate 6 merge per [`process.md`](../../process.md))* · Requirements `REQ-062`–`REQ-064` *(drafted in §3 below for [`requirements.md`](../../requirements.md); `requirements.md` ends at `REQ-057` after [`agent-thread.md`](agent-thread.md) shipped, and approved [`edit-existing-run.md`](edit-existing-run.md) claims `REQ-058`–`REQ-061`)* · Wave / Goal `v1.0 / Post-MVP Core`  
+**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/_completed/campaign-run-home.html`](../../mockups/_completed/campaign-run-home.html) *(interactive offline Light, Dark, and Dracula mockup at `1440×900` & `390×844` covering Goal, Deep Research, Hill Climb, Custom Plugin + Generic Fallback + ErrorBoundary recovery, Direction A vs. B, and 5 run states)* · **LOC bound:** `<= 1,050` prod LOC (`core <= 150`, `control <= 350`, `cli <= 10`, `design-system = 0`, `ui <= 540`; est. `~810`) + `<= 800` test LOC (est. `~650`) *(excluding regenerated `docs/reference/api-mcp-cli.md` and governance doc updates)*
 
 - **API/MCP/CLI-first flat domain progress for every campaign mode:** `runs.get`, `runs.list`, `attempts.list`, and `thermite status` expose flat, typed, bounded domain fields (`goals`, `goalSummary`, `research`, `guards`, `secondaryMetrics`, `objective`, `hasRepository`, `progressSummary`, and flat `campaignProgress` for third-party `CampaignPlugin`s) instead of a server-driven UI widget AST — eliminating fake `time_s (lower is better)` charts, fake sparklines, and bogus `+1.0%` deltas on non-hill-climb runs across Web UI, REST, MCP, and CLI.
 - **One unified `run.summary.main` slot with zero design-system bloat:** Built-in `hill_climb`, `goal`, and `research` views register into `run.summary.main` on `plugin-bridge.ts` at `order: 1000` (`pluginName: "thermite-core"`), while external campaign plugins register at default `order: 100` for their `campaignMode`, automatically overriding built-ins inside the existing `PluginErrorBoundary` and degrading cleanly to the built-in view or a single `~45 LOC` `<GenericRunSummaryFallback>` — with `0 LOC` added to `@iammrduncan/magnesium` (`packages/design-system`).
@@ -19,7 +19,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** `Core Domain Contract + Pure Built-in Projection + Optional Campaign Plugins` — satisfies all three Core rules in [`README.md`](../README.md) §1 and [`decisions.md`](../decisions.md) §1:
+**Placement:** `Core Domain Contract + Pure Built-in Projection + Optional Campaign Plugins` — satisfies all three Core rules in [`README.md`](../../README.md) §1 and [`decisions.md`](../../decisions.md) §1:
 1. **Every run needs it:** Every run (`hill_climb`, `goal`, `research`, or custom) lands on Run Workspace › `Summary`, and every surface (Web UI, REST, MCP, CLI) needs accurate mode-native domain progress rather than hill-climb-only fields.
 2. **Plugins plug into it:** `PluginApi.registerCampaign(c)` (backend domain progress hook) and the mode-scoped 1-of-1 `run.summary.main` slot on `plugin-bridge.ts` (frontend override hook) are the smallest non-speculative hooks needed for external campaign plugins. Built-in UI views dogfood the exact same `run.summary.main` slot at `order: 1000`, while built-in backend projections run directly in Control (`packages/control/src/campaigns/progress.ts`) so `createControlServer`, `dev:portal`, and unit tests always work without requiring `bootControlRuntime` or `PluginHost` boot ordering, and `pluginHost?.campaigns.get(mode)` overrides them cleanly.
 3. **Zero core coupling to optional plugins:** Core never imports or names any external campaign plugin.
@@ -86,7 +86,7 @@ All findings and line numbers below were verified directly against live branch `
 
 ### 1.2 Prior art
 
-- **Already credited in [`CREDITS.md`](../../../../CREDITS.md):**
+- **Already credited in [`CREDITS.md`](../../../../../CREDITS.md):**
   - [`fxbot`](https://github.com/iammrduncan/fxbot) & `@iammrduncan/magnesium` (`CREDITS.md:15,305`, Apache-2.0): plugin manifest (`plugin.json`), `PluginApi`, `plugin-breaks.json`, shared UI runtime bridge.
   - [`Streamdown`](https://github.com/vercel/streamdown) (`CREDITS.md:55,314`, Apache-2.0): already declared in `packages/ui/package.json:29` and used via `@iammrduncan/magnesium/chat` `Markdown`.
   - [MLflow](https://github.com/mlflow/mlflow) / [Optuna](https://github.com/optuna/optuna) / [Ax](https://github.com/facebook/Ax) / [Weights & Biases](https://github.com/wandb/wandb) (`CREDITS.md:199`, Apache-2.0 / MIT): structured trial and objective data models.
@@ -115,7 +115,7 @@ All findings and line numbers below were verified directly against live branch `
 
 ### Provisional `requirements.md` rows (add to `docs/plan/v1/requirements.md` §5.14 on Gate 6 merge)
 
-*(Provisional IDs `REQ-062`–`REQ-064`: `requirements.md` currently ends at `REQ-057` from [`_completed/agent-thread.md`](_completed/agent-thread.md), and approved [`edit-existing-run.md`](edit-existing-run.md) claims `REQ-058`–`REQ-061`.)*
+*(Provisional IDs `REQ-062`–`REQ-064`: `requirements.md` currently ends at `REQ-057` from [`agent-thread.md`](agent-thread.md), and approved [`edit-existing-run.md`](edit-existing-run.md) claims `REQ-058`–`REQ-061`.)*
 
 | ID | Wave · Goal · Status | User Story | Verifiable Acceptance Criteria (Surface Parity) | Provenance |
 | --- | --- | --- | --- | --- |
@@ -253,7 +253,7 @@ Zero new actions, zero changes to `plugins.list`, and zero new non-action routes
 | **Recent Activity / Lineage** | **Core + mode label** | Hill Climb: `Champion lineage & recent attempts` (`Delta`). Goal: `Recent attempts` (`Goals met`, e.g. `3/5`, no `%` delta). Research: omitted (`Archived sources & citations` renders inside the Research summary view). |
 | **Right `BesidePanel` Inspector** | **Core** | Keeps existing 3-tab structure (`Live trace`, `Diff`, `Steer & rules`; `Diff`-only on `tab === "live"` per `REQ-055`). `AttemptDiffPanel` adds a compact per-goal check breakdown (`~15 LOC`) for goal attempts and hides `"Promote champion"` on non-hill-climb modes. |
 
-#### 2. Four Mandatory Gate 4 IA Questions ([`process.md`](../process.md) §3)
+#### 2. Four Mandatory Gate 4 IA Questions ([`process.md`](../../process.md) §3)
 
 1. **Placement (Core Nav + Bounded Plugin UI Slot Sync):**
    - Strictly inside existing **`Campaigns`** › Run Workspace (`Summary`, with compact `progressSummary` on `Home`/`Campaigns` `RunList` and sidebar, `StepChart` guard on `Results`, and `"research"` filter bucket on `Journal`). Zero 6th core nav item.
@@ -278,7 +278,7 @@ Zero new actions, zero changes to `plugins.list`, and zero new non-action routes
    - **Active:** Goal shows `3 / 5 goals met` + inline segmented bar (`<= 12` segments, delegating `> 12` to `M.UtilBar`) + current/target/distance + clickable attempt `#N`; Research shows questions, hypotheses with inline 4-bar certainty meter, verified/rejected quote counts, archived/blocked sources, and `Read report` (`<Markdown>`); Hill Climb shows `StepChart` + inline guard/secondary strip.
    - **Dense (`14+` goals, `15+` sources, long names):** `min-w-0 truncate` + full tooltips; segmented bar delegates to `M.UtilBar` above `12` goals; compact underline filter `All | Remaining | Met` appears only when `goals.length > 6`; `390px` mobile rows fold cleanly into 2 lines with `0px` horizontal overflow.
    - **Error / Paused (screenshot scenario):** `M.Wrong` banner renders inside the main `<M.BesideHost>` pane above Campaign Main Area with inline `Change model` + `Resume` buttons; Operational Rail shows `Breakers: Tripped` (from untouched `run-breakers.ts`); configured goals/questions remain visible directly below.
-   - **Mockup verification:** [`docs/plan/v1/mockups/campaign-run-home.html`](../mockups/campaign-run-home.html) verifies Light, Dark, and Dracula tokens at `1440×900` and `390×844` across Goal, Deep Research, Hill Climb, Custom Plugin (`Custom UI (run.summary.main)` | `Generic Fallback (0 JS)` | `ErrorBoundary → Fallback`), Direction A vs. B, and all 5 states.
+   - **Mockup verification:** [`docs/plan/v1/mockups/_completed/campaign-run-home.html`](../../mockups/_completed/campaign-run-home.html) verifies Light, Dark, and Dracula tokens at `1440×900` and `390×844` across Goal, Deep Research, Hill Climb, Custom Plugin (`Custom UI (run.summary.main)` | `Generic Fallback (0 JS)` | `ErrorBoundary → Fallback`), Direction A vs. B, and all 5 states.
 
 ### Files, schema & cut line
 
@@ -325,7 +325,7 @@ Zero new actions, zero changes to `plugins.list`, and zero new non-action routes
   - Hill Climb keeps full `StepChart` parity + inline guards; `Live trace` preserves `REQ-056` viewport lock (`scrollHeight <= innerHeight`).
   - Custom campaign plugin verifies `run.summary.main` override, `0`-JS `<GenericRunSummaryFallback>`, `PluginErrorBoundary` crash fallback, and `0` DOM / `0 KB` when disabled.
 - [x] All local checks pass: `npm run check -- --all` (`typecheck`, `lint`, `check:public`, `check:design`, `check:boundaries`, `docs:check`, `test`, `build:ui`), `node scripts/checks/public.mjs --untracked` (`0` hits), and `node --experimental-strip-types scripts/generate-api-docs.mjs --check`.
-- [x] Docs & attribution updated in the same commit: regenerate `docs/reference/api-mcp-cli.md` via `npm run docs:generate`, sync bounded plugin UI slot count (`6 → 8`: adding `compute.add_machine` and mode-scoped `run.summary.main`) in [`docs/plan/v1/design-plan.md`](../design-plan.md) §3, [`docs/plan/v1/process.md`](../process.md) §3–§4, and `AGENTS.md`, update `plugins/README.md` (`CampaignPlugin` + `run.summary.main`), update [`CREDITS.md`](../../../../CREDITS.md) (Backstage New Frontend System & VS Code Custom Views [docs only]; `Streamdown` is already credited at `CREDITS.md:55,314`), and add `REQ-062`–`REQ-064` to [`requirements.md`](../requirements.md).
+- [x] Docs & attribution updated in the same commit: regenerate `docs/reference/api-mcp-cli.md` via `npm run docs:generate`, sync bounded plugin UI slot count (`6 → 8`: adding `compute.add_machine` and mode-scoped `run.summary.main`) in [`docs/plan/v1/design-plan.md`](../../design-plan.md) §3, [`docs/plan/v1/process.md`](../../process.md) §3–§4, and `AGENTS.md`, update `plugins/README.md` (`CampaignPlugin` + `run.summary.main`), update [`CREDITS.md`](../../../../../CREDITS.md) (Backstage New Frontend System & VS Code Custom Views [docs only]; `Streamdown` is already credited at `CREDITS.md:55,314`), and add `REQ-062`–`REQ-064` to [`requirements.md`](../../requirements.md).
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Open a real Goal campaign run (at 0 attempts / paused-on-error and mid-run with partial goals met) in Light, Dark, and `theme-dracula` at desktop and mobile (`390px`): confirm goals, current vs. target distances, and recovery actions are immediately clear without hill-climb chrome.

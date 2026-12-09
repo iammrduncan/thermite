@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 // Real headless Playwright Chromium E2E verification for
-// `docs/plan/v1/phases/machinelearning-models-plugin.md` (Gate 6 M3).
+// `docs/plan/v1/phases/_completed/machinelearning-models-plugin.md` (Gate 6 M3).
 // Verifies BOTH Plugin Enabled and Plugin Disabled states across 1440x900 & 390x844
 // in Light and Dark modes against an in-process PGlite + Control + built UI server.
 import { existsSync, readdirSync } from "node:fs";
