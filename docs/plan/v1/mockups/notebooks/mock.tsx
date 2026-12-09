@@ -18,10 +18,12 @@ import {
   NotebookPenIcon,
   PanelLeftIcon,
   PlayIcon,
+  PlugIcon,
   PlusIcon,
   PowerIcon,
   RefreshCwIcon,
   RotateCwIcon,
+  SaveIcon,
   SearchIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
@@ -59,6 +61,7 @@ type NotebookToggleState =
 
 interface TargetOption {
   readonly id: string;
+  readonly kernelspecId: string;
   readonly machineId: string;
   readonly machineName: string;
   readonly deviceId: string;
@@ -155,6 +158,7 @@ interface NotebookRecord {
   readonly networkEgress: boolean;
   readonly idleTimeoutMin: number;
   readonly idleElapsedLabel: string;
+  readonly clientKind?: "Notebook 7" | "VS Code";
   readonly kernelStatus: KernelStatus;
   readonly sessionSubject: string;
   readonly vramUsedGiB: number;
@@ -181,6 +185,7 @@ interface NotebooksStoreState {
 const TARGET_OPTIONS: readonly TargetOption[] = [
   {
     id: "gpu-box-1:cuda:0:1.0",
+    kernelspecId: "thermite-gpu-box-1-cuda0",
     machineId: "gpu-box-1",
     machineName: "gpu-box-1",
     deviceId: "cuda:0",
@@ -202,6 +207,7 @@ const TARGET_OPTIONS: readonly TargetOption[] = [
   },
   {
     id: "gpu-box-1:cuda:0:0.5",
+    kernelspecId: "thermite-gpu-box-1-cuda0-mps",
     machineId: "gpu-box-1",
     machineName: "gpu-box-1",
     deviceId: "cuda:0",
@@ -223,6 +229,7 @@ const TARGET_OPTIONS: readonly TargetOption[] = [
   },
   {
     id: "mac-studio-1:metal:0",
+    kernelspecId: "thermite-mac-studio-1-metal0",
     machineId: "mac-studio-1",
     machineName: "mac-studio-1",
     deviceId: "metal:0",
@@ -240,6 +247,7 @@ const TARGET_OPTIONS: readonly TargetOption[] = [
   },
   {
     id: "cpu-node-1:cpu:0",
+    kernelspecId: "thermite-cpu-node-1-cpu0",
     machineId: "cpu-node-1",
     machineName: "cpu-node-1",
     deviceId: "cpu:0",
@@ -324,6 +332,7 @@ function buildSeedNotebooks(mode: NotebookToggleState): NotebookRecord[] {
       networkEgress: false,
       idleTimeoutMin: 30,
       idleElapsedLabel: mode === "busy" ? "00:00" : mode === "starting" ? "booting" : "04:12",
+      clientKind: "Notebook 7",
       kernelStatus: gpuKernelStatus,
       sessionSubject: "t.machine.gpu-box-1.nb.sess_9f2a.out",
       vramUsedGiB: mode === "busy" ? 14.8 : mode === "starting" ? 0 : isDisconnected ? 0 : 11.4,
@@ -400,14 +409,22 @@ Runtime:     CUDA 12.4 · PyTorch 2.5.1+cu124 · Triton 3.1.0`,
           running: benchRunning,
           elapsedLabel: benchRunning ? "running 8.4 s…" : "1.84 s",
           source: `import json, pandas as pd
+from tqdm.auto import tqdm
 
 # Load paired A/B + B/A measurements from the read-only champion checkout
 with open("/workspace/repo/bench/results.json") as f:
-    df = pd.DataFrame(json.load(f)["fp8_gemm_shapes"])
+    rows = [r for r in tqdm(json.load(f)["fp8_gemm_shapes"], desc="FP8 shapes")]
+df = pd.DataFrame(rows)
 
 display(df[["shape", "baseline_tflops", "champion_tflops", "speedup_pct", "max_rel_err", "vram_gib"]])
 plot_roofline(df, ceiling_tflops=660.0, goal_tflops=420.0)`,
           outputs: [
+            {
+              kind: "stream",
+              text: benchRunning
+                ? "FP8 shapes:  75%|███████▌  | 3/4 [00:08<00:02, 0.36 it/s]  (iopub clear_output coalesced <=200 msg/s)"
+                : "FP8 shapes: 100%|██████████| 4/4 [00:01<00:00, 2.17 it/s]",
+            },
             {
               kind: "html-table",
               title: "FP8 GEMM shape sweep — Champion #14 (3d9a1f2) vs Baseline",
@@ -471,6 +488,7 @@ a = torch.empty((16384, 16384, 96), dtype=torch.float8_e4m3fn, device="cuda:0")`
       networkEgress: false,
       idleTimeoutMin: 30,
       idleElapsedLabel: "11:40",
+      clientKind: "VS Code",
       kernelStatus: "idle",
       sessionSubject: "t.machine.mac-studio-1.nb.sess_4c18.out",
       vramUsedGiB: 18.2,
@@ -1660,10 +1678,11 @@ function NotebooksWorkbench({
   const [selectedCellId, setSelectedCellId] = useState<string>("c_roofline");
   const [editingCellId, setEditingCellId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<"kernel" | "attachments" | "files">("kernel");
+  const [inspectorTab, setInspectorTab] = useState<"kernel" | "attachments" | "files" | "api">("kernel");
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [trustHtmlCells, setTrustHtmlCells] = useState<Record<string, boolean>>({});
+  const [notebookTrusted, setNotebookTrusted] = useState<Record<string, boolean>>({});
+  const [vscodeOpen, setVscodeOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
@@ -2115,7 +2134,7 @@ function NotebooksWorkbench({
           bare
           label="Kernel inspector sections"
           chosen={inspectorTab}
-          onChoose={(id) => setInspectorTab(id as "kernel" | "attachments" | "files")}
+          onChoose={(id) => setInspectorTab(id as "kernel" | "attachments" | "files" | "api")}
           tabs={[
             { id: "kernel", label: "Kernel" },
             {
@@ -2125,6 +2144,7 @@ function NotebooksWorkbench({
                 (activeNotebook.attachedRun ? 1 : 0) + (activeNotebook.attachedModel ? 1 : 0),
             },
             { id: "files", label: "Files", count: activeNotebook.files.length },
+            { id: "api", label: "VS Code" },
           ]}
         />
       </div>
@@ -2201,6 +2221,19 @@ function NotebooksWorkbench({
                     <span className="break-all font-mono text-[11px] text-foreground">
                       {activeNotebook.sessionSubject}
                     </span>
+                  ),
+                },
+                {
+                  label: "Client & WS",
+                  value: (
+                    <div className="flex flex-col gap-0.5 font-mono text-[11px]">
+                      <span className="text-foreground">
+                        {activeNotebook.clientKind ?? "Notebook 7"}
+                      </span>
+                      <span className="break-all text-quiet">
+                        v1.kernel.websocket.jupyter.org
+                      </span>
+                    </div>
                   ),
                 },
                 {
@@ -2403,6 +2436,85 @@ function NotebooksWorkbench({
             )}
           </div>
         )}
+
+        {inspectorTab === "api" && (
+          <div className="flex flex-col gap-4" data-testid="notebook-inspector-api-tab">
+            <p className="text-quiet">
+              Control exposes a standard <strong>Jupyter Server REST &amp; WebSocket API</strong>{" "}
+              authenticated by <M.Mono>PolicyGrant</M.Mono>. Connect VS Code&apos;s Jupyter
+              extension directly to run cells on <M.Mono>{target.machineName}</M.Mono>.
+            </p>
+            <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">Jupyter Server URL</span>
+                <P.Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="Copy Jupyter Server URL"
+                  onClick={() =>
+                    handleCopy(
+                      "jupyter-url",
+                      "https://control.example.test/v1/plugins/notebooks/jupyter-api",
+                    )
+                  }
+                >
+                  {copiedKey === "jupyter-url" ? (
+                    <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                  ) : (
+                    <CopyIcon className="size-3" aria-hidden="true" />
+                  )}
+                </P.Button>
+              </div>
+              <code className="break-all font-mono text-[11px] text-soft">
+                https://control.example.test/v1/plugins/notebooks/jupyter-api
+              </code>
+            </div>
+
+            <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">Synthesized kernelspec</span>
+                <P.Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="Copy kernelspec ID"
+                  onClick={() => handleCopy("kernelspec", target.kernelspecId)}
+                >
+                  {copiedKey === "kernelspec" ? (
+                    <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                  ) : (
+                    <CopyIcon className="size-3" aria-hidden="true" />
+                  )}
+                </P.Button>
+              </div>
+              <code className="break-all font-mono text-[11px] text-foreground">
+                {target.kernelspecId}
+              </code>
+              <span className="text-[11px] text-quiet">
+                Listed automatically under <M.Mono>GET /api/kernelspecs</M.Mono>
+              </span>
+            </div>
+
+            <M.Facts
+              facts={[
+                { label: "Contents", value: <M.Mono>/api/contents/*</M.Mono> },
+                { label: "Kernels", value: <M.Mono>/api/kernels</M.Mono> },
+                { label: "Channels WS", value: <M.Mono>v1.kernel.websocket.jupyter.org</M.Mono> },
+                { label: "Auth", value: <M.Mono>Authorization: token &lt;PolicyGrant&gt;</M.Mono> },
+              ]}
+            />
+
+            <M.Act
+              look="plain"
+              icon={PlugIcon}
+              onClick={() => setVscodeOpen(true)}
+              className="h-7.5 w-fit px-2.5 text-xs"
+            >
+              VS Code connection steps
+            </M.Act>
+          </div>
+        )}
       </div>
     </M.BesidePanel>
   ) : undefined;
@@ -2519,6 +2631,16 @@ function NotebooksWorkbench({
 
                 <M.Act
                   look="plain"
+                  icon={PlugIcon}
+                  data-testid="notebook-vscode-btn"
+                  onClick={() => setVscodeOpen(true)}
+                  className="hidden h-7.5 px-2.5 text-xs md:inline-flex"
+                >
+                  Connect VS Code
+                </M.Act>
+
+                <M.Act
+                  look="plain"
                   icon={SlidersHorizontalIcon}
                   data-testid="notebook-kernel-inspector-btn"
                   onClick={() => setInspectorOpen((o) => !o)}
@@ -2624,34 +2746,6 @@ function NotebooksWorkbench({
               {activeNotebook.idleTimeoutMin > 0 ? `/${activeNotebook.idleTimeoutMin}m` : ""}
             </span>
           </div>
-
-          {!isReadOnly && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <P.Button
-                type="button"
-                size="xs"
-                variant="outline"
-                data-testid="notebook-add-code-btn"
-                onClick={() => handleAddCell("code")}
-                className="h-7 gap-1 px-2 text-xs"
-              >
-                <PlusIcon className="size-3" aria-hidden="true" />
-                Code
-              </P.Button>
-              <P.Button
-                type="button"
-                size="xs"
-                variant="outline"
-                data-testid="notebook-add-md-btn"
-                onClick={() => handleAddCell("markdown")}
-                className="h-7 gap-1 px-2 text-xs"
-              >
-                <PlusIcon className="size-3" aria-hidden="true" />
-                <span className="hidden sm:inline">Markdown</span>
-                <span className="sm:hidden">MD</span>
-              </P.Button>
-            </div>
-          )}
         </div>
       )}
 
@@ -2822,7 +2916,122 @@ function NotebooksWorkbench({
                   </M.Callout>
                 )}
 
-                {/* Notebook Cells */}
+                {/* Embedded Jupyter Notebook 7 Single-Document Surface (Option C) */}
+                <section
+                  aria-label="Embedded Jupyter Notebook 7 canvas"
+                  data-testid="jupyter-nb7-frame"
+                  className="flex flex-col overflow-hidden rounded-md border border-border bg-background"
+                >
+                  {/* Stock Notebook 7 Single-Row Cell Toolbar (synced to Light/Dark theme) */}
+                  <div
+                    data-testid="jupyter-nb7-toolbar"
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header px-3 py-1.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-1">
+                      {!isReadOnly ? (
+                        <>
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            aria-label="Save notebook checkpoint"
+                            onClick={() =>
+                              setStore((prev) => ({
+                                ...prev,
+                                notice: `Saved ${activeNotebook.name} via PUT /jupyter-api/api/contents (rev updated in plugin_notebooks).`,
+                              }))
+                            }
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <SaveIcon className="size-3.5" aria-hidden="true" />
+                            <span className="hidden sm:inline">Save</span>
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            data-testid="notebook-add-code-btn"
+                            onClick={() => handleAddCell("code")}
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <PlusIcon className="size-3.5" aria-hidden="true" />
+                            <span>Code</span>
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            data-testid="notebook-add-md-btn"
+                            onClick={() => handleAddCell("markdown")}
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <PlusIcon className="size-3.5" aria-hidden="true" />
+                            <span className="hidden sm:inline">Markdown</span>
+                            <span className="sm:hidden">MD</span>
+                          </P.Button>
+                          <span className="mx-0.5 h-3.5 w-px bg-border" aria-hidden="true" />
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={!canExecute}
+                            onClick={() => runCellById(selectedCellId)}
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <PlayIcon className="size-3.5" aria-hidden="true" />
+                            <span className="hidden sm:inline">Run</span>
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={activeNotebook.kernelStatus !== "busy"}
+                            onClick={handleInterrupt}
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <SquareIcon className="size-3" aria-hidden="true" />
+                            <span className="hidden md:inline">Stop</span>
+                          </P.Button>
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={handleRestartKernel}
+                            className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                          >
+                            <RotateCwIcon className="size-3" aria-hidden="true" />
+                            <span className="hidden md:inline">Restart</span>
+                          </P.Button>
+                        </>
+                      ) : (
+                        <span className="font-mono text-[11px] text-quiet">
+                          Jupyter Notebook 7 · readOnly=true
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-quiet">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <P.Switch
+                          size="sm"
+                          disabled={isReadOnly}
+                          checked={Boolean(notebookTrusted[activeNotebook.id])}
+                          onCheckedChange={(v) =>
+                            setNotebookTrusted((prev) => ({ ...prev, [activeNotebook.id]: v }))
+                          }
+                          aria-label="Trust HTML outputs in this notebook"
+                        />
+                        <span className={notebookTrusted[activeNotebook.id] ? "text-foreground" : "text-quiet"}>
+                          {notebookTrusted[activeNotebook.id] ? "Trusted" : "Not Trusted"}
+                        </span>
+                      </label>
+                      <span className="hidden sm:inline">·</span>
+                      <span className="hidden sm:inline">Jupyter Notebook 7</span>
+                    </div>
+                  </div>
+
+                  {/* Notebook 7 Cell Stream */}
+                  <div className="flex flex-col gap-3 p-3 md:p-4">
                 {activeNotebook.cells.map((cell, idx) => {
                   const selected = cell.id === selectedCellId;
                   const editing = !isReadOnly && editingCellId === cell.id;
@@ -2830,10 +3039,10 @@ function NotebooksWorkbench({
                     cell.kind === "markdown"
                       ? "MD"
                       : cell.running
-                        ? "[*]"
+                        ? "In [*]:"
                         : cell.executionCount !== null
-                          ? `[${cell.executionCount}]`
-                          : "[ ]";
+                          ? `In [${cell.executionCount}]:`
+                          : "In [ ]:";
 
                   return (
                     <article
@@ -2871,6 +3080,11 @@ function NotebooksWorkbench({
                           {cell.elapsedLabel && (
                             <span className={cell.running ? "text-working" : "text-quiet"}>
                               · {cell.elapsedLabel}
+                            </span>
+                          )}
+                          {selected && cell.kind === "code" && !isReadOnly && (
+                            <span className="hidden text-quiet md:inline">
+                              · CodeMirror 6 · Shift+Enter · Tab complete
                             </span>
                           )}
                         </div>
@@ -3029,27 +3243,16 @@ function NotebooksWorkbench({
                             }
 
                             if (out.kind === "html-table") {
-                              const trusted = Boolean(trustHtmlCells[cell.id]);
+                              const trusted = Boolean(notebookTrusted[activeNotebook.id]);
                               return (
                                 <div key={`out-${oIdx}`} className="flex flex-col">
                                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5 text-[11px]">
                                     <span className="font-medium text-foreground">{out.title}</span>
-                                    <div className="flex items-center gap-2">
-                                      <span className="rounded-sm border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-quiet">
-                                        {trusted ? "Trusted iframe" : "Sandboxed HTML"}
-                                      </span>
-                                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-quiet">
-                                        <P.Switch
-                                          size="sm"
-                                          checked={trusted}
-                                          onCheckedChange={(v) =>
-                                            setTrustHtmlCells((prev) => ({ ...prev, [cell.id]: v }))
-                                          }
-                                          aria-label="Trust HTML output for this cell"
-                                        />
-                                        <span>Trust HTML</span>
-                                      </label>
-                                    </div>
+                                    <span className="rounded-sm border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-quiet">
+                                      {trusted
+                                        ? "Notebook 7 · Trusted"
+                                        : "Notebook 7 · DOMPurify sanitized"}
+                                    </span>
                                   </div>
                                   <div className="w-full overflow-x-auto">
                                     <table className="w-full border-collapse text-left font-mono text-[11.5px] tabular-nums">
@@ -3124,31 +3327,33 @@ function NotebooksWorkbench({
                   );
                 })}
 
-                {/* Bottom Cell Adder Hairline Row */}
-                {!isReadOnly && (
-                  <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border pt-3">
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => handleAddCell("code")}
-                      className="h-7 gap-1 px-2.5 text-xs"
-                    >
-                      <PlusIcon className="size-3" aria-hidden="true" />
-                      Code cell
-                    </P.Button>
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => handleAddCell("markdown")}
-                      className="h-7 gap-1 px-2.5 text-xs"
-                    >
-                      <PlusIcon className="size-3" aria-hidden="true" />
-                      Markdown cell
-                    </P.Button>
+                  {/* Bottom Cell Adder Hairline Row inside Notebook 7 canvas */}
+                  {!isReadOnly && (
+                    <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border pt-3">
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => handleAddCell("code")}
+                        className="h-7 gap-1 px-2.5 text-xs"
+                      >
+                        <PlusIcon className="size-3" aria-hidden="true" />
+                        Code cell
+                      </P.Button>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => handleAddCell("markdown")}
+                        className="h-7 gap-1 px-2.5 text-xs"
+                      >
+                        <PlusIcon className="size-3" aria-hidden="true" />
+                        Markdown cell
+                      </P.Button>
+                    </div>
+                  )}
                   </div>
-                )}
+                </section>
               </div>
             )}
           </main>
@@ -3190,6 +3395,76 @@ function NotebooksWorkbench({
           />
         </P.SheetContent>
       </P.Sheet>
+
+      {/* Connect VS Code ("Existing Jupyter Server") Dialog */}
+      {activeNotebook && (
+        <M.ResponsiveDialog
+          open={vscodeOpen}
+          onOpenChange={setVscodeOpen}
+          title="Connect from VS Code (Existing Jupyter Server)"
+          description="Control exposes the standard Jupyter Server REST + WebSocket API backed by Thermite's PolicyGrant auth and target-machine NATS runners."
+        >
+          <div className="flex flex-col gap-3.5 text-xs" data-testid="notebook-vscode-dialog">
+            <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">1. Jupyter Server URL</span>
+                <M.Act
+                  look="plain"
+                  icon={copiedKey === "vscode-url" ? CheckIcon : CopyIcon}
+                  onClick={() =>
+                    handleCopy(
+                      "vscode-url",
+                      "https://control.example.test/v1/plugins/notebooks/jupyter-api",
+                    )
+                  }
+                  className="h-6.5 px-2 text-[11px]"
+                >
+                  {copiedKey === "vscode-url" ? "Copied" : "Copy URL"}
+                </M.Act>
+              </div>
+              <code className="break-all font-mono text-[11px] text-soft">
+                https://control.example.test/v1/plugins/notebooks/jupyter-api
+              </code>
+            </div>
+
+            <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/50 p-3">
+              <span className="font-semibold text-foreground">2. Authenticate with PolicyGrant token</span>
+              <p className="text-quiet">
+                In VS Code, choose <M.Mono>Select Another Kernel → Existing Jupyter Server</M.Mono>{" "}
+                and paste the URL with an <M.Mono>operator</M.Mono> or{" "}
+                <M.Mono>autonomous_delegate</M.Mono> token holding{" "}
+                <M.Mono>notebooks:execute</M.Mono> (<M.Mono>?token=thm_tok_...</M.Mono> or{" "}
+                <M.Mono>Authorization: token ...</M.Mono>).
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">3. Pick target machine kernel</span>
+                <M.Act
+                  look="plain"
+                  icon={copiedKey === "vscode-ks" ? CheckIcon : CopyIcon}
+                  onClick={() => handleCopy("vscode-ks", target.kernelspecId)}
+                  className="h-6.5 px-2 text-[11px]"
+                >
+                  {copiedKey === "vscode-ks" ? "Copied" : "Copy ID"}
+                </M.Act>
+              </div>
+              <code className="font-mono text-[11px] text-foreground">{target.kernelspecId}</code>
+              <span className="text-[11px] text-quiet">
+                {target.optionLabel} · {target.wallPlugin} (--network=none) ·{" "}
+                <M.Mono>v1.kernel.websocket.jupyter.org</M.Mono>
+              </span>
+            </div>
+
+            <div className="flex justify-end">
+              <M.Act look="plain" onClick={() => setVscodeOpen(false)}>
+                Done
+              </M.Act>
+            </div>
+          </div>
+        </M.ResponsiveDialog>
+      )}
 
       {/* Export .ipynb Dialog */}
       {activeNotebook && (
@@ -3363,14 +3638,19 @@ function MachineDetailNotebookKernels({
                   key={nb.id}
                   className="grid grid-cols-1 items-start gap-2 px-3 py-2.5 text-xs md:grid-cols-[minmax(0,1.6fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto] md:items-center md:gap-3"
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <FileCode2Icon className="size-3.5 shrink-0 text-quiet" aria-hidden="true" />
-                    <span className="min-w-0 truncate font-mono font-medium text-foreground">
-                      {nb.name}
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <FileCode2Icon className="size-3.5 shrink-0 text-quiet" aria-hidden="true" />
+                      <span className="min-w-0 truncate font-mono font-medium text-foreground">
+                        {nb.name}
+                      </span>
+                      <M.Status tone={st.tone} className="text-[11.5px]">
+                        {st.label}
+                      </M.Status>
+                    </div>
+                    <span className="pl-5.5 font-mono text-[10.5px] text-quiet">
+                      Client: {nb.clientKind ?? "Notebook 7"} · {t.kernelspecId}
                     </span>
-                    <M.Status tone={st.tone} className="text-[11.5px]">
-                      {st.label}
-                    </M.Status>
                   </div>
 
                   <div className="font-mono text-[11.5px] text-soft">

@@ -1,7 +1,7 @@
 {
   "id": "notebooks",
-  "title": "Core Notebooks Plugin (Target-Machine Kernels)",
-  "summary": "Bundled core Jupyter Notebooks plugin executing isolated kernels on target Thermite machines over NATS, mounting via nav.item (#/plugins/notebooks) and compute.machine.detail.",
+  "title": "Core Notebooks Plugin — Option C (Notebook 7 + Jupyter Server API)",
+  "summary": "Bundled core plugin (core: true) exposing standard Jupyter Server REST/WS API on Control, embedding single-document Jupyter Notebook 7 inside Thermite's Magnesium workbench chrome, and supporting VS Code remote GPU kernels over NATS.",
   "phaseDoc": "docs/plan/v1/phases/notebooks.md",
   "baseCommit": "3537a4522f6093240099db8c0bcd72a85760f624",
   "defaultScenario": "active-lab",
@@ -41,40 +41,40 @@
     {
       "paths": ["#/plugins/notebooks"],
       "when": { "notebookState": "active-gpu" },
-      "title": "Notebooks Workbench — Active GPU Session (gpu-box-1)",
-      "surface": "packages/control/src/plugins/notebooks/ui/client.mjs · App.tsx · plugin-bridge.ts (inline ui.patch)",
+      "title": "Option C Hybrid Workbench — Magnesium Chrome + Embedded Jupyter Notebook 7",
+      "surface": "packages/control/src/plugins/notebooks/{src/jupyter-api.ts,ui/client.mjs} · App.tsx · plugin-bridge.ts (inline ui.patch)",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Adds Notebooks as a bundled core plugin in the left sidebar via the locked nav.item slot (0 new slots). Renders a 3-zone Magnesium workbench: collapsible left Notebooks rail (Running kernels + All notebooks), centered cell canvas with Python/Markdown cells, stdout streams, sanitized HTML tables with explicit Trust HTML toggle, theme-safe inline SVG roofline charts, and collapsible stderr tracebacks, plus an opt-in right BesidePanel (Kernel, Attachments, Files).",
-      "why": "Keeps interactive debugging, roofline verification, and model probing inside Thermite on the exact same verified hardware walls and read-only run/model mounts used by campaigns—without exposing raw Jupyter ports or breaking the 12-slot plugin contract.",
+      "whatChanges": "Thermite's thin Magnesium outer shell owns the collapsible Notebooks rail, target machine/device/wall/mounts subbar, Connect VS Code modal, and right BesidePanel (Kernel, Attachments, Files, API / IDE). The main canvas embeds stock single-document Jupyter Notebook 7 (BSD-3-Clause static frontend served by Control, synced to Light/Dark themes) talking standard Jupyter Server REST + v1.kernel.websocket.jupyter.org WS API backed by plugin_notebooks PG and Core NATS target-machine ipykernel sessions.",
+      "why": "Avoids reinventing and maintaining a custom notebook IDE while immediately delivering CodeMirror 6, Tab kernel completion, tqdm clear_output progress bars, Plotly/Bokeh/Altair, ipywidgets Comm transport, MathJax, Jupyter shortcuts, and native VS Code 'Existing Jupyter Server' remote GPU kernels — with zero JupyterLab installed on runners.",
       "checks": [
-        "Click Run cell on any code cell and confirm live execution count ([N]) and elapsed timing updates.",
-        "Switch between notebooks in the left rail (fp8-gemm-roofline.ipynb vs mlx-kv-quant-probe.ipynb) and verify left accent border marks only the selected row and focused cell.",
-        "Open Kernel in the top bar to inspect wall proof, --network=none status, VRAM UtilBars, Attachments, and /workspace Files.",
-        "Toggle 1440 / 390 and Light / Dark to verify 0px horizontal overflow, responsive Notebooks drawer, and crisp SVG chart legibility."
+        "Click Connect VS Code in the top bar (or open Kernel -> API / IDE) to inspect the standard /v1/plugins/notebooks/jupyter-api URL and synthesized machine kernelspec ID.",
+        "Use the embedded Jupyter Notebook 7 toolbar (+ Code, + MD, Run, Trusted toggle) and verify left accent border marks only the selected rail row and focused cell.",
+        "Open Kernel in the top bar to inspect wall-container proof (boundary=container), v1.kernel.websocket.jupyter.org, NATS session subject, VRAM UtilBars, Attachments, and /workspace Files.",
+        "Toggle 1440 / 390 and Light / Dark to verify 0px horizontal overflow, responsive Notebooks drawer, and crisp Light/Dark theme parity."
       ],
-      "openQuestion": "Confirm bundled core plugin posture (core: true non-disableable like dashboards vs disableable default-on) and default offline --network=none kernel isolation."
+      "openQuestion": "All 6 Gate 5 decisions locked (core: true, offline --network=none default + opt-in runner SSRF proxy blocked on viaWebPairing, PG plugin_notebooks + .ipynb import/export, 30m idle auto-reap, preset/run-inherited container image, Option C Notebook 7 + Jupyter Server API). Ready for final Gate 5 build sign-off."
     },
     {
       "paths": ["#/plugins/notebooks"],
       "when": { "notebookState": "busy" },
-      "title": "Notebooks Workbench — Cell Executing & Interrupt",
-      "surface": "packages/control/src/plugins/notebooks/ui/client.mjs",
+      "title": "Embedded Notebook 7 — Live tqdm Sweep & Interrupt",
+      "surface": "packages/control/src/plugins/notebooks/{src/jupyter-api.ts,ui/client.mjs}",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Displays active execution marker [*] on cell [2], live GPU compute/VRAM readout in the inline execution strip, and promotes Interrupt so operators can send SIGINT over the NATS control channel without tearing down kernel memory.",
-      "why": "Long GPU benchmarks and profiling sweeps need immediate, honest hardware visibility and single-click interrupt without restarting the container.",
+      "whatChanges": "Shows active execution marker In [*]: with live tqdm progress bar semantics (\\r / clear_output coalescing at <=200 msg/s), live GPU compute/VRAM telemetry, and single-click Interrupt forwarding Jupyter control interrupt_request + SIGINT fallback over NATS.",
+      "why": "Long GPU benchmarks and profiling sweeps need real tqdm progress feedback and immediate interrupt without tearing down container memory.",
       "checks": [
-        "Verify cell [2] shows [*] in working blue and clicking Interrupt cleanly stops execution and restores Idle status.",
+        "Verify cell [2] shows In [*]: with live tqdm sweep progress and clicking Interrupt cleanly stops execution and restores Idle status.",
         "Inspect mobile 390px header to verify Interrupt and Kernel actions wrap cleanly with 0px horizontal overflow."
       ]
     },
     {
       "paths": ["#/plugins/notebooks"],
       "when": { "notebookState": "starting" },
-      "title": "Notebooks Workbench — Kernel Starting & Artifact Staging",
+      "title": "Kernel Starting — Device Lease, Image Pull & Bridge Boot",
       "surface": "packages/control/src/plugins/notebooks/ui/client.mjs",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Shows an honest staged boot callout (device lease, OCI image pull progress, read-only model/repo mount staging) instead of a bare spinner while keeping notebook cells readable.",
-      "why": "Pulling multi-gigabyte CUDA container images or staging model shards takes real time; naming each stage lets operators distinguish image pull latency from wall failures.",
+      "whatChanges": "Shows an honest staged boot callout (device lease via canAdmitJobOnMachine, OCI image pull progress, read-only model/repo mounts & Unix-socket bridge.py startup) while keeping saved notebook cells readable.",
+      "why": "Pulling multi-gigabyte CUDA images or staging model shards takes real time; naming each stage lets operators distinguish pull latency from wall or ipykernel errors.",
       "checks": [
         "Verify the Starting callout uses a uniform 1px working-edge hairline (zero colored left stripe) and offers Cancel start.",
         "Confirm Execute buttons stay safely disabled until the kernel transitions to Idle."
@@ -86,14 +86,13 @@
       "title": "New Notebook Launcher — Target Machine, Device Share & Wall",
       "surface": "packages/control/src/plugins/notebooks/ui/client.mjs",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Provides an inline target-machine launcher choosing starter template, enrolled runner (gpu-box-1, mac-studio-1, cpu-node-1), exclusive vs fractional device share, runtime image, optional read-only Run champion & ML model mounts, offline vs opt-in network egress, and idle auto-shutdown timeout.",
-      "why": "Every notebook must bind explicitly to a target machine and verified wall before executing code; inline creation avoids multi-step modal obstacle courses.",
+      "whatChanges": "Provides an inline target-machine launcher choosing starter template, enrolled runner (gpu-box-1, mac-studio-1, cpu-node-1), exclusive vs fractional device share, runtime image, optional read-only Run champion & ML model mounts, offline vs opt-in egress, and 30m default idle auto-reap.",
+      "why": "Every notebook binds explicitly to a target machine and verified wall before launching ipykernel; inline creation gets operators from zero to a live Notebook 7 GPU cell in 1 click.",
       "checks": [
         "Switch target machine between gpu-box-1 (wall-container) and mac-studio-1 (wall-host / MLX) and verify device share and runtime options adapt honestly.",
-        "Toggle Allow outbound network egress ON and verify the amber audit notice appears.",
-        "Click Launch notebook to materialize a live notebook directly into the workbench."
-      ],
-      "openQuestion": "Confirm default idle auto-shutdown timeout (recommended: 30m) and fractional GPU slice defaults."
+        "Toggle Allow outbound network egress ON and verify the amber SSRF-proxy audit notice appears.",
+        "Click Launch notebook to materialize a live Notebook 7 session directly into the workbench."
+      ]
     },
     {
       "paths": ["#/plugins/notebooks"],
@@ -101,8 +100,8 @@
       "title": "Kernel Disconnected / Runner Offline Recovery State",
       "surface": "packages/control/src/plugins/notebooks/ui/client.mjs",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Shows a calm uniform-hairline wrong callout (M.Callout tone='wrong', zero colored left stripe) explaining exact failure cause (ERR_RUNNER_OFFLINE or missing ipykernel on wall-host), confirming cell source and prior outputs remain durably saved in Control PostgreSQL, and offering Switch machine and Retry connection.",
-      "why": "Runner disconnects and missing host Python packages are expected lab realities; preserving notebook state and giving direct recovery actions prevents lost analysis work.",
+      "whatChanges": "Shows a calm uniform-hairline wrong callout (M.Callout tone='wrong', zero colored left stripe) explaining exact failure cause (ERR_RUNNER_OFFLINE or KERNEL_SPEC_MISSING), confirming cell source and outputs remain saved in Control PostgreSQL, and offering Switch machine and Retry connection.",
+      "why": "Runner disconnects and missing ipykernel packages are expected lab realities; preserving .ipynb state and giving direct recovery actions prevents lost work.",
       "checks": [
         "Confirm prior cell outputs remain visible and Export .ipynb still works while disconnected.",
         "Click Retry connection or Switch machine to verify recovery flows."
@@ -114,10 +113,10 @@
       "title": "Read-Only Viewer Session (PolicyGrant: notebooks:read)",
       "surface": "packages/ui/src/App.tsx · packages/ui/src/app/plugin-bridge.ts · notebooks/ui/client.mjs",
       "slots": ["nav.item (#/plugins/notebooks)"],
-      "whatChanges": "Passes authMe.grant through PluginTabContext so viewer grants holding only notebooks:read render a calm read-only banner and disable cell execution, editing, adding cells, and kernel restarts while preserving full inspection, beside panel facts, and .ipynb export.",
-      "why": "Enforces composable PolicyGrant boundaries transparently in UI alongside server-side enforcement (and structural 403 for internal run_worker/run_advisor principals).",
+      "whatChanges": "Passes authMe.grant through PluginTabContext so viewer grants holding only notebooks:read boot embedded Notebook 7 in readOnly mode, disable cell execution/editing/kernel mutations, and keep full inspection, API/IDE facts, and .ipynb export available.",
+      "why": "Enforces composable PolicyGrant boundaries identically across Thermite UI, /jupyter-api/*, VS Code tokens, and WS /api/kernels/:id/channels (with structural 403 for run_worker/run_advisor).",
       "checks": [
-        "Confirm Run cell, + Code, + Markdown, and destructive kernel actions are absent or disabled while Export .ipynb and Kernel inspection stay available.",
+        "Confirm Run, + Code, + MD, and destructive kernel actions are hidden or disabled while Export .ipynb and Kernel inspection stay available.",
         "Verify zero orange primary execute CTA appears in read-only mode."
       ]
     },
@@ -126,10 +125,10 @@
       "title": "Active Notebook Kernels on Machine Detail (compute.machine.detail)",
       "surface": "packages/ui/src/app/MachineDetailView.tsx · notebooks (compute.machine.detail slot)",
       "slots": ["compute.machine.detail"],
-      "whatChanges": "Mounts a compact Active notebook kernels hairline ledger inside MachineDetailView's existing compute.machine.detail slot so operators inspecting gpu-box-1 can see notebook GPU leases alongside campaign allocations, jump directly to a notebook, or shut down an idle kernel to reclaim VRAM. Zero clutter added to the #/compute machine list cards.",
-      "why": "Reuses the locked compute.machine.detail slot so every GPU consumer on a machine—campaign jobs and interactive notebooks—is visible in one place.",
+      "whatChanges": "Mounts a compact Active notebook kernels hairline ledger inside MachineDetailView's existing compute.machine.detail slot showing active kernels from both Thermite Web (Notebook 7) and remote VS Code clients alongside campaign allocations, with Open and Shutdown controls.",
+      "why": "Reuses the locked compute.machine.detail slot so every GPU consumer on a machine—campaign jobs, web notebooks, and VS Code remote kernels—is visible in one place.",
       "checks": [
-        "Scroll to Active notebook kernels on #/compute/gpu-box-1 and confirm lease, runtime, VRAM, idle timer, Open, and Shutdown controls render cleanly at 1440px and 390px.",
+        "Scroll to Active notebook kernels on #/compute/gpu-box-1 and confirm client source (Notebook 7 / VS Code), device lease, runtime, VRAM, idle timer, Open, and Shutdown render cleanly at 1440px and 390px.",
         "Click Open to jump straight into #/plugins/notebooks, or Shutdown to release the lease."
       ]
     },
@@ -138,7 +137,7 @@
       "title": "Core Notebooks Plugin Entry in Setup › Plugins",
       "surface": "packages/ui/src/app/SetupView.tsx (existing Core badge support)",
       "slots": ["Core IA: Setup › Plugins"],
-      "whatChanges": "Lists notebooks alongside dashboards with a Core badge and no Disable/Uninstall buttons, while rejecting PATCH/DELETE /v1/plugins/notebooks with 403 FORBIDDEN.",
+      "whatChanges": "Lists notebooks alongside dashboards with a Core badge (core: true locked) and no Disable/Uninstall buttons, while rejecting PATCH/DELETE /v1/plugins/notebooks with 403 FORBIDDEN.",
       "why": "Matches the established bundled Core plugin contract shipped in Wave D for dashboards.",
       "checks": [
         "Verify notebooks appears with a Core badge and zero Disable or Uninstall controls."
