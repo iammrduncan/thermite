@@ -73,6 +73,118 @@ index 34735c0..8687118 100644
          />
        )}
      </M.Frame>
+diff --git a/packages/ui/src/app/RunView.tsx b/packages/ui/src/app/RunView.tsx
+index 12e044b..b573c11 100644
+--- a/packages/ui/src/app/RunView.tsx
++++ b/packages/ui/src/app/RunView.tsx
+@@ -3827,6 +3827,7 @@ export function RunView({
+ }) {
+   const isMobile = useIsMobile();
+   const summarySlots = usePluginSlots("run.summary.main");
++  const headerActionSlots = usePluginSlots("run.header.action");
+   const [tab, setTab] = useState<RunTab>("summary");
+   const [modelOpen, setModelOpen] = useState(false);
+   const [gitDialogOpen, setGitDialogOpen] = useState(false);
+@@ -5140,6 +5141,50 @@ export function RunView({
+     </span>
+   ) : null;
+ 
++  const runSlotCtx = useMemo<PluginRunSlotContext | undefined>(
++    () =>
++      run
++        ? {
++            run,
++            attempts: chronologicalAttempts,
++            openNeeds,
++            ...(selectedAttempt ? { selectedAttemptId: selectedAttempt.attemptId } : {}),
++            onSelectAttempt: selectAttemptForDiff,
++            onRefresh: () => {
++              notifyRunsChanged();
++              onRunsChanged?.();
++              void view.refresh();
++            },
++          }
++        : undefined,
++    [
++      run,
++      chronologicalAttempts,
++      openNeeds,
++      selectedAttempt,
++      selectAttemptForDiff,
++      onRunsChanged,
++      view,
++    ],
++  );
++  const headerActionMenuItems =
++    run && runSlotCtx && headerActionSlots.length > 0
++      ? headerActionSlots.map((slot) => (
++          <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
++            {slot.render({
++              client,
++              pluginId: slot.pluginName,
++              runId,
++              runContext: runSlotCtx,
++              navigate: (hash) => {
++                if (onNavigate) onNavigate(hash);
++                else window.location.hash = hash;
++              },
++            })}
++          </PluginErrorBoundary>
++        ))
++      : null;
++
+   const runOverflowMenu = run ? (
+     <P.DropdownMenu>
+       <P.DropdownMenuTrigger asChild>
+@@ -5186,6 +5231,7 @@ export function RunView({
+             <span>Clone as new run</span>
+           </P.DropdownMenuItem>
+         )}
++        {headerActionMenuItems}
+         {isMobile && (
+           <>
+             <P.DropdownMenuSeparator />
+@@ -5336,6 +5382,7 @@ export function RunView({
+         >
+           Open in Explorer
+         </P.DropdownMenuItem>
++        {headerActionMenuItems}
+         {canWriteRun && (
+           <>
+             <P.DropdownMenuSeparator />
+@@ -5372,32 +5419,6 @@ export function RunView({
+   );
+   const winningSummarySlot = matchingSummarySlots[0];
+   const builtinSummarySlot = matchingSummarySlots.find((s) => s.pluginName === "thermite-core");
+-  const runSlotCtx = useMemo<PluginRunSlotContext | undefined>(
+-    () =>
+-      run
+-        ? {
+-            run,
+-            attempts: chronologicalAttempts,
+-            openNeeds,
+-            ...(selectedAttempt ? { selectedAttemptId: selectedAttempt.attemptId } : {}),
+-            onSelectAttempt: selectAttemptForDiff,
+-            onRefresh: () => {
+-              notifyRunsChanged();
+-              onRunsChanged?.();
+-              void view.refresh();
+-            },
+-          }
+-        : undefined,
+-    [
+-      run,
+-      chronologicalAttempts,
+-      openNeeds,
+-      selectedAttempt,
+-      selectAttemptForDiff,
+-      onRunsChanged,
+-      view,
+-    ],
+-  );
+   const summaryFallbackNode = useMemo(() => {
+     if (!runSlotCtx) return null;
+     if (
 diff --git a/packages/ui/src/app/plugin-bridge.ts b/packages/ui/src/app/plugin-bridge.ts
 index facc768..a7d8326 100644
 --- a/packages/ui/src/app/plugin-bridge.ts

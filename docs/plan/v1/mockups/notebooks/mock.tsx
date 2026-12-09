@@ -179,6 +179,7 @@ interface NotebooksStoreState {
   readonly mode: NotebookToggleState;
   readonly readOnly: boolean;
   readonly prefillMachineId?: string;
+  readonly prefillRunId?: string;
   readonly notice: string;
 }
 
@@ -1294,32 +1295,55 @@ type StarterTemplateId = "blank" | "champion" | "mlx";
 
 function NewNotebookLauncher({
   initialMachineId,
+  initialRunId,
   hasExisting,
   onCancel,
   onLaunch,
 }: {
   initialMachineId?: string;
+  initialRunId?: string;
   hasExisting: boolean;
   onCancel: () => void;
   onLaunch: (nb: NotebookRecord) => void;
 }) {
   const initialTarget =
     TARGET_OPTIONS.find((t) => t.machineId === initialMachineId) ?? TARGET_OPTIONS[0]!;
-  const [name, setName] = useState("");
+  const resolvedInitialRun = initialRunId ?? "run_goal_cuda";
+  const [name, setName] = useState(
+    initialRunId === "run_hc_matmul"
+      ? "matmul-cpu-inspect.ipynb"
+      : initialRunId === "run_goal_cuda"
+        ? "cuda-fp8-gemm-inspect.ipynb"
+        : "",
+  );
   const [template, setTemplate] = useState<StarterTemplateId>("champion");
   const [targetId, setTargetId] = useState(initialTarget.id);
-  const [runtimeImage, setRuntimeImage] = useState(initialTarget.defaultImage);
-  const [attachedRunId, setAttachedRunId] = useState<string>("run_goal_cuda");
-  const [attachedModelId, setAttachedModelId] = useState<string>("qwen2.5-7b");
+  const [attachedRunId, setAttachedRunId] = useState<string>(resolvedInitialRun);
+  const [runtimeImage, setRuntimeImage] = useState(
+    resolvedInitialRun ? `inherit:${resolvedInitialRun}` : initialTarget.defaultImage,
+  );
+  const [attachedModelId, setAttachedModelId] = useState<string>(
+    resolvedInitialRun === "run_hc_matmul" ? "" : "qwen2.5-7b",
+  );
   const [allowEgress, setAllowEgress] = useState(false);
   const [idleTimeout, setIdleTimeout] = useState<"15" | "30" | "60" | "0">("30");
 
   const target = getTarget(targetId);
+  const inheritedRunImage =
+    attachedRunId === "run_goal_cuda"
+      ? "ghcr.io/thermite/pytorch:2.5-cuda12.4"
+      : attachedRunId === "run_hc_matmul"
+        ? "ghcr.io/thermite/scipy:1.14-cpu"
+        : null;
+  const resolvedImageName =
+    runtimeImage.startsWith("inherit:") && inheritedRunImage ? inheritedRunImage : runtimeImage;
 
   const handleSelectTarget = (nextId: string) => {
     setTargetId(nextId);
     const next = getTarget(nextId);
-    setRuntimeImage(next.defaultImage);
+    if (!runtimeImage.startsWith("inherit:")) {
+      setRuntimeImage(next.defaultImage);
+    }
     if (!next.supportsOffline) {
       setAllowEgress(false);
     }
@@ -1379,7 +1403,7 @@ function NewNotebookLauncher({
       name: cleanName,
       updatedLabel: "just now",
       targetId: target.id,
-      runtimeImage: runtimeImage.replace(/^ghcr\.io\/thermite\//, ""),
+      runtimeImage: resolvedImageName.replace(/^ghcr\.io\/thermite\//, ""),
       imageDigest:
         target.wallPlugin === "wall-host" ? "host-venv · verified" : "sha256:4b8e91d0…21c9",
       networkEgress: allowEgress,
@@ -1536,6 +1560,11 @@ function NewNotebookLauncher({
             onChange={(e) => setRuntimeImage(e.target.value)}
             className="max-w-none [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
           >
+            {inheritedRunImage && (
+              <P.NativeSelectOption value={`inherit:${attachedRunId}`}>
+                Inherit from run ({inheritedRunImage.replace(/^ghcr\.io\/thermite\//, "")})
+              </P.NativeSelectOption>
+            )}
             {target.images.map((img) => (
               <P.NativeSelectOption key={img} value={img}>
                 {img}
@@ -1572,7 +1601,12 @@ function NewNotebookLauncher({
           <M.Select
             id="nb-new-run"
             value={attachedRunId}
-            onChange={(e) => setAttachedRunId(e.target.value)}
+            onChange={(e) => {
+              const nextRun = e.target.value;
+              setAttachedRunId(nextRun);
+              if (nextRun) setRuntimeImage(`inherit:${nextRun}`);
+              else if (runtimeImage.startsWith("inherit:")) setRuntimeImage(target.defaultImage);
+            }}
             className="max-w-none [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
           >
             <P.NativeSelectOption value="">None</P.NativeSelectOption>
@@ -1706,17 +1740,19 @@ function NotebooksWorkbench({
 
   const isReadOnly = store.readOnly || grantReadOnly;
 
-  // Deep-link query handling (`#/plugins/notebooks?machine=gpu-box-1&new=1`)
+  // Deep-link query handling (`#/plugins/notebooks?run=run_goal_cuda&machine=gpu-box-1&new=1`)
   useEffect(() => {
     if (!query) return;
     const sp = new URLSearchParams(query);
     const machineParam = sp.get("machine")?.trim();
+    const runParam = sp.get("run")?.trim();
     const isNewParam = sp.get("new") === "1";
-    if (isNewParam && !isReadOnly) {
+    if ((isNewParam || runParam) && !isReadOnly) {
       setStore((prev) => ({
         ...prev,
         launcherOpen: true,
         ...(machineParam ? { prefillMachineId: machineParam } : {}),
+        ...(runParam ? { prefillRunId: runParam } : {}),
       }));
     }
   }, [query, isReadOnly]);
@@ -2780,7 +2816,9 @@ function NotebooksWorkbench({
           <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-background">
             {store.launcherOpen || !activeNotebook ? (
               <NewNotebookLauncher
+                key={`${store.prefillMachineId ?? ""}:${store.prefillRunId ?? ""}`}
                 initialMachineId={store.prefillMachineId}
+                initialRunId={store.prefillRunId}
                 hasExisting={store.notebooks.length > 0}
                 onCancel={() => setStore((prev) => ({ ...prev, launcherOpen: false }))}
                 onLaunch={(created) =>
@@ -4087,6 +4125,35 @@ const phaseMock: MockupPhaseMockModule = {
               navigate={slotCtx.navigate}
             />
           ) : null,
+      }),
+    );
+
+    disposers.push(
+      registerSlot({
+        id: "notebooks-open-run",
+        pluginName: "notebooks",
+        slot: "run.header.action",
+        order: 30,
+        render: (slotCtx) => {
+          const runObj = slotCtx.runContext?.run;
+          const rId = slotCtx.runId ?? runObj?.runId;
+          if (!rId) return null;
+          const targetMachine = runObj?.mode === "hill_climb" ? "cpu-node-1" : "gpu-box-1";
+          return (
+            <P.DropdownMenuItem
+              data-testid="menu-item-open-in-notebooks"
+              onSelect={() => {
+                const hash = `#/plugins/notebooks?run=${encodeURIComponent(rId)}&machine=${encodeURIComponent(targetMachine)}&new=1`;
+                if (slotCtx.navigate) slotCtx.navigate(hash);
+                else window.location.hash = hash;
+              }}
+              className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+            >
+              <NotebookPenIcon aria-hidden="true" />
+              <span>Open in Notebooks</span>
+            </P.DropdownMenuItem>
+          );
+        },
       }),
     );
 
