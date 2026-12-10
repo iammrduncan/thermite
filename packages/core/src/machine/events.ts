@@ -18,6 +18,10 @@ export const DOMAIN_EVENT_TYPES = [
   "run.bootstrap_confirmed",
   "run.bootstrap_retry",
   "run.runtime_prepare_updated",
+  "run.worker_baseline_recorded",
+  "lane.goal_assigned",
+  "lane.wip_updated",
+  "lane.wip_shelved",
   "machine.enrolled",
   "machine.heartbeat",
   "machine.wall_checked",
@@ -79,7 +83,12 @@ type JF2 = {
 };
 type NeedOp = { needId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type NeedRes = { type: "need.resolved"; needId: string; runId?: string };
-type NeedRes2 = { resolution: T.NeedResolution; note?: string; actor: ActorRef };
+type NeedRes2 = {
+  resolution: T.NeedResolution;
+  note?: string;
+  action?: "redirect";
+  actor: ActorRef;
+};
 type Adv = { role: T.LegacyAdvisorRole; targetId?: string; finding?: T.AuditFinding };
 type Plan = { epoch: number; valid: boolean; assignments?: readonly T.LaneTask[]; error?: string };
 type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string } & {
@@ -244,6 +253,57 @@ export type DomainEvent =
         clearPendingArtifactSync?: boolean;
       }
     >
+  | REv<
+      "run.worker_baseline_recorded",
+      {
+        judgeEpoch: number;
+        championCommitRef: string;
+        machineId: string;
+        deviceIds: readonly string[];
+        caseName?: string;
+        primary: number;
+        metrics?: Readonly<Record<string, number>>;
+      }
+    >
+  | REv<
+      "lane.goal_assigned",
+      {
+        laneId: string;
+        goalId: string | null;
+        competing?: boolean;
+      }
+    >
+  | REv<
+      "lane.wip_updated",
+      {
+        laneId: string;
+        workingPhase?: T.LaneWorkingPhase;
+        workerDeviceLabel?: string;
+        judgeDeviceLabel?: string;
+        wipRef?: string | null;
+        wipCommitRef?: string | null;
+        wipTreeHash?: string | null;
+        wipBaseCommitRef?: string | null;
+        wipBaseAttemptId?: string | null;
+        wipSummary?: string | null;
+        wipTurns?: number;
+        incrementWipTurns?: boolean;
+        incrementNoSubmitTurns?: boolean;
+        resetNoSubmitTurns?: boolean;
+        noSubmitTurns?: number;
+        lastPreview?: T.LaneLastPreview | null;
+        previewErrorHash?: string | null;
+      }
+    >
+  | REv<
+      "lane.wip_shelved",
+      {
+        laneId: string;
+        shelved: T.LaneShelvedWip;
+        clearActiveGoal?: boolean;
+        clearActiveIdea?: boolean;
+      }
+    >
   | MEv<
       "machine.enrolled",
       {
@@ -315,6 +375,9 @@ export type DomainEvent =
         priority: I.IdeaPriority;
         score?: number;
         laneId?: string;
+        claimForLaneId?: string;
+        claimToken?: number;
+        leaseMs?: number;
         payload: I.IdeaPayload;
         provenance: I.IdeaProvenance;
         dedupeKey?: string;
@@ -430,7 +493,14 @@ export type DomainEvent =
       }
     >
   | AEv<"audit.timed_out", { role: T.AdvisorRole; action: T.AuditTimeoutAction }>
-  | REv<"need.opened", NeedOp & { deadlineAt?: number; questionProposal?: T.ResearchQuestionSpec }>
+  | REv<
+      "need.opened",
+      NeedOp & {
+        deadlineAt?: number;
+        questionProposal?: T.ResearchQuestionSpec;
+        blocker?: T.NeedBlockerDetail;
+      }
+    >
   | R<NeedRes & NeedRes2>
   | REv<"git.sync_finished", Omit<T.GitSyncStatus, "syncedAt">>
   | REv<"usage.recorded", UsageRec>

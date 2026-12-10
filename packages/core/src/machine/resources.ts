@@ -4,7 +4,7 @@ import {
   deviceMatchesPool,
   type MachineState,
 } from "./state.ts";
-import type { DeviceInfo, RunMode } from "./types.ts";
+import type { DeviceInfo, RunMode, SubmissionGateMode } from "./types.ts";
 
 type R<X> = Readonly<X>;
 type Strs = readonly string[];
@@ -72,6 +72,9 @@ export type RunParallelismConfig = R<{
   judgeDemand?: ExperimentDemand;
   laneSubmitPolicy?: LaneSubmitPolicy;
   allowSharedJudgeTiming?: boolean;
+  submissionGate?: SubmissionGateMode;
+  workerMaxRegressionPct?: number;
+  workerProbe?: boolean;
 }>;
 
 export type ResourceLease = R<{

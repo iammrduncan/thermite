@@ -601,6 +601,7 @@ const GoalS = o({
   value: n.finite().optional(),
   review: b.optional(),
   watchPaths: arr(ne).max(64).optional(),
+  dependsOn: arr(ne).max(64).optional(),
   kind: en(["deterministic", "llm", "hybrid"]).optional(),
   rubric: z.string().max(8_000).optional(),
   judgeId: opt,
@@ -633,7 +634,13 @@ const M3 = {
   parallelism: RunParallelismConfigSchema.optional(),
   build: opt,
 };
-const M4 = { run: opt, check: opt, cases: z.record(ne, CaseS).optional() };
+const M4 = {
+  run: opt,
+  check: opt,
+  buildWatchPaths: arr(ne).max(64).optional(),
+  checkWatchPaths: arr(ne).max(64).optional(),
+  cases: z.record(ne, CaseS).optional(),
+};
 const M5 = {
   score: ScoreS.default(DEF_SC),
   scoreExplicit: b.optional(),
@@ -754,11 +761,13 @@ const normGoal = (v: unknown): unknown => {
   const g = al(
     v,
     "watchPaths:watch_paths",
+    "dependsOn:depends_on",
     "judgeId:judge_id",
     "timeoutMs:timeout_ms",
     "continueOnFail:continue_on_fail",
   );
   delete g.watch_paths;
+  delete g.depends_on;
   delete g.judge_id;
   delete g.timeout_ms;
   delete g.continue_on_fail;
@@ -875,6 +884,9 @@ const normParallelism = (v: unknown): unknown => {
     "judgeDemand:judge_demand",
     "laneSubmitPolicy:lane_submit_policy",
     "allowSharedJudgeTiming:allow_shared_judge_timing",
+    "submissionGate:submission_gate",
+    "workerMaxRegressionPct:worker_max_regression_pct",
+    "workerProbe:worker_probe",
   );
   delete p.worker_lanes;
   delete p.judge_concurrency;
@@ -883,6 +895,9 @@ const normParallelism = (v: unknown): unknown => {
   delete p.judge_demand;
   delete p.lane_submit_policy;
   delete p.allow_shared_judge_timing;
+  delete p.submission_gate;
+  delete p.worker_max_regression_pct;
+  delete p.worker_probe;
   if (p.experimentDemand !== undefined) p.experimentDemand = normDemand(p.experimentDemand);
   if (p.workerDemand !== undefined) p.workerDemand = normDemand(p.workerDemand);
   if (p.judgeDemand !== undefined) p.judgeDemand = normDemand(p.judgeDemand);
@@ -1010,11 +1025,15 @@ const normManifest = (i: unknown) => {
     "knowledge:kb",
     "goalValidation:goal_validation",
     "globalTriggerPaths:global_trigger_paths",
+    "buildWatchPaths:build_watch_paths",
+    "checkWatchPaths:check_watch_paths",
     "teacherIntervalMs:teacher_interval_ms",
     "requireRemotePush:require_remote_push",
   );
   delete o1.goal_validation;
   delete o1.global_trigger_paths;
+  delete o1.build_watch_paths;
+  delete o1.check_watch_paths;
   delete o1.teacher_interval_ms;
   delete o1.require_remote_push;
   delete o1.informational_metrics;
@@ -1113,7 +1132,73 @@ export const CampaignManifestSchema = z.preprocess(normManifest, M_ALL).transfor
     R<{ modelWarnings?: readonly S[] }>;
 });
 export type CampaignCase = z.output<typeof CaseS>;
+export type CampaignGoal = z.output<typeof GoalS>;
 export type CampaignManifest = z.output<typeof CampaignManifestSchema>;
+
+/**
+ * Pure Sans-I/O Goal dependency DAG validator (REQ-113):
+ * rejects self-dependencies, unknown goal IDs, public goals depending on `hidden: true` goals,
+ * and cycles (reporting the exact cycle path via 3-color DFS).
+ */
+export function validateGoalDependencies(
+  goals?: readonly Pick<CampaignGoal, "id" | "dependsOn" | "hidden">[],
+): S[] {
+  if (!goals?.length) return [];
+  const errors: S[] = [];
+  const byId = new Map<string, Pick<CampaignGoal, "id" | "dependsOn" | "hidden">>();
+  for (const g of goals) {
+    byId.set(g.id, g);
+  }
+  for (const g of goals) {
+    if (!g.dependsOn?.length) continue;
+    for (const depId of g.dependsOn) {
+      if (depId === g.id) {
+        errors.push(`Goal "${g.id}" cannot depend on itself.`);
+        continue;
+      }
+      const dep = byId.get(depId);
+      if (!dep) {
+        errors.push(`Goal "${g.id}" depends on unknown goal "${depId}".`);
+        continue;
+      }
+      if (g.hidden !== true && dep.hidden === true) {
+        errors.push(`Public goal "${g.id}" cannot depend on hidden goal "${depId}".`);
+      }
+    }
+  }
+  // 3-color DFS cycle detection (0 = unvisited, 1 = visiting, 2 = done)
+  const color = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+  const stackIdx = new Map<string, number>();
+  const reportedCycles = new Set<string>();
+  const visit = (id: string): void => {
+    color.set(id, 1);
+    stackIdx.set(id, stack.length);
+    stack.push(id);
+    const goal = byId.get(id);
+    for (const depId of goal?.dependsOn ?? []) {
+      if (depId === id || !byId.has(depId)) continue;
+      const c = color.get(depId) ?? 0;
+      if (c === 1) {
+        const start = stackIdx.get(depId) ?? 0;
+        const cyclePath = [...stack.slice(start), depId].join(" -> ");
+        if (!reportedCycles.has(cyclePath)) {
+          reportedCycles.add(cyclePath);
+          errors.push(`Cyclic goal dependency detected: ${cyclePath}.`);
+        }
+      } else if (c === 0) {
+        visit(depId);
+      }
+    }
+    stack.pop();
+    stackIdx.delete(id);
+    color.set(id, 2);
+  };
+  for (const g of goals) {
+    if ((color.get(g.id) ?? 0) === 0) visit(g.id);
+  }
+  return errors;
+}
 export type ParsedCampaignResult = R<{
   valid: boolean;
   mode: RunMode;
@@ -1265,6 +1350,25 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     hardErrors.push(
       `editable_paths cannot include runtime.dockerfile ("${m.runtime.dockerfile}"); Dockerfile is Judge-snapshotted and read-only to workers.`,
     );
+  }
+  if (m.buildWatchPaths !== undefined) {
+    const chk = validateEditablePaths(m.buildWatchPaths);
+    if (!chk.valid) {
+      hardErrors.push(
+        `Invalid buildWatchPaths entry: ${chk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
+      );
+    }
+  }
+  if (m.checkWatchPaths !== undefined) {
+    const chk = validateEditablePaths(m.checkWatchPaths);
+    if (!chk.valid) {
+      hardErrors.push(
+        `Invalid checkWatchPaths entry: ${chk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
+      );
+    }
+  }
+  if (m.goals?.length) {
+    hardErrors.push(...validateGoalDependencies(m.goals));
   }
   if (m.mode === "goal") {
     if (m.cases && Object.keys(m.cases).length > 0) {

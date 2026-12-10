@@ -337,6 +337,7 @@ export const ExperimentDemandSchema = o({
   }
 });
 export const LaneSubmitPolicySchema = e(["await_verdict", "async_continue"]);
+export const SubmissionGateModeSchema = e(["verified_preview", "explicit_only"]);
 export const RunParallelismConfigSchema = o({
   workerLanes: z.number().int().min(1).max(64).optional(),
   judgeConcurrency: z.number().int().min(1).max(32).optional(),
@@ -345,6 +346,9 @@ export const RunParallelismConfigSchema = o({
   judgeDemand: ExperimentDemandSchema.optional(),
   laneSubmitPolicy: LaneSubmitPolicySchema.optional(),
   allowSharedJudgeTiming: ob,
+  submissionGate: SubmissionGateModeSchema.optional(),
+  workerMaxRegressionPct: z.number().min(0).max(1).optional(),
+  workerProbe: ob,
 });
 export const ResourceLeaseSchema = o({
   gpuMilliShare: nnInt,
@@ -1118,6 +1122,7 @@ const BootstrapGoalSpecS = o({
   value: z.number().finite().optional(),
   review: ob,
   watchPaths: arr(id).max(64).readonly().optional(),
+  dependsOn: arr(id).max(64).readonly().optional(),
   kind: GoalKindSchema.optional(),
   rubric: s.max(8_000).optional(),
   judgeId: opt,
@@ -1280,6 +1285,10 @@ export const GoalProgressSchema = o({
   hidden: ob,
   ...gShared,
   ...gRev,
+  dependsOn: arr(s).max(64).readonly().optional(),
+  activeLaneId: opt,
+  waitingOnGoalIds: arr(s).max(64).readonly().optional(),
+  blockedByNeedId: opt,
 });
 export const GoalCheckSummarySchema = o({ goalId: s, passed: b, ...gShared });
 const rh1 = { hypothesisId: s, status: e(["active", "stalled", "settled"]), roundsCount: nnInt };
@@ -1366,10 +1375,96 @@ const Run = o({
   runtimePrepare: RunRuntimePrepareStateSchema.optional(),
   runtimeImageDigest: opt,
 });
+export const LaneWorkingPhaseSchema = e([
+  "idle",
+  "working",
+  "previewing",
+  "ready",
+  "blocked",
+  "awaiting_verdict",
+]);
+export const BlockerCategorySchema = e([
+  "missing_asset",
+  "env_broken",
+  "impossible_spec",
+  "toolchain_error",
+  "external_dependency",
+  "other",
+]);
+export const LaneLastPreviewSchema = o({
+  treeHash: s,
+  commitRef: s,
+  outcome: JobOutcomeSchema,
+  matchesWorktree: ob,
+  buildPassed: ob,
+  checkPassed: ob,
+  passedGoalIds: arr(s).max(64).readonly().optional(),
+  failedGoalIds: arr(s).max(64).readonly().optional(),
+  targetGoalId: opt,
+  targetIdeaId: opt,
+  checksPassed: uInt,
+  checksTotal: uInt,
+  primary: fin,
+  baselinePrimary: fin,
+  relativeDeltaPct: fin,
+  guardsOk: ob,
+  metricUnit: opt,
+  metricDirection: MetricDir.optional(),
+  caseName: opt,
+  machineId: opt,
+  deviceLabel: opt,
+  judgeLabel: opt,
+  judgeUntouched: ob,
+  errorHash: opt,
+  at: nnInt,
+});
+export const LaneShelvedWipSchema = o({
+  seq: nnInt,
+  ref: s,
+  reason: s,
+  primary: fin,
+  baselinePrimary: fin,
+  relativeDeltaPct: fin,
+  metricSummary: opt,
+  deviceLabel: opt,
+  at: nnInt,
+});
+export const NeedScopeSchema = o({
+  attemptId: opt,
+  laneId: opt,
+  hypothesisId: opt,
+  questionId: opt,
+  goalId: opt,
+});
+export const NeedBlockerDetailSchema = o({
+  category: BlockerCategorySchema,
+  laneId: opt,
+  goalId: opt,
+  deviceLabel: opt,
+  evidence: s,
+  judgeJobsWasted: nnInt,
+  alternateGoalIds: arr(s).max(64).readonly().optional(),
+});
 const RunLane = o({
   laneId: s,
   status: s,
   activeJobId: opt,
+  workingPhase: LaneWorkingPhaseSchema.optional(),
+  activeGoalId: opt,
+  activeGoalCompeting: ob,
+  activeIdeaId: opt,
+  workerDeviceLabel: opt,
+  judgeDeviceLabel: opt,
+  wipCommitRef: opt,
+  wipTreeHash: opt,
+  wipTurns: uInt,
+  lastPreview: LaneLastPreviewSchema.optional(),
+  noSubmitTurns: uInt,
+  shelvedCount: uInt,
+  recentShelved: arr(LaneShelvedWipSchema).max(3).readonly().optional(),
+  blockedNeedId: opt,
+  blockedGoalId: opt,
+  blockedReason: opt,
 });
 const RunDirective = o({
   id: s,
@@ -1421,7 +1516,9 @@ const Need = o({
   kind: s,
   summary: s,
   status: NeedSt,
+  scope: NeedScopeSchema.optional(),
   questionProposal: ResearchQuestionSpecSchema.optional(),
+  blocker: NeedBlockerDetailSchema.optional(),
 });
 const Dev = o({
   id,
@@ -1771,6 +1868,8 @@ export const CampaignManifestPatchSchema = o({
   build: s.max(8_000).nullable().optional(),
   run: s.max(8_000).nullable().optional(),
   check: s.max(8_000).nullable().optional(),
+  buildWatchPaths: arr(id).max(64).nullable().optional(),
+  checkWatchPaths: arr(id).max(64).nullable().optional(),
   score: o({
     metric: s.trim().min(1).max(128).optional(),
     direction: MetricDir.optional(),

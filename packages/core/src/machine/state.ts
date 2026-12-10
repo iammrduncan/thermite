@@ -32,8 +32,29 @@ type LaneGoal = {
   wipStreak?: number;
   noProgressStreak?: number;
 };
+type LaneWork = {
+  workingPhase?: T.LaneWorkingPhase;
+  activeGoalId?: string;
+  activeGoalCompeting?: boolean;
+  activeIdeaId?: string;
+  workerDeviceLabel?: string;
+  judgeDeviceLabel?: string;
+  wipRef?: string;
+  wipCommitRef?: string;
+  wipTreeHash?: string;
+  wipBaseCommitRef?: string;
+  wipBaseAttemptId?: string;
+  wipSummary?: string;
+  wipTurns?: number;
+  lastPreview?: T.LaneLastPreview;
+  noSubmitTurns?: number;
+  identicalPreviewErrorHash?: string;
+  identicalPreviewErrorStreak?: number;
+  shelvedCount?: number;
+  recentShelved?: readonly T.LaneShelvedWip[];
+};
 export type LaneState = R<
-  Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string } & LaneGoal
+  Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string } & LaneGoal & LaneWork
 >;
 type Hyp1 = { hypothesisId: string; status: HypothesisStatus; resumedAtRound?: number };
 export type HypothesisState = R<Hyp1 & { history: readonly T.ResearchRoundEntry[] }>;
@@ -98,6 +119,8 @@ export type RunState = R<
       researchQuestions?: readonly T.ResearchQuestionSpec[];
       researchTargetGrade?: T.AnswerGrade;
       consecutiveFailedAttempts?: number;
+      workerBaselines?: MapOf<T.WorkerBaselineEntry>;
+      blockedGoalIds?: Strs;
     }
 >;
 type M1 = {
@@ -177,6 +200,7 @@ export type NeedState = R<
       resolution?: T.NeedResolution;
       resolvedBy?: ActorRef;
       questionProposal?: T.ResearchQuestionSpec;
+      blocker?: T.NeedBlockerDetail;
     }
 >;
 type C1 = { seq: number; lastNow: number; runs: MapOf<RunState>; machines: MapOf<MachineState> };
@@ -360,11 +384,110 @@ const sameScope = (a: T.NeedScope, b: T.NeedScope) =>
   a.attemptId === b.attemptId &&
   a.laneId === b.laneId &&
   a.hypothesisId === b.hypothesisId &&
-  a.questionId === b.questionId;
+  a.questionId === b.questionId &&
+  a.goalId === b.goalId;
 export const hasOpenNeed = (s: ControlState, rid: string, k: T.NeedKind, sc: T.NeedScope) =>
   Object.values(s.needs).some(
     (n) => n.status === "open" && n.runId === rid && n.kind === k && sameScope(n.scope, sc),
   );
+
+export type AttemptIdLookupResult =
+  | R<{ kind: "found"; attempt: AttemptState }>
+  | R<{ kind: "ambiguous"; matches: Strs }>
+  | R<{ kind: "not_found"; reason?: "prefix_too_short" | "not_found" }>;
+
+/**
+ * Pure Sans-I/O attempt ID resolver scoped to `runId`:
+ * - Exact match wins at any length.
+ * - Otherwise requires `>= 6` characters for unique prefix match, returning `ambiguous` with
+ *   sorted matching IDs when multiple attempts share the prefix or `not_found` otherwise.
+ */
+export function resolveAttemptIdPrefix(
+  state: Pick<ControlState, "attempts">,
+  runId: string,
+  rawId: string,
+): AttemptIdLookupResult {
+  const trimmed = rawId.trim();
+  if (!trimmed) return { kind: "not_found", reason: "not_found" };
+  const exact = state.attempts[trimmed];
+  if (exact && exact.runId === runId) return { kind: "found", attempt: exact };
+  if (trimmed.length < 6) return { kind: "not_found", reason: "prefix_too_short" };
+  const matches: AttemptState[] = [];
+  for (const att of Object.values(state.attempts)) {
+    if (att.runId === runId && att.attemptId.startsWith(trimmed)) {
+      matches.push(att);
+    }
+  }
+  if (matches.length === 0) return { kind: "not_found", reason: "not_found" };
+  if (matches.length === 1 && matches[0]) return { kind: "found", attempt: matches[0] };
+  const ids = matches.map((a) => a.attemptId).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { kind: "ambiguous", matches: ids };
+}
+
+export type WorkerBaselineKeyInput = R<{
+  judgeEpoch: number;
+  championCommitRef: string;
+  machineId: string;
+  deviceIds: Strs;
+  caseName?: string;
+}>;
+
+/**
+ * Deterministic cache key for lazy Hill-Climb worker-device baselines:
+ * `${judgeEpoch}:${championCommitRef}:${machineId}:${sortedDeviceIds}:${caseName ?? "default"}`.
+ */
+export function workerBaselineCacheKey(input: WorkerBaselineKeyInput): string {
+  const sortedDevices = [...input.deviceIds]
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const casePart = input.caseName?.trim() || "default";
+  return `${input.judgeEpoch}:${input.championCommitRef.trim()}:${input.machineId.trim()}:${sortedDevices.join(",")}:${casePart}`;
+}
+
+/**
+ * Direction-signed percent change relative to baseline:
+ * - `> 0` always means improvement in `direction`, `< 0` means regression.
+ * - Returned in percentage points (e.g. `8.2524` for `+8.25%` improvement, `-9.0` for `-9.0%` regression).
+ * - Safely falls back to signed raw delta × 100 when `baselinePrimary === 0` (`0` when equal),
+ *   and returns `undefined` for non-finite inputs.
+ */
+export function computeRelativeDeltaPct(
+  baselinePrimary: number,
+  candidatePrimary: number,
+  direction: T.MetricDirection,
+): number | undefined {
+  if (!Number.isFinite(baselinePrimary) || !Number.isFinite(candidatePrimary)) return undefined;
+  const rawSigned =
+    direction === "min" ? baselinePrimary - candidatePrimary : candidatePrimary - baselinePrimary;
+  if (rawSigned === 0) return 0;
+  const denom = Math.abs(baselinePrimary);
+  const pct = denom > 0 ? (rawSigned / denom) * 100 : rawSigned * 100;
+  return Math.round(pct * 10_000) / 10_000;
+}
+
+export type ResolveSubmissionGateOptions = R<{
+  hasWorkerPreviewDevice: boolean;
+  enableWorkerPreview: boolean;
+}>;
+
+/**
+ * Resolves the effective worker submission gate mode:
+ * - Returns `"verified_preview"` by default whenever worker preview is enabled and a worker/shared
+ *   device is available, unless explicitly configured as `"explicit_only"`.
+ * - Auto-degrades cleanly to `"explicit_only"` when preview is disabled or no worker device exists.
+ */
+export function resolveSubmissionGate(
+  run: Pick<RunState, "config"> | undefined,
+  opts: ResolveSubmissionGateOptions,
+): T.SubmissionGateMode {
+  if (!opts.enableWorkerPreview || !opts.hasWorkerPreviewDevice) {
+    return "explicit_only";
+  }
+  return run?.config.parallelism?.submissionGate === "explicit_only"
+    ? "explicit_only"
+    : "verified_preview";
+}
 
 const MKEYS = ["providerId", "providerKind", "modelId", "effort"] as const;
 type MSpecVal = T.ModelSpec | T.ModelSpecPatch | null;

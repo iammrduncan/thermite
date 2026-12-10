@@ -10,6 +10,7 @@ import {
   DEFAULT_RUNTIME_TMPFS_MB,
   normalizeCampaignRuntime,
   validateEditablePaths,
+  validateGoalDependencies,
   yamlFlowObj,
   yamlScalar,
 } from "./yaml.ts";
@@ -27,6 +28,8 @@ const ALIAS_GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["maxRounds", ["maxRounds", "max_rounds"]],
   ["goalValidation", ["goalValidation", "goal_validation"]],
   ["globalTriggerPaths", ["globalTriggerPaths", "global_trigger_paths"]],
+  ["buildWatchPaths", ["buildWatchPaths", "build_watch_paths"]],
+  ["checkWatchPaths", ["checkWatchPaths", "check_watch_paths"]],
   ["teacherIntervalMs", ["teacherIntervalMs", "teacher_interval_ms"]],
   ["requireRemotePush", ["requireRemotePush", "require_remote_push"]],
   ["models", ["models", "model"]],
@@ -47,6 +50,8 @@ const RENDER_ORDER = [
   "build",
   "run",
   "check",
+  "buildWatchPaths",
+  "checkWatchPaths",
   "editable_paths",
   "score",
   "goals",
@@ -156,6 +161,10 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
       return optScalar("goal_validation", m.goalValidation);
     case "globalTriggerPaths":
       return strList("global_trigger_paths", m.globalTriggerPaths);
+    case "buildWatchPaths":
+      return strList("build_watch_paths", m.buildWatchPaths);
+    case "checkWatchPaths":
+      return strList("check_watch_paths", m.checkWatchPaths);
     case "judge":
       return m.judge ? [`judge: ${yamlFlowObj(m.judge)}`] : [];
     case "teacherIntervalMs":
@@ -303,6 +312,7 @@ export function applyCampaignManifestPatch(
 ): CampaignManifest {
   const next: Record<string, unknown> = { ...current };
   delete next.modelWarnings;
+  if (current.scoreExplicit !== true) delete next.score;
 
   const setStr = (k: string, v: string | null | undefined) => {
     if (v === undefined) return;
@@ -336,6 +346,22 @@ export function applyCampaignManifestPatch(
   setArr("goals", patch.goals);
   setOpt("goalValidation", patch.goalValidation);
   setArr("globalTriggerPaths", patch.globalTriggerPaths);
+  for (const key of ["buildWatchPaths", "checkWatchPaths"] as const) {
+    const rawWatch = patch[key];
+    if (rawWatch === undefined) continue;
+    if (rawWatch === null || rawWatch.length === 0) {
+      delete next[key];
+    } else {
+      const chk = validateEditablePaths(rawWatch);
+      if (!chk.valid) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Invalid ${key} entry: ${chk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
+        );
+      }
+      next[key] = chk.normalized;
+    }
+  }
   setOpt("judge", patch.judge);
   setOpt("teacherIntervalMs", patch.teacherIntervalMs);
   setArr("guards", patch.guards);
@@ -435,6 +461,10 @@ export function applyCampaignManifestPatch(
       .map((i) => `${i.path.join(".")}${i.path.length ? ": " : ""}${i.message}`)
       .join("; ");
     throw new ThermiteError("VALIDATION_ERROR", `Invalid campaign patch: ${msg}`);
+  }
+  const depErrors = validateGoalDependencies(parsed.data.goals);
+  if (depErrors.length > 0) {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid campaign patch: ${depErrors.join("; ")}`);
   }
   return parsed.data;
 }

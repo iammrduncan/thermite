@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 50 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 50);
+test("all 54 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 54);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -756,6 +756,55 @@ test("all 50 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
   );
   applyOne(
     {
+      type: "run.worker_baseline_recorded",
+      runId: "r-priv",
+      judgeEpoch: 1,
+      championCommitRef: "sha-0",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      primary: 42.0,
+    },
+    2008.2,
+  );
+  applyOne(
+    {
+      type: "lane.goal_assigned",
+      runId: "r-priv",
+      laneId: "lane-1",
+      goalId: "goal-1",
+      competing: false,
+    },
+    2008.4,
+  );
+  applyOne(
+    {
+      type: "lane.wip_updated",
+      runId: "r-priv",
+      laneId: "lane-1",
+      workingPhase: "working",
+      wipRef: "refs/thermite/runs/r-priv/draft/lane-1",
+      wipCommitRef: "sha-wip-1",
+      wipTreeHash: "tree-wip-1",
+      incrementWipTurns: true,
+    },
+    2008.6,
+  );
+  applyOne(
+    {
+      type: "lane.wip_shelved",
+      runId: "r-priv",
+      laneId: "lane-1",
+      shelved: {
+        seq: 1,
+        ref: "refs/thermite/runs/r-priv/shelved/lane-1/1",
+        reason: "shelved in test",
+        at: 2008.8,
+      },
+    },
+    2008.8,
+  );
+  applyOne(
+    {
       type: "run.status_changed",
       runId: "r-priv",
       status: "completed",
@@ -765,7 +814,7 @@ test("all 50 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
     2010,
   );
 
-  // Every single one of the 44 DomainEvents and 7 Effects was exercised!
+  // Every single one of the 54 DomainEvents and 7 Effects was exercised!
   assert.equal(seenEvents.size, DOMAIN_EVENT_TYPES.length);
   assert.equal(seenEffects.size, 7);
   assert.equal(state.runs["r-priv"]?.config.caps, undefined, "no default research caps");

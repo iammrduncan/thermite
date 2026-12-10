@@ -128,6 +128,8 @@ export function canonicalizeJudgeContract(
     build: manifest.build ?? null,
     run: manifest.run ?? null,
     check: manifest.check ?? null,
+    ...(manifest.buildWatchPaths?.length ? { buildWatchPaths: manifest.buildWatchPaths } : {}),
+    ...(manifest.checkWatchPaths?.length ? { checkWatchPaths: manifest.checkWatchPaths } : {}),
     score: scoreContract,
     ...(manifest.mode === "hill_climb" && manifest.secondaryMetrics?.length
       ? { secondaryMetrics: manifest.secondaryMetrics }
@@ -200,6 +202,18 @@ const RULES: readonly FieldRule[] = [
   ["build", "judge", (m) => m.build ?? null, "Changes build command."],
   ["run", "judge", (m) => m.run ?? null, "Changes evaluation command."],
   ["check", "judge", (m) => m.check ?? null, "Changes correctness check command."],
+  [
+    "buildWatchPaths",
+    "judge",
+    (m) => optList(m.buildWatchPaths),
+    "Changes build watch paths for conditional build skipping.",
+  ],
+  [
+    "checkWatchPaths",
+    "judge",
+    (m) => optList(m.checkWatchPaths),
+    "Changes check watch paths for conditional check skipping.",
+  ],
   ["score.metric", "judge", (m) => m.score.metric, "Changes primary scored metric."],
   ["score.direction", "judge", (m) => m.score.direction, "Changes optimization direction."],
   ["score.target", "judge", (m) => m.score.target ?? null, "Changes metric completion target."],

@@ -10,7 +10,10 @@ import {
   ANSWER_GRADE_RANK,
   DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  isGoalScopedBlockerCategory,
   MAX_CAMPAIGN_REVISIONS,
+  MAX_LANE_RECENT_SHELVED,
+  MAX_RUN_WORKER_BASELINES,
 } from "./types.ts";
 
 const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
@@ -96,6 +99,114 @@ function applyIdeaCompletedMap(
     updatedAt: now,
   };
   return I.pruneTerminalIdeas(S.put(ideas, prev.ideaId, nextIdea), prev.runId);
+}
+
+function setLaneActiveIdea(run: S.RunState, laneId: string, ideaId: string): S.RunState {
+  const prevLane = S.ensureLane(run, laneId);
+  if (prevLane.activeIdeaId === ideaId && run.lanes[laneId] !== undefined) return run;
+  return { ...run, lanes: S.put(run.lanes, laneId, { ...prevLane, activeIdeaId: ideaId }) };
+}
+
+function clearLaneActiveIdea(run: S.RunState, idea: I.IdeaState): S.RunState {
+  const lid = idea.claimedByLaneId;
+  if (!lid) return run;
+  const lane = run.lanes[lid];
+  if (!lane || lane.activeIdeaId !== idea.ideaId) return run;
+  const { activeIdeaId: _drop, ...rest } = lane;
+  return { ...run, lanes: S.put(run.lanes, lid, rest) };
+}
+
+function clearLaneActiveIdeaOnRuns(
+  runs: Readonly<Record<string, S.RunState>>,
+  runId: string,
+  idea: I.IdeaState,
+): Readonly<Record<string, S.RunState>> {
+  const cur = runs[runId];
+  if (!cur) return runs;
+  const next = clearLaneActiveIdea(cur, idea);
+  return next === cur ? runs : S.put(runs, runId, next);
+}
+
+function stripLaneWipFields(lane: S.LaneState): S.LaneState {
+  const {
+    wipRef: _wr,
+    wipCommitRef: _wc,
+    wipTreeHash: _wt,
+    wipBaseCommitRef: _wbc,
+    wipBaseAttemptId: _wba,
+    wipSummary: _ws,
+    wipTurns: _wtu,
+    lastPreview: _lp,
+    identicalPreviewErrorHash: _ieh,
+    ...rest
+  } = lane;
+  return rest;
+}
+
+function isPassingPreview(preview: T.LaneLastPreview): boolean {
+  if (preview.outcome !== "ok") return false;
+  if (
+    preview.buildPassed === false ||
+    preview.checkPassed === false ||
+    preview.guardsOk === false
+  ) {
+    return false;
+  }
+  if (preview.failedGoalIds !== undefined && preview.failedGoalIds.length > 0) return false;
+  if (preview.errorHash?.trim()) return false;
+  return true;
+}
+
+function upsertWorkerBaselineLru(
+  prev: Readonly<Record<string, T.WorkerBaselineEntry>> | undefined,
+  key: string,
+  entry: T.WorkerBaselineEntry,
+): Readonly<Record<string, T.WorkerBaselineEntry>> {
+  const entries = Object.entries(prev ?? {}).filter(([k]) => k !== key);
+  entries.push([key, entry]);
+  if (entries.length <= MAX_RUN_WORKER_BASELINES) {
+    return Object.fromEntries(entries);
+  }
+  const ranked = entries
+    .map((pair, idx) => ({ pair, idx }))
+    .sort((a, b) => a.pair[1].measuredAt - b.pair[1].measuredAt || a.idx - b.idx);
+  const dropCount = entries.length - MAX_RUN_WORKER_BASELINES;
+  const dropKeys = new Set(ranked.slice(0, dropCount).map((r) => r.pair[0]));
+  return Object.fromEntries(entries.filter(([k]) => !dropKeys.has(k)));
+}
+
+function hasOpenWorkerBlockedOnLane(
+  s: S.ControlState,
+  runId: string,
+  laneId: string,
+  excludeNeedId?: string,
+): boolean {
+  return Object.values(s.needs).some(
+    (n) =>
+      n.needId !== excludeNeedId &&
+      n.runId === runId &&
+      n.status === "open" &&
+      n.kind === "worker_blocked" &&
+      (n.scope.laneId ?? n.blocker?.laneId) === laneId,
+  );
+}
+
+function hasOpenGoalBlockerNeed(
+  s: S.ControlState,
+  runId: string,
+  goalId: string,
+  excludeNeedId?: string,
+): boolean {
+  return Object.values(s.needs).some(
+    (n) =>
+      n.needId !== excludeNeedId &&
+      n.runId === runId &&
+      n.status === "open" &&
+      n.kind === "worker_blocked" &&
+      (n.scope.goalId ?? n.blocker?.goalId) === goalId &&
+      n.blocker !== undefined &&
+      isGoalScopedBlockerCategory(n.blocker.category),
+  );
 }
 
 export type ReplayEntry = Readonly<{ seq?: number; event: DomainEvent; now: number }>;
@@ -218,6 +329,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
               stored.push(relSt);
               pubs.push(buildEventPublishEffect(relSt, j.runId));
               ideas = applyIdeaReleasedMap(ideas, linked, now, "runner_restarted", true);
+              runs = clearLaneActiveIdeaOnRuns(runs, j.runId, linked);
             }
           }
         }
@@ -328,6 +440,7 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
             tickStored.push(relSt);
             tickPubs.push(buildEventPublishEffect(relSt, j.runId));
             ideas = applyIdeaReleasedMap(ideas, linked, t, "attempt_aborted", true);
+            runs = clearLaneActiveIdeaOnRuns(runs, j.runId, linked);
           }
         }
       }
@@ -470,6 +583,7 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
     tickStored.push(stEv);
     tickPubs.push(buildEventPublishEffect(stEv, idea.runId));
     ideas = applyIdeaReleasedMap(ideas, idea, t, "lease_expired", false);
+    runs = clearLaneActiveIdeaOnRuns(runs, idea.runId, idea);
     effects.push(
       liveEffect(`run.${idea.runId}.idea`, relEv, idea.runId, S.isPublicLiveRun(runs[idea.runId])),
     );
@@ -575,6 +689,7 @@ function resolveNeedRun(
   prev: S.NeedState,
   resolution: T.NeedResolution,
   now: number,
+  action?: "redirect",
 ): S.RunState | undefined {
   if (S.isTerminalRun(run)) return undefined;
   const { kind, scope } = prev;
@@ -646,6 +761,53 @@ function resolveNeedRun(
       return { ...run, noProgressStreak: 0, wipStreak: 0, lanes: S.put(run.lanes, l.laneId, res) };
     }
     return { ...run, noProgressStreak: 0, wipStreak: 0 };
+  }
+  if (kind === "worker_blocked") {
+    const lid = scope.laneId ?? prev.blocker?.laneId;
+    const gid = scope.goalId ?? prev.blocker?.goalId;
+    const isRedirect = resolution === "override" || action === "redirect";
+    let nextLanes = run.lanes;
+    if (lid) {
+      const l = run.lanes[lid];
+      if (l) {
+        const {
+          identicalPreviewErrorHash: _dropErrHash,
+          pauseReason: prevPauseReason,
+          activeGoalId: prevGoalId,
+          activeGoalCompeting: prevCompeting,
+          ...lRest
+        } = l;
+        const unpause =
+          l.status === "paused" &&
+          (prevPauseReason === "worker_blocked" || prevPauseReason === "goal_stalled");
+        const nextLane: S.LaneState = {
+          ...lRest,
+          status: unpause ? "active" : l.status,
+          ...(!unpause && prevPauseReason !== undefined ? { pauseReason: prevPauseReason } : {}),
+          workingPhase: "idle",
+          noSubmitTurns: 0,
+          identicalPreviewErrorStreak: 0,
+          ...(!isRedirect && prevGoalId !== undefined ? { activeGoalId: prevGoalId } : {}),
+          ...(!isRedirect && prevCompeting !== undefined
+            ? { activeGoalCompeting: prevCompeting }
+            : {}),
+        };
+        nextLanes = S.put(run.lanes, lid, nextLane);
+      }
+    }
+    let nextBlocked = run.blockedGoalIds;
+    if (gid && !isRedirect && run.blockedGoalIds?.includes(gid)) {
+      if (!hasOpenGoalBlockerNeed(s, run.runId, gid, prev.needId)) {
+        const filtered = run.blockedGoalIds.filter((x) => x !== gid);
+        nextBlocked = filtered.length > 0 ? filtered : undefined;
+      }
+    }
+    const { blockedGoalIds: _dropBg, ...runRest } = run;
+    return {
+      ...runRest,
+      lanes: nextLanes,
+      ...(nextBlocked !== undefined ? { blockedGoalIds: nextBlocked } : {}),
+    };
   }
   if (kind === "planner_failed") {
     const hasOtherBlockingNeed = Object.values(s.needs).some(
@@ -890,7 +1052,11 @@ function reducePersisted(
             l.status === "paused" &&
             (l.pauseReason === "audit_hold" || l.pauseReason === "audit_timeout") &&
             hasOpenAuditHoldOnLane(s, e.runId, l.laneId);
-          if (isAuditHeld) {
+          const isWorkerBlocked =
+            l.status === "paused" &&
+            l.pauseReason === "worker_blocked" &&
+            hasOpenWorkerBlockedOnLane(s, e.runId, l.laneId);
+          if (isAuditHeld || isWorkerBlocked) {
             if (l.noProgressStreak || l.wipStreak) {
               lanes = S.put(lanes, l.laneId, {
                 ...l,
@@ -901,12 +1067,16 @@ function reducePersisted(
             continue;
           }
           if (l.status === "paused") {
+            const { identicalPreviewErrorHash: _dropIpeh, ...lRest } = l;
             lanes = S.put(lanes, l.laneId, {
-              ...l,
+              ...lRest,
               status: "active",
               pauseReason: undefined,
               identicalInvalidStreak: 0,
               lastInvalidHash: undefined,
+              ...(l.workingPhase === "blocked" ? { workingPhase: "idle" as const } : {}),
+              ...(l.noSubmitTurns ? { noSubmitTurns: 0 } : {}),
+              ...(l.identicalPreviewErrorStreak ? { identicalPreviewErrorStreak: 0 } : {}),
               ...(l.noProgressStreak ? { noProgressStreak: 0 } : {}),
               ...(l.wipStreak ? { wipStreak: 0 } : {}),
             });
@@ -929,13 +1099,20 @@ function reducePersisted(
           run.mode === "research" && run.status !== "running" && run.researchProgressClock
             ? B.resumeResearchClock(run.researchProgressClock, now)
             : run.researchProgressClock;
+        const remainingBlockedGoals = run.blockedGoalIds?.filter((gid) =>
+          hasOpenGoalBlockerNeed(s, e.runId, gid),
+        );
+        const { blockedGoalIds: _dropBg, ...runBaseForResume } = nextRun;
         nextRun = {
-          ...nextRun,
+          ...runBaseForResume,
           startedAt: run.startedAt ?? now,
           advisorsPaused: false,
           infraCrashStreak: 0,
           ...(run.noProgressStreak ? { noProgressStreak: 0 } : {}),
           ...(run.wipStreak ? { wipStreak: 0 } : {}),
+          ...(remainingBlockedGoals && remainingBlockedGoals.length > 0
+            ? { blockedGoalIds: remainingBlockedGoals }
+            : {}),
           lanes,
           ...(nextClock ? { researchProgressClock: nextClock } : {}),
         };
@@ -1098,8 +1275,13 @@ function reducePersisted(
         championAttemptId: _oldChamp,
         pendingArtifactSync: _oldSync,
         pendingAACalibrationEpoch: _oldPendingAA,
+        workerBaselines: prevWorkerBaselines,
+        blockedGoalIds: prevBlockedGoalIds,
         ...withoutCarry
       } = patched;
+      const keepWorkerBaselines =
+        !epochBumped && e.tier !== "judge" ? prevWorkerBaselines : undefined;
+      const keepBlockedGoalIds = !epochBumped ? prevBlockedGoalIds : undefined;
       const nextPendingSync: T.PendingArtifactSyncState | undefined =
         e.pendingArtifactSync !== undefined
           ? e.pendingArtifactSync
@@ -1139,6 +1321,8 @@ function reducePersisted(
         ...(epochBaseline ? { epochBaseline } : {}),
         ...(nextPendingSync !== undefined ? { pendingArtifactSync: nextPendingSync } : {}),
         ...(nextPendingAA !== undefined ? { pendingAACalibrationEpoch: nextPendingAA } : {}),
+        ...(keepWorkerBaselines !== undefined ? { workerBaselines: keepWorkerBaselines } : {}),
+        ...(keepBlockedGoalIds !== undefined ? { blockedGoalIds: keepBlockedGoalIds } : {}),
       };
       const nextRun = epochBumped ? GF.clearGoalFrontierForEpochBump(builtNextRun) : builtNextRun;
       let draft = S.mergeState(s, { r: nextRun });
@@ -1410,6 +1594,236 @@ function reducePersisted(
       };
       return fin("runtime", { p: { r: nextRun } });
     }
+    case "run.worker_baseline_recorded": {
+      if (
+        !run ||
+        S.isTerminalRun(run) ||
+        e.judgeEpoch < (run.judgeEpoch ?? 1) ||
+        !Number.isFinite(e.primary)
+      ) {
+        return noop(s);
+      }
+      const key = S.workerBaselineCacheKey({
+        judgeEpoch: e.judgeEpoch,
+        championCommitRef: e.championCommitRef,
+        machineId: e.machineId,
+        deviceIds: e.deviceIds,
+        ...(e.caseName !== undefined ? { caseName: e.caseName } : {}),
+      });
+      const sortedDevices = [...e.deviceIds]
+        .map((d) => d.trim())
+        .filter(Boolean)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const trimmedCase = e.caseName?.trim();
+      const entry: T.WorkerBaselineEntry = {
+        judgeEpoch: e.judgeEpoch,
+        championCommitRef: e.championCommitRef.trim(),
+        machineId: e.machineId.trim(),
+        deviceIds: sortedDevices,
+        ...(trimmedCase ? { caseName: trimmedCase } : {}),
+        primary: e.primary,
+        ...(e.metrics !== undefined ? { metrics: e.metrics } : {}),
+        measuredAt: now,
+      };
+      const workerBaselines = upsertWorkerBaselineLru(run.workerBaselines, key, entry);
+      return fin("campaign", { p: { r: { ...run, workerBaselines } } });
+    }
+    case "lane.goal_assigned": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const prevLane = S.ensureLane(run, e.laneId);
+      const trimmedGoal = typeof e.goalId === "string" ? e.goalId.trim() : "";
+      const { activeGoalId: _prevGoal, activeGoalCompeting: _prevComp, ...laneRest } = prevLane;
+      const nextLane: S.LaneState = trimmedGoal
+        ? {
+            ...laneRest,
+            activeGoalId: trimmedGoal,
+            activeGoalCompeting: e.competing === true,
+          }
+        : laneRest;
+      return fin("lane", { p: { r: { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) } } });
+    }
+    case "lane.wip_updated": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const prevLane = S.ensureLane(run, e.laneId);
+      const prevNoSubmit = prevLane.noSubmitTurns ?? 0;
+      const prevErrStreak = prevLane.identicalPreviewErrorStreak ?? 0;
+      const {
+        wipRef: prevWipRef,
+        wipCommitRef: prevWipCommitRef,
+        wipTreeHash: prevWipTreeHash,
+        wipBaseCommitRef: prevWipBaseCommitRef,
+        wipBaseAttemptId: prevWipBaseAttemptId,
+        wipSummary: prevWipSummary,
+        lastPreview: prevLastPreview,
+        identicalPreviewErrorHash: prevErrHash,
+        ...laneRest
+      } = prevLane;
+
+      const pickStr = (
+        incoming: string | null | undefined,
+        existing: string | undefined,
+      ): string | undefined =>
+        incoming === undefined ? existing : incoming === null ? undefined : incoming;
+
+      const nextWipRef = pickStr(e.wipRef, prevWipRef);
+      const nextWipCommitRef = pickStr(e.wipCommitRef, prevWipCommitRef);
+      const nextWipTreeHash = pickStr(e.wipTreeHash, prevWipTreeHash);
+      const nextWipBaseCommitRef = pickStr(e.wipBaseCommitRef, prevWipBaseCommitRef);
+      const nextWipBaseAttemptId = pickStr(e.wipBaseAttemptId, prevWipBaseAttemptId);
+      const nextWipSummary = pickStr(e.wipSummary, prevWipSummary);
+      const nextLastPreview =
+        e.lastPreview === undefined
+          ? prevLastPreview
+          : e.lastPreview === null
+            ? undefined
+            : e.lastPreview;
+
+      const nextWipTurns =
+        typeof e.wipTurns === "number" && Number.isFinite(e.wipTurns)
+          ? Math.max(0, Math.trunc(e.wipTurns))
+          : e.incrementWipTurns === true
+            ? (prevLane.wipTurns ?? 0) + 1
+            : prevLane.wipTurns;
+
+      const nextNoSubmit =
+        e.resetNoSubmitTurns === true
+          ? 0
+          : typeof e.noSubmitTurns === "number" && Number.isFinite(e.noSubmitTurns)
+            ? Math.max(0, Math.trunc(e.noSubmitTurns))
+            : e.incrementNoSubmitTurns === true
+              ? prevNoSubmit + 1
+              : prevLane.noSubmitTurns;
+
+      let nextErrHash = prevErrHash;
+      let nextErrStreak = prevLane.identicalPreviewErrorStreak;
+      if (e.lastPreview !== undefined && e.lastPreview !== null) {
+        if (isPassingPreview(e.lastPreview)) {
+          nextErrHash = undefined;
+          nextErrStreak = 0;
+        } else {
+          const rawHash = (e.previewErrorHash ?? e.lastPreview.errorHash)?.trim();
+          if (rawHash) {
+            if (prevErrHash === rawHash) {
+              nextErrHash = rawHash;
+              nextErrStreak = prevErrStreak + 1;
+            } else {
+              nextErrHash = rawHash;
+              nextErrStreak = 1;
+            }
+          } else {
+            nextErrHash = undefined;
+            nextErrStreak = 0;
+          }
+        }
+      } else if (e.previewErrorHash !== undefined) {
+        const rawHash = e.previewErrorHash === null ? "" : e.previewErrorHash.trim();
+        if (!rawHash) {
+          nextErrHash = undefined;
+          nextErrStreak = 0;
+        } else if (prevErrHash === rawHash) {
+          nextErrHash = rawHash;
+          nextErrStreak = prevErrStreak + 1;
+        } else {
+          nextErrHash = rawHash;
+          nextErrStreak = 1;
+        }
+      }
+
+      let nextLane: S.LaneState = {
+        ...laneRest,
+        ...(e.workingPhase !== undefined ? { workingPhase: e.workingPhase } : {}),
+        ...(e.workerDeviceLabel !== undefined ? { workerDeviceLabel: e.workerDeviceLabel } : {}),
+        ...(e.judgeDeviceLabel !== undefined ? { judgeDeviceLabel: e.judgeDeviceLabel } : {}),
+        ...(nextWipRef !== undefined ? { wipRef: nextWipRef } : {}),
+        ...(nextWipCommitRef !== undefined ? { wipCommitRef: nextWipCommitRef } : {}),
+        ...(nextWipTreeHash !== undefined ? { wipTreeHash: nextWipTreeHash } : {}),
+        ...(nextWipBaseCommitRef !== undefined ? { wipBaseCommitRef: nextWipBaseCommitRef } : {}),
+        ...(nextWipBaseAttemptId !== undefined ? { wipBaseAttemptId: nextWipBaseAttemptId } : {}),
+        ...(nextWipSummary !== undefined ? { wipSummary: nextWipSummary } : {}),
+        ...(nextWipTurns !== undefined ? { wipTurns: nextWipTurns } : {}),
+        ...(nextLastPreview !== undefined ? { lastPreview: nextLastPreview } : {}),
+        ...(nextNoSubmit !== undefined ? { noSubmitTurns: nextNoSubmit } : {}),
+        ...(nextErrHash !== undefined ? { identicalPreviewErrorHash: nextErrHash } : {}),
+        ...(nextErrStreak !== undefined ? { identicalPreviewErrorStreak: nextErrStreak } : {}),
+      };
+
+      let nextRun: S.RunState = { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) };
+      const extra: Effect[] = [];
+      const synNeeds: B.SyntheticNeed[] = [];
+      const synEvents: B.SyntheticEvent[] = [];
+
+      const incremented =
+        (nextNoSubmit ?? 0) > prevNoSubmit || (nextErrStreak ?? 0) > prevErrStreak;
+      if (!replayingPersisted && incremented) {
+        const stag = B.evaluateLaneStagnationBreaker(nextLane, nextRun);
+        if (stag.stage === "teacher") {
+          nextRun = B.pushTeacherTrigger(
+            ctx,
+            nextRun,
+            { reason: stag.reason, targetId: e.laneId },
+            extra,
+            synEvents,
+          );
+        } else if (stag.stage === "block_lane") {
+          if (!S.hasOpenNeed(s, e.runId, "worker_blocked", stag.scope)) {
+            nextLane = {
+              ...nextLane,
+              status: "paused",
+              pauseReason: "worker_blocked",
+              workingPhase: "blocked",
+            };
+            nextRun = { ...nextRun, lanes: S.put(nextRun.lanes, e.laneId, nextLane) };
+            synNeeds.push(
+              B.createSyntheticNeed(
+                {
+                  runId: e.runId,
+                  kind: "worker_blocked",
+                  scope: stag.scope,
+                  summary: stag.summary,
+                  blocker: stag.blocker,
+                },
+                ctx.nextSeq(),
+                now,
+              ),
+            );
+          }
+        }
+      }
+
+      return fin("lane", {
+        p: { r: nextRun },
+        ...(extra.length ? { extra } : {}),
+        ...(synNeeds.length ? { syn: synNeeds } : {}),
+        ...(synEvents.length ? { synEvents } : {}),
+      });
+    }
+    case "lane.wip_shelved": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const prevLane = S.ensureLane(run, e.laneId);
+      const {
+        activeGoalId: prevGoalId,
+        activeGoalCompeting: prevGoalCompeting,
+        activeIdeaId: prevIdeaId,
+        ...laneRest
+      } = stripLaneWipFields(prevLane);
+      const recentShelved = [...(prevLane.recentShelved ?? []), e.shelved].slice(
+        -MAX_LANE_RECENT_SHELVED,
+      );
+      const nextLane: S.LaneState = {
+        ...laneRest,
+        ...(!e.clearActiveGoal && prevGoalId !== undefined ? { activeGoalId: prevGoalId } : {}),
+        ...(!e.clearActiveGoal && prevGoalCompeting !== undefined
+          ? { activeGoalCompeting: prevGoalCompeting }
+          : {}),
+        ...(!e.clearActiveIdea && prevIdeaId !== undefined ? { activeIdeaId: prevIdeaId } : {}),
+        workingPhase: "idle",
+        noSubmitTurns: 0,
+        identicalPreviewErrorStreak: 0,
+        shelvedCount: (prevLane.shelvedCount ?? 0) + 1,
+        recentShelved,
+      };
+      return fin("lane", { p: { r: { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) } } });
+    }
     case "machine.enrolled": {
       if (s.machines[e.machineId]) return noop(s);
       const { machineId, wallPlugin, wallVersion, devices } = e;
@@ -1602,6 +2016,7 @@ function reducePersisted(
             },
           });
           nextIdeas = applyIdeaReleasedMap(s.ideas, linked, now, "attempt_aborted", isInfra);
+          nextRun = clearLaneActiveIdea(nextRun, linked);
         }
       }
       const p: S.StatePatch = {
@@ -1645,7 +2060,16 @@ function reducePersisted(
         verdicts: [],
         rejudges: [],
       };
-      const lane = { ...S.ensureLane(run, laneId), lastAttemptId: attemptId };
+      const laneRest = stripLaneWipFields(S.ensureLane(run, laneId));
+      const nextWorkingPhase: T.LaneWorkingPhase =
+        run.config.parallelism?.laneSubmitPolicy === "async_continue" ? "idle" : "awaiting_verdict";
+      const lane: S.LaneState = {
+        ...laneRest,
+        lastAttemptId: attemptId,
+        workingPhase: nextWorkingPhase,
+        noSubmitTurns: 0,
+        identicalPreviewErrorStreak: 0,
+      };
       const runUsage = aUsage ? S.addUsage(run.usage, aUsage) : run.usage;
       const r: S.RunState = {
         ...run,
@@ -1670,6 +2094,14 @@ function reducePersisted(
       if (run.pendingAudits[e.attemptId] !== undefined) {
         const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
         r = { ...run, pendingAudits };
+      }
+      const attLane = (r ?? run).lanes[a.laneId];
+      if (attLane?.workingPhase === "awaiting_verdict" && attLane.lastAttemptId === e.attemptId) {
+        const curR = r ?? run;
+        r = {
+          ...curR,
+          lanes: S.put(curR.lanes, a.laneId, { ...attLane, workingPhase: "idle" }),
+        };
       }
       const synEvents: B.SyntheticEvent[] = [];
       let nextIdeas = s.ideas;
@@ -1696,6 +2128,9 @@ function reducePersisted(
             },
           });
           nextIdeas = applyIdeaReleasedMap(s.ideas, linked, now, "attempt_aborted", isInfra);
+          const curR = r ?? run;
+          const clearedR = clearLaneActiveIdea(curR, linked);
+          if (clearedR !== curR) r = clearedR;
         }
       }
       return fin("attempt", {
@@ -1755,22 +2190,25 @@ function reducePersisted(
       const extra: Effect[] = [];
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
+      const goalJobStepResults =
+        r.mode === "goal" && rejudgeOf === undefined
+          ? Object.values(s.jobs).find(
+              (j) =>
+                j.runId === r.runId &&
+                j.attemptId === tid &&
+                j.rejudgeOf === undefined &&
+                j.kind !== "worker_preview" &&
+                j.executionRole !== "worker_preview" &&
+                j.stepResults !== undefined,
+            )?.stepResults
+          : undefined;
       if (
         r.mode === "goal" &&
         !S.isTerminalRun(r) &&
         rejudgeOf === undefined &&
         (judgeEpoch ?? 1) === (r.judgeEpoch ?? 1)
       ) {
-        const jobStepResults = Object.values(s.jobs).find(
-          (j) =>
-            j.runId === r.runId &&
-            j.attemptId === tid &&
-            j.rejudgeOf === undefined &&
-            j.kind !== "worker_preview" &&
-            j.executionRole !== "worker_preview" &&
-            j.stepResults !== undefined,
-        )?.stepResults;
-        const goalOut = GF.evaluateGoalJudgedOnRun(r, a, verdict, jobStepResults);
+        const goalOut = GF.evaluateGoalJudgedOnRun(r, a, verdict, goalJobStepResults);
         r = goalOut.run;
         if (goalOut.rolledBack && !replayingPersisted) {
           r = B.pushTeacherTrigger(
@@ -1831,24 +2269,52 @@ function reducePersisted(
           synEvents,
         );
       }
+      if (rejudgeOf === undefined) {
+        const judgedLane = r.lanes[a.laneId];
+        if (judgedLane?.workingPhase === "awaiting_verdict" && judgedLane.lastAttemptId === tid) {
+          r = {
+            ...r,
+            lanes: S.put(r.lanes, a.laneId, { ...judgedLane, workingPhase: "idle" }),
+          };
+        }
+      }
       let nextIdeas = s.ideas;
       if (rejudgeOf === undefined && target.ideaId && !replayingPersisted) {
         const linked = s.ideas[target.ideaId];
         if (linked && linked.runId === e.runId && !I.isTerminalIdeaStatus(linked.status)) {
-          const compSeq = ctx.nextSeq();
-          synEvents.push({
-            seq: compSeq,
-            runId: e.runId,
-            event: {
-              type: "idea.completed",
+          let shouldCompleteIdea = true;
+          if (
+            r.mode === "goal" &&
+            verdict.outcome !== "pass" &&
+            linked.payload.mode === "goal" &&
+            linked.payload.targetGoalIds !== undefined &&
+            linked.payload.targetGoalIds.length > 0
+          ) {
+            const progress = GF.extractGoalProgressVector(verdict, goalJobStepResults);
+            const metSet = new Set<string>([
+              ...progress.metGoalIds,
+              ...(r.frontierMetMask ?? []),
+              ...(r.lanes[a.laneId]?.frontierMetMask ?? []),
+            ]);
+            shouldCompleteIdea = linked.payload.targetGoalIds.every((gid) => metSet.has(gid));
+          }
+          if (shouldCompleteIdea) {
+            const compSeq = ctx.nextSeq();
+            synEvents.push({
+              seq: compSeq,
               runId: e.runId,
-              ideaId: linked.ideaId,
-              attemptId: tid,
-              ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
-              outcome: verdict.outcome,
-            },
-          });
-          nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, tid, verdict.outcome);
+              event: {
+                type: "idea.completed",
+                runId: e.runId,
+                ideaId: linked.ideaId,
+                attemptId: tid,
+                ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+                outcome: verdict.outcome,
+              },
+            });
+            nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, tid, verdict.outcome);
+            r = clearLaneActiveIdea(r, linked);
+          }
         }
       }
       return fin("attempt", {
@@ -1895,7 +2361,11 @@ function reducePersisted(
       const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
       if (!replayingPersisted && effectiveEpoch !== curEpoch) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
-      const { promotionSweepInFlightAttemptId: prevSweep, ...runRest } = run;
+      const {
+        promotionSweepInFlightAttemptId: prevSweep,
+        workerBaselines: _clearWorkerBaselines,
+        ...runRest
+      } = run;
       const { runId, attemptId, commitRef, metricDelta } = e;
       let r: S.RunState = {
         ...runRest,
@@ -1965,6 +2435,8 @@ function reducePersisted(
           break;
         }
       }
+      const claimLane = e.claimForLaneId?.trim() || undefined;
+      const canSelfClaim = claimLane !== undefined && run.status === "running";
       if (existing) {
         const alreadyEndorsed = existing.endorsedBy.includes(endorser);
         const nextPriority = I.maxIdeaPriority(existing.priority, effectivePriority);
@@ -1974,26 +2446,55 @@ function reducePersisted(
               ? Math.max(existing.score, e.score)
               : e.score
             : existing.score;
-        if (alreadyEndorsed && nextPriority === existing.priority && nextScore === existing.score) {
+        const canClaimExisting =
+          canSelfClaim &&
+          existing.status === "queued" &&
+          (!existing.laneId || existing.laneId === claimLane);
+        const alreadyClaimedBySelf =
+          canSelfClaim &&
+          existing.status === "claimed" &&
+          existing.claimedByLaneId === claimLane &&
+          run.lanes[claimLane]?.activeIdeaId !== existing.ideaId;
+        if (
+          alreadyEndorsed &&
+          nextPriority === existing.priority &&
+          nextScore === existing.score &&
+          !canClaimExisting &&
+          !alreadyClaimedBySelf
+        ) {
           return noop(s);
         }
         const endorsedBy = alreadyEndorsed
           ? existing.endorsedBy
           : [...existing.endorsedBy, endorser];
+        const leaseMs = e.leaseMs ?? S.resolveBreakerConfig(run.config).ideaLeaseMs;
         const merged: I.IdeaState = {
           ...existing,
           priority: nextPriority,
           ...(nextScore !== undefined ? { score: nextScore } : {}),
+          ...(canClaimExisting && claimLane
+            ? {
+                status: "claimed" as const,
+                claimedByLaneId: claimLane,
+                claimToken: e.claimToken ?? pSeq,
+                claimedAt: now,
+                leaseUntil: now + leaseMs,
+              }
+            : {}),
           endorsedBy,
           endorsements: endorsedBy.length,
           updatedAt: now,
         };
+        const nextRun =
+          (canClaimExisting || alreadyClaimedBySelf) && claimLane
+            ? setLaneActiveIdea(run, claimLane, existing.ideaId)
+            : undefined;
         // Keep original event shape (do NOT overwrite e.ideaId with existing.ideaId)
         // so replay runs the exact same dedupe merge instead of hitting the exact-ideaId no-op guard.
-        return fin("idea", { p: { i: merged } });
+        return fin("idea", { p: { i: merged, ...(nextRun ? { r: nextRun } : {}) } });
       }
 
-      if (!replayingPersisted) {
+      if (!replayingPersisted && !canSelfClaim) {
         let queuedCount = 0;
         for (const cur of Object.values(s.ideas)) {
           if (cur.runId === e.runId && cur.status === "queued") queuedCount += 1;
@@ -2001,6 +2502,7 @@ function reducePersisted(
         if (queuedCount >= I.MAX_QUEUED_IDEAS_PER_RUN) return noop(s);
       }
 
+      const leaseMs = e.leaseMs ?? S.resolveBreakerConfig(run.config).ideaLeaseMs;
       const idea: I.IdeaState = {
         ideaId,
         runId: e.runId,
@@ -2008,8 +2510,16 @@ function reducePersisted(
         ...(e.body !== undefined ? { body: e.body.slice(0, I.MAX_IDEA_BODY_CHARS) } : {}),
         priority: effectivePriority,
         ...(e.score !== undefined ? { score: e.score } : {}),
-        status: "queued",
+        status: canSelfClaim ? "claimed" : "queued",
         ...(e.laneId !== undefined ? { laneId: e.laneId } : {}),
+        ...(canSelfClaim && claimLane
+          ? {
+              claimedByLaneId: claimLane,
+              claimToken: e.claimToken ?? pSeq,
+              claimedAt: now,
+              leaseUntil: now + leaseMs,
+            }
+          : {}),
         payload: e.payload,
         provenance: e.provenance,
         dedupeKey,
@@ -2019,8 +2529,10 @@ function reducePersisted(
         updatedAt: now,
         releaseRetries: 0,
       };
+      const nextRun =
+        canSelfClaim && claimLane ? setLaneActiveIdea(run, claimLane, ideaId) : undefined;
       const storedEvent: PersistedDomainEvent = e.ideaId ? e : { ...e, ideaId };
-      return fin("idea", { p: { i: idea }, storedEvent });
+      return fin("idea", { p: { i: idea, ...(nextRun ? { r: nextRun } : {}) }, storedEvent });
     }
     case "idea.updated": {
       if (!run || S.isTerminalRun(run)) return noop(s);
@@ -2076,8 +2588,9 @@ function reducePersisted(
         leaseUntil: now + leaseMs,
         updatedAt: now,
       };
+      const nextRun = setLaneActiveIdea(run, e.laneId, target.ideaId);
       const storedEvent: PersistedDomainEvent = e.ideaId ? e : { ...e, ideaId: target.ideaId };
-      return fin("idea", { p: { i: claimed }, storedEvent });
+      return fin("idea", { p: { i: claimed, r: nextRun }, storedEvent });
     }
     case "idea.renewed": {
       if (!run || S.isTerminalRun(run)) return noop(s);
@@ -2105,7 +2618,8 @@ function reducePersisted(
       if (!prev || prev.runId !== e.runId || prev.status !== "claimed") return noop(s);
       if (e.claimToken !== undefined && prev.claimToken !== e.claimToken) return noop(s);
       const nextIdeas = applyIdeaReleasedMap(s.ideas, prev, now, e.reason, e.infra === true);
-      return fin("idea", { p: { ideas: nextIdeas } });
+      const nextRun = clearLaneActiveIdea(run, prev);
+      return fin("idea", { p: { ideas: nextIdeas, ...(nextRun !== run ? { r: nextRun } : {}) } });
     }
     case "idea.completed": {
       if (!run) return noop(s);
@@ -2119,7 +2633,8 @@ function reducePersisted(
         return noop(s);
       }
       const nextIdeas = applyIdeaCompletedMap(s.ideas, prev, now, e.attemptId, e.outcome);
-      return fin("idea", { p: { ideas: nextIdeas } });
+      const nextRun = clearLaneActiveIdea(run, prev);
+      return fin("idea", { p: { ideas: nextIdeas, ...(nextRun !== run ? { r: nextRun } : {}) } });
     }
     case "idea.dismissed": {
       if (!run) return noop(s);
@@ -2141,7 +2656,8 @@ function reducePersisted(
         updatedAt: now,
       };
       const nextIdeas = I.pruneTerminalIdeas(S.put(s.ideas, prev.ideaId, dismissed), e.runId);
-      return fin("idea", { p: { ideas: nextIdeas } });
+      const nextRun = clearLaneActiveIdea(run, prev);
+      return fin("idea", { p: { ideas: nextIdeas, ...(nextRun !== run ? { r: nextRun } : {}) } });
     }
     case "teacher.triggered": {
       if (run?.status !== "running" || run.advisorsPaused) return noop(s);
@@ -2184,6 +2700,7 @@ function reducePersisted(
       if (!run) return noop(s);
       const res = B.evaluateResearchRound(ctx, run, e);
       const synEvents = [...(res.syntheticEvents ?? [])];
+      let nextRun = res.run;
       let nextIdeas = s.ideas;
       if (e.ideaId && !replayingPersisted) {
         const linked = s.ideas[e.ideaId];
@@ -2201,10 +2718,11 @@ function reducePersisted(
             },
           });
           nextIdeas = applyIdeaCompletedMap(s.ideas, linked, now, undefined, e.decision);
+          nextRun = clearLaneActiveIdea(nextRun, linked);
         }
       }
       return fin("research", {
-        p: { r: res.run, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
+        p: { r: nextRun, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
         extra: res.effects,
         syn: res.syntheticNeeds,
         ...(synEvents.length ? { synEvents } : {}),
@@ -2358,7 +2876,10 @@ function reducePersisted(
     }
     case "need.opened": {
       if (!run || s.needs[e.needId]) return noop(s);
-      const { needId, runId, kind, scope, summary, deadlineAt, questionProposal } = e;
+      const { needId, runId, kind, scope, summary, deadlineAt, questionProposal, blocker } = e;
+      if (kind === "worker_blocked" && S.hasOpenNeed(s, runId, "worker_blocked", scope)) {
+        return noop(s);
+      }
       const base = {
         needId,
         runId,
@@ -2367,6 +2888,7 @@ function reducePersisted(
         summary,
         ...(deadlineAt !== undefined ? { deadlineAt } : {}),
         ...(questionProposal !== undefined ? { questionProposal } : {}),
+        ...(blocker !== undefined ? { blocker } : {}),
       };
       const aid = scope.attemptId;
       const hold = kind === "audit_hold" || kind === "audit_timeout" || kind === "approval";
@@ -2417,6 +2939,32 @@ function reducePersisted(
           };
         }
       }
+      if (kind === "worker_blocked" && !S.isTerminalRun(run)) {
+        let curR = r ?? run;
+        const lid = scope.laneId ?? blocker?.laneId;
+        if (lid) {
+          const curL = S.ensureLane(curR, lid);
+          const isAuditHeld =
+            curL.status === "paused" &&
+            (curL.pauseReason === "audit_hold" || curL.pauseReason === "audit_timeout");
+          curR = {
+            ...curR,
+            lanes: S.put(curR.lanes, lid, {
+              ...curL,
+              ...(!isAuditHeld ? { status: "paused" as const, pauseReason: "worker_blocked" } : {}),
+              workingPhase: "blocked",
+            }),
+          };
+        }
+        const gid = scope.goalId ?? blocker?.goalId;
+        if (gid && blocker && isGoalScopedBlockerCategory(blocker.category)) {
+          const prevBlocked = curR.blockedGoalIds ?? [];
+          if (!prevBlocked.includes(gid)) {
+            curR = { ...curR, blockedGoalIds: [...prevBlocked, gid] };
+          }
+        }
+        r = curR;
+      }
       if (kind === "research_oscillation" && scope.hypothesisId && !S.isTerminalRun(run)) {
         const curR = r ?? run;
         const curH = curR.hypotheses[scope.hypothesisId];
@@ -2442,6 +2990,7 @@ function reducePersisted(
         rel ||
         (prev.kind === "goal_stalled" && resolution === "dismiss") ||
         (prev.kind === "research_oscillation" && resolution === "dismiss") ||
+        prev.kind === "worker_blocked" ||
         prev.kind === "audit_hold" ||
         prev.kind === "audit_timeout";
       const att = prev.scope.attemptId ? s.attempts[prev.scope.attemptId] : undefined;
@@ -2453,7 +3002,7 @@ function reducePersisted(
         att && att.pendingNeedId === prev.needId
           ? { ...att, pendingNeedId: undefined, status: st }
           : undefined;
-      let r = nr && unstall ? resolveNeedRun(s, nr, prev, resolution, now) : undefined;
+      let r = nr && unstall ? resolveNeedRun(s, nr, prev, resolution, now, e.action) : undefined;
       const synEvents: B.SyntheticEvent[] = [];
       let nextIdeas = s.ideas;
       if (

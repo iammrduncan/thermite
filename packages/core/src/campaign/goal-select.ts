@@ -372,3 +372,104 @@ export function selectGoalsForAttempt(
     fullRegressionFallback,
   };
 }
+
+export type GoalLaneSelectionGoal = R<{
+  id: string;
+  dependsOn?: Strs;
+  hidden?: boolean;
+  review?: boolean;
+}>;
+
+export type SelectNextGoalForLaneInput = R<{
+  goals: readonly GoalLaneSelectionGoal[];
+  metGoalIds: Strs;
+  laneId: string;
+  activeLaneGoals: Readonly<Record<string, string>>;
+  blockedGoalIds?: Strs;
+  preferredGoalIds?: Strs;
+}>;
+
+export type SelectNextGoalForLaneResult = R<{
+  goalId: string;
+  competing: boolean;
+  readyGoalIds: Strs;
+}>;
+
+/**
+ * Pure Sans-I/O single-goal lane selector (REQ-113):
+ * - Excludes met, `hidden: true`, and `blockedGoalIds` goals.
+ * - Defers `review: true` goals until all deterministic public goals are met.
+ * - Enforces prerequisite ordering (`dependsOn ⊆ metGoalIds`).
+ * - Prefers unclaimed `preferredGoalIds`, then first unclaimed eligible goal (`competing: false`),
+ *   falling back to `competing: true` only when every eligible goal is already claimed by other lanes.
+ */
+export function selectNextGoalForLane(
+  input: SelectNextGoalForLaneInput,
+): SelectNextGoalForLaneResult | null {
+  const metSet = new Set(input.metGoalIds);
+  const blockedSet = new Set(input.blockedGoalIds ?? []);
+  const publicGoals = input.goals.filter((g) => g.hidden !== true);
+  const allDetPublicMet = publicGoals
+    .filter((g) => g.review !== true)
+    .every((g) => metSet.has(g.id));
+
+  const readyGoalIds: string[] = [];
+  for (const g of publicGoals) {
+    if (metSet.has(g.id)) continue;
+    if (blockedSet.has(g.id)) continue;
+    if (g.review === true && !allDetPublicMet) continue;
+    const depsOk = (g.dependsOn ?? []).every((depId) => metSet.has(depId));
+    if (!depsOk) continue;
+    readyGoalIds.push(g.id);
+  }
+  if (readyGoalIds.length === 0) return null;
+
+  const readySet = new Set(readyGoalIds);
+  const claimedByOtherLanes = new Set<string>();
+  for (const [otherLaneId, assignedGoalId] of Object.entries(input.activeLaneGoals)) {
+    if (otherLaneId !== input.laneId && assignedGoalId) {
+      claimedByOtherLanes.add(assignedGoalId);
+    }
+  }
+
+  for (const prefId of input.preferredGoalIds ?? []) {
+    if (readySet.has(prefId) && !claimedByOtherLanes.has(prefId)) {
+      return { goalId: prefId, competing: false, readyGoalIds };
+    }
+  }
+  for (const gid of readyGoalIds) {
+    if (!claimedByOtherLanes.has(gid)) {
+      return { goalId: gid, competing: false, readyGoalIds };
+    }
+  }
+  for (const prefId of input.preferredGoalIds ?? []) {
+    if (readySet.has(prefId)) {
+      return { goalId: prefId, competing: true, readyGoalIds };
+    }
+  }
+  const fallback = readyGoalIds[0];
+  return fallback !== undefined ? { goalId: fallback, competing: true, readyGoalIds } : null;
+}
+
+export type WatchPathSkipInput = R<{
+  watchPaths?: Strs;
+  changedFiles?: Strs;
+  baseStepPassed: boolean;
+  cleanRoom?: boolean;
+}>;
+
+/**
+ * Pure Sans-I/O opt-in `buildWatchPaths` / `checkWatchPaths` guard (REQ-114):
+ * - ALWAYS returns `false` when `cleanRoom === true` (final promotion unconditionally runs full build + check).
+ * - ALWAYS returns `false` when `watchPaths` is omitted/empty, `baseStepPassed !== true`,
+ *   `changedFiles` is empty/unknown, or ANY changed file matches a watch path glob.
+ */
+export function shouldSkipBuildOrCheckByWatchPaths(input: WatchPathSkipInput): boolean {
+  if (input.cleanRoom === true) return false;
+  if (!input.watchPaths || input.watchPaths.length === 0) return false;
+  if (input.baseStepPassed !== true) return false;
+  const normChanged = (input.changedFiles ?? []).map(normalizeRelPath).filter(Boolean);
+  if (normChanged.length === 0) return false;
+  const watchPaths = input.watchPaths;
+  return !normChanged.some((file) => watchPaths.some((pat) => matchSafeGlob(pat, file)));
+}

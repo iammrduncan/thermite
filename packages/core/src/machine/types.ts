@@ -99,6 +99,47 @@ export const GOAL_STAGE_RANK: Readonly<Record<GoalFrontierStage, number>> = {
 };
 export const DEFAULT_GOAL_WIP_REPAIR_LIMIT = 3;
 export const MAX_CAMPAIGN_REVISIONS = 50;
+export const DEFAULT_WORKER_MAX_REGRESSION_PCT = 0.05 as const;
+export const MAX_LANE_RECENT_SHELVED = 3 as const;
+export const MAX_RUN_WORKER_BASELINES = 16 as const;
+export const STAGE1_NO_SUBMIT_TURNS = 4 as const;
+export const STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK = 3 as const;
+export const STAGE2_NO_SUBMIT_TURNS = 8 as const;
+export const STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK = 6 as const;
+
+export type LaneWorkingPhase =
+  | "idle"
+  | "working"
+  | "previewing"
+  | "ready"
+  | "blocked"
+  | "awaiting_verdict";
+
+export type SubmissionGateMode = "verified_preview" | "explicit_only";
+
+export type BlockerCategory =
+  | "missing_asset"
+  | "env_broken"
+  | "impossible_spec"
+  | "toolchain_error"
+  | "external_dependency"
+  | "other";
+
+export const GOAL_SCOPED_BLOCKER_CATEGORIES = [
+  "missing_asset",
+  "env_broken",
+  "impossible_spec",
+  "external_dependency",
+] as const;
+
+export function isGoalScopedBlockerCategory(category: BlockerCategory): boolean {
+  return (
+    category === "missing_asset" ||
+    category === "env_broken" ||
+    category === "impossible_spec" ||
+    category === "external_dependency"
+  );
+}
 
 type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs" | "ideas";
 export type ProjectionTable = PT;
@@ -107,7 +148,8 @@ type NK1 =
   | "build_loop"
   | "planner_failed"
   | "research_oscillation"
-  | "goal_stalled";
+  | "goal_stalled"
+  | "worker_blocked";
 type NK2 = "audit_hold" | "audit_timeout" | "approval" | "research_question_proposal" | "custom";
 export type NeedKind = NK1 | NK2;
 
@@ -146,6 +188,71 @@ export type NeedScope = R<{
   laneId?: string;
   hypothesisId?: string;
   questionId?: string;
+  goalId?: string;
+}>;
+export type LaneLastPreview = R<{
+  treeHash: string;
+  commitRef: string;
+  outcome: JobOutcome;
+  /** Projected in `runs.get`: `!lane.wipTreeHash || lane.wipTreeHash === treeHash`. */
+  matchesWorktree?: boolean;
+  buildPassed?: boolean;
+  checkPassed?: boolean;
+  passedGoalIds?: Strs;
+  failedGoalIds?: Strs;
+  /** Bound target goal (required in Goal mode) or claimed idea (required in Hill-Climb mode). */
+  targetGoalId?: string;
+  targetIdeaId?: string;
+  checksPassed?: number;
+  checksTotal?: number;
+  primary?: number;
+  baselinePrimary?: number;
+  /** Direction-signed percent: > 0 always means improvement in `metricDirection`. */
+  relativeDeltaPct?: number;
+  guardsOk?: boolean;
+  /** Projected from campaign score config in `runs.get` for accurate Hill-Climb sign/unit display. */
+  metricUnit?: string;
+  metricDirection?: MetricDirection;
+  caseName?: string;
+  machineId?: string;
+  deviceLabel?: string;
+  /** Projected in `runs.get` from run's judge pool & whether preview triggered Judge dispatch. */
+  judgeLabel?: string;
+  judgeUntouched?: boolean;
+  errorHash?: string;
+  at: number;
+}>;
+export type LaneShelvedWip = R<{
+  seq: number;
+  ref: string;
+  reason: string;
+  primary?: number;
+  baselinePrimary?: number;
+  relativeDeltaPct?: number;
+  /** Optional server-formatted metric delta summary (e.g. `"44.9 ms (+9.0%)"`). */
+  metricSummary?: string;
+  deviceLabel?: string;
+  at: number;
+}>;
+export type NeedBlockerDetail = R<{
+  category: BlockerCategory;
+  laneId?: string;
+  goalId?: string;
+  deviceLabel?: string;
+  evidence: string;
+  judgeJobsWasted: number;
+  /** Eligible unblocked public goals available for operator redirect in Goal mode. */
+  alternateGoalIds?: Strs;
+}>;
+export type WorkerBaselineEntry = R<{
+  judgeEpoch: number;
+  championCommitRef: string;
+  machineId: string;
+  deviceIds: Strs;
+  caseName?: string;
+  primary: number;
+  metrics?: Nums;
+  measuredAt: number;
 }>;
 export type GitChampionPolicy = R<{ onChampion: GitAction; branch?: string; base?: string }>;
 type Finding = { kind: AuditFindingKind; summary: string; severity?: Sev; evidence?: string };
@@ -525,6 +632,7 @@ export type BootstrapGoalSpec = R<{
   value?: number;
   review?: boolean;
   watchPaths?: Strs;
+  dependsOn?: Strs;
   kind?: GoalKind;
   rubric?: string;
   judgeId?: string;

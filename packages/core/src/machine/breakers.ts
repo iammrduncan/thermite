@@ -8,6 +8,10 @@ import {
   DEFAULT_BREAKER_CONFIG,
   DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE,
   DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW,
+  STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK,
+  STAGE1_NO_SUBMIT_TURNS,
+  STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK,
+  STAGE2_NO_SUBMIT_TURNS,
 } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
@@ -30,7 +34,13 @@ export type BreakerOut = {
   syntheticNeeds: SyntheticNeed[];
   syntheticEvents?: SyntheticEvent[];
 };
-type NeedIn = { runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
+type NeedIn = {
+  runId: string;
+  kind: T.NeedKind;
+  scope: T.NeedScope;
+  summary: string;
+  blocker?: T.NeedBlockerDetail;
+};
 type AdvReq = { role: T.AdvisorRole; reason: string; now: number; tid?: string };
 type JobIn = { run: S.RunState; m: S.MachineState; job: S.JobState; ev: JobFinEv };
 type RejIn = { run: S.RunState; a: S.AttemptState; reason: string };
@@ -39,7 +49,14 @@ const runLive = (r: S.RunState, tag: string, delta: unknown): Effect =>
   liveEffect(`run.${r.runId}.${tag}`, delta, r.runId, S.isPublicLiveRun(r));
 
 export function createSyntheticNeed(i: NeedIn, seq: number, now: number): SyntheticNeed {
-  const base = { needId: `need:${i.runId}:${i.kind}:${seq}`, ...i };
+  const base = {
+    needId: `need:${i.runId}:${i.kind}:${seq}`,
+    runId: i.runId,
+    kind: i.kind,
+    scope: i.scope,
+    summary: i.summary,
+    ...(i.blocker !== undefined ? { blocker: i.blocker } : {}),
+  };
   const need: S.NeedState = { ...base, status: "open", openedAt: now };
   return { seq, need, event: { type: "need.opened", ...base } };
 }
@@ -596,6 +613,107 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
       }
     : run;
   return { run: pausedRun, replayRun: run, attempt, syntheticNeed: syn };
+}
+
+export type LaneStagnationTrigger = "no_submit_turns" | "identical_preview_error";
+
+export type LaneStagnationEvaluation =
+  | Readonly<{
+      stage: "none";
+      noSubmitTurns: number;
+      identicalPreviewErrorStreak: number;
+    }>
+  | Readonly<{
+      stage: "teacher";
+      reason: "lane_stagnation";
+      trigger: LaneStagnationTrigger;
+      noSubmitTurns: number;
+      identicalPreviewErrorStreak: number;
+    }>
+  | Readonly<{
+      stage: "block_lane";
+      reason: "worker_blocked";
+      trigger: LaneStagnationTrigger;
+      noSubmitTurns: number;
+      identicalPreviewErrorStreak: number;
+      summary: string;
+      scope: T.NeedScope;
+      blocker: T.NeedBlockerDetail;
+    }>;
+
+/**
+ * Pure Sans-I/O worker-loop stagnation breaker (REQ-111):
+ * - Stage 1 (`noSubmitTurns === 4 || identicalPreviewErrorStreak === 3`): trigger Teacher (`lane_stagnation`).
+ * - Stage 2 (`noSubmitTurns >= 8 || identicalPreviewErrorStreak >= 6`): pause ONLY this lane and open a
+ *   deduplicated `worker_blocked` Need (`scope: { laneId, goalId? }`). Resuming resets counters (0 hidden caps).
+ */
+export function evaluateLaneStagnationBreaker(
+  lane: S.LaneState,
+  run: Pick<S.RunState, "runId" | "mode" | "status">,
+): LaneStagnationEvaluation {
+  const noSubmitTurns = lane.noSubmitTurns ?? 0;
+  const identicalPreviewErrorStreak = lane.identicalPreviewErrorStreak ?? 0;
+  if (
+    S.isTerminalRunStatus(run.status) ||
+    lane.status === "paused" ||
+    lane.workingPhase === "blocked"
+  ) {
+    return { stage: "none", noSubmitTurns, identicalPreviewErrorStreak };
+  }
+  if (
+    noSubmitTurns >= STAGE2_NO_SUBMIT_TURNS ||
+    identicalPreviewErrorStreak >= STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK
+  ) {
+    const trigger: LaneStagnationTrigger =
+      noSubmitTurns >= STAGE2_NO_SUBMIT_TURNS ? "no_submit_turns" : "identical_preview_error";
+    const goalSuffix = lane.activeGoalId ? ` on ${lane.activeGoalId}` : "";
+    const detail =
+      trigger === "no_submit_turns"
+        ? `${noSubmitTurns} turns without a verified submission`
+        : `${identicalPreviewErrorStreak} identical worker preview failures${
+            lane.identicalPreviewErrorHash
+              ? ` (${lane.identicalPreviewErrorHash.slice(0, 12)})`
+              : ""
+          }`;
+    const summary = `Lane ${lane.laneId} paused${goalSuffix}: ${detail}`;
+    const scope: T.NeedScope = {
+      laneId: lane.laneId,
+      ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
+    };
+    const blocker: T.NeedBlockerDetail = {
+      category: "other",
+      laneId: lane.laneId,
+      ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
+      ...(lane.workerDeviceLabel ? { deviceLabel: lane.workerDeviceLabel } : {}),
+      evidence: detail,
+      judgeJobsWasted: 0,
+    };
+    return {
+      stage: "block_lane",
+      reason: "worker_blocked",
+      trigger,
+      noSubmitTurns,
+      identicalPreviewErrorStreak,
+      summary,
+      scope,
+      blocker,
+    };
+  }
+  if (
+    noSubmitTurns === STAGE1_NO_SUBMIT_TURNS ||
+    identicalPreviewErrorStreak === STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK
+  ) {
+    const trigger: LaneStagnationTrigger =
+      noSubmitTurns === STAGE1_NO_SUBMIT_TURNS ? "no_submit_turns" : "identical_preview_error";
+    return {
+      stage: "teacher",
+      reason: "lane_stagnation",
+      trigger,
+      noSubmitTurns,
+      identicalPreviewErrorStreak,
+    };
+  }
+  return { stage: "none", noSubmitTurns, identicalPreviewErrorStreak };
 }
 
 export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
