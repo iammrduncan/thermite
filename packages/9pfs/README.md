@@ -8,6 +8,11 @@ error literals, and refuse malformed frames rather than guessing.
 
 ## In practice
 
+Acme over the mount, in plan9web's browser — the device as a directory,
+its probe, its live telemetry, and a measurement answered in a win:
+
+![Acme: thermite mounted over WebSocket](acme.png)
+
 The Plan 9 way: srv the server, and the hardware is files (transcripts
 trimmed; a plan9web namespace against the compose stack's WebSocket — jq
 is in plan9web's own bin):
