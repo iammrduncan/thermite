@@ -15,6 +15,7 @@ import {
 } from "../../control/src/index.ts";
 import { createTestBus } from "../../control/tests/helpers/bus-test.ts";
 import { createTestPgSql } from "../../control/tests/helpers/pg-test.ts";
+import { submitWorkerTools } from "../../control/tests/helpers/worker-submit.ts";
 import {
   bootRunnerDaemon,
   createBuiltinDevicePlugins,
@@ -287,6 +288,9 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
               { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
               { signal: ac.signal, callId: "c1" },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: "Switched matmul to i-k-j unrolled loop.",
+            });
             yield { type: "text_delta", delta: "Switched matmul to i-k-j unrolled loop." };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -389,9 +393,26 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         attempts[0]?.verdict,
         "attempt must have a statistical judge verdict from real bench.mjs runs",
       );
+      const judgeJobIds = new Set(
+        Object.values(ctl.server.record.getState().jobs)
+          .filter((j) => j.runId === runId && j.kind !== "worker_preview")
+          .map((j) => j.jobId),
+      );
+      const previewJobIds = new Set(
+        Object.values(ctl.server.record.getState().jobs)
+          .filter((j) => j.runId === runId && j.kind === "worker_preview")
+          .map((j) => j.jobId),
+      );
       assert.ok(
-        bus.jobResults.filter((r) => r.runId === runId && r.outcome === "ok").length === 5,
-        "2 interleaved AB/BA blocks (4 jobs) + 1 held-out case = 5 real passing benchmark jobs",
+        previewJobIds.size >= 1,
+        "worker_preview jobs must run on the real RunnerDaemon before submit_attempt",
+      );
+      assert.equal(
+        bus.jobResults.filter(
+          (r) => r.runId === runId && r.outcome === "ok" && judgeJobIds.has(r.jobId),
+        ).length,
+        5,
+        "2 interleaved AB/BA blocks (4 jobs) + 1 held-out case = 5 real passing Judge benchmark jobs",
       );
     } finally {
       if (runnerHandle) await runnerHandle.stop();

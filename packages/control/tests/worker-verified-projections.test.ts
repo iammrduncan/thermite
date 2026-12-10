@@ -136,7 +136,7 @@ describe("Worker-Verified Submission Control Projections, Teacher Focus & Recove
     const sql = await createTestPgSql();
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-proj-lanes-"));
     const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "wvs-proj");
-    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data") });
+    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data"), port: 0 });
     const auth = OWNER_AUTH();
 
     try {
@@ -357,7 +357,7 @@ describe("Worker-Verified Submission Control Projections, Teacher Focus & Recove
     const sql = await createTestPgSql();
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-proj-needs-"));
     const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "wvs-needs");
-    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data") });
+    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data"), port: 0 });
     const auth = OWNER_AUTH();
 
     try {

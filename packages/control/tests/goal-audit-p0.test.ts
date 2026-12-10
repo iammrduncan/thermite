@@ -31,6 +31,7 @@ import {
 import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -493,6 +494,12 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
         },
         { callId: `w-${workerTurns}`, signal: new AbortController().signal },
       );
+      await submitWorkerTools(spec.tools, {
+        summary: `Applied ${marker}`,
+        prompt,
+        instructions: spec.instructions,
+        callIdPrefix: `p0-t2-${workerTurns}`,
+      });
       return `Applied ${marker}`;
     });
 
@@ -526,6 +533,22 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
       let baselineCalls = 0;
       let experimentCalls = 0;
       await enrollMockRunner(rt, bus, auth, "cpu-goal-p0", async (mid, payload, port) => {
+        if (payload.executionRole === "worker_preview" || payload.kind === "worker_preview") {
+          await port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            stepResults: (payload.steps ?? []).map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              outcome: "ok" as const,
+              exitCode: 0,
+              durationMs: 5,
+            })),
+          });
+          return;
+        }
         if (!payload.attemptId) {
           baselineCalls += 1;
           if (baselineCalls === 1) {
@@ -1048,6 +1071,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
             { path: "src/matmul.mjs", content: "// timeout test\n" },
             { callId: "w-to", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "timeout test",
+            callIdPrefix: "p0-to",
+          });
           return "edited";
         }),
         wall: createWallToolsPlugin(),
@@ -1164,6 +1192,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
             { path: "src/matmul.mjs", content: "// pre-run pause\n" },
             { callId: "w-ab1", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "edited before pause",
+            callIdPrefix: "p0-ab1",
+          });
           await srv.record.dispatch({
             type: "run.status_changed",
             runId,
@@ -1214,6 +1247,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
             { path: "src/matmul.mjs", content: "// runner throw\n" },
             { callId: "w-ab2", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "edited before throw",
+            callIdPrefix: "p0-ab2",
+          });
           return "edited before throw";
         }),
         wall: createWallToolsPlugin(),
@@ -1258,6 +1296,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
             { path: "src/matmul.mjs", content: "// pre-reviewer pause\n" },
             { callId: "w-ab3", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "edited",
+            callIdPrefix: "p0-ab3",
+          });
           return "edited";
         }),
         wall: createWallToolsPlugin(),
@@ -1315,6 +1358,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
             { path: "src/matmul.mjs", content: "// degraded machine\n" },
             { callId: "w-ab4", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "edited before machine offline",
+            callIdPrefix: "p0-ab4",
+          });
           await srv.record.dispatch({
             type: "machine.status_changed",
             machineId,
@@ -1394,13 +1442,20 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
         }
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             workerCalls += 1;
             const wr = spec.tools.find((t) => t.name === "write_file");
             await wr?.execute(
               { path: "src/matmul.mjs", content: `// audit test ${workerCalls}\n` },
               { callId: `w-aud-${workerCalls}`, signal: new AbortController().signal },
             );
+            await submitWorkerTools(spec.tools, {
+              goalId: "g1",
+              summary: "pass candidate",
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `p0-aud-${workerCalls}`,
+            });
             yield { type: "text_delta", delta: "pass candidate" };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -1441,6 +1496,22 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
       await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
 
       await enrollMockRunner(rt, bus, auth, "cpu-aud-p0", async (mid, payload, port) => {
+        if (payload.executionRole === "worker_preview" || payload.kind === "worker_preview") {
+          await port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            stepResults: (payload.steps ?? []).map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              outcome: "ok" as const,
+              exitCode: 0,
+              durationMs: 5,
+            })),
+          });
+          return;
+        }
         if (!payload.attemptId) {
           await port.publishJobResult({
             jobId: payload.jobId,
@@ -1674,6 +1745,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
               { path: "src/matmul.mjs", content: "// pending audit hold\n" },
               { callId: "w-pend", signal: new AbortController().signal },
             );
+            await submitWorkerTools(spec.tools, {
+              goalId: "g1",
+              summary: "candidate",
+              callIdPrefix: "p0-pend",
+            });
             return "candidate";
           }),
           wall: createWallToolsPlugin(),

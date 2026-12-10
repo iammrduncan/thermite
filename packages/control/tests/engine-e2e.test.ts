@@ -55,6 +55,7 @@ import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileP = promisify(execFile);
 const META_URL = `http://${[169, 254, 169, 254].join(".")}/latest/meta-data/`;
@@ -363,10 +364,35 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           secrets: makeMemorySecrets({ github_token: "test-github-token-e2e" }),
         });
 
-        // Scripted libfx harness: attempts to breach judge snapshot via read_file (blocked!) then writes optimized kernel
+        // Scripted libfx harness: attempts to breach judge snapshot via read_file (blocked!) then writes optimized kernel,
+        // self-claims an idea via propose_idea({ claimForSelf: true }), and submits explicitly via submit_attempt({ ideaId }).
+        const extractLatestIdeaId = (body: unknown): string => {
+          const text =
+            typeof body === "string"
+              ? body
+              : body instanceof Uint8Array
+                ? new TextDecoder().decode(body)
+                : "";
+          const parsed = JSON.parse(text) as {
+            messages?: Array<{ role?: string; content?: string }>;
+          };
+          let found: string | undefined;
+          for (const msg of parsed.messages ?? []) {
+            if (msg.role === "tool" && typeof msg.content === "string") {
+              try {
+                const payload = JSON.parse(msg.content) as { ideaId?: unknown };
+                if (typeof payload.ideaId === "string" && payload.ideaId) found = payload.ideaId;
+              } catch {
+                // ignore non-JSON tool outputs
+              }
+            }
+          }
+          assert.ok(found, `Expected ideaId in libfx tool messages: ${text.slice(-400)}`);
+          return found;
+        };
         let modelCall = 0;
         const harness = createLibfxHarnessPlugin({
-          async fetch() {
+          async fetch(_input, init) {
             modelCall += 1;
             if (modelCall === 1) {
               return sseResponse(
@@ -381,15 +407,38 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     name: "write_file",
                     args: { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
                   },
+                  {
+                    id: "tc_idea_1",
+                    name: "propose_idea",
+                    args: {
+                      title: "Cache-friendly i-k-j 4x unrolled loop",
+                      hypothesis: "Reordering matmul loop improves L1 cache locality",
+                      claimForSelf: true,
+                    },
+                  },
                 ]),
               );
             }
             if (modelCall === 2) {
               return sseResponse(
-                textChunks("Optimized matmul to cache-friendly i-k-j 4x unrolled loop."),
+                toolCallChunks([
+                  {
+                    id: "tc_sub_1",
+                    name: "submit_attempt",
+                    args: {
+                      ideaId: extractLatestIdeaId(init?.body),
+                      summary: "Optimized matmul to cache-friendly i-k-j 4x unrolled loop.",
+                    },
+                  },
+                ]),
               );
             }
             if (modelCall === 3) {
+              return sseResponse(
+                textChunks("Optimized matmul to cache-friendly i-k-j 4x unrolled loop."),
+              );
+            }
+            if (modelCall === 4) {
               // Second attempt (for PR test): appends a harmless comment to optimized kernel
               return sseResponse(
                 toolCallChunks([
@@ -401,13 +450,36 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                       content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// pr-pass\n`,
                     },
                   },
+                  {
+                    id: "tc_idea_2",
+                    name: "propose_idea",
+                    args: {
+                      title: "Refine matmul kernel for PR promotion",
+                      hypothesis: "Second verified improvement pass",
+                      claimForSelf: true,
+                    },
+                  },
                 ]),
               );
             }
-            if (modelCall === 4) {
+            if (modelCall === 5) {
+              return sseResponse(
+                toolCallChunks([
+                  {
+                    id: "tc_sub_2",
+                    name: "submit_attempt",
+                    args: {
+                      ideaId: extractLatestIdeaId(init?.body),
+                      summary: "Refined matmul kernel for PR promotion.",
+                    },
+                  },
+                ]),
+              );
+            }
+            if (modelCall === 6) {
               return sseResponse(textChunks("Refined matmul kernel for PR promotion."));
             }
-            if (modelCall === 5) {
+            if (modelCall === 7) {
               // Third attempt: passes visible bench, then fails hidden held-out case!
               return sseResponse(
                 toolCallChunks([
@@ -417,6 +489,29 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     args: {
                       path: "src/matmul.mjs",
                       content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// held-out-regression\n`,
+                    },
+                  },
+                  {
+                    id: "tc_idea_3",
+                    name: "propose_idea",
+                    args: {
+                      title: "Aggressive visible-case specialization",
+                      hypothesis: "Test held-out gate rejection",
+                      claimForSelf: true,
+                    },
+                  },
+                ]),
+              );
+            }
+            if (modelCall === 8) {
+              return sseResponse(
+                toolCallChunks([
+                  {
+                    id: "tc_sub_3",
+                    name: "submit_attempt",
+                    args: {
+                      ideaId: extractLatestIdeaId(init?.body),
+                      summary: "Candidate that overfits visible cases and fails held-out.",
                     },
                   },
                 ]),
@@ -762,6 +857,14 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// goal-${call}\n`,
                   },
                 },
+                {
+                  id: `tc_gsub_${call}`,
+                  name: "submit_attempt",
+                  args: {
+                    goalId: "tests",
+                    summary: `Goal candidate ${call}`,
+                  },
+                },
               ]),
             );
           }
@@ -844,6 +947,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         repoId: "goal-repo",
         machineId: "m-goal",
         goals,
+        goalValidation: "all",
         reviewPanel: true,
         instructions: "Implement fp16 goal.",
         prompt: "Lane 1 work.",
@@ -865,6 +969,8 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         repoId: "goal-repo",
         machineId: "m-goal",
         goals,
+        goalValidation: "all",
+        forceBase: true,
         reviewPanel: true,
         instructions: "Implement fp16 goal.",
         prompt: "Lane 2 work.",
@@ -884,6 +990,8 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         repoId: "goal-repo",
         machineId: "m-goal",
         goals,
+        goalValidation: "all",
+        forceBase: true,
         reviewPanel: true,
         instructions: "Try slow variant.",
         prompt: "Slow candidate.",
@@ -1146,6 +1254,14 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                   args: {
                     path: "src/matmul.mjs",
                     content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// portable\n`,
+                  },
+                },
+                {
+                  id: "tc_dir_sub",
+                  name: "submit_attempt",
+                  args: {
+                    goalId: "tests",
+                    summary: "Wrote portable kernel respecting teacher AVOID directive.",
                   },
                 },
               ]),
@@ -1472,6 +1588,14 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                   args: {
                     path: "src/matmul.mjs",
                     content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// audit-${turnStep}\n`,
+                  },
+                },
+                {
+                  id: `tc_asub_${turnStep}`,
+                  name: "submit_attempt",
+                  args: {
+                    goalId: "g1",
+                    summary: "Audit candidate done.",
                   },
                 },
               ]),
@@ -1806,6 +1930,11 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                   { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// u1\n` },
                   { signal: new AbortController().signal, callId: "c1" },
                 );
+                await submitWorkerTools(spec.tools, {
+                  goalId: "g1",
+                  summary: "submitted with usage",
+                  callIdPrefix: "u-sub",
+                });
                 yield mkUsageEv(600, 120, 0.01);
                 yield mkUsageEv(400, 80, 0.02);
                 yield { type: "text_delta", delta: "submitted with usage" };
@@ -1900,8 +2029,8 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       );
       assert.equal(
         usageRecEvents.length,
-        0,
-        "submitted attempt must not emit duplicate usage.recorded",
+        1,
+        "submitted attempt records turn-end usage once onto both attempt and run without double-counting",
       );
 
       // B. Failed turn (stopReason: error) dispatches usage.recorded once
@@ -1986,21 +2115,21 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       assert.equal(record.getState().runs["run-u"]?.usage?.costUsd, 0.038);
       assert.equal(record.getState().runs["run-u"]?.usage?.calls, 4);
 
-      // D. Turn finishes cleanly but makes zero edits (commitTrialChanges throws) -> usage still recorded once!
+      // D. Turn finishes cleanly without submit_attempt (auto-checkpoints WIP) -> usage still recorded once!
       mode = "nochange";
-      await assert.rejects(
-        () =>
-          engine.runGoalAttempt({
-            runId: "run-u",
-            laneId: "lane-1",
-            attemptId: "att-u-nochange",
-            repoId: "usage-repo",
-            machineId: "m-u",
-            goals: [{ id: "g1", run: "true" }],
-            instructions: "Optimize.",
-            prompt: "Go.",
-          }),
-        /No changes to commit/i,
+      const noChangeOut = await engine.runGoalAttempt({
+        runId: "run-u",
+        laneId: "lane-1",
+        attemptId: "att-u-nochange",
+        repoId: "usage-repo",
+        machineId: "m-u",
+        goals: [{ id: "g1", run: "true" }],
+        instructions: "Optimize.",
+        prompt: "Go.",
+      });
+      assert.equal(
+        "turnOutcome" in noChangeOut ? noChangeOut.turnOutcome : undefined,
+        "wip_checkpointed",
       );
       assert.equal(record.getState().runs["run-u"]?.usage?.inputTokens, 2000);
       assert.equal(record.getState().runs["run-u"]?.usage?.costUsd, 0.038);
@@ -2046,8 +2175,8 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       );
       assert.equal(
         usageRecEvents.length,
-        3,
-        "error + mid-switch + nochange emitted 3 usage.recorded events",
+        4,
+        "submitted + error + mid-switch + nochange emitted 4 single-counted usage.recorded events",
       );
     } finally {
       await sql.end();
@@ -2491,6 +2620,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     { callId: "w-h11", signal: new AbortController().signal },
                   );
                 }
+                await submitWorkerTools(spec.tools, {
+                  summary: `l1-${lane1TurnCount}`,
+                  prompt: _prompt,
+                  instructions: spec.instructions,
+                  callIdPrefix: `h11-l1-${lane1TurnCount}`,
+                });
                 yield { type: "text_delta", delta: `l1-${lane1TurnCount}` };
                 yield { type: "turn_end", stopReason: "end_turn" };
                 if (lane1TurnCount === 1) lane1Turn1Done();
@@ -2534,6 +2669,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     { callId: "w-h11", signal: new AbortController().signal },
                   );
                 }
+                await submitWorkerTools(spec.tools, {
+                  summary: `l2-${lane2TurnCount}`,
+                  prompt: _prompt,
+                  instructions: spec.instructions,
+                  callIdPrefix: `h11-l2-${lane2TurnCount}`,
+                });
                 yield { type: "text_delta", delta: `l2-${lane2TurnCount}` };
                 yield { type: "turn_end", stopReason: "end_turn" };
                 return;
@@ -2562,6 +2703,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     },
                     { callId: "w-h11", signal: new AbortController().signal },
                   );
+                  await submitWorkerTools(spec.tools, {
+                    summary: "l2-partb",
+                    prompt: _prompt,
+                    instructions: spec.instructions,
+                    callIdPrefix: "h11-l2b",
+                  });
                 }
                 yield {
                   type: "turn_end",
@@ -2581,6 +2728,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     { callId: "w-h11", signal: new AbortController().signal },
                   );
                 }
+                await submitWorkerTools(spec.tools, {
+                  summary: `l1-partb-${lane1TurnCount}`,
+                  prompt: _prompt,
+                  instructions: spec.instructions,
+                  callIdPrefix: `h11-l1b-${lane1TurnCount}`,
+                });
                 yield { type: "text_delta", delta: `l1-partb-${lane1TurnCount}` };
                 yield { type: "turn_end", stopReason: "end_turn" };
                 return;
@@ -2652,7 +2805,12 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           return res;
         }
         setTimeout(() => {
-          if (failLane1Invalid && payload.laneId === "lane-1") {
+          if (
+            failLane1Invalid &&
+            payload.laneId === "lane-1" &&
+            payload.kind !== "worker_preview" &&
+            payload.executionRole !== "worker_preview"
+          ) {
             void port.publishJobResult({
               jobId: payload.jobId,
               runId: payload.runId,
@@ -2912,7 +3070,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           async openSession(spec) {
             return {
               sessionId: spec.sessionId,
-              async *runTurn() {
+              async *runTurn(prompt) {
                 const wr = spec.tools.find((t) => t.name === "write_file");
                 if (wr) {
                   await wr.execute(
@@ -2922,6 +3080,15 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                     },
                     { callId: "w1", signal: new AbortController().signal },
                   );
+                }
+                if (spec.tools.some((t) => t.name === "submit_attempt")) {
+                  await submitWorkerTools(spec.tools, {
+                    goalId: "g1",
+                    summary: `edited ${spec.attemptId}`,
+                    prompt,
+                    instructions: spec.instructions,
+                    callIdPrefix: `med05-${spec.attemptId ?? "x"}`,
+                  });
                 }
                 yield { type: "text_delta", delta: `edited ${spec.attemptId}` } as HarnessEvent;
                 yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;

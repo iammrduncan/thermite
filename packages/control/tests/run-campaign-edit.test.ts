@@ -17,6 +17,7 @@ import {
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -678,7 +679,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             if (
               spec.role === "teacher" ||
               spec.role === "reviewer" ||
@@ -704,6 +705,12 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               },
               { signal: new AbortController().signal, callId: `w-${turnNum}` },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: `Optimized kernel turn ${turnNum}`,
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `rce1-${turnNum}`,
+            });
             yield { type: "text_delta", delta: `Optimized kernel turn ${turnNum}` };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -992,7 +999,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             if (spec.role === "research") {
               yield { type: "text_delta", delta: "Synthesized research findings." };
               yield { type: "turn_end", stopReason: "end_turn" };
@@ -1005,6 +1012,14 @@ describe("Edit Existing Run (Control Wave 2)", () => {
                 { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
                 { signal: new AbortController().signal, callId: "w-1" },
               );
+            }
+            if (spec.role === "worker" && spec.tools.some((t) => t.name === "submit_attempt")) {
+              await submitWorkerTools(spec.tools, {
+                summary: "Edited",
+                prompt,
+                instructions: spec.instructions,
+                callIdPrefix: `rce2-${epoch2WorkerTurns}`,
+              });
             }
             yield { type: "text_delta", delta: "Edited" };
             yield { type: "turn_end", stopReason: "end_turn" };
@@ -1290,6 +1305,12 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               },
               { signal: new AbortController().signal, callId: `w-${myTurn}` },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: `Turn ${myTurn}`,
+              prompt: _prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `rce3-${myTurn}`,
+            });
             yield { type: "text_delta", delta: `Turn ${myTurn}` };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -1464,7 +1485,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             if (
               spec.role === "teacher" ||
               spec.role === "reviewer" ||
@@ -1489,6 +1510,12 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               },
               { signal: new AbortController().signal, callId: `lt3-${attemptNum}` },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: `Live T3 attempt ${attemptNum}`,
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `rce4-${attemptNum}`,
+            });
             yield { type: "text_delta", delta: `Live T3 attempt ${attemptNum}` };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -1538,7 +1565,9 @@ describe("Edit Existing Run (Control Wave 2)", () => {
           return res;
         }
         const isBaseline = payload.laneId === "epoch-baseline";
-        if (!isBaseline && !sawFirstJudgeJob) {
+        const isPreview =
+          payload.kind === "worker_preview" || payload.executionRole === "worker_preview";
+        if (!isBaseline && !isPreview && !sawFirstJudgeJob) {
           sawFirstJudgeJob = true;
           triggerTier3DuringAttempt1Judge();
           void allowAttempt1JudgeFinish.then(() => {
@@ -1737,7 +1766,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             if (
               spec.role === "teacher" ||
               spec.role === "reviewer" ||
@@ -1765,6 +1794,12 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               },
               { callId: `w-${workerCalls}`, signal: new AbortController().signal },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: `high02-${workerCalls}`,
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `rce5-${workerCalls}`,
+            });
             yield { type: "text_delta", delta: "edited" };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -1809,7 +1844,10 @@ describe("Edit Existing Run (Control Wave 2)", () => {
           }, 5);
           return res;
         }
-        if (!firstGoalJobSeen && payload.laneId === "lane-1") {
+        const isPreview =
+          payload.kind === "worker_preview" || payload.executionRole === "worker_preview";
+        const isBaseline = payload.laneId === "epoch-baseline";
+        if (!firstGoalJobSeen && !isPreview && payload.laneId === "lane-1") {
           firstGoalJobSeen = true;
           evalStartedResolve();
           void evalGate.then(() =>
@@ -1828,8 +1866,15 @@ describe("Edit Existing Run (Control Wave 2)", () => {
             jobId: payload.jobId,
             runId: payload.runId,
             machineId: mid,
-            outcome: "ok",
-            stepResults: [{ id: "pass-check", kind: "goal", outcome: "ok", exitCode: 0 }],
+            outcome: isBaseline ? "invalid" : "ok",
+            stepResults: [
+              {
+                id: "pass-check",
+                kind: "goal",
+                outcome: isBaseline ? "invalid" : "ok",
+                exitCode: isBaseline ? 1 : 0,
+              },
+            ],
           });
         }, 5);
         return res;
@@ -1941,7 +1986,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             workerTurns += 1;
             const wr = spec.tools.find((t) => t.name === "write_file");
             assert.ok(wr);
@@ -1949,6 +1994,14 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// h05\n` },
               { callId: "w-h05", signal: new AbortController().signal },
             );
+            if (spec.role === "worker" && spec.tools.some((t) => t.name === "submit_attempt")) {
+              await submitWorkerTools(spec.tools, {
+                summary: `h05-${workerTurns}`,
+                prompt,
+                instructions: spec.instructions,
+                callIdPrefix: `rce6-${workerTurns}`,
+              });
+            }
             yield { type: "text_delta", delta: "ok" };
             yield { type: "turn_end", stopReason: "end_turn" };
           },

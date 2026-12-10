@@ -29,6 +29,7 @@ import {
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -227,17 +228,22 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
       port: 0,
       noAuthLoopback: true,
       trialPollMs: 10,
-      harness: makeHarness(async (spec) => {
+      harness: makeHarness(async (spec, prompt) => {
         if (spec.role !== "worker") return CLEAN_ADVISOR_JSON;
         const sig = new AbortController().signal;
         const wr = spec.tools.find((t) => t.name === "write_file");
-        const runExp = spec.tools.find((t) => t.name === "run_experiment");
         const n = ++editCounter;
         await wr?.execute(
           { path: "src/app.mjs", content: `export const v = ${n};\n` },
           { callId: `w-${n}`, signal: sig },
         );
-        await runExp?.execute({ goalIds: ["g_ok"] }, { callId: `rx-${n}`, signal: sig });
+        await submitWorkerTools(spec.tools, {
+          goalId: "g_ok",
+          summary: `iter ${n}`,
+          prompt,
+          instructions: spec.instructions,
+          callIdPrefix: `a4a-${n}`,
+        });
         return `iter ${n}`;
       }),
       onLog: () => {},
@@ -466,7 +472,7 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
     }
   });
 
-  test("A4b: advisory run_experiment defaults check:false when explicit non-empty goalIds omits check, respects explicit check, preserves omitted/empty goalIds default, and keeps Judge full build+check+goals", async () => {
+  test("A4b: worker run_experiment requires goalId, defaults check:true, supports fast check:false iteration while gating submit_attempt, and keeps Judge full build+check+goals", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-a4b-preview-"));
     const sql = await createTestPgSql();
     const srv = await createControlServer({ sql, host: "127.0.0.1", port: 0 });
@@ -536,6 +542,9 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
       let previewToolDesc = "";
       let checkPropDesc = "";
 
+      let checkSkippedSubmitResult: unknown;
+      let missingGoalRes: unknown;
+
       const engine = createCampaignEngine({
         record: srv.record,
         pluginHost,
@@ -543,7 +552,9 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
           const sig = new AbortController().signal;
           const wr = spec.tools.find((t) => t.name === "write_file");
           const runExp = spec.tools.find((t) => t.name === "run_experiment");
+          const submitTool = spec.tools.find((t) => t.name === "submit_attempt");
           assert.ok(runExp, "worker must have run_experiment tool");
+          assert.ok(submitTool, "worker must have submit_attempt tool");
           previewToolDesc = runExp.description;
           const props = (
             runExp.inputSchema as { properties?: Record<string, { description?: string }> }
@@ -554,24 +565,22 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
             { path: "src/app.c", content: "int x = 2;\n" },
             { callId: "w-1", signal: sig },
           );
-          // 1) Explicit non-empty goalIds + omitted check -> check MUST default to false
-          await runExp.execute({ goalIds: ["g_fast"] }, { callId: "rx-1", signal: sig });
-          // 2) Explicit non-empty goalIds + check: true -> check MUST be included
-          await runExp.execute(
-            { goalIds: ["g_fast"], check: true },
-            { callId: "rx-2", signal: sig },
+          // 1) Missing goalId MUST be rejected cleanly in Goal mode
+          missingGoalRes = await runExp.execute({}, { callId: "rx-missing", signal: sig });
+          // 2) Explicit goalId + check: false -> skips check for fast inner loop, but submit_attempt rejects with CHECK_NOT_VERIFIED
+          await runExp.execute({ goalId: "g_fast", check: false }, { callId: "rx-1", signal: sig });
+          checkSkippedSubmitResult = await submitTool.execute(
+            { goalId: "g_fast", summary: "fast preview without check" },
+            { callId: "sub-skip", signal: sig },
           );
-          // 3) Explicit non-empty goalIds + check: false -> check MUST be omitted
-          await runExp.execute(
-            { goalIds: ["g_fast"], check: false },
-            { callId: "rx-3", signal: sig },
+          // 3) Explicit goalId + omitted check -> defaults build: true & check: true
+          await runExp.execute({ goalId: "g_fast" }, { callId: "rx-2", signal: sig });
+          // 4) Explicit goalId + check: true -> includes check step and unlocks submit_attempt
+          await runExp.execute({ goalId: "g_fast", check: true }, { callId: "rx-3", signal: sig });
+          await submitTool.execute(
+            { goalId: "g_fast", summary: "verified g_fast with build + check" },
+            { callId: "sub-ok", signal: sig },
           );
-          // 4) Omitted goalIds + omitted check -> existing default check: true preserved
-          await runExp.execute({}, { callId: "rx-4", signal: sig });
-          // 5) Empty goalIds: [] + omitted check -> existing default check: true preserved
-          await runExp.execute({ goalIds: [] }, { callId: "rx-5", signal: sig });
-          // 6) Omitted goalIds + explicit check: false -> check MUST be omitted
-          await runExp.execute({ check: false }, { callId: "rx-6", signal: sig });
           return "done";
         }),
         wall: createWallToolsPlugin(),
@@ -622,36 +631,31 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
       });
 
       const previews = seenJobs.filter((j) => j.kind === "worker_preview");
-      assert.equal(previews.length, 6);
+      assert.equal(
+        (missingGoalRes as { ok?: boolean; reasonCode?: string })?.ok,
+        false,
+        "omitted goalId in Goal mode must return not-ready",
+      );
+      assert.equal((missingGoalRes as { reasonCode?: string })?.reasonCode, "TARGET_MISMATCH");
+      assert.equal(
+        (checkSkippedSubmitResult as { reasonCode?: string })?.reasonCode,
+        "CHECK_NOT_VERIFIED",
+      );
+      assert.equal(previews.length, 3);
       assert.deepEqual(
         previews[0]?.stepIds,
         ["build", "g_fast"],
-        "explicit non-empty goalIds with omitted check MUST skip check step",
+        "explicit check:false MUST skip check step for fast inner-loop previews",
       );
       assert.deepEqual(
         previews[1]?.stepIds,
         ["build", "check", "g_fast"],
-        "explicit check:true with goalIds MUST include check step",
+        "explicit goalId with omitted check MUST default check:true",
       );
       assert.deepEqual(
         previews[2]?.stepIds,
-        ["build", "g_fast"],
-        "explicit check:false with goalIds MUST skip check step",
-      );
-      assert.deepEqual(
-        previews[3]?.stepIds,
         ["build", "check", "g_fast"],
-        "omitted goalIds with omitted check MUST preserve default check:true",
-      );
-      assert.deepEqual(
-        previews[4]?.stepIds,
-        ["build", "check", "g_fast"],
-        "empty goalIds:[] with omitted check MUST preserve default check:true",
-      );
-      assert.deepEqual(
-        previews[5]?.stepIds,
-        ["build", "g_fast"],
-        "omitted goalIds with explicit check:false MUST skip check step",
+        "explicit check:true with goalId MUST include check step",
       );
 
       // Official Judge MUST still run full build + check + public goals, and Clean-Room MUST run build + check + public + hidden
@@ -665,9 +669,9 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
       assert.equal(cleanJob.cleanRoom, true);
       assert.deepEqual(cleanJob.stepIds, ["build", "check", "g_fast", "g_hidden"]);
 
-      // Tool description, schema, and worker prompt document the fast-preview check default
-      assert.match(previewToolDesc, /check.*false|defaults to false/i);
-      assert.match(checkPropDesc, /false.*goalIds|goalIds.*false/i);
+      // Tool description, schema, and worker prompt document required goalId + check default
+      assert.match(previewToolDesc, /goalId|worker/i);
+      assert.match(checkPropDesc, /check|default.*true/i);
 
       const parsed = parseCampaignYaml(
         [
@@ -691,7 +695,7 @@ describe("A4: shared per-(runId, judgeEpoch) build cache and faster advisory run
         { enableWorkerPreview: true },
       );
       assert.match(instructions, /run_experiment/);
-      assert.match(instructions, /check defaults to false/i);
+      assert.match(instructions, /build and check default to true/i);
     } finally {
       await srv.close();
       await sql.end();

@@ -652,6 +652,12 @@ editable_paths: ["zig/src/families/qwen4/**"]
           { path: "zig/src/families/qwen4/helper.zig", content: "pub const ok = true;\n" },
           ctx,
         );
+        const submitTool = spec.tools.find((t) => t.name === "submit_attempt");
+        assert.ok(submitTool);
+        await submitTool.execute(
+          { goalId: "build", summary: "Updated qwen4 config and helper." },
+          ctx,
+        );
         checkedDirect = true;
         yield { type: "text_delta", delta: "Updated qwen4 config and helper." };
         yield { type: "turn_end", stopReason: "end_turn" };
@@ -787,6 +793,21 @@ editable_paths: ["zig/src/families/qwen4/**"]
               ]),
             );
           }
+          if (modelCall === 3) {
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: "tc_submit",
+                  name: "submit_attempt",
+                  args: {
+                    goalId: "build",
+                    summary:
+                      "Self-corrected to update layers in zig/src/families/qwen4/config.zig.",
+                  },
+                },
+              ]),
+            );
+          }
           return sseResponse(
             textChunks("Self-corrected to edit zig/src/families/qwen4/config.zig."),
           );
@@ -825,7 +846,7 @@ editable_paths: ["zig/src/families/qwen4/**"]
         instructions: "Optimize qwen4 configuration.",
         prompt: "Update config.",
       });
-      assert.equal(modelCall, 3);
+      assert.equal(modelCall, 4);
       assert.equal(libfxRes.promoted, true);
       assert.deepEqual(libfxRes.changedFiles, ["zig/src/families/qwen4/config.zig"]);
       assert.ok(

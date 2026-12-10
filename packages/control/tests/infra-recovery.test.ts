@@ -28,6 +28,7 @@ import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -68,7 +69,7 @@ function createScriptedGoalWorkerHarness(): HarnessPlugin {
     async openSession(spec: HarnessSessionSpec) {
       return {
         sessionId: spec.sessionId,
-        async *runTurn(): AsyncIterable<HarnessEvent> {
+        async *runTurn(prompt): AsyncIterable<HarnessEvent> {
           const writeTool = spec.tools.find((t) => t.name === "write_file");
           if (writeTool) {
             await writeTool.execute(
@@ -78,6 +79,15 @@ function createScriptedGoalWorkerHarness(): HarnessPlugin {
               },
               { signal: new AbortController().signal, callId: "call-1" },
             );
+          }
+          if (spec.tools.some((t) => t.name === "submit_attempt")) {
+            await submitWorkerTools(spec.tools, {
+              goalId: "g1",
+              summary: "Submitted candidate patch for verification.",
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: "infra-g",
+            });
           }
           yield { type: "text_delta", delta: "Submitted candidate patch for verification." };
           yield { type: "turn_end", stopReason: "end_turn" };
@@ -322,7 +332,7 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
           async openSession(spec: HarnessSessionSpec) {
             return {
               sessionId: spec.sessionId,
-              async *runTurn(): AsyncIterable<HarnessEvent> {
+              async *runTurn(prompt): AsyncIterable<HarnessEvent> {
                 const writeTool = spec.tools.find((t) => t.name === "write_file");
                 if (writeTool) {
                   await writeTool.execute(
@@ -348,6 +358,15 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
                     machineId: "m-deg",
                     runId: "run-other",
                     outcome: "crash_infra",
+                  });
+                }
+                if (spec.tools.some((t) => t.name === "submit_attempt")) {
+                  await submitWorkerTools(spec.tools, {
+                    goalId: "g1",
+                    summary: "Done.",
+                    prompt,
+                    instructions: spec.instructions,
+                    callIdPrefix: "infra-noop",
                   });
                 }
                 yield { type: "text_delta", delta: "Done." };

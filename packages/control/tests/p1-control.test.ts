@@ -36,6 +36,7 @@ import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -278,6 +279,11 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
             { path: "src/app.c", content: `int main(void) { return 0; } /* v${attemptNum} */\n` },
             { callId: `w-${attemptNum}`, signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g_pass",
+            summary: `attempt ${attemptNum}`,
+            callIdPrefix: `p1-cr-${attemptNum}`,
+          });
           return `attempt ${attemptNum}`;
         }),
         wall: createWallToolsPlugin(),
@@ -407,6 +413,20 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
             machineId,
             outcome: "ok",
           });
+        } else if (payload.kind === "worker_preview") {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId,
+            outcome: "ok",
+            stepResults: (payload.steps ?? []).map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              outcome: "ok" as const,
+              exitCode: 0,
+              durationMs: 5,
+            })),
+          });
         } else if (payload.kind === "experiment") {
           const isBaseline = payload.jobId.includes("base");
           void port.publishJobResult({
@@ -438,13 +458,20 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
       port: 0,
       noAuthLoopback: true,
       trialPollMs: 10,
-      harness: makeHarness(async (spec) => {
+      harness: makeHarness(async (spec, prompt) => {
         if (spec.role !== "worker") return CLEAN_ADVISOR_JSON;
         const wr = spec.tools.find((t) => t.name === "write_file");
         await wr?.execute(
           { path: "src/matmul.mjs", content: "// cache test\nexport const ok = true;\n" },
           { callId: "w-bc", signal: new AbortController().signal },
         );
+        await submitWorkerTools(spec.tools, {
+          goalId: "g_ok",
+          summary: "edited",
+          prompt,
+          instructions: spec.instructions,
+          callIdPrefix: "p1-bc",
+        });
         return "edited";
       }),
       onLog: () => {},
@@ -841,6 +868,14 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
         },
         actor: OWNER_ACTOR,
       });
+      await env.srv.record.dispatch({
+        type: "attempt.submitted",
+        runId,
+        attemptId: "att-prev",
+        laneId: "lane-1",
+        commitRef: "0000000000000000000000000000000000000001",
+        summary: "prior attempt for inspection",
+      });
 
       const observed: {
         sessionId?: string;
@@ -887,6 +922,11 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
             { path: "src/main.c", content: "line1\nupdated\nneedle_token\nline4\n" },
             { callId: "w1", signal: sig },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: "done",
+            callIdPrefix: "p1-sess",
+          });
           return "done";
         }),
         wall: createWallToolsPlugin(),
@@ -1035,13 +1075,13 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
           );
           // Attempting to target a hidden goal must fail closed!
           try {
-            await runExp.execute({ goalIds: ["g_secret"] }, { callId: "rx-sec", signal: sig });
+            await runExp.execute({ goalId: "g_secret" }, { callId: "rx-sec", signal: sig });
           } catch (err) {
             if (isThermiteError(err) && err.code === "FORBIDDEN") hiddenPreviewRejected = true;
           }
           // Public preview returns bounded diagnostics even when invalid, without tripping Breaker 2
           previewResult = (await runExp.execute(
-            { goalIds: ["g_pub"] },
+            { goalId: "g_pub" },
             { callId: "rx-pub", signal: sig },
           )) as Record<string, unknown>;
           return "previewed and submitted";
@@ -1252,6 +1292,11 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
             },
             { callId: "w-beta", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g_beta",
+            summary: "fixed beta",
+            callIdPrefix: "p1-beta",
+          });
           return "fixed beta";
         }),
         wall: createWallToolsPlugin(),
@@ -1414,6 +1459,11 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
             { path: "src/kernel.c", content: "int compute(int x) { return 0; /* stub */ }\n" },
             { callId: "w-stub", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g_pub",
+            summary: "stubbed",
+            callIdPrefix: "p1-hid",
+          });
           return "stubbed";
         }),
         wall: createWallToolsPlugin(),

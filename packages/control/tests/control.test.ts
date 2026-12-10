@@ -18,6 +18,7 @@ import {
 import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 test("@thermite/control resolves workspace @thermite/core version", () => {
   assert.equal(PACKAGE.name, "@thermite/control");
@@ -97,7 +98,7 @@ test("MED-07: restart durability of run.startedAt/maxDurationMs, calibrateAA (aa
     async openSession(spec) {
       return {
         sessionId: spec.sessionId,
-        async *runTurn(_prompt, turnOpts): AsyncIterable<HarnessEvent> {
+        async *runTurn(prompt, turnOpts): AsyncIterable<HarnessEvent> {
           if (spec.role !== "worker") {
             yield { type: "turn_end", stopReason: "end_turn" };
             return;
@@ -117,6 +118,12 @@ test("MED-07: restart durability of run.startedAt/maxDurationMs, calibrateAA (aa
               { callId: "w-med07", signal: new AbortController().signal },
             );
           }
+          await submitWorkerTools(spec.tools, {
+            summary: "med07 edit",
+            prompt,
+            instructions: spec.instructions,
+            callIdPrefix: "med07",
+          });
           yield { type: "text_delta", delta: "ok" };
           yield { type: "turn_end", stopReason: "end_turn" };
         },

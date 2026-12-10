@@ -23,6 +23,7 @@ import { bootControlRuntime } from "../src/runtime.ts";
 import { createControlServer } from "../src/server.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const OWNER_AUTH = (nowMs = Date.now()) => ({
   principalId: "owner-a23",
@@ -193,7 +194,7 @@ describe("Control A2 + A3: Goal WIP preservation, cumulative Teacher prompt, goa
     const sql = await createTestPgSql();
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-a23-door-"));
     const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "a23-door");
-    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data") });
+    const srv = await createControlServer({ sql, dataDir: path.join(tmp, "data"), port: 0 });
     const auth = OWNER_AUTH();
 
     try {
@@ -365,6 +366,13 @@ describe("Control A2 + A3: Goal WIP preservation, cumulative Teacher prompt, goa
         },
         { callId: `w-${workerTurn}`, signal: new AbortController().signal },
       );
+      await submitWorkerTools(spec.tools, {
+        goalId: "g1",
+        summary: `applied turn ${workerTurn}`,
+        prompt,
+        instructions: spec.instructions,
+        callIdPrefix: `a2-${workerTurn}`,
+      });
       yield { type: "text_delta", delta: `applied turn ${workerTurn}` };
       yield { type: "turn_end", stopReason: "end_turn" };
     });
@@ -398,6 +406,22 @@ describe("Control A2 + A3: Goal WIP preservation, cumulative Teacher prompt, goa
 
       let attemptJobIdx = 0;
       await enrollMockRunner(rt, bus, auth, "cpu-a2-rt", async (mid, payload, port) => {
+        if (payload.executionRole === "worker_preview" || payload.kind === "worker_preview") {
+          await port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            stepResults: (payload.steps ?? []).map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              outcome: "ok" as const,
+              exitCode: 0,
+              durationMs: 5,
+            })),
+          });
+          return;
+        }
         if (!payload.attemptId) {
           // Baseline: build fails
           await port.publishJobResult({

@@ -23,6 +23,7 @@ import {
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 function deferred<T = void>() {
   let resolve!: (v: T) => void;
@@ -112,6 +113,13 @@ async function writeKernelEdit(spec: HarnessSessionSpec, tag: string) {
     { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// recovery:${tag}\n` },
     { signal: new AbortController().signal, callId: `call-${tag}` },
   );
+  if (spec.tools.some((t) => t.name === "submit_attempt")) {
+    await submitWorkerTools(spec.tools, {
+      summary: `recovery:${tag}`,
+      instructions: spec.instructions,
+      callIdPrefix: `rec-${tag}`,
+    });
+  }
 }
 
 async function bootRecoveryEnv(opts: {

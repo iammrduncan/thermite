@@ -25,6 +25,7 @@ import {
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileP = promisify(execFile);
 
@@ -67,7 +68,7 @@ function createScriptedMatmulHarness(): HarnessPlugin {
     async openSession(spec) {
       return {
         sessionId: spec.sessionId,
-        async *runTurn(): AsyncIterable<HarnessEvent> {
+        async *runTurn(prompt): AsyncIterable<HarnessEvent> {
           if (
             spec.role === "teacher" ||
             spec.role === "reviewer" ||
@@ -91,6 +92,14 @@ function createScriptedMatmulHarness(): HarnessPlugin {
             { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
             { signal: ac.signal, callId: "call-write-matmul" },
           );
+          if (spec.tools.some((t) => t.name === "submit_attempt")) {
+            await submitWorkerTools(spec.tools, {
+              summary: "Optimized matmul kernel with i-k-j loop unrolling.",
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: "rt-matmul",
+            });
+          }
           yield { type: "text_delta", delta: "Optimized matmul kernel with i-k-j loop unrolling." };
           yield { type: "turn_end", stopReason: "end_turn" };
         },
@@ -380,8 +389,11 @@ describe("Control production runtime (bootControlRuntime)", () => {
       assert.equal(champion.status, "promoted");
       assert.equal(champion.verdict?.outcome, "improve");
 
-      // 3 interleaved AB/BA blocks (6 legs) + 1 held-out case ("held") = 7 dispatched jobs
-      assert.equal(dispatchedJobs.length, 7);
+      // 2 worker_preview jobs (lazy baseline + candidate) + 3 interleaved AB/BA Judge blocks (6 legs) + 1 held-out case ("held") = 9 dispatched jobs (7 Judge)
+      const judgeJobs = dispatchedJobs.filter((j) => j.role !== "worker_preview");
+      const previewJobs = dispatchedJobs.filter((j) => j.role === "worker_preview");
+      assert.equal(previewJobs.length, 2);
+      assert.equal(judgeJobs.length, 7);
       assert.ok(dispatchedJobs.every((j) => j.gitHttpStatus === 200));
 
       // All short-lived job tokens must be revoked once their jobs complete

@@ -45,6 +45,7 @@ import { loadPluginFromDisk } from "../src/plugins/loader.ts";
 import { resolveRunBareRepoPath } from "../src/walls/worktree.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -649,20 +650,23 @@ test("REQ-097: non-destructive live reconcileTopology across code & research mod
   };
 
   const runnerBus = createFakeRunnerBus({
-    onDispatch: (mid, payload) => ({
-      jobId: payload.jobId,
-      runId: payload.runId,
-      machineId: mid,
-      outcome: "ok",
-      exitCode: 0,
-      stepResults: (payload.steps ?? []).map((s) => ({
-        id: s.id,
-        kind: s.kind,
-        outcome: "ok" as const,
-        exitCode: 0,
-        durationMs: 5,
-      })),
-    }),
+    onDispatch: (mid, payload) => {
+      const isBaseline = payload.laneId === "epoch-baseline";
+      return {
+        jobId: payload.jobId,
+        runId: payload.runId,
+        machineId: mid,
+        outcome: isBaseline ? "invalid" : "ok",
+        exitCode: isBaseline ? 1 : 0,
+        stepResults: (payload.steps ?? []).map((s) => ({
+          id: s.id,
+          kind: s.kind,
+          outcome: isBaseline && s.kind === "goal" ? ("invalid" as const) : ("ok" as const),
+          exitCode: isBaseline && s.kind === "goal" ? 1 : 0,
+          durationMs: 5,
+        })),
+      };
+    },
   });
 
   const rt = await bootControlRuntime({
@@ -1470,7 +1474,7 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
     async openSession(spec) {
       return {
         sessionId: spec.sessionId,
-        async *runTurn() {
+        async *runTurn(prompt) {
           if (
             spec.role === "teacher" ||
             spec.role === "reviewer" ||
@@ -1496,6 +1500,18 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
               { callId: `wf-${turnSeq}`, signal: new AbortController().signal },
             );
           }
+          await submitWorkerTools(spec.tools, {
+            summary: `hc edit ${turnSeq}`,
+            prompt,
+            instructions: spec.instructions,
+            ...(jobMode === "fail"
+              ? {
+                  allowRegressionOverride: true,
+                  overrideReason: "Testing Judge maxFailedAttempts handling on regressed candidate",
+                }
+              : {}),
+            callIdPrefix: `p2-hc-${turnSeq}`,
+          });
           yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
         },
         async steer(_text, id) {
@@ -2330,6 +2346,13 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
               { callId: `wf-l2-${lane2WriteSeq}`, signal: new AbortController().signal },
             );
           }
+          await submitWorkerTools(spec.tools, {
+            goalId: "g1",
+            summary: `lane2 edit ${lane2WriteSeq}`,
+            prompt: _prompt,
+            instructions: spec.instructions,
+            callIdPrefix: `p2-l2-${lane2WriteSeq}`,
+          });
           yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
         },
         async steer(_text, id) {
@@ -2342,20 +2365,23 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
   };
 
   const runnerBus = createFakeRunnerBus({
-    onDispatch: (mid, payload) => ({
-      jobId: payload.jobId,
-      runId: payload.runId,
-      machineId: mid,
-      outcome: "ok",
-      exitCode: 0,
-      stepResults: (payload.steps ?? []).map((s) => ({
-        id: s.id,
-        kind: s.kind,
-        outcome: "ok" as const,
-        exitCode: 0,
-        durationMs: 5,
-      })),
-    }),
+    onDispatch: (mid, payload) => {
+      const isBaseline = payload.laneId === "epoch-baseline";
+      return {
+        jobId: payload.jobId,
+        runId: payload.runId,
+        machineId: mid,
+        outcome: isBaseline ? "invalid" : "ok",
+        exitCode: isBaseline ? 1 : 0,
+        stepResults: (payload.steps ?? []).map((s) => ({
+          id: s.id,
+          kind: s.kind,
+          outcome: isBaseline && s.kind === "goal" ? ("invalid" as const) : ("ok" as const),
+          exitCode: isBaseline && s.kind === "goal" ? 1 : 0,
+          durationMs: 5,
+        })),
+      };
+    },
   });
 
   const rt = await bootControlRuntime({
@@ -2537,10 +2563,7 @@ test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU 
             yield { type: "turn_end", stopReason: "cancelled" } as HarnessEvent;
             return;
           }
-          // Call run_experiment (worker_preview) from BOTH lanes simultaneously
-          const previewTool = spec.tools.find((t) => t.name === "run_experiment");
-          assert.ok(previewTool, `${laneId}: expected run_experiment tool`);
-          await previewTool.execute({ build: true }, { callId: `prev-${laneId}`, signal: sig });
+          // Write edit first, then call run_experiment (worker_preview) from BOTH lanes simultaneously, then submit_attempt!
           const writeTool = spec.tools.find((t) => t.name === "write_file");
           assert.ok(writeTool);
           await writeTool.execute(
@@ -2549,6 +2572,18 @@ test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU 
               content: `int f(void) { return ${laneId === "lane-1" ? 2 : 3}; }\n`,
             },
             { callId: `wf-${laneId}`, signal: sig },
+          );
+          const previewTool = spec.tools.find((t) => t.name === "run_experiment");
+          assert.ok(previewTool, `${laneId}: expected run_experiment tool`);
+          await previewTool.execute(
+            { goalId: "g1", build: true },
+            { callId: `prev-${laneId}`, signal: sig },
+          );
+          const submitTool = spec.tools.find((t) => t.name === "submit_attempt");
+          assert.ok(submitTool, `${laneId}: expected submit_attempt tool`);
+          await submitTool.execute(
+            { goalId: "g1", summary: `pool pin edit from ${laneId}` },
+            { callId: `sub-${laneId}`, signal: sig },
           );
           yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
         },

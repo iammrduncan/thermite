@@ -312,9 +312,14 @@ test("scheduler propagates turn_end error/cancelled instead of masking as 'No ch
       assert.equal(savedCreds.refreshToken, "refreshed-refresh-token");
       assert.equal(savedCreds.expiresAt, 1_999_999_999_000);
       assert.ok(
-        capturedInstructions.includes("list_files") && capturedInstructions.includes("edit_file"),
+        capturedInstructions.includes("list_files") &&
+          capturedInstructions.includes("read_file") &&
+          capturedInstructions.includes("edit_file") &&
+          capturedInstructions.includes("write_file"),
       );
-      assert.ok(capturedPrompt.includes("read_file") && capturedPrompt.includes("write_file"));
+      assert.ok(
+        capturedPrompt.includes("run_experiment") && capturedPrompt.includes("submit_attempt"),
+      );
       await client.call("runs.close", { runId: run.runId, reason: "done" });
     } finally {
       await rt.close();

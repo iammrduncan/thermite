@@ -26,6 +26,7 @@ import {
   registerDefaultJudge,
 } from "../src/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = path.resolve(process.cwd(), "packages/cli/src/bin.ts");
@@ -137,10 +138,20 @@ function makeHarness(): HarnessPlugin {
     async openSession(spec) {
       return {
         sessionId: spec.sessionId,
-        async *runTurn(_p, opts): AsyncIterable<HarnessEvent> {
+        async *runTurn(prompt, opts): AsyncIterable<HarnessEvent> {
           const sig = { signal: opts?.signal ?? new AbortController().signal, callId: "c1" };
           const wf = spec.tools.find((t) => t.name === "write_file");
           if (wf) await wf.execute({ path: "kernel.txt", content: `att=${spec.attemptId}\n` }, sig);
+          if (spec.tools.some((t) => t.name === "submit_attempt")) {
+            const goalId = spec.attemptId === "g-att-1" ? "tests" : "speed";
+            await submitWorkerTools(spec.tools, {
+              goalId,
+              summary: `done ${spec.attemptId ?? ""}`,
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: `crh-${spec.attemptId ?? "x"}`,
+            });
+          }
           const cite = spec.tools.find((t) => t.name === "record_citation");
           if (cite) {
             const ls = spec.tools.find((t) => t.name === "list_sources");
@@ -286,6 +297,7 @@ describe("Campaign Run Home (Control + CLI)", () => {
         repoId: "goal-repo",
         machineId: "m1",
         goals,
+        goalValidation: "all" as const,
         instructions: "opt",
         prompt: "go",
       };
@@ -308,7 +320,13 @@ describe("Campaign Run Home (Control + CLI)", () => {
       assert.equal(att1?.goalChecks?.find((c) => c.goalId === "speed")?.passed, false);
 
       [tokVal, revMode] = [135, "clean"];
-      await engine.runGoalAttempt({ ...req0, laneId: "lane-1", attemptId: "g-att-2" });
+      const a2 = await engine.runGoalAttempt({
+        ...req0,
+        laneId: "lane-1",
+        attemptId: "g-att-2",
+        baseRef: a1.commitRef,
+        parentId: "g-att-1",
+      });
       const after2 = await env.client.call("runs.get", { runId });
       assert.deepEqual(
         after2.goals?.map((g) => g.status),
@@ -316,7 +334,13 @@ describe("Campaign Run Home (Control + CLI)", () => {
       );
 
       audMode = "clean";
-      await engine.runGoalAttempt({ ...req0, laneId: "lane-2", attemptId: "g-att-3" });
+      await engine.runGoalAttempt({
+        ...req0,
+        laneId: "lane-2",
+        attemptId: "g-att-3",
+        baseRef: a2.commitRef,
+        parentId: "g-att-2",
+      });
       const after3 = await env.client.call("runs.get", { runId });
       assert.deepEqual(after3.goalSummary, {
         met: 3,

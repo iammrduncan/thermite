@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { createUser } from "@nats-io/nkeys";
-import { isThermiteError } from "@thermite/core/errors";
 import type * as M from "@thermite/core/machine";
 import { createPluginHost, type HarnessEvent, type HarnessPlugin } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
@@ -23,6 +22,7 @@ import {
 import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const OWNER_ACTOR = { principalId: "owner-t1", principalKind: "owner_session" as const };
 const OWNER_AUTH = (nowMs = Date.now()) => ({
@@ -348,6 +348,11 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
             },
             { callId: "w-f1", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: passDet ? "det-fail" : "det-ok",
+            summary: `f1 passDet=${passDet}`,
+            callIdPrefix: `f1-${passDet ? "2" : "1"}`,
+          });
           return { text: "edited" };
         }),
         wall: createWallToolsPlugin(),
@@ -395,6 +400,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         snapshotDir: env.snapshotDir,
         build: "make",
         goals,
+        goalValidation: "all",
         instructions: "Work",
         prompt: "Work",
       });
@@ -429,6 +435,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         snapshotDir: env.snapshotDir,
         build: "make",
         goals,
+        goalValidation: "all",
         instructions: "Work",
         prompt: "Work",
       });
@@ -474,7 +481,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       noAuthLoopback: true,
       autoResumeRuns: false,
       trialPollMs: 15,
-      harness: makeHarness(async (spec) => {
+      harness: makeHarness(async (spec, prompt) => {
         if (spec.role !== "worker") {
           return {
             text: JSON.stringify({
@@ -493,6 +500,12 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
           },
           { callId: `w-${turnNum}`, signal: new AbortController().signal },
         );
+        await submitWorkerTools(spec.tools, {
+          summary: `turn ${turnNum}`,
+          prompt,
+          instructions: spec.instructions,
+          callIdPrefix: `f2-${turnNum}`,
+        });
         return { text: `turn ${turnNum}` };
       }),
     });
@@ -505,6 +518,20 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         auth,
         "runner-f2",
         (_mid, payload, port) => {
+          if (payload.executionRole === "worker_preview" || payload.kind === "worker_preview") {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: _mid,
+              outcome: "ok",
+              stepResults: (payload.steps ?? []).map((s) => ({
+                id: s.id,
+                kind: s.kind,
+                outcome: "ok" as const,
+                exitCode: 0,
+              })),
+            });
+            return;
+          }
           if (payload.laneId === "epoch-baseline") {
             void port.publishJobResult({
               jobId: payload.jobId,
@@ -694,6 +721,11 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
             { path: "src/beta.js", content: "export const b = 1;\n" },
             { callId: "w-a", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g_beta",
+            summary: "edit beta on HEAD",
+            callIdPrefix: "f3-a",
+          });
           return { text: "edit beta on HEAD" };
         }),
         wall: createWallToolsPlugin(),
@@ -724,6 +756,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         laneId: "lane-2",
         repoId,
         baseRef: headSha,
+        forceBase: true,
         editablePaths: ["src/**"],
         machineId: "m-t1",
         deviceIds: ["cpu-0"],
@@ -823,6 +856,11 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
             { path: "src/beta.js", content: "export const b = 2;\n" },
             { callId: "w-b", signal: new AbortController().signal },
           );
+          await submitWorkerTools(spec.tools, {
+            goalId: "g_beta",
+            summary: "hop2 touches only beta",
+            callIdPrefix: "f3-b",
+          });
           return { text: "hop2 touches only beta" };
         }),
         wall: createWallToolsPlugin(),
@@ -921,27 +959,27 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
           },
         });
 
-        await assert.rejects(
-          () =>
-            engine.runGoalAttempt({
-              runId,
-              attemptId,
-              laneId: "lane-1",
-              repoId,
-              editablePaths: ["src/**"],
-              machineId: "m-t1",
-              deviceIds: ["cpu-0"],
-              snapshotDir: env.snapshotDir,
-              goals: [{ id: "g1", run: "true" }],
-              instructions: "Work",
-              prompt: "Work",
-            }),
-          (err: unknown) => {
-            assert.ok(isThermiteError(err), "expected ThermiteError");
-            assert.match(err.message, new RegExp(stopReason));
-            return true;
-          },
-          `stopReason="${stopReason}" must reject without submitting to Judge`,
+        const truncRes = await engine.runGoalAttempt({
+          runId,
+          attemptId,
+          laneId: "lane-1",
+          repoId,
+          editablePaths: ["src/**"],
+          machineId: "m-t1",
+          deviceIds: ["cpu-0"],
+          snapshotDir: env.snapshotDir,
+          goals: [{ id: "g1", run: "true" }],
+          instructions: "Work",
+          prompt: "Work",
+        });
+        assert.equal(
+          "turnOutcome" in truncRes ? truncRes.turnOutcome : undefined,
+          "wip_checkpointed",
+          `stopReason="${stopReason}" must auto-checkpoint WIP without submitting to Judge`,
+        );
+        assert.equal(
+          "contextFull" in truncRes ? truncRes.contextFull : undefined,
+          stopReason === "context_full",
         );
 
         assert.equal(
@@ -1021,7 +1059,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
             });
           }, 150);
           const raw = await runExp.execute(
-            {},
+            { goalId: "g1" },
             { callId: "prev-1", signal: new AbortController().signal },
           );
           previewResult =
@@ -1097,7 +1135,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
           const runExp = spec.tools.find((t) => t.name === "run_experiment");
           assert.ok(runExp);
           const raw = await runExp.execute(
-            {},
+            { goalId: "g1" },
             { callId: "prev-2", signal: new AbortController().signal },
           );
           retiredPreviewResult =
@@ -1170,7 +1208,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
           const runExp = spec.tools.find((t) => t.name === "run_experiment");
           assert.ok(runExp);
           const raw = await runExp.execute(
-            {},
+            { goalId: "g1" },
             { callId: "prev-3", signal: new AbortController().signal },
           );
           expiredPreviewResult =

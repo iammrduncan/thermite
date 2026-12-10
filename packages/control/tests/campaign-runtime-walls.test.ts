@@ -29,6 +29,7 @@ import {
 import { buildWorkerPrompts } from "../src/runtime.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const TEST_MODEL_CFG: HarnessModelConfig = {
   model: { id: "mock-model" },
@@ -790,6 +791,11 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
               { path: "src/main.c", content: `int main(){return ${editCounter};}\n` },
               { signal: new AbortController().signal, callId: `w-${editCounter}` },
             );
+            await submitWorkerTools(spec.tools, {
+              goalId: "smoke",
+              summary: `edit ${editCounter}`,
+              callIdPrefix: `steps-${editCounter}`,
+            });
             yield { type: "text_delta", delta: `edit ${editCounter}` };
             yield { type: "turn_end", stopReason: "end_turn" };
           },
@@ -923,6 +929,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
         deviceIds: ["cpu-0"],
         build: "gcc src/main.c -o app",
         check: "./app --self-check",
+        goalValidation: "all" as const,
         goals,
         instructions: "Optimize app",
         prompt: "Improve app",
@@ -962,7 +969,12 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       // and must NOT invoke the LLM reviewer panel, clean-room sweep, or open spurious audit_hold needs.
       const revBeforeBuildFail = reviewerCalls;
       modeScenario = "build_fail";
-      const failRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-bfail" });
+      const failRes = await engine.runGoalAttempt({
+        ...baseGoalReq,
+        attemptId: "att-step-bfail",
+        baseRef: passRes.commitRef,
+        parentId: "att-step-pass",
+      });
       assert.equal(seenSteps.length, 3);
       assert.equal(failRes.abortedBySwitch, false);
       assert.equal(failRes.verdict?.outcome, "fail");
@@ -990,7 +1002,12 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       // C. crash_infra short-circuits with zero reviewer invocation and zero audit_hold
       const revBefore = reviewerCalls;
       modeScenario = "crash_infra";
-      const crashRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-crash" });
+      const crashRes = await engine.runGoalAttempt({
+        ...baseGoalReq,
+        attemptId: "att-step-crash",
+        baseRef: passRes.commitRef,
+        parentId: "att-step-pass",
+      });
       assert.equal(seenSteps.length, 4);
       assert.equal(crashRes.verdict, undefined);
       assert.equal("jobOutcome" in crashRes ? crashRes.jobOutcome : undefined, "crash_infra");
@@ -1277,7 +1294,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
     });
     assert.match(previewInstr, /virtual shell/i);
     assert.match(previewInstr, /run_experiment/);
-    assert.match(previewInstr, /build.*check.*goalIds|goalIds/i);
+    assert.match(previewInstr, /goalId.*build.*check|build.*check/i);
   });
 
   test("HIGH-12: failed Epoch 2 epochBaseline retries on runs.resume before any worker trial runs", async () => {
@@ -1328,7 +1345,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             workerTurns += 1;
             const run = targetRunId ? rtRef?.server.record.getState().runs[targetRunId] : undefined;
             if (run?.epochBaseline && run.epochBaseline.status !== "measured") {
@@ -1343,6 +1360,14 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
                 },
                 { callId: `w-${workerTurns}`, signal: new AbortController().signal },
               );
+            }
+            if (spec.role === "worker") {
+              await submitWorkerTools(spec.tools, {
+                summary: `h12-${workerTurns}`,
+                prompt,
+                instructions: spec.instructions,
+                callIdPrefix: `h12-${workerTurns}`,
+              });
             }
             yield { type: "text_delta", delta: "ok" };
             yield { type: "turn_end", stopReason: "end_turn" };
@@ -1570,13 +1595,21 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             const wr = spec.tools.find((t) => t.name === "write_file");
             if (wr) {
               await wr.execute(
                 { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// sync\n` },
                 { callId: "w-sync", signal: new AbortController().signal },
               );
+            }
+            if (spec.role === "worker") {
+              await submitWorkerTools(spec.tools, {
+                summary: "sync edit",
+                prompt,
+                instructions: spec.instructions,
+                callIdPrefix: "h12sync",
+              });
             }
             yield { type: "text_delta", delta: "ok" };
             yield { type: "turn_end", stopReason: "end_turn" };

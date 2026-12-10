@@ -23,6 +23,7 @@ import {
 import { resolvePluginsDir } from "../src/plugins/loader.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const GIB = 1024 * 1024 * 1024;
 const ip4 = (...o: number[]) => o.join(".");
@@ -938,13 +939,22 @@ test("Runtime multi-machine dispatch: concurrent lanes across resources.machines
       async openSession(spec) {
         return {
           sessionId: spec.sessionId,
-          async *runTurn() {
+          async *runTurn(prompt) {
             const writeTool = spec.tools.find((t) => t.name === "write_file");
             if (writeTool) {
               await writeTool.execute(
                 { path: "matmul.mjs", content: `export const tag = "${spec.sessionId}";\n` },
                 { signal: new AbortController().signal, callId: "c1" },
               );
+            }
+            if (spec.role === "worker") {
+              await submitWorkerTools(spec.tools, {
+                summary: `edit ${spec.sessionId}`,
+                prompt,
+                instructions: spec.instructions,
+                runPreview: false,
+                callIdPrefix: `mn-${spec.sessionId}`,
+              });
             }
             yield { type: "turn_end", stopReason: "end_turn" } as const;
           },
@@ -1007,6 +1017,7 @@ test("Runtime multi-machine dispatch: concurrent lanes across resources.machines
       });
       const run = await client.call("runs.start", {
         campaignId: cmp.campaignId,
+        configOverrides: { parallelism: { submissionGate: "explicit_only" } },
         resources: {
           machines: [
             { machineId: m1, cpuCores: 3, memoryMb: 4096 },

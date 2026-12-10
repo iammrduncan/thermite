@@ -18,7 +18,7 @@ import {
   parseCampaignHandoffV1,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
-import { normalizeManifestResearchQuestions } from "@thermite/core/campaign";
+import { normalizeManifestResearchQuestions, selectNextGoalForLane } from "@thermite/core/campaign";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type ArtifactStorageTarget,
@@ -34,6 +34,7 @@ import {
   DEFAULT_BUILD_CACHE_MOUNT_PATH,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
   DEFAULT_PREWARM_TIMEOUT_MS,
+  DEFAULT_WORKER_MAX_REGRESSION_PCT,
   deviceMatchesPool,
   type ExternalMachineLease,
   type GpuIsolationMode,
@@ -147,6 +148,7 @@ import {
   createCampaignEngine,
   createKbBridge,
   createTrialRecoveryTracker,
+  type EngineAuditEntry,
   type EngineKbContext,
   type EngineKbRole,
   evaluateGoalSteps,
@@ -1247,8 +1249,11 @@ function buildJobCommand(manifest: CampaignManifest, ctx: JobRunContext, matmulJ
     THERMITE_JOB_ROLE: ctx.role ?? "measure",
     ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
   };
-  const buildCmd = manifest.build?.trim() || "";
+  const buildCmd = ctx.skipBuild ? "" : manifest.build?.trim() || "";
   if (ctx.command) {
+    if (ctx.rawCommand) {
+      return { command: ["sh", "-c", ctx.command] as const, env };
+    }
     const script = buildCmd ? `set -e; ${buildCmd} && ${ctx.command}` : ctx.command;
     return { command: ["sh", "-c", script] as const, env };
   }
@@ -1258,7 +1263,7 @@ function buildJobCommand(manifest: CampaignManifest, ctx: JobRunContext, matmulJ
     Object.values(cases).find((c) => !c.hidden) ??
     {};
   let runCmd = expandTemplate(manifest.run ?? "true", chosen);
-  let checkCmd = manifest.check ? expandTemplate(manifest.check, chosen) : "";
+  let checkCmd = ctx.skipCheck ? "" : manifest.check ? expandTemplate(manifest.check, chosen) : "";
   const setup = ["OUT=$(mktemp -d)"];
   if (matmulJudge) {
     env.THERMITE_BENCH_B64 = Buffer.from(
@@ -1378,6 +1383,13 @@ export type WorkerPromptContext = Readonly<{
   cumulativeDiffStat?: string;
   claimedIdea?: IdeaState;
   enableWorkerPreview?: boolean;
+  activeGoalId?: string;
+  activeGoalCompeting?: boolean;
+  activeIdeaId?: string;
+  workerDeviceLabel?: string;
+  judgeDeviceLabel?: string;
+  workerProbeEnabled?: boolean;
+  wipHandoff?: boolean;
 }>;
 
 function formatRecentRunnerFeedback(
@@ -1520,12 +1532,31 @@ export function buildWorkerPrompts(
   extra?: WorkerPromptContext,
 ) {
   const editable = manifest.editable_paths.join(", ");
-  const previewNote = extra?.enableWorkerPreview
-    ? " Local bash is a lightweight virtual shell without compilers, Python, or GPUs; call run_experiment (passing build, check, and/or goalIds; when goalIds is non-empty and check is omitted, check defaults to false for fast targeted iteration) mid-turn to compile, syntax-check, and validate targeted public checks inside the provisioned container before ending your turn instead of submitting blind."
+  const lane = extra?.laneId ? run.lanes[extra.laneId] : undefined;
+  const focusGoalId =
+    manifest.mode === "goal" ? (extra?.activeGoalId ?? lane?.activeGoalId) : undefined;
+  const focusIdeaId =
+    manifest.mode === "hill_climb"
+      ? (extra?.activeIdeaId ?? extra?.claimedIdea?.ideaId ?? lane?.activeIdeaId)
+      : undefined;
+  const maxRegressPct = Math.round(
+    (run.config.parallelism?.workerMaxRegressionPct ?? DEFAULT_WORKER_MAX_REGRESSION_PCT) * 100,
+  );
+  const probeHint = extra?.workerProbeEnabled
+    ? " You may also call run_probe({ command, timeoutMs? }) for offline diagnostic commands on the worker device (never satisfies the submit_attempt gate)."
     : "";
-  const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with read_attempt_diff/read_attempt_logs, enqueue follow-up leads with propose_idea, and apply concrete changes to the editable paths using edit_file or write_file before ending your turn.${previewNote} Do not finish without modifying files.`;
+  const previewNote = extra?.enableWorkerPreview
+    ? manifest.mode === "goal"
+      ? ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ goalId: "${focusGoalId ?? "<activeGoalId>"}", build: true, check: true }) (build and check default to true) before calling submit_attempt({ goalId: "${focusGoalId ?? "<activeGoalId>"}", summary }).${probeHint}`
+      : ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ ideaId: "${focusIdeaId ?? "<ideaId>"}" }) (lazily caches a worker-device baseline and enforces the ${maxRegressPct}% soft regression guard) before calling submit_attempt({ ideaId: "${focusIdeaId ?? "<ideaId>"}", summary }) or discard_wip({ reason, ideaId }).${probeHint}`
+    : "";
+  const explicitLoopGuide =
+    manifest.mode === "goal"
+      ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, discard_wip({ reason }) to shelve a dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence, goalId }) for genuine external missing-asset/env blockers.`
+      : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) for genuine external blockers.`;
+  const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with list_attempts and read_attempt_diff/read_attempt_logs (accepts full ID or >= 6-char prefix), enqueue follow-up leads with propose_idea, and apply concrete edits inside editable_paths using edit_file or write_file.${previewNote} ${explicitLoopGuide}`;
   const remoteExecNote =
-    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). After you finish editing files, Thermite automatically commits your patch and runs build, check, and evaluation commands remotely inside the provisioned runner container. Never stop or submit blocker documents because tools, GPUs, or mounted paths are absent locally — diagnose the code and runner feedback and apply concrete code fixes. Never fabricate fake metrics or synthetic receipts, AND never submit refusal stubs that unconditionally raise/exit because a runtime, CLI, or telemetry hook does not exist yet: you own the code inside editable_paths, so implement any missing runtime, CLI, or telemetry hooks directly in source and wire the harness to execute real verification.";
+    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs — diagnose the code and runner feedback and apply concrete code fixes (use escalate_blocker only when remote runner evidence proves an unfixable missing asset or broken container environment). Never fabricate fake metrics or synthetic receipts, AND never submit refusal stubs that unconditionally raise/exit because a runtime, CLI, or telemetry hook does not exist yet: you own the code inside editable_paths, so implement any missing runtime, CLI, or telemetry hooks directly in source and wire the harness to execute real verification.";
 
   const envParts: string[] = [];
   for (const m of manifest.runtime?.mounts ?? []) {
@@ -1541,9 +1572,15 @@ export function buildWorkerPrompts(
   if (manifest.build) contextLines.push(`Runner build command: \`${manifest.build}\``);
   if (manifest.check) contextLines.push(`Runner check command: \`${manifest.check}\``);
   if (envParts.length) contextLines.push(`Runner mounts & env: ${envParts.join(", ")}`);
+  if (extra?.workerDeviceLabel || extra?.judgeDeviceLabel) {
+    const parts = [
+      extra.workerDeviceLabel ? `worker=${extra.workerDeviceLabel}` : "",
+      extra.judgeDeviceLabel ? `judge=${extra.judgeDeviceLabel}` : "",
+    ].filter(Boolean);
+    if (parts.length) contextLines.push(`Devices: ${parts.join(", ")}`);
+  }
 
   if (manifest.mode === "goal") {
-    const lane = extra?.laneId ? run.lanes[extra.laneId] : undefined;
     const frontierAttemptId =
       lane?.frontierAttemptId ?? run.bestFrontierAttemptId ?? run.frontierAttemptId;
     const frontierStage = lane?.frontierStage ?? run.frontierStage ?? run.epochBaseline?.stage;
@@ -1582,6 +1619,29 @@ export function buildWorkerPrompts(
     }
   }
 
+  if (lane?.wipCommitRef || extra?.wipHandoff) {
+    const lp = lane?.lastPreview;
+    const lpDesc = lp
+      ? `lastPreview=${lp.outcome} (tree=${lp.treeHash.slice(0, 10)}${
+          lp.targetGoalId ? `, goal=${lp.targetGoalId}` : ""
+        }${lp.targetIdeaId ? `, idea=${lp.targetIdeaId}` : ""}${
+          lp.primary !== undefined ? `, primary=${lp.primary}` : ""
+        }${
+          lp.relativeDeltaPct !== undefined
+            ? `, delta=${lp.relativeDeltaPct >= 0 ? "+" : ""}${lp.relativeDeltaPct.toFixed(2)}%`
+            : ""
+        })`
+      : "lastPreview=none";
+    const handoffHeader = extra?.wipHandoff
+      ? "WIP Handoff (session rolled after context_full — your draft edits are already loaded in the worktree):"
+      : "Active Lane WIP Draft (already loaded in your worktree — continue iterating from here):";
+    contextLines.push(
+      `${handoffHeader}\n- draftCommit=${lane?.wipCommitRef ? lane.wipCommitRef.slice(0, 12) : "clean"}, wipTurns=${lane?.wipTurns ?? 0}, noSubmitTurns=${lane?.noSubmitTurns ?? 0}, ${lpDesc}${
+        lane?.wipSummary ? `\n- lastSummary: ${lane.wipSummary}` : ""
+      }\n- Next: verify with run_experiment and conclude via submit_attempt, discard_wip, or escalate_blocker.`,
+    );
+  }
+
   if (extra?.claimedIdea) {
     const idea = extra.claimedIdea;
     const ideaLines = [
@@ -1616,15 +1676,53 @@ export function buildWorkerPrompts(
 
   if (manifest.mode === "goal") {
     const publicGoals = (manifest.goals ?? []).filter((g) => g.hidden !== true);
-    const lines = publicGoals.map((g) => {
+    const metSet = new Set(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
+    const blockedSet = new Set(run.blockedGoalIds ?? []);
+    const allDetMet = publicGoals.filter((g) => g.review !== true).every((g) => metSet.has(g.id));
+    const otherLaneByGoal = new Map<string, string>();
+    for (const [lid, otherLane] of Object.entries(run.lanes)) {
+      if (lid === extra?.laneId || otherLane.status === "paused" || !otherLane.activeGoalId)
+        continue;
+      if (!otherLaneByGoal.has(otherLane.activeGoalId)) {
+        otherLaneByGoal.set(otherLane.activeGoalId, lid);
+      }
+    }
+    const dagLines = publicGoals.map((g) => {
       const th =
         g.metric && g.op && g.value !== undefined ? ` (${g.metric} ${g.op} ${g.value})` : "";
       const cmdDesc = g.run.trim() ? `\`${g.run}\`` : "(LLM review criteria)";
-      return `- ${g.id}: ${cmdDesc}${th}`;
+      const unmetDeps = (g.dependsOn ?? []).filter((d) => !metSet.has(d));
+      const statusLabel = metSet.has(g.id)
+        ? "met"
+        : focusGoalId === g.id
+          ? extra?.activeGoalCompeting || lane?.activeGoalCompeting
+            ? "active [this lane, competing]"
+            : "active [this lane]"
+          : blockedSet.has(g.id)
+            ? "blocked"
+            : otherLaneByGoal.has(g.id)
+              ? `active [other lane: ${otherLaneByGoal.get(g.id)}]`
+              : unmetDeps.length > 0
+                ? `waiting on: [${unmetDeps.join(", ")}]`
+                : g.review === true && !allDetMet
+                  ? "review"
+                  : "ready";
+      return `- ${g.id} [${statusLabel}]: ${cmdDesc}${th}`;
     });
+    const focusSpec = focusGoalId ? publicGoals.find((g) => g.id === focusGoalId) : undefined;
+    const spotlightBlock = focusSpec
+      ? (() => {
+          const th =
+            focusSpec.metric && focusSpec.op && focusSpec.value !== undefined
+              ? ` | threshold: ${focusSpec.metric} ${focusSpec.op} ${focusSpec.value}`
+              : "";
+          const cmd = focusSpec.run.trim() ? `\`${focusSpec.run}\`` : "(LLM review criteria)";
+          return `\n\nSpotlight Focus Goal (${focusSpec.id}):\n- Command: ${cmd}${th}\n- Workflow: implement the fix inside ${editable}, verify with run_experiment({ goalId: "${focusSpec.id}", check: true }), and when passing call submit_attempt({ goalId: "${focusSpec.id}", summary: "..." }).`;
+        })()
+      : "";
     return {
-      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote} Satisfy all goal checks.`,
-      prompt: `Attempt #${attemptNum} for run ${run.runId}. Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to satisfy every goal:\n${lines.join("\n")}${contextBlock}`,
+      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote} Focus on your assigned goal until verified and submitted.`,
+      prompt: `Turn #${attemptNum} for run ${run.runId}. Goal DAG status:\n${dagLines.join("\n")}${spotlightBlock}${contextBlock}`,
     };
   }
   const dir = (manifest.score?.direction ?? "min") === "min" ? "minimize" : "maximize";
@@ -1632,9 +1730,12 @@ export function buildWorkerPrompts(
   const champ = run.championAttemptId
     ? `Current champion: ${run.championAttemptId}. Build on it to further improve.`
     : "No champion yet; establish the first statistically verified improvement over baseline.";
+  const ideaSpotlight = focusIdeaId
+    ? `Active claimed ideaId: "${focusIdeaId}". Verify changes with run_experiment({ ideaId: "${focusIdeaId}" }) and conclude with submit_attempt({ ideaId: "${focusIdeaId}", summary }) or discard_wip({ ideaId: "${focusIdeaId}", reason }).`
+    : `No ideaId is currently claimed on this lane. Before calling run_experiment or submit_attempt, call propose_idea({ title, hypothesis, claimForSelf: true }) to register and claim your ideaId, then run_experiment({ ideaId }) and submit_attempt({ ideaId, summary }) (or discard_wip({ ideaId, reason }) if it regresses).`;
   return {
     instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${metricName}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote}`,
-    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${metricName}".${contextBlock}`,
+    prompt: `Turn #${attemptNum} for run ${run.runId}. ${champ}\n${ideaSpotlight}${contextBlock}`,
   };
 }
 
@@ -3883,6 +3984,9 @@ export async function bootControlRuntime(
           },
         });
       };
+      const recordEngineAudit = async (entry: EngineAuditEntry) => {
+        await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date(clock.now()).toISOString()},${entry.action},${entry.capability},${entry.principalId},${entry.principalKind},${entry.grantId ?? null},${entry.ok},${entry.errorCode ?? null},${JSON.stringify(entry.scope ?? {})}::jsonb)`;
+      };
       const engineHooks = {
         now: () => clock.now(),
         modelConfig: resolveModel,
@@ -3893,6 +3997,7 @@ export async function bootControlRuntime(
         onRecordResearch,
         readAttemptDiff,
         readAttemptLogs,
+        recordAudit: recordEngineAudit,
         getAgentExtensionApprovals,
         isOfflineMode,
         getCampaignExtensions,
@@ -4553,6 +4658,7 @@ export async function bootControlRuntime(
         }),
       );
 
+      const inFlightJudges = new Set<Promise<void>>();
       try {
         const jobEpoch = randomBytes(3).toString("hex");
         const scopeJobId = (id: string) => (id.startsWith("job:") ? `${id}_${jobEpoch}` : id);
@@ -4794,32 +4900,68 @@ export async function bootControlRuntime(
               env,
               limits,
             };
+            let capturedOutput = "";
+            let capturedBytes = 0;
+            let capturedTruncated = false;
+            const captureLimitBytes = 64 * 1024;
+            const unsubCapture = ctx.captureOutput
+              ? logIngestWriter.subscribe((frame) => {
+                  if (frame.jobId !== jobId || !frame.message) return;
+                  const chunkText = `${frame.message}\n`;
+                  if (capturedBytes >= captureLimitBytes) {
+                    capturedTruncated = true;
+                    return;
+                  }
+                  const chunkBytes = Buffer.byteLength(chunkText, "utf8");
+                  if (capturedBytes + chunkBytes <= captureLimitBytes) {
+                    capturedOutput += chunkText;
+                    capturedBytes += chunkBytes;
+                  } else {
+                    const remain = Math.max(0, captureLimitBytes - capturedBytes);
+                    if (remain > 0) {
+                      capturedOutput += Buffer.from(chunkText, "utf8")
+                        .subarray(0, remain)
+                        .toString("utf8")
+                        .replace(/\uFFFD+$/, "");
+                      capturedBytes = captureLimitBytes;
+                    }
+                    capturedTruncated = true;
+                  }
+                })
+              : null;
+            const jobStartedAt = clock.now();
             const waiter = waitForJobResult(jobId, targetMid, timeoutMs, signal);
             // Attach rejection handler immediately so aborting while dispatchJob is awaiting
             // never triggers Node's fatal unhandledRejection event (#341).
             void waiter.catch(() => {});
-            if (!isNonExclusiveFractionalLease(finalLease)) {
-              await waitForDevicesDrained(targetMid, deviceIds, signal);
-            }
-            if (signal.aborted || closed) {
-              const p = pendingJobs.get(jobId);
-              if (p) {
-                p.cleanup();
-                pendingJobs.delete(jobId);
-              }
-              return { outcome: "cancelled", passed: false };
-            }
+            let r: JobResultMessage;
             try {
-              await rawBus.dispatchJob(targetMid, payload);
-            } catch (dispatchErr) {
-              const p = pendingJobs.get(jobId);
-              if (p) {
-                p.cleanup();
-                pendingJobs.delete(jobId);
+              if (!isNonExclusiveFractionalLease(finalLease)) {
+                await waitForDevicesDrained(targetMid, deviceIds, signal);
               }
-              throw dispatchErr;
+              if (signal.aborted || closed) {
+                const p = pendingJobs.get(jobId);
+                if (p) {
+                  p.cleanup();
+                  pendingJobs.delete(jobId);
+                }
+                return { outcome: "cancelled", passed: false };
+              }
+              try {
+                await rawBus.dispatchJob(targetMid, payload);
+              } catch (dispatchErr) {
+                const p = pendingJobs.get(jobId);
+                if (p) {
+                  p.cleanup();
+                  pendingJobs.delete(jobId);
+                }
+                throw dispatchErr;
+              }
+              r = await waiter;
+            } finally {
+              unsubCapture?.();
             }
-            const r = await waiter;
+            const jobDurationMs = Math.max(0, clock.now() - jobStartedAt);
             // Skip waitForDevicesDrained for non-exclusive fractional jobs; keep strict drain for exclusive/MIG jobs.
             if (!isNonExclusiveFractionalLease(finalLease)) {
               await waitForDevicesDrained(targetMid, deviceIds, signal);
@@ -4885,6 +5027,11 @@ export async function bootControlRuntime(
               ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
               ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
               ...(stepResults ? { stepResults } : {}),
+              ...(typeof r.exitCode === "number" ? { exitCode: r.exitCode } : {}),
+              durationMs: jobDurationMs,
+              ...(ctx.captureOutput
+                ? { output: capturedOutput, truncated: capturedTruncated }
+                : {}),
               passed: r.outcome === "ok",
             };
           } catch (err) {
@@ -5623,11 +5770,75 @@ export async function bootControlRuntime(
           });
         };
 
+        const handleJudgeOutcome = async (
+          res: Readonly<{
+            verdict?: { outcome: string; metrics?: { primary?: number } };
+            promoted: boolean;
+            held: boolean;
+          }>,
+          attemptId: string,
+          laneId: string,
+          curManifest: CampaignManifest,
+        ): Promise<{ stopLane: boolean }> => {
+          if (res.verdict !== undefined) {
+            completedAttempts += 1;
+          } else {
+            claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+          }
+          publishLive(runId, {
+            type: "control.attempt_done",
+            attemptId,
+            verdict: res.verdict?.outcome ?? "failed",
+            promoted: res.promoted,
+          });
+          if (epochManifest.mode === "goal" && res.promoted) {
+            await markCompletedOnce("goal_achieved");
+            return { stopLane: true };
+          }
+          if (epochManifest.mode === "hill_climb") {
+            const postRunState = rec.getState().runs[runId];
+            const primaryVal = res.verdict?.metrics?.primary;
+            const scoreTarget = curManifest.score?.target;
+            if (
+              res.promoted &&
+              scoreTarget !== undefined &&
+              primaryVal !== undefined &&
+              isHillClimbMetricTargetMet(
+                primaryVal,
+                scoreTarget,
+                curManifest.score?.targetOp ??
+                  (curManifest.score?.direction === "min" ? "<=" : ">="),
+              )
+            ) {
+              await markCompletedOnce(HILL_CLIMB_TARGET_COMPLETION_REASON);
+              return { stopLane: true };
+            }
+            if (postRunState && isHillClimbMaxFailedAttemptsReached(postRunState)) {
+              await markCompletedOnce(HILL_CLIMB_MAX_FAILED_COMPLETION_REASON);
+              return { stopLane: true };
+            }
+          }
+          const latestMax = effectiveMaxAttempts(rec.getState().runs[runId]);
+          if (latestMax !== undefined && completedAttempts >= latestMax) {
+            await markCompletedOnce("max_attempts_reached");
+            return { stopLane: true };
+          }
+          if (res.held) {
+            const latestRun = rec.getState().runs[runId];
+            const stillHeld =
+              latestRun?.lanes[laneId]?.status === "paused" ||
+              Boolean(latestRun?.pendingAudits[attemptId]);
+            if (stillHeld) return { stopLane: true };
+          }
+          return { stopLane: false };
+        };
+
         const runLaneLoop = async (laneId: string, handle: LaneHandle, laneScope: TaskScope) => {
           const laneSignal = laneScope.signal;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
           let lastAttemptCommitRef: string | undefined;
           let lastSeenFrontierPinGen = rec.getState().runs[runId]?.frontierPinGeneration ?? 0;
+          let wipHandoffNextTurn = false;
           while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
@@ -5658,7 +5869,7 @@ export async function bootControlRuntime(
                 await markCompletedOnce("max_attempts_reached");
                 break;
               }
-              if (lanes.size > 1) {
+              if (lanes.size > 1 || inFlightJudges.size > 0) {
                 await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
                 continue;
               }
@@ -5776,7 +5987,7 @@ export async function bootControlRuntime(
                 await markCompletedOnce("max_attempts_reached");
                 break;
               }
-              if (lanes.size > 1) {
+              if (lanes.size > 1 || inFlightJudges.size > 0) {
                 await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
                 continue;
               }
@@ -5791,17 +6002,54 @@ export async function bootControlRuntime(
             ) {
               break;
             }
+            const laneSubmitPolicy =
+              postDrainRun.config.parallelism?.laneSubmitPolicy ?? "await_verdict";
+            const asyncJudge = laneSubmitPolicy === "async_continue";
+            const hasWorkerPreviewDevice =
+              curPools.length === 0 || curPools.some((p) => p.role !== "judge");
+            const previewDeviceIdsForLabel = workerPreviewLease.deviceIds?.length
+              ? workerPreviewLease.deviceIds
+              : rawWorkerDeviceIds;
+            const workerDeviceLabel = previewDeviceIdsForLabel.length
+              ? `${workerMachine.machineId} · ${previewDeviceIdsForLabel.join(",")}`
+              : workerMachine.machineId;
+            const judgeDeviceLabel = deviceIds.length
+              ? `${curMachine.machineId} · ${deviceIds.join(",")}`
+              : curMachine.machineId;
+
             claimedAttempts += 1;
             attemptSeq += 1;
             const thisAttemptSeq = attemptSeq;
             const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${thisAttemptSeq}_${randomBytes(3).toString("hex")}`;
 
-            // Priority Idea Queue claim (REQ-094): atomically claim highest-priority queued idea for this lane.
-            // If empty, fall back gracefully to autonomous_explore and trigger non-overlapping Teacher ideation.
-            const claimRes = await rec
-              .dispatch({ type: "idea.claimed", runId, laneId })
-              .catch(() => null);
-            const curStateSnap = claimRes?.state ?? rec.getState();
+            // Priority Idea Queue claim (REQ-094 + REQ-113):
+            // Preserve an already-claimed idea across multi-turn WIP iterations (renewing its lease)
+            // instead of draining a second idea from the queue; claim fresh only when none is held.
+            const preClaimState = rec.getState();
+            const existingClaimed = Object.values(preClaimState.ideas).find(
+              (idea) =>
+                idea.runId === runId &&
+                idea.status === "claimed" &&
+                idea.claimedByLaneId === laneId,
+            );
+            let curStateSnap = preClaimState;
+            if (existingClaimed && existingClaimed.claimToken !== undefined) {
+              const renewRes = await rec
+                .dispatch({
+                  type: "idea.renewed",
+                  runId,
+                  ideaId: existingClaimed.ideaId,
+                  laneId,
+                  claimToken: existingClaimed.claimToken,
+                })
+                .catch(() => null);
+              if (renewRes) curStateSnap = renewRes.state;
+            } else if (!existingClaimed) {
+              const claimRes = await rec
+                .dispatch({ type: "idea.claimed", runId, laneId })
+                .catch(() => null);
+              if (claimRes) curStateSnap = claimRes.state;
+            }
             const claimedIdea = Object.values(curStateSnap.ideas).find(
               (idea) =>
                 idea.runId === runId &&
@@ -5829,7 +6077,7 @@ export async function bootControlRuntime(
                   .catch(() => undefined);
               }
             };
-            const liveRunForIdea = curStateSnap.runs[runId] ?? postDrainRun;
+            let liveRunForIdea = curStateSnap.runs[runId] ?? postDrainRun;
             if (!claimedIdea && !liveRunForIdea.teacherRun && !liveRunForIdea.advisorsPaused) {
               const bCfg = resolveBreakerConfig(liveRunForIdea.config);
               const hasCompletedAttempt = Object.values(curStateSnap.attempts).some(
@@ -5849,6 +6097,109 @@ export async function bootControlRuntime(
                       reason: "queue_empty_ideation",
                     })
                     .catch(() => undefined);
+                }
+              }
+            }
+
+            // M3: Goal single-goal lane focus via Sans-I/O selectNextGoalForLane
+            let assignedGoalId: string | undefined;
+            let assignedGoalCompeting = false;
+            if (epochManifest.mode === "goal") {
+              const metGoalIds =
+                liveRunForIdea.frontierMetMask ?? liveRunForIdea.epochBaseline?.passedGoalIds ?? [];
+              const metGoalSet = new Set(metGoalIds);
+              const blockedGoalSet = new Set(liveRunForIdea.blockedGoalIds ?? []);
+              const inFlightGoalIds = asyncJudge
+                ? [
+                    ...new Set(
+                      Object.values(curStateSnap.attempts)
+                        .filter((a) => a.runId === runId && a.status === "submitted")
+                        .flatMap((a) => a.targetGoalIds ?? []),
+                    ),
+                  ]
+                : [];
+              const inFlightGoalSet = new Set(inFlightGoalIds);
+              const curLane = liveRunForIdea.lanes[laneId];
+              const curGoalStillValid = Boolean(
+                curLane?.wipCommitRef &&
+                  curLane.activeGoalId &&
+                  !metGoalSet.has(curLane.activeGoalId) &&
+                  !blockedGoalSet.has(curLane.activeGoalId) &&
+                  !inFlightGoalSet.has(curLane.activeGoalId),
+              );
+              if (curGoalStillValid && curLane?.activeGoalId) {
+                assignedGoalId = curLane.activeGoalId;
+                assignedGoalCompeting = Boolean(curLane.activeGoalCompeting);
+              } else {
+                const activeLaneGoals: Record<string, string> = {};
+                for (const [otherId, otherLane] of Object.entries(liveRunForIdea.lanes)) {
+                  if (otherId === laneId || otherLane.status === "paused") continue;
+                  if (otherLane.activeGoalId) activeLaneGoals[otherId] = otherLane.activeGoalId;
+                }
+                const preferredGoalIds =
+                  claimedIdea?.payload.mode === "goal"
+                    ? claimedIdea.payload.targetGoalIds
+                    : undefined;
+                const goalSel = selectNextGoalForLane({
+                  goals: curManifest.goals ?? [],
+                  metGoalIds,
+                  laneId,
+                  activeLaneGoals,
+                  blockedGoalIds: [...(liveRunForIdea.blockedGoalIds ?? []), ...inFlightGoalIds],
+                  ...(preferredGoalIds?.length ? { preferredGoalIds } : {}),
+                });
+                if (!goalSel && asyncJudge && inFlightGoalIds.length > 0) {
+                  // All remaining eligible goals currently have in-flight Judges; wait briefly.
+                  claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                  await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                  continue;
+                }
+                assignedGoalId = goalSel?.goalId;
+                assignedGoalCompeting = goalSel?.competing ?? false;
+                if (
+                  (curLane?.activeGoalId ?? undefined) !== assignedGoalId ||
+                  Boolean(curLane?.activeGoalCompeting) !== assignedGoalCompeting
+                ) {
+                  const assignRes = await rec
+                    .dispatch({
+                      type: "lane.goal_assigned",
+                      runId,
+                      laneId,
+                      goalId: assignedGoalId ?? null,
+                      competing: assignedGoalCompeting,
+                    })
+                    .catch(() => null);
+                  if (assignRes) {
+                    curStateSnap = assignRes.state;
+                    liveRunForIdea = curStateSnap.runs[runId] ?? liveRunForIdea;
+                  }
+                }
+                // If redirected from a blocked goal, clear stale WIP from the blocked goal so the lane starts clean
+                const prevWipGoal = curLane?.lastPreview?.targetGoalId;
+                if (
+                  curLane?.wipCommitRef &&
+                  assignedGoalId &&
+                  prevWipGoal &&
+                  prevWipGoal !== assignedGoalId &&
+                  blockedGoalSet.has(prevWipGoal)
+                ) {
+                  await worktrees.clearWipDraftRef(repo.repoId, runId, laneId).catch(() => false);
+                  const clrRes = await rec
+                    .dispatch({
+                      type: "lane.wip_updated",
+                      runId,
+                      laneId,
+                      wipRef: null,
+                      wipCommitRef: null,
+                      wipTreeHash: null,
+                      lastPreview: null,
+                      workingPhase: "idle",
+                    })
+                    .catch(() => null);
+                  if (clrRes) {
+                    curStateSnap = clrRes.state;
+                    liveRunForIdea = curStateSnap.runs[runId] ?? liveRunForIdea;
+                  }
                 }
               }
             }
@@ -5904,19 +6255,43 @@ export async function bootControlRuntime(
             // Detect Goal frontier rollback / owner frontier pin change / forced base switch -> reset lane session generation
             const curFrontierGen = liveRunForIdea.frontierGeneration ?? 0;
             const curFrontierPinGen = liveRunForIdea.frontierPinGeneration ?? 0;
-            if (
-              curFrontierPinGen !== lastSeenFrontierPinGen ||
-              (epochManifest.mode === "goal" &&
-                lastAttemptCommitRef !== undefined &&
-                baseRef !== lastAttemptCommitRef &&
-                (baseRef === (liveRunForIdea.epochBaseCommitRef ?? "HEAD") ||
-                  goalBaseSource === "idea_forced" ||
-                  goalBaseSource === "idea_base" ||
-                  goalBaseSource === "frontier" ||
-                  goalBaseSource === "pinned"))
-            ) {
+            if (curFrontierPinGen !== lastSeenFrontierPinGen) {
+              // Explicit owner frontier pin / rollback: clear stale WIP draft before bumping session gen
+              if (liveRunForIdea.lanes[laneId]?.wipCommitRef) {
+                await worktrees.clearWipDraftRef(repo.repoId, runId, laneId).catch(() => false);
+                const clrPinRes = await rec
+                  .dispatch({
+                    type: "lane.wip_updated",
+                    runId,
+                    laneId,
+                    wipRef: null,
+                    wipCommitRef: null,
+                    wipTreeHash: null,
+                    wipBaseCommitRef: null,
+                    wipBaseAttemptId: null,
+                    lastPreview: null,
+                    workingPhase: "idle",
+                  })
+                  .catch(() => null);
+                if (clrPinRes) {
+                  curStateSnap = clrPinRes.state;
+                  liveRunForIdea = curStateSnap.runs[runId] ?? liveRunForIdea;
+                }
+              }
               bumpLaneSessionGen(runId, laneId);
               lastSeenFrontierPinGen = curFrontierPinGen;
+            } else if (
+              epochManifest.mode === "goal" &&
+              !liveRunForIdea.lanes[laneId]?.wipCommitRef &&
+              lastAttemptCommitRef !== undefined &&
+              baseRef !== lastAttemptCommitRef &&
+              (baseRef === (liveRunForIdea.epochBaseCommitRef ?? "HEAD") ||
+                goalBaseSource === "idea_forced" ||
+                goalBaseSource === "idea_base" ||
+                goalBaseSource === "frontier" ||
+                goalBaseSource === "pinned")
+            ) {
+              bumpLaneSessionGen(runId, laneId);
             }
             const epochBaseRef =
               liveRunForIdea.epochBaseCommitRef ??
@@ -5927,7 +6302,16 @@ export async function bootControlRuntime(
                 ? await worktrees.diffStat(repo.repoId, epochBaseRef, baseRef).catch(() => null)
                 : null;
             const enableWorkerPreview =
-              epochManifest.mode === "goal" || epochManifest.mode === "hill_climb";
+              (epochManifest.mode === "goal" || epochManifest.mode === "hill_climb") &&
+              hasWorkerPreviewDevice;
+            const workerProbeEnabled =
+              enableWorkerPreview &&
+              liveRunForIdea.config.parallelism?.workerProbe !== false &&
+              workerMachine.wallPlugin !== "wall-host" &&
+              workerMachine.wallPlugin !== "host" &&
+              workerMachine.wallPlugin !== "wall-tools";
+            const useWipHandoff = wipHandoffNextTurn;
+            wipHandoffNextTurn = false;
             const { instructions, prompt } = buildWorkerPrompts(
               curManifest,
               liveRunForIdea,
@@ -5940,13 +6324,23 @@ export async function bootControlRuntime(
                 ...(cumulativeDiffStat ? { cumulativeDiffStat } : {}),
                 ...(claimedIdea ? { claimedIdea } : {}),
                 enableWorkerPreview,
+                ...(assignedGoalId ? { activeGoalId: assignedGoalId } : {}),
+                ...(assignedGoalCompeting ? { activeGoalCompeting: true } : {}),
+                ...(claimedIdea?.ideaId ? { activeIdeaId: claimedIdea.ideaId } : {}),
+                workerDeviceLabel,
+                judgeDeviceLabel,
+                workerProbeEnabled,
+                ...(useWipHandoff ? { wipHandoff: true } : {}),
               },
             );
             const specOverride = recovery.activeSpecOverride(liveRunForIdea.config, laneId);
             const effectiveJobTimeoutMs =
               opts.jobTimeoutMs ?? curManifest.limits?.timeoutMs ?? epochManifest.limits?.timeoutMs;
-            const targetGoalIds =
-              claimedIdea?.payload.mode === "goal" ? claimedIdea.payload.targetGoalIds : undefined;
+            const targetGoalIds = assignedGoalId
+              ? [assignedGoalId]
+              : claimedIdea?.payload.mode === "goal"
+                ? claimedIdea.payload.targetGoalIds
+                : undefined;
             const persistentSessionId = laneSessionId(
               runId,
               laneId,
@@ -5973,6 +6367,19 @@ export async function bootControlRuntime(
               sessionId: persistentSessionId,
               resumeSession: true,
               enableWorkerPreview,
+              hasWorkerPreviewDevice,
+              workerDeviceLabel,
+              judgeDeviceLabel,
+              ...(epochManifest.build ? { build: epochManifest.build } : {}),
+              ...(epochManifest.check ? { check: epochManifest.check } : {}),
+              ...(epochManifest.buildWatchPaths?.length
+                ? { buildWatchPaths: epochManifest.buildWatchPaths }
+                : {}),
+              ...(epochManifest.checkWatchPaths?.length
+                ? { checkWatchPaths: epochManifest.checkWatchPaths }
+                : {}),
+              ...(epochManifest.score?.metric ? { scoreMetric: epochManifest.score.metric } : {}),
+              ...(asyncJudge ? { asyncJudge: true } : {}),
               visibleCases: Object.keys(snapshot.visibleCases),
               ...(claimedIdea
                 ? {
@@ -5984,6 +6391,7 @@ export async function bootControlRuntime(
                 : {}),
               ...(targetGoalIds?.length ? { targetGoalIds } : {}),
               frontierGeneration: curFrontierGen,
+              ...(goalBaseSource === "idea_forced" ? { forceBase: true } : {}),
               resourceLease: judgeLease,
               workerPreviewLease,
               workerPreviewMachineId: workerMachine.machineId,
@@ -6043,57 +6451,56 @@ export async function bootControlRuntime(
                 publishLive(runId, { type: "control.attempt_switched", attemptId });
                 continue;
               }
-              if ("commitRef" in res && typeof res.commitRef === "string") {
+              if ("turnOutcome" in res && res.turnOutcome !== undefined) {
+                claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                recovery.recordWipTurn();
+                const isContextFull =
+                  res.turnOutcome === "wip_checkpointed" &&
+                  "contextFull" in res &&
+                  res.contextFull === true;
+                if (isContextFull) {
+                  bumpLaneSessionGen(runId, laneId);
+                  wipHandoffNextTurn = true;
+                }
+                const laneBlocked =
+                  res.turnOutcome === "escalated" ||
+                  ("laneBlocked" in res && res.laneBlocked === true);
+                publishLive(runId, {
+                  type: "control.wip_turn",
+                  attemptId,
+                  laneId,
+                  turnOutcome: res.turnOutcome,
+                  ...(laneBlocked ? { laneBlocked: true } : {}),
+                });
+                if (laneBlocked || rec.getState().runs[runId]?.lanes[laneId]?.status === "paused") {
+                  break;
+                }
+                continue;
+              }
+              if ("commitRef" in res && typeof res.commitRef === "string" && res.commitRef) {
                 lastAttemptCommitRef = res.commitRef;
               }
-              if (res.verdict !== undefined) {
-                completedAttempts += 1;
-              } else {
-                claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+              if ("asyncJudgePending" in res && res.asyncJudgePending && "judgeDone" in res) {
+                recovery.recordSuccess();
+                const judgeTask: Promise<void> = res.judgeDone
+                  .then(async (jRes) => {
+                    await handleJudgeOutcome(jRes, attemptId, laneId, curManifest);
+                  })
+                  .catch((jErr) => {
+                    claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                    if (!closed && !signal.aborted) {
+                      log(`run ${runId} async judge error (${attemptId}): ${errMsg(jErr)}`);
+                    }
+                  })
+                  .finally(() => {
+                    inFlightJudges.delete(judgeTask);
+                  });
+                inFlightJudges.add(judgeTask);
+                continue;
               }
               recovery.recordSuccess();
-              publishLive(runId, {
-                type: "control.attempt_done",
-                attemptId,
-                verdict: res.verdict?.outcome ?? "failed",
-                promoted: res.promoted,
-              });
-              if (epochManifest.mode === "goal" && res.promoted) {
-                await markCompletedOnce("goal_achieved");
-                break;
-              }
-              if (epochManifest.mode === "hill_climb") {
-                const postRunState = rec.getState().runs[runId];
-                const primaryVal = res.verdict?.metrics?.primary;
-                const scoreTarget = curManifest.score?.target;
-                if (
-                  res.promoted &&
-                  scoreTarget !== undefined &&
-                  primaryVal !== undefined &&
-                  isHillClimbMetricTargetMet(
-                    primaryVal,
-                    scoreTarget,
-                    curManifest.score?.targetOp ??
-                      (curManifest.score?.direction === "min" ? "<=" : ">="),
-                  )
-                ) {
-                  await markCompletedOnce(HILL_CLIMB_TARGET_COMPLETION_REASON);
-                  break;
-                }
-                if (postRunState && isHillClimbMaxFailedAttemptsReached(postRunState)) {
-                  await markCompletedOnce(HILL_CLIMB_MAX_FAILED_COMPLETION_REASON);
-                  break;
-                }
-              }
-              if (res.held) {
-                // Attempt is held by audit_hold or still has pendingAudits; pause this lane loop
-                // rather than launching redundant retries until the Need is resolved.
-                const latestRun = rec.getState().runs[runId];
-                const stillHeld =
-                  latestRun?.lanes[laneId]?.status === "paused" ||
-                  Boolean(latestRun?.pendingAudits[attemptId]);
-                if (stillHeld) break;
-              }
+              const outcomeRes = await handleJudgeOutcome(res, attemptId, laneId, curManifest);
+              if (outcomeRes.stopLane) break;
             } catch (err) {
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
               await releaseClaimedIdea(errMsg(err).slice(0, 200), true);
@@ -6324,11 +6731,17 @@ export async function bootControlRuntime(
         while (lanes.size > 0) {
           await Promise.allSettled([...lanes.values()].map((h) => h.done));
         }
+        while (inFlightJudges.size > 0) {
+          await Promise.allSettled([...inFlightJudges]);
+        }
         const finalMax = effectiveMaxAttempts(rec.getState().runs[runId]);
         if (finalMax !== undefined && completedAttempts >= finalMax) {
           await markCompletedOnce("max_attempts_reached");
         }
       } finally {
+        while (inFlightJudges.size > 0) {
+          await Promise.allSettled([...inFlightJudges]);
+        }
         onTurnDone(runId);
         await snapshot.cleanup().catch(() => {});
         if (
@@ -6943,7 +7356,14 @@ export async function bootControlRuntime(
                 continue;
               }
             }
-            const laneId = resolvedNeed?.scope?.laneId;
+            const laneId = resolvedNeed?.scope?.laneId ?? resolvedNeed?.blocker?.laneId;
+            if (
+              resolvedNeed?.kind === "worker_blocked" &&
+              laneId &&
+              (ev.resolution === "override" || ev.action === "redirect")
+            ) {
+              bumpLaneSessionGen(runId, laneId);
+            }
             if (
               resolvedNeed?.kind === "research_question_proposal" &&
               ev.resolution === "approve"

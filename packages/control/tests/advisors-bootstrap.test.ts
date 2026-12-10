@@ -38,6 +38,7 @@ import { bootControlRuntime } from "../src/runtime.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const OWNER = { principalId: "owner-test", principalKind: "owner_session" as const };
 
@@ -614,7 +615,7 @@ resources:
       let workerSawKbTool = false;
       let candidateMemoryMb = 2048;
 
-      const harness = makeScriptedHarness(async function* (spec) {
+      const harness = makeScriptedHarness(async function* (spec, prompt) {
         workerSawKbBrief = spec.instructions.includes("WORKER-KB-BRIEF");
         workerSawKbTool = spec.tools.some((t) => t.name === "kb_read_mock");
         const wr = spec.tools.find((t) => t.name === "write_file");
@@ -626,6 +627,12 @@ resources:
           },
           { signal: new AbortController().signal, callId: "w1" },
         );
+        await submitWorkerTools(spec.tools, {
+          summary: `attempt ${spec.sessionId}`,
+          prompt,
+          instructions: spec.instructions,
+          callIdPrefix: `guard-${spec.sessionId}`,
+        });
         yield usageEvent("worker-m", 60, 20);
         yield { type: "turn_end", stopReason: "end_turn" };
       });
@@ -1027,7 +1034,7 @@ models:
       async openSession(spec: HarnessSessionSpec): Promise<HarnessSession> {
         return {
           sessionId: spec.sessionId,
-          async *runTurn(): AsyncIterable<HarnessEvent> {
+          async *runTurn(prompt): AsyncIterable<HarnessEvent> {
             const ac = new AbortController();
             if (spec.sessionId.startsWith("boot-")) {
               yield { type: "reasoning_delta", delta: "Inspecting matmul " };
@@ -1108,6 +1115,12 @@ models:
               { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
               { signal: ac.signal, callId: "worker-write" },
             );
+            await submitWorkerTools(spec.tools, {
+              summary: "Applied i-k-j loop reordering.",
+              prompt,
+              instructions: spec.instructions,
+              callIdPrefix: "w2e2e",
+            });
             yield { type: "text_delta", delta: "Applied i-k-j loop reordering." };
             yield usageEvent(spec.model.id, 140, 60);
             yield { type: "turn_end", stopReason: "end_turn" };

@@ -15,6 +15,7 @@ import {
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
+import { submitWorkerTools } from "./helpers/worker-submit.ts";
 
 const DIGEST_A = `sha256:${"a".repeat(64)}`;
 const DIGEST_B = `sha256:${"b".repeat(64)}`;
@@ -573,12 +574,21 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
       supportsAuth: () => true,
       openSession: async (spec) => ({
         sessionId: spec.sessionId,
-        async *runTurn(): AsyncGenerator<HarnessEvent> {
+        async *runTurn(prompt): AsyncGenerator<HarnessEvent> {
           const wr = spec.tools.find((t) => t.name === "write_file");
           await wr?.execute(
             { path: "src/matmul.mjs", content: `export const v = ${Date.now()};\n` },
             { signal: new AbortController().signal, callId: "w-1" },
           );
+          if (spec.role === "worker" && spec.tools.some((t) => t.name === "submit_attempt")) {
+            await submitWorkerTools(spec.tools, {
+              summary: "cold-prep edit",
+              prompt,
+              instructions: spec.instructions,
+              runPreview: false,
+              callIdPrefix: "cold-prep",
+            });
+          }
           yield { type: "turn_end", stopReason: "end_turn" };
         },
         steer: async () => ({ id: "st", mode: "queued" }),
@@ -640,7 +650,10 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
 
       // Run 3 separate runs so each cold-start attempt exercises one of (invalid, timeout, crash_infra)
       for (const expected of outcomes) {
-        const run = await client.call("runs.start", { campaignId: cmp.campaignId });
+        const run = await client.call("runs.start", {
+          campaignId: cmp.campaignId,
+          configOverrides: { parallelism: { submissionGate: "explicit_only" } },
+        });
         await waitFor(
           () => rt.server.record.getState().runs[run.runId]?.runtimePrepare?.status === "failed",
         );

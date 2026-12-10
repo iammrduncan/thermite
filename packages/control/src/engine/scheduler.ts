@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
   isPathBlockedByRuntime,
   parseCampaignYaml,
   selectGoalsForAttempt,
+  selectNextGoalForLane,
+  shouldSkipBuildOrCheckByWatchPaths,
 } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
@@ -12,10 +15,17 @@ import type { ActorRef } from "@thermite/core/policy";
 import { DEFAULT_STALL_MS } from "@thermite/harness-libfx";
 import type { ControlRecord } from "../record/index.ts";
 import {
-  commitTrialChanges,
+  checkpointWorktreeToRef,
+  computeWorktreeTreeState,
   isInsideRoot,
   matchesEditablePaths,
+  rebaseWorktreeOntoCommit,
+  resetWorktreeToCommit,
+  runAttemptRefName,
+  runShelvedWipRefName,
+  runWipDraftRefName,
   runWipPreviewRefName,
+  shelveWorktreeToRef,
   snapshotWorktreeToRef,
   type WorktreeManager,
 } from "../walls/index.ts";
@@ -29,6 +39,7 @@ import {
 } from "./agent-extensions.ts";
 import { sanitizeJobStepResults } from "./diagnostics.ts";
 import {
+  evaluateGuards,
   type GoalCheckOutcome,
   type JudgeEvalExtras,
   type ResearchVerdictDetails,
@@ -61,6 +72,10 @@ type JC3 = {
   includeHidden?: boolean;
   resourceLease?: M.ResourceLease;
   runSignal?: AbortSignal;
+  rawCommand?: boolean;
+  captureOutput?: boolean;
+  skipBuild?: boolean;
+  skipCheck?: boolean;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -70,6 +85,10 @@ type JR2 = {
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly M.JobStepResult[];
+  exitCode?: number;
+  durationMs?: number;
+  output?: string;
+  truncated?: boolean;
 };
 export type JobRunResult = R<JR1 & JR2>;
 export type JobRunner = (job: M.JobSpec, ctx: JobRunContext) => Promise<JobRunResult>;
@@ -466,6 +485,37 @@ export type ReadAttemptLogsInput = R<{
   tailLines?: number;
   excludeHiddenSteps?: boolean;
 }>;
+export type EngineAuditEntry = R<{
+  action: string;
+  capability: string;
+  principalId: string;
+  principalKind: string;
+  grantId?: string | null;
+  ok: boolean;
+  errorCode?: string | null;
+  scope?: Readonly<Record<string, unknown>>;
+}>;
+export type SubmitNotReadyReasonCode =
+  | "NO_CHANGES"
+  | "OUT_OF_SCOPE_FILES"
+  | "STALE_OR_MISSING_PREVIEW"
+  | "TARGET_MISMATCH"
+  | "PREVIEW_BUILD_OR_CHECK_FAILED"
+  | "CHECK_NOT_VERIFIED"
+  | "TARGET_GOAL_FAILED"
+  | "PREVIEW_METRIC_OR_GUARD_FAILED"
+  | "WORKER_REGRESSION"
+  | "REBASE_CONFLICT"
+  | "POST_REBASE_PREVIEW_FAILED"
+  | "GOAL_ALREADY_MET_BY_FRONTIER";
+export type SubmitNotReady = R<{
+  ok: false;
+  code: "NOT_READY";
+  reasonCode: SubmitNotReadyReasonCode;
+  detail: string;
+  nextAction: string;
+  meta?: Readonly<Record<string, unknown>>;
+}>;
 type D6 = {
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
@@ -474,6 +524,7 @@ type D6 = {
   onRecordResearch?: (input: RecordResearchHookInput) => Promise<void> | void;
   readAttemptDiff?: (input: ReadAttemptDiffInput) => Promise<unknown>;
   readAttemptLogs?: (input: ReadAttemptLogsInput) => Promise<unknown>;
+  recordAudit?: (entry: EngineAuditEntry) => Promise<void> | void;
   getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
   isOfflineMode?: IsOfflineModeFn;
   getCampaignExtensions?: GetCampaignExtensionsFn;
@@ -502,9 +553,19 @@ type TrialBase = TB1 &
     ideaClaimToken?: number;
     targetGoalIds?: Strs;
     frontierGeneration?: number;
+    forceBase?: boolean;
     sessionId?: string;
     resumeSession?: boolean;
     enableWorkerPreview?: boolean;
+    hasWorkerPreviewDevice?: boolean;
+    workerDeviceLabel?: string;
+    judgeDeviceLabel?: string;
+    build?: string;
+    check?: string;
+    buildWatchPaths?: Strs;
+    checkWatchPaths?: Strs;
+    scoreMetric?: string;
+    asyncJudge?: boolean;
     visibleCases?: Strs;
     resourceLease?: M.ResourceLease;
     workerPreviewLease?: M.ResourceLease;
@@ -540,6 +601,7 @@ export type GoalCheckSpec = R<
     value?: number;
     review?: boolean;
     hidden?: boolean;
+    dependsOn?: Strs;
     watchPaths?: Strs;
     timeoutMs?: number;
     continueOnFail?: boolean;
@@ -634,7 +696,8 @@ type TR1 = MR1 & {
   turnId?: string;
 };
 type Sigs = { turnSignal?: AbortSignal; runSignal?: AbortSignal };
-type TurnReq = TR1 & Sigs & { tools: readonly P.HarnessTool[] };
+type TurnReq = TR1 &
+  Sigs & { tools: readonly P.HarnessTool[]; preResolvedModel?: ResolvedAttemptModel };
 type JobIn = Omit<M.JobSpec, "jobId" | "deadlineAt"> & { customJobId?: string };
 type JCtx = P.JudgeEvalContext;
 type DispEf = Extract<M.Effect, { kind: "dispatch_job" }>;
@@ -1249,9 +1312,11 @@ export type BuildIdeaQueueToolsOptions = R<{
   run: M.RunState;
   producerKind: "worker" | "teacher" | "reviewer" | "auditor";
   producerId: string;
+  laneId?: string;
   sourceAttemptId?: string;
   getState: () => M.ControlState;
   dispatch: (ev: M.DomainEvent) => Promise<M.ReduceResult>;
+  onIdeaSelfClaimed?: (idea: M.IdeaState) => void;
 }>;
 
 const IDEA_PRIORITIES_SET = new Set<M.IdeaPriority>(["urgent", "high", "normal", "low"]);
@@ -1366,6 +1431,15 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
         seedUrls: { type: "array", items: { type: "string" } },
         stance: { type: "string", enum: ["support", "refute", "explore", "verify"] },
         novel: { type: "boolean" },
+        ...(producerKind === "worker"
+          ? {
+              claimForSelf: {
+                type: "boolean",
+                description:
+                  "When true and this lane has no active claimed idea, atomically claim the newly registered idea for this lane in-turn (required before run_experiment/submit_attempt on an empty Hill-Climb queue).",
+              },
+            }
+          : {}),
       },
       required: ["title"],
     },
@@ -1391,12 +1465,25 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
       const laneId = str(o.laneId).trim() || undefined;
       const payload = buildIdeaPayloadForMode(run.mode, o);
       const dedupeKey = M.computeIdeaDedupeKey(run.mode, title, payload);
-      const existingBefore = Object.values(getState().ideas).find(
+      const curStateBefore = getState();
+      const existingBefore = Object.values(curStateBefore.ideas).find(
         (cur) =>
           cur.runId === run.runId &&
           cur.dedupeKey === dedupeKey &&
           (cur.status === "queued" || cur.status === "claimed"),
       );
+      const wantSelfClaim =
+        producerKind === "worker" && (o.claimForSelf === true || o.claim_for_self === true);
+      const selfClaimLaneId = opts.laneId?.trim() || producerId;
+      const existingLaneClaim = wantSelfClaim
+        ? Object.values(curStateBefore.ideas).find(
+            (cur) =>
+              cur.runId === run.runId &&
+              cur.status === "claimed" &&
+              cur.claimedByLaneId === selfClaimLaneId,
+          )
+        : undefined;
+      const claimForLaneId = wantSelfClaim && !existingLaneClaim ? selfClaimLaneId : undefined;
       const provenance: M.IdeaProvenance = {
         producerKind,
         producerId,
@@ -1411,6 +1498,7 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
         priority,
         ...(score !== undefined ? { score } : {}),
         ...(laneId !== undefined ? { laneId } : {}),
+        ...(claimForLaneId !== undefined ? { claimForLaneId } : {}),
         payload,
         provenance,
         dedupeKey,
@@ -1423,11 +1511,26 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
             cur.dedupeKey === dedupeKey &&
             (cur.status === "queued" || cur.status === "claimed"),
         );
+      const claimed = Boolean(
+        claimForLaneId &&
+          idea &&
+          idea.status === "claimed" &&
+          idea.claimedByLaneId === claimForLaneId,
+      );
+      if (claimed && idea) {
+        opts.onIdeaSelfClaimed?.(idea);
+      }
       return {
         ok: true,
         ideaId: idea?.ideaId ?? null,
         priority: idea?.priority ?? priority,
         deduplicated: Boolean(existingBefore),
+        ...(wantSelfClaim ? { claimed } : {}),
+        ...(wantSelfClaim && existingLaneClaim
+          ? {
+              note: `Lane already holds claimed idea "${existingLaneClaim.ideaId}"; enqueued without switching active idea.`,
+            }
+          : {}),
       };
     },
   };
@@ -1842,6 +1945,272 @@ function packMetrics(
   return { baselineMetrics, candidateMetrics };
 }
 
+const PROBE_MAX_OUTPUT_BYTES = 60 * 1024;
+const PROBE_DEFAULT_TIMEOUT_MS = 60_000;
+const PROBE_MAX_TIMEOUT_MS = 300_000;
+const BLOCKER_CATEGORIES_SET = new Set<M.BlockerCategory>([
+  "missing_asset",
+  "env_broken",
+  "impossible_spec",
+  "toolchain_error",
+  "external_dependency",
+  "other",
+]);
+const NON_OS_WALL_PLUGINS = new Set(["wall-host", "host", "wall-tools"]);
+
+function capUtf8Bytes(
+  raw: string,
+  maxBytes = PROBE_MAX_OUTPUT_BYTES,
+): R<{
+  output: string;
+  truncated: boolean;
+}> {
+  if (!raw) return { output: "", truncated: false };
+  const buf = Buffer.from(raw, "utf8");
+  if (buf.byteLength <= maxBytes) return { output: raw, truncated: false };
+  const clipped = buf
+    .subarray(0, maxBytes)
+    .toString("utf8")
+    .replace(/\uFFFD+$/, "");
+  return { output: clipped, truncated: true };
+}
+
+function formatDeviceLabel(machineId: string, deviceIds?: Strs): string {
+  const devs = (deviceIds ?? []).map((d) => d.trim()).filter(Boolean);
+  return devs.length > 0 ? `${machineId} · ${devs.join(",")}` : machineId;
+}
+
+function isOsWalledPreviewMachine(machine: M.MachineState | undefined): boolean {
+  if (!machine) return false;
+  const wall = machine.wallPlugin.trim().toLowerCase();
+  return wall.length > 0 && !NON_OS_WALL_PLUGINS.has(wall);
+}
+
+function buildActiveLaneGoalsMap(
+  run: M.RunState | undefined,
+  excludeLaneId?: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!run) return out;
+  for (const [lid, lane] of Object.entries(run.lanes)) {
+    if (lid === excludeLaneId) continue;
+    if (lane.status === "paused") continue;
+    if (lane.activeGoalId) out[lid] = lane.activeGoalId;
+  }
+  return out;
+}
+
+function computePreviewErrorHash(parts: readonly (string | undefined)[]): string {
+  const cleaned = parts
+    .map((p) => (typeof p === "string" ? p.trim() : ""))
+    .filter(Boolean)
+    .join("\n")
+    .slice(0, 4_096);
+  return createHash("sha256")
+    .update(cleaned || "preview_failed")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function resolveBaseStepStatus(
+  run: M.RunState | undefined,
+  baseAtt: M.AttemptState | undefined,
+  baseCommitRef: string,
+): R<{ buildPassed: boolean; checkPassed: boolean }> {
+  if (!run) return { buildPassed: false, checkPassed: false };
+  if (baseAtt?.verdict) {
+    if (run.mode === "goal") {
+      const det =
+        baseAtt.verdict.details && typeof baseAtt.verdict.details === "object"
+          ? (baseAtt.verdict.details as Record<string, unknown>)
+          : undefined;
+      const buildPassed =
+        det?.buildPassed === true ||
+        (det?.blockedByBuild === false && det?.goalStage !== "build_fail");
+      const checkPassed =
+        det?.checkPassed === true ||
+        (buildPassed &&
+          det?.goalStage !== "build_fail" &&
+          det?.goalStage !== "build_ok_check_fail" &&
+          det?.checkPassed !== false);
+      return { buildPassed, checkPassed };
+    }
+    const ok = baseAtt.verdict.outcome !== "invalid";
+    return { buildPassed: ok, checkPassed: ok };
+  }
+  const eb = run.epochBaseline;
+  if (
+    eb &&
+    eb.judgeEpoch === (run.judgeEpoch ?? 1) &&
+    eb.status === "measured" &&
+    (!eb.baseCommitRef || eb.baseCommitRef === "HEAD" || eb.baseCommitRef === baseCommitRef)
+  ) {
+    if (run.mode === "goal") {
+      const buildPassed = eb.stage !== "build_fail";
+      const checkPassed = buildPassed && eb.stage !== "build_ok_check_fail";
+      return { buildPassed, checkPassed };
+    }
+    return { buildPassed: true, checkPassed: true };
+  }
+  return { buildPassed: false, checkPassed: false };
+}
+
+function buildAttemptInspectionTools(
+  opts: R<{
+    runId: string;
+    getState: () => M.ControlState;
+    readAttemptDiff?: (input: ReadAttemptDiffInput) => Promise<unknown>;
+    readAttemptLogs?: (input: ReadAttemptLogsInput) => Promise<unknown>;
+  }>,
+): P.HarnessTool[] {
+  const { runId, getState, readAttemptDiff, readAttemptLogs } = opts;
+  const resolveAttemptIdOrThrow = (rawId: string): string => {
+    const trimmed = rawId.trim();
+    if (!trimmed) throw new ThermiteError("VALIDATION_ERROR", "attemptId is required.");
+    const resolved = M.resolveAttemptIdPrefix(getState(), runId, trimmed);
+    if (resolved.kind === "found") return resolved.attempt.attemptId;
+    if (resolved.kind === "ambiguous") {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        `Ambiguous attemptId prefix "${trimmed}". Matches: ${resolved.matches.join(", ")}. Pass a longer prefix or full attemptId from list_attempts.`,
+        { matches: resolved.matches },
+      );
+    }
+    throw new ThermiteError(
+      "NOT_FOUND",
+      `Attempt "${trimmed}" not found (${resolved.reason ?? "not_found"}). Call list_attempts to inspect valid attempt IDs.`,
+    );
+  };
+
+  const tools: P.HarnessTool[] = [
+    {
+      name: "list_attempts",
+      description:
+        "List recent submitted/judged attempts in this run with short IDs, verdicts, metrics, and goal frontier stages.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+          laneId: { type: "string" },
+          status: {
+            type: "string",
+            enum: ["submitted", "judged", "held", "promoted", "declined", "invalidated", "aborted"],
+          },
+        },
+      },
+      idempotent: true,
+      writes: false,
+      async execute(input) {
+        const o = of(input ?? {});
+        const limit =
+          typeof o.limit === "number" && Number.isFinite(o.limit)
+            ? Math.min(50, Math.max(1, Math.trunc(o.limit)))
+            : 20;
+        const filterLane = str(o.laneId).trim() || undefined;
+        const filterStatus = str(o.status).trim() || undefined;
+        const attempts = Object.values(getState().attempts)
+          .filter(
+            (a) =>
+              a.runId === runId &&
+              (!filterLane || a.laneId === filterLane) &&
+              (!filterStatus || a.status === filterStatus),
+          )
+          .slice(-limit)
+          .reverse()
+          .map((a) => {
+            const det =
+              a.verdict?.details && typeof a.verdict.details === "object"
+                ? (a.verdict.details as Record<string, unknown>)
+                : undefined;
+            const passedGoalIds = Array.isArray(det?.passedGoalIds)
+              ? det.passedGoalIds.filter((x): x is string => typeof x === "string")
+              : undefined;
+            const frontierStage = typeof det?.goalStage === "string" ? det.goalStage : undefined;
+            const primary = a.verdict?.metrics?.primary;
+            const metricDelta = a.metricDelta ?? a.verdict?.metricDelta;
+            const judgedAt = a.verdicts.at(-1)?.judgedAt;
+            return {
+              attemptId: a.attemptId,
+              shortId: a.attemptId.slice(0, 12),
+              laneId: a.laneId,
+              status: a.status,
+              summary: a.summary.slice(0, 200),
+              ...(a.verdict?.outcome ? { outcome: a.verdict.outcome } : {}),
+              ...(primary !== undefined ? { primary } : {}),
+              ...(metricDelta !== undefined ? { metricDelta } : {}),
+              ...(passedGoalIds ? { passedGoalIds } : {}),
+              ...(frontierStage ? { frontierStage } : {}),
+              ...(judgedAt !== undefined ? { createdAt: judgedAt } : {}),
+            };
+          });
+        return { attempts };
+      },
+    },
+  ];
+
+  if (readAttemptDiff) {
+    tools.push({
+      name: "read_attempt_diff",
+      description:
+        "Read the git diff for an earlier attempt in this run (accepts full attemptId or unique >= 6-char prefix; compareTo: 'parent' or 'epoch_base').",
+      inputSchema: {
+        type: "object",
+        properties: {
+          attemptId: { type: "string" },
+          compareTo: { type: "string", enum: ["parent", "epoch_base"] },
+        },
+        required: ["attemptId"],
+      },
+      idempotent: true,
+      writes: false,
+      async execute(input) {
+        const o = of(input);
+        const aid = resolveAttemptIdOrThrow(str(o.attemptId));
+        const cmp = o.compareTo === "epoch_base" ? "epoch_base" : "parent";
+        return readAttemptDiff({ runId, attemptId: aid, compareTo: cmp });
+      },
+    });
+  }
+  if (readAttemptLogs) {
+    tools.push({
+      name: "read_attempt_logs",
+      description:
+        "Read bounded stdout/stderr diagnostics for an earlier attempt in this run (accepts full attemptId or unique >= 6-char prefix; public steps only).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          attemptId: { type: "string" },
+          stepId: { type: "string" },
+          stream: { type: "string", enum: ["stdout", "stderr"] },
+          tailLines: { type: "integer", minimum: 1, maximum: 500 },
+        },
+        required: ["attemptId"],
+      },
+      idempotent: true,
+      writes: false,
+      async execute(input) {
+        const o = of(input);
+        const aid = resolveAttemptIdOrThrow(str(o.attemptId));
+        const stepId = str(o.stepId).trim() || undefined;
+        const stream = o.stream === "stdout" || o.stream === "stderr" ? o.stream : undefined;
+        const tailLines =
+          typeof o.tailLines === "number" && Number.isFinite(o.tailLines)
+            ? Math.min(500, Math.max(1, Math.trunc(o.tailLines)))
+            : 120;
+        return readAttemptLogs({
+          runId,
+          attemptId: aid,
+          ...(stepId ? { stepId } : {}),
+          ...(stream ? { stream } : {}),
+          tailLines,
+          excludeHiddenSteps: true,
+        });
+      },
+    });
+  }
+  return tools;
+}
+
 export function createCampaignEngine(deps: CampaignEngineDeps) {
   const [now, actor] = [deps.now ?? (() => Date.now()), deps.actor ?? ENGINE_ACTOR];
   const defJudge = deps.judgeId ?? STATISTICAL_JUDGE_ID;
@@ -2022,7 +2391,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     });
   }
   async function runTurn(t: TurnReq) {
-    const { config, provenance } = await resolveModel(t);
+    const { config, provenance } = t.preResolvedModel ?? (await resolveModel(t));
     const { model, provider, credentials, onCredentials, limits } = config;
     const turnSig = t.turnSignal ?? deps.getTurnSignal?.(t.runId, t.laneId);
     const outerSig = t.runSignal ?? deps.runSignal;
@@ -2457,14 +2826,177 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       build?: string;
       check?: string;
       goals?: readonly GoalCheckSpec[];
+      guards?: readonly M.GuardMetric[];
+      direction?: ScoreDirection;
+      reviewPanel?: boolean;
     },
   ) {
     const { runId, laneId, attemptId, repoId, baseRef, parentId, editablePaths } = req;
     const run = requireActiveRun(runId, laneId);
-    const wtReq = { repoId, trialId: attemptId, ref: baseRef };
-    const wt = await deps.worktrees.createTrialWorktree(wtReq);
+    const resolvedModel = await resolveModel({
+      runId,
+      role: "worker",
+      laneId,
+      attemptId,
+      specOverride: req.specOverride,
+    });
+    const curLaneInit = run.lanes[laneId];
+    const draftRefName = runWipDraftRefName(runId, laneId);
+    let checkoutRef = baseRef;
+    let resumedWip = false;
+    let initWipBaseCommitRef: string | undefined;
+    let initWipBaseAttemptId: string | undefined = parentId;
+    if (
+      (run.mode === "goal" || run.mode === "hill_climb") &&
+      curLaneInit?.wipCommitRef &&
+      curLaneInit.wipBaseCommitRef
+    ) {
+      const existingDraft = deps.worktrees.readWipDraftRef
+        ? await deps.worktrees.readWipDraftRef(repoId, runId, laneId).catch(() => null)
+        : null;
+      checkoutRef = existingDraft?.commitRef ?? curLaneInit.wipCommitRef;
+      resumedWip = true;
+      initWipBaseCommitRef = curLaneInit.wipBaseCommitRef;
+      initWipBaseAttemptId = curLaneInit.wipBaseAttemptId ?? parentId;
+    }
+    let wt: Awaited<ReturnType<WorktreeManager["createTrialWorktree"]>>;
+    try {
+      wt = await deps.worktrees.createTrialWorktree({
+        repoId,
+        trialId: attemptId,
+        ref: checkoutRef,
+      });
+    } catch (err) {
+      if (!resumedWip) throw err;
+      resumedWip = false;
+      initWipBaseCommitRef = undefined;
+      initWipBaseAttemptId = parentId;
+      wt = await deps.worktrees.createTrialWorktree({ repoId, trialId: attemptId, ref: baseRef });
+    }
+    let wipBaseCommitRef = initWipBaseCommitRef ?? wt.baseCommit;
+    let wipBaseAttemptId = initWipBaseAttemptId;
+    let activeIdeaId: string | undefined =
+      req.ideaId ??
+      curLaneInit?.activeIdeaId ??
+      Object.values(st().ideas).find(
+        (i) => i.runId === runId && i.status === "claimed" && i.claimedByLaneId === laneId,
+      )?.ideaId;
+    let activeIdeaClaimToken: number | undefined =
+      req.ideaClaimToken ?? (activeIdeaId ? st().ideas[activeIdeaId]?.claimToken : undefined);
+
+    const previewDeviceIds = req.workerPreviewLease?.deviceIds?.length
+      ? [...req.workerPreviewLease.deviceIds]
+      : (req.deviceIds ?? []);
+    const previewMachineId = req.workerPreviewMachineId ?? req.machineId;
+    const hasWorkerPreviewDevice =
+      req.hasWorkerPreviewDevice ?? Boolean(req.enableWorkerPreview && previewMachineId);
+    const workerDeviceLabel =
+      req.workerDeviceLabel ?? formatDeviceLabel(previewMachineId, previewDeviceIds);
+    const judgeDeviceLabel =
+      req.judgeDeviceLabel ?? formatDeviceLabel(req.machineId, req.deviceIds ?? []);
+
+    type AcceptedSubmission = {
+      commit: R<{ commitRef: string; treeHash: string; changedFiles: string[]; patch: string }>;
+      summary: string;
+      baseCommitRef: string;
+      baseAttemptId?: string;
+      targetGoalIds?: readonly string[];
+      ideaId?: string;
+      ideaClaimToken?: number;
+    };
+    type TurnAction =
+      | { kind: "submitted"; submission: AcceptedSubmission }
+      | {
+          kind: "discarded";
+          shelvedRef?: string;
+          resetToCommitRef: string;
+          resetToAttemptId?: string;
+        }
+      | { kind: "escalated"; needId: string; deduplicated: boolean };
+
+    let turnAction: TurnAction | undefined;
     let turn: Awaited<ReturnType<typeof runTurn>> | undefined;
     let usageAccounted = false;
+
+    const renewActiveIdea = async () => {
+      if (!activeIdeaId) return;
+      const liveIdea = st().ideas[activeIdeaId];
+      const token = activeIdeaClaimToken ?? liveIdea?.claimToken;
+      if (
+        liveIdea?.status !== "claimed" ||
+        liveIdea.claimedByLaneId !== laneId ||
+        token === undefined
+      ) {
+        return;
+      }
+      await dispatch({
+        type: "idea.renewed",
+        runId,
+        ideaId: activeIdeaId,
+        laneId,
+        claimToken: token,
+      }).catch(() => undefined);
+    };
+
+    const releaseActiveIdea = async (reason: string, infra: boolean) => {
+      if (!activeIdeaId) return;
+      const liveIdea = st().ideas[activeIdeaId];
+      if (liveIdea?.status !== "claimed" || liveIdea.claimedByLaneId !== laneId) {
+        activeIdeaId = undefined;
+        activeIdeaClaimToken = undefined;
+        return;
+      }
+      const token = activeIdeaClaimToken ?? liveIdea.claimToken;
+      await dispatch({
+        type: "idea.released",
+        runId,
+        ideaId: activeIdeaId,
+        ...(token !== undefined ? { claimToken: token } : {}),
+        reason: reason.slice(0, 200),
+        infra,
+      }).catch(() => undefined);
+      activeIdeaId = undefined;
+      activeIdeaClaimToken = undefined;
+    };
+
+    const findBaseAttemptForWip = (
+      stateSnap: M.ControlState,
+      baseCommit: string,
+      baseAttId?: string,
+    ) => {
+      const r = stateSnap.runs[runId];
+      const curEpoch = r?.judgeEpoch ?? 1;
+      const ok = (a: M.AttemptState | undefined): a is M.AttemptState =>
+        Boolean(
+          a &&
+            a.runId === runId &&
+            a.status !== "invalidated" &&
+            a.status !== "aborted" &&
+            (a.judgeEpoch ?? 1) === curEpoch,
+        );
+      if (baseAttId) {
+        const direct = stateSnap.attempts[baseAttId];
+        if (ok(direct)) return direct;
+      }
+      return Object.values(stateSnap.attempts).find(
+        (a) => ok(a) && a.commitRef === baseCommit && a.verdict !== undefined,
+      );
+    };
+
+    const notReady = (
+      reasonCode: SubmitNotReadyReasonCode,
+      detail: string,
+      nextAction: string,
+      meta?: Readonly<Record<string, unknown>>,
+    ): SubmitNotReady => ({
+      ok: false,
+      code: "NOT_READY",
+      reasonCode,
+      detail,
+      nextAction,
+      ...(meta ? { meta } : {}),
+    });
+
     try {
       if (req.snapshotDir) {
         const [wtR, snapR] = [await real(wt.worktreeDir), await real(req.snapshotDir)];
@@ -2473,6 +3005,248 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       }
       const allowedPaths = editablePaths ?? ["**"];
       const runtimeManifest = req.runtime ? { runtime: req.runtime } : undefined;
+      const publicGoals = (req.goals ?? []).filter((g) => g.hidden !== true);
+      const hiddenGoalIds = new Set(
+        (req.goals ?? []).filter((g) => g.hidden === true).map((g) => g.id),
+      );
+      const visibleCasesSet = req.visibleCases ? new Set(req.visibleCases) : null;
+
+      await dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId,
+        workingPhase: "working",
+        workerDeviceLabel,
+        judgeDeviceLabel,
+        wipBaseCommitRef,
+        ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+      }).catch(() => undefined);
+
+      const executeGoalPreview = async (
+        pOpts: R<{
+          goal: GoalCheckSpec;
+          runBuildArg: boolean;
+          runCheckArg: boolean;
+          commitRefOverride?: string;
+          treeHashOverride?: string;
+          changedFilesOverride?: string[];
+          dirtyOverride?: boolean;
+        }>,
+      ) => {
+        const pSeq = ++previewSeq;
+        let commitRef: string;
+        let treeHash: string;
+        let changedFiles: string[];
+        let dirty: boolean;
+        if (pOpts.commitRefOverride && pOpts.treeHashOverride) {
+          commitRef = pOpts.commitRefOverride;
+          treeHash = pOpts.treeHashOverride;
+          changedFiles = pOpts.changedFilesOverride ?? [];
+          dirty = pOpts.dirtyOverride ?? changedFiles.length > 0;
+        } else {
+          const wipRef = runWipPreviewRefName(runId, laneId, pSeq);
+          const snap = await snapshotWorktreeToRef(wt.worktreeDir, wipRef, {
+            editablePaths: allowedPaths,
+            baseCommitRef: wipBaseCommitRef,
+            message: `Preview ${attemptId} #${pSeq}`,
+            ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+          });
+          commitRef = snap.commitRef;
+          treeHash = snap.treeHash;
+          changedFiles = snap.changedFiles;
+          dirty = snap.dirty;
+          if (dirty) {
+            const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+              editablePaths: allowedPaths,
+              baseCommitRef: wipBaseCommitRef,
+              message: `Preview draft ${attemptId} #${pSeq}`,
+              ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+            });
+            await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+          }
+        }
+        const liveState = st();
+        const liveRun = liveState.runs[runId];
+        const baseAtt = findBaseAttemptForWip(liveState, wipBaseCommitRef, wipBaseAttemptId);
+        const baseSteps = resolveBaseStepStatus(liveRun, baseAtt, wipBaseCommitRef);
+        const skipBuildByWatch = shouldSkipBuildOrCheckByWatchPaths({
+          watchPaths: req.buildWatchPaths,
+          changedFiles,
+          baseStepPassed: baseSteps.buildPassed,
+          cleanRoom: false,
+        });
+        const skipCheckByWatch = shouldSkipBuildOrCheckByWatchPaths({
+          watchPaths: req.checkWatchPaths,
+          changedFiles,
+          baseStepPassed: baseSteps.checkPassed,
+          cleanRoom: false,
+        });
+        const hasBuildCmd = Boolean(req.build?.trim());
+        const hasCheckCmd = Boolean(req.check?.trim());
+        const wantBuild = pOpts.runBuildArg && hasBuildCmd && !skipBuildByWatch;
+        const wantCheck = pOpts.runCheckArg && hasCheckCmd && !skipCheckByWatch;
+        const steps = buildGoalStepSpecs({
+          build: wantBuild ? req.build : undefined,
+          check: wantCheck ? req.check : undefined,
+          goals: [pOpts.goal],
+        });
+        await dispatch({
+          type: "lane.wip_updated",
+          runId,
+          laneId,
+          workingPhase: "previewing",
+          workerDeviceLabel,
+          judgeDeviceLabel,
+          ...(dirty ? { wipRef: draftRefName, wipCommitRef: commitRef } : {}),
+          wipTreeHash: treeHash,
+          wipBaseCommitRef,
+          ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+        }).catch(() => undefined);
+
+        const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
+        const res = await execJob(
+          {
+            customJobId: previewJobId,
+            runId,
+            laneId,
+            deviceIds: previewDeviceIds,
+            kind: "worker_preview",
+            commitRef,
+            executionRole: "worker_preview",
+            cleanRoom: false,
+            ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+          },
+          previewMachineId,
+          {
+            snapshotDir: req.snapshotDir,
+            worktreeDir: wt.worktreeDir,
+            commitRef,
+            role: "worker_preview",
+            executionRole: "worker_preview",
+            cleanRoom: false,
+            includeHidden: false,
+            ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+            ...(steps.length ? { steps } : {}),
+            ...(req.runtime ? { runtime: req.runtime } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+            ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+          },
+        );
+        const evalRes = evaluateGoalSteps(
+          {
+            goals: [pOpts.goal],
+            build: wantBuild ? req.build : undefined,
+            check: wantCheck ? req.check : undefined,
+            reviewPanel: req.reviewPanel,
+          },
+          res,
+        );
+        const buildPassed: boolean | undefined = wantBuild
+          ? (evalRes.buildPassed ?? res.outcome === "ok")
+          : skipBuildByWatch
+            ? true
+            : !hasBuildCmd
+              ? true
+              : undefined;
+        const checkPassed: boolean | undefined = wantCheck
+          ? (evalRes.checkPassed ?? (res.outcome === "ok" && buildPassed !== false))
+          : skipCheckByWatch
+            ? true
+            : !hasCheckCmd
+              ? true
+              : undefined;
+        const isDetGoal = pOpts.goal.run.trim().length > 0;
+        const goalPassed = !isDetGoal || evalRes.passedGoalIds.includes(pOpts.goal.id);
+        const passedGoalIds = evalRes.passedGoalIds;
+        const failedGoalIds = isDetGoal && !goalPassed ? [pOpts.goal.id] : [];
+        const checkItems: boolean[] = [
+          ...(hasBuildCmd ? [buildPassed === true] : []),
+          ...(hasCheckCmd ? [checkPassed === true] : []),
+          ...(isDetGoal ? [goalPassed] : []),
+        ];
+        const checksTotal = checkItems.length;
+        const checksPassed = checkItems.filter(Boolean).length;
+        const previewFailed =
+          res.outcome !== "ok" ||
+          buildPassed === false ||
+          checkPassed === false ||
+          failedGoalIds.length > 0;
+        const firstFailedStep = (res.stepResults ?? []).find(
+          (sr) => sr.outcome !== "ok" && sr.outcome !== "skipped",
+        );
+        const previewErrorHash = previewFailed
+          ? res.errorHash?.trim() ||
+            firstFailedStep?.errorHash?.trim() ||
+            computePreviewErrorHash([
+              res.error,
+              firstFailedStep?.error,
+              firstFailedStep?.detail,
+              evalRes.goalChecks.find((c) => !c.passed)?.detail,
+              `goal:${pOpts.goal.id}:${res.outcome}`,
+            ])
+          : undefined;
+        const readyToSubmit =
+          !previewFailed &&
+          (!hasBuildCmd || buildPassed === true) &&
+          (!hasCheckCmd || checkPassed === true) &&
+          goalPassed &&
+          changedFiles.length > 0;
+
+        const lastPreview: M.LaneLastPreview = {
+          treeHash,
+          commitRef,
+          targetGoalId: pOpts.goal.id,
+          outcome: res.outcome,
+          ...(buildPassed !== undefined ? { buildPassed } : {}),
+          ...(checkPassed !== undefined ? { checkPassed } : {}),
+          passedGoalIds,
+          failedGoalIds,
+          checksPassed,
+          checksTotal,
+          machineId: previewMachineId,
+          deviceLabel: workerDeviceLabel,
+          ...(previewErrorHash ? { errorHash: previewErrorHash } : {}),
+          at: now(),
+        };
+        const wipRes = await dispatch({
+          type: "lane.wip_updated",
+          runId,
+          laneId,
+          workingPhase: readyToSubmit ? "ready" : "working",
+          workerDeviceLabel,
+          judgeDeviceLabel,
+          ...(dirty ? { wipRef: draftRefName, wipCommitRef: commitRef } : {}),
+          wipTreeHash: treeHash,
+          wipBaseCommitRef,
+          ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+          lastPreview,
+          ...(previewErrorHash ? { previewErrorHash } : {}),
+        });
+        const laneAfter = wipRes.state.runs[runId]?.lanes[laneId];
+        const laneBlocked = laneAfter?.workingPhase === "blocked" || laneAfter?.status === "paused";
+        const stepSummaries = (res.stepResults ?? []).map((sr) => ({
+          id: sr.id,
+          kind: sr.kind,
+          outcome: sr.outcome,
+          ...(sr.exitCode !== undefined ? { exitCode: sr.exitCode } : {}),
+          ...(sr.durationMs !== undefined ? { durationMs: sr.durationMs } : {}),
+          ...(sr.metrics ? { metrics: sr.metrics } : {}),
+          ...(sr.error ? { error: clipHeadTail(sr.error, 2_048) } : {}),
+          ...(sr.detail ? { detail: clipHeadTail(sr.detail, 2_048) } : {}),
+        }));
+        return {
+          lastPreview,
+          readyToSubmit,
+          previewFailed,
+          laneBlocked,
+          skipBuildByWatch,
+          skipCheckByWatch,
+          changedFiles,
+          res,
+          stepSummaries,
+        };
+      };
+
       const scratchDir = path.join(deps.scratchRoot, `${runId}-${attemptId}`);
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
@@ -2485,162 +3259,272 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           run,
           producerKind: "worker",
           producerId: laneId,
+          laneId,
           sourceAttemptId: attemptId,
           getState: st,
           dispatch,
+          onIdeaSelfClaimed: (claimed) => {
+            activeIdeaId = claimed.ideaId;
+            activeIdeaClaimToken = claimed.claimToken;
+          },
         });
-        const extraTools: P.HarnessTool[] = [...ideaTools];
-        if (deps.readAttemptDiff) {
-          const readDiff = deps.readAttemptDiff;
+        const inspectionTools = buildAttemptInspectionTools({
+          runId,
+          getState: st,
+          readAttemptDiff: deps.readAttemptDiff,
+          readAttemptLogs: deps.readAttemptLogs,
+        });
+        const extraTools: P.HarnessTool[] = [...ideaTools, ...inspectionTools];
+
+        // 1. checkpoint_wip (M1)
+        if (run.mode === "goal" || run.mode === "hill_climb") {
           extraTools.push({
-            name: "read_attempt_diff",
+            name: "checkpoint_wip",
             description:
-              "Read the git diff for an earlier attempt in this run (compareTo: 'parent' or 'epoch_base').",
+              "Persist current editable worktree changes onto this lane's working draft ref (draft/<laneId>) without dispatching Judge. Safe on zero-diff (returns noop: true).",
             inputSchema: {
               type: "object",
               properties: {
-                attemptId: { type: "string" },
-                compareTo: { type: "string", enum: ["parent", "epoch_base"] },
+                summary: { type: "string", minLength: 1, maxLength: 300 },
+                notes: { type: "string", maxLength: 2000 },
               },
-              required: ["attemptId"],
+              required: ["summary"],
             },
             idempotent: true,
-            writes: false,
-            async execute(input) {
-              const o = of(input);
-              const aid = str(o.attemptId).trim();
-              if (!aid) throw new ThermiteError("VALIDATION_ERROR", "attemptId is required.");
-              const cmp = o.compareTo === "epoch_base" ? "epoch_base" : "parent";
-              return readDiff({ runId, attemptId: aid, compareTo: cmp });
-            },
-          });
-        }
-        if (deps.readAttemptLogs) {
-          const readLogs = deps.readAttemptLogs;
-          extraTools.push({
-            name: "read_attempt_logs",
-            description:
-              "Read bounded stdout/stderr diagnostics for an earlier attempt in this run (public steps only).",
-            inputSchema: {
-              type: "object",
-              properties: {
-                attemptId: { type: "string" },
-                stepId: { type: "string" },
-                stream: { type: "string", enum: ["stdout", "stderr"] },
-                tailLines: { type: "integer", minimum: 1, maximum: 500 },
-              },
-              required: ["attemptId"],
-            },
-            idempotent: true,
-            writes: false,
-            async execute(input) {
-              const o = of(input);
-              const aid = str(o.attemptId).trim();
-              if (!aid) throw new ThermiteError("VALIDATION_ERROR", "attemptId is required.");
-              const stepId = str(o.stepId).trim() || undefined;
-              const stream = o.stream === "stdout" || o.stream === "stderr" ? o.stream : undefined;
-              const tailLines =
-                typeof o.tailLines === "number" && Number.isFinite(o.tailLines)
-                  ? Math.min(500, Math.max(1, Math.trunc(o.tailLines)))
-                  : 120;
-              return readLogs({
-                runId,
-                attemptId: aid,
-                ...(stepId ? { stepId } : {}),
-                ...(stream ? { stream } : {}),
-                tailLines,
-                excludeHiddenSteps: true,
-              });
-            },
-          });
-        }
-        if (req.enableWorkerPreview && (run.mode === "goal" || run.mode === "hill_climb")) {
-          const publicGoals = (req.goals ?? []).filter((g) => g.hidden !== true);
-          const hiddenGoalIds = new Set(
-            (req.goals ?? []).filter((g) => g.hidden === true).map((g) => g.id),
-          );
-          const visibleCasesSet = req.visibleCases ? new Set(req.visibleCases) : null;
-          extraTools.push({
-            name: "run_experiment",
-            description:
-              "Run an advisory in-turn preview on your current worktree edits using the public Epoch Judge Snapshot (warm cache, zero hidden checks, does not record an official attempt verdict). When goalIds is non-empty and check is omitted, check defaults to false for fast targeted iteration; pass check: true to run the full check step.",
-            inputSchema: {
-              type: "object",
-              properties: {
-                ...(run.mode === "goal"
-                  ? {
-                      goalIds: {
-                        type: "array",
-                        items: { type: "string" },
-                        description:
-                          "Optional subset of public goal IDs to preview. When non-empty and check is omitted, check defaults to false for fast iteration.",
-                      },
-                      build: {
-                        type: "boolean",
-                        description: "Run the build step (defaults to true).",
-                      },
-                      check: {
-                        type: "boolean",
-                        description:
-                          "Run the check step (defaults to false when goalIds is non-empty, true otherwise).",
-                      },
-                    }
-                  : {
-                      caseName: {
-                        type: "string",
-                        description: "Optional visible public benchmark case name.",
-                      },
-                    }),
-              },
-            },
-            idempotent: false,
-            writes: false,
+            writes: true,
             async execute(input) {
               const cur = st().runs[runId];
               if (cur?.status !== "running") {
                 throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
               }
-              if (req.ideaId && req.ideaClaimToken !== undefined) {
-                await dispatch({
-                  type: "idea.renewed",
-                  runId,
-                  ideaId: req.ideaId,
-                  laneId,
-                  claimToken: req.ideaClaimToken,
-                }).catch(() => undefined);
-              }
               const o = of(input ?? {});
-              const pSeq = ++previewSeq;
-              const wipRef = runWipPreviewRefName(runId, laneId, pSeq);
-              const snap = await snapshotWorktreeToRef(wt.worktreeDir, wipRef, {
+              const summary = str(o.summary).trim().slice(0, 300) || "WIP checkpoint";
+              const treeState = await computeWorktreeTreeState(wt.worktreeDir, {
                 editablePaths: allowedPaths,
-                message: `Preview ${attemptId} #${pSeq}`,
+                baseCommitRef: wipBaseCommitRef,
+                includePatch: false,
                 ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
               });
-              const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
-              let steps: readonly M.JobStepSpec[] | undefined;
-              let caseName: string | undefined;
-              if (run.mode === "goal") {
-                const reqIds = parseIdeaStringArray(o.goalIds, 32);
-                if (reqIds?.some((id) => hiddenGoalIds.has(id))) {
-                  throw new ThermiteError(
-                    "FORBIDDEN",
-                    "Hidden goals cannot be invoked from worker preview.",
+              if (!treeState.ok) {
+                return notReady(
+                  "OUT_OF_SCOPE_FILES",
+                  `Disallowed edits outside editable_paths: ${treeState.disallowedFiles.join(", ")}`,
+                  "Revert or remove edits outside editable_paths before checkpointing.",
+                  { disallowedFiles: treeState.disallowedFiles },
+                );
+              }
+              const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+                editablePaths: allowedPaths,
+                baseCommitRef: wipBaseCommitRef,
+                message: summary,
+                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+              });
+              if (cp.changedFiles.length > 0) {
+                await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+              }
+              const wipRes = await dispatch({
+                type: "lane.wip_updated",
+                runId,
+                laneId,
+                workingPhase: "working",
+                workerDeviceLabel,
+                judgeDeviceLabel,
+                wipRef: draftRefName,
+                wipCommitRef: cp.changedFiles.length > 0 ? cp.commitRef : null,
+                wipTreeHash: cp.treeHash,
+                wipBaseCommitRef,
+                ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+                wipSummary: summary,
+                ...(!cp.noop ? { incrementWipTurns: true } : {}),
+              });
+              await renewActiveIdea();
+              return {
+                ok: true,
+                noop: cp.noop,
+                commitRef: cp.commitRef,
+                treeHash: cp.treeHash,
+                changedFiles: cp.changedFiles,
+                wipTurns: wipRes.state.runs[runId]?.lanes[laneId]?.wipTurns ?? 0,
+              };
+            },
+          });
+
+          // 2. run_experiment (M1 + M2 + M3 tightened)
+          if (req.enableWorkerPreview && hasWorkerPreviewDevice) {
+            extraTools.push({
+              name: "run_experiment",
+              description:
+                run.mode === "goal"
+                  ? "Run an in-turn preview on the worker/shared device (public only, --network=none, warm cache, 0 Judge cost) binding lane.lastPreview to (treeHash, goalId). goalId is REQUIRED and must match your assigned activeGoalId. build and check default to true."
+                  : "Run an in-turn preview on the worker/shared device (public only, --network=none, warm cache, 0 Judge cost) binding lane.lastPreview to (treeHash, ideaId) and computing signed relativeDeltaPct against the lazily cached worker-device champion baseline. ideaId is REQUIRED and must match your lane's claimed activeIdeaId.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  ...(run.mode === "goal"
+                    ? {
+                        goalId: {
+                          type: "string",
+                          description:
+                            "Required public goal ID to verify (must match this lane's activeGoalId when assigned).",
+                        },
+                        build: {
+                          type: "boolean",
+                          description: "Run the build step (defaults to true).",
+                        },
+                        check: {
+                          type: "boolean",
+                          description:
+                            "Run the check step (defaults to true; submit_attempt requires checkPassed === true when campaign defines check).",
+                        },
+                      }
+                    : {
+                        ideaId: {
+                          type: "string",
+                          description:
+                            "Required claimed ideaId for this lane (call propose_idea with claimForSelf: true first if none is claimed).",
+                        },
+                        caseName: {
+                          type: "string",
+                          description: "Optional visible public benchmark case name.",
+                        },
+                        build: {
+                          type: "boolean",
+                          description: "Run the build step (defaults to true).",
+                        },
+                        check: {
+                          type: "boolean",
+                          description:
+                            "Run the check step (defaults to true; submit_attempt requires checkPassed === true when campaign defines check).",
+                        },
+                      }),
+                },
+                required: [run.mode === "goal" ? "goalId" : "ideaId"],
+              },
+              idempotent: false,
+              writes: false,
+              async execute(input) {
+                if (turnAction?.kind === "escalated") {
+                  return {
+                    ok: false,
+                    code: "LANE_BLOCKED",
+                    detail:
+                      "Lane is paused pending worker_blocked Need resolution. End your turn now.",
+                  };
+                }
+                const cur = st().runs[runId];
+                if (cur?.status !== "running") {
+                  throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
+                }
+                await renewActiveIdea();
+                const o = of(input ?? {});
+
+                if (run.mode === "goal") {
+                  const rawGoalId = str(o.goalId).trim();
+                  if (!rawGoalId) {
+                    return notReady(
+                      "TARGET_MISMATCH",
+                      "goalId is required for run_experiment in goal mode.",
+                      "Pass goalId matching your assigned activeGoalId.",
+                    );
+                  }
+                  if (hiddenGoalIds.has(rawGoalId)) {
+                    throw new ThermiteError(
+                      "FORBIDDEN",
+                      "Hidden goals cannot be invoked from worker preview.",
+                    );
+                  }
+                  const targetGoal = publicGoals.find((g) => g.id === rawGoalId);
+                  if (!targetGoal) {
+                    throw new ThermiteError(
+                      "VALIDATION_ERROR",
+                      `Unknown public goalId "${rawGoalId}". Valid public goals: ${publicGoals.map((g) => g.id).join(", ")}`,
+                    );
+                  }
+                  const liveLane = st().runs[runId]?.lanes[laneId];
+                  if (liveLane?.activeGoalId && rawGoalId !== liveLane.activeGoalId) {
+                    return notReady(
+                      "TARGET_MISMATCH",
+                      `Lane "${laneId}" is assigned activeGoalId "${liveLane.activeGoalId}", not "${rawGoalId}".`,
+                      `Call run_experiment({ goalId: "${liveLane.activeGoalId}", check: true }) instead of cherry-picking another goal.`,
+                      { activeGoalId: liveLane.activeGoalId, requestedGoalId: rawGoalId },
+                    );
+                  }
+                  const preTree = await computeWorktreeTreeState(wt.worktreeDir, {
+                    editablePaths: allowedPaths,
+                    baseCommitRef: wipBaseCommitRef,
+                    includePatch: false,
+                    ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                  });
+                  if (!preTree.ok) {
+                    return notReady(
+                      "OUT_OF_SCOPE_FILES",
+                      `Disallowed edits outside editable_paths: ${preTree.disallowedFiles.join(", ")}`,
+                      "Revert out-of-scope edits before running run_experiment.",
+                      { disallowedFiles: preTree.disallowedFiles },
+                    );
+                  }
+                  const out = await executeGoalPreview({
+                    goal: targetGoal,
+                    runBuildArg: o.build !== false,
+                    runCheckArg: o.check !== false,
+                  });
+                  await renewActiveIdea();
+                  return {
+                    advisory: true,
+                    treeHash: out.lastPreview.treeHash,
+                    targetGoalId: targetGoal.id,
+                    outcome: out.lastPreview.outcome,
+                    ...(out.lastPreview.buildPassed !== undefined
+                      ? { buildPassed: out.lastPreview.buildPassed }
+                      : {}),
+                    ...(out.lastPreview.checkPassed !== undefined
+                      ? { checkPassed: out.lastPreview.checkPassed }
+                      : {}),
+                    passedGoalIds: out.lastPreview.passedGoalIds ?? [],
+                    failedGoalIds: out.lastPreview.failedGoalIds ?? [],
+                    checksPassed: out.lastPreview.checksPassed,
+                    checksTotal: out.lastPreview.checksTotal,
+                    changedFiles: out.changedFiles,
+                    ...(out.res.metrics ? { metrics: out.res.metrics } : {}),
+                    ...(out.res.error ? { error: clipHeadTail(out.res.error, 4_096) } : {}),
+                    ...(out.stepSummaries.length ? { steps: out.stepSummaries } : {}),
+                    ...(out.skipBuildByWatch ? { buildSkippedByWatchPaths: true } : {}),
+                    ...(out.skipCheckByWatch ? { checkSkippedByWatchPaths: true } : {}),
+                    gateStatus: out.readyToSubmit ? "ready" : "not_ready",
+                    ...(out.laneBlocked ? { lanePaused: true } : {}),
+                    note: out.laneBlocked
+                      ? "Stagnation breaker paused this lane due to repeated identical preview failures. End your turn now."
+                      : out.readyToSubmit
+                        ? `Preview passed on worker device (${workerDeviceLabel}). Call submit_attempt({ goalId: "${targetGoal.id}", summary }) without further edits to submit to Judge.`
+                        : "Preview failed or incomplete. Fix issues and re-run run_experiment before calling submit_attempt.",
+                  };
+                }
+
+                // Hill-Climb mode run_experiment
+                const liveActiveIdeaId =
+                  activeIdeaId ?? st().runs[runId]?.lanes[laneId]?.activeIdeaId;
+                if (!liveActiveIdeaId) {
+                  return {
+                    ok: false,
+                    code: "NOT_READY",
+                    reasonCode: "TARGET_MISMATCH",
+                    detail:
+                      "This lane has no claimed ideaId yet. Every Hill-Climb experiment and submission must be bound to a real claimed ideaId.",
+                    nextAction:
+                      "Call propose_idea({ title, hypothesis, claimForSelf: true }) first to register and claim an ideaId for this lane, then call run_experiment({ ideaId }) with the returned ideaId.",
+                  };
+                }
+                const rawIdeaId = str(o.ideaId).trim();
+                if (!rawIdeaId || rawIdeaId !== liveActiveIdeaId) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    rawIdeaId
+                      ? `ideaId "${rawIdeaId}" does not match this lane's claimed activeIdeaId "${liveActiveIdeaId}".`
+                      : `ideaId is required in hill_climb mode (your lane's claimed activeIdeaId is "${liveActiveIdeaId}").`,
+                    `Call run_experiment({ ideaId: "${liveActiveIdeaId}" }).`,
+                    { activeIdeaId: liveActiveIdeaId, requestedIdeaId: rawIdeaId || null },
                   );
                 }
-                const hasExplicitGoalIds = Boolean(reqIds?.length);
-                const includeCheck = typeof o.check === "boolean" ? o.check : !hasExplicitGoalIds;
-                const selectedPreviewGoals = hasExplicitGoalIds
-                  ? publicGoals.filter((g) => reqIds?.includes(g.id))
-                  : req.targetGoalIds?.length
-                    ? publicGoals.filter((g) => req.targetGoalIds?.includes(g.id))
-                    : publicGoals.slice(0, 4);
-                steps = buildGoalStepSpecs({
-                  build: o.build === false ? undefined : req.build,
-                  check: includeCheck ? req.check : undefined,
-                  goals: selectedPreviewGoals,
-                });
-              } else {
                 const rawCase = str(o.caseName).trim() || undefined;
                 if (rawCase && visibleCasesSet && !visibleCasesSet.has(rawCase)) {
                   throw new ThermiteError(
@@ -2648,72 +3532,1384 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     `Case "${rawCase}" is not a visible public case.`,
                   );
                 }
-                caseName = rawCase ?? req.visibleCases?.[0];
-              }
-              const previewDeviceIds = req.workerPreviewLease?.deviceIds?.length
-                ? [...req.workerPreviewLease.deviceIds]
-                : (req.deviceIds ?? []);
-              const previewMachineId = req.workerPreviewMachineId ?? req.machineId;
-              const res = await execJob(
-                {
-                  customJobId: previewJobId,
-                  runId,
-                  laneId,
+                const caseName = rawCase ?? req.visibleCases?.[0];
+                const preTree = await computeWorktreeTreeState(wt.worktreeDir, {
+                  editablePaths: allowedPaths,
+                  baseCommitRef: wipBaseCommitRef,
+                  includePatch: false,
+                  ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                });
+                if (!preTree.ok) {
+                  return notReady(
+                    "OUT_OF_SCOPE_FILES",
+                    `Disallowed edits outside editable_paths: ${preTree.disallowedFiles.join(", ")}`,
+                    "Revert out-of-scope edits before running run_experiment.",
+                    { disallowedFiles: preTree.disallowedFiles },
+                  );
+                }
+                const pSeq = ++previewSeq;
+                const wipRef = runWipPreviewRefName(runId, laneId, pSeq);
+                const snap = await snapshotWorktreeToRef(wt.worktreeDir, wipRef, {
+                  editablePaths: allowedPaths,
+                  baseCommitRef: wipBaseCommitRef,
+                  message: `Preview ${attemptId} #${pSeq}`,
+                  ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                });
+                if (snap.dirty) {
+                  const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+                    editablePaths: allowedPaths,
+                    baseCommitRef: wipBaseCommitRef,
+                    message: `Preview draft ${attemptId} #${pSeq}`,
+                    ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                  });
+                  await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+                }
+
+                // Lazy worker-device champion baseline measurement & cache (M2)
+                const liveStateForBase = st();
+                const liveRunForBase = liveStateForBase.runs[runId];
+                const curEpoch = liveRunForBase?.judgeEpoch ?? 1;
+                const champCommitRef =
+                  (liveRunForBase?.championAttemptId
+                    ? liveStateForBase.attempts[liveRunForBase.championAttemptId]?.commitRef
+                    : undefined) ??
+                  wipBaseCommitRef ??
+                  liveRunForBase?.epochBaseCommitRef ??
+                  "HEAD";
+                const baseCacheKey = M.workerBaselineCacheKey({
+                  judgeEpoch: curEpoch,
+                  championCommitRef: champCommitRef,
+                  machineId: previewMachineId,
                   deviceIds: previewDeviceIds,
-                  kind: "worker_preview",
-                  commitRef: snap.commitRef,
-                  executionRole: "worker_preview",
-                  cleanRoom: false,
-                  ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
-                },
-                previewMachineId,
-                {
-                  snapshotDir: req.snapshotDir,
-                  worktreeDir: wt.worktreeDir,
-                  commitRef: snap.commitRef,
-                  role: "worker_preview",
-                  executionRole: "worker_preview",
-                  cleanRoom: false,
-                  includeHidden: false,
-                  ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
-                  ...(steps?.length ? { steps } : {}),
                   ...(caseName ? { caseName } : {}),
-                  ...(req.runtime ? { runtime: req.runtime } : {}),
-                  ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-                  ...(req.runSignal ? { runSignal: req.runSignal } : {}),
-                },
-              );
-              if (req.ideaId && req.ideaClaimToken !== undefined) {
+                });
+                let baselineEntry = liveRunForBase?.workerBaselines?.[baseCacheKey];
+                if (!baselineEntry) {
+                  const bSeq = ++previewSeq;
+                  const baseJobId = `preview-base:${runId}:${laneId}:${bSeq}`;
+                  const baseRes = await execJob(
+                    {
+                      customJobId: baseJobId,
+                      runId,
+                      laneId,
+                      deviceIds: previewDeviceIds,
+                      kind: "worker_preview",
+                      commitRef: champCommitRef,
+                      executionRole: "worker_preview",
+                      cleanRoom: false,
+                      ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                    },
+                    previewMachineId,
+                    {
+                      snapshotDir: req.snapshotDir,
+                      commitRef: champCommitRef,
+                      role: "worker_preview",
+                      executionRole: "worker_preview",
+                      cleanRoom: false,
+                      includeHidden: false,
+                      ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                      ...(caseName ? { caseName } : {}),
+                      ...(req.runtime ? { runtime: req.runtime } : {}),
+                      ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                      ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+                    },
+                  );
+                  if (
+                    baseRes.outcome === "ok" &&
+                    typeof baseRes.metrics?.primary === "number" &&
+                    Number.isFinite(baseRes.metrics.primary)
+                  ) {
+                    const baseExtra: Record<string, number> = {};
+                    for (const [k, v] of Object.entries(baseRes.metrics.extra ?? {})) {
+                      if (typeof v === "number" && Number.isFinite(v)) baseExtra[k] = v;
+                    }
+                    const recRes = await dispatch({
+                      type: "run.worker_baseline_recorded",
+                      runId,
+                      judgeEpoch: curEpoch,
+                      championCommitRef: champCommitRef,
+                      machineId: previewMachineId,
+                      deviceIds: previewDeviceIds,
+                      ...(caseName ? { caseName } : {}),
+                      primary: baseRes.metrics.primary,
+                      ...(Object.keys(baseExtra).length ? { metrics: baseExtra } : {}),
+                    });
+                    baselineEntry = recRes.state.runs[runId]?.workerBaselines?.[baseCacheKey];
+                  }
+                }
+
+                const baseAtt = findBaseAttemptForWip(st(), wipBaseCommitRef, wipBaseAttemptId);
+                const baseStepSt = resolveBaseStepStatus(
+                  st().runs[runId],
+                  baseAtt,
+                  wipBaseCommitRef,
+                );
+                const baseBuildOk = baseStepSt.buildPassed || baselineEntry !== undefined;
+                const baseCheckOk = baseStepSt.checkPassed || baselineEntry !== undefined;
+                const skipBuildByWatch = shouldSkipBuildOrCheckByWatchPaths({
+                  watchPaths: req.buildWatchPaths,
+                  changedFiles: snap.changedFiles,
+                  baseStepPassed: baseBuildOk,
+                  cleanRoom: false,
+                });
+                const skipCheckByWatch = shouldSkipBuildOrCheckByWatchPaths({
+                  watchPaths: req.checkWatchPaths,
+                  changedFiles: snap.changedFiles,
+                  baseStepPassed: baseCheckOk,
+                  cleanRoom: false,
+                });
+                const hasBuildCmd = Boolean(req.build?.trim());
+                const hasCheckCmd = Boolean(req.check?.trim());
+                const skipBuild = o.build === false || skipBuildByWatch;
+                const skipCheck = o.check === false || skipCheckByWatch;
+
                 await dispatch({
-                  type: "idea.renewed",
+                  type: "lane.wip_updated",
                   runId,
-                  ideaId: req.ideaId,
                   laneId,
-                  claimToken: req.ideaClaimToken,
+                  workingPhase: "previewing",
+                  workerDeviceLabel,
+                  judgeDeviceLabel,
+                  ...(snap.dirty ? { wipRef: draftRefName, wipCommitRef: snap.commitRef } : {}),
+                  wipTreeHash: snap.treeHash,
+                  wipBaseCommitRef,
+                  ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
                 }).catch(() => undefined);
+
+                const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
+                const res = await execJob(
+                  {
+                    customJobId: previewJobId,
+                    runId,
+                    laneId,
+                    deviceIds: previewDeviceIds,
+                    kind: "worker_preview",
+                    commitRef: snap.commitRef,
+                    executionRole: "worker_preview",
+                    cleanRoom: false,
+                    ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                  },
+                  previewMachineId,
+                  {
+                    snapshotDir: req.snapshotDir,
+                    worktreeDir: wt.worktreeDir,
+                    commitRef: snap.commitRef,
+                    role: "worker_preview",
+                    executionRole: "worker_preview",
+                    cleanRoom: false,
+                    includeHidden: false,
+                    ...(skipBuild ? { skipBuild: true } : {}),
+                    ...(skipCheck ? { skipCheck: true } : {}),
+                    ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                    ...(caseName ? { caseName } : {}),
+                    ...(req.runtime ? { runtime: req.runtime } : {}),
+                    ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                    ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+                  },
+                );
+                await renewActiveIdea();
+
+                const buildStep = res.stepResults?.find((sr) => sr.kind === "build");
+                const checkStep = res.stepResults?.find((sr) => sr.kind === "check");
+                const buildPassed: boolean | undefined = buildStep
+                  ? buildStep.outcome === "ok"
+                  : skipBuildByWatch
+                    ? true
+                    : o.build === false
+                      ? undefined
+                      : !hasBuildCmd
+                        ? true
+                        : res.outcome === "ok";
+                const checkPassed: boolean | undefined = checkStep
+                  ? checkStep.outcome === "ok"
+                  : skipCheckByWatch
+                    ? true
+                    : o.check === false
+                      ? undefined
+                      : !hasCheckCmd
+                        ? true
+                        : res.outcome === "ok" && buildPassed !== false;
+
+                const primary =
+                  typeof res.metrics?.primary === "number" && Number.isFinite(res.metrics.primary)
+                    ? res.metrics.primary
+                    : undefined;
+                let guardsOk: boolean | undefined;
+                let guardViolations: readonly { metric: string; reason: string }[] | undefined;
+                if (req.guards?.length) {
+                  if (res.outcome === "ok") {
+                    const metricMap: Record<string, number> = {};
+                    for (const [k, v] of Object.entries(res.metrics?.extra ?? {})) {
+                      if (typeof v === "number" && Number.isFinite(v)) metricMap[k] = v;
+                    }
+                    if (primary !== undefined) {
+                      metricMap.primary = primary;
+                      if (req.scoreMetric && metricMap[req.scoreMetric] === undefined) {
+                        metricMap[req.scoreMetric] = primary;
+                      }
+                    }
+                    const gEval = evaluateGuards(req.guards, metricMap);
+                    guardsOk = gEval.ok;
+                    if (!gEval.ok) guardViolations = gEval.violations;
+                  } else {
+                    guardsOk = false;
+                  }
+                } else if (res.outcome === "ok") {
+                  guardsOk = true;
+                }
+
+                const direction: M.MetricDirection = req.direction ?? "min";
+                const baselinePrimary = baselineEntry?.primary;
+                const relativeDeltaPct =
+                  baselinePrimary !== undefined && primary !== undefined
+                    ? M.computeRelativeDeltaPct(baselinePrimary, primary, direction)
+                    : undefined;
+                const maxRegressFrac =
+                  st().runs[runId]?.config.parallelism?.workerMaxRegressionPct ??
+                  M.DEFAULT_WORKER_MAX_REGRESSION_PCT;
+                const maxRegressPctPts = maxRegressFrac * 100;
+                const regressionSoftBlocked =
+                  relativeDeltaPct !== undefined && relativeDeltaPct < -maxRegressPctPts;
+                const previewFailed =
+                  res.outcome !== "ok" ||
+                  buildPassed === false ||
+                  checkPassed === false ||
+                  primary === undefined ||
+                  guardsOk === false;
+                const firstFailedStep = (res.stepResults ?? []).find(
+                  (sr) => sr.outcome !== "ok" && sr.outcome !== "skipped",
+                );
+                const previewErrorHash = previewFailed
+                  ? res.errorHash?.trim() ||
+                    firstFailedStep?.errorHash?.trim() ||
+                    computePreviewErrorHash([
+                      res.error,
+                      firstFailedStep?.error,
+                      guardViolations?.map((v) => v.reason).join("; "),
+                      `hc:${liveActiveIdeaId}:${res.outcome}`,
+                    ])
+                  : undefined;
+                const readyToSubmit =
+                  !previewFailed &&
+                  (!hasBuildCmd || buildPassed === true) &&
+                  (!hasCheckCmd || checkPassed === true) &&
+                  !regressionSoftBlocked &&
+                  snap.changedFiles.length > 0;
+
+                const lastPreview: M.LaneLastPreview = {
+                  treeHash: snap.treeHash,
+                  commitRef: snap.commitRef,
+                  targetIdeaId: liveActiveIdeaId,
+                  outcome: res.outcome,
+                  ...(buildPassed !== undefined ? { buildPassed } : {}),
+                  ...(checkPassed !== undefined ? { checkPassed } : {}),
+                  ...(primary !== undefined ? { primary } : {}),
+                  ...(baselinePrimary !== undefined ? { baselinePrimary } : {}),
+                  ...(relativeDeltaPct !== undefined ? { relativeDeltaPct } : {}),
+                  ...(guardsOk !== undefined ? { guardsOk } : {}),
+                  ...(caseName ? { caseName } : {}),
+                  machineId: previewMachineId,
+                  deviceLabel: workerDeviceLabel,
+                  ...(previewErrorHash ? { errorHash: previewErrorHash } : {}),
+                  at: now(),
+                };
+                const wipRes = await dispatch({
+                  type: "lane.wip_updated",
+                  runId,
+                  laneId,
+                  workingPhase: readyToSubmit ? "ready" : "working",
+                  workerDeviceLabel,
+                  judgeDeviceLabel,
+                  ...(snap.dirty ? { wipRef: draftRefName, wipCommitRef: snap.commitRef } : {}),
+                  wipTreeHash: snap.treeHash,
+                  wipBaseCommitRef,
+                  ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+                  lastPreview,
+                  ...(previewErrorHash ? { previewErrorHash } : {}),
+                });
+                const laneAfter = wipRes.state.runs[runId]?.lanes[laneId];
+                const laneBlocked =
+                  laneAfter?.workingPhase === "blocked" || laneAfter?.status === "paused";
+                const stepSummaries = (res.stepResults ?? []).map((sr) => ({
+                  id: sr.id,
+                  kind: sr.kind,
+                  outcome: sr.outcome,
+                  ...(sr.exitCode !== undefined ? { exitCode: sr.exitCode } : {}),
+                  ...(sr.durationMs !== undefined ? { durationMs: sr.durationMs } : {}),
+                  ...(sr.metrics ? { metrics: sr.metrics } : {}),
+                  ...(sr.error ? { error: clipHeadTail(sr.error, 2_048) } : {}),
+                  ...(sr.detail ? { detail: clipHeadTail(sr.detail, 2_048) } : {}),
+                }));
+                return {
+                  advisory: true,
+                  treeHash: snap.treeHash,
+                  targetIdeaId: liveActiveIdeaId,
+                  outcome: res.outcome,
+                  ...(buildPassed !== undefined ? { buildPassed } : {}),
+                  ...(checkPassed !== undefined ? { checkPassed } : {}),
+                  ...(primary !== undefined ? { primary } : {}),
+                  ...(baselinePrimary !== undefined
+                    ? { workerBaselinePrimary: baselinePrimary }
+                    : {}),
+                  ...(relativeDeltaPct !== undefined ? { relativeDeltaPct } : {}),
+                  ...(guardsOk !== undefined ? { guardsOk } : {}),
+                  ...(guardViolations?.length ? { guardViolations } : {}),
+                  changedFiles: snap.changedFiles,
+                  ...(res.metrics ? { metrics: res.metrics } : {}),
+                  ...(res.error ? { error: clipHeadTail(res.error, 4_096) } : {}),
+                  ...(stepSummaries.length ? { steps: stepSummaries } : {}),
+                  ...(skipBuildByWatch ? { buildSkippedByWatchPaths: true } : {}),
+                  ...(skipCheckByWatch ? { checkSkippedByWatchPaths: true } : {}),
+                  gateStatus: readyToSubmit
+                    ? "ready"
+                    : regressionSoftBlocked
+                      ? "regression_soft_blocked"
+                      : "not_ready",
+                  ...(laneBlocked ? { lanePaused: true } : {}),
+                  note: laneBlocked
+                    ? "Stagnation breaker paused this lane due to repeated identical preview failures. End your turn now."
+                    : regressionSoftBlocked
+                      ? `Worker preview regressed by ${Math.abs(relativeDeltaPct ?? 0).toFixed(2)}% vs cached worker baseline (>${maxRegressPctPts.toFixed(1)}%). Iterate, call discard_wip, or pass allowRegressionOverride: true with overrideReason (>= 16 chars) on submit_attempt.`
+                      : readyToSubmit
+                        ? `Preview verified on worker device (${workerDeviceLabel}). Call submit_attempt({ ideaId: "${liveActiveIdeaId}", summary }) without further edits to submit to Judge.`
+                        : "Preview did not pass all checks. Fix issues and re-run run_experiment before calling submit_attempt.",
+                };
+              },
+            });
+
+            // 3. run_probe (M2 — walled worker-device diagnostic, NEVER updates lastPreview!)
+            const previewMachineAtStart = st().machines[previewMachineId];
+            if (
+              run.config.parallelism?.workerProbe !== false &&
+              isOsWalledPreviewMachine(previewMachineAtStart)
+            ) {
+              extraTools.push({
+                name: "run_probe",
+                description:
+                  "Run a walled offline diagnostic command on the worker/shared device (--network=none, public mounts only, zero hidden tests/mounts). Output is capped at 60 KiB. NEVER satisfies the submit_attempt verification gate — always run run_experiment before submit_attempt.",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    command: { type: "string", minLength: 1, maxLength: 4000 },
+                    timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+                  },
+                  required: ["command"],
+                },
+                idempotent: false,
+                writes: false,
+                async execute(input) {
+                  if (turnAction?.kind === "escalated") {
+                    return {
+                      ok: false,
+                      code: "LANE_BLOCKED",
+                      detail:
+                        "Lane is paused pending worker_blocked Need resolution. End your turn now.",
+                    };
+                  }
+                  const liveState = st();
+                  const liveRun = liveState.runs[runId];
+                  if (liveRun?.status !== "running") {
+                    throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
+                  }
+                  if (liveRun.config.parallelism?.workerProbe === false) {
+                    throw new ThermiteError(
+                      "FORBIDDEN",
+                      "run_probe is disabled by run parallelism.workerProbe=false.",
+                    );
+                  }
+                  const livePreviewMachine = liveState.machines[previewMachineId];
+                  if (!hasWorkerPreviewDevice || !isOsWalledPreviewMachine(livePreviewMachine)) {
+                    throw new ThermiteError(
+                      "FORBIDDEN",
+                      "run_probe requires an OS/container-walled worker or shared device (blocked on --wall host and Judge-only devices).",
+                    );
+                  }
+                  const o = of(input ?? {});
+                  const command = str(o.command).trim();
+                  if (!command) {
+                    throw new ThermiteError(
+                      "VALIDATION_ERROR",
+                      "command is required for run_probe.",
+                    );
+                  }
+                  const campaignTimeout =
+                    req.timeoutMs ??
+                    extractManifestTimeoutMs(liveRun.campaignYaml) ??
+                    PROBE_MAX_TIMEOUT_MS;
+                  const requestedTimeout =
+                    typeof o.timeoutMs === "number" &&
+                    Number.isFinite(o.timeoutMs) &&
+                    o.timeoutMs > 0
+                      ? Math.trunc(o.timeoutMs)
+                      : PROBE_DEFAULT_TIMEOUT_MS;
+                  const effectiveTimeoutMs = Math.max(
+                    1_000,
+                    Math.min(requestedTimeout, campaignTimeout, PROBE_MAX_TIMEOUT_MS),
+                  );
+                  const pSeq = ++previewSeq;
+                  const probeRef = runWipPreviewRefName(runId, laneId, pSeq);
+                  const snap = await snapshotWorktreeToRef(wt.worktreeDir, probeRef, {
+                    editablePaths: allowedPaths,
+                    baseCommitRef: wipBaseCommitRef,
+                    message: `Probe ${attemptId} #${pSeq}`,
+                    ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                  });
+                  const probeJobId = `probe:${runId}:${laneId}:${pSeq}`;
+                  const startedAt = now();
+                  const res = await execJob(
+                    {
+                      customJobId: probeJobId,
+                      runId,
+                      laneId,
+                      deviceIds: previewDeviceIds,
+                      kind: "worker_preview",
+                      commitRef: snap.commitRef,
+                      executionRole: "worker_preview",
+                      cleanRoom: false,
+                      ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                    },
+                    previewMachineId,
+                    {
+                      snapshotDir: req.snapshotDir,
+                      worktreeDir: wt.worktreeDir,
+                      commitRef: snap.commitRef,
+                      role: "worker_preview",
+                      executionRole: "worker_preview",
+                      cleanRoom: false,
+                      includeHidden: false,
+                      command,
+                      rawCommand: true,
+                      captureOutput: true,
+                      timeoutMs: effectiveTimeoutMs,
+                      ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
+                      ...(req.runtime ? { runtime: req.runtime } : {}),
+                      ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+                    },
+                  );
+                  const rawOutput =
+                    typeof res.output === "string" && res.output.length > 0
+                      ? res.output
+                      : (res.error ?? "");
+                  const capped = capUtf8Bytes(rawOutput, PROBE_MAX_OUTPUT_BYTES);
+                  return {
+                    exitCode: res.exitCode ?? (res.outcome === "ok" ? 0 : 1),
+                    durationMs: res.durationMs ?? Math.max(0, now() - startedAt),
+                    output: capped.output,
+                    truncated: Boolean(res.truncated || capped.truncated),
+                    jobId: probeJobId,
+                    outcome: res.outcome,
+                  };
+                },
+              });
+            }
+          }
+
+          // 4. submit_attempt (M1 + M2 + M3 Hard Tree-Hash & Target Gate + Rebase-on-Submit)
+          extraTools.push({
+            name: "submit_attempt",
+            description:
+              run.mode === "goal"
+                ? "Submit your verified worktree changes to the Judge. Requires goalId and summary. Under verified_preview, enforces exact worktree treeHash === lastPreview.treeHash, targetGoalId === goalId, passing build/check/goal, and rebases cleanly onto bestFrontierAttemptId if behind. Returns structured NOT_READY at 0 Judge cost if checks are missing or stale."
+                : "Submit your verified worktree changes to the Judge. Requires ideaId and summary. Under verified_preview, enforces exact worktree treeHash === lastPreview.treeHash, targetIdeaId === ideaId, passing build/check/guards, finite primary metric, and worker regression guard (soft-blocking regressions > workerMaxRegressionPct unless allowRegressionOverride: true with overrideReason >= 16 chars). Returns structured NOT_READY at 0 Judge cost if checks are missing or stale.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                ...(run.mode === "goal"
+                  ? {
+                      goalId: { type: "string", minLength: 1 },
+                      summary: { type: "string", minLength: 1, maxLength: 1000 },
+                    }
+                  : {
+                      ideaId: { type: "string", minLength: 1 },
+                      summary: { type: "string", minLength: 1, maxLength: 1000 },
+                      allowRegressionOverride: { type: "boolean" },
+                      overrideReason: { type: "string", minLength: 16, maxLength: 1000 },
+                    }),
+              },
+              required: [run.mode === "goal" ? "goalId" : "ideaId", "summary"],
+            },
+            idempotent: false,
+            writes: true,
+            async execute(input) {
+              if (turnAction?.kind === "submitted") {
+                return {
+                  ok: false,
+                  code: "ALREADY_SUBMITTED",
+                  attemptId,
+                  detail: "This turn already submitted an attempt; end your turn now.",
+                };
               }
-              const stepSummaries = (res.stepResults ?? []).map((sr) => ({
-                id: sr.id,
-                kind: sr.kind,
-                outcome: sr.outcome,
-                ...(sr.exitCode !== undefined ? { exitCode: sr.exitCode } : {}),
-                ...(sr.durationMs !== undefined ? { durationMs: sr.durationMs } : {}),
-                ...(sr.metrics ? { metrics: sr.metrics } : {}),
-                ...(sr.error ? { error: clipHeadTail(sr.error, 2_048) } : {}),
-                ...(sr.detail ? { detail: clipHeadTail(sr.detail, 2_048) } : {}),
-              }));
+              if (turnAction?.kind === "escalated") {
+                return {
+                  ok: false,
+                  code: "LANE_BLOCKED",
+                  detail:
+                    "Lane is paused pending worker_blocked Need resolution. End your turn now.",
+                };
+              }
+              const curState0 = st();
+              const curRun0 = curState0.runs[runId];
+              if (curRun0?.status !== "running") {
+                throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
+              }
+              const o = of(input ?? {});
+              const summary = str(o.summary).trim();
+              if (!summary) {
+                return notReady(
+                  "TARGET_MISMATCH",
+                  "summary is required for submit_attempt.",
+                  "Provide a concise non-empty summary describing your verified change.",
+                );
+              }
+
+              // 1. Worktree tree-state & editable_paths check
+              const treeState = await computeWorktreeTreeState(wt.worktreeDir, {
+                editablePaths: allowedPaths,
+                baseCommitRef: wipBaseCommitRef,
+                includePatch: false,
+                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+              });
+              if (!treeState.ok) {
+                return notReady(
+                  "OUT_OF_SCOPE_FILES",
+                  `Disallowed edits outside editable_paths: ${treeState.disallowedFiles.join(", ")}`,
+                  "Revert edits outside editable_paths, verify with run_experiment, then call submit_attempt.",
+                  { disallowedFiles: treeState.disallowedFiles },
+                );
+              }
+              if (treeState.changedFiles.length === 0) {
+                return notReady(
+                  "NO_CHANGES",
+                  "No editable file changes detected relative to base commit.",
+                  "Apply concrete edits inside editable_paths, verify with run_experiment, then call submit_attempt.",
+                );
+              }
+
+              // 2. Target validation (goalId in Goal mode, ideaId in Hill-Climb mode)
+              const liveLane0 = curRun0.lanes[laneId];
+              let goalId = "";
+              let targetGoalSpec: GoalCheckSpec | undefined;
+              let ideaId = "";
+              if (run.mode === "goal") {
+                goalId = str(o.goalId).trim();
+                if (!goalId) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    "goalId is required for submit_attempt in goal mode.",
+                    liveLane0?.activeGoalId
+                      ? `Pass goalId: "${liveLane0.activeGoalId}".`
+                      : "Pass a visible public goalId.",
+                  );
+                }
+                if (hiddenGoalIds.has(goalId)) {
+                  throw new ThermiteError(
+                    "FORBIDDEN",
+                    "Hidden goals cannot be targeted directly by workers.",
+                  );
+                }
+                targetGoalSpec = publicGoals.find((g) => g.id === goalId);
+                if (!targetGoalSpec) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    `Unknown public goalId "${goalId}".`,
+                    `Use a valid public goalId (${publicGoals.map((g) => g.id).join(", ")}).`,
+                    { goalId },
+                  );
+                }
+                if (liveLane0?.activeGoalId && goalId !== liveLane0.activeGoalId) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    `Submitted goalId "${goalId}" does not match lane's assigned activeGoalId "${liveLane0.activeGoalId}".`,
+                    `Verify and submit for activeGoalId "${liveLane0.activeGoalId}".`,
+                    { activeGoalId: liveLane0.activeGoalId, goalId },
+                  );
+                }
+              } else {
+                ideaId = str(o.ideaId).trim();
+                const liveActiveIdeaId = activeIdeaId ?? liveLane0?.activeIdeaId;
+                if (!liveActiveIdeaId) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    "This lane has no claimed ideaId yet.",
+                    "Call propose_idea({ title, hypothesis, claimForSelf: true }), verify with run_experiment({ ideaId }), then call submit_attempt({ ideaId, summary }).",
+                  );
+                }
+                if (!ideaId || ideaId !== liveActiveIdeaId) {
+                  return notReady(
+                    "TARGET_MISMATCH",
+                    `Submitted ideaId "${ideaId || "(empty)"}" does not match lane's claimed activeIdeaId "${liveActiveIdeaId}".`,
+                    `Verify with run_experiment({ ideaId: "${liveActiveIdeaId}" }) and call submit_attempt({ ideaId: "${liveActiveIdeaId}", summary }).`,
+                    { activeIdeaId: liveActiveIdeaId, ideaId: ideaId || null },
+                  );
+                }
+              }
+
+              // 3. Effective submission gate check
+              const effectiveGate = M.resolveSubmissionGate(curRun0, {
+                hasWorkerPreviewDevice,
+                enableWorkerPreview: Boolean(req.enableWorkerPreview),
+              });
+              let overrideAuditNote: string | undefined;
+
+              if (effectiveGate === "verified_preview") {
+                const lp = liveLane0?.lastPreview;
+                if (!lp || lp.treeHash !== treeState.treeHash) {
+                  return notReady(
+                    "STALE_OR_MISSING_PREVIEW",
+                    lp
+                      ? `Worktree tree ${treeState.treeHash.slice(0, 12)} does not match last verified preview ${lp.treeHash.slice(0, 12)}.`
+                      : "No worker preview recorded for the current worktree.",
+                    run.mode === "goal"
+                      ? `Call run_experiment({ goalId: "${goalId}", check: true }) before submitting.`
+                      : `Call run_experiment({ ideaId: "${ideaId}" }) before submitting.`,
+                    {
+                      worktreeTreeHash: treeState.treeHash,
+                      lastPreviewTreeHash: lp?.treeHash ?? null,
+                    },
+                  );
+                }
+                if (run.mode === "goal") {
+                  if (lp.targetGoalId !== goalId) {
+                    return notReady(
+                      "TARGET_MISMATCH",
+                      `Last preview targeted goal "${lp.targetGoalId ?? "(none)"}", not "${goalId}".`,
+                      `Call run_experiment({ goalId: "${goalId}", check: true }) to verify "${goalId}" before submitting.`,
+                      { targetGoalId: lp.targetGoalId ?? null, goalId },
+                    );
+                  }
+                } else {
+                  if (lp.targetIdeaId !== ideaId) {
+                    return notReady(
+                      "TARGET_MISMATCH",
+                      `Last preview targeted idea "${lp.targetIdeaId ?? "(none)"}", not "${ideaId}".`,
+                      `Call run_experiment({ ideaId: "${ideaId}" }) to verify "${ideaId}" before submitting.`,
+                      { targetIdeaId: lp.targetIdeaId ?? null, ideaId },
+                    );
+                  }
+                }
+                const baseAtt = findBaseAttemptForWip(
+                  curState0,
+                  wipBaseCommitRef,
+                  wipBaseAttemptId,
+                );
+                const baseSteps = resolveBaseStepStatus(curRun0, baseAtt, wipBaseCommitRef);
+                const buildValidlySkipped = shouldSkipBuildOrCheckByWatchPaths({
+                  watchPaths: req.buildWatchPaths,
+                  changedFiles: treeState.changedFiles,
+                  baseStepPassed: baseSteps.buildPassed,
+                  cleanRoom: false,
+                });
+                const checkValidlySkipped = shouldSkipBuildOrCheckByWatchPaths({
+                  watchPaths: req.checkWatchPaths,
+                  changedFiles: treeState.changedFiles,
+                  baseStepPassed: baseSteps.checkPassed,
+                  cleanRoom: false,
+                });
+                if (
+                  lp.outcome === "timeout" ||
+                  lp.outcome === "crash_infra" ||
+                  lp.outcome === "cancelled" ||
+                  lp.buildPassed === false ||
+                  lp.checkPassed === false ||
+                  (req.build?.trim() && !buildValidlySkipped && lp.buildPassed !== true)
+                ) {
+                  return notReady(
+                    "PREVIEW_BUILD_OR_CHECK_FAILED",
+                    `Last preview failed (outcome=${lp.outcome}, buildPassed=${String(lp.buildPassed)}, checkPassed=${String(lp.checkPassed)}).`,
+                    "Fix the build/check failure and re-run run_experiment before submitting.",
+                    {
+                      outcome: lp.outcome,
+                      buildPassed: lp.buildPassed ?? null,
+                      checkPassed: lp.checkPassed ?? null,
+                    },
+                  );
+                }
+                if (req.check?.trim() && !checkValidlySkipped && lp.checkPassed !== true) {
+                  return notReady(
+                    "CHECK_NOT_VERIFIED",
+                    "Campaign defines a check command, but check was not verified in the last preview.",
+                    run.mode === "goal"
+                      ? `Call run_experiment({ goalId: "${goalId}", check: true }) before submitting.`
+                      : `Call run_experiment({ ideaId: "${ideaId}", check: true }) before submitting.`,
+                  );
+                }
+                if (run.mode === "goal") {
+                  if (
+                    targetGoalSpec &&
+                    targetGoalSpec.run.trim().length > 0 &&
+                    !(lp.passedGoalIds ?? []).includes(goalId)
+                  ) {
+                    return notReady(
+                      "TARGET_GOAL_FAILED",
+                      `Target goal "${goalId}" did not pass in the last preview.`,
+                      `Fix "${goalId}" and re-run run_experiment({ goalId: "${goalId}", check: true }).`,
+                      {
+                        goalId,
+                        passedGoalIds: lp.passedGoalIds ?? [],
+                        failedGoalIds: lp.failedGoalIds ?? [],
+                      },
+                    );
+                  }
+                  if (lp.outcome !== "ok") {
+                    return notReady(
+                      "PREVIEW_BUILD_OR_CHECK_FAILED",
+                      `Last preview failed (outcome=${lp.outcome}).`,
+                      "Fix the preview failure and re-run run_experiment before submitting.",
+                      { outcome: lp.outcome },
+                    );
+                  }
+                } else {
+                  if (
+                    typeof lp.primary !== "number" ||
+                    !Number.isFinite(lp.primary) ||
+                    lp.guardsOk === false
+                  ) {
+                    return notReady(
+                      "PREVIEW_METRIC_OR_GUARD_FAILED",
+                      lp.guardsOk === false
+                        ? "Public guard check failed in the last preview."
+                        : "Last preview did not report a finite primary metric.",
+                      `Fix the metric or guard failure and re-run run_experiment({ ideaId: "${ideaId}" }).`,
+                      { primary: lp.primary ?? null, guardsOk: lp.guardsOk ?? null },
+                    );
+                  }
+                  if (lp.outcome !== "ok") {
+                    return notReady(
+                      "PREVIEW_BUILD_OR_CHECK_FAILED",
+                      `Last preview failed (outcome=${lp.outcome}).`,
+                      "Fix the preview failure and re-run run_experiment before submitting.",
+                      { outcome: lp.outcome },
+                    );
+                  }
+                  const maxRegressFrac =
+                    curRun0.config.parallelism?.workerMaxRegressionPct ??
+                    M.DEFAULT_WORKER_MAX_REGRESSION_PCT;
+                  const maxRegressPctPts = maxRegressFrac * 100;
+                  if (
+                    lp.baselinePrimary !== undefined &&
+                    lp.relativeDeltaPct !== undefined &&
+                    lp.relativeDeltaPct < -maxRegressPctPts
+                  ) {
+                    const allowOverride = o.allowRegressionOverride === true;
+                    const overrideReason = str(o.overrideReason).trim();
+                    if (!allowOverride || overrideReason.length < 16) {
+                      return notReady(
+                        "WORKER_REGRESSION",
+                        `Worker preview regressed by ${Math.abs(lp.relativeDeltaPct).toFixed(2)}% vs cached worker baseline (limit: ${maxRegressPctPts.toFixed(1)}%).`,
+                        "Improve the change, call discard_wip({ reason, ideaId }) to shelve this dead-end at 0 Judge cost, or re-submit with allowRegressionOverride: true and overrideReason (>= 16 chars).",
+                        {
+                          relativeDeltaPct: lp.relativeDeltaPct,
+                          baselinePrimary: lp.baselinePrimary,
+                          primary: lp.primary,
+                          maxRegressionPct: maxRegressPctPts,
+                        },
+                      );
+                    }
+                    overrideAuditNote = overrideReason;
+                    if (deps.recordAudit) {
+                      await Promise.resolve(
+                        deps.recordAudit({
+                          action: "worker.submit_regression_override",
+                          capability: "runs:write",
+                          principalId: `worker:${laneId}`,
+                          principalKind: "run_worker",
+                          ok: true,
+                          scope: {
+                            runId,
+                            laneId,
+                            attemptId,
+                            ideaId,
+                            relativeDeltaPct: lp.relativeDeltaPct,
+                            baselinePrimary: lp.baselinePrimary,
+                            primary: lp.primary,
+                            maxRegressionPct: maxRegressPctPts,
+                            overrideReason,
+                          },
+                        }),
+                      ).catch(() => undefined);
+                    }
+                  }
+                }
+              }
+
+              // 4. Goal Multi-Lane Rebase-on-Submit (§3.7 step 5)
+              let finalCommit:
+                | R<{ commitRef: string; treeHash: string; changedFiles: string[]; patch: string }>
+                | undefined;
+              if (run.mode === "goal") {
+                const liveState = st();
+                const liveRun = liveState.runs[runId];
+                const bestId = liveRun?.bestFrontierAttemptId;
+                const bestAtt = bestId ? liveState.attempts[bestId] : undefined;
+                const isBestAncestorOfWipBase = (() => {
+                  if (!bestId || !wipBaseAttemptId) return false;
+                  let curId: string | undefined = wipBaseAttemptId;
+                  const seen = new Set<string>();
+                  while (curId && !seen.has(curId)) {
+                    seen.add(curId);
+                    if (curId === bestId) return true;
+                    curId = liveState.attempts[curId]?.parentId;
+                  }
+                  return false;
+                })();
+                if (
+                  !req.forceBase &&
+                  bestId &&
+                  bestAtt?.commitRef &&
+                  bestId !== wipBaseAttemptId &&
+                  bestAtt.commitRef !== wipBaseCommitRef &&
+                  !isBestAncestorOfWipBase
+                ) {
+                  const bestMetSet = new Set<string>(liveRun.frontierMetMask ?? []);
+                  if (bestAtt.verdict) {
+                    const bestSteps = Object.values(liveState.jobs).find(
+                      (j) =>
+                        j.runId === runId &&
+                        j.attemptId === bestId &&
+                        j.rejudgeOf === undefined &&
+                        j.kind !== "worker_preview" &&
+                        j.executionRole !== "worker_preview" &&
+                        j.stepResults !== undefined,
+                    )?.stepResults;
+                    const bestVec = M.extractGoalProgressVector(bestAtt.verdict, bestSteps);
+                    for (const gid of bestVec.metGoalIds) bestMetSet.add(gid);
+                  }
+                  if (bestMetSet.has(goalId)) {
+                    // Case A: target goal already met on frontier -> auto-shelve, reset, reassign
+                    const seq = (liveRun.lanes[laneId]?.shelvedCount ?? 0) + 1;
+                    const shelveRef = runShelvedWipRefName(runId, laneId, seq);
+                    const shelved = await shelveWorktreeToRef(wt.worktreeDir, shelveRef, {
+                      editablePaths: allowedPaths,
+                      baseCommitRef: wipBaseCommitRef,
+                      message: `Superseded WIP for ${goalId} (met on ${bestId})`,
+                      ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                    });
+                    if (shelved.shelved) {
+                      await deps.worktrees.pinShelvedWipRef?.(
+                        repoId,
+                        runId,
+                        laneId,
+                        seq,
+                        shelved.commitRef,
+                      );
+                    }
+                    const resetRes = await resetWorktreeToCommit(wt.worktreeDir, bestAtt.commitRef);
+                    await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+                    wipBaseCommitRef = resetRes.commitRef;
+                    wipBaseAttemptId = bestId;
+                    await dispatch({
+                      type: "lane.wip_shelved",
+                      runId,
+                      laneId,
+                      shelved: {
+                        seq,
+                        ref: shelved.shelved ? shelveRef : resetRes.commitRef,
+                        reason: `Goal "${goalId}" already met on frontier ${bestId}`,
+                        deviceLabel: workerDeviceLabel,
+                        at: now(),
+                      },
+                      clearActiveGoal: true,
+                    });
+                    const afterShelveRun = st().runs[runId];
+                    const nextSel = selectNextGoalForLane({
+                      goals: req.goals ?? [],
+                      metGoalIds: [...bestMetSet],
+                      laneId,
+                      activeLaneGoals: buildActiveLaneGoalsMap(afterShelveRun, laneId),
+                      blockedGoalIds: afterShelveRun?.blockedGoalIds,
+                    });
+                    await dispatch({
+                      type: "lane.goal_assigned",
+                      runId,
+                      laneId,
+                      goalId: nextSel?.goalId ?? null,
+                      competing: nextSel?.competing ?? false,
+                    });
+                    return notReady(
+                      "GOAL_ALREADY_MET_BY_FRONTIER",
+                      `Goal "${goalId}" is already met on frontier attempt ${bestId}. Your draft was shelved to ${shelveRef} and the worktree was reset onto ${bestId}.`,
+                      nextSel
+                        ? `Focus on your newly assigned goal "${nextSel.goalId}" instead.`
+                        : "All eligible goals are met or blocked; end your turn.",
+                      {
+                        bestFrontierAttemptId: bestId,
+                        shelvedRef: shelved.shelved ? shelveRef : null,
+                        nextGoalId: nextSel?.goalId ?? null,
+                      },
+                    );
+                  }
+
+                  // Case B: distinct goal -> 3-way merge/rebase onto bestFrontierCommitRef
+                  const rebaseRes = await rebaseWorktreeOntoCommit(wt.worktreeDir, {
+                    baseCommitRef: wipBaseCommitRef,
+                    frontierCommitRef: bestAtt.commitRef,
+                    editablePaths: allowedPaths,
+                    draftRefName,
+                    message: `Rebase ${laneId} WIP onto ${bestId}`,
+                    ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                  });
+                  if (rebaseRes.kind === "conflict") {
+                    wipBaseCommitRef = rebaseRes.baseCommitRef;
+                    wipBaseAttemptId = bestId;
+                    await dispatch({
+                      type: "lane.wip_updated",
+                      runId,
+                      laneId,
+                      workingPhase: "working",
+                      wipBaseCommitRef,
+                      wipBaseAttemptId,
+                      lastPreview: null,
+                    });
+                    return notReady(
+                      "REBASE_CONFLICT",
+                      `Rebasing onto frontier ${bestId} produced merge conflicts in: ${rebaseRes.conflictedFiles.join(", ")}.`,
+                      `Resolve the conflict markers in the worktree, re-run run_experiment({ goalId: "${goalId}", check: true }), and call submit_attempt again.`,
+                      {
+                        bestFrontierAttemptId: bestId,
+                        conflictedFiles: rebaseRes.conflictedFiles,
+                        conflictSummary: rebaseRes.conflictSummary,
+                      },
+                    );
+                  }
+                  wipBaseCommitRef = rebaseRes.baseCommitRef;
+                  wipBaseAttemptId = bestId;
+                  if (rebaseRes.changedFiles.length === 0) {
+                    await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+                    return notReady(
+                      "NO_CHANGES",
+                      `After rebasing onto frontier ${bestId}, no net edits remain relative to the frontier.`,
+                      "Inspect the updated frontier worktree and apply any remaining changes needed.",
+                      { bestFrontierAttemptId: bestId },
+                    );
+                  }
+                  await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, rebaseRes.commitRef);
+                  if (effectiveGate === "verified_preview" && targetGoalSpec) {
+                    const postRebase = await executeGoalPreview({
+                      goal: targetGoalSpec,
+                      runBuildArg: true,
+                      runCheckArg: true,
+                      commitRefOverride: rebaseRes.commitRef,
+                      treeHashOverride: rebaseRes.treeHash,
+                      changedFilesOverride: rebaseRes.changedFiles,
+                      dirtyOverride: true,
+                    });
+                    if (!postRebase.readyToSubmit) {
+                      return notReady(
+                        "POST_REBASE_PREVIEW_FAILED",
+                        `Clean rebase onto frontier ${bestId} succeeded, but automatic post-rebase verification failed.`,
+                        `Fix the post-rebase failure in your worktree, re-run run_experiment({ goalId: "${goalId}", check: true }), and call submit_attempt again.`,
+                        {
+                          bestFrontierAttemptId: bestId,
+                          rebasedTreeHash: rebaseRes.treeHash,
+                          outcome: postRebase.lastPreview.outcome,
+                          buildPassed: postRebase.lastPreview.buildPassed ?? null,
+                          checkPassed: postRebase.lastPreview.checkPassed ?? null,
+                          failedGoalIds: postRebase.lastPreview.failedGoalIds ?? [],
+                          ...(postRebase.stepSummaries.length
+                            ? { steps: postRebase.stepSummaries }
+                            : {}),
+                        },
+                      );
+                    }
+                  }
+                  finalCommit = {
+                    commitRef: rebaseRes.commitRef,
+                    treeHash: rebaseRes.treeHash,
+                    changedFiles: rebaseRes.changedFiles,
+                    patch: rebaseRes.patch,
+                  };
+                }
+              }
+
+              // 5. Accept: commit immutable attempt ref, clear draft, emit attempt.submitted
+              const attemptRef = runAttemptRefName(runId, attemptId);
+              const finalSummary = overrideAuditNote
+                ? `${summary} [regression override: ${overrideAuditNote}]`.slice(0, 1_000)
+                : summary;
+              if (!finalCommit) {
+                const snapCommit = await snapshotWorktreeToRef(wt.worktreeDir, attemptRef, {
+                  editablePaths: allowedPaths,
+                  baseCommitRef: wipBaseCommitRef,
+                  message:
+                    req.commitMessage ?? `Attempt ${attemptId}: ${finalSummary.slice(0, 120)}`,
+                  ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                });
+                finalCommit = {
+                  commitRef: snapCommit.commitRef,
+                  treeHash: snapCommit.treeHash,
+                  changedFiles: snapCommit.changedFiles,
+                  patch: snapCommit.patch,
+                };
+              }
+              await deps.worktrees.pinAttemptRef?.(repoId, runId, attemptId, finalCommit.commitRef);
+              await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+              await renewActiveIdea();
+
+              const effectiveTargetGoalIds = run.mode === "goal" ? [goalId] : undefined;
+              const submittedIdeaId = run.mode === "hill_climb" ? ideaId : activeIdeaId;
+              const submittedIdeaToken = submittedIdeaId
+                ? (activeIdeaClaimToken ?? st().ideas[submittedIdeaId]?.claimToken)
+                : undefined;
+
+              await dispatch({
+                type: "attempt.submitted",
+                runId,
+                laneId,
+                attemptId,
+                ...(wipBaseAttemptId !== undefined ? { parentId: wipBaseAttemptId } : {}),
+                commitRef: finalCommit.commitRef,
+                baseCommitRef: wipBaseCommitRef,
+                changedFiles: finalCommit.changedFiles,
+                summary: finalSummary,
+                model: resolvedModel.provenance,
+                ...(req.campaignRevision !== undefined
+                  ? { campaignRevision: req.campaignRevision }
+                  : {}),
+                ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
+                ...(submittedIdeaId !== undefined ? { ideaId: submittedIdeaId } : {}),
+                ...(submittedIdeaToken !== undefined ? { ideaClaimToken: submittedIdeaToken } : {}),
+                ...(effectiveTargetGoalIds?.length
+                  ? { targetGoalIds: effectiveTargetGoalIds }
+                  : {}),
+                ...(req.frontierGeneration !== undefined
+                  ? { frontierGeneration: req.frontierGeneration }
+                  : {}),
+              });
+
+              turnAction = {
+                kind: "submitted",
+                submission: {
+                  commit: finalCommit,
+                  summary: finalSummary,
+                  baseCommitRef: wipBaseCommitRef,
+                  ...(wipBaseAttemptId !== undefined ? { baseAttemptId: wipBaseAttemptId } : {}),
+                  ...(effectiveTargetGoalIds ? { targetGoalIds: effectiveTargetGoalIds } : {}),
+                  ...(submittedIdeaId !== undefined ? { ideaId: submittedIdeaId } : {}),
+                  ...(submittedIdeaToken !== undefined
+                    ? { ideaClaimToken: submittedIdeaToken }
+                    : {}),
+                },
+              };
               return {
-                advisory: true,
-                outcome: res.outcome,
-                changedFiles: snap.changedFiles,
-                ...(res.metrics ? { metrics: res.metrics } : {}),
-                ...(res.error ? { error: clipHeadTail(res.error, 4_096) } : {}),
-                ...(stepSummaries.length ? { steps: stepSummaries } : {}),
-                note: "Advisory preview only; official Judge verdict runs when you finish your turn.",
+                ok: true,
+                accepted: true,
+                attemptId,
+                commitRef: finalCommit.commitRef,
+                treeHash: finalCommit.treeHash,
+                changedFiles: finalCommit.changedFiles,
+                queuedForJudge: true,
+                nextAction:
+                  "Submission accepted and queued for Judge. End your turn now without making further edits.",
+              };
+            },
+          });
+
+          // 5. discard_wip (M1)
+          extraTools.push({
+            name: "discard_wip",
+            description:
+              "Shelve current WIP edits onto refs/thermite/runs/<runId>/shelved/<laneId>/<seq>, cleanly reset the worktree to champion/frontier, dismiss or release the active idea with worker-device evidence, and end the turn at 0 Judge cost.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                reason: { type: "string", minLength: 1, maxLength: 500 },
+                ideaId: { type: "string" },
+              },
+              required: ["reason"],
+            },
+            idempotent: false,
+            writes: true,
+            async execute(input) {
+              if (turnAction?.kind === "submitted") {
+                return {
+                  ok: false,
+                  code: "ALREADY_SUBMITTED",
+                  detail: "Cannot discard WIP after submit_attempt has already been accepted.",
+                };
+              }
+              const o = of(input ?? {});
+              const reason = str(o.reason).trim();
+              if (!reason) {
+                throw new ThermiteError("VALIDATION_ERROR", "reason is required for discard_wip.");
+              }
+              const liveState = st();
+              const liveRun = liveState.runs[runId];
+              const liveLane = liveRun?.lanes[laneId];
+              const prevPreview = liveLane?.lastPreview;
+              const seq = (liveLane?.shelvedCount ?? 0) + 1;
+              const shelveRef = runShelvedWipRefName(runId, laneId, seq);
+              const shelved = await shelveWorktreeToRef(wt.worktreeDir, shelveRef, {
+                editablePaths: allowedPaths,
+                baseCommitRef: wipBaseCommitRef,
+                message: `Shelved WIP: ${reason.slice(0, 120)}`,
+                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+              });
+              if (shelved.shelved) {
+                await deps.worktrees.pinShelvedWipRef?.(
+                  repoId,
+                  runId,
+                  laneId,
+                  seq,
+                  shelved.commitRef,
+                );
+              }
+              let resetTargetCommit = wipBaseCommitRef;
+              let resetTargetAttemptId = wipBaseAttemptId;
+              if (run.mode === "hill_climb") {
+                const champId = liveRun?.championAttemptId;
+                const champCommit = champId ? liveState.attempts[champId]?.commitRef : undefined;
+                if (champCommit) {
+                  resetTargetCommit = champCommit;
+                  resetTargetAttemptId = champId;
+                } else if (liveRun?.epochBaseCommitRef && liveRun.epochBaseCommitRef !== "HEAD") {
+                  resetTargetCommit = liveRun.epochBaseCommitRef;
+                  resetTargetAttemptId = liveRun.epochBaseAttemptId;
+                }
+              } else {
+                const frontId =
+                  liveRun?.bestFrontierAttemptId ??
+                  liveLane?.frontierAttemptId ??
+                  liveRun?.frontierAttemptId;
+                const frontCommit = frontId ? liveState.attempts[frontId]?.commitRef : undefined;
+                if (frontCommit) {
+                  resetTargetCommit = frontCommit;
+                  resetTargetAttemptId = frontId;
+                }
+              }
+              const resetRes = await resetWorktreeToCommit(wt.worktreeDir, resetTargetCommit);
+              await deps.worktrees.clearWipDraftRef?.(repoId, runId, laneId);
+              wipBaseCommitRef = resetRes.commitRef;
+              wipBaseAttemptId = resetTargetAttemptId;
+
+              const shelvedEntry: M.LaneShelvedWip = {
+                seq,
+                ref: shelved.shelved ? shelveRef : resetRes.commitRef,
+                reason: reason.slice(0, 500),
+                ...(prevPreview?.primary !== undefined ? { primary: prevPreview.primary } : {}),
+                ...(prevPreview?.baselinePrimary !== undefined
+                  ? { baselinePrimary: prevPreview.baselinePrimary }
+                  : {}),
+                ...(prevPreview?.relativeDeltaPct !== undefined
+                  ? { relativeDeltaPct: prevPreview.relativeDeltaPct }
+                  : {}),
+                ...(prevPreview?.deviceLabel || workerDeviceLabel
+                  ? { deviceLabel: prevPreview?.deviceLabel ?? workerDeviceLabel }
+                  : {}),
+                at: now(),
+              };
+              await dispatch({
+                type: "lane.wip_shelved",
+                runId,
+                laneId,
+                shelved: shelvedEntry,
+                clearActiveIdea: true,
+              });
+
+              const targetIdeaId = str(o.ideaId).trim() || activeIdeaId || liveLane?.activeIdeaId;
+              if (targetIdeaId) {
+                const liveIdea = st().ideas[targetIdeaId];
+                if (
+                  liveIdea &&
+                  liveIdea.runId === runId &&
+                  !M.isTerminalIdeaStatus(liveIdea.status)
+                ) {
+                  const metricNote =
+                    prevPreview?.primary !== undefined
+                      ? ` [worker ${prevPreview.deviceLabel ?? workerDeviceLabel}: primary=${prevPreview.primary}${
+                          prevPreview.relativeDeltaPct !== undefined
+                            ? ` (${prevPreview.relativeDeltaPct >= 0 ? "+" : ""}${prevPreview.relativeDeltaPct.toFixed(2)}%)`
+                            : ""
+                        }]`
+                      : "";
+                  if (run.mode === "hill_climb") {
+                    await dispatch({
+                      type: "idea.dismissed",
+                      runId,
+                      ideaId: targetIdeaId,
+                      reason: `discard_wip: ${reason}${metricNote}`.slice(0, 500),
+                    }).catch(() => undefined);
+                  } else if (liveIdea.status === "claimed") {
+                    await dispatch({
+                      type: "idea.released",
+                      runId,
+                      ideaId: targetIdeaId,
+                      ...(liveIdea.claimToken !== undefined
+                        ? { claimToken: liveIdea.claimToken }
+                        : {}),
+                      reason: `discard_wip: ${reason}`.slice(0, 200),
+                      infra: false,
+                    }).catch(() => undefined);
+                  }
+                }
+              }
+              activeIdeaId = undefined;
+              activeIdeaClaimToken = undefined;
+              turnAction = {
+                kind: "discarded",
+                ...(shelved.shelved ? { shelvedRef: shelveRef } : {}),
+                resetToCommitRef: resetRes.commitRef,
+                ...(resetTargetAttemptId !== undefined
+                  ? { resetToAttemptId: resetTargetAttemptId }
+                  : {}),
+              };
+              return {
+                ok: true,
+                shelved: shelved.shelved,
+                shelvedRef: shelved.shelved ? shelveRef : null,
+                resetToCommitRef: resetRes.commitRef,
+                ...(resetTargetAttemptId !== undefined
+                  ? { resetToAttemptId: resetTargetAttemptId }
+                  : {}),
+                judgeJobsUsed: 0,
+                nextAction: "WIP shelved and worktree reset at 0 Judge cost. End your turn now.",
+              };
+            },
+          });
+
+          // 6. escalate_blocker (M1)
+          extraTools.push({
+            name: "escalate_blocker",
+            description:
+              "Escalate an external environment, missing-asset, impossible-spec, or toolchain blocker that cannot be solved inside editable_paths. Auto-checkpoints WIP, pauses ONLY this lane with a deduplicated worker_blocked Need (sibling lanes keep running), and ends the turn at 0 Judge cost.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                category: {
+                  type: "string",
+                  enum: [
+                    "missing_asset",
+                    "env_broken",
+                    "impossible_spec",
+                    "toolchain_error",
+                    "external_dependency",
+                    "other",
+                  ],
+                },
+                summary: { type: "string", minLength: 1, maxLength: 500 },
+                evidence: { type: "string", minLength: 1, maxLength: 2000 },
+                goalId: { type: "string" },
+              },
+              required: ["category", "summary", "evidence"],
+            },
+            idempotent: true,
+            writes: true,
+            async execute(input) {
+              const o = of(input ?? {});
+              const rawCat = str(o.category).trim() as M.BlockerCategory;
+              const category: M.BlockerCategory = BLOCKER_CATEGORIES_SET.has(rawCat)
+                ? rawCat
+                : "other";
+              const summary = str(o.summary).trim().slice(0, 500);
+              const evidence = str(o.evidence).trim().slice(0, 2_000);
+              if (!summary || !evidence) {
+                throw new ThermiteError(
+                  "VALIDATION_ERROR",
+                  "escalate_blocker requires non-empty summary and evidence.",
+                );
+              }
+              // Auto-checkpoint dirty WIP safely (ignore out-of-scope errors so escalation never crashes)
+              const preTree = await computeWorktreeTreeState(wt.worktreeDir, {
+                editablePaths: allowedPaths,
+                baseCommitRef: wipBaseCommitRef,
+                includePatch: false,
+                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+              }).catch(() => null);
+              if (preTree?.ok && preTree.dirty) {
+                const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+                  editablePaths: allowedPaths,
+                  baseCommitRef: wipBaseCommitRef,
+                  message: `Blocked WIP (${category}): ${summary.slice(0, 100)}`,
+                  ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                }).catch(() => null);
+                if (cp) {
+                  await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+                  await dispatch({
+                    type: "lane.wip_updated",
+                    runId,
+                    laneId,
+                    wipRef: draftRefName,
+                    wipCommitRef: cp.commitRef,
+                    wipTreeHash: cp.treeHash,
+                    wipBaseCommitRef,
+                    ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+                    wipSummary: summary.slice(0, 300),
+                  }).catch(() => undefined);
+                }
+              }
+
+              const liveState = st();
+              const liveRun = liveState.runs[runId];
+              const goalId =
+                str(o.goalId).trim() || liveRun?.lanes[laneId]?.activeGoalId || undefined;
+              const scope: M.NeedScope = {
+                laneId,
+                ...(goalId ? { goalId } : {}),
+              };
+              let alternateGoalIds: readonly string[] | undefined;
+              if (run.mode === "goal") {
+                const metGoalIds =
+                  liveRun?.frontierMetMask ?? liveRun?.epochBaseline?.passedGoalIds ?? [];
+                const blockedWithCurrent = goalId
+                  ? [...new Set([...(liveRun?.blockedGoalIds ?? []), goalId])]
+                  : (liveRun?.blockedGoalIds ?? []);
+                const altSel = selectNextGoalForLane({
+                  goals: req.goals ?? [],
+                  metGoalIds,
+                  laneId,
+                  activeLaneGoals: buildActiveLaneGoalsMap(liveRun, laneId),
+                  blockedGoalIds: blockedWithCurrent,
+                });
+                alternateGoalIds = altSel?.readyGoalIds ?? [];
+              }
+              const existingNeed = Object.values(liveState.needs).find(
+                (n) =>
+                  n.runId === runId &&
+                  n.status === "open" &&
+                  n.kind === "worker_blocked" &&
+                  n.scope.laneId === scope.laneId &&
+                  n.scope.goalId === scope.goalId,
+              );
+              let needId: string;
+              let deduplicated = false;
+              if (existingNeed) {
+                needId = existingNeed.needId;
+                deduplicated = true;
+              } else {
+                needId = `need:${runId}:worker_blocked:${laneId}:${liveState.seq + 1}`;
+                await dispatch({
+                  type: "need.opened",
+                  runId,
+                  needId,
+                  kind: "worker_blocked",
+                  scope,
+                  summary,
+                  blocker: {
+                    category,
+                    laneId,
+                    ...(goalId ? { goalId } : {}),
+                    deviceLabel: workerDeviceLabel,
+                    evidence,
+                    judgeJobsWasted: 0,
+                    ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
+                  },
+                });
+              }
+              await releaseActiveIdea(`worker_blocked:${category}`, false);
+              turnAction = { kind: "escalated", needId, deduplicated };
+              return {
+                ok: true,
+                needId,
+                deduplicated,
+                lanePaused: true,
+                judgeJobsUsed: 0,
+                ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
+                nextAction:
+                  "Blocker escalated and lane paused at 0 Judge cost (sibling lanes continue). End your turn now.",
               };
             },
           });
         }
+
         const baseSessionTools = [
           ...buildZoneTools(zone, allowedPaths, runtimeManifest),
           ...extraTools,
@@ -2749,6 +4945,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ...t1,
           ...t2,
           ...t3,
+          preResolvedModel: resolvedModel,
           turnSignal: req.turnSignal,
           runSignal: req.runSignal,
           ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -2756,6 +4953,33 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       } finally {
         await zone.destroy();
       }
+
+      // If submit_attempt already succeeded inside the turn, honor it atomically!
+      if (turnAction?.kind === "submitted") {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        });
+        const sub = turnAction.submission;
+        return {
+          kind: "submitted" as const,
+          abortedBySwitch: false as const,
+          wt,
+          turn,
+          commit: sub.commit,
+          baseCommitRef: sub.baseCommitRef,
+          baseAttemptId: sub.baseAttemptId,
+          targetGoalIds: sub.targetGoalIds,
+          ideaId: sub.ideaId,
+          ideaClaimToken: sub.ideaClaimToken,
+        };
+      }
+
       if (turn.abortedBySwitch) {
         usageAccounted = true;
         await recordUsage({
@@ -2767,17 +4991,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           usage: turn.usage,
         });
         await wt.destroy();
-        return { abortedBySwitch: true as const, harnessEvents: turn.events };
+        return {
+          kind: "aborted_by_switch" as const,
+          abortedBySwitch: true as const,
+          harnessEvents: turn.events,
+        };
       }
-      const stopReason = turn.turnEnd?.stopReason;
-      if (
-        stopReason === "error" ||
-        stopReason === "cancelled" ||
-        stopReason === "turns_limit" ||
-        stopReason === "wall_limit" ||
-        stopReason === "token_limit" ||
-        stopReason === "context_full"
-      ) {
+
+      if (turnAction?.kind === "discarded") {
         usageAccounted = true;
         await recordUsage({
           runId,
@@ -2787,51 +5008,130 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           model: turn.provenance,
           usage: turn.usage,
         });
-        const isTruncated =
-          stopReason === "turns_limit" ||
-          stopReason === "wall_limit" ||
-          stopReason === "token_limit" ||
-          stopReason === "context_full";
+        await wt.destroy();
+        return {
+          kind: "discarded" as const,
+          abortedBySwitch: false as const,
+          harnessEvents: turn.events,
+          shelvedRef: turnAction.shelvedRef,
+          resetToCommitRef: turnAction.resetToCommitRef,
+          changedFiles: [] as string[],
+        };
+      }
+
+      if (turnAction?.kind === "escalated") {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        });
+        await wt.destroy();
+        return {
+          kind: "escalated" as const,
+          abortedBySwitch: false as const,
+          harnessEvents: turn.events,
+          needId: turnAction.needId,
+          deduplicated: turnAction.deduplicated,
+          changedFiles: [] as string[],
+        };
+      }
+
+      const stopReason = turn.turnEnd?.stopReason;
+      if (stopReason === "error" || stopReason === "cancelled") {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        });
         throw new ThermiteError(
           "INTERNAL",
           turn.turnEnd?.error
             ? `Model turn failed: ${turn.turnEnd.error}`
-            : isTruncated
-              ? `Model turn truncated before completion (${stopReason}); skipping Judge submission`
-              : `Model turn stopped (${stopReason})`,
-          { model: turn.provenance, stopReason, truncated: isTruncated },
+            : `Model turn stopped (${stopReason})`,
+          { model: turn.provenance, stopReason },
         );
       }
-      const msg = req.commitMessage ?? `Attempt ${attemptId}`;
-      const cOpts = {
-        editablePaths: allowedPaths,
-        message: msg,
-        ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
-      };
-      const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
-      await deps.worktrees.pinAttemptRef?.(repoId, runId, attemptId, commit.commitRef);
-      const summary = turn.text.trim() || `Submitted ${attemptId}`;
-      const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
-      const uOpt = turn.usage && turn.usage.calls > 0 ? { usage: turn.usage } : {};
+
+      // Non-submitting turn ending (`end_turn`, `turns_limit`, `wall_limit`, `token_limit`, `context_full`):
+      // NEVER commit an Attempt and NEVER dispatch Judge; auto-checkpoint WIP onto draft/<laneId>.
       usageAccounted = true;
-      await dispatch({
-        ...sub,
-        commitRef: commit.commitRef,
-        baseCommitRef: wt.baseCommit,
-        changedFiles: commit.changedFiles,
-        summary,
+      await recordUsage({
+        runId,
+        attemptId,
+        laneId,
+        role: "worker",
         model: turn.provenance,
-        ...uOpt,
-        ...(req.campaignRevision !== undefined ? { campaignRevision: req.campaignRevision } : {}),
-        ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
-        ...(req.ideaId !== undefined ? { ideaId: req.ideaId } : {}),
-        ...(req.ideaClaimToken !== undefined ? { ideaClaimToken: req.ideaClaimToken } : {}),
-        ...(req.targetGoalIds?.length ? { targetGoalIds: req.targetGoalIds } : {}),
-        ...(req.frontierGeneration !== undefined
-          ? { frontierGeneration: req.frontierGeneration }
-          : {}),
+        usage: turn.usage,
       });
-      return { abortedBySwitch: false as const, wt, turn, commit };
+      const treeState = await computeWorktreeTreeState(wt.worktreeDir, {
+        editablePaths: allowedPaths,
+        baseCommitRef: wipBaseCommitRef,
+        includePatch: false,
+        ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+      }).catch(() => null);
+      let cpCommitRef: string | undefined;
+      let cpTreeHash: string | undefined = treeState?.treeHash;
+      let cpChangedFiles: string[] = treeState?.changedFiles ?? [];
+      if (treeState?.ok && treeState.dirty) {
+        const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+          editablePaths: allowedPaths,
+          baseCommitRef: wipBaseCommitRef,
+          message: `Auto-checkpoint WIP (${stopReason ?? "end_turn"})`,
+          ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+        }).catch(() => null);
+        if (cp) {
+          cpCommitRef = cp.commitRef;
+          cpTreeHash = cp.treeHash;
+          cpChangedFiles = cp.changedFiles;
+          if (cp.changedFiles.length > 0) {
+            await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+          }
+        }
+      }
+      const wipSummary = turn.text.trim().slice(0, 300) || undefined;
+      const wipRes = await dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId,
+        workingPhase: "working",
+        workerDeviceLabel,
+        judgeDeviceLabel,
+        ...(cpCommitRef ? { wipRef: draftRefName, wipCommitRef: cpCommitRef } : {}),
+        ...(cpTreeHash ? { wipTreeHash: cpTreeHash } : {}),
+        wipBaseCommitRef,
+        ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+        ...(wipSummary ? { wipSummary } : {}),
+        incrementWipTurns: true,
+        incrementNoSubmitTurns: true,
+      });
+      const postLane = wipRes.state.runs[runId]?.lanes[laneId];
+      const laneBlocked = postLane?.workingPhase === "blocked" || postLane?.status === "paused";
+      if (laneBlocked) {
+        await releaseActiveIdea("lane_stagnation", false);
+      } else {
+        await renewActiveIdea();
+      }
+      await wt.destroy();
+      return {
+        kind: "wip_checkpointed" as const,
+        abortedBySwitch: false as const,
+        harnessEvents: turn.events,
+        stopReason,
+        contextFull: stopReason === "context_full",
+        wipCommitRef: cpCommitRef ?? postLane?.wipCommitRef,
+        wipTreeHash: cpTreeHash ?? postLane?.wipTreeHash,
+        changedFiles: cpChangedFiles,
+        noSubmitTurns: postLane?.noSubmitTurns ?? 0,
+        laneBlocked,
+      };
     } catch (e) {
       if (turn && !usageAccounted) {
         usageAccounted = true;
@@ -3112,7 +5412,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
     assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease);
     const trial = await runWorkerTrial(req);
-    if (trial.abortedBySwitch) {
+    if (trial.kind === "aborted_by_switch") {
       const sb = switchedBase(req.attemptId, trial.harnessEvents);
       return {
         ...sb,
@@ -3120,69 +5420,120 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         verdict: undefined as M.Verdict | undefined,
       };
     }
-    const { wt, turn, commit } = trial;
-    try {
-      const mIn = { ...req, deviceIds, baselineRef: wt.baseCommit, candidateRef: commit.commitRef };
-      const meas = await measureInterleaved(mIn);
-      const { attemptId, runId } = req;
-      const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
-      const tail = doneTail(turn.events, commit.changedFiles);
-      if (!meas.ok) {
-        if (
-          meas.outcome === "crash_infra" ||
-          meas.outcome === "timeout" ||
-          meas.outcome === "cancelled"
-        ) {
-          await abortIfSubmitted(
-            runId,
-            attemptId,
-            req.laneId,
-            meas.outcome,
-            `Hill-climb measurement aborted (${meas.outcome})`,
-          );
-        }
-        const f = { verdict: undefined as M.Verdict | undefined, promoted: false, held: false };
-        return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
-      }
-      const j1 = { runId, attemptId, mode: "hill_climb" as const };
-      const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
-      const j3: JudgeEvalExtras = {
-        ...(req.guards?.length ? { guards: req.guards } : {}),
-        ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
-        ...(req.informationalMetrics?.length
-          ? { informationalMetrics: req.informationalMetrics }
-          : req.tertiaryMetrics?.length
-            ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
-            : {}),
+    if (trial.kind !== "submitted") {
+      return {
+        attemptId: req.attemptId,
+        commitRef: trial.kind === "wip_checkpointed" ? (trial.wipCommitRef ?? "") : "",
+        blockSchedule: [] as BlockOrder[],
+        verdict: undefined as M.Verdict | undefined,
+        promoted: false,
+        held: false,
+        abortedBySwitch: false as const,
+        harnessEvents: trial.harnessEvents,
+        changedFiles: trial.changedFiles,
+        turnOutcome: trial.kind,
+        ...(trial.kind === "wip_checkpointed"
+          ? {
+              contextFull: trial.contextFull,
+              laneBlocked: trial.laneBlocked,
+              noSubmitTurns: trial.noSubmitTurns,
+            }
+          : {}),
+        ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),
+        ...(trial.kind === "escalated" ? { needId: trial.needId } : {}),
       };
-      const res = await judgeAndPromote(
-        judge,
-        { ...j1, ...j2, ...j3 },
-        commit.commitRef,
-        "improve",
-        {
-          campaignRevision: req.campaignRevision,
-          judgeEpoch: req.judgeEpoch,
-          judgeDigest: req.judgeDigest,
-          ...(meas.runtimeImageDigest !== undefined
-            ? { runtimeImageDigest: meas.runtimeImageDigest }
-            : {}),
-          ...(meas.runtimeCacheHit !== undefined ? { runtimeCacheHit: meas.runtimeCacheHit } : {}),
-        },
-      );
-      return { ...b1, ...res, ...tail };
-    } catch (err) {
-      await abortIfSubmitted(
-        req.runId,
-        req.attemptId,
-        req.laneId,
-        "crash_infra",
-        err instanceof Error ? err.message : String(err),
-      ).catch(() => undefined);
-      throw err;
-    } finally {
-      await wt.destroy();
     }
+    const { wt, turn, commit, baseCommitRef } = trial;
+    const evaluateSubmitted = async () => {
+      try {
+        const mIn = {
+          ...req,
+          deviceIds,
+          baselineRef: baseCommitRef,
+          candidateRef: commit.commitRef,
+        };
+        const meas = await measureInterleaved(mIn);
+        const { attemptId, runId } = req;
+        const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
+        const tail = doneTail(turn.events, commit.changedFiles);
+        if (!meas.ok) {
+          if (
+            meas.outcome === "crash_infra" ||
+            meas.outcome === "timeout" ||
+            meas.outcome === "cancelled"
+          ) {
+            await abortIfSubmitted(
+              runId,
+              attemptId,
+              req.laneId,
+              meas.outcome,
+              `Hill-climb measurement aborted (${meas.outcome})`,
+            );
+          }
+          const f = { verdict: undefined as M.Verdict | undefined, promoted: false, held: false };
+          return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
+        }
+        const j1 = { runId, attemptId, mode: "hill_climb" as const };
+        const j2 = {
+          baselineMetrics: meas.baselineMetrics,
+          candidateMetrics: meas.candidateMetrics,
+        };
+        const j3: JudgeEvalExtras = {
+          ...(req.guards?.length ? { guards: req.guards } : {}),
+          ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
+          ...(req.informationalMetrics?.length
+            ? { informationalMetrics: req.informationalMetrics }
+            : req.tertiaryMetrics?.length
+              ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
+              : {}),
+        };
+        const res = await judgeAndPromote(
+          judge,
+          { ...j1, ...j2, ...j3 },
+          commit.commitRef,
+          "improve",
+          {
+            campaignRevision: req.campaignRevision,
+            judgeEpoch: req.judgeEpoch,
+            judgeDigest: req.judgeDigest,
+            ...(meas.runtimeImageDigest !== undefined
+              ? { runtimeImageDigest: meas.runtimeImageDigest }
+              : {}),
+            ...(meas.runtimeCacheHit !== undefined
+              ? { runtimeCacheHit: meas.runtimeCacheHit }
+              : {}),
+          },
+        );
+        return { ...b1, ...res, ...tail };
+      } catch (err) {
+        await abortIfSubmitted(
+          req.runId,
+          req.attemptId,
+          req.laneId,
+          "crash_infra",
+          err instanceof Error ? err.message : String(err),
+        ).catch(() => undefined);
+        throw err;
+      } finally {
+        await wt.destroy();
+      }
+    };
+    if (req.asyncJudge) {
+      const judgeDone = evaluateSubmitted();
+      void judgeDone.catch(() => undefined);
+      return {
+        attemptId: req.attemptId,
+        commitRef: commit.commitRef,
+        blockSchedule: [] as BlockOrder[],
+        verdict: undefined as M.Verdict | undefined,
+        promoted: false,
+        held: false,
+        asyncJudgePending: true as const,
+        judgeDone,
+        ...doneTail(turn.events, commit.changedFiles),
+      };
+    }
+    return await evaluateSubmitted();
   }
   async function rejudgeAttempt(req: RejudgeAttemptRequest) {
     const [judge, { runId, attemptId, reason }] = [requireJudge(req.judgeId), req];
@@ -3451,573 +5802,622 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     if (!M.isMachineEligible(st().machines[machineId]))
       throw conflict(`Machine "${machineId}" ineligible`);
     const trial = await runWorkerTrial(req);
-    if (trial.abortedBySwitch)
+    if (trial.kind === "aborted_by_switch")
       return {
         ...switchedBase(attemptId, trial.harnessEvents),
         verdict: { outcome: "invalid" as const, summary: "aborted_by_switch" },
       };
-    const { wt, turn, commit } = trial;
-    try {
-      let evalRes: EvaluatedGoalSteps | undefined;
-      let abortedOutcome: M.JobOutcome | null = null;
-      let abortReason = "Goal execution aborted";
-      let runtimeImageDigest: string | undefined;
-      let runtimeCacheHit: boolean | undefined;
-      let carriedForwardGoalIds: string[] = [];
-      let cleanRoomVerified: boolean | undefined;
-      let cleanRoomDiverged: boolean | undefined;
-      let hiddenPassed: boolean | undefined;
-      let hiddenFeedbackSummary: string | undefined;
-      let finalGoalChecks: GoalCheckOutcome[] = [];
-      let finalPassedGoalIds: readonly string[] = [];
-      let finalStage: M.GoalFrontierStage | undefined;
-
-      const publicGoals = req.goals.filter((g) => g.hidden !== true);
-      const hiddenGoals = req.goals.filter((g) => g.hidden === true);
-      const hiddenGoalIds = hiddenGoals.map((g) => g.id);
-      const isReviewOnlyGoal = (g: GoalCheckSpec) =>
-        !g.run.trim() && (Boolean(g.review) || Boolean(req.reviewPanel));
-      const allReviewGoalIds = req.reviewPanel
-        ? req.goals.map((g) => g.id)
-        : req.goals.filter((g) => g.review).map((g) => g.id);
-      const allReviewGoalIdSet = new Set(allReviewGoalIds);
-
-      const preState = st();
-      const preRun = preState.runs[runId];
-      if (
-        preRun?.status !== "running" ||
-        preRun.advisorsPaused ||
-        !M.isMachineEligible(preState.machines[machineId])
-      ) {
-        abortedOutcome = preRun?.status !== "running" ? "cancelled" : "crash_infra";
-        abortReason =
-          preRun?.status !== "running"
-            ? `Run status is ${preRun?.status ?? "missing"} before dispatch`
-            : preRun.advisorsPaused
-              ? "Run advisors paused before dispatch"
-              : `Machine "${machineId}" is ineligible before dispatch`;
-      } else {
-        const buildCmd = req.build?.trim() || "";
-        const checkCmd = req.check?.trim() || "";
-        const curEpoch = preRun.judgeEpoch ?? 1;
-        const isValidEpochAtt = (att: M.AttemptState | undefined): att is M.AttemptState =>
-          Boolean(
-            att &&
-              att.runId === runId &&
-              att.status !== "invalidated" &&
-              att.status !== "aborted" &&
-              (att.judgeEpoch ?? 1) === curEpoch,
-          );
-        const findBaseAttempt = (): M.AttemptState | undefined => {
-          if (req.parentId) {
-            const p = preState.attempts[req.parentId];
-            if (isValidEpochAtt(p)) return p;
-          }
-          const preferredIds = [
-            preRun.lanes[laneId]?.frontierAttemptId,
-            preRun.frontierAttemptId,
-            preRun.bestFrontierAttemptId,
-            preRun.epochBaseAttemptId,
-          ];
-          for (const cid of preferredIds) {
-            if (!cid) continue;
-            const cand = preState.attempts[cid];
-            if (isValidEpochAtt(cand) && cand.commitRef === wt.baseCommit) return cand;
-          }
-          return Object.values(preState.attempts).find(
-            (a) => isValidEpochAtt(a) && a.commitRef === wt.baseCommit && a.verdict !== undefined,
-          );
-        };
-        const baseAtt = findBaseAttempt();
-        let baseMetMask: string[] = [];
-        let carriedFromAttemptId: string | undefined;
-        const diffBaseCommits = new Set<string>();
-        if (baseAtt?.verdict) {
-          const baseSteps = Object.values(preState.jobs).find(
-            (j) =>
-              j.runId === runId &&
-              j.attemptId === baseAtt.attemptId &&
-              j.rejudgeOf === undefined &&
-              j.kind !== "worker_preview" &&
-              j.executionRole !== "worker_preview" &&
-              j.stepResults !== undefined,
-          )?.stepResults;
-          const baseVec = M.extractGoalProgressVector(baseAtt.verdict, baseSteps);
-          const baseDetails =
-            baseAtt.verdict.details && typeof baseAtt.verdict.details === "object"
-              ? (baseAtt.verdict.details as Record<string, unknown>)
-              : {};
-          const baseReviewPassed = baseDetails.reviewStatus === "passed";
-          const rawChecks = Array.isArray(baseDetails.goalChecks)
-            ? (baseDetails.goalChecks as ReadonlyArray<Record<string, unknown>>)
-            : [];
-          const carriedFromByGoal = new Map<string, string>();
-          for (const chk of rawChecks) {
-            if (
-              typeof chk.goalId === "string" &&
-              chk.carriedForward === true &&
-              typeof chk.carriedFromAttemptId === "string"
-            ) {
-              carriedFromByGoal.set(chk.goalId, chk.carriedFromAttemptId);
+    if (trial.kind !== "submitted") {
+      return {
+        attemptId,
+        commitRef: trial.kind === "wip_checkpointed" ? (trial.wipCommitRef ?? "") : "",
+        verdict: undefined as M.Verdict | undefined,
+        promoted: false,
+        held: false,
+        goalChecks: [] as GoalCheckOutcome[],
+        abortedBySwitch: false as const,
+        harnessEvents: trial.harnessEvents,
+        changedFiles: trial.changedFiles,
+        turnOutcome: trial.kind,
+        ...(trial.kind === "wip_checkpointed"
+          ? {
+              contextFull: trial.contextFull,
+              laneBlocked: trial.laneBlocked,
+              noSubmitTurns: trial.noSubmitTurns,
             }
-          }
-          const verifiedMet: string[] = [];
-          const sourceIds = new Set<string>();
-          for (const gid of baseVec.metGoalIds) {
-            if (!baseReviewPassed && allReviewGoalIdSet.has(gid)) continue;
-            const ancId = carriedFromByGoal.get(gid);
-            if (ancId) {
-              const ancAtt = preState.attempts[ancId];
-              if (!isValidEpochAtt(ancAtt) || !ancAtt.commitRef) continue;
-              verifiedMet.push(gid);
-              diffBaseCommits.add(ancAtt.commitRef);
-              sourceIds.add(ancAtt.attemptId);
-            } else {
-              verifiedMet.push(gid);
-              if (baseAtt.commitRef) diffBaseCommits.add(baseAtt.commitRef);
-              sourceIds.add(baseAtt.attemptId);
-            }
-          }
-          baseMetMask = verifiedMet;
-          carriedFromAttemptId = sourceIds.size === 1 ? [...sourceIds][0] : baseAtt.attemptId;
-        } else if (
-          (!baseAtt || baseAtt.attemptId === preRun.epochBaseAttemptId) &&
-          preRun.epochBaseline?.judgeEpoch === curEpoch &&
-          preRun.epochBaseline.status === "measured" &&
-          (!preRun.epochBaseline.baseCommitRef ||
-            preRun.epochBaseline.baseCommitRef === "HEAD" ||
-            preRun.epochBaseline.baseCommitRef === wt.baseCommit)
-        ) {
-          baseMetMask = (preRun.epochBaseline.passedGoalIds ?? []).filter(
-            (gid) => !allReviewGoalIdSet.has(gid),
-          );
-          if (baseMetMask.length > 0) diffBaseCommits.add(wt.baseCommit);
-        }
+          : {}),
+        ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),
+        ...(trial.kind === "escalated" ? { needId: trial.needId } : {}),
+      };
+    }
+    const {
+      wt,
+      turn,
+      commit,
+      baseCommitRef,
+      baseAttemptId,
+      targetGoalIds: submittedTargets,
+    } = trial;
+    const effectiveBaseCommit = baseCommitRef;
+    const effectiveParentId = baseAttemptId ?? req.parentId;
+    const effectiveTargetGoalIds =
+      submittedTargets?.length || req.targetGoalIds?.length
+        ? [...new Set([...(submittedTargets ?? []), ...(req.targetGoalIds ?? [])])]
+        : undefined;
+    const evaluateSubmitted = async () => {
+      try {
+        let evalRes: EvaluatedGoalSteps | undefined;
+        let abortedOutcome: M.JobOutcome | null = null;
+        let abortReason = "Goal execution aborted";
+        let runtimeImageDigest: string | undefined;
+        let runtimeCacheHit: boolean | undefined;
+        let carriedForwardGoalIds: string[] = [];
+        let cleanRoomVerified: boolean | undefined;
+        let cleanRoomDiverged: boolean | undefined;
+        let hiddenPassed: boolean | undefined;
+        let hiddenFeedbackSummary: string | undefined;
+        let finalGoalChecks: GoalCheckOutcome[] = [];
+        let finalPassedGoalIds: readonly string[] = [];
+        let finalStage: M.GoalFrontierStage | undefined;
 
-        let effectiveChangedFiles: readonly string[] | undefined = commit.changedFiles;
-        if (baseMetMask.length > 0 && diffBaseCommits.size > 0) {
-          const cumulative = new Set<string>(commit.changedFiles);
-          let crossHopDiffUnknown = false;
-          for (const srcCommit of diffBaseCommits) {
-            const diffFiles = deps.worktrees.diffChangedFiles
-              ? await deps.worktrees.diffChangedFiles(req.repoId, srcCommit, commit.commitRef)
-              : null;
-            if (diffFiles !== null) {
-              for (const f of diffFiles) cumulative.add(f);
-            } else if (srcCommit !== wt.baseCommit) {
-              crossHopDiffUnknown = true;
-            }
-          }
-          effectiveChangedFiles = crossHopDiffUnknown ? undefined : [...cumulative];
-        }
+        const publicGoals = req.goals.filter((g) => g.hidden !== true);
+        const hiddenGoals = req.goals.filter((g) => g.hidden === true);
+        const hiddenGoalIds = hiddenGoals.map((g) => g.id);
+        const isReviewOnlyGoal = (g: GoalCheckSpec) =>
+          !g.run.trim() && (Boolean(g.review) || Boolean(req.reviewPanel));
+        const allReviewGoalIds = req.reviewPanel
+          ? req.goals.map((g) => g.id)
+          : req.goals.filter((g) => g.review).map((g) => g.id);
+        const allReviewGoalIdSet = new Set(allReviewGoalIds);
 
-        const selection = selectGoalsForAttempt(
-          {
-            build: buildCmd || undefined,
-            check: checkCmd || undefined,
-            goals: req.goals.map((g) => ({
-              id: g.id,
-              run: g.run,
-              ...(g.metric ? { metric: g.metric } : {}),
-              ...(g.op ? { op: g.op } : {}),
-              ...(g.value !== undefined ? { value: g.value } : {}),
-              ...(g.review ? { review: g.review } : {}),
-              ...(g.hidden ? { hidden: g.hidden } : {}),
-              ...(g.watchPaths ? { watchPaths: [...g.watchPaths] } : {}),
-            })),
-            ...(req.goalValidation ? { goalValidation: req.goalValidation } : {}),
-            ...(req.globalTriggerPaths ? { globalTriggerPaths: [...req.globalTriggerPaths] } : {}),
-          },
-          baseMetMask,
-          req.targetGoalIds,
-          effectiveChangedFiles,
-          preRun.goalFootprints,
-          {
-            includeHidden: false,
-            ...(carriedFromAttemptId ? { carriedFromAttemptId } : {}),
-          },
-        );
-        const selectedSet = new Set(selection.selectedGoalIds);
-        const selectedPublicGoals = publicGoals.filter((g) => selectedSet.has(g.id));
-        const goalsToRun =
-          selectedPublicGoals.length > 0 || selection.carriedForward.length > 0
-            ? selectedPublicGoals
-            : publicGoals;
-        const steps = buildGoalStepSpecs({ build: buildCmd, check: checkCmd, goals: goalsToRun });
-        const singleGoalCompat =
-          goalsToRun.length === 1 && !buildCmd && !checkCmd ? goalsToRun[0] : undefined;
-        const j1 = {
-          runId,
-          attemptId,
-          laneId,
-          deviceIds: req.deviceIds ?? [],
-          ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
-        };
-        const j = {
-          ...j1,
-          kind: "experiment" as const,
-          commitRef: commit.commitRef,
-          executionRole: "judge" as const,
-          cleanRoom: false,
-          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
-        };
-        const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
-        const c2 = {
-          role: "goal_check" as const,
-          executionRole: "judge" as const,
-          cleanRoom: false,
-          includeHidden: false,
-          steps,
-          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
-          ...(req.runtime ? { runtime: req.runtime } : {}),
-          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-          ...(req.runSignal ? { runSignal: req.runSignal } : {}),
-          ...(singleGoalCompat
-            ? { goalId: singleGoalCompat.id, command: singleGoalCompat.run }
-            : {}),
-        };
-        const res = await execJob(j, machineId, { ...c1, ...c2 });
-        runtimeImageDigest = res.runtimeImageDigest;
-        runtimeCacheHit = res.runtimeCacheHit;
-
-        evalRes = evaluateGoalSteps(
-          { goals: goalsToRun, build: buildCmd, check: checkCmd, reviewPanel: req.reviewPanel },
-          res,
-        );
-
-        const postRun = st().runs[runId];
+        const preState = st();
+        const preRun = preState.runs[runId];
         if (
-          res.outcome === "crash_infra" ||
-          res.outcome === "cancelled" ||
-          res.outcome === "timeout" ||
-          evalRes.stepAbortedOutcome !== undefined ||
-          !postRun ||
-          postRun.status !== "running" ||
-          postRun.advisorsPaused
+          preRun?.status !== "running" ||
+          preRun.advisorsPaused ||
+          !M.isMachineEligible(preState.machines[machineId])
         ) {
-          abortedOutcome =
+          abortedOutcome = preRun?.status !== "running" ? "cancelled" : "crash_infra";
+          abortReason =
+            preRun?.status !== "running"
+              ? `Run status is ${preRun?.status ?? "missing"} before dispatch`
+              : preRun.advisorsPaused
+                ? "Run advisors paused before dispatch"
+                : `Machine "${machineId}" is ineligible before dispatch`;
+        } else {
+          const buildCmd = req.build?.trim() || "";
+          const checkCmd = req.check?.trim() || "";
+          const curEpoch = preRun.judgeEpoch ?? 1;
+          const isValidEpochAtt = (att: M.AttemptState | undefined): att is M.AttemptState =>
+            Boolean(
+              att &&
+                att.runId === runId &&
+                att.status !== "invalidated" &&
+                att.status !== "aborted" &&
+                (att.judgeEpoch ?? 1) === curEpoch,
+            );
+          const findBaseAttempt = (): M.AttemptState | undefined => {
+            if (effectiveParentId) {
+              const p = preState.attempts[effectiveParentId];
+              if (isValidEpochAtt(p)) return p;
+            }
+            const preferredIds = [
+              preRun.lanes[laneId]?.frontierAttemptId,
+              preRun.frontierAttemptId,
+              preRun.bestFrontierAttemptId,
+              preRun.epochBaseAttemptId,
+            ];
+            for (const cid of preferredIds) {
+              if (!cid) continue;
+              const cand = preState.attempts[cid];
+              if (isValidEpochAtt(cand) && cand.commitRef === effectiveBaseCommit) return cand;
+            }
+            return Object.values(preState.attempts).find(
+              (a) =>
+                isValidEpochAtt(a) &&
+                a.commitRef === effectiveBaseCommit &&
+                a.verdict !== undefined,
+            );
+          };
+          const baseAtt = findBaseAttempt();
+          let baseMetMask: string[] = [];
+          let carriedFromAttemptId: string | undefined;
+          const diffBaseCommits = new Set<string>();
+          if (baseAtt?.verdict) {
+            const baseSteps = Object.values(preState.jobs).find(
+              (j) =>
+                j.runId === runId &&
+                j.attemptId === baseAtt.attemptId &&
+                j.rejudgeOf === undefined &&
+                j.kind !== "worker_preview" &&
+                j.executionRole !== "worker_preview" &&
+                j.stepResults !== undefined,
+            )?.stepResults;
+            const baseVec = M.extractGoalProgressVector(baseAtt.verdict, baseSteps);
+            const baseDetails =
+              baseAtt.verdict.details && typeof baseAtt.verdict.details === "object"
+                ? (baseAtt.verdict.details as Record<string, unknown>)
+                : {};
+            const baseReviewPassed = baseDetails.reviewStatus === "passed";
+            const rawChecks = Array.isArray(baseDetails.goalChecks)
+              ? (baseDetails.goalChecks as ReadonlyArray<Record<string, unknown>>)
+              : [];
+            const carriedFromByGoal = new Map<string, string>();
+            for (const chk of rawChecks) {
+              if (
+                typeof chk.goalId === "string" &&
+                chk.carriedForward === true &&
+                typeof chk.carriedFromAttemptId === "string"
+              ) {
+                carriedFromByGoal.set(chk.goalId, chk.carriedFromAttemptId);
+              }
+            }
+            const verifiedMet: string[] = [];
+            const sourceIds = new Set<string>();
+            for (const gid of baseVec.metGoalIds) {
+              if (!baseReviewPassed && allReviewGoalIdSet.has(gid)) continue;
+              const ancId = carriedFromByGoal.get(gid);
+              if (ancId) {
+                const ancAtt = preState.attempts[ancId];
+                if (!isValidEpochAtt(ancAtt) || !ancAtt.commitRef) continue;
+                verifiedMet.push(gid);
+                diffBaseCommits.add(ancAtt.commitRef);
+                sourceIds.add(ancAtt.attemptId);
+              } else {
+                verifiedMet.push(gid);
+                if (baseAtt.commitRef) diffBaseCommits.add(baseAtt.commitRef);
+                sourceIds.add(baseAtt.attemptId);
+              }
+            }
+            baseMetMask = verifiedMet;
+            carriedFromAttemptId = sourceIds.size === 1 ? [...sourceIds][0] : baseAtt.attemptId;
+          } else if (
+            (!baseAtt || baseAtt.attemptId === preRun.epochBaseAttemptId) &&
+            preRun.epochBaseline?.judgeEpoch === curEpoch &&
+            preRun.epochBaseline.status === "measured" &&
+            (!preRun.epochBaseline.baseCommitRef ||
+              preRun.epochBaseline.baseCommitRef === "HEAD" ||
+              preRun.epochBaseline.baseCommitRef === effectiveBaseCommit)
+          ) {
+            baseMetMask = (preRun.epochBaseline.passedGoalIds ?? []).filter(
+              (gid) => !allReviewGoalIdSet.has(gid),
+            );
+            if (baseMetMask.length > 0) diffBaseCommits.add(effectiveBaseCommit);
+          }
+
+          let effectiveChangedFiles: readonly string[] | undefined = commit.changedFiles;
+          if (baseMetMask.length > 0 && diffBaseCommits.size > 0) {
+            const cumulative = new Set<string>(commit.changedFiles);
+            let crossHopDiffUnknown = false;
+            for (const srcCommit of diffBaseCommits) {
+              const diffFiles = deps.worktrees.diffChangedFiles
+                ? await deps.worktrees.diffChangedFiles(req.repoId, srcCommit, commit.commitRef)
+                : null;
+              if (diffFiles !== null) {
+                for (const f of diffFiles) cumulative.add(f);
+              } else if (srcCommit !== effectiveBaseCommit) {
+                crossHopDiffUnknown = true;
+              }
+            }
+            effectiveChangedFiles = crossHopDiffUnknown ? undefined : [...cumulative];
+          }
+
+          const selection = selectGoalsForAttempt(
+            {
+              build: buildCmd || undefined,
+              check: checkCmd || undefined,
+              goals: req.goals.map((g) => ({
+                id: g.id,
+                run: g.run,
+                ...(g.metric ? { metric: g.metric } : {}),
+                ...(g.op ? { op: g.op } : {}),
+                ...(g.value !== undefined ? { value: g.value } : {}),
+                ...(g.review ? { review: g.review } : {}),
+                ...(g.hidden ? { hidden: g.hidden } : {}),
+                ...(g.watchPaths ? { watchPaths: [...g.watchPaths] } : {}),
+              })),
+              ...(req.goalValidation ? { goalValidation: req.goalValidation } : {}),
+              ...(req.globalTriggerPaths
+                ? { globalTriggerPaths: [...req.globalTriggerPaths] }
+                : {}),
+            },
+            baseMetMask,
+            effectiveTargetGoalIds,
+            effectiveChangedFiles,
+            preRun.goalFootprints,
+            {
+              includeHidden: false,
+              ...(req.goalValidation === "all" ? { forceAll: true } : {}),
+              ...(carriedFromAttemptId ? { carriedFromAttemptId } : {}),
+            },
+          );
+          const selectedSet = new Set(selection.selectedGoalIds);
+          const selectedPublicGoals = publicGoals.filter((g) => selectedSet.has(g.id));
+          const goalsToRun =
+            selectedPublicGoals.length > 0 || selection.carriedForward.length > 0
+              ? selectedPublicGoals
+              : publicGoals;
+
+          // Tier 3 opt-in buildWatchPaths / checkWatchPaths on incremental Judge only
+          // (clean-room promotion sweep below ALWAYS sets cleanRoom: true and runs full build + check).
+          const baseStepsStatus = resolveBaseStepStatus(preRun, baseAtt, effectiveBaseCommit);
+          const watchDiffFiles = effectiveChangedFiles ?? commit.changedFiles;
+          const skipBuildByWatch = shouldSkipBuildOrCheckByWatchPaths({
+            watchPaths: req.buildWatchPaths,
+            changedFiles: watchDiffFiles,
+            baseStepPassed: baseStepsStatus.buildPassed,
+            cleanRoom: false,
+          });
+          const skipCheckByWatch = shouldSkipBuildOrCheckByWatchPaths({
+            watchPaths: req.checkWatchPaths,
+            changedFiles: watchDiffFiles,
+            baseStepPassed: baseStepsStatus.checkPassed,
+            cleanRoom: false,
+          });
+          const incrementalBuildCmd = skipBuildByWatch ? "" : buildCmd;
+          const incrementalCheckCmd = skipCheckByWatch ? "" : checkCmd;
+          const steps = buildGoalStepSpecs({
+            build: incrementalBuildCmd,
+            check: incrementalCheckCmd,
+            goals: goalsToRun,
+          });
+          const singleGoalCompat =
+            goalsToRun.length === 1 && !incrementalBuildCmd && !incrementalCheckCmd
+              ? goalsToRun[0]
+              : undefined;
+          const j1 = {
+            runId,
+            attemptId,
+            laneId,
+            deviceIds: req.deviceIds ?? [],
+            ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
+          };
+          const j = {
+            ...j1,
+            kind: "experiment" as const,
+            commitRef: commit.commitRef,
+            executionRole: "judge" as const,
+            cleanRoom: false,
+            ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
+          };
+          const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
+          const c2 = {
+            role: "goal_check" as const,
+            executionRole: "judge" as const,
+            cleanRoom: false,
+            includeHidden: false,
+            steps,
+            ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
+            ...(req.runtime ? { runtime: req.runtime } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+            ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+            ...(singleGoalCompat
+              ? { goalId: singleGoalCompat.id, command: singleGoalCompat.run }
+              : {}),
+          };
+          const res = await execJob(j, machineId, { ...c1, ...c2 });
+          runtimeImageDigest = res.runtimeImageDigest;
+          runtimeCacheHit = res.runtimeCacheHit;
+
+          const rawEval = evaluateGoalSteps(
+            {
+              goals: goalsToRun,
+              build: incrementalBuildCmd,
+              check: incrementalCheckCmd,
+              reviewPanel: req.reviewPanel,
+            },
+            res,
+          );
+          evalRes = {
+            ...rawEval,
+            ...(skipBuildByWatch && rawEval.buildPassed === undefined ? { buildPassed: true } : {}),
+            ...(skipCheckByWatch && rawEval.checkPassed === undefined ? { checkPassed: true } : {}),
+          };
+
+          const postRun = st().runs[runId];
+          if (
             res.outcome === "crash_infra" ||
             res.outcome === "cancelled" ||
-            res.outcome === "timeout"
-              ? res.outcome
-              : evalRes.stepAbortedOutcome !== undefined
-                ? evalRes.stepAbortedOutcome
-                : res.outcome;
-          abortReason =
-            res.error ??
-            (postRun?.status !== "running"
-              ? `Run status changed to ${postRun?.status ?? "missing"}`
-              : postRun.advisorsPaused
-                ? "Run paused by infrastructure or advisor breaker"
-                : `Goal job ended with ${abortedOutcome}`);
-        } else {
-          // Stamp unaffected frontier-met goals as carried_forward when build & check passed.
-          const canCarry = !evalRes.blockedByBuild && evalRes.checkPassed !== false;
-          const carriedMap = new Map(
-            (canCarry ? selection.carriedForward : []).map((cf) => [cf.goalId, cf]),
-          );
-          carriedForwardGoalIds = [...carriedMap.keys()];
-          const checkById = new Map(evalRes.goalChecks.map((c) => [c.goalId, c]));
-          finalGoalChecks = publicGoals.map((g) => {
-            const ran = checkById.get(g.id);
-            if (ran) return ran;
-            const cf = carriedMap.get(g.id);
-            if (cf) {
+            res.outcome === "timeout" ||
+            evalRes.stepAbortedOutcome !== undefined ||
+            !postRun ||
+            postRun.status !== "running" ||
+            postRun.advisorsPaused
+          ) {
+            abortedOutcome =
+              res.outcome === "crash_infra" ||
+              res.outcome === "cancelled" ||
+              res.outcome === "timeout"
+                ? res.outcome
+                : evalRes.stepAbortedOutcome !== undefined
+                  ? evalRes.stepAbortedOutcome
+                  : res.outcome;
+            abortReason =
+              res.error ??
+              (postRun?.status !== "running"
+                ? `Run status changed to ${postRun?.status ?? "missing"}`
+                : postRun.advisorsPaused
+                  ? "Run paused by infrastructure or advisor breaker"
+                  : `Goal job ended with ${abortedOutcome}`);
+          } else {
+            // Stamp unaffected frontier-met goals as carried_forward when build & check passed.
+            const canCarry = !evalRes.blockedByBuild && evalRes.checkPassed !== false;
+            const carriedMap = new Map(
+              (canCarry ? selection.carriedForward : []).map((cf) => [cf.goalId, cf]),
+            );
+            carriedForwardGoalIds = [...carriedMap.keys()];
+            const checkById = new Map(evalRes.goalChecks.map((c) => [c.goalId, c]));
+            finalGoalChecks = publicGoals.map((g) => {
+              const ran = checkById.get(g.id);
+              if (ran) return ran;
+              const cf = carriedMap.get(g.id);
+              if (cf) {
+                return {
+                  goalId: g.id,
+                  command: g.run.slice(0, 200),
+                  jobOutcome: "ok" as const,
+                  passed: true,
+                  ...(g.metric ? { metric: g.metric } : {}),
+                  ...(g.op ? { op: g.op } : {}),
+                  ...(g.value !== undefined ? { target: g.value } : {}),
+                  detail: "Carried forward (unaffected by diff)",
+                  carriedForward: true,
+                  ...(cf.carriedFromAttemptId
+                    ? { carriedFromAttemptId: cf.carriedFromAttemptId }
+                    : {}),
+                };
+              }
               return {
                 goalId: g.id,
                 command: g.run.slice(0, 200),
-                jobOutcome: "ok" as const,
-                passed: true,
+                jobOutcome: "invalid" as const,
+                passed: false,
                 ...(g.metric ? { metric: g.metric } : {}),
                 ...(g.op ? { op: g.op } : {}),
                 ...(g.value !== undefined ? { target: g.value } : {}),
-                detail: "Carried forward (unaffected by diff)",
-                carriedForward: true,
-                ...(cf.carriedFromAttemptId
-                  ? { carriedFromAttemptId: cf.carriedFromAttemptId }
-                  : {}),
+                detail: "Not targeted in this attempt",
               };
-            }
-            return {
-              goalId: g.id,
-              command: g.run.slice(0, 200),
-              jobOutcome: "invalid" as const,
-              passed: false,
-              ...(g.metric ? { metric: g.metric } : {}),
-              ...(g.op ? { op: g.op } : {}),
-              ...(g.value !== undefined ? { target: g.value } : {}),
-              detail: "Not targeted in this attempt",
-            };
-          });
-          finalPassedGoalIds = M.canonicalizeGoalMask([
-            ...evalRes.passedGoalIds,
-            ...carriedForwardGoalIds,
-          ]);
-          const passedSet = new Set(finalPassedGoalIds);
-          const allPublicMet =
-            !evalRes.blockedByBuild &&
-            evalRes.checkPassed !== false &&
-            (publicGoals.length > 0 || hiddenGoals.length > 0) &&
-            publicGoals.every((g) => isReviewOnlyGoal(g) || passedSet.has(g.id));
+            });
+            finalPassedGoalIds = M.canonicalizeGoalMask([
+              ...evalRes.passedGoalIds,
+              ...carriedForwardGoalIds,
+            ]);
+            const passedSet = new Set(finalPassedGoalIds);
+            const allPublicMet =
+              !evalRes.blockedByBuild &&
+              evalRes.checkPassed !== false &&
+              (publicGoals.length > 0 || hiddenGoals.length > 0) &&
+              publicGoals.every((g) => isReviewOnlyGoal(g) || passedSet.has(g.id));
 
-          // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095):
-          // Before Goal promotion / goal_achieved, serialize and run ONE uncached clean-room
-          // confirmation job covering ALL public goals + ALL hidden goals/repos/mounts.
-          if (allPublicMet) {
-            await withPromotionSweepLock(runId, async () => {
-              const sweepRun = st().runs[runId];
-              if (
-                sweepRun?.status !== "running" ||
-                sweepRun.advisorsPaused ||
-                sweepRun.championAttemptId !== undefined
-              ) {
-                return;
-              }
-              const allSteps = buildGoalStepSpecs({
-                build: buildCmd,
-                check: checkCmd,
-                goals: req.goals,
-              });
-              const crSingle =
-                req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
-              const cleanRoomLease: M.ResourceLease | undefined = req.resourceLease
-                ? {
-                    ...req.resourceLease,
-                    gpuMilliShare:
-                      req.resourceLease.gpuMilliShare > 0
-                        ? Math.max(M.WHOLE_GPU_MILLI_SHARE, req.resourceLease.gpuMilliShare)
-                        : 0,
-                    exclusive: true,
-                    isolationMode: req.resourceLease.isolationMode === "mig" ? "mig" : "exclusive",
-                  }
-                : undefined;
-              const crJob: JobIn = {
-                runId,
-                attemptId,
-                laneId,
-                deviceIds: req.deviceIds ?? [],
-                ...(crSingle ? { goalId: crSingle.id } : {}),
-                kind: "experiment",
-                commitRef: commit.commitRef,
-                executionRole: "clean_room",
-                cleanRoom: true,
-                cacheMounts: [],
-                ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
-              };
-              const crCtx: JobRunContext = {
-                snapshotDir,
-                worktreeDir: wt.worktreeDir,
-                commitRef: commit.commitRef,
-                role: "goal_check",
-                executionRole: "clean_room",
-                cleanRoom: true,
-                includeHidden: true,
-                steps: allSteps,
-                ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
-                ...(req.runtime ? { runtime: req.runtime } : {}),
-                ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
-                ...(req.runSignal ? { runSignal: req.runSignal } : {}),
-                ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
-              };
-              const crRes = await execJob(crJob, machineId, crCtx);
-              if (crRes.runtimeImageDigest !== undefined) {
-                runtimeImageDigest = crRes.runtimeImageDigest;
-                runtimeCacheHit = crRes.runtimeCacheHit;
-              }
-              const crEval = evaluateGoalSteps(
-                {
-                  goals: req.goals,
+            // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095):
+            // Before Goal promotion / goal_achieved, serialize and run ONE uncached clean-room
+            // confirmation job covering ALL public goals + ALL hidden goals/repos/mounts.
+            if (allPublicMet) {
+              await withPromotionSweepLock(runId, async () => {
+                const sweepRun = st().runs[runId];
+                if (
+                  sweepRun?.status !== "running" ||
+                  sweepRun.advisorsPaused ||
+                  sweepRun.championAttemptId !== undefined
+                ) {
+                  return;
+                }
+                const allSteps = buildGoalStepSpecs({
                   build: buildCmd,
                   check: checkCmd,
-                  reviewPanel: req.reviewPanel,
-                },
-                crRes,
-              );
-              const postCrRun = st().runs[runId];
-              if (
-                crRes.outcome === "crash_infra" ||
-                crRes.outcome === "cancelled" ||
-                crRes.outcome === "timeout" ||
-                crEval.stepAbortedOutcome !== undefined ||
-                !postCrRun ||
-                postCrRun.status !== "running" ||
-                postCrRun.advisorsPaused
-              ) {
-                abortedOutcome =
+                  goals: req.goals,
+                });
+                const crSingle =
+                  req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+                const cleanRoomLease: M.ResourceLease | undefined = req.resourceLease
+                  ? {
+                      ...req.resourceLease,
+                      gpuMilliShare:
+                        req.resourceLease.gpuMilliShare > 0
+                          ? Math.max(M.WHOLE_GPU_MILLI_SHARE, req.resourceLease.gpuMilliShare)
+                          : 0,
+                      exclusive: true,
+                      isolationMode:
+                        req.resourceLease.isolationMode === "mig" ? "mig" : "exclusive",
+                    }
+                  : undefined;
+                const crJob: JobIn = {
+                  runId,
+                  attemptId,
+                  laneId,
+                  deviceIds: req.deviceIds ?? [],
+                  ...(crSingle ? { goalId: crSingle.id } : {}),
+                  kind: "experiment",
+                  commitRef: commit.commitRef,
+                  executionRole: "clean_room",
+                  cleanRoom: true,
+                  cacheMounts: [],
+                  ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
+                };
+                const crCtx: JobRunContext = {
+                  snapshotDir,
+                  worktreeDir: wt.worktreeDir,
+                  commitRef: commit.commitRef,
+                  role: "goal_check",
+                  executionRole: "clean_room",
+                  cleanRoom: true,
+                  includeHidden: true,
+                  steps: allSteps,
+                  ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
+                  ...(req.runtime ? { runtime: req.runtime } : {}),
+                  ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+                  ...(req.runSignal ? { runSignal: req.runSignal } : {}),
+                  ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
+                };
+                const crRes = await execJob(crJob, machineId, crCtx);
+                if (crRes.runtimeImageDigest !== undefined) {
+                  runtimeImageDigest = crRes.runtimeImageDigest;
+                  runtimeCacheHit = crRes.runtimeCacheHit;
+                }
+                const crEval = evaluateGoalSteps(
+                  {
+                    goals: req.goals,
+                    build: buildCmd,
+                    check: checkCmd,
+                    reviewPanel: req.reviewPanel,
+                  },
+                  crRes,
+                );
+                const postCrRun = st().runs[runId];
+                if (
                   crRes.outcome === "crash_infra" ||
                   crRes.outcome === "cancelled" ||
-                  crRes.outcome === "timeout"
-                    ? crRes.outcome
-                    : (crEval.stepAbortedOutcome ?? crRes.outcome);
-                abortReason =
-                  crRes.error ?? `Clean-room confirmation job ended with ${abortedOutcome}`;
-                return;
-              }
-
-              // Clean-room ran ALL public + hidden goals fresh with ZERO :rw cacheMounts!
-              carriedForwardGoalIds = [];
-              finalGoalChecks = [...crEval.goalChecks];
-              const crPassedSet = new Set(crEval.passedGoalIds);
-              const failedPublic = publicGoals.filter(
-                (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
-              );
-              const failedHidden = hiddenGoals.filter(
-                (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
-              );
-              const publicCleanOk =
-                !crEval.blockedByBuild && crEval.checkPassed !== false && failedPublic.length === 0;
-              const hiddenCleanOk = failedHidden.length === 0;
-              hiddenPassed = hiddenGoals.length > 0 ? hiddenCleanOk : true;
-              finalPassedGoalIds = M.canonicalizeGoalMask(
-                publicGoals.filter((g) => crPassedSet.has(g.id)).map((g) => g.id),
-              );
-
-              if (publicCleanOk && hiddenCleanOk) {
-                cleanRoomVerified = true;
-                cleanRoomDiverged = false;
-                evalRes = crEval;
-                finalStage = crEval.stage;
-              } else {
-                cleanRoomVerified = false;
-                cleanRoomDiverged = !publicCleanOk;
-                evalRes = {
-                  ...crEval,
-                  vOk: 0,
-                  stage: crEval.blockedByBuild
-                    ? "build_fail"
-                    : crEval.checkPassed === false
-                      ? "build_ok_check_fail"
-                      : "check_ok_partial_goals",
-                };
-                finalStage = evalRes.stage;
-
-                if (!hiddenCleanOk && publicCleanOk) {
-                  const fbMode = req.hiddenFeedback ?? "category";
-                  const anyThresholdFail = failedHidden.some((g) => {
-                    const chk = crEval.goalChecks.find((c) => c.goalId === g.id);
-                    return chk?.jobOutcome === "ok" && !chk.passed;
-                  });
-                  const category = anyThresholdFail ? "threshold_missed" : "hidden_check_failed";
-                  hiddenFeedbackSummary =
-                    fbMode === "binary"
-                      ? "Hidden verification failed."
-                      : `Hidden verification failed (category: ${category}).`;
-                  await dispatch({
-                    type: "idea.enqueued",
-                    runId,
-                    title: `Investigate clean-room hidden verification failure (${attemptId})`,
-                    body: `${hiddenFeedbackSummary} Ensure implementation generalizes beyond public checks without hardcoding or stubbing.`,
-                    priority: "urgent",
-                    payload: {
-                      mode: "goal",
-                      baseAttemptId: attemptId,
-                      forceBase: true,
-                      strategyTag: "clean_room_hidden_failure",
-                    },
-                    provenance: {
-                      producerKind: "system",
-                      producerId: "clean-room-gate",
-                      sourceAttemptId: attemptId,
-                    },
-                  }).catch(() => undefined);
-                } else {
-                  const failedIds = failedPublic.map((g) => g.id);
-                  const reasonDesc = crEval.blockedByBuild
-                    ? "clean-room uncached build failed (possible stale build-cache contamination)"
-                    : crEval.checkPassed === false
-                      ? "clean-room uncached check gate failed"
-                      : `clean-room uncached regression on: ${failedIds.join(", ")}`;
-                  await dispatch({
-                    type: "idea.enqueued",
-                    runId,
-                    title: `Fix clean-room uncached divergence (${failedIds.join(", ") || "build"})`,
-                    body: `Attempt ${attemptId} passed under warm cache / carried-forward validation, but ${reasonDesc}. Fix the root cause so a clean uncached build passes all goals.`,
-                    priority: "urgent",
-                    payload: {
-                      mode: "goal",
-                      ...(failedIds.length ? { targetGoalIds: failedIds } : {}),
-                      baseAttemptId: attemptId,
-                      forceBase: true,
-                      strategyTag: "clean_room_divergence",
-                    },
-                    provenance: {
-                      producerKind: "system",
-                      producerId: "clean-room-gate",
-                      sourceAttemptId: attemptId,
-                    },
-                  }).catch(() => undefined);
+                  crRes.outcome === "timeout" ||
+                  crEval.stepAbortedOutcome !== undefined ||
+                  !postCrRun ||
+                  postCrRun.status !== "running" ||
+                  postCrRun.advisorsPaused
+                ) {
+                  abortedOutcome =
+                    crRes.outcome === "crash_infra" ||
+                    crRes.outcome === "cancelled" ||
+                    crRes.outcome === "timeout"
+                      ? crRes.outcome
+                      : (crEval.stepAbortedOutcome ?? crRes.outcome);
+                  abortReason =
+                    crRes.error ?? `Clean-room confirmation job ended with ${abortedOutcome}`;
+                  return;
                 }
-              }
-            });
-          } else {
-            finalStage = evalRes.blockedByBuild
-              ? "build_fail"
-              : evalRes.checkPassed === false
-                ? "build_ok_check_fail"
-                : "check_ok_partial_goals";
+
+                // Clean-room ran ALL public + hidden goals fresh with ZERO :rw cacheMounts!
+                carriedForwardGoalIds = [];
+                finalGoalChecks = [...crEval.goalChecks];
+                const crPassedSet = new Set(crEval.passedGoalIds);
+                const failedPublic = publicGoals.filter(
+                  (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+                );
+                const failedHidden = hiddenGoals.filter(
+                  (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+                );
+                const publicCleanOk =
+                  !crEval.blockedByBuild &&
+                  crEval.checkPassed !== false &&
+                  failedPublic.length === 0;
+                const hiddenCleanOk = failedHidden.length === 0;
+                hiddenPassed = hiddenGoals.length > 0 ? hiddenCleanOk : true;
+                finalPassedGoalIds = M.canonicalizeGoalMask(
+                  publicGoals.filter((g) => crPassedSet.has(g.id)).map((g) => g.id),
+                );
+
+                if (publicCleanOk && hiddenCleanOk) {
+                  cleanRoomVerified = true;
+                  cleanRoomDiverged = false;
+                  evalRes = crEval;
+                  finalStage = crEval.stage;
+                } else {
+                  cleanRoomVerified = false;
+                  cleanRoomDiverged = !publicCleanOk;
+                  evalRes = {
+                    ...crEval,
+                    vOk: 0,
+                    stage: crEval.blockedByBuild
+                      ? "build_fail"
+                      : crEval.checkPassed === false
+                        ? "build_ok_check_fail"
+                        : "check_ok_partial_goals",
+                  };
+                  finalStage = evalRes.stage;
+
+                  if (!hiddenCleanOk && publicCleanOk) {
+                    const fbMode = req.hiddenFeedback ?? "category";
+                    const anyThresholdFail = failedHidden.some((g) => {
+                      const chk = crEval.goalChecks.find((c) => c.goalId === g.id);
+                      return chk?.jobOutcome === "ok" && !chk.passed;
+                    });
+                    const category = anyThresholdFail ? "threshold_missed" : "hidden_check_failed";
+                    hiddenFeedbackSummary =
+                      fbMode === "binary"
+                        ? "Hidden verification failed."
+                        : `Hidden verification failed (category: ${category}).`;
+                    await dispatch({
+                      type: "idea.enqueued",
+                      runId,
+                      title: `Investigate clean-room hidden verification failure (${attemptId})`,
+                      body: `${hiddenFeedbackSummary} Ensure implementation generalizes beyond public checks without hardcoding or stubbing.`,
+                      priority: "urgent",
+                      payload: {
+                        mode: "goal",
+                        baseAttemptId: attemptId,
+                        forceBase: true,
+                        strategyTag: "clean_room_hidden_failure",
+                      },
+                      provenance: {
+                        producerKind: "system",
+                        producerId: "clean-room-gate",
+                        sourceAttemptId: attemptId,
+                      },
+                    }).catch(() => undefined);
+                  } else {
+                    const failedIds = failedPublic.map((g) => g.id);
+                    const reasonDesc = crEval.blockedByBuild
+                      ? "clean-room uncached build failed (possible stale build-cache contamination)"
+                      : crEval.checkPassed === false
+                        ? "clean-room uncached check gate failed"
+                        : `clean-room uncached regression on: ${failedIds.join(", ")}`;
+                    await dispatch({
+                      type: "idea.enqueued",
+                      runId,
+                      title: `Fix clean-room uncached divergence (${failedIds.join(", ") || "build"})`,
+                      body: `Attempt ${attemptId} passed under warm cache / carried-forward validation, but ${reasonDesc}. Fix the root cause so a clean uncached build passes all goals.`,
+                      priority: "urgent",
+                      payload: {
+                        mode: "goal",
+                        ...(failedIds.length ? { targetGoalIds: failedIds } : {}),
+                        baseAttemptId: attemptId,
+                        forceBase: true,
+                        strategyTag: "clean_room_divergence",
+                      },
+                      provenance: {
+                        producerKind: "system",
+                        producerId: "clean-room-gate",
+                        sourceAttemptId: attemptId,
+                      },
+                    }).catch(() => undefined);
+                  }
+                }
+              });
+            } else {
+              finalStage = evalRes.blockedByBuild
+                ? "build_fail"
+                : evalRes.checkPassed === false
+                  ? "build_ok_check_fail"
+                  : "check_ok_partial_goals";
+            }
           }
         }
-      }
-      const tail = doneTail(turn.events, commit.changedFiles);
-      const goalChecks = finalGoalChecks.length ? finalGoalChecks : (evalRes?.goalChecks ?? []);
-      if (abortedOutcome !== null) {
-        const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
-          abortedOutcome === "crash_infra" ||
-          abortedOutcome === "timeout" ||
-          abortedOutcome === "cancelled"
-            ? abortedOutcome
-            : "cancelled";
-        await abortIfSubmitted(runId, attemptId, laneId, abortEvOutcome, abortReason);
-        return {
-          attemptId,
-          commitRef: commit.commitRef,
-          verdict: undefined as M.Verdict | undefined,
-          promoted: false,
-          held: false,
-          jobOutcome: abortedOutcome,
-          goalChecks,
-          ...tail,
-        };
-      }
-      if (!evalRes) {
-        await abortIfSubmitted(runId, attemptId, laneId, "crash_infra", "Goal evaluation missing");
-        return {
-          attemptId,
-          commitRef: commit.commitRef,
-          verdict: undefined as M.Verdict | undefined,
-          promoted: false,
-          held: false,
-          jobOutcome: "crash_infra" as const,
-          goalChecks,
-          ...tail,
-        };
-      }
-      const checked = evalRes;
-      const allGoalsSatisfied =
-        checked.vOk === 1 &&
-        checked.tOk === 1 &&
-        cleanRoomDiverged !== true &&
-        hiddenPassed !== false &&
-        (publicGoals.length === 0 && hiddenGoals.length === 0 ? true : cleanRoomVerified === true);
-      const cm: Record<string, number> = {
-        ...(checked.collectedMetrics ?? {}),
-        verifiersPassed: allGoalsSatisfied ? 1 : 0,
-        thresholdsPassed: checked.tOk,
-      };
-      const reviewRequired = allReviewGoalIds.length > 0;
-      let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
-      if (reviewRequired && allGoalsSatisfied) {
-        const revRun = st().runs[runId];
-        if (revRun?.status !== "running" || revRun.advisorsPaused) {
-          const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
+        const tail = doneTail(turn.events, commit.changedFiles);
+        const goalChecks = finalGoalChecks.length ? finalGoalChecks : (evalRes?.goalChecks ?? []);
+        if (abortedOutcome !== null) {
+          const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
+            abortedOutcome === "crash_infra" ||
+            abortedOutcome === "timeout" ||
+            abortedOutcome === "cancelled"
+              ? abortedOutcome
+              : "cancelled";
+          await abortIfSubmitted(runId, attemptId, laneId, abortEvOutcome, abortReason);
+          return {
+            attemptId,
+            commitRef: commit.commitRef,
+            verdict: undefined as M.Verdict | undefined,
+            promoted: false,
+            held: false,
+            jobOutcome: abortedOutcome,
+            goalChecks,
+            ...tail,
+          };
+        }
+        if (!evalRes) {
           await abortIfSubmitted(
             runId,
             attemptId,
             laneId,
-            revAbortOutcome,
-            revRun?.status !== "running"
-              ? `Run status is ${revRun?.status ?? "missing"} before reviewer`
-              : "Run advisors paused before reviewer",
+            "crash_infra",
+            "Goal evaluation missing",
           );
           return {
             attemptId,
@@ -4030,86 +6430,143 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ...tail,
           };
         }
-        const dl = now() + M.resolveBreakerConfig(revRun.config).auditTimeoutMs;
-        const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
-        const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
-        const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
-        if (out) {
-          const a = { type: "advisor.completed" as const, runId, role: "reviewer" as const };
-          await dispatch({ ...a, targetId: attemptId, ...out });
-          if (deps.onRecordAdvisor) {
-            await Promise.resolve(
-              deps.onRecordAdvisor({
-                runId,
-                role: "reviewer",
-                targetId: attemptId,
-                reason: "goal_review_panel",
-                finding: out.finding,
-                directives: out.directives,
-              }),
-            ).catch(() => undefined);
+        const checked = evalRes;
+        const allGoalsSatisfied =
+          checked.vOk === 1 &&
+          checked.tOk === 1 &&
+          cleanRoomDiverged !== true &&
+          hiddenPassed !== false &&
+          (publicGoals.length === 0 && hiddenGoals.length === 0
+            ? true
+            : cleanRoomVerified === true);
+        const cm: Record<string, number> = {
+          ...(checked.collectedMetrics ?? {}),
+          verifiersPassed: allGoalsSatisfied ? 1 : 0,
+          thresholdsPassed: checked.tOk,
+        };
+        const reviewRequired = allReviewGoalIds.length > 0;
+        let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
+        if (reviewRequired && allGoalsSatisfied) {
+          const revRun = st().runs[runId];
+          if (revRun?.status !== "running" || revRun.advisorsPaused) {
+            const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
+            await abortIfSubmitted(
+              runId,
+              attemptId,
+              laneId,
+              revAbortOutcome,
+              revRun?.status !== "running"
+                ? `Run status is ${revRun?.status ?? "missing"} before reviewer`
+                : "Run advisors paused before reviewer",
+            );
+            return {
+              attemptId,
+              commitRef: commit.commitRef,
+              verdict: undefined as M.Verdict | undefined,
+              promoted: false,
+              held: false,
+              jobOutcome: "crash_infra" as const,
+              goalChecks,
+              ...tail,
+            };
           }
+          const dl = now() + M.resolveBreakerConfig(revRun.config).auditTimeoutMs;
+          const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
+          const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
+          const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
+          if (out) {
+            const a = { type: "advisor.completed" as const, runId, role: "reviewer" as const };
+            await dispatch({ ...a, targetId: attemptId, ...out });
+            if (deps.onRecordAdvisor) {
+              await Promise.resolve(
+                deps.onRecordAdvisor({
+                  runId,
+                  role: "reviewer",
+                  targetId: attemptId,
+                  reason: "goal_review_panel",
+                  finding: out.finding,
+                  directives: out.directives,
+                }),
+              ).catch(() => undefined);
+            }
+          }
+          const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+          reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
+          Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
+        } else if (reviewRequired) {
+          // Deterministic verifiers, thresholds, or clean-room confirmation failed; skip LLM review panel.
+          reviewStatus = "skipped";
+          Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
         }
-        const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
-        reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
-        Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
-      } else if (reviewRequired) {
-        // Deterministic verifiers, thresholds, or clean-room confirmation failed; skip LLM review panel.
-        reviewStatus = "skipped";
-        Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
+        if (checked.primary !== undefined) cm.primary = checked.primary;
+        const effectivePassedGoalIds = filterPassedGoalIdsForReview(
+          finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+          publicGoals,
+          allReviewGoalIds,
+          reviewStatus,
+          req.reviewPanel,
+          !checked.blockedByBuild && checked.checkPassed !== false,
+        );
+        const jCtx: JCtx & JudgeEvalExtras = {
+          runId,
+          attemptId,
+          mode: "goal",
+          candidateMetrics: cm,
+          ...(req.guards?.length ? { guards: req.guards } : {}),
+          goalChecks,
+          reviewRequired,
+          ...(reviewStatus ? { reviewStatus } : {}),
+          reviewGoalIds: allReviewGoalIds,
+          ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
+          ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
+          blockedByBuild: checked.blockedByBuild,
+          goalStage: finalStage ?? checked.stage,
+          passedGoalIds: effectivePassedGoalIds,
+          ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
+          ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
+          ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),
+          ...(hiddenPassed !== undefined ? { hiddenPassed } : {}),
+          ...(hiddenGoalIds.length ? { hiddenGoalIds } : {}),
+          ...(hiddenFeedbackSummary !== undefined ? { hiddenFeedbackSummary } : {}),
+          thresholdProximity: checked.thresholdProximity,
+        };
+        const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {
+          campaignRevision: req.campaignRevision,
+          judgeEpoch: req.judgeEpoch,
+          judgeDigest: req.judgeDigest,
+          ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+          ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+        });
+        return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
+      } catch (err) {
+        await abortIfSubmitted(
+          runId,
+          attemptId,
+          laneId,
+          "crash_infra",
+          err instanceof Error ? err.message : String(err),
+        ).catch(() => undefined);
+        throw err;
+      } finally {
+        await wt.destroy();
       }
-      if (checked.primary !== undefined) cm.primary = checked.primary;
-      const effectivePassedGoalIds = filterPassedGoalIdsForReview(
-        finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
-        publicGoals,
-        allReviewGoalIds,
-        reviewStatus,
-        req.reviewPanel,
-        !checked.blockedByBuild && checked.checkPassed !== false,
-      );
-      const jCtx: JCtx & JudgeEvalExtras = {
-        runId,
+    };
+    if (req.asyncJudge) {
+      const judgeDone = evaluateSubmitted();
+      void judgeDone.catch(() => undefined);
+      return {
         attemptId,
-        mode: "goal",
-        candidateMetrics: cm,
-        ...(req.guards?.length ? { guards: req.guards } : {}),
-        goalChecks,
-        reviewRequired,
-        ...(reviewStatus ? { reviewStatus } : {}),
-        reviewGoalIds: allReviewGoalIds,
-        ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
-        ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
-        blockedByBuild: checked.blockedByBuild,
-        goalStage: finalStage ?? checked.stage,
-        passedGoalIds: effectivePassedGoalIds,
-        ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
-        ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
-        ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),
-        ...(hiddenPassed !== undefined ? { hiddenPassed } : {}),
-        ...(hiddenGoalIds.length ? { hiddenGoalIds } : {}),
-        ...(hiddenFeedbackSummary !== undefined ? { hiddenFeedbackSummary } : {}),
-        thresholdProximity: checked.thresholdProximity,
+        commitRef: commit.commitRef,
+        verdict: undefined as M.Verdict | undefined,
+        promoted: false,
+        held: false,
+        goalChecks: [] as GoalCheckOutcome[],
+        asyncJudgePending: true as const,
+        judgeDone,
+        ...doneTail(turn.events, commit.changedFiles),
       };
-      const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {
-        campaignRevision: req.campaignRevision,
-        judgeEpoch: req.judgeEpoch,
-        judgeDigest: req.judgeDigest,
-        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
-        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
-      });
-      return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
-    } catch (err) {
-      await abortIfSubmitted(
-        runId,
-        attemptId,
-        laneId,
-        "crash_infra",
-        err instanceof Error ? err.message : String(err),
-      ).catch(() => undefined);
-      throw err;
-    } finally {
-      await wt.destroy();
     }
+    return await evaluateSubmitted();
   }
   async function runResearchLane(req: ResearchLaneRequest) {
     const { runId, topic, lane, archived, maxRounds } = req;
@@ -4150,8 +6607,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       };
       const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
       const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+      const researchInspectTools = buildAttemptInspectionTools({
+        runId,
+        getState: st,
+        readAttemptDiff: deps.readAttemptDiff,
+        readAttemptLogs: deps.readAttemptLogs,
+      });
       const baseResearchTools = [
         ...buildResearchTools(archived, collected),
+        ...researchInspectTools,
         roundTool,
         ...(proposeQuestionTool ? [proposeQuestionTool] : []),
         ...kbTools,
@@ -4354,7 +6818,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
     const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
-    const baseSynthTools = [...buildResearchTools(archived, synthesisCitations), ...kbTools];
+    const synthInspectTools = buildAttemptInspectionTools({
+      runId,
+      getState: st,
+      readAttemptDiff: deps.readAttemptDiff,
+      readAttemptLogs: deps.readAttemptLogs,
+    });
+    const baseSynthTools = [
+      ...buildResearchTools(archived, synthesisCitations),
+      ...synthInspectTools,
+      ...kbTools,
+    ];
     const resolvedExt = await resolveTurnExtensions({
       run,
       role: "worker_research",
@@ -4595,7 +7069,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
     const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
-    const baseSessionTools = [...buildResearchTools(archived, collected), ...kbTools];
+    const sessionInspectTools = buildAttemptInspectionTools({
+      runId,
+      getState: st,
+      readAttemptDiff: deps.readAttemptDiff,
+      readAttemptLogs: deps.readAttemptLogs,
+    });
+    const baseSessionTools = [
+      ...buildResearchTools(archived, collected),
+      ...sessionInspectTools,
+      ...kbTools,
+    ];
     const resolvedExt = await resolveTurnExtensions({
       run,
       role: "worker_research",
