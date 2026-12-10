@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-bookworm-slim AS builder
+# Debian trixie, current stable. The bookworm index fails apt's signature
+# verification on this host's image mirror set; trixie's verifies normally.
+# Node 22 still runs the repository's strip-types scripts unchanged.
+FROM node:22-trixie-slim AS builder
 
 WORKDIR /app
 
@@ -9,6 +12,7 @@ COPY packages/core/package.json ./packages/core/
 COPY packages/control/package.json ./packages/control/
 COPY packages/runner/package.json ./packages/runner/
 COPY packages/harness-libfx/package.json ./packages/harness-libfx/
+COPY packages/9pfs/package.json ./packages/9pfs/
 COPY packages/cli/package.json ./packages/cli/
 COPY packages/ui/package.json ./packages/ui/
 COPY packages/design-system/package.json ./packages/design-system/
@@ -24,7 +28,7 @@ COPY docs/plan/v1 ./docs/plan/v1
 
 RUN npm run build:ui && npm prune --omit=dev
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-trixie-slim AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl \

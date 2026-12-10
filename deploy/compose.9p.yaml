@@ -1,0 +1,170 @@
+# thermite-9p: the full thermite stack plus the 9P device file server.
+#
+#   docker compose -f deploy/compose.9p.yaml up --build -d
+#
+# control is on 127.0.0.1:8800 (UI + API), and thermite-9pfs listens on:
+#   127.0.0.1:19564   raw 9P2000 over TCP, for a Plan 9 client to srv and mount
+#   127.0.0.1:19565   the same tree on a bare WebSocket, one frame per message
+#
+# The device tree is the container's real hardware: cpu-0 is this machine's
+# CPU, probed by Thermite's own plugin. Docker on macOS passes no GPU through;
+# on a Linux host with the NVIDIA container toolkit, give ninep GPU access
+# (gpus: all) and the CUDA plugin probes real GPUs with no change here.
+# State lives in named volumes, so no host directories or permissions matter.
+
+name: thermite-9p
+
+x-thermite-image: &thermite-image
+  image: ${THERMITE_IMAGE:-thermite-9p:local}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  user: "1000:1000"
+
+services:
+  control:
+    <<: *thermite-image
+    ports:
+      - "127.0.0.1:${THERMITE_PORT:-8800}:8800"
+    environment:
+      THERMITE_DATABASE_URL: postgres://thermite:${THERMITE_PG_PASSWORD:-thermite-9p-dev}@db:5432/thermite
+      THERMITE_NATS_URL: nats://nats:4222
+      THERMITE_NATS_WS_URL: ws://nats:9222
+      THERMITE_NATS_CONFIG_PATH: /var/lib/thermite/nats/users.conf
+      # Unlike the host deployment, /etc/thermite is not a writable,
+      # preprovisioned mount; generate the sealed secret in persistent data.
+      THERMITE_SECRET_KEY_PATH: /var/lib/thermite/data/secret.key
+      # JetStream is already configured by deploy/nats.conf.
+      THERMITE_NATS_OMIT_JETSTREAM: "1"
+      THERMITE_DATA_DIR: /var/lib/thermite/data
+      THERMITE_HOST: 0.0.0.0
+      THERMITE_PORT: "8800"
+      # Loopback only: every port below is bound to the host's 127.0.0.1 and
+      # nowhere else. Control's no-auth path checks the container-side peer,
+      # so host-side API calls still authenticate — sign in through the UI's
+      # first-run bootstrap at http://127.0.0.1:8800.
+      THERMITE_NO_AUTH_LOOPBACK: "1"
+      THERMITE_PUBLIC_URL: "${THERMITE_PUBLIC_URL:-}"
+      THERMITE_INSTALL_URL: "${THERMITE_INSTALL_URL:-https://usethermite.com}"
+      THERMITE_APP_TARBALL_URL: "${THERMITE_APP_TARBALL_URL:-}"
+      THERMITE_PLUGINS_DIR: /app/plugins
+      THERMITE_ENABLE_PLUGINS: "${THERMITE_ENABLE_PLUGINS:-}"
+    volumes:
+      - thermite_9p_control:/var/lib/thermite/data
+      - thermite_9p_nats:/var/lib/thermite/nats
+    depends_on:
+      db:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8800/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  # Production preprovisions /var/lib/thermite/nats on the host. Here the
+  # equivalent one-shot initializer creates it in the named volume before
+  # NATS attempts to read include ./dynamic/users.conf.
+  nats-init:
+    <<: *thermite-image
+    command:
+      [
+        "node",
+        "--experimental-strip-types",
+        "--disable-warning=ExperimentalWarning",
+        "packages/control/src/bin.ts",
+        "--init-nats-config",
+      ]
+    environment:
+      THERMITE_DATA_DIR: /var/lib/thermite/data
+      THERMITE_NATS_CONFIG_PATH: /var/lib/thermite/nats/users.conf
+      THERMITE_NATS_OMIT_JETSTREAM: "1"
+    volumes:
+      - thermite_9p_control:/var/lib/thermite/data
+      - thermite_9p_nats:/var/lib/thermite/nats
+    restart: "no"
+
+  nats:
+    # Older engines may require an override to the matching platform child's
+    # digest if they cannot resolve the OCI index's attestation manifests.
+    image: ${THERMITE_NATS_IMAGE:-docker.io/library/nats:2.15.1-alpine@sha256:7ae25dfd6fe2e01c6483eabef20d796690fdcac6c4d94ca780a6cf9877fde}
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "127.0.0.1:${THERMITE_NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${THERMITE_NATS_HTTP_PORT:-8222}:8222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - thermite_9p_nats:/etc/nats/dynamic:ro
+      - thermite_9p_nats_data:/data
+    depends_on:
+      nats-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  db:
+    image: docker.io/pgvector/pgvector:0.8.7-pg18-trixie@sha256:ab49524d18df7200b74ac9a475e1db6297fc1eb57da4c214c63d10ecc4b754fa
+    environment:
+      POSTGRES_DB: thermite
+      POSTGRES_USER: thermite
+      POSTGRES_PASSWORD: ${THERMITE_PG_PASSWORD:-thermite-9p-dev}
+    ports:
+      - "127.0.0.1:${THERMITE_PG_PORT:-5432}:5432"
+    volumes:
+      - thermite_9p_pg:/var/lib/postgresql
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "thermite", "-d", "thermite"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  ninep:
+    <<: *thermite-image
+    command:
+      [
+        "node",
+        "--experimental-strip-types",
+        "--disable-warning=ExperimentalWarning",
+        "packages/9pfs/src/bin.ts",
+        "--tcp", "19564",
+        "--ws", "19565",
+        "--host", "0.0.0.0",
+      ]
+    ports:
+      - "127.0.0.1:${THERMITE_9P_TCP_PORT:-19564}:19564"
+      - "127.0.0.1:${THERMITE_9P_WS_PORT:-19565}:19565"
+    depends_on:
+      control:
+        condition: service_started
+    # A real liveness probe: one Tversion over this container's TCP listener,
+    # an Rversion expected — not the control-HTTP check the image-level
+    # HEALTHCHECK would otherwise run against a port ninep does not serve.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "--input-type=module",
+          "-e",
+          "import net from 'node:net'; const s = net.connect(19564, '127.0.0.1'); let done = false; const die = (m) => { if (!done) { done = true; console.error(m); process.exit(1); } }; s.setTimeout(3000, () => die('timeout')); s.on('error', (e) => die(String(e))); s.on('connect', () => s.write(Buffer.of(19, 0, 0, 0, 100, 255, 255, 0, 32, 0, 0, 6, 0, 57, 80, 50, 48, 48, 48))); s.on('data', (d) => { if (!done) { done = true; process.exit(d.length >= 7 && d[4] === 101 ? 0 : (console.error('bad reply'), 1)); } });",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  thermite_9p_control:
+  thermite_9p_nats:
+  thermite_9p_nats_data:
+  thermite_9p_pg:
