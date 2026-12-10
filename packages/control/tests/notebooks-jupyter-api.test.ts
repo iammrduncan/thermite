@@ -1509,7 +1509,10 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
       // 8. UI buildTargetOptions marks busy devices from telemetry & sorts free GPUs ahead of busy GPUs
       const uiModuleUrl = new URL("../src/plugins/notebooks/ui/client.mjs", import.meta.url).href;
       const uiMod = (await import(uiModuleUrl)) as {
-        buildTargetOptions: (machines: unknown[]) => Array<{
+        buildTargetOptions: (
+          machines: unknown[],
+          currentSession?: unknown,
+        ) => Array<{
           id: string;
           machineId: string;
           deviceIds: string[];
@@ -1517,6 +1520,7 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
           available: boolean;
           optionLabel: string;
         }>;
+        formatCompactImage: (image: string) => string;
       };
       const opts = uiMod.buildTargetOptions([
         { ...dualBusyMachine, name: "gpu-node-a" },
@@ -1540,6 +1544,58 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
       assert.equal(aCuda0?.available, true);
       assert.equal(aCuda1?.available, false);
       assert.ok(aCuda1?.optionLabel.includes("busy"));
+
+      // 9. buildTargetOptions subtracts the active notebook's own lease so its own GPU does not say "busy"
+      const optsOwnLease = uiMod.buildTargetOptions(
+        [
+          { ...dualBusyMachine, name: "gpu-node-a" },
+          { ...dualFreeMachine, name: "gpu-node-b" },
+        ],
+        {
+          state: "idle",
+          machineId: "m_gpu_a",
+          deviceIds: ["cuda-1"],
+          milliShare: 1000,
+        },
+      );
+      const aOwnAll = optsOwnLease.find((o) => o.machineId === "m_gpu_a" && o.isAllGpus);
+      const aOwnCuda1 = optsOwnLease.find(
+        (o) => o.machineId === "m_gpu_a" && !o.isAllGpus && o.deviceIds[0] === "cuda-1",
+      );
+      assert.equal(aOwnAll?.available, true);
+      assert.equal(aOwnCuda1?.available, true);
+      assert.ok(
+        !aOwnCuda1?.optionLabel.includes("busy"),
+        `notebook's own active GPU should not display busy, got: ${aOwnCuda1?.optionLabel}`,
+      );
+
+      // 10. formatCompactImage compacts pinned @sha256 digests cleanly while preserving tagged images
+      assert.equal(
+        uiMod.formatCompactImage(
+          "quay.io/jupyter/minimal-notebook@sha256:5b868d38f2b454cb22abb077052d341d3d7aeec2315c296c44de3b1278425782",
+        ),
+        "quay.io/jupyter/minimal-notebook@sha256:5b868d38f2b4…",
+      );
+      assert.equal(
+        uiMod.formatCompactImage("quay.io/jupyter/minimal-notebook:python-3.12"),
+        "quay.io/jupyter/minimal-notebook:python-3.12",
+      );
+
+      // 11. Notebook 7 toolbar settings disable the redundant kernelName picker (Thermite subbar owns target switching)
+      const rPanelSettings = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/lab/api/settings/@jupyterlab/notebook-extension:panel`,
+        { headers: { authorization: `token ${opToken}` } },
+      );
+      assert.equal(rPanelSettings.status, 200);
+      const panelSettings = (await rPanelSettings.json()) as {
+        settings?: { toolbar?: Array<{ name?: string; disabled?: boolean }> };
+      };
+      assert.ok(
+        panelSettings.settings?.toolbar?.some(
+          (item) => item.name === "kernelName" && item.disabled === true,
+        ),
+        `expected kernelName disabled in @jupyterlab/notebook-extension:panel settings, got: ${JSON.stringify(panelSettings.settings)}`,
+      );
     } finally {
       await server.close();
       await pluginHost.unload("notebooks");

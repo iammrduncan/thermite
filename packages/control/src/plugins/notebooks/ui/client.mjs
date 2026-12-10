@@ -150,9 +150,32 @@ function readQueryParams(ctxQuery) {
   return { notebook: "", machine: "", run: "", isNew: false };
 }
 
-export function buildTargetOptions(machines) {
+export function formatCompactImage(image) {
+  const raw = String(image || "").trim();
+  if (!raw) return "";
+  const match = raw.match(/^(.*@sha256:)([a-f0-9]{16,})$/i);
+  if (match) {
+    return `${match[1]}${match[2].slice(0, 12)}…`;
+  }
+  return raw;
+}
+
+export function buildTargetOptions(machines, currentSession = null) {
   const list = Array.isArray(machines) ? machines : [];
   const options = [];
+  const ownSessionActive =
+    currentSession && isActiveSessionState(currentSession.state) ? currentSession : null;
+  const ownDeviceIds = new Set(
+    ownSessionActive && Array.isArray(ownSessionActive.deviceIds)
+      ? ownSessionActive.deviceIds.filter(Boolean)
+      : [],
+  );
+  const ownPerDeviceShare =
+    ownSessionActive && ownDeviceIds.size > 0
+      ? ownDeviceIds.size > 1
+        ? 1000
+        : Math.max(0, Number(ownSessionActive.milliShare) || 1000)
+      : 0;
 
   for (const m of list) {
     if (!m?.machineId) continue;
@@ -193,8 +216,12 @@ export function buildTargetOptions(machines) {
       if (isCpu) return false;
       const tel = telemetryById.get(devId);
       if (!tel) return false;
-      const alloc = Number(tel.allocatedMilliShare) || 0;
-      const slots = Number(tel.activeSlots) || 0;
+      const holdsOwnLease = ownSessionActive?.machineId === m.machineId && ownDeviceIds.has(devId);
+      const alloc = Math.max(
+        0,
+        (Number(tel.allocatedMilliShare) || 0) - (holdsOwnLease ? ownPerDeviceShare : 0),
+      );
+      const slots = Math.max(0, (Number(tel.activeSlots) || 0) - (holdsOwnLease ? 1 : 0));
       const hasExclusive = slots > 0 && (tel.isolationMode === "exclusive" || alloc >= 1000);
       if (hasExclusive) return true;
       if (shareMilli >= 1000) return alloc > 0 || slots > 0;
@@ -793,47 +820,43 @@ function makeNotebooksRail(rt, icons) {
         running.length > 0
           ? h(
               "div",
-              { className: "mb-3" },
+              { className: others.length > 0 ? "mb-3" : "" },
               h(
                 "div",
                 {
                   className:
                     "flex items-center justify-between px-3 py-1 font-mono text-[10.5px] font-semibold tracking-wide text-quiet uppercase",
                 },
-                h("span", null, "Running kernels"),
+                h("span", null, "Running"),
                 h("span", { className: "tabular-nums" }, String(running.length)),
               ),
               h("div", { className: "divide-y divide-border/60" }, ...running.map(renderRow)),
             )
           : null,
-        h(
-          "div",
-          null,
-          h(
-            "div",
-            {
-              className:
-                "flex items-center justify-between px-3 py-1 font-mono text-[10.5px] font-semibold tracking-wide text-quiet uppercase",
-            },
-            h("span", null, "All notebooks"),
-            h("span", { className: "tabular-nums" }, String(others.length)),
-          ),
-          others.length > 0
-            ? h("div", { className: "divide-y divide-border/60" }, ...others.map(renderRow))
-            : running.length === 0
-              ? h(
-                  "p",
-                  { className: "px-3 py-4 text-xs text-quiet" },
-                  q
-                    ? "No notebooks match that filter."
-                    : "No notebooks yet. Create one to launch a kernel.",
-                )
-              : h(
-                  "p",
-                  { className: "px-3 py-2 text-xs text-quiet" },
-                  "All notebooks currently have active kernels.",
-                ),
-        ),
+        others.length > 0
+          ? h(
+              "div",
+              null,
+              h(
+                "div",
+                {
+                  className:
+                    "flex items-center justify-between px-3 py-1 font-mono text-[10.5px] font-semibold tracking-wide text-quiet uppercase",
+                },
+                h("span", null, running.length > 0 ? "Stopped" : "Notebooks"),
+                h("span", { className: "tabular-nums" }, String(others.length)),
+              ),
+              h("div", { className: "divide-y divide-border/60" }, ...others.map(renderRow)),
+            )
+          : running.length === 0
+            ? h(
+                "p",
+                { className: "px-3 py-4 text-xs text-quiet" },
+                q
+                  ? "No notebooks match that filter."
+                  : "No notebooks yet. Create one to launch a kernel.",
+              )
+            : null,
       ),
     );
   };
@@ -1222,7 +1245,7 @@ function makeNewNotebookLauncher(rt, icons) {
                 : h(
                     "span",
                     { className: "font-mono text-[11px] text-quiet" },
-                    "Offline only on runner policy",
+                    "No egress (runner policy)",
                   ),
             ),
             allowEgress && activeTarget.allowEgress
@@ -1433,14 +1456,17 @@ function makeNotebooksWorkbench(rt, icons) {
       };
     }, [refreshData]);
 
-    const targetOptions = useMemo(() => buildTargetOptions(machines), [machines]);
-
     const activeNotebook = useMemo(
       () => notebooks.find((n) => n.id === activeNotebookId) || notebooks[0] || null,
       [notebooks, activeNotebookId],
     );
 
     const activeSession = activeNotebook?.activeSession || null;
+    const launcherTargetOptions = useMemo(() => buildTargetOptions(machines), [machines]);
+    const targetOptions = useMemo(
+      () => buildTargetOptions(machines, activeSession),
+      [machines, activeSession],
+    );
     const kernelState = activeSession?.state || "stopped";
     const statusMeta = activeNotebook
       ? kernelStatusMeta(kernelState)
@@ -2196,7 +2222,7 @@ function makeNotebooksWorkbench(rt, icons) {
                           { className: "font-mono text-[11px] text-foreground" },
                           effectiveNetworkMode === "egress"
                             ? "Opt-in SSRF-filtered egress"
-                            : "Offline (--network=none)",
+                            : "No egress (--network=none)",
                         ),
                       },
                       {
@@ -2943,17 +2969,19 @@ function makeNotebooksWorkbench(rt, icons) {
                     setInspectorOpen(true);
                   },
                   title: `${effectiveImage} · ${effectiveWall} · ${
-                    effectiveNetworkMode === "egress" ? "Egress opt-in" : "Offline --network=none"
+                    effectiveNetworkMode === "egress"
+                      ? "Egress opt-in"
+                      : "No egress (--network=none)"
                   }`,
                   className:
-                    "hidden min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm border border-border bg-background px-2 py-1 font-mono text-[11px] text-soft transition-colors hover:bg-chosen hover:text-foreground md:inline-flex",
+                    "hidden min-w-0 max-w-md cursor-pointer items-center gap-1.5 rounded-sm border border-border bg-background px-2 py-1 font-mono text-[11px] text-soft transition-colors hover:bg-chosen hover:text-foreground md:inline-flex",
                 },
                 h(icons.Cpu, { className: "size-3 shrink-0 text-quiet" }),
                 h(
                   "span",
                   { className: "truncate" },
-                  `${effectiveImage} · ${effectiveWall} · ${
-                    effectiveNetworkMode === "egress" ? "Egress" : "Offline"
+                  `${formatCompactImage(effectiveImage)} · ${effectiveWall} · ${
+                    effectiveNetworkMode === "egress" ? "Egress" : "No egress"
                   }`,
                 ),
               ),
@@ -3067,7 +3095,7 @@ function makeNotebooksWorkbench(rt, icons) {
               : showLauncher
                 ? h(NewNotebookLauncher, {
                     key: `${prefill.machineId}:${prefill.runId}`,
-                    targetOptions,
+                    targetOptions: launcherTargetOptions,
                     runs,
                     initialMachineId: prefill.machineId,
                     initialRunId: prefill.runId,

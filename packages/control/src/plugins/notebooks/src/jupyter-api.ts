@@ -1302,7 +1302,39 @@ export function registerJupyterApiRoutes(
     if (pluginId === "@jupyterlab/apputils-extension:themes" && reqTheme) {
       return { theme: reqTheme };
     }
+    if (pluginId === "@jupyterlab/notebook-extension:panel") {
+      // Thermite's subbar owns machine/GPU target switching; hide Notebook 7's duplicate
+      // kernelName picker button from the embedded toolbar while keeping executionProgress.
+      return { toolbar: [{ name: "kernelName", disabled: true }] };
+    }
     return {};
+  }
+
+  function mergeSettingsOverrides(
+    pluginId: string,
+    savedSettings: Record<string, unknown> | undefined,
+    reqTheme: "JupyterLab Dark" | "JupyterLab Light" | null,
+  ): Record<string, unknown> {
+    const baseOverrides = defaultOverridesForPlugin(pluginId, reqTheme);
+    if (pluginId === "@jupyterlab/apputils-extension:themes" && reqTheme) {
+      return { ...(savedSettings ?? {}), theme: reqTheme };
+    }
+    if (pluginId === "@jupyterlab/notebook-extension:panel") {
+      const savedToolbar = Array.isArray(savedSettings?.toolbar)
+        ? (savedSettings.toolbar as Array<Record<string, unknown>>)
+        : [];
+      const hasKernelNameOverride = savedToolbar.some(
+        (item) => item && typeof item === "object" && item.name === "kernelName",
+      );
+      return {
+        ...baseOverrides,
+        ...(savedSettings ?? {}),
+        toolbar: hasKernelNameOverride
+          ? savedToolbar
+          : [{ name: "kernelName", disabled: true }, ...savedToolbar],
+      };
+    }
+    return { ...baseOverrides, ...(savedSettings ?? {}) };
   }
 
   t.route(
@@ -1315,11 +1347,7 @@ export function registerJupyterApiRoutes(
       const saved = await store.listUserSettings(principalId);
       const reqTheme = resolveRequestedJupyterTheme(req);
       const items = [...catalog.values()].map((entry) => {
-        const baseOverrides = defaultOverridesForPlugin(entry.id, reqTheme);
-        const merged =
-          entry.id === "@jupyterlab/apputils-extension:themes" && reqTheme
-            ? { ...(saved.get(entry.id) ?? {}), theme: reqTheme }
-            : { ...baseOverrides, ...(saved.get(entry.id) ?? {}) };
+        const merged = mergeSettingsOverrides(entry.id, saved.get(entry.id), reqTheme);
         return {
           id: entry.id,
           raw: JSON.stringify(merged, null, 2),
@@ -1348,11 +1376,7 @@ export function registerJupyterApiRoutes(
       const entry = catalog.get(pluginId);
       const saved = await store.getUserSettings(principalId, pluginId);
       const reqTheme = resolveRequestedJupyterTheme(req);
-      const baseOverrides = defaultOverridesForPlugin(pluginId, reqTheme);
-      const merged =
-        pluginId === "@jupyterlab/apputils-extension:themes" && reqTheme
-          ? { ...(saved ?? {}), theme: reqTheme }
-          : { ...baseOverrides, ...(saved ?? {}) };
+      const merged = mergeSettingsOverrides(pluginId, saved ?? undefined, reqTheme);
       return {
         status: 200,
         headers: { "cache-control": "no-store" },
