@@ -111,6 +111,7 @@ export type ContainerDetachedHandle = R<{
   readonly pid?: number;
   exec?(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult>;
   interrupt?(pid?: number): Promise<void>;
+  logs?(tailLines?: number): Promise<string>;
   isRunning(): Promise<boolean>;
   stop(graceMs?: number): Promise<void>;
 }>;
@@ -1313,6 +1314,17 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
               timeoutMs: 5_000,
             }).catch(ignErr);
           }
+        },
+        logs: async (tailLines = 40) => {
+          const n = Math.max(1, Math.min(200, Math.floor(tailLines)));
+          const lr = await exec([engine, "logs", "--tail", String(n), containerName], {
+            timeoutMs: 5_000,
+          }).catch(() => null);
+          if (!lr) return "";
+          return [lr.stderr, lr.stdout]
+            .filter((part) => part.trim().length > 0)
+            .join("\n")
+            .trim();
         },
         isRunning: async () => {
           if (stopped) return false;

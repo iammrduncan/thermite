@@ -715,6 +715,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
     let zone: ContainerZone | null = null;
     let detached: ContainerDetachedHandle | null = null;
     let inSub: RunnerUnsubscribe | null = null;
+    let bridgeAuthToken = "";
 
     const rollback = async () => {
       if (inSub) {
@@ -951,6 +952,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
       // 7. Start runner-side Unix domain socket bridge server with 32-byte per-session token.
       const bridgeSockPath = path.join(ipcDir, "bridge.sock");
       const authToken = randomBytes(32).toString("hex");
+      bridgeAuthToken = authToken;
       let activeSessionRef: ActiveSession | null = null;
       let resolveReady!: (info: { kernelPid?: number }) => void;
       let rejectReady!: (err: { code: NotebookCtrlErrorCode; message: string }) => void;
@@ -1239,17 +1241,37 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
         state: session.state,
       };
     } catch (err) {
-      await rollback();
-      if (err && typeof err === "object" && "code" in err && "message" in err) {
-        const typed = err as { code: NotebookCtrlErrorCode; message: string };
-        return failReply(cmd.reqId, typed.code, typed.message, sessionId);
+      let capturedLogs = "";
+      if (detached && typeof detached.logs === "function") {
+        try {
+          const rawLogs = await detached.logs(30);
+          const scrubbed =
+            bridgeAuthToken && rawLogs
+              ? rawLogs.replaceAll(bridgeAuthToken, "[redacted]")
+              : rawLogs;
+          const lines = scrubbed
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          capturedLogs = lines.slice(-3).join(" | ").slice(0, 320);
+        } catch {
+          // Best-effort diagnostics before rollback removes the container.
+        }
       }
-      return failReply(
-        cmd.reqId,
-        "INTERNAL",
-        err instanceof Error ? err.message : String(err),
-        sessionId,
-      );
+      await rollback();
+      const baseCode: NotebookCtrlErrorCode =
+        err && typeof err === "object" && "code" in err && "message" in err
+          ? (err as { code: NotebookCtrlErrorCode }).code
+          : "INTERNAL";
+      const baseMsg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      const finalMsg =
+        capturedLogs && !baseMsg.includes(capturedLogs) ? `${baseMsg} (${capturedLogs})` : baseMsg;
+      return failReply(cmd.reqId, baseCode, finalMsg, sessionId);
     }
   };
 

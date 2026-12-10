@@ -11,6 +11,7 @@ import base64
 import datetime
 import json
 import os
+import queue
 import secrets
 import signal
 import socket
@@ -191,25 +192,54 @@ def main() -> int:
         conn.close()
         return 4
 
-    km = KernelManager(kernel_name=args.kernel)
-    km.ip = "127.0.0.1"
-    km.transport = "tcp"
-    km.session.key = secrets.token_bytes(32)
-    km.start_kernel(env=kernel_env)
+    try:
+        km = KernelManager(kernel_name=args.kernel)
+        km.ip = "127.0.0.1"
+        km.transport = "tcp"
+        # jupyter_client/connect.py decodes session.key as UTF-8 when writing kernel-*.json.
+        km.session.key = secrets.token_hex(32).encode("ascii")
+        km.start_kernel(env=kernel_env)
+        kc = km.client()
+        kc.start_channels()
+    except Exception as exc:
+        err_code = "KERNEL_SPEC_MISSING" if type(exc).__name__ == "NoSuchKernel" else "KERNEL_START_FAILED"
+        try:
+            conn.send({"type": "error", "code": err_code, "detail": f"{type(exc).__name__}: {exc}"})
+        except OSError:
+            pass
+        if egress_srv is not None:
+            try:
+                egress_srv.close()
+            except OSError:
+                pass
+        conn.close()
+        return 5
 
-    kc = km.client()
-    kc.start_channels()
     try:
         kc.wait_for_ready(timeout=30)
     except Exception as exc:
-        conn.send({"type": "error", "code": "KERNEL_START_TIMEOUT", "detail": str(exc)})
-        km.shutdown_kernel(now=True)
+        try:
+            conn.send({"type": "error", "code": "KERNEL_START_TIMEOUT", "detail": str(exc)})
+        except OSError:
+            pass
+        try:
+            kc.stop_channels()
+        except Exception:
+            pass
+        try:
+            km.shutdown_kernel(now=True)
+        except Exception:
+            pass
+        if egress_srv is not None:
+            try:
+                egress_srv.close()
+            except OSError:
+                pass
         conn.close()
         return 5
 
     stop_event = threading.Event()
-    restarting = threading.Event()
-    channel_lock = threading.Lock()
+    inbound_q: queue.Queue = queue.Queue()
     state = {"kc": kc}
 
     def _channel_sockets():
@@ -221,82 +251,58 @@ def main() -> int:
             ("control", cur.control_channel.socket),
         )
 
-    def _poll_loop():
-        while not stop_event.is_set():
-            if restarting.is_set():
-                time.sleep(0.02)
-                continue
-            with channel_lock:
-                pairs = _channel_sockets()
-                session = state["kc"].session
-            poller = zmq.Poller()
-            sock_to_name = {}
-            for name, zsock in pairs:
-                if zsock is not None and not zsock.closed:
-                    poller.register(zsock, zmq.POLLIN)
-                    sock_to_name[zsock] = name
-            try:
-                events = dict(poller.poll(timeout=50))
-            except zmq.ZMQError:
-                time.sleep(0.02)
-                continue
-            for zsock, ev in events.items():
-                if not (ev & zmq.POLLIN):
-                    continue
-                ch_name = sock_to_name.get(zsock)
-                if not ch_name:
-                    continue
-                try:
-                    _ident, msg = session.recv(zsock, mode=zmq.NOBLOCK)
-                except Exception:
-                    continue
-                if not msg:
-                    continue
-                conn.send(
-                    {
-                        "type": "msg",
-                        "channel": ch_name,
-                        "header": msg.get("header") or {},
-                        "parent_header": msg.get("parent_header") or {},
-                        "metadata": msg.get("metadata") or {},
-                        "content": msg.get("content") or {},
-                        "buffers": _encode_buffers(msg.get("buffers")),
-                    }
-                )
-            if not restarting.is_set() and not km.is_alive() and not stop_event.is_set():
-                conn.send({"type": "kernel_died", "kernel_pid": _kernel_pid(km)})
-                stop_event.set()
-                break
-
-    poll_thread = threading.Thread(target=_poll_loop, daemon=True)
-    poll_thread.start()
+    def _reader_loop():
+        try:
+            while not stop_event.is_set():
+                frame = conn.recv()
+                if frame is None:
+                    inbound_q.put(("eof", None))
+                    return
+                inbound_q.put(("frame", frame))
+        except Exception:
+            inbound_q.put(("eof", None))
 
     def _on_sigterm(_signum, _frame):
         stop_event.set()
 
     def _on_sigint(_signum, _frame):
-        try:
-            if not stop_event.is_set() and not restarting.is_set():
-                km.interrupt_kernel()
-        except Exception:
-            pass
+        if not stop_event.is_set():
+            inbound_q.put(("interrupt_sig", None))
 
     signal.signal(signal.SIGTERM, _on_sigterm)
     signal.signal(signal.SIGINT, _on_sigint)
 
+    reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+    reader_thread.start()
+
     conn.send({"type": "ready", "kernel_pid": _kernel_pid(km), "kernel_name": args.kernel})
 
+    # Keep all ZMQ socket poll/recv/send/restart operations strictly on this single thread
+    # because libzmq sockets are not thread-safe.
     try:
         while not stop_event.is_set():
-            frame = conn.recv()
-            if frame is None:
-                break
-            ftype = frame.get("type")
-            if ftype == "msg":
-                ch = frame.get("channel")
-                if ch not in ("shell", "control", "stdin"):
+            while not stop_event.is_set():
+                try:
+                    kind, payload = inbound_q.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "eof":
+                    stop_event.set()
+                    break
+                if kind == "interrupt_sig":
+                    try:
+                        km.interrupt_kernel()
+                    except Exception:
+                        pass
                     continue
-                with channel_lock:
+                frame = payload
+                if not isinstance(frame, dict):
+                    continue
+                ftype = frame.get("type")
+                if ftype == "msg":
+                    ch = frame.get("channel")
+                    if ch not in ("shell", "control", "stdin"):
+                        continue
                     cur = state["kc"]
                     zsock = getattr(cur, f"{ch}_channel").socket
                     msg_dict = {
@@ -306,31 +312,78 @@ def main() -> int:
                         "content": frame.get("content") or {},
                     }
                     cur.session.send(zsock, msg_dict, buffers=_decode_buffers(frame.get("buffers")))
-            elif ftype == "interrupt":
-                km.interrupt_kernel()
-                conn.send({"type": "ack", "op": "interrupt"})
-            elif ftype == "restart":
-                restarting.set()
-                try:
-                    with channel_lock:
+                elif ftype == "interrupt":
+                    km.interrupt_kernel()
+                    conn.send({"type": "ack", "op": "interrupt"})
+                elif ftype == "restart":
+                    try:
                         state["kc"].stop_channels()
                         km.restart_kernel(now=False)
                         next_kc = km.client()
                         next_kc.start_channels()
                         next_kc.wait_for_ready(timeout=30)
                         state["kc"] = next_kc
-                finally:
-                    restarting.clear()
-                conn.send({"type": "restarted", "kernel_pid": _kernel_pid(km)})
-            elif ftype == "ping":
-                conn.send({"type": "pong", "kernel_pid": _kernel_pid(km), "alive": km.is_alive()})
-            elif ftype == "shutdown":
+                        conn.send({"type": "restarted", "kernel_pid": _kernel_pid(km)})
+                    except Exception as exc:
+                        conn.send({"type": "error", "code": "KERNEL_RESTART_FAILED", "detail": str(exc)})
+                elif ftype == "ping":
+                    conn.send({"type": "pong", "kernel_pid": _kernel_pid(km), "alive": km.is_alive()})
+                elif ftype == "shutdown":
+                    stop_event.set()
+                    break
+
+            if stop_event.is_set():
+                break
+
+            cur = state["kc"]
+            pairs = _channel_sockets()
+            session = cur.session
+            poller = zmq.Poller()
+            sock_to_name = {}
+            for name, zsock in pairs:
+                if zsock is not None and not zsock.closed:
+                    poller.register(zsock, zmq.POLLIN)
+                    sock_to_name[zsock] = name
+            if sock_to_name:
+                try:
+                    events = dict(poller.poll(timeout=15))
+                except zmq.ZMQError:
+                    time.sleep(0.015)
+                    continue
+                for zsock, ev in events.items():
+                    if not (ev & zmq.POLLIN):
+                        continue
+                    ch_name = sock_to_name.get(zsock)
+                    if not ch_name:
+                        continue
+                    try:
+                        _ident, msg = session.recv(zsock, mode=zmq.NOBLOCK)
+                    except Exception:
+                        continue
+                    if not msg:
+                        continue
+                    conn.send(
+                        {
+                            "type": "msg",
+                            "channel": ch_name,
+                            "header": msg.get("header") or {},
+                            "parent_header": msg.get("parent_header") or {},
+                            "metadata": msg.get("metadata") or {},
+                            "content": msg.get("content") or {},
+                            "buffers": _encode_buffers(msg.get("buffers")),
+                        }
+                    )
+            else:
+                time.sleep(0.015)
+
+            if not km.is_alive() and not stop_event.is_set():
+                conn.send({"type": "kernel_died", "kernel_pid": _kernel_pid(km)})
+                stop_event.set()
                 break
     finally:
         stop_event.set()
         try:
-            with channel_lock:
-                state["kc"].stop_channels()
+            state["kc"].stop_channels()
         except Exception:
             pass
         try:

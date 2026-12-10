@@ -232,9 +232,17 @@ class KernelManager:
         self._hung_parent = None
 
     def start_kernel(self, env=None):
+        if os.environ.get("FAKE_KERNEL_START_FAIL"):
+            raise RuntimeError(os.environ["FAKE_KERNEL_START_FAIL"])
+        # Real jupyter_client/connect.py:147 calls key.decode() (UTF-8) when writing the JSON connection file.
+        if isinstance(self.session.key, (bytes, bytearray)):
+            decoded_key = self.session.key.decode("utf-8")
+        else:
+            decoded_key = str(self.session.key)
         self._alive = True
         payload = {
             "bridge_pid": os.getpid(),
+            "session_key_len": len(decoded_key),
             "passed_has_token": "THERMITE_NB_BRIDGE_TOKEN" in (env or {}),
             "os_has_token": "THERMITE_NB_BRIDGE_TOKEN" in os.environ,
             "http_proxy": (env or {}).get("HTTP_PROXY", ""),
@@ -1934,6 +1942,176 @@ describe("Runner Notebooks M2 — Chunker, Bridge, Egress Proxy, Wall, Bus & Sup
         assert.equal(modes.sock, 0o666, "container-mounted bridge.sock must allow non-root UID");
       } finally {
         await sup.stop();
+      }
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test("bridge.py surfaces start_kernel exceptions cleanly and detached container early disconnect captures podman logs before rollback", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-nb-bridge-err-"));
+    try {
+      const workRoot = path.join(base, "work");
+      await fs.mkdir(workRoot, { recursive: true });
+      const fakePy = await createFakePythonKernelEnv(base);
+      const bus = createInMemoryRunnerNotebookBus();
+      const sup = createNotebookSupervisor({
+        machineId: "m-err-host",
+        bootId: "boot-err",
+        wall: createHostTestWallPlugin(),
+        workRoot,
+        devicePlugins: [createCpuDevicePlugin()],
+        provisioner: createRuntimeProvisioner({
+          workRoot,
+          execRunner: async () => ({
+            exitCode: 0,
+            signal: null,
+            stdout: "",
+            stderr: "",
+            timedOut: false,
+            cancelled: false,
+          }),
+        }),
+        notebookBus: bus.notebookBus,
+        runtimePolicy: { notebookPythonBin: fakePy.pythonBin },
+        bridgeScriptPath: BRIDGE_PY_PATH,
+      });
+      await sup.start();
+      try {
+        const failReply = await bus.dispatchCtrl({
+          reqId: "req-start-kernel-boom",
+          type: "session.start",
+          sessionId: "s-boom-1",
+          notebookId: "nb-boom-1",
+          deviceIds: ["cpu-0"],
+          milliShare: 0,
+          networkMode: "none",
+          workspaceMode: "ephemeral",
+          idleTimeoutSec: 1800,
+          env: { FAKE_KERNEL_START_FAIL: "simulated_kernel_launch_error" },
+        });
+        assert.equal(failReply.ok, false);
+        assert.ok(
+          failReply.error?.includes("simulated_kernel_launch_error"),
+          `expected structured start_kernel error instead of opaque disconnect, got: ${String(failReply.error)}`,
+        );
+      } finally {
+        await sup.stop();
+      }
+
+      // Detached container early disconnect must read container logs BEFORE rollback removes the container.
+      const calls: string[][] = [];
+      let authTokenObserved = "";
+      let ipcHostDir = "";
+      const fakeContainerWall: P.WallPlugin & { defaultImage: string } = {
+        id: "wall-container",
+        version: "1.0.0",
+        defaultImage: "docker.io/library/alpine:3.20",
+        capabilities: {
+          boundary: "container",
+          localShell: true,
+          externalCli: true,
+          networkProxy: true,
+        },
+        probeAvailable: async () => ({ ok: true }),
+        selfTest: async () => ({
+          ok: true,
+          wallId: "wall-container",
+          boundary: "container",
+          probes: {},
+          skipped: [],
+        }),
+        createZone: async (spec) => {
+          ipcHostDir = spec.bridgeSocketMount?.hostDir ?? "";
+          return {
+            spec,
+            exec: async () => ({
+              exitCode: 0,
+              signal: null,
+              stdout: "",
+              stderr: "",
+              timedOut: false,
+            }),
+            startDetached: async (
+              _argv: readonly string[],
+              o?: { env?: Readonly<Record<string, string>> },
+            ) => {
+              authTokenObserved = o?.env?.THERMITE_NB_BRIDGE_TOKEN ?? "";
+              // Authenticate on bridge.sock then immediately disconnect without sending ready,
+              // simulating a fatal crash inside the container.
+              const sockPath = path.join(ipcHostDir, "bridge.sock");
+              const client = net.createConnection(sockPath, () => {
+                client.write(
+                  `${JSON.stringify({ type: "auth", token: authTokenObserved, pid: 1234 })}\n`,
+                );
+              });
+              client.on("data", () => {
+                client.destroy();
+              });
+              return {
+                containerName: "thermite-nb-crash-test",
+                isRunning: async () => false,
+                logs: async () => {
+                  calls.push(["logs"]);
+                  return `Traceback (most recent call last):\nRuntimeError: container_boom token=${authTokenObserved}`;
+                },
+                stop: async () => {
+                  calls.push(["stop"]);
+                },
+              };
+            },
+            destroy: async () => {},
+          } as unknown as P.Zone;
+        },
+      };
+      const fakeProvisioner = {
+        prepare: async () => ({
+          image: DEFAULT_NOTEBOOK_IMAGE,
+          mounts: [],
+          env: {},
+          release: async () => {},
+        }),
+      } as unknown as ReturnType<typeof createRuntimeProvisioner>;
+      const bus2 = createInMemoryRunnerNotebookBus();
+      const sup2 = createNotebookSupervisor({
+        machineId: "m-err-ctr",
+        bootId: "boot-err-ctr",
+        wall: fakeContainerWall,
+        workRoot,
+        devicePlugins: [createCpuDevicePlugin()],
+        provisioner: fakeProvisioner,
+        notebookBus: bus2.notebookBus,
+      });
+      await sup2.start();
+      try {
+        const ctrReply = await bus2.dispatchCtrl({
+          reqId: "req-ctr-crash",
+          type: "session.start",
+          sessionId: "s-ctr-crash",
+          notebookId: "nb-ctr-crash",
+          deviceIds: ["cpu-0"],
+          milliShare: 0,
+          networkMode: "none",
+          workspaceMode: "ephemeral",
+          idleTimeoutSec: 1800,
+        });
+        assert.equal(ctrReply.ok, false);
+        assert.ok(
+          ctrReply.error?.includes("container_boom"),
+          `expected detached container logs in failure message, got: ${String(ctrReply.error)}`,
+        );
+        assert.ok(
+          !ctrReply.error?.includes(authTokenObserved),
+          "captured container logs must scrub bridge auth token",
+        );
+        const logsIdx = calls.findIndex((c) => c[0] === "logs");
+        const stopIdx = calls.findIndex((c) => c[0] === "stop");
+        assert.ok(
+          logsIdx >= 0 && (stopIdx === -1 || logsIdx < stopIdx),
+          "container logs must be fetched before rollback stops/removes the container",
+        );
+      } finally {
+        await sup2.stop();
       }
     } finally {
       await fs.rm(base, { recursive: true, force: true });
