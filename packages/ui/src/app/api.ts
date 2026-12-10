@@ -106,6 +106,7 @@ export type {
   AnswerGrade,
   ArtifactStorageTarget,
   AttemptModelProvenance,
+  BlockerCategory,
   BootstrapGoalSpec,
   BootstrapProposal,
   BootstrapStatus,
@@ -137,7 +138,10 @@ export type {
   JobStepKind,
   JobStepOutcome,
   JobStepResult,
+  LaneLastPreview,
+  LaneShelvedWip,
   LaneSubmitPolicy,
+  LaneWorkingPhase,
   MachineArtifactInfo,
   MachineArtifactSource,
   MachineDeviceProbe,
@@ -150,8 +154,10 @@ export type {
   ModelSpec,
   ModeRuntimePolicy,
   ModeRuntimeRequirements,
+  NeedBlockerDetail,
   NeedKind,
   NeedResolution,
+  NeedScope,
   PendingArtifactSyncState,
   PoolIsolationPreference,
   PoolSlotBottleneck,
@@ -179,6 +185,7 @@ export type {
   RuntimePrepareArtifactStage,
   RuntimePrepareStage,
   RuntimePrepareStatus,
+  SubmissionGateMode,
   TeacherRunLease,
 } from "@thermite/core/machine";
 export {
@@ -299,6 +306,8 @@ export {
 
 type S = string;
 type B = boolean;
+export type RunLaneDetail = NonNullable<OutputOf<"runs.get">["lanes"]>[number];
+export type GoalProgressWithDeps = GoalProgress;
 export type RunSummary = OutputOf<"runs.list">["runs"][number];
 export type RunDetail = OutputOf<"runs.get">;
 export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
@@ -712,6 +721,13 @@ export function listRuns(
 
 export function getRun(client: ThermiteClient, runId: S): Promise<RunDetail> {
   return client.call("runs.get", { runId });
+}
+
+export function listNeeds(
+  client: ThermiteClient,
+  input: InputOf<"needs.list"> = {},
+): Promise<OutputOf<"needs.list">> {
+  return client.call("needs.list", input);
 }
 
 export function setRunArchived(
@@ -1365,8 +1381,22 @@ export type NeedActionSpec = Readonly<{
  * Context-specific NeedCard resolution actions matching `need.kind` (Subtraction #8 / GOAL-21).
  * Never emits one-size-fits-all buttons across unrelated Need kinds.
  */
-export function getNeedResolutionActions(kind: S): readonly NeedActionSpec[] {
+export function getNeedResolutionActions(
+  kind: S,
+  opts?: Readonly<{ goalId?: S }>,
+): readonly NeedActionSpec[] {
   switch (kind) {
+    case "worker_blocked":
+      return opts?.goalId
+        ? [
+            { resolution: "dismiss", label: "Dismiss", look: "plain" },
+            { resolution: "override", label: "Redirect lane to other goal", look: "plain" },
+            { resolution: "resume", label: "Resolve & resume lane", look: "main" },
+          ]
+        : [
+            { resolution: "dismiss", label: "Dismiss", look: "plain" },
+            { resolution: "resume", label: "Resolve & resume lane", look: "main" },
+          ];
     case "build_loop":
     case "goal_stalled":
       return [

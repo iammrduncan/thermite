@@ -209,10 +209,12 @@ function ToolCallRow({
           <TraceIcon>
             <Icon className={call.done ? undefined : "animate-spin"} />
           </TraceIcon>
-          <TraceTitle>{title}</TraceTitle>
-          {gist && (
-            <TraceDescription className="max-w-48 truncate sm:max-w-80">{gist}</TraceDescription>
-          )}
+          <TraceTitle
+            className={failed ? "shrink-0 font-medium" : "shrink-0 font-medium text-foreground"}
+          >
+            {title}
+          </TraceTitle>
+          {gist && <TraceDescription className="min-w-0 shrink truncate">{gist}</TraceDescription>}
           {duration && (
             <TraceDescription className="font-mono text-[11px] tabular-nums">
               {duration}

@@ -42,7 +42,7 @@ export function HomeView({
 
   const view = useAsync(async () => {
     const [n, r, m, p, ev] = await Promise.all([
-      client.call("needs.list", { status: "open" }),
+      Api.listNeeds(client, { status: "open" }),
       Api.listRuns(client),
       client.call("machines.list", {}),
       Api.listProviders().catch(() => ({ providers: [] })),
@@ -346,7 +346,9 @@ export function HomeView({
                           >
                             Inspect
                           </M.Act>
-                          {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
+                          {Api.getNeedResolutionActions(need.kind, {
+                            goalId: need.blocker?.goalId ?? need.scope?.goalId,
+                          }).map((actSpec) => (
                             <M.Act
                               key={actSpec.resolution}
                               look={actSpec.look === "red" ? "red" : "plain"}

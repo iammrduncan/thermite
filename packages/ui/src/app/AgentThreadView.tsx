@@ -5,10 +5,22 @@ import {
   MessageScrollerContent,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  type ToolLabelSpec,
   TraceSteps,
 } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
-import { ArrowDownIcon, FileDiffIcon, LoaderCircleIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ArchiveIcon,
+  ArrowDownIcon,
+  BookmarkCheckIcon,
+  FileDiffIcon,
+  FlaskConicalIcon,
+  ListIcon,
+  LoaderCircleIcon,
+  SendIcon,
+  TerminalIcon,
+} from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { SseStatus, ThreadNotice, ThreadTurn, TurnUsageTotals } from "./agentThreadReducer.ts";
 import type * as Api from "./api.ts";
@@ -32,6 +44,82 @@ export interface AgentThreadViewProps {
   runnerEvaluating?: boolean;
   onViewRunnerLogs?: () => void;
 }
+
+const WORKER_TOOL_LABELS: Readonly<Record<string, ToolLabelSpec>> = {
+  checkpoint_wip: {
+    icon: BookmarkCheckIcon,
+    doing: "Checkpointing WIP",
+    done: "checkpoint_wip",
+    failed: "checkpoint_wip failed",
+    gist: (input) => input?.summary,
+  },
+  run_experiment: {
+    icon: FlaskConicalIcon,
+    doing: "Previewing on worker device",
+    done: "run_experiment",
+    failed: "run_experiment failed",
+    gist: (input) => {
+      const target =
+        typeof input?.goalId === "string" && input.goalId.trim()
+          ? input.goalId.trim()
+          : Array.isArray(input?.goalIds)
+            ? input.goalIds.filter((g): g is string => typeof g === "string").join(", ")
+            : typeof input?.ideaId === "string" && input.ideaId.trim()
+              ? input.ideaId.trim()
+              : "";
+      const caseName =
+        typeof input?.caseName === "string" && input.caseName.trim() ? input.caseName.trim() : "";
+      const dev = typeof input?.device === "string" ? input.device : "";
+      const subject = target && caseName ? `${target} · ${caseName}` : target || caseName;
+      if (subject && dev) return `${subject} on ${dev}`;
+      if (subject) return subject;
+      if (typeof input?.summary === "string") return input.summary;
+      return dev || undefined;
+    },
+  },
+  submit_attempt: {
+    icon: SendIcon,
+    doing: "Submitting to Judge",
+    done: "submit_attempt",
+    failed: "submit_attempt · NOT_READY",
+    gist: (input) =>
+      typeof input?.summary === "string" && input.summary.trim()
+        ? input.summary
+        : typeof input?.goalId === "string" && input.goalId.trim()
+          ? input.goalId
+          : typeof input?.ideaId === "string" && input.ideaId.trim()
+            ? input.ideaId
+            : undefined,
+  },
+  discard_wip: {
+    icon: ArchiveIcon,
+    doing: "Shelving WIP dead-end",
+    done: "discard_wip",
+    failed: "discard_wip failed",
+    gist: (input) => input?.reason,
+  },
+  escalate_blocker: {
+    icon: AlertTriangleIcon,
+    doing: "Escalating external blocker",
+    done: "escalate_blocker",
+    failed: "escalate_blocker failed",
+    gist: (input) => input?.summary,
+  },
+  run_probe: {
+    icon: TerminalIcon,
+    doing: "Running walled worker probe",
+    done: "run_probe",
+    failed: "run_probe failed",
+    gist: (input) => input?.command,
+  },
+  list_attempts: {
+    icon: ListIcon,
+    doing: "Listing attempts",
+    done: "list_attempts",
+    failed: "list_attempts failed",
+    gist: (input) => (typeof input?.limit === "number" ? `last ${input.limit}` : undefined),
+  },
+};
 
 function formatClock(atMs: number): string {
   if (!Number.isFinite(atMs) || atMs <= 0) return "";
@@ -277,7 +365,9 @@ function AgentTurnBlock({
         </div>
       </header>
 
-      {turn.steps.length > 0 && <TraceSteps steps={turn.steps} working={isStreaming} />}
+      {turn.steps.length > 0 && (
+        <TraceSteps steps={turn.steps} working={isStreaming} toolLabels={WORKER_TOOL_LABELS} />
+      )}
 
       {isStreaming && !turn.text && turn.steps.length === 0 && (
         <div className="inline-flex items-center gap-2 py-0.5 text-xs text-quiet">

@@ -131,6 +131,12 @@ type RunTab = (typeof RUN_TABS)[number]["id"];
 type InspectorTab = "trace" | "diff" | "queue" | "steer";
 type DirectiveKind = "focus" | "avoid" | "constraint";
 
+function parseRunTabParam(raw?: string): RunTab | null {
+  const clean = raw?.trim().toLowerCase();
+  if (!clean) return null;
+  return RUN_TABS.some((t) => t.id === clean) ? (clean as RunTab) : null;
+}
+
 export function buildInspectorTabs(
   opts: Readonly<{
     tab: RunTab;
@@ -3720,6 +3726,10 @@ export function RunNeedCard({
   onResolve: (resolution: Api.NeedResolution) => void;
 }) {
   const isQuestionProposal = need.kind === "research_question_proposal";
+  const isWorkerBlocked = need.kind === "worker_blocked";
+  const blocker = need.blocker;
+  const blockerLaneId = blocker?.laneId ?? need.scope?.laneId;
+  const blockerGoalId = blocker?.goalId ?? need.scope?.goalId;
   const proposal = need.questionProposal;
   const showRationale = Boolean(
     isQuestionProposal &&
@@ -3757,28 +3767,74 @@ export function RunNeedCard({
       need.summary
     );
 
+  const blockerNote =
+    isWorkerBlocked && blocker ? (
+      <div
+        data-testid={`need-blocker-meta-${need.needId}`}
+        className="mt-0.5 flex flex-col gap-1 text-xs text-soft"
+      >
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] tabular-nums">
+          <span>category: {blocker.category}</span>
+          {blocker.deviceLabel && (
+            <>
+              <span aria-hidden="true" className="text-quiet">
+                ·
+              </span>
+              <span>{blocker.deviceLabel}</span>
+            </>
+          )}
+          <span aria-hidden="true" className="text-quiet">
+            ·
+          </span>
+          <span className="font-semibold text-foreground">
+            {blocker.judgeJobsWasted === 0
+              ? "0 Judge jobs wasted"
+              : `${blocker.judgeJobsWasted} Judge ${blocker.judgeJobsWasted === 1 ? "job" : "jobs"}`}
+          </span>
+        </div>
+        {blocker.evidence && (
+          <div className="break-words font-mono text-[11px] text-quiet">{blocker.evidence}</div>
+        )}
+      </div>
+    ) : undefined;
+
   return (
     <M.NeedCard
       who={
         <>
           <span className="font-semibold">
-            {isQuestionProposal ? "Proposed research question" : need.kind}
+            {isQuestionProposal
+              ? "Proposed research question"
+              : isWorkerBlocked
+                ? "Worker blocked"
+                : need.kind}
           </span>
+          {isWorkerBlocked && blockerLaneId && (
+            <span className="text-quiet"> · {blockerLaneId}</span>
+          )}
+          {isWorkerBlocked && blockerGoalId && (
+            <span className="text-quiet"> · {blockerGoalId}</span>
+          )}
           <span className="text-quiet"> · {need.needId}</span>
         </>
       }
       question={questionBody}
+      note={blockerNote}
       footer={
         <M.TextInput
           aria-label={`Optional note for ${need.needId}`}
-          placeholder="Optional decision note..."
+          placeholder={
+            isWorkerBlocked
+              ? "Optional resolution note or redirect instruction..."
+              : "Optional decision note..."
+          }
           value={note}
           onChange={(e) => onNoteChange(e.target.value)}
           className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
         />
       }
     >
-      {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
+      {Api.getNeedResolutionActions(need.kind, { goalId: blockerGoalId }).map((actSpec) => (
         <M.Act
           key={actSpec.resolution}
           look={actSpec.look === "red" ? "red" : "plain"}
@@ -3879,6 +3935,7 @@ export function RunView({
   grant,
   initialConfigSection,
   initialAttemptId,
+  initialTab,
   onNavigate,
   onRunsChanged,
 }: {
@@ -3887,12 +3944,13 @@ export function RunView({
   grant?: Api.CorePolicyGrant | null;
   initialConfigSection?: string;
   initialAttemptId?: string;
+  initialTab?: string;
   onNavigate?: (hash: string) => void;
   onRunsChanged?: () => void;
 }) {
   const isMobile = useIsMobile();
   const summarySlots = usePluginSlots("run.summary.main");
-  const [tab, setTab] = useState<RunTab>("summary");
+  const [tab, setTab] = useState<RunTab>(() => parseRunTabParam(initialTab) ?? "summary");
   const [modelOpen, setModelOpen] = useState(false);
   const [gitDialogOpen, setGitDialogOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<Api.RunModelConfig>({});
@@ -3950,7 +4008,7 @@ export function RunView({
     const [run, a, n, ev, pv, cat, idRes, gitCreds] = await Promise.all([
       Api.getRun(client, runId),
       client.call("attempts.list", { runId, order: "desc" }),
-      client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
+      Api.listNeeds(client, { status: "open" }).catch(() => ({ needs: [] as Api.NeedSummary[] })),
       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
       Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
       Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
@@ -4098,6 +4156,15 @@ export function RunView({
     attemptDeepLinkRef.current = "";
     diffRequestedRef.current.clear();
   }, [runId]);
+
+  // Support `#/runs/<runId>?tab=summary|live|attempts|results|journal` deep links
+  useEffect(() => {
+    if (!runId) return;
+    const parsedTab = parseRunTabParam(initialTab);
+    if (parsedTab) {
+      setTab(parsedTab);
+    }
+  }, [runId, initialTab]);
 
   const openConfigSheet = useCallback((section?: ConfigFocusSection | "compute") => {
     setConfigFocusSection(section ?? null);

@@ -257,6 +257,356 @@ function CertaintyBars({ c, tone }: { c?: string; tone: M.Tone }) {
   );
 }
 
+function hasLaneLabBenchData(lanes?: readonly Api.RunLaneDetail[]): boolean {
+  if (!lanes || lanes.length === 0) return false;
+  return lanes.some(
+    (l) =>
+      Boolean(l.workingPhase) ||
+      Boolean(l.activeGoalId) ||
+      Boolean(l.activeIdeaId) ||
+      Boolean(l.lastPreview) ||
+      l.wipTurns !== undefined ||
+      l.shelvedCount !== undefined ||
+      Boolean(l.recentShelved?.length) ||
+      Boolean(l.blockedReason),
+  );
+}
+
+function extractJudgeDeviceLabel(assignedDeviceLabel?: string): string | undefined {
+  if (!assignedDeviceLabel) return undefined;
+  const judgeMatch = /([a-z0-9_.:-]+)\s*\(\s*judge\s*\)/i.exec(assignedDeviceLabel);
+  return judgeMatch?.[1];
+}
+
+function shortMetricUnit(metricName?: string): string | undefined {
+  if (!metricName) return undefined;
+  if (metricName.endsWith("_ms") || metricName === "ms") return "ms";
+  if (metricName.endsWith("_us")) return "us";
+  if (metricName.endsWith("_s")) return "s";
+  return metricName;
+}
+
+function formatPreviewChecks(
+  preview: Api.LaneLastPreview,
+  activeGoalId: string | undefined,
+  mode: "goal" | "hill_climb",
+): {
+  buildOk: boolean;
+  checkOk: boolean;
+  targetGoalId?: string;
+  targetGoalOk: boolean;
+  passed: number;
+  total: number;
+} {
+  const buildOk = preview.buildPassed !== false;
+  const checkOk = preview.checkPassed !== false;
+  const targetGoalId =
+    mode === "goal"
+      ? (preview.targetGoalId ??
+        activeGoalId ??
+        preview.failedGoalIds?.[0] ??
+        preview.passedGoalIds?.[0])
+      : undefined;
+  const targetGoalOk = targetGoalId
+    ? preview.failedGoalIds?.includes(targetGoalId)
+      ? false
+      : preview.passedGoalIds?.includes(targetGoalId)
+        ? true
+        : preview.outcome === "ok"
+    : preview.outcome === "ok";
+  let passed = 0;
+  let total = 0;
+  if (preview.checksPassed !== undefined && preview.checksTotal !== undefined) {
+    passed = preview.checksPassed;
+    total = preview.checksTotal;
+  } else {
+    if (preview.buildPassed !== undefined) {
+      total += 1;
+      if (preview.buildPassed) passed += 1;
+    }
+    if (preview.checkPassed !== undefined) {
+      total += 1;
+      if (preview.checkPassed) passed += 1;
+    }
+    if (targetGoalId) {
+      total += 1;
+      if (targetGoalOk) passed += 1;
+    }
+  }
+  return { buildOk, checkOk, targetGoalId, targetGoalOk, passed, total };
+}
+
+function formatWorkerDelta(
+  relativeDeltaPct: number | undefined,
+  metricDirection: Api.MetricDirection | undefined,
+): { text: string; toneClass: string } | null {
+  if (relativeDeltaPct === undefined || !Number.isFinite(relativeDeltaPct)) return null;
+  const displayPct = metricDirection === "min" ? -relativeDeltaPct : relativeDeltaPct;
+  const text = `${displayPct > 0 ? "+" : ""}${displayPct.toFixed(1)}%`;
+  const toneClass =
+    relativeDeltaPct > 0 ? "text-good" : relativeDeltaPct === 0 ? "text-soft" : "text-wrong";
+  return { text, toneClass };
+}
+
+function describeLaneStage(
+  lane: Api.RunLaneDetail,
+  fallbackJudgeLabel?: string,
+): readonly [M.Tone, string, string] {
+  const workerDev = lane.workerDeviceLabel ?? lane.lastPreview?.deviceLabel;
+  const judgeDev = lane.judgeDeviceLabel ?? lane.lastPreview?.judgeLabel ?? fallbackJudgeLabel;
+  switch (lane.workingPhase) {
+    case "working":
+      return ["working", workerDev ? `Working on ${workerDev}` : "Working", "text-working"];
+    case "previewing":
+      return ["working", workerDev ? `Previewing on ${workerDev}` : "Previewing", "text-working"];
+    case "ready":
+      return ["good", judgeDev ? `Ready to submit → ${judgeDev}` : "Ready to submit", "text-good"];
+    case "awaiting_verdict":
+      return ["working", judgeDev ? `Judging on ${judgeDev}` : "Awaiting verdict", "text-working"];
+    case "blocked":
+      return ["needs", "Blocked", "text-needs"];
+    default:
+      return ["none", lane.status === "paused" ? "Paused" : "Idle", "text-quiet"];
+  }
+}
+
+function formatWipMeta(lane: Api.RunLaneDetail): string {
+  const parts: string[] = [];
+  if (lane.wipTurns !== undefined) {
+    parts.push(`${lane.wipTurns} WIP ${lane.wipTurns === 1 ? "checkpoint" : "checkpoints"}`);
+  }
+  if (lane.shelvedCount !== undefined) {
+    parts.push(`${lane.shelvedCount} shelved`);
+  }
+  return parts.join(" · ");
+}
+
+function WorkerPreviewSummaryLine({
+  lane,
+  preview,
+  mode,
+  metricName,
+  metricDirection,
+  judgeDeviceLabel,
+}: {
+  lane: Api.RunLaneDetail;
+  preview: Api.LaneLastPreview;
+  mode: "goal" | "hill_climb";
+  metricName?: string;
+  metricDirection?: Api.MetricDirection;
+  judgeDeviceLabel?: string;
+}) {
+  const checks = formatPreviewChecks(preview, lane.activeGoalId, mode);
+  const matchesWorktree =
+    preview.matchesWorktree ?? (!lane.wipTreeHash || lane.wipTreeHash === preview.treeHash);
+  const allChecksOk =
+    checks.buildOk &&
+    checks.checkOk &&
+    preview.guardsOk !== false &&
+    (mode !== "goal" || checks.targetGoalOk);
+  const treeShort = preview.treeHash.slice(0, 7);
+  const unit = preview.metricUnit ?? shortMetricUnit(metricName);
+  const effectiveDirection = preview.metricDirection ?? metricDirection;
+  const delta = formatWorkerDelta(preview.relativeDeltaPct, effectiveDirection);
+  const effectiveJudgeLabel = preview.judgeLabel ?? lane.judgeDeviceLabel ?? judgeDeviceLabel;
+  const judgeUntouched =
+    preview.judgeUntouched ??
+    !(
+      (lane.workingPhase === "ready" || lane.workingPhase === "awaiting_verdict") &&
+      matchesWorktree &&
+      allChecksOk
+    );
+  const submittingToJudge = !judgeUntouched && matchesWorktree && allChecksOk;
+
+  return (
+    <div
+      data-testid="lane-preview-gate-line"
+      className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3 font-mono text-[11.5px] leading-snug tabular-nums"
+    >
+      {mode === "hill_climb" &&
+        preview.baselinePrimary !== undefined &&
+        preview.primary !== undefined && (
+          <>
+            <span className="text-soft">{formatMetricValue(preview.baselinePrimary, unit)}</span>
+            <span aria-hidden="true" className="text-quiet">
+              →
+            </span>
+            <span className="font-semibold text-foreground">
+              {formatMetricValue(preview.primary, unit)}
+            </span>
+            {delta && <span className={`font-semibold ${delta.toneClass}`}>({delta.text})</span>}
+            <span aria-hidden="true" className="text-quiet">
+              ·
+            </span>
+          </>
+        )}
+      <span className={checks.buildOk ? "text-good" : "text-wrong"}>
+        build {checks.buildOk ? "✓" : "✗"}
+      </span>
+      <span aria-hidden="true" className="text-quiet">
+        ·
+      </span>
+      <span className={checks.checkOk ? "text-good" : "text-wrong"}>
+        check {checks.checkOk ? "✓" : "✗"}
+      </span>
+      {mode === "goal" && checks.targetGoalId && (
+        <>
+          <span aria-hidden="true" className="text-quiet">
+            ·
+          </span>
+          <span className={checks.targetGoalOk ? "text-good" : "text-wrong"}>
+            {checks.targetGoalId} {checks.targetGoalOk ? "✓" : "✗"}
+          </span>
+        </>
+      )}
+      {mode === "goal" && checks.total > 0 && (
+        <span className="text-quiet">
+          ({checks.passed}/{checks.total} checks)
+        </span>
+      )}
+      <span aria-hidden="true" className="text-quiet">
+        ·
+      </span>
+      <span className={matchesWorktree && allChecksOk ? "text-good" : "text-quiet"}>
+        tree {treeShort}
+        {matchesWorktree ? (allChecksOk ? " verified" : "") : " stale"}
+      </span>
+      {submittingToJudge ? (
+        <span className="font-medium text-foreground">
+          → submitting to Judge{effectiveJudgeLabel ? ` ${effectiveJudgeLabel}` : ""}
+        </span>
+      ) : (
+        <span className="text-quiet">— Judge untouched</span>
+      )}
+    </div>
+  );
+}
+
+function ActiveLanesLabStrip({ run, mode }: { run: Api.RunDetail; mode: "goal" | "hill_climb" }) {
+  const lanes = run.lanes;
+  if (!hasLaneLabBenchData(lanes)) return null;
+  const activeLanes = (lanes ?? []).filter(
+    (l) =>
+      Boolean(l.workingPhase) ||
+      Boolean(l.activeGoalId) ||
+      Boolean(l.activeIdeaId) ||
+      Boolean(l.lastPreview) ||
+      l.wipTurns !== undefined ||
+      l.shelvedCount !== undefined ||
+      Boolean(l.recentShelved?.length) ||
+      Boolean(l.blockedReason),
+  );
+  if (activeLanes.length === 0) return null;
+
+  const judgeDeviceLabel = extractJudgeDeviceLabel(run.assignedDeviceLabel);
+  const unit = shortMetricUnit(run.metricName);
+  const shelvedEntries = activeLanes.flatMap((l) =>
+    (l.recentShelved ?? []).map((item) => ({ laneId: l.laneId, item })),
+  );
+
+  return (
+    <div
+      data-testid={mode === "goal" ? "goal-lanes-lab-strip" : "hill-lab-bench-strip"}
+      className={
+        mode === "goal"
+          ? "divide-y border-b bg-sidebar/40 text-xs"
+          : "divide-y border-t bg-surface-header/50 text-xs"
+      }
+    >
+      {activeLanes.map((lane) => {
+        const [tone, stageLabel, stageInk] = describeLaneStage(lane, judgeDeviceLabel);
+        const wipMeta = formatWipMeta(lane);
+        return (
+          <div
+            key={lane.laneId}
+            data-testid={`lane-lab-row-${lane.laneId}`}
+            className="px-4 py-2.5"
+          >
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                <M.Dot tone={tone} className="size-1.5 shrink-0" />
+                {mode === "hill_climb" && (
+                  <span className="font-semibold text-foreground">Lab bench</span>
+                )}
+                <strong className="font-mono text-xs font-semibold text-foreground">
+                  {lane.laneId}
+                </strong>
+                <span className={`font-medium ${stageInk}`}>{stageLabel}</span>
+                {mode === "goal" && lane.activeGoalId && (
+                  <>
+                    <span aria-hidden="true" className="text-quiet">
+                      ·
+                    </span>
+                    <span className="font-mono text-[11.5px] text-soft">
+                      focus:{" "}
+                      <strong className="font-semibold text-foreground">{lane.activeGoalId}</strong>
+                    </span>
+                  </>
+                )}
+              </div>
+              {wipMeta && (
+                <span
+                  data-testid={`lane-wip-meta-${lane.laneId}`}
+                  className="font-mono text-[11px] text-quiet tabular-nums"
+                >
+                  {wipMeta}
+                </span>
+              )}
+            </div>
+            {lane.workingPhase === "blocked" ? (
+              <div className="mt-1 break-words pl-3 font-mono text-[11.5px] text-needs">
+                {lane.blockedReason ??
+                  `Blocked${lane.activeGoalId ? ` on ${lane.activeGoalId}` : ""} · 0 Judge jobs wasted — awaiting operator decision above`}
+              </div>
+            ) : lane.lastPreview ? (
+              <WorkerPreviewSummaryLine
+                lane={lane}
+                preview={lane.lastPreview}
+                mode={mode}
+                metricName={run.metricName}
+                metricDirection={run.metricDirection}
+                judgeDeviceLabel={judgeDeviceLabel}
+              />
+            ) : null}
+          </div>
+        );
+      })}
+      {mode === "hill_climb" &&
+        shelvedEntries.map(({ laneId, item }) => {
+          const shelvedDelta = formatWorkerDelta(item.relativeDeltaPct, run.metricDirection);
+          const metricLabel =
+            item.metricSummary ??
+            (item.primary !== undefined
+              ? `${formatMetricValue(item.primary, unit)}${shelvedDelta ? ` (${shelvedDelta.text})` : ""}`
+              : null);
+          return (
+            <div
+              key={`${laneId}:${item.seq}:${item.ref}`}
+              data-testid="hill-shelved-wip-row"
+              className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 bg-sidebar px-4 py-2 text-xs"
+            >
+              <M.Dot tone="none" className="size-1.5 shrink-0 self-center" />
+              <span className="font-mono text-[11px] font-semibold text-quiet">discard_wip</span>
+              {metricLabel && (
+                <span
+                  className={`font-mono text-[11.5px] font-medium tabular-nums ${
+                    shelvedDelta?.toneClass ?? "text-soft"
+                  }`}
+                >
+                  {metricLabel}
+                </span>
+              )}
+              <span className="min-w-0 break-words text-[11.5px] text-soft">{item.reason}</span>
+              <span className="ml-auto font-mono text-[11px] text-quiet tabular-nums">
+                {item.ref} · 0 Judge trials burned
+              </span>
+            </div>
+          );
+        })}
+    </div>
+  );
+}
+
 export function HillClimbSummaryMain({
   ctx,
   height = 180,
@@ -364,6 +714,7 @@ export function HillClimbSummaryMain({
             )}
           </div>
         )}
+        <ActiveLanesLabStrip run={run} mode="hill_climb" />
       </div>
     </div>
   );
@@ -614,8 +965,50 @@ export function GoalSummaryMain({
     }
   }
 
+  const lanes = run.lanes ?? [];
+  const labBenchActive = hasLaneLabBenchData(lanes);
+  const metGoalIds = useMemo(
+    () => new Set(goals.filter((g) => isGoalMetStatus(g.status)).map((g) => g.id)),
+    [goals],
+  );
+  const laneByGoalId = useMemo(() => {
+    const map = new Map<string, Api.RunLaneDetail>();
+    for (const lane of lanes) {
+      if (lane.activeGoalId) map.set(lane.activeGoalId, lane);
+    }
+    return map;
+  }, [lanes]);
+
   const rows: LRow[] = shown.map((g) => {
-    const [tone, label, fbActual, shortState, ink] = GOAL_ST[g.status];
+    const deps = g.dependsOn ?? [];
+    const unmetDeps = g.waitingOnGoalIds ?? deps.filter((d) => !metGoalIds.has(d));
+    const focusedLane =
+      (g.activeLaneId ? lanes.find((l) => l.laneId === g.activeLaneId) : undefined) ??
+      laneByGoalId.get(g.id);
+    const isBlockedGoal = Boolean(g.blockedByNeedId || focusedLane?.workingPhase === "blocked");
+    const isFocusedActive = Boolean(focusedLane && !isGoalMetStatus(g.status));
+    const isWaitingDeps =
+      !isGoalMetStatus(g.status) &&
+      !isFocusedActive &&
+      unmetDeps.length > 0 &&
+      (g.status === "unmeasured" || g.status === "skipped");
+
+    const baseStatus = GOAL_ST[g.status];
+    const [tone, label, fbActual, shortState, ink]: readonly [
+      M.Tone,
+      string,
+      string,
+      string,
+      string,
+    ] = isBlockedGoal
+      ? ["needs", "Blocked", "—", "Blocked", "text-needs"]
+      : isFocusedActive && focusedLane?.workingPhase === "ready"
+        ? ["good", "Ready", "Preview ✓", "Ready", "text-good"]
+        : isFocusedActive && focusedLane
+          ? ["working", `Active · ${focusedLane.laneId}`, "In progress", "Active", "text-working"]
+          : isWaitingDeps
+            ? ["none", "Waiting", "Not run", "Waiting", "text-quiet"]
+            : baseStatus;
     const [dist, seq] = [goalDist(g), g.lastAttemptId ? seqById.get(g.lastAttemptId) : undefined];
     const cleanDetail = g.detail?.trim() || undefined;
     const isErrDetail = g.status === "failing" || g.status === "blocked_by_build";
@@ -701,10 +1094,20 @@ export function GoalSummaryMain({
                 </P.Badge>
               )}
             </span>
+            {deps.length > 0 && (
+              <span
+                data-testid={`goal-deps-${g.id}`}
+                className="break-words font-mono text-[11px] text-quiet"
+              >
+                {unmetDeps.length > 0
+                  ? `waiting on: ${unmetDeps.join(", ")}`
+                  : `after: ${deps.map((d) => `${d} ✓`).join(", ")}`}
+              </span>
+            )}
             {cleanDetail && (
               <span
                 className={`whitespace-pre-wrap break-words font-mono text-[11px] leading-snug ${
-                  isErrDetail ? "text-wrong" : "text-soft"
+                  isErrDetail ? "text-wrong" : isBlockedGoal ? "text-needs" : "text-soft"
                 }`}
               >
                 {cleanDetail}
@@ -744,13 +1147,32 @@ export function GoalSummaryMain({
           aria-label={`${met} of ${total} goals met`}
           className="flex items-center gap-1"
         >
-          {goals.map((g) => (
-            <span
-              key={g.id}
-              title={`${g.id}: ${GOAL_ST[g.status][1]}`}
-              className={`h-[7px] w-5 rounded-[2px] ${M.toneBar[GOAL_ST[g.status][0]]}`}
-            />
-          ))}
+          {goals.map((g) => {
+            const fl =
+              (g.activeLaneId ? lanes.find((l) => l.laneId === g.activeLaneId) : undefined) ??
+              laneByGoalId.get(g.id);
+            const segTone: M.Tone =
+              g.blockedByNeedId || fl?.workingPhase === "blocked"
+                ? "needs"
+                : fl && !isGoalMetStatus(g.status)
+                  ? fl.workingPhase === "ready"
+                    ? "good"
+                    : "working"
+                  : GOAL_ST[g.status][0];
+            const segLabel =
+              g.blockedByNeedId || fl?.workingPhase === "blocked"
+                ? "Blocked"
+                : fl && !isGoalMetStatus(g.status)
+                  ? `Active (${fl.laneId})`
+                  : GOAL_ST[g.status][1];
+            return (
+              <span
+                key={g.id}
+                title={`${g.id}: ${segLabel}`}
+                className={`h-[7px] w-5 rounded-[2px] ${M.toneBar[segTone]}`}
+              />
+            );
+          })}
         </div>
       ) : (
         <div data-testid="goal-util-bar">
@@ -768,25 +1190,94 @@ export function GoalSummaryMain({
     ["remaining", `Remaining (${total - met})`],
     ["met", `Met (${met})`],
   ] as const;
-  const pipelineSteps = useMemo(
-    () =>
-      deriveGoalPipelineSteps({
-        runStatus: run.status,
-        attemptsCount: attempts.length,
-        met,
-        total,
-        blockedCount,
-        buildingCount,
-        checkingCount,
-        measuringCount,
-        hasRev,
-        revPass,
-        revFail,
-        hasFrontier: Boolean(frontierAttemptId),
-      }),
-    [
-      run.status,
-      attempts.length,
+  const pipelineSteps = useMemo(() => {
+    if (labBenchActive) {
+      const primaryLane =
+        lanes.find((l) => l.workingPhase && l.workingPhase !== "idle") ?? lanes[0];
+      const prev = primaryLane?.lastPreview;
+      const isBlockedLane = primaryLane?.workingPhase === "blocked";
+      const isReadyLane = primaryLane?.workingPhase === "ready";
+      const isJudgingLane = primaryLane?.workingPhase === "awaiting_verdict";
+      const wipCount = primaryLane?.wipTurns ?? 0;
+      const judgeLabel =
+        primaryLane?.judgeDeviceLabel ??
+        prev?.judgeLabel ??
+        extractJudgeDeviceLabel(run.assignedDeviceLabel);
+      const prevChecks = prev ? formatPreviewChecks(prev, primaryLane?.activeGoalId, "goal") : null;
+      const labStep: GoalPipelineStep = isBlockedLane
+        ? {
+            id: "patch",
+            label: "Lab Bench",
+            tone: "needs",
+            detail: `Blocked on ${primaryLane?.activeGoalId ?? "goal"}`,
+          }
+        : {
+            id: "patch",
+            label: "Lab Bench",
+            tone: primaryLane?.activeGoalId ? "working" : "good",
+            detail: primaryLane?.activeGoalId
+              ? `${primaryLane.activeGoalId} (${wipCount} WIP)`
+              : `${wipCount} WIP checkpoints`,
+          };
+      const previewStep: GoalPipelineStep = isBlockedLane
+        ? { id: "building", label: "Worker Preview", tone: "needs", detail: "Halted (0 Judge)" }
+        : prev && prevChecks
+          ? prevChecks.buildOk && prevChecks.checkOk && prevChecks.targetGoalOk
+            ? {
+                id: "building",
+                label: "Worker Preview",
+                tone: "good",
+                detail: `${prevChecks.passed}/${prevChecks.total} checks ✓`,
+              }
+            : {
+                id: "building",
+                label: "Worker Preview",
+                tone: "working",
+                detail: `${prevChecks.passed}/${prevChecks.total} checks on ${prev.deviceLabel ?? primaryLane?.workerDeviceLabel ?? "worker"}`,
+              }
+          : { id: "building", label: "Worker Preview", tone: "none", detail: "Pending" };
+      const gateStep: GoalPipelineStep = isBlockedLane
+        ? { id: "verifying", label: "Tree-Hash Gate", tone: "none", detail: "Judge untouched" }
+        : isReadyLane || isJudgingLane
+          ? {
+              id: "verifying",
+              label: "Tree-Hash Gate",
+              tone: "good",
+              detail: prev ? `tree ${prev.treeHash.slice(0, 7)} matched` : "Verified",
+            }
+          : {
+              id: "verifying",
+              label: "Tree-Hash Gate",
+              tone: "needs",
+              detail: "NOT_READY · Judge idle",
+            };
+      const judgeStep: GoalPipelineStep = isJudgingLane
+        ? {
+            id: "judging",
+            label: "Judge",
+            tone: "working",
+            detail: judgeLabel ? `Confirming on ${judgeLabel}` : "Confirming on Judge",
+          }
+        : isReadyLane
+          ? {
+              id: "judging",
+              label: "Judge",
+              tone: "good",
+              detail: judgeLabel ? `Queued on ${judgeLabel}` : "Queued for Judge",
+            }
+          : frontierAttemptId
+            ? {
+                id: "judging",
+                label: "Judge",
+                tone: "good",
+                detail: `Frontier ${met}/${total} met`,
+              }
+            : { id: "judging", label: "Judge", tone: "none", detail: "Untouched" };
+      return [labStep, previewStep, gateStep, judgeStep];
+    }
+    return deriveGoalPipelineSteps({
+      runStatus: run.status,
+      attemptsCount: attempts.length,
       met,
       total,
       blockedCount,
@@ -796,9 +1287,25 @@ export function GoalSummaryMain({
       hasRev,
       revPass,
       revFail,
-      frontierAttemptId,
-    ],
-  );
+      hasFrontier: Boolean(frontierAttemptId),
+    });
+  }, [
+    labBenchActive,
+    lanes,
+    run.assignedDeviceLabel,
+    run.status,
+    attempts.length,
+    met,
+    total,
+    blockedCount,
+    buildingCount,
+    checkingCount,
+    measuringCount,
+    hasRev,
+    revPass,
+    revFail,
+    frontierAttemptId,
+  ]);
   const activePipelineStep =
     pipelineSteps.find((s) => s.tone === "wrong") ??
     pipelineSteps.find((s) => s.tone === "working") ??
@@ -902,6 +1409,7 @@ export function GoalSummaryMain({
           <M.Wrong said={frontierErr} />
         </div>
       )}
+      <ActiveLanesLabStrip run={run} mode="goal" />
       <details data-testid="goal-pipeline-fold" className="group border-b bg-sidebar/30">
         <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-soft outline-none select-none hover:bg-muted/40 focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
           <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -911,7 +1419,9 @@ export function GoalSummaryMain({
             />
             <span className="font-semibold text-foreground">Pipeline</span>
             <span className="truncate font-mono text-[11px] text-quiet">
-              Patch → Building → Verifying → Judging
+              {labBenchActive
+                ? "Lab Bench (WIP) → Worker Preview → Tree-Hash Gate → Judge"
+                : "Patch → Building → Verifying → Judging"}
             </span>
           </span>
           {activePipelineStep && (

@@ -137,7 +137,7 @@ export type Route =
   | { kind: "campaigns"; isNew?: boolean }
   | { kind: "explorer"; runId?: string; query: ExplorerRouteQuery }
   | { kind: "setup"; section?: string }
-  | { kind: "run"; runId: string; configSection?: string; attemptId?: string }
+  | { kind: "run"; runId: string; configSection?: string; attemptId?: string; tab?: string }
   | { kind: "plugin"; pluginId: string; query?: string };
 
 const EXPLORER_QUERY_KEYS = [
@@ -208,11 +208,13 @@ export function parseHash(raw: string): Route {
     const sp = new URLSearchParams(query);
     const configSection = sp.get("config")?.trim() || undefined;
     const attemptId = sp.get("attempt")?.trim() || undefined;
+    const tab = sp.get("tab")?.trim() || undefined;
     return {
       kind: "run",
       runId: safeDecode(path.slice(5)),
       ...(configSection ? { configSection } : {}),
       ...(attemptId ? { attemptId } : {}),
+      ...(tab ? { tab } : {}),
     };
   }
   if (path.startsWith("plugins/") && path.length > 8) {
@@ -911,6 +913,7 @@ export function App() {
           grant={authMe?.grant ?? null}
           initialConfigSection={route.configSection}
           initialAttemptId={route.attemptId}
+          initialTab={route.tab}
           onNavigate={navigate}
           onRunsChanged={syncSidebar}
         />
