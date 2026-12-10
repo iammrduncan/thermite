@@ -621,6 +621,52 @@ export function isGoalZeroFunctionalPassing(run: M.RunState, target?: M.AttemptS
   return true;
 }
 
+/**
+ * Returns `true` for Goal runs whenever ANY deterministic public goal remains unmet.
+ * Used to suppress exploratory `novel: true` Teacher distractions until all deterministic
+ * public goals pass (expanding `isGoalZeroFunctionalPassing`, REQ-114).
+ */
+export function hasUnmetDeterministicPublicGoals(
+  run: M.RunState,
+  target?: M.AttemptState,
+): boolean {
+  if (run.mode !== "goal") return false;
+  const stage = run.frontierStage ?? run.epochBaseline?.stage;
+  if (stage === "pass" || stage === "all_det_pass") return false;
+  const metSet = new Set<string>(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
+  for (const lane of Object.values(run.lanes)) {
+    for (const gid of lane.frontierMetMask ?? []) metSet.add(gid);
+  }
+  if (run.campaignYaml) {
+    const parsed = parseCampaignYaml(run.campaignYaml);
+    const allGoals = parsed.manifest?.goals ?? [];
+    if (allGoals.length > 0) {
+      const detPublicGoals = allGoals.filter((g) => g.hidden !== true && g.review !== true);
+      if (detPublicGoals.length === 0) return false;
+      return detPublicGoals.some((g) => !metSet.has(g.id));
+    }
+  }
+  const rawDetails = isObj(target?.verdict?.details) ? target.verdict.details : undefined;
+  const rawChecks = Array.isArray(rawDetails?.goalChecks) ? rawDetails.goalChecks : [];
+  const reviewIds = Array.isArray(rawDetails?.reviewGoalIds)
+    ? new Set(rawDetails.reviewGoalIds.filter((x): x is string => typeof x === "string"))
+    : null;
+  const detChecks = rawChecks.filter(
+    (c): c is Obj =>
+      isObj(c) &&
+      c.hidden !== true &&
+      c.review !== true &&
+      !(reviewIds && typeof c.goalId === "string" && reviewIds.has(c.goalId)),
+  );
+  if (detChecks.length > 0) {
+    return detChecks.some((c) => {
+      const gid = typeof c.goalId === "string" ? c.goalId : "";
+      return c.passed !== true && (!gid || !metSet.has(gid));
+    });
+  }
+  return true;
+}
+
 function buildAdvisorSubmitTool(
   role: M.AdvisorRole,
   mode: M.RunMode,
@@ -878,6 +924,73 @@ function buildRunSummaryContext(
     }
   }
   const activeDirs = M.selectActiveDirectives(run, undefined, nowMs);
+  const laneFocusLines: string[] = [];
+  for (const lane of Object.values(run.lanes)) {
+    const parts: string[] = [];
+    if (lane.workingPhase) parts.push(`phase=${lane.workingPhase}`);
+    if (lane.activeGoalId) {
+      parts.push(
+        `activeGoalId=${lane.activeGoalId}${lane.activeGoalCompeting ? " (competing)" : ""}`,
+      );
+    }
+    if (lane.activeIdeaId) parts.push(`activeIdeaId=${lane.activeIdeaId}`);
+    if (lane.wipCommitRef) parts.push(`wip=${lane.wipCommitRef.slice(0, 12)}`);
+    if (lane.wipTurns) parts.push(`wipTurns=${lane.wipTurns}`);
+    if (lane.noSubmitTurns) parts.push(`noSubmitTurns=${lane.noSubmitTurns}`);
+    if (lane.identicalPreviewErrorStreak) {
+      parts.push(`identicalPreviewErrorStreak=${lane.identicalPreviewErrorStreak}`);
+    }
+    if (lane.lastPreview) {
+      const lp = lane.lastPreview;
+      parts.push(`lastPreview=${lp.outcome}(tree=${lp.treeHash.slice(0, 7)})`);
+    }
+    if (parts.length > 0) {
+      laneFocusLines.push(`- ${lane.laneId} (${lane.status}): ${parts.join(", ")}`);
+    }
+  }
+  if (laneFocusLines.length > 0) {
+    lines.push("", "Lane Lab Bench status:", ...laneFocusLines);
+  }
+  if (run.mode === "goal" && run.campaignYaml) {
+    const parsed = parseCampaignYaml(run.campaignYaml);
+    const metSet = new Set<string>(run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? []);
+    for (const lane of Object.values(run.lanes)) {
+      for (const gid of lane.frontierMetMask ?? []) metSet.add(gid);
+    }
+    const depLines = (parsed.manifest?.goals ?? [])
+      .filter((g) => g.hidden !== true && !metSet.has(g.id) && (g.dependsOn?.length ?? 0) > 0)
+      .map((g) => {
+        const unmetDeps = (g.dependsOn ?? []).filter((d) => !metSet.has(d));
+        const depNote =
+          unmetDeps.length > 0
+            ? `waiting on [${unmetDeps.join(", ")}]`
+            : `deps met [${(g.dependsOn ?? []).join(", ")}]`;
+        return `- ${g.id}: ${depNote}`;
+      });
+    if (depLines.length > 0) {
+      lines.push("", "Unmet public goal dependencies:", ...depLines);
+    }
+  }
+  if (run.blockedGoalIds?.length) {
+    lines.push(
+      "",
+      `Blocked goals (awaiting operator/prerequisite resolution): [${run.blockedGoalIds.join(", ")}]`,
+    );
+  }
+  const openWorkerBlockers = Object.values(state.needs).filter(
+    (n) => n.runId === run.runId && n.status === "open" && n.kind === "worker_blocked",
+  );
+  if (openWorkerBlockers.length > 0) {
+    lines.push("", "Open worker_blocked Needs:");
+    for (const n of openWorkerBlockers.slice(0, 10)) {
+      const lid = n.scope.laneId ?? n.blocker?.laneId ?? "?";
+      const gid = n.scope.goalId ?? n.blocker?.goalId;
+      const cat = n.blocker?.category ?? "other";
+      lines.push(
+        `- [${n.needId}] lane=${lid}${gid ? ` goal=${gid}` : ""} (${cat}): ${n.summary.slice(0, 200)}`,
+      );
+    }
+  }
   if (activeDirs.length) {
     lines.push("", "Active directives:");
     for (const d of activeDirs) {
@@ -891,7 +1004,7 @@ function buildRunSummaryContext(
 function roleInstructions(
   role: EngineKbRole,
   mode?: M.RunMode,
-  opts?: R<{ goalZeroFunctionalPassing?: boolean }>,
+  opts?: R<{ goalZeroFunctionalPassing?: boolean; goalHasUnmetDeterministic?: boolean }>,
 ): string {
   if (role === "auditor") {
     return [
@@ -924,17 +1037,19 @@ function roleInstructions(
   }
   const step3 =
     mode === "goal" && opts?.goalZeroFunctionalPassing
-      ? "3. Bring-up mode (0 functional goals passing after build): do NOT split work into disconnected novel: true micro-tasks or pin ideas to an older frontier with baseAttemptId. Drive cumulative end-to-end integration on the active WIP chain toward the first real execution error (wiring missing interfaces, build targets, and runtime paths end-to-end so the first functional goal executes and surfaces concrete errors). Omit baseAttemptId on propose_idea so workers continue the active WIP repair head; only pass baseAttemptId with forceBase: true when intentionally abandoning a broken WIP chain."
-      : mode === "goal"
-        ? "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet. Omit baseAttemptId unless deliberately branching from a specific attempt, and pass forceBase: true only when intentionally abandoning an active WIP chain."
-        : "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet.";
+      ? "3. Bring-up mode (0 functional goals passing after build): do NOT split work into disconnected novel: true micro-tasks or propose unexplored angles, and do NOT pin ideas to an older frontier with baseAttemptId. Drive cumulative end-to-end integration on the active WIP chain toward the first real execution error (wiring missing interfaces, build targets, and runtime paths end-to-end so the first functional goal executes and surfaces concrete errors). Focus on stalled activeGoalIds and prerequisite blockers, emit single-goal targetGoalIds (<= 1 primary goal per idea), and cite full attemptIds (never ambiguous short numbers). Omit baseAttemptId on propose_idea so workers continue the active WIP repair head; only pass baseAttemptId with forceBase: true when intentionally abandoning a broken WIP chain."
+      : mode === "goal" && opts?.goalHasUnmetDeterministic
+        ? "3. Unmet deterministic public goals remain: focus strictly on stalled activeGoalIds and prerequisite blockers — do NOT enqueue exploratory novel: true ideas or propose unrelated unexplored angles while deterministic goals remain unmet. Emit single-goal targetGoalIds (<= 1 primary goal per idea) and cite full attemptIds (never ambiguous short numbers). Omit baseAttemptId unless deliberately branching from a specific attempt, and pass forceBase: true only when intentionally abandoning an active WIP chain."
+        : mode === "goal"
+          ? "3. All deterministic public goals are met: you may enqueue targeted follow-up or novel: true ideas for remaining review/quality criteria, emitting single-goal targetGoalIds (<= 1 primary goal per idea) and citing full attemptIds (never ambiguous short numbers). Omit baseAttemptId unless deliberately branching from a specific attempt, and pass forceBase: true only when intentionally abandoning an active WIP chain."
+          : "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet. Always cite full attemptIds (never ambiguous short numbers).";
   return [
     "You are a Thermite Teacher.",
     "Review run progress, frontier, active WIP head, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
     step3,
-    "4. Watch for refusal stubs or missing-interface stalls (workers exiting because a CLI flag, telemetry endpoint, or runtime hook is absent): remind workers they own editable_paths and enqueue concrete implementation ideas targeting the underlying runtime/source files rather than warning them away from implementing missing hooks.",
+    "4. Watch for refusal stubs or missing-interface stalls (workers exiting because a CLI flag, telemetry endpoint, or runtime hook is absent): remind workers they own editable_paths and enqueue concrete implementation ideas targeting the underlying runtime/source files rather than warning them away from implementing missing hooks. For genuine external blockers outside editable_paths (missing external assets, broken container environment, impossible spec, or external dependencies), NEVER instruct workers to spam propose_idea — workers now have the escalate_blocker tool to pause their lane and open an operator worker_blocked Need at 0 Judge cost.",
     "5. Emit a concise, self-contained set of current scoped directives (avoid, focus, constraint) via submit_advisor_output. Your new directives supersede prior teacher directives while owner/operator directives stay sticky.",
   ].join(" ");
 }
@@ -973,6 +1088,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     deadlineAt?: number;
     signal?: AbortSignal;
     goalZeroFunctionalPassing?: boolean;
+    goalHasUnmetDeterministic?: boolean;
   }) {
     const {
       run,
@@ -985,6 +1101,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       deadlineAt,
       signal,
       goalZeroFunctionalPassing,
+      goalHasUnmetDeterministic,
     } = params;
     const sigs: AbortSignal[] = [];
     if (deps.runSignal) sigs.push(deps.runSignal);
@@ -1047,6 +1164,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     });
     const baseInstr = roleInstructions(kbRole, run.mode, {
       ...(goalZeroFunctionalPassing !== undefined ? { goalZeroFunctionalPassing } : {}),
+      ...(goalHasUnmetDeterministic !== undefined ? { goalHasUnmetDeterministic } : {}),
     });
     const instrWithKb = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
     const instructions = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
@@ -1387,6 +1505,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const teacherSpecs = M.resolveTeacherModelSpecs(run.config);
     const ctxExtras = await resolveContextExtras(ef, run, state);
     const goalZeroFunctionalPassing = isGoalZeroFunctionalPassing(run, ctxExtras.target);
+    const goalHasUnmetDeterministic = hasUnmetDeterministicPublicGoals(run, ctxExtras.target);
     const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
     const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
     const wsHandle = deps.buildWorkspaceTools
@@ -1414,8 +1533,10 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             captured = out;
           });
           const prompt = goalZeroFunctionalPassing
-            ? `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Zero functional goals are passing after build: drive cumulative end-to-end integration on the active WIP chain toward the first real execution error rather than splitting work into disconnected novel micro-tasks or pinning baseAttemptId to an old frontier. Curate the Priority Idea Queue (dismiss stale/disconnected ideas), update KB lessons/plans if warranted, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`
-            : `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, enqueue at least 1 novel idea via propose_idea, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`;
+            ? `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Zero functional goals are passing after build: drive cumulative end-to-end integration on the active WIP chain toward the first real execution error rather than splitting work into disconnected novel micro-tasks or pinning baseAttemptId to an old frontier. Focus on stalled activeGoalIds and prerequisite blockers, emit single-goal targetGoalIds (<= 1 primary goal per idea), cite full attemptIds, and remember workers have escalate_blocker for external missing-asset/env blockers (never spam propose_idea for them). Curate the Priority Idea Queue (dismiss stale/disconnected ideas), update KB lessons/plans if warranted, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`
+            : goalHasUnmetDeterministic
+              ? `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Deterministic public goals remain unmet: focus on stalled activeGoalIds and prerequisite blockers rather than proposing exploratory novel angles. Curate the Priority Idea Queue (emit single-goal targetGoalIds with <= 1 primary goal per idea, cite full attemptIds, dismiss stale/redundant ideas), update KB lessons/plans if warranted, remember workers have escalate_blocker for external missing-asset/env blockers (never spam propose_idea for them), and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`
+              : `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, enqueue at least 1 novel idea via propose_idea, cite full attemptIds, and emit a concise current directive set (which supersedes prior teacher directives while keeping owner directives sticky).`;
           const turn = await execAdvisorSession({
             run,
             kbRole: "teacher",
@@ -1427,6 +1548,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             deadlineAt: ef.deadlineAt,
             signal,
             goalZeroFunctionalPassing,
+            goalHasUnmetDeterministic,
           });
           let directives: M.ScopedDirective[] = [];
           let summary: string | undefined;

@@ -330,7 +330,7 @@ describe("Scheduler transient error recovery", () => {
     for (const err of [
       new Error("Model turn failed: boom"),
       new ThermiteError("INTERNAL", "Model turn failed: boom"),
-      new Error("No changes to commit"),
+      new Error("Unexpected harness failure"),
       new Error("HostStreamFailed: ERR_INVALID_URL: Invalid URL"),
     ]) {
       assert.deepEqual(classifyTrialError(err), { kind: "other", reason: "unknown" });
@@ -462,11 +462,14 @@ describe("Scheduler transient error recovery", () => {
     const noFb = baseRunConfig({ default: { providerId: "prov-a", modelId: "primary-1" } });
     assert.equal(mixTracker.onError({ err: hsf, config: noFb }).action, "backoff");
     assert.equal(
-      mixTracker.onError({ err: new Error("No changes to commit"), config: noFb }).action,
+      mixTracker.onError({ err: new Error("Unexpected harness failure"), config: noFb }).action,
       "retry_now",
     );
     assert.equal(mixTracker.onError({ err: hsf, config: noFb }).action, "backoff");
-    const tripped = mixTracker.onError({ err: new Error("No changes to commit"), config: noFb });
+    const tripped = mixTracker.onError({
+      err: new Error("Unexpected harness failure"),
+      config: noFb,
+    });
     assert.equal(tripped.action, "pause");
   });
 

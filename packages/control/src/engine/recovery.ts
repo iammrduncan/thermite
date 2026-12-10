@@ -11,6 +11,7 @@ export type ModelTurnErrorMatch = Readonly<{
 export type TrialErrorClassification =
   | Readonly<{ kind: "hard"; reason: ModelBlockReason; tag: "provider_auth" | "model" }>
   | Readonly<{ kind: "transient"; reason: "transient_stream" }>
+  | Readonly<{ kind: "wip_noop"; reason: "no_changes" | "wip_incomplete" }>
   | Readonly<{ kind: "other"; reason: "unknown" }>;
 
 export type TransientRetryConfig = Readonly<{
@@ -109,6 +110,10 @@ const TRANSIENT_ERR_CODES = new Set([
 
 const NON_TRANSIENT_ERR_RE = /\b(?:ERR_INVALID_URL|invalid\s+url|failed\s+to\s+parse\s+url)\b/i;
 
+const NO_CHANGES_ERR_RE = /\bno\s+changes\s+to\s+commit\b/i;
+const WIP_NO_SUBMIT_ERR_RE =
+  /\b(?:wip_no_submit|wip_checkpoint_only|non[-_\s]submitting\s+wip|wip_incomplete)\b/i;
+
 const TRANSIENT_ERR_RE =
   /\b(?:HostStreamFailed|Stream\s+stalled|TimeoutError|Transport\s+error\s+after\s+\d+\s+attempts|aborted\s+due\s+to\s+timeout|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNABORTED|ESOCKETTIMEDOUT|EPROTO|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_ABORTED|UND_ERR_CLOSED|UND_ERR_DESTROYED|ERR_STREAM_PREMATURE_CLOSE|ERR_HTTP2_STREAM_CANCEL|ERR_HTTP2_STREAM_ERROR|ERR_HTTP2_GOAWAY_SESSION|ERR_HTTP2_SESSION_ERROR|ERR_SOCKET_CLOSED|HPE_EOF_ERROR|fetch\s+failed|socket\s+hang\s+up|premature\s+close|other\s+side\s+closed|closed\s+network\s+connection|connection\s+(?:reset|refused|closed|terminated|dropped|timed\s*out)|broken\s+pipe|network\s+error|tls\s+handshake|unexpected\s+eof|headers\s+timeout|body\s+timeout|stream\s+(?:closed|reset|error|aborted|terminated|dropped)|bad\s+gateway|service\s+unavailable|gateway\s+timeout|rate[_ ]limit(?:ed)?|too\s+many\s+requests|overloaded_error|server_error)\b|\b(?:HTTP|status)\s*[:=]?\s*(?:408|429|500|502|503|504|520|522|524)\b|(?:^|:\s*)terminated\s*$/i;
 
@@ -125,6 +130,7 @@ function collectErrorSignals(err: unknown) {
   const codes = new Set<string>();
   const statuses = new Set<number>();
   let isUnauthorized = false;
+  let wipNoopReason: "no_changes" | "wip_incomplete" | undefined;
   const seen = new Set<unknown>();
   const pushText = (raw: string) => {
     texts.push(raw);
@@ -140,6 +146,19 @@ function collectErrorSignals(err: unknown) {
     const isThermite = isThermiteError(cur);
     if (isThermite && cur.code === "UNAUTHORIZED") isUnauthorized = true;
     if (isThermite && cur.code === "RATE_LIMITED") statuses.add(429);
+    if (isThermite && cur.details && typeof cur.details === "object") {
+      const det = cur.details as Record<string, unknown>;
+      if (det.reasonCode === "NO_CHANGES") {
+        wipNoopReason ??= "no_changes";
+      } else if (
+        det.nonSubmittingWip === true ||
+        det.wipCheckpointed === true ||
+        det.reasonCode === "WIP_NO_SUBMIT" ||
+        det.reasonCode === "WIP_CHECKPOINT_ONLY"
+      ) {
+        wipNoopReason ??= "wip_incomplete";
+      }
+    }
     if (cur instanceof Error) {
       if (cur.message) pushText(cur.message);
       if (cur.name && cur.name !== "Error" && !isThermite) pushText(cur.name);
@@ -150,6 +169,12 @@ function collectErrorSignals(err: unknown) {
     }
     if (typeof cur === "object") {
       const rec = cur as Record<string, unknown>;
+      if (rec.nonSubmittingWip === true || rec.wipCheckpointed === true) {
+        wipNoopReason ??= "wip_incomplete";
+      }
+      if (rec.reasonCode === "NO_CHANGES") {
+        wipNoopReason ??= "no_changes";
+      }
       if (!isThermite) {
         if (typeof rec.code === "string" && rec.code.trim()) {
           const up = rec.code.trim().toUpperCase();
@@ -174,11 +199,22 @@ function collectErrorSignals(err: unknown) {
     codes,
     statuses,
     isUnauthorized,
+    wipNoopReason,
   };
 }
 
+export function isNonSubmittingWipError(err: unknown): boolean {
+  const { text, codes, wipNoopReason } = collectErrorSignals(err);
+  if (wipNoopReason !== undefined) return true;
+  if (codes.has("NO_CHANGES") || codes.has("WIP_NO_SUBMIT") || codes.has("WIP_CHECKPOINT_ONLY")) {
+    return true;
+  }
+  return NO_CHANGES_ERR_RE.test(text) || WIP_NO_SUBMIT_ERR_RE.test(text);
+}
+
 export function classifyTrialError(err: unknown): TrialErrorClassification {
-  const { text, bodyText, codes, statuses, isUnauthorized } = collectErrorSignals(err);
+  const { text, bodyText, codes, statuses, isUnauthorized, wipNoopReason } =
+    collectErrorSignals(err);
   if (isUnauthorized || statuses.has(401) || statuses.has(403) || AUTH_ERR_RE.test(text)) {
     return { kind: "hard", reason: "provider_auth", tag: "provider_auth" };
   }
@@ -206,6 +242,17 @@ export function classifyTrialError(err: unknown): TrialErrorClassification {
   }
   if (TRANSIENT_ERR_RE.test(text)) {
     return { kind: "transient", reason: "transient_stream" };
+  }
+  if (wipNoopReason === "no_changes" || codes.has("NO_CHANGES") || NO_CHANGES_ERR_RE.test(text)) {
+    return { kind: "wip_noop", reason: "no_changes" };
+  }
+  if (
+    wipNoopReason === "wip_incomplete" ||
+    codes.has("WIP_NO_SUBMIT") ||
+    codes.has("WIP_CHECKPOINT_ONLY") ||
+    WIP_NO_SUBMIT_ERR_RE.test(text)
+  ) {
+    return { kind: "wip_noop", reason: "wip_incomplete" };
   }
   return { kind: "other", reason: "unknown" };
 }
@@ -335,6 +382,14 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
     otherStreak = 0;
   };
 
+  /**
+   * Non-submitting WIP turn completions (checkpointed WIP or zero-diff turns in Goal/Hill-Climb)
+   * reset stream error streaks and never increment `otherStreak` toward `maxTrialErrors` pause.
+   */
+  const recordWipTurn = () => {
+    transientStreak = 0;
+  };
+
   const recordSwitch = () => {
     transientStreak = 0;
     otherStreak = 0;
@@ -405,6 +460,10 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
         usedFallback: usingFallback,
       };
     }
+    if (cls.kind === "wip_noop" && (config.mode === "goal" || config.mode === "hill_climb")) {
+      transientStreak = 0;
+      return { action: "retry_now", streak: otherStreak, maxErrors: maxTrial };
+    }
     otherStreak += 1;
     if (otherStreak >= maxTrial) {
       return {
@@ -424,6 +483,7 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
     syncConfig,
     activeSpecOverride,
     recordSuccess,
+    recordWipTurn,
     recordSwitch,
     onError,
     isUsingFallback: () => usingFallback,

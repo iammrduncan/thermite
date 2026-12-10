@@ -293,6 +293,7 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
         op: c.op,
         value: c.target,
         review: detReviewGoalIds ? detReviewGoalIds.has(c.goalId) : false,
+        dependsOn: undefined as readonly string[] | undefined,
       }));
   const activeStageStatus: Api.GoalProgressStatus = mf?.build?.trim()
     ? "building"
@@ -300,7 +301,35 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       ? "checking"
       : "measuring";
 
-  const goals: Api.GoalProgress[] = specs.map((g) => {
+  const activeLaneByGoal = new Map<string, string>();
+  const focusedLanes = Object.values(run.lanes)
+    .filter((l): l is M.LaneState & { activeGoalId: string } => Boolean(l.activeGoalId))
+    .sort((a, b) => {
+      const compDiff =
+        Number(a.activeGoalCompeting === true) - Number(b.activeGoalCompeting === true);
+      if (compDiff !== 0) return compDiff;
+      const statusDiff = Number(a.status !== "active") - Number(b.status !== "active");
+      if (statusDiff !== 0) return statusDiff;
+      return a.laneId.localeCompare(b.laneId);
+    });
+  for (const lane of focusedLanes) {
+    if (!activeLaneByGoal.has(lane.activeGoalId)) {
+      activeLaneByGoal.set(lane.activeGoalId, lane.laneId);
+    }
+  }
+
+  const blockedNeedByGoal = new Map<string, string>();
+  const openBlockedNeeds = Object.values(state.needs)
+    .filter((n) => n.runId === run.runId && n.status === "open" && n.kind === "worker_blocked")
+    .sort((a, b) => a.openedAt - b.openedAt || a.needId.localeCompare(b.needId));
+  for (const need of openBlockedNeeds) {
+    const gid = need.scope.goalId ?? need.blocker?.goalId;
+    if (gid && !blockedNeedByGoal.has(gid)) {
+      blockedNeedByGoal.set(gid, need.needId);
+    }
+  }
+
+  const rawGoals: Api.GoalProgress[] = specs.map((g) => {
     const chk = latestChkByGoal.get(g.id);
     const fChk = frontierChkByGoal.get(g.id);
     const step = latestStepByGoal.get(g.id);
@@ -435,6 +464,10 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       status = frontierMetSet.has(g.id) ? "met" : "failing";
     }
 
+    const dependsOn = g.dependsOn?.length ? [...g.dependsOn.slice(0, 64)] : undefined;
+    const activeLaneId = activeLaneByGoal.get(g.id);
+    const blockedByNeedId = blockedNeedByGoal.get(g.id);
+
     return clean({
       id: g.id,
       command: g.run ?? "",
@@ -449,7 +482,28 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       reviewStatus: revSt,
       lastAttemptId,
       detail: displayChk?.detail,
+      dependsOn,
+      activeLaneId,
+      blockedByNeedId,
     });
+  });
+
+  const specIds = new Set(rawGoals.map((g) => g.id));
+  const metGoalIds = new Set<string>();
+  for (const g of rawGoals) {
+    if (g.status === "met" || g.status === "carried_forward") {
+      metGoalIds.add(g.id);
+    }
+  }
+  for (const gid of frontierMetSet) {
+    if (!specIds.has(gid)) metGoalIds.add(gid);
+  }
+  const goals: Api.GoalProgress[] = rawGoals.map((g) => {
+    if (!g.dependsOn?.length || g.status === "met" || g.status === "carried_forward") {
+      return g;
+    }
+    const waitingOn = g.dependsOn.filter((depId) => !metGoalIds.has(depId)).slice(0, 64);
+    return waitingOn.length > 0 ? { ...g, waitingOnGoalIds: waitingOn } : g;
   });
   const count = (st: Api.GoalProgressStatus) => goals.filter((g) => g.status === st).length;
   const reviewPending = goals.some(

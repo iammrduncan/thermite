@@ -38,6 +38,7 @@ import {
   normalizeManifestResearchQuestions,
   parseSimpleYaml,
   patchCampaignYamlTopLevel,
+  selectNextGoalForLane,
   stableJson,
   validateEditablePaths,
   validateManifestRuntimeWarnings,
@@ -432,6 +433,16 @@ const check = (ok: unknown, c: ThermiteErrorCode, m: S) => {
 const devMatches = (m: M.MachineState, dev: S) => M.machineMatchesDevicePool(m, dev);
 const finNum = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
+function inferMetricUnit(metricName?: S): S | undefined {
+  const clean = metricName?.trim();
+  if (!clean) return undefined;
+  if (clean.endsWith("_ms") || clean === "ms") return "ms";
+  if (clean.endsWith("_us") || clean === "us") return "us";
+  if (clean.endsWith("_ns") || clean === "ns") return "ns";
+  if (clean.endsWith("_s") || clean === "s") return "s";
+  if (clean.endsWith("_pct") || clean === "pct") return "%";
+  return clean;
+}
 const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
 const SECRET_PATCH_KEYS = new Set(
   "apiKey accessToken refreshToken serviceAccount privateKey private_key pat gitToken git_token sshKey sshPrivateKey passphrase".split(
@@ -3303,12 +3314,181 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         kbRows,
         pluginHost,
       });
+      const openWorkerBlockedNeeds = Object.values(curState.needs)
+        .filter((n) => n.runId === runId && n.status === "open" && n.kind === "worker_blocked")
+        .sort((a, b) => a.openedAt - b.openedAt || a.needId.localeCompare(b.needId));
+      const runPools = r.config.resources?.pools ?? effMf?.resources?.pools ?? [];
+      const judgePool =
+        runPools.find((p) => p.role === "judge") ?? runPools.find((p) => p.role === "shared");
+      const fallbackJudgeLabel = (() => {
+        if (judgePool?.deviceIds?.length) return judgePool.deviceIds.join(",");
+        if (judgePool?.machineId)
+          return machineNames.get(judgePool.machineId) ?? judgePool.machineId;
+        const allocs = M.getMachineAllocations(r.config.resources);
+        if (allocs.length === 1 && allocs[0]?.deviceIds?.length) {
+          return allocs[0].deviceIds.join(",");
+        }
+        return undefined;
+      })();
+      const primaryEnabled = Prog.hasPrimaryMetric(r.mode, effMf);
+      const fallbackMetricUnit = primaryEnabled ? inferMetricUnit(effMf?.score?.metric) : undefined;
+      const fallbackMetricDirection = primaryEnabled ? effMf?.score?.direction : undefined;
       const lanes = Object.values(r.lanes).map((l) => {
         const activeJobId = activeJobByLane.get(l.laneId);
+        const activeJob = activeJobId ? curState.jobs[activeJobId] : undefined;
+        const hasActiveJudgeJob = Boolean(
+          activeJob &&
+            activeJob.kind !== "worker_preview" &&
+            activeJob.executionRole !== "worker_preview",
+        );
+        const laneBlockedNeeds = openWorkerBlockedNeeds.filter(
+          (n) => (n.scope.laneId ?? n.blocker?.laneId) === l.laneId,
+        );
+        const blockedNeed =
+          (l.activeGoalId
+            ? laneBlockedNeeds.find((n) => (n.scope.goalId ?? n.blocker?.goalId) === l.activeGoalId)
+            : undefined) ?? laneBlockedNeeds[0];
+        const blockedGoalId = blockedNeed
+          ? (blockedNeed.scope.goalId ?? blockedNeed.blocker?.goalId)
+          : undefined;
+        const blockedReason = blockedNeed
+          ? blockedNeed.summary.trim() ||
+            (blockedNeed.blocker
+              ? `Blocked (${blockedNeed.blocker.category}): ${blockedNeed.blocker.evidence}`
+              : undefined)
+          : undefined;
+        const workingPhase = l.workingPhase ?? (blockedNeed ? ("blocked" as const) : undefined);
+        const hasLabBench = Boolean(
+          workingPhase ||
+            l.activeGoalId ||
+            l.activeIdeaId ||
+            l.lastPreview ||
+            l.wipTreeHash ||
+            l.wipCommitRef ||
+            l.wipTurns !== undefined ||
+            l.shelvedCount !== undefined ||
+            l.recentShelved?.length ||
+            blockedNeed,
+        );
+        const judgeDeviceLabel =
+          l.judgeDeviceLabel ?? (hasLabBench ? fallbackJudgeLabel : undefined);
+        const lastPreview = l.lastPreview
+          ? (() => {
+              const lp = l.lastPreview;
+              const matchesWorktree = !l.wipTreeHash || l.wipTreeHash === lp.treeHash;
+              const metricUnit = lp.metricUnit ?? fallbackMetricUnit;
+              const metricDirection = lp.metricDirection ?? fallbackMetricDirection;
+              const judgeLabel = lp.judgeLabel ?? l.judgeDeviceLabel ?? fallbackJudgeLabel;
+              const targetGoalForCheck =
+                lp.targetGoalId ??
+                (r.mode === "goal"
+                  ? (l.activeGoalId ?? lp.failedGoalIds?.[0] ?? lp.passedGoalIds?.[0])
+                  : undefined);
+              const targetGoalOk = targetGoalForCheck
+                ? lp.failedGoalIds?.includes(targetGoalForCheck)
+                  ? false
+                  : lp.passedGoalIds?.includes(targetGoalForCheck)
+                    ? true
+                    : lp.outcome === "ok"
+                : lp.outcome === "ok";
+              const previewAllChecksOk =
+                lp.outcome === "ok" &&
+                lp.buildPassed !== false &&
+                lp.checkPassed !== false &&
+                lp.guardsOk !== false &&
+                (r.mode !== "goal" || targetGoalOk);
+              const judgeUntouched =
+                lp.judgeUntouched ??
+                !(
+                  hasActiveJudgeJob ||
+                  ((workingPhase === "ready" || workingPhase === "awaiting_verdict") &&
+                    matchesWorktree &&
+                    previewAllChecksOk)
+                );
+              return {
+                treeHash: lp.treeHash,
+                commitRef: lp.commitRef,
+                outcome: lp.outcome,
+                matchesWorktree,
+                ...(lp.buildPassed !== undefined ? { buildPassed: lp.buildPassed } : {}),
+                ...(lp.checkPassed !== undefined ? { checkPassed: lp.checkPassed } : {}),
+                ...(lp.passedGoalIds !== undefined
+                  ? { passedGoalIds: [...lp.passedGoalIds.slice(0, 64)] }
+                  : {}),
+                ...(lp.failedGoalIds !== undefined
+                  ? { failedGoalIds: [...lp.failedGoalIds.slice(0, 64)] }
+                  : {}),
+                ...(lp.targetGoalId !== undefined ? { targetGoalId: lp.targetGoalId } : {}),
+                ...(lp.targetIdeaId !== undefined ? { targetIdeaId: lp.targetIdeaId } : {}),
+                ...(lp.checksPassed !== undefined
+                  ? { checksPassed: Math.max(0, Math.trunc(lp.checksPassed)) }
+                  : {}),
+                ...(lp.checksTotal !== undefined
+                  ? { checksTotal: Math.max(0, Math.trunc(lp.checksTotal)) }
+                  : {}),
+                ...(finNum(lp.primary) !== undefined ? { primary: lp.primary } : {}),
+                ...(finNum(lp.baselinePrimary) !== undefined
+                  ? { baselinePrimary: lp.baselinePrimary }
+                  : {}),
+                ...(finNum(lp.relativeDeltaPct) !== undefined
+                  ? { relativeDeltaPct: lp.relativeDeltaPct }
+                  : {}),
+                ...(lp.guardsOk !== undefined ? { guardsOk: lp.guardsOk } : {}),
+                ...(metricUnit !== undefined ? { metricUnit } : {}),
+                ...(metricDirection !== undefined ? { metricDirection } : {}),
+                ...(lp.caseName !== undefined ? { caseName: lp.caseName } : {}),
+                ...(lp.machineId !== undefined ? { machineId: lp.machineId } : {}),
+                ...(lp.deviceLabel !== undefined ? { deviceLabel: lp.deviceLabel } : {}),
+                ...(judgeLabel !== undefined ? { judgeLabel } : {}),
+                judgeUntouched,
+                ...(lp.errorHash !== undefined ? { errorHash: lp.errorHash } : {}),
+                at: Math.max(0, Math.trunc(lp.at)),
+              };
+            })()
+          : undefined;
+        const recentShelved = l.recentShelved?.length
+          ? l.recentShelved.slice(-M.MAX_LANE_RECENT_SHELVED).map((item) => ({
+              seq: Math.max(0, Math.trunc(item.seq)),
+              ref: item.ref,
+              reason: item.reason,
+              ...(finNum(item.primary) !== undefined ? { primary: item.primary } : {}),
+              ...(finNum(item.baselinePrimary) !== undefined
+                ? { baselinePrimary: item.baselinePrimary }
+                : {}),
+              ...(finNum(item.relativeDeltaPct) !== undefined
+                ? { relativeDeltaPct: item.relativeDeltaPct }
+                : {}),
+              ...(item.metricSummary !== undefined ? { metricSummary: item.metricSummary } : {}),
+              ...(item.deviceLabel !== undefined ? { deviceLabel: item.deviceLabel } : {}),
+              at: Math.max(0, Math.trunc(item.at)),
+            }))
+          : undefined;
         return {
           laneId: l.laneId,
           status: l.status,
           ...(activeJobId ? { activeJobId } : {}),
+          ...(workingPhase !== undefined ? { workingPhase } : {}),
+          ...(l.activeGoalId !== undefined ? { activeGoalId: l.activeGoalId } : {}),
+          ...(l.activeGoalCompeting !== undefined
+            ? { activeGoalCompeting: l.activeGoalCompeting }
+            : {}),
+          ...(l.activeIdeaId !== undefined ? { activeIdeaId: l.activeIdeaId } : {}),
+          ...(l.workerDeviceLabel !== undefined ? { workerDeviceLabel: l.workerDeviceLabel } : {}),
+          ...(judgeDeviceLabel !== undefined ? { judgeDeviceLabel } : {}),
+          ...(l.wipCommitRef !== undefined ? { wipCommitRef: l.wipCommitRef } : {}),
+          ...(l.wipTreeHash !== undefined ? { wipTreeHash: l.wipTreeHash } : {}),
+          ...(l.wipTurns !== undefined ? { wipTurns: Math.max(0, Math.trunc(l.wipTurns)) } : {}),
+          ...(lastPreview !== undefined ? { lastPreview } : {}),
+          ...(l.noSubmitTurns !== undefined
+            ? { noSubmitTurns: Math.max(0, Math.trunc(l.noSubmitTurns)) }
+            : {}),
+          ...(l.shelvedCount !== undefined
+            ? { shelvedCount: Math.max(0, Math.trunc(l.shelvedCount)) }
+            : {}),
+          ...(recentShelved !== undefined ? { recentShelved } : {}),
+          ...(blockedNeed ? { blockedNeedId: blockedNeed.needId } : {}),
+          ...(blockedGoalId !== undefined ? { blockedGoalId } : {}),
+          ...(blockedReason !== undefined ? { blockedReason } : {}),
         };
       });
       const directives = RD.listVisibleDirectives(r, nowMs);
@@ -5259,7 +5439,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       check(promoted, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
       return { attemptId, runId, promoted: true as const };
     },
-    "needs.list": ({ runId: r, status: s }, { grant, actor, auth, nowMs }) => {
+    "needs.list": async ({ runId: r, status: s }, { grant, actor, auth, nowMs }) => {
       const state = st();
       if (r) {
         const targetRun = state.runs[r];
@@ -5277,25 +5457,115 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             );
         if (!dec.ok) fail(dec.code, dec.reason);
       }
-      return {
-        needs: filt(state.needs, (n) => {
-          if (r && n.runId !== r) return false;
-          if (s && n.status !== s) return false;
-          if (!grant.scope?.runIds && !grant.scope?.campaignIds) return true;
+      const visibleNeeds = filt(state.needs, (n) => {
+        if (r && n.runId !== r) return false;
+        if (s && n.status !== s) return false;
+        if (!grant.scope?.runIds && !grant.scope?.campaignIds) return true;
+        const run = state.runs[n.runId];
+        const dec = run
+          ? evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs)
+          : evaluatePolicy(
+              grant,
+              {
+                capability: "runs:read",
+                principalId: actor.principalId,
+                ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+                runId: n.runId,
+              },
+              nowMs,
+            );
+        return dec.ok;
+      });
+      const manifestByRun = new Map<S, CampaignManifest | undefined>();
+      let needsCampaignFallback = false;
+      for (const n of visibleNeeds) {
+        if (!n.blocker) continue;
+        const run = state.runs[n.runId];
+        if (run?.mode !== "goal" || manifestByRun.has(run.runId)) continue;
+        if (run.campaignYaml !== undefined) {
+          manifestByRun.set(run.runId, parseCampaignYaml(run.campaignYaml).manifest);
+        } else {
+          needsCampaignFallback = true;
+        }
+      }
+      if (needsCampaignFallback) {
+        const campaigns = await loadCampaignMeta();
+        for (const n of visibleNeeds) {
+          if (!n.blocker) continue;
           const run = state.runs[n.runId];
-          const dec = run
-            ? evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs)
-            : evaluatePolicy(
-                grant,
-                {
-                  capability: "runs:read",
-                  principalId: actor.principalId,
-                  ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
-                  runId: n.runId,
-                },
-                nowMs,
-              );
-          return dec.ok;
+          if (run?.mode !== "goal" || manifestByRun.has(run.runId)) continue;
+          manifestByRun.set(run.runId, campaigns.get(run.campaignId)?.manifest);
+        }
+      }
+      return {
+        needs: visibleNeeds.map((n) => {
+          const scopeLaneId = n.scope.laneId ?? n.blocker?.laneId;
+          const scopeGoalId = n.scope.goalId ?? n.blocker?.goalId;
+          const scopeOut = {
+            ...(n.scope.attemptId !== undefined ? { attemptId: n.scope.attemptId } : {}),
+            ...(scopeLaneId !== undefined ? { laneId: scopeLaneId } : {}),
+            ...(n.scope.hypothesisId !== undefined ? { hypothesisId: n.scope.hypothesisId } : {}),
+            ...(n.scope.questionId !== undefined ? { questionId: n.scope.questionId } : {}),
+            ...(scopeGoalId !== undefined ? { goalId: scopeGoalId } : {}),
+          };
+          const hasScope = Object.keys(scopeOut).length > 0;
+          const blockerOut = n.blocker
+            ? (() => {
+                const run = state.runs[n.runId];
+                const mf = manifestByRun.get(n.runId);
+                let alternateGoalIds: readonly S[] | undefined = n.blocker.alternateGoalIds;
+                if (run?.mode === "goal" && mf?.goals?.length) {
+                  const metSet = new Set<S>(
+                    run.frontierMetMask ?? run.epochBaseline?.passedGoalIds ?? [],
+                  );
+                  for (const lane of Object.values(run.lanes)) {
+                    for (const mid of lane.frontierMetMask ?? []) metSet.add(mid);
+                  }
+                  const blockedSet = new Set<S>(run.blockedGoalIds ?? []);
+                  if (scopeGoalId) blockedSet.add(scopeGoalId);
+                  const activeLaneGoals: Record<S, S> = {};
+                  for (const lane of Object.values(run.lanes)) {
+                    if (lane.activeGoalId) activeLaneGoals[lane.laneId] = lane.activeGoalId;
+                  }
+                  const sel = selectNextGoalForLane({
+                    goals: mf.goals,
+                    metGoalIds: [...metSet],
+                    laneId: scopeLaneId ?? "",
+                    activeLaneGoals,
+                    blockedGoalIds: [...blockedSet],
+                  });
+                  alternateGoalIds =
+                    sel && sel.readyGoalIds.length > 0 ? sel.readyGoalIds.slice(0, 64) : undefined;
+                }
+                const bLaneId = n.blocker.laneId ?? n.scope.laneId;
+                const bGoalId = n.blocker.goalId ?? n.scope.goalId;
+                return {
+                  category: n.blocker.category,
+                  ...(bLaneId !== undefined ? { laneId: bLaneId } : {}),
+                  ...(bGoalId !== undefined ? { goalId: bGoalId } : {}),
+                  ...(n.blocker.deviceLabel !== undefined
+                    ? { deviceLabel: n.blocker.deviceLabel }
+                    : {}),
+                  evidence: n.blocker.evidence,
+                  judgeJobsWasted: Math.max(0, Math.trunc(n.blocker.judgeJobsWasted)),
+                  ...(alternateGoalIds && alternateGoalIds.length > 0
+                    ? { alternateGoalIds: [...alternateGoalIds.slice(0, 64)] }
+                    : {}),
+                };
+              })()
+            : undefined;
+          return {
+            needId: n.needId,
+            runId: n.runId,
+            kind: n.kind,
+            summary: n.summary,
+            status: n.status,
+            ...(hasScope ? { scope: scopeOut } : {}),
+            ...(n.questionProposal !== undefined
+              ? { questionProposal: { ...n.questionProposal } }
+              : {}),
+            ...(blockerOut !== undefined ? { blocker: blockerOut } : {}),
+          };
         }),
       };
     },
@@ -5320,7 +5590,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           );
       if (!dec.ok) fail(dec.code, dec.reason);
       check(prev.status !== "resolved", "CONFLICT", `Need "${needId}" already resolved.`);
-      await disp({ type: "need.resolved", needId, runId: prev.runId, resolution, note, actor });
+      const isWorkerRedirect = prev.kind === "worker_blocked" && resolution === "override";
+      await disp({
+        type: "need.resolved",
+        needId,
+        runId: prev.runId,
+        resolution,
+        note,
+        ...(isWorkerRedirect ? { action: "redirect" as const } : {}),
+        actor,
+      });
       return { needId, resolution, resolvedAt: iso(nowMs) };
     },
     "machines.list": async ({ status }) => {

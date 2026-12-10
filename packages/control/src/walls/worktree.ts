@@ -110,6 +110,12 @@ export function runFrontierRefName(runId: string, laneId: string): string {
 export function runWipPreviewRefName(runId: string, laneId: string, seq: number | string): string {
   return `refs/thermite/runs/${refSegment(runId, "runId")}/wip/${refSegment(laneId, "laneId")}/${refSegment(String(seq), "seq")}`;
 }
+export function runWipDraftRefName(runId: string, laneId: string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/draft/${refSegment(laneId, "laneId")}`;
+}
+export function runShelvedWipRefName(runId: string, laneId: string, seq: number | string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/shelved/${refSegment(laneId, "laneId")}/${refSegment(String(seq), "seq")}`;
+}
 export function runRefsPrefix(runId: string): string {
   return `refs/thermite/runs/${refSegment(runId, "runId")}/`;
 }
@@ -164,6 +170,37 @@ function checkBranchName(raw: string): string {
   }
   return clean;
 }
+const checkRefName = (refName: string, label: string): string => {
+  if (
+    !refName ||
+    refName.startsWith("-") ||
+    !refName.startsWith("refs/") ||
+    refName.includes("..") ||
+    refName.includes("//") ||
+    refName.includes("\\") ||
+    refName.includes("\0") ||
+    /\s/.test(refName) ||
+    refName.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.endsWith(".lock"))
+  ) {
+    throw valE(`Invalid ${label}: ${refName}`);
+  }
+  return refName;
+};
+const checkCommitish = (ref: string, label: string): string => {
+  if (!ref || ref.startsWith("-") || ref.includes("\0") || /\s/.test(ref)) {
+    throw valE(`Invalid ${label}: ${ref}`);
+  }
+  return ref;
+};
+const buildCommitEnv = (author?: R<{ name: string; email: string }>) => {
+  const [n, m] = [author?.name ?? "Thermite", author?.email ?? "thermite@local"];
+  return {
+    GIT_AUTHOR_NAME: n,
+    GIT_AUTHOR_EMAIL: m,
+    GIT_COMMITTER_NAME: n,
+    GIT_COMMITTER_EMAIL: m,
+  };
+};
 const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
 const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
 const git = async (args: readonly string[], cwd?: string, env?: R<Record<string, string>>) => {
@@ -176,6 +213,83 @@ const git = async (args: readonly string[], cwd?: string, env?: R<Record<string,
   };
   return (await execFileP("git", [...GSAFE, ...args], o).catch(onE)).stdout;
 };
+const gitRaw = async (
+  args: readonly string[],
+  cwd?: string,
+  env?: R<Record<string, string>>,
+): Promise<{ code: number; stdout: string; stderr: string }> => {
+  const e = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env };
+  const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
+  try {
+    const res = await execFileP("git", [...GSAFE, ...args], o);
+    return { code: 0, stdout: res.stdout, stderr: res.stderr };
+  } catch (err: unknown) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      typeof err.code === "number" &&
+      "stdout" in err &&
+      typeof err.stdout === "string"
+    ) {
+      return {
+        code: err.code,
+        stdout: err.stdout,
+        stderr: "stderr" in err && typeof err.stderr === "string" ? err.stderr : "",
+      };
+    }
+    const se = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
+    const raw = se.trim() || (err instanceof Error ? err.message : String(err));
+    throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${scrubGitOutput(raw)}`);
+  }
+};
+const resolveCommit = async (root: string, ref: string, label: string) =>
+  (await git(["rev-parse", "--verify", `${checkCommitish(ref, label)}^{commit}`], root)).trim();
+const commitTreeToRef = async (
+  root: string,
+  treeHash: string,
+  parentSha: string,
+  message: string,
+  opts?: R<{ refName?: string; author?: R<{ name: string; email: string }> }>,
+): Promise<string> => {
+  const commitRef = (
+    await git(
+      ["commit-tree", treeHash, "-p", parentSha, "-m", message],
+      root,
+      buildCommitEnv(opts?.author),
+    )
+  ).trim();
+  if (opts?.refName) await git(["update-ref", opts.refName, commitRef], root);
+  return commitRef;
+};
+async function withTempIndex<T>(
+  prefix: string,
+  fn: (env: R<Record<string, string>>) => Promise<T>,
+): Promise<T> {
+  const idx = path.join(os.tmpdir(), `${prefix}-${randomBytes(6).toString("hex")}`);
+  try {
+    return await fn({ GIT_INDEX_FILE: idx });
+  } finally {
+    await fs.rm(idx, { force: true });
+  }
+}
+const diffTreePaths = async (root: string, fromTree: string, toTree: string, filter?: string) =>
+  parseNulPathList(
+    await git(
+      [
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--no-commit-id",
+        "--name-only",
+        ...(filter ? [`--diff-filter=${filter}`] : []),
+        "-z",
+        fromTree,
+        toTree,
+      ],
+      root,
+    ),
+  );
 const normP = (p: string) =>
   p
     .replaceAll("\\", "/")
@@ -198,11 +312,7 @@ export function matchesEditablePaths(relPath: string, editablePaths: readonly st
     return new RegExp(/[*?]/.test(eff) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
   });
 }
-export async function validateAndDiffWorktree(
-  wtDir: string,
-  editable: readonly string[],
-  opts?: WorktreeValidateOptions,
-) {
+async function assertValidWorktreeRoot(wtDir: string): Promise<string> {
   const root = await fs.realpath(wtDir);
   const gp = path.join(root, ".git");
   const gst = await fs.lstat(gp).catch(() => null);
@@ -211,7 +321,10 @@ export async function validateAndDiffWorktree(
   const gd = gm?.[1] && path.isAbsolute(gm[1]) ? await fs.realpath(gm[1]).catch(() => "") : "";
   const cd = gd ? await fs.stat(path.join(gd, "commondir")).catch(() => null) : null;
   if (!gd || isInsideRoot(root, gd) || !cd?.isFile()) throw valE("Tampered worktree .git pointer");
-  const es = (await git(["status", "--porcelain=v1", "-z", "-uall"], root)).split("\0");
+  return root;
+}
+function parsePorcelainStatusZ(raw: string): string[] {
+  const es = raw.split("\0");
   const files = new Set<string>();
   for (let i = 0; i < es.length; i += 1) {
     const e = es[i] ?? "";
@@ -219,13 +332,41 @@ export async function validateAndDiffWorktree(
     files.add(e.slice(3).replace(/\/+$/, ""));
     if (/[RC]/.test(e.slice(0, 2))) files.add((es[++i] ?? "").replace(/\/+$/, ""));
   }
-  const changedFiles = [...files].filter(Boolean).sort();
+  return [...files].filter(Boolean).sort();
+}
+function parseNulPathList(raw: string): string[] {
+  return [
+    ...new Set(
+      raw
+        .split("\0")
+        .map((p) => p.replace(/\/+$/, ""))
+        .filter(Boolean),
+    ),
+  ].sort();
+}
+type PathViolationReport = R<{
+  runtimeBlocked: string[];
+  pathDisallowed: string[];
+  symlinkEscapes: string[];
+  symlinkDisallowed: string[];
+  symlinkViolations: string[];
+  disallowedFiles: string[];
+}>;
+async function checkWorktreePathViolations(
+  root: string,
+  files: readonly string[],
+  editable: readonly string[],
+  opts?: WorktreeValidateOptions,
+): Promise<PathViolationReport> {
   const rtArg = toRuntimeBlockArg(opts?.manifest);
-  const runtimeBlocked = changedFiles.filter((rel) => isPathBlockedByRuntime(rel, rtArg));
-  const bad = changedFiles.filter(
-    (rel) => !matchesEditablePaths(rel, editable) || isPathBlockedByRuntime(rel, rtArg),
-  );
-  for (const rel of changedFiles) {
+  const runtimeBlocked: string[] = [];
+  const pathDisallowed: string[] = [];
+  const symlinkEscapes: string[] = [];
+  const symlinkDisallowed: string[] = [];
+  for (const rel of files) {
+    const isRtBlocked = isPathBlockedByRuntime(rel, rtArg);
+    if (isRtBlocked) runtimeBlocked.push(rel);
+    if (!matchesEditablePaths(rel, editable) || isRtBlocked) pathDisallowed.push(rel);
     let cur = root;
     for (const seg of rel.split("/").filter(Boolean)) {
       cur = path.join(cur, seg);
@@ -234,50 +375,211 @@ export async function validateAndDiffWorktree(
       if (!st.isSymbolicLink()) continue;
       const raw = await fs.readlink(cur);
       cur = await fs.realpath(cur).catch(() => path.resolve(path.dirname(cur), raw));
-      if (!isInsideRoot(root, cur)) throw valE(`Symlink escapes worktree: ${rel}`);
+      if (!isInsideRoot(root, cur)) {
+        symlinkEscapes.push(rel);
+        break;
+      }
       const tRel = path.relative(root, cur).replaceAll(path.sep, "/");
-      if (tRel && (!matchesEditablePaths(tRel, editable) || isPathBlockedByRuntime(tRel, rtArg)))
-        throw valE(`Symlink targets disallowed path: ${rel}`);
+      if (tRel && (!matchesEditablePaths(tRel, editable) || isPathBlockedByRuntime(tRel, rtArg))) {
+        symlinkDisallowed.push(rel);
+        break;
+      }
     }
   }
-  if (runtimeBlocked.length) {
+  const symlinkViolations = [...new Set([...symlinkEscapes, ...symlinkDisallowed])].sort();
+  const disallowedFiles = [
+    ...new Set([...pathDisallowed, ...runtimeBlocked, ...symlinkViolations]),
+  ].sort();
+  return {
+    runtimeBlocked: [...new Set(runtimeBlocked)].sort(),
+    pathDisallowed: [...new Set(pathDisallowed)].sort(),
+    symlinkEscapes: [...new Set(symlinkEscapes)].sort(),
+    symlinkDisallowed: [...new Set(symlinkDisallowed)].sort(),
+    symlinkViolations,
+    disallowedFiles,
+  };
+}
+function throwPathViolations(report: PathViolationReport, editable: readonly string[]): void {
+  if (report.symlinkEscapes.length) {
+    throw valE(`Symlink escapes worktree: ${report.symlinkEscapes[0]}`);
+  }
+  if (report.symlinkDisallowed.length) {
+    throw valE(`Symlink targets disallowed path: ${report.symlinkDisallowed[0]}`);
+  }
+  if (report.runtimeBlocked.length) {
     throw valE(
-      `Disallowed runtime.dockerfile edit(s): ${runtimeBlocked.join(", ")} (runtime.dockerfile is Judge-snapshotted and read-only to workers).`,
+      `Disallowed runtime.dockerfile edit(s): ${report.runtimeBlocked.join(", ")} (runtime.dockerfile is Judge-snapshotted and read-only to workers).`,
       {
-        violations: bad,
-        runtimeBlocked,
+        violations: report.disallowedFiles,
+        runtimeBlocked: report.runtimeBlocked,
         editablePaths: [...editable],
       },
     );
   }
-  if (bad.length) {
+  if (report.disallowedFiles.length) {
     const allowedDesc = editable.length ? editable.join(", ") : "(none)";
-    throw valE(`Disallowed editable path(s): ${bad.join(", ")} (allowed: ${allowedDesc})`, {
-      violations: bad,
-      editablePaths: [...editable],
-    });
+    throw valE(
+      `Disallowed editable path(s): ${report.disallowedFiles.join(", ")} (allowed: ${allowedDesc})`,
+      {
+        violations: report.disallowedFiles,
+        editablePaths: [...editable],
+      },
+    );
   }
-  if (!changedFiles.length) return { changedFiles: [], patch: "" };
-  const idx = path.join(os.tmpdir(), `thermite-idx-${randomBytes(6).toString("hex")}`);
-  try {
-    const env = { GIT_INDEX_FILE: idx };
+}
+export type WorktreeTreeStateOptions = R<
+  WorktreeValidateOptions & {
+    editablePaths: readonly string[];
+    baseCommitRef?: string;
+    includePatch?: boolean;
+  }
+>;
+export type WorktreeTreeState = R<{
+  ok: boolean;
+  headSha: string;
+  baseCommitRef: string;
+  treeHash: string;
+  changedFiles: string[];
+  disallowedFiles: string[];
+  runtimeBlocked: string[];
+  symlinkViolations: string[];
+  patch: string;
+  dirty: boolean;
+  hasUncommittedChanges: boolean;
+}>;
+async function computeWorktreeTreeStateInternal(
+  root: string,
+  opts: WorktreeTreeStateOptions,
+): Promise<{
+  state: WorktreeTreeState;
+  report: PathViolationReport;
+  worktreeFiles: string[];
+  baseToHeadFiles: string[];
+}> {
+  const headSha = (await git(["rev-parse", "HEAD"], root)).trim();
+  const headTreeHash = (await git(["rev-parse", "HEAD^{tree}"], root)).trim();
+  const baseSha = opts.baseCommitRef
+    ? await resolveCommit(root, opts.baseCommitRef, "baseCommitRef")
+    : headSha;
+  // --no-optional-locks / GIT_OPTIONAL_LOCKS=0 keeps real .git/index bytes untouched.
+  const worktreeFiles = parsePorcelainStatusZ(
+    await git(["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"], root, {
+      GIT_OPTIONAL_LOCKS: "0",
+    }),
+  );
+  const baseToHeadFiles =
+    baseSha === headSha
+      ? []
+      : parseNulPathList(await git(["diff", "--name-only", "-z", baseSha, headSha], root));
+  const candidateFiles = [...new Set([...worktreeFiles, ...baseToHeadFiles])].sort();
+  const report = await checkWorktreePathViolations(root, candidateFiles, opts.editablePaths, opts);
+  const base = { headSha, baseCommitRef: baseSha };
+  if (report.disallowedFiles.length > 0) {
+    return {
+      state: {
+        ...base,
+        ok: false,
+        treeHash: headTreeHash,
+        changedFiles: candidateFiles,
+        disallowedFiles: report.disallowedFiles,
+        runtimeBlocked: report.runtimeBlocked,
+        symlinkViolations: report.symlinkViolations,
+        patch: "",
+        dirty: candidateFiles.length > 0,
+        hasUncommittedChanges: worktreeFiles.length > 0,
+      },
+      report,
+      worktreeFiles,
+      baseToHeadFiles,
+    };
+  }
+  const cleanViolations = { disallowedFiles: [], runtimeBlocked: [], symlinkViolations: [] };
+  if (!worktreeFiles.length) {
+    const patch =
+      baseToHeadFiles.length > 0 && opts.includePatch !== false
+        ? await git(["diff", "--no-ext-diff", "--no-textconv", "--binary", baseSha, headSha], root)
+        : "";
+    return {
+      state: {
+        ...base,
+        ...cleanViolations,
+        ok: true,
+        treeHash: headTreeHash,
+        changedFiles: baseToHeadFiles,
+        patch,
+        dirty: baseToHeadFiles.length > 0,
+        hasUncommittedChanges: false,
+      },
+      report,
+      worktreeFiles,
+      baseToHeadFiles,
+    };
+  }
+  const state = await withTempIndex("thermite-tree-idx", async (env) => {
     await git(["read-tree", "HEAD"], root, env);
-    await git(["add", "-A", "--", ...changedFiles], root, env);
-    const dArgs = ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "HEAD"];
-    return { changedFiles, patch: await git(dArgs, root, env) };
-  } finally {
-    await fs.rm(idx, { force: true });
-  }
+    await git(["add", "-A", "--", ...worktreeFiles], root, env);
+    const treeHash = (await git(["write-tree"], root, env)).trim();
+    const changedFiles = parseNulPathList(
+      await git(["diff", "--cached", "--name-only", "-z", baseSha], root, env),
+    );
+    const patch =
+      changedFiles.length > 0 && opts.includePatch !== false
+        ? await git(
+            ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", baseSha],
+            root,
+            env,
+          )
+        : "";
+    return {
+      ...base,
+      ...cleanViolations,
+      ok: true,
+      treeHash,
+      changedFiles,
+      patch,
+      dirty: changedFiles.length > 0,
+      hasUncommittedChanges: treeHash !== headTreeHash,
+    };
+  });
+  return { state, report, worktreeFiles, baseToHeadFiles };
+}
+/**
+ * Computes the deterministic `git write-tree` SHA and diff state for a worktree against
+ * `opts.baseCommitRef` (defaulting to `HEAD`) using a temporary `GIT_INDEX_FILE`.
+ * Never mutates the worktree's real index or `HEAD`, never throws on zero-diff, and reports
+ * out-of-scope / `runtime.dockerfile` / symlink violations structurally in `disallowedFiles`.
+ */
+export async function computeWorktreeTreeState(
+  wtDir: string,
+  opts: WorktreeTreeStateOptions,
+): Promise<WorktreeTreeState> {
+  const root = await assertValidWorktreeRoot(wtDir);
+  return (await computeWorktreeTreeStateInternal(root, opts)).state;
+}
+export async function validateAndDiffWorktree(
+  wtDir: string,
+  editable: readonly string[],
+  opts?: WorktreeValidateOptions,
+) {
+  const root = await assertValidWorktreeRoot(wtDir);
+  const { state, report } = await computeWorktreeTreeStateInternal(root, {
+    editablePaths: editable,
+    ...(opts?.manifest ? { manifest: opts.manifest } : {}),
+  });
+  if (!state.ok) throwPathViolations(report, editable);
+  return { changedFiles: state.changedFiles, patch: state.patch };
 }
 export type SnapshotWorktreeOptions = R<
   WorktreeValidateOptions & {
     editablePaths: readonly string[];
+    baseCommitRef?: string;
     message?: string;
     author?: R<{ name: string; email: string }>;
   }
 >;
 export type SnapshotWorktreeResult = R<{
   commitRef: string;
+  treeHash: string;
   refName: string;
   changedFiles: string[];
   patch: string;
@@ -286,64 +588,486 @@ export type SnapshotWorktreeResult = R<{
 /**
  * Creates a temporary commit snapshot of a dirty (or clean) trial worktree under `refName`
  * without mutating `HEAD` or the worktree's index. Enforces `editable_paths` and immutable
- * `runtime.dockerfile` via `validateAndDiffWorktree`. Used by advisory `worker_preview` jobs.
+ * `runtime.dockerfile` and returns the exact `git write-tree` SHA (`treeHash`).
  */
 export async function snapshotWorktreeToRef(
   wtDir: string,
   refName: string,
   opts: SnapshotWorktreeOptions,
 ): Promise<SnapshotWorktreeResult> {
-  if (
-    !refName ||
-    refName.startsWith("-") ||
-    !refName.startsWith("refs/") ||
-    refName.includes("..") ||
-    refName.includes("\0")
-  ) {
-    throw valE(`Invalid snapshot ref name: ${refName}`);
+  checkRefName(refName, "snapshot ref name");
+  const root = await assertValidWorktreeRoot(wtDir);
+  const { state, report } = await computeWorktreeTreeStateInternal(root, opts);
+  if (!state.ok) throwPathViolations(report, opts.editablePaths);
+  let commitRef: string;
+  if (state.hasUncommittedChanges) {
+    commitRef = await commitTreeToRef(
+      root,
+      state.treeHash,
+      state.baseCommitRef,
+      opts.message ?? "wip preview snapshot",
+      { refName, author: opts.author },
+    );
+  } else {
+    await git(["update-ref", refName, state.headSha], root);
+    commitRef = state.headSha;
   }
-  const diff = await validateAndDiffWorktree(
-    wtDir,
-    opts.editablePaths,
-    opts.manifest ? { manifest: opts.manifest } : undefined,
-  );
-  const root = await fs.realpath(wtDir);
-  const headSha = (await git(["rev-parse", "HEAD"], root)).trim();
-  if (!diff.changedFiles.length) {
-    await git(["update-ref", refName, headSha], root);
-    return { commitRef: headSha, refName, changedFiles: [], patch: "", dirty: false };
+  return {
+    commitRef,
+    treeHash: state.treeHash,
+    refName,
+    changedFiles: state.changedFiles,
+    patch: state.patch,
+    dirty: state.dirty,
+  };
+}
+export type CheckpointWorktreeOptions = SnapshotWorktreeOptions;
+export type CheckpointWorktreeResult = R<{
+  commitRef: string;
+  treeHash: string;
+  refName: string;
+  baseCommitRef: string;
+  changedFiles: string[];
+  patch: string;
+  noop: boolean;
+}>;
+/**
+ * Checkpoints allowed worktree changes onto `refName` (`refs/thermite/runs/<runId>/draft/<laneId>`)
+ * without mutating `HEAD` or the worktree's index, and without throwing on zero-diff (`noop: true`).
+ */
+export async function checkpointWorktreeToRef(
+  wtDir: string,
+  refName: string,
+  opts: CheckpointWorktreeOptions,
+): Promise<CheckpointWorktreeResult> {
+  checkRefName(refName, "checkpoint ref name");
+  const root = await assertValidWorktreeRoot(wtDir);
+  const { state, report } = await computeWorktreeTreeStateInternal(root, opts);
+  if (!state.ok) throwPathViolations(report, opts.editablePaths);
+  const existingRefSha = (
+    await git(["rev-parse", "--verify", `${refName}^{commit}`], root).catch(() => "")
+  ).trim();
+  const existingRefTree = existingRefSha
+    ? (
+        await git(["rev-parse", "--verify", `${existingRefSha}^{tree}`], root).catch(() => "")
+      ).trim()
+    : "";
+  const common = {
+    treeHash: state.treeHash,
+    refName,
+    baseCommitRef: state.baseCommitRef,
+  };
+  if (!state.changedFiles.length) {
+    if (existingRefSha && existingRefTree !== state.treeHash) {
+      await git(["update-ref", refName, state.baseCommitRef], root);
+    }
+    const commitRef =
+      existingRefSha && existingRefTree === state.treeHash ? existingRefSha : state.baseCommitRef;
+    return { ...common, commitRef, changedFiles: [], patch: "", noop: true };
   }
-  const idx = path.join(os.tmpdir(), `thermite-wip-idx-${randomBytes(6).toString("hex")}`);
-  try {
-    const [n, m] = [opts.author?.name ?? "Thermite", opts.author?.email ?? "thermite@local"];
-    const env = {
-      GIT_INDEX_FILE: idx,
-      GIT_AUTHOR_NAME: n,
-      GIT_AUTHOR_EMAIL: m,
-      GIT_COMMITTER_NAME: n,
-      GIT_COMMITTER_EMAIL: m,
-    };
-    await git(["read-tree", "HEAD"], root, env);
-    await git(["add", "-A", "--", ...diff.changedFiles], root, env);
-    const tree = (await git(["write-tree"], root, env)).trim();
-    const commitRef = (
-      await git(
-        ["commit-tree", tree, "-p", headSha, "-m", opts.message ?? "wip preview snapshot"],
-        root,
-        env,
-      )
+  if (existingRefSha && existingRefTree === state.treeHash) {
+    const existingParent = (
+      await git(["rev-parse", "--verify", `${existingRefSha}^1`], root).catch(() => "")
     ).trim();
-    await git(["update-ref", refName, commitRef], root);
-    return {
-      commitRef,
-      refName,
-      changedFiles: diff.changedFiles,
-      patch: diff.patch,
-      dirty: true,
-    };
-  } finally {
-    await fs.rm(idx, { force: true });
+    if (existingParent === state.baseCommitRef) {
+      return {
+        ...common,
+        commitRef: existingRefSha,
+        changedFiles: state.changedFiles,
+        patch: state.patch,
+        noop: true,
+      };
+    }
   }
+  const commitRef = await commitTreeToRef(
+    root,
+    state.treeHash,
+    state.baseCommitRef,
+    opts.message ?? "wip checkpoint",
+    { refName, author: opts.author },
+  );
+  return {
+    ...common,
+    commitRef,
+    changedFiles: state.changedFiles,
+    patch: state.patch,
+    noop: false,
+  };
+}
+export type ShelveWorktreeOptions = R<SnapshotWorktreeOptions & { strictEditablePaths?: boolean }>;
+export type ShelveWorktreeResult = R<{
+  shelved: boolean;
+  commitRef: string;
+  treeHash: string;
+  refName: string;
+  baseCommitRef: string;
+  changedFiles: string[];
+  skippedDisallowedFiles: string[];
+}>;
+/**
+ * Captures current dirty or WIP worktree edits onto `shelveRefName`
+ * (`refs/thermite/runs/<runId>/shelved/<laneId>/<seq>`) if they differ from `baseCommitRef`.
+ * Never stages disallowed paths, `runtime.dockerfile`, or escaping symlinks.
+ */
+export async function shelveWorktreeToRef(
+  wtDir: string,
+  shelveRefName: string,
+  opts: ShelveWorktreeOptions,
+): Promise<ShelveWorktreeResult> {
+  checkRefName(shelveRefName, "shelve ref name");
+  const root = await assertValidWorktreeRoot(wtDir);
+  const { state, report, worktreeFiles, baseToHeadFiles } = await computeWorktreeTreeStateInternal(
+    root,
+    { ...opts, includePatch: false },
+  );
+  let treeHash = state.treeHash;
+  let changedFiles = state.changedFiles;
+  let skippedDisallowedFiles: string[] = [];
+  if (!state.ok) {
+    if (opts.strictEditablePaths) throwPathViolations(report, opts.editablePaths);
+    skippedDisallowedFiles = report.disallowedFiles;
+    const disallowed = new Set(report.disallowedFiles);
+    const allowedWtFiles = worktreeFiles.filter((f) => !disallowed.has(f));
+    const baseTree = baseToHeadFiles.some((f) => disallowed.has(f))
+      ? state.baseCommitRef
+      : state.headSha;
+    const filtered = await withTempIndex("thermite-shelve-idx", async (env) => {
+      await git(["read-tree", baseTree], root, env);
+      if (allowedWtFiles.length > 0) await git(["add", "-A", "--", ...allowedWtFiles], root, env);
+      const t = (await git(["write-tree"], root, env)).trim();
+      const c = parseNulPathList(
+        await git(["diff", "--cached", "--name-only", "-z", state.baseCommitRef], root, env),
+      );
+      return { treeHash: t, changedFiles: c };
+    });
+    treeHash = filtered.treeHash;
+    changedFiles = filtered.changedFiles;
+  }
+  if (!changedFiles.length) {
+    return {
+      shelved: false,
+      commitRef: state.baseCommitRef,
+      treeHash,
+      refName: shelveRefName,
+      baseCommitRef: state.baseCommitRef,
+      changedFiles: [],
+      skippedDisallowedFiles,
+    };
+  }
+  const commitRef = await commitTreeToRef(
+    root,
+    treeHash,
+    state.baseCommitRef,
+    opts.message ?? "shelved wip",
+    { refName: shelveRefName, author: opts.author },
+  );
+  return {
+    shelved: true,
+    commitRef,
+    treeHash,
+    refName: shelveRefName,
+    baseCommitRef: state.baseCommitRef,
+    changedFiles,
+    skippedDisallowedFiles,
+  };
+}
+export type ResetWorktreeResult = R<{ commitRef: string; treeHash: string }>;
+/**
+ * Cleanly resets a trial worktree's detached `HEAD`, index, and working directory to `targetCommitRef`
+ * (`git checkout --detach --force` + `git reset --hard` + `git clean -fd`).
+ */
+export async function resetWorktreeToCommit(
+  wtDir: string,
+  targetCommitRef: string,
+): Promise<ResetWorktreeResult> {
+  const root = await assertValidWorktreeRoot(wtDir);
+  const commitRef = await resolveCommit(root, targetCommitRef, "targetCommitRef");
+  await git(["checkout", "--detach", "--force", commitRef], root);
+  await git(["reset", "--hard", commitRef], root);
+  await git(["clean", "-fd"], root);
+  const treeHash = (await git(["rev-parse", "HEAD^{tree}"], root)).trim();
+  return { commitRef, treeHash };
+}
+function parseMergeTreeZOutput(stdout: string, hasConflicts: boolean) {
+  const parts = stdout.split("\0");
+  const treeHash = (parts[0] ?? "").trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(treeHash)) {
+    throw new ThermiteError(
+      "INTERNAL",
+      `Unexpected git merge-tree output: ${scrubGitOutput(stdout.slice(0, 200))}`,
+    );
+  }
+  if (!hasConflicts)
+    return { treeHash, conflictedFiles: [] as string[], conflictMessages: [] as string[] };
+  const conflictedFiles: string[] = [];
+  let idx = 1;
+  while (idx < parts.length && parts[idx] !== "") {
+    const filePath = parts[idx];
+    if (filePath) conflictedFiles.push(filePath);
+    idx += 1;
+  }
+  if (idx < parts.length && parts[idx] === "") idx += 1;
+  const conflictMessages: string[] = [];
+  while (idx < parts.length) {
+    const countRaw = parts[idx];
+    if (!countRaw) {
+      idx += 1;
+      continue;
+    }
+    const pathCount = Number.parseInt(countRaw, 10);
+    if (!Number.isFinite(pathCount) || pathCount < 0) {
+      conflictMessages.push(countRaw.trim());
+      idx += 1;
+      continue;
+    }
+    const typeIdx = idx + 1 + pathCount;
+    const msg = (parts[typeIdx + 1] ?? parts[typeIdx] ?? "").trim();
+    if (msg) conflictMessages.push(msg);
+    idx = typeIdx + 2;
+  }
+  return { treeHash, conflictedFiles: [...new Set(conflictedFiles)].sort(), conflictMessages };
+}
+function extractConflictHunks(content: string, maxHunks = 4, maxBytes = 1536): string {
+  const lines = content.split(/\r?\n/);
+  const hunks: string[] = [];
+  for (let i = 0; i < lines.length && hunks.length < maxHunks; ) {
+    if (!(lines[i] ?? "").startsWith("<<<<<<<")) {
+      i += 1;
+      continue;
+    }
+    let end = i;
+    while (end < lines.length && !(lines[end] ?? "").startsWith(">>>>>>>")) end += 1;
+    hunks.push(lines.slice(Math.max(0, i - 1), Math.min(lines.length, end + 2)).join("\n"));
+    i = Math.max(end + 1, i + 1);
+  }
+  const joined = hunks.join("\n...\n");
+  if (!joined || Buffer.byteLength(joined, "utf8") <= maxBytes) return joined;
+  return `${joined.slice(0, Math.max(128, maxBytes - 24))}\n... [hunk truncated]`;
+}
+async function buildBoundedConflictSummary(
+  root: string,
+  conflictedFiles: readonly string[],
+  conflictMessages: readonly string[],
+  maxBytes = 4096,
+): Promise<string> {
+  const conflictOnly = conflictMessages.filter((m) => /\bCONFLICT\b/i.test(m));
+  const lines = [
+    ...(conflictOnly.length
+      ? conflictOnly
+      : conflictMessages.length
+        ? conflictMessages
+        : [`Merge conflict in: ${conflictedFiles.join(", ")}`]),
+  ];
+  for (const rel of conflictedFiles) {
+    const abs = path.resolve(root, rel);
+    if (!isInsideRoot(root, abs)) continue;
+    const raw = await fs.readFile(abs, "utf8").catch(() => "");
+    if (!raw || raw.includes("\0")) continue;
+    const hunks = extractConflictHunks(raw.slice(0, 65_536));
+    if (hunks) lines.push(`--- ${rel} ---\n${hunks}`);
+  }
+  const summary = lines.join("\n").trim();
+  if (Buffer.byteLength(summary, "utf8") <= maxBytes) return summary;
+  return `${summary.slice(0, Math.max(128, maxBytes - 48))}\n... [conflict summary truncated]`;
+}
+export type RebaseWorktreeOptions = R<
+  WorktreeValidateOptions & {
+    baseCommitRef: string;
+    frontierCommitRef: string;
+    editablePaths: readonly string[];
+    draftRefName?: string;
+    wipCommitRef?: string;
+    message?: string;
+    author?: R<{ name: string; email: string }>;
+    maxConflictSummaryBytes?: number;
+  }
+>;
+export type RebaseWorktreeCleanResult = R<{
+  kind: "clean";
+  commitRef: string;
+  treeHash: string;
+  baseCommitRef: string;
+  changedFiles: string[];
+  patch: string;
+  refName?: string;
+  alreadyUpToDate?: boolean;
+}>;
+export type RebaseWorktreeConflictResult = R<{
+  kind: "conflict";
+  baseCommitRef: string;
+  conflictedFiles: string[];
+  conflictSummary: string;
+  conflictMessages: string[];
+}>;
+export type RebaseWorktreeResult = RebaseWorktreeCleanResult | RebaseWorktreeConflictResult;
+/**
+ * Performs a 3-way merge-tree rebase of the worktree's changes (`baseCommitRef..HEAD/wip`)
+ * onto `frontierCommitRef` using `git merge-tree --write-tree --merge-base`.
+ * - Clean: creates a rebased commit with parent `frontierCommitRef`, updates `draftRefName`
+ *   (if provided), and materializes the rebased commit into `wtDir`.
+ * - Conflict: resets `HEAD` to `frontierCommitRef`, materializes conflict markers into `wtDir`
+ *   without touching `draftRefName`, and returns bounded conflict hunks for in-turn resolution.
+ */
+export async function rebaseWorktreeOntoCommit(
+  wtDir: string,
+  opts: RebaseWorktreeOptions,
+): Promise<RebaseWorktreeResult> {
+  const root = await assertValidWorktreeRoot(wtDir);
+  const baseSha = await resolveCommit(root, opts.baseCommitRef, "baseCommitRef");
+  const frontierSha = await resolveCommit(root, opts.frontierCommitRef, "frontierCommitRef");
+  const draftRefName = opts.draftRefName
+    ? checkRefName(opts.draftRefName, "draftRefName")
+    : undefined;
+  const refOpt = draftRefName ? { refName: draftRefName } : {};
+  const frontierTreeHash = (
+    await git(["rev-parse", "--verify", `${frontierSha}^{tree}`], root)
+  ).trim();
+  const finishCleanFrontier = async (
+    alreadyUpToDate?: boolean,
+  ): Promise<RebaseWorktreeCleanResult> => {
+    await resetWorktreeToCommit(root, frontierSha);
+    if (draftRefName) await git(["update-ref", draftRefName, frontierSha], root);
+    return {
+      kind: "clean",
+      commitRef: frontierSha,
+      treeHash: frontierTreeHash,
+      baseCommitRef: frontierSha,
+      changedFiles: [],
+      patch: "",
+      ...refOpt,
+      ...(alreadyUpToDate ? { alreadyUpToDate: true } : {}),
+    };
+  };
+
+  let wipCommit: string;
+  if (opts.wipCommitRef) {
+    wipCommit = await resolveCommit(root, opts.wipCommitRef, "wipCommitRef");
+    const wipFiles = parseNulPathList(
+      await git(["diff", "--name-only", "-z", baseSha, wipCommit], root),
+    );
+    const wipReport = await checkWorktreePathViolations(root, wipFiles, opts.editablePaths, opts);
+    if (wipReport.disallowedFiles.length > 0) throwPathViolations(wipReport, opts.editablePaths);
+    if (!wipFiles.length) return finishCleanFrontier(baseSha === frontierSha);
+  } else {
+    const { state, report } = await computeWorktreeTreeStateInternal(root, {
+      editablePaths: opts.editablePaths,
+      baseCommitRef: baseSha,
+      ...(opts.manifest ? { manifest: opts.manifest } : {}),
+      includePatch: false,
+    });
+    if (!state.ok) throwPathViolations(report, opts.editablePaths);
+    if (!state.changedFiles.length) return finishCleanFrontier(baseSha === frontierSha);
+    if (baseSha === frontierSha) {
+      const commitRef = await commitTreeToRef(
+        root,
+        state.treeHash,
+        frontierSha,
+        opts.message ?? "wip on frontier",
+        { ...refOpt, author: opts.author },
+      );
+      await resetWorktreeToCommit(root, commitRef);
+      const patch = await git(
+        ["diff", "--no-ext-diff", "--no-textconv", "--binary", frontierSha, commitRef],
+        root,
+      );
+      return {
+        kind: "clean",
+        commitRef,
+        treeHash: state.treeHash,
+        baseCommitRef: frontierSha,
+        changedFiles: state.changedFiles,
+        patch,
+        ...refOpt,
+        alreadyUpToDate: true,
+      };
+    }
+    wipCommit = await commitTreeToRef(root, state.treeHash, baseSha, "wip pre-rebase", {
+      author: opts.author,
+    });
+  }
+
+  const mergeRes = await gitRaw(
+    [
+      "merge-tree",
+      "--write-tree",
+      "--name-only",
+      "-z",
+      "--messages",
+      `--merge-base=${baseSha}`,
+      frontierSha,
+      wipCommit,
+    ],
+    root,
+  );
+  if (mergeRes.code !== 0 && mergeRes.code !== 1) {
+    throw new ThermiteError(
+      "INTERNAL",
+      `git merge-tree failed: ${scrubGitOutput(mergeRes.stderr.trim() || mergeRes.stdout.trim() || `exit ${mergeRes.code}`)}`,
+    );
+  }
+  const parsed = parseMergeTreeZOutput(mergeRes.stdout, mergeRes.code === 1);
+
+  if (mergeRes.code === 0) {
+    const changedFiles = await diffTreePaths(root, `${frontierSha}^{tree}`, parsed.treeHash);
+    if (!changedFiles.length) return finishCleanFrontier();
+    const rtArg = toRuntimeBlockArg(opts.manifest);
+    const mergedBad = changedFiles.filter(
+      (rel) => !matchesEditablePaths(rel, opts.editablePaths) || isPathBlockedByRuntime(rel, rtArg),
+    );
+    if (mergedBad.length) {
+      throw valE(`Rebased tree touches disallowed path(s): ${mergedBad.join(", ")}`, {
+        violations: mergedBad,
+        editablePaths: [...opts.editablePaths],
+      });
+    }
+    const commitRef = await commitTreeToRef(
+      root,
+      parsed.treeHash,
+      frontierSha,
+      opts.message ?? "rebased wip onto frontier",
+      { ...refOpt, author: opts.author },
+    );
+    await resetWorktreeToCommit(root, commitRef);
+    const patch = await git(
+      ["diff", "--no-ext-diff", "--no-textconv", "--binary", frontierSha, commitRef],
+      root,
+    );
+    return {
+      kind: "clean",
+      commitRef,
+      treeHash: parsed.treeHash,
+      baseCommitRef: frontierSha,
+      changedFiles,
+      patch,
+      ...refOpt,
+    };
+  }
+
+  await resetWorktreeToCommit(root, frontierSha);
+  for (const rel of await diffTreePaths(root, `${frontierSha}^{tree}`, parsed.treeHash, "D")) {
+    const abs = path.resolve(root, rel);
+    if (isInsideRoot(root, abs)) await fs.rm(abs, { force: true });
+  }
+  const upsertFiles = await diffTreePaths(root, `${frontierSha}^{tree}`, parsed.treeHash, "AMCT");
+  if (upsertFiles.length > 0) {
+    await withTempIndex("thermite-conflict-idx", async (env) => {
+      await git(["read-tree", parsed.treeHash], root, env);
+      await git(["checkout-index", "-f", "--", ...upsertFiles], root, env);
+    });
+  }
+  const conflictSummary = await buildBoundedConflictSummary(
+    root,
+    parsed.conflictedFiles,
+    parsed.conflictMessages,
+    opts.maxConflictSummaryBytes ?? 4096,
+  );
+  return {
+    kind: "conflict",
+    baseCommitRef: frontierSha,
+    conflictedFiles: parsed.conflictedFiles,
+    conflictSummary,
+    conflictMessages: parsed.conflictMessages,
+  };
 }
 export async function commitTrialChanges(wtDir: string, opts: CommitTrialOptions) {
   const diff = await validateAndDiffWorktree(
@@ -354,11 +1078,10 @@ export async function commitTrialChanges(wtDir: string, opts: CommitTrialOptions
   if (!diff.changedFiles.length) throw valE("No changes to commit");
   const root = await fs.realpath(wtDir);
   await git(["add", "-A", "--", ...diff.changedFiles], root);
-  const [n, m] = [opts.author?.name ?? "Thermite", opts.author?.email ?? "thermite@local"];
-  const a = { GIT_AUTHOR_NAME: n, GIT_AUTHOR_EMAIL: m };
-  const c = { GIT_COMMITTER_NAME: n, GIT_COMMITTER_EMAIL: m };
-  await git(["commit", "-m", opts.message], root, { ...a, ...c });
-  return { commitRef: (await git(["rev-parse", "HEAD"], root)).trim(), ...diff };
+  await git(["commit", "-m", opts.message], root, buildCommitEnv(opts.author));
+  const commitRef = (await git(["rev-parse", "HEAD"], root)).trim();
+  const treeHash = (await git(["rev-parse", "HEAD^{tree}"], root)).trim();
+  return { commitRef, treeHash, ...diff };
 }
 export async function cleanupRunAlternates(
   mirrorsDir: string,
@@ -691,6 +1414,24 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     }
   };
 
+  const readRefCommit = async (repoId: string, refName: string) => {
+    checkRefName(refName, "refName");
+    let mirrorDir: string;
+    try {
+      mirrorDir = await resolveExistingMirrorDir(repoId);
+    } catch {
+      return null;
+    }
+    const commitRef = (
+      await gDir(mirrorDir, "rev-parse", "--verify", `${refName}^{commit}`).catch(() => "")
+    ).trim();
+    if (!commitRef) return null;
+    const treeHash = (
+      await gDir(mirrorDir, "rev-parse", "--verify", `${commitRef}^{tree}`).catch(() => "")
+    ).trim();
+    return treeHash ? { refName, commitRef, treeHash } : null;
+  };
+
   return {
     resolveRunBareRepoPath(runId: string) {
       return resolveRunBareRepoPath(mDir, runId);
@@ -800,6 +1541,39 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       }
       const mirrorDir = await resolveExistingMirrorDir(repoId);
       const refName = runFrontierRefName(runId, laneId);
+      await gDir(mirrorDir, "update-ref", refName, commitRef);
+      return refName;
+    },
+    async pinWipDraftRef(repoId: string, runId: string, laneId: string, commitRef: string) {
+      checkCommitish(commitRef, "commitRef");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
+      const refName = runWipDraftRefName(runId, laneId);
+      await gDir(mirrorDir, "update-ref", refName, commitRef);
+      return refName;
+    },
+    readRefCommit,
+    readWipDraftRef(repoId: string, runId: string, laneId: string) {
+      return readRefCommit(repoId, runWipDraftRefName(runId, laneId));
+    },
+    async clearWipDraftRef(repoId: string, runId: string, laneId: string) {
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
+      const refName = runWipDraftRefName(runId, laneId);
+      if (!(await gDir(mirrorDir, "rev-parse", "--verify", refName).catch(() => "")).trim()) {
+        return false;
+      }
+      await gDir(mirrorDir, "update-ref", "-d", refName);
+      return true;
+    },
+    async pinShelvedWipRef(
+      repoId: string,
+      runId: string,
+      laneId: string,
+      seq: number | string,
+      commitRef: string,
+    ) {
+      checkCommitish(commitRef, "commitRef");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
+      const refName = runShelvedWipRefName(runId, laneId, seq);
       await gDir(mirrorDir, "update-ref", refName, commitRef);
       return refName;
     },
