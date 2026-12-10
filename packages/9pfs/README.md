@@ -9,13 +9,24 @@ error literals, and refuse malformed frames rather than guessing.
 ## In practice
 
 The Plan 9 way: srv the server, and the hardware is files (transcripts
-trimmed; a plan9web namespace against the compose stack's WebSocket):
+trimmed; a plan9web namespace against the compose stack's WebSocket — jq
+is in plan9web's own bin):
 
     $ mkdir /n/thermite
     $ srv -mc ws!127.0.0.1:19565!9p thermite /n/thermite
-    $ cat /n/thermite/devices/cpu-0/info
-    {"id":"cpu-0","kind":"cpu","name":"unknown (6 cores)","cpuCores":6,
-     "memoryBytes":8232710144,...,"plugin":"device-cpu"}
+    $ cat /n/thermite/devices/cpu-0/info | jq
+    {
+      "id": "cpu-0",
+      "kind": "cpu",
+      "name": "unknown (6 cores)",
+      "cpuCores": 6,
+      "memoryBytes": 8232710144,
+      "capabilities": [
+        "cpu",
+        "arm64"
+      ],
+      "plugin": "device-cpu"
+    }
 
 The whole job lifecycle fits in one rc block — the block's stdin is the
 `use` file, so the device is held exactly while the block runs, and even
@@ -47,15 +58,16 @@ over TCP, and the `l` in the stat line flags `use` exclusive (DMEXCL):
 
     $ 9p -n -a tcp!127.0.0.1!19564 ls /devices
     cpu-0
-    $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/info
-    {"id":"cpu-0","kind":"cpu","name":"unknown (6 cores)","cpuCores":6,
-     "memoryBytes":8232710144,...,"plugin":"device-cpu"}
     $ 9p -n -a tcp!127.0.0.1!19564 stat /devices/cpu-0/use
     'use' 'thermite' 'thermite' 'thermite' q (0001000000000003 0 l) m 04000000444 ...
     $ echo '{"command":["/bin/sh","-c","uname -s"]}' \
       | 9p -n -a tcp!127.0.0.1!19564 write /devices/cpu-0/measure
-    $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/measure
-    {"id":"cpu-0","ok":true,"exitCode":0}
+    $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/measure | jq
+    {
+      "id": "cpu-0",
+      "ok": true,
+      "exitCode": 0
+    }
 
 ## The tree
 
@@ -113,7 +125,10 @@ compose stack's WebSocket:
 `srv -m` mounts read-only; `srv -mc` also allows creates at the mount root,
 which Plan 9 refuses without the flag and which the scratch namespace wants.
 `contend.rc` is the one demo that needs the srv line twice — one mount per
-client, at `/n/a` and `/n/b`.
+client, at `/n/a` and `/n/b`. Mounts are per-process namespaces: a `srv`
+in one shell does not reach another, so a mount made in a win window stays
+in that window's rc — for Acme to see the tree, srv in the shell that
+execs acme.
 
 From plan9port instead, one command per connection over TCP:
 
