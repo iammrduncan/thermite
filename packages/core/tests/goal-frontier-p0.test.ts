@@ -1286,7 +1286,7 @@ describe("P0 advisor.failed & 3-State audit_hold / infra_paused Safety (REQ-092,
 
 describe("P0 CORE_ACTIONS Schema Enrichments & Bus Headers (REQ-091, REQ-092)", () => {
   it("validates enriched runs.get, attempts.list, and attempts.diff schemas in CORE_ACTIONS (84)", () => {
-    assert.equal(CORE_ACTIONS.length, 86);
+    assert.equal(CORE_ACTIONS.length, 88);
 
     for (const st of [
       "met",

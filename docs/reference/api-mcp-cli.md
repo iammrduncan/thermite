@@ -9,9 +9,9 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.0` |
-| Core actions (`CORE_ACTIONS`) | **86** |
-| MCP tool coverage | **86 / 86 (100%)** |
-| Special non-MCP endpoints | **31** |
+| Core actions (`CORE_ACTIONS`) | **88** |
+| MCP tool coverage | **88 / 88 (100%)** |
+| Special non-MCP endpoints | **32** |
 | First-class ergonomic CLI commands | **20** |
 
 ## Policy Profile Coverage Matrix
@@ -20,15 +20,15 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 | Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **37 / 86** | 43% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **72 / 86** | 84% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **80 / 86** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **86 / 86** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 86** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 86** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **39 / 88** | 44% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **74 / 88** | 84% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **82 / 88** | 93% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **88 / 88** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 88** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 88** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (86 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (88 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -65,6 +65,8 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 | `attempts.list` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `attempts.diff` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `attempts.logs` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `attempts.artifacts` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `attempts.artifact_get` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
 | `attempts.rejudge` | `attempts:rejudge` | — | Yes | Yes | Yes | — | — |
 | `attempts.invalidate` | `attempts:invalidate` | — | — | Yes | Yes | — | — |
 | `promotions.approve` | `promotions:approve` | — | — | Yes | Yes | — | — |
@@ -121,7 +123,7 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 </details>
 
-## Core Actions (86)
+## Core Actions (88)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -161,13 +163,15 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`events.list`**<br>Query persisted control domain events. | `GET /v1/events` | `events_list` | `thermite events list` | `runs:read`<br>read-only | `runId` (string, optional)<br>`type` (string, optional)<br>`sinceSeq` (integer, optional)<br>`limit` (number, optional) |
 
-### `attempts` (5)
+### `attempts` (7)
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`attempts.list`**<br>List run attempts. | `GET /v1/runs/:runId/attempts` | `attempts_list` | `thermite attempts list` | `runs:read`<br>read-only | `runId` (string, required)<br>`limit` (integer, optional)<br>`offset` (integer, optional)<br>`order` (`asc` \| `desc`, optional)<br>`status` (`submitted` \| `judged` \| `held` \| `promoted` \| `declined` \| `invalidated` \| `aborted`, optional)<br>`epoch` (integer, optional) |
 | **`attempts.diff`**<br>Inspect unified git diff for an attempt. | `GET /v1/runs/:runId/attempts/:attemptId/diff` | `attempts_diff` | `thermite attempts diff` | `runs:read`<br>read-only | `runId` (string, required)<br>`attemptId` (string, required)<br>`compareTo` (`parent` \| `epoch_base`, optional) |
 | **`attempts.logs`**<br>Inspect durable stdout, stderr, and optional agent trace logs for an attempt. | `GET /v1/runs/:runId/attempts/:attemptId/logs` | `attempts_logs` | `thermite attempts logs` | `runs:read`<br>read-only | `runId` (string, required)<br>`attemptId` (string, required)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`stream` (`stdout` \| `stderr`, optional)<br>`includeAgentTrace` (boolean, optional, default `false`)<br>`tailLines` (integer, optional)<br>`limit` (integer, optional, default `200`)<br>`cursor` (string, optional) |
+| **`attempts.artifacts`**<br>List bounded judge-captured artifacts for an attempt. | `GET /v1/runs/:runId/attempts/:attemptId/artifacts` | `attempts_artifacts` | `thermite attempts artifacts` | `runs:read`<br>read-only | `runId` (string, required)<br>`attemptId` (string, required) |
+| **`attempts.artifact_get`**<br>Fetch a judge-captured artifact for an attempt (raw bytes over REST; base64 JSON envelope via MCP or x-thermite-artifact-format: json). | `GET /v1/runs/:runId/attempts/:attemptId/artifacts/:name` | `attempts_artifact_get` | `thermite attempts artifact-get` | `runs:read`<br>read-only | `runId` (string, required)<br>`attemptId` (string, required)<br>`name` (string, required) |
 | **`attempts.rejudge`**<br>Rejudge an attempt. | `POST /v1/runs/:runId/attempts/:attemptId/rejudge` | `attempts_rejudge` | `thermite attempts rejudge` | `attempts:rejudge`<br>mutating | `runId` (string, required)<br>`attemptId` (string, required)<br>`reason` (string, required) |
 | **`attempts.invalidate`**<br>Invalidate verdict. | `POST /v1/runs/:runId/attempts/:attemptId/invalidate` | `attempts_invalidate` | `thermite attempts invalidate` | `attempts:invalidate`<br>idempotent, destructive | `runId` (string, required)<br>`attemptId` (string, required)<br>`reason` (string, required) |
 
@@ -316,9 +320,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`logs.facets`**<br>Aggregate facet counts and histogram buckets for unified log queries. | `GET /v1/logs/facets` | `logs_facets` | `thermite logs facets` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`buckets` (integer, optional, default `24`)<br>`topN` (integer, optional, default `12`) |
 | **`logs.context`**<br>Fetch surrounding lines before and after a log entry. | `GET /v1/logs/:entryId/context` | `logs_context` | `thermite logs context` | `runs:read`<br>read-only | `entryId` (string, required)<br>`before` (integer, optional, default `20`)<br>`after` (integer, optional, default `20`) |
 
-## Special Non-MCP Endpoints (31)
+## Special Non-MCP Endpoints (32)
 
-The Control server exposes 31 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 32 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -351,12 +355,13 @@ The Control server exposes 31 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `GET /v1/providers/signin/callback`<br>(`providers.signin_callback`) | `settings` | `none` | Browser OAuth redirect callback completing a PKCE sign-in session. | Browser redirect target validated by single-use 192-bit session/state token; returns static CSP-locked HTML. |
 | `POST /mcp`<br>(`system.mcp`) | `system` | `bearer_or_session` | Streamable HTTP JSON-RPC 2.0 endpoint for policy-filtered MCP tools. | This endpoint is the MCP protocol transport itself, not a tool invoked inside MCP. |
 | `GET/POST /git/:repoId.git/*`<br>(`system.git`) | `system` | `job_token` | Read-only Git Smart HTTP fetch gated by short-lived job tokens. | Binary Git Smart HTTP wire transport for runner clones; pushes (git-receive-pack) are disabled. |
+| `PUT /v1/jobs/:jobId/artifacts/:name`<br>(`jobs.artifact_upload`) | `runs` | `job_token` | Upload a bounded judge-captured attempt artifact verified by scoped job token and SHA-256. | Binary runner-to-Control upload transport restricted to judge/clean_room job tokens (<= 2 MiB/file, <= 4 MiB/attempt, <= 16 files). |
 | `GET/POST /git/runs/:runId.git/*`<br>(`runs.git`) | `runs` | `runs:read` | Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository. | Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403). |
 | `WS /nats`<br>(`system.nats`) | `system` | `nats_nkey` | WebSocket fallback tunnel proxying runner NATS/JetStream frames. | Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action. |
 
 ## First-Class Ergonomic CLI Commands (20)
 
-In addition to auto-generating commands for all 86 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 88 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |

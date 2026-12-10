@@ -34,6 +34,7 @@ import {
 import {
   type FormEvent,
   Fragment,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -200,7 +201,7 @@ function buildModelPatch(
   next: Api.RunModelConfig,
 ): Api.RunModelConfigPatch {
   const roles: Partial<Record<Api.ModelRole, Api.ModelSpec | null>> = {};
-  for (const k of ["worker", "advisor", "research"] as const) {
+  for (const k of ["worker", "advisor", "research", "judge"] as const) {
     if (next.roles?.[k]?.modelId) roles[k] = next.roles[k];
     else if (prev?.roles?.[k]) roles[k] = null;
   }
@@ -3852,16 +3853,76 @@ export function RunNeedCard({
 
 registerBuiltInRunSummaryViews();
 
+export function matchesRunSlot(
+  slot: PluginSlotSpec,
+  runContext: PluginRunSlotContext | undefined,
+): boolean {
+  if (!slot.matches) return true;
+  if (!runContext) return false;
+  try {
+    return Boolean(slot.matches(runContext));
+  } catch {
+    return false;
+  }
+}
+
 function SummarySlotHost({
   slot,
   client,
   runContext,
+  renderDefault,
 }: {
   slot: PluginSlotSpec;
   client: ThermiteClient;
   runContext: PluginRunSlotContext;
+  renderDefault?: () => ReactNode;
 }) {
-  return <>{slot.render({ client, pluginId: slot.id, runContext })}</>;
+  return (
+    <>
+      {slot.render({
+        client,
+        pluginId: slot.id,
+        runContext,
+        ...(renderDefault ? { renderDefault } : {}),
+      })}
+    </>
+  );
+}
+
+export function RunSummaryMainSlot({
+  client,
+  runContext,
+}: {
+  client: ThermiteClient;
+  runContext: PluginRunSlotContext;
+}) {
+  const summarySlots = usePluginSlots("run.summary.main");
+  const matching = summarySlots.filter(
+    (s) => s.campaignMode === runContext.run.mode && matchesRunSlot(s, runContext),
+  );
+  const winning = matching[0];
+  const builtin = matching.find((s) => s.pluginName === "thermite-core");
+  const fallbackNode =
+    winning && winning.pluginName !== "thermite-core" && builtin ? (
+      <SummarySlotHost slot={builtin} client={client} runContext={runContext} />
+    ) : (
+      <GenericRunSummaryFallback ctx={runContext} />
+    );
+  if (!winning) return <GenericRunSummaryFallback ctx={runContext} />;
+  return (
+    <PluginErrorBoundary
+      key={`${runContext.run.runId}:${winning.id}`}
+      pluginName={winning.pluginName}
+      fallback={fallbackNode}
+    >
+      <SummarySlotHost
+        slot={winning}
+        client={client}
+        runContext={runContext}
+        renderDefault={winning.pluginName !== "thermite-core" ? () => fallbackNode : undefined}
+      />
+    </PluginErrorBoundary>
+  );
 }
 
 function HeaderActionSlotBody({
@@ -3910,10 +3971,12 @@ export function RunHeaderActionMenuItems({
   onNavigate?: (hash: string) => void;
 }) {
   const headerActionSlots = usePluginSlots("run.header.action");
-  if (!runContext || headerActionSlots.length === 0) return null;
+  if (!runContext) return null;
+  const matchingActionSlots = headerActionSlots.filter((slot) => matchesRunSlot(slot, runContext));
+  if (matchingActionSlots.length === 0) return null;
   return (
     <>
-      {headerActionSlots.map((slot) => (
+      {matchingActionSlots.map((slot) => (
         <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
           <HeaderActionSlotBody
             slot={slot}
@@ -5537,8 +5600,11 @@ export function RunView({
   ) : null;
 
   const matchingSummarySlots = useMemo(
-    () => (run ? summarySlots.filter((s) => s.campaignMode === run.mode) : []),
-    [summarySlots, run],
+    () =>
+      run
+        ? summarySlots.filter((s) => s.campaignMode === run.mode && matchesRunSlot(s, runSlotCtx))
+        : [],
+    [summarySlots, run, runSlotCtx],
   );
   const winningSummarySlot = matchingSummarySlots[0];
   const builtinSummarySlot = matchingSummarySlots.find((s) => s.pluginName === "thermite-core");
@@ -6228,6 +6294,11 @@ export function RunView({
                       slot={winningSummarySlot}
                       client={client}
                       runContext={runSlotCtx}
+                      renderDefault={
+                        winningSummarySlot.pluginName !== "thermite-core"
+                          ? () => summaryFallbackNode
+                          : undefined
+                      }
                     />
                   </PluginErrorBoundary>
                 ) : runSlotCtx ? (

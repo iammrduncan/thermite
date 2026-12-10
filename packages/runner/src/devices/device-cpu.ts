@@ -1,4 +1,5 @@
 import os from "node:os";
+import { sanitizeHiddenFeedbackCategory } from "@thermite/core/api";
 import type { DeviceTelemetry, GpuIsolationMode } from "@thermite/core/machine";
 import { MIN_GPU_MILLI_SHARE, WHOLE_GPU_MILLI_SHARE } from "@thermite/core/machine";
 import type { DeviceAllocateOptions, DevicePlugin } from "@thermite/core/plugin";
@@ -40,6 +41,20 @@ export const parseLastLineMetrics = (stdout: string): R<Record<string, number>> 
     for (const [k, v] of Object.entries(p))
       if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
     return Object.keys(out).length ? out : undefined;
+  } catch (e) {
+    if (e instanceof SyntaxError) return undefined;
+    throw e;
+  }
+};
+
+export const parseLastLineHiddenFeedbackCategory = (stdout: string): string | undefined => {
+  const last = stdout.trim().split(/\r?\n/).pop()?.trim();
+  if (!last?.startsWith("{") || !last.endsWith("}")) return undefined;
+  try {
+    const p: unknown = JSON.parse(last);
+    if (typeof p !== "object" || !p || Array.isArray(p)) return undefined;
+    const rec = p as Record<string, unknown>;
+    return sanitizeHiddenFeedbackCategory(rec.hidden_feedback_category ?? rec.feedback_category);
   } catch (e) {
     if (e instanceof SyntaxError) return undefined;
     throw e;

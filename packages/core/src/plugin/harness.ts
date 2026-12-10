@@ -26,7 +26,9 @@ type Role =
   | "bootstrap"
   | "planner"
   | "advisor"
-  | "check";
+  | "check"
+  | "judge"
+  | "judge_generator";
 type Model = { id: string; effort?: string; contextWindow?: number; maxOutputTokens?: number };
 type Prov1 = { id: string; authKind: AuthKind; apiShape: ApiShape };
 type Prov = Prov1 & { baseUrl?: string; headers?: StrRec };

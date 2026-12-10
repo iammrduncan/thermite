@@ -80,6 +80,8 @@ type JF2 = {
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly T.JobStepResult[];
+  uploadedArtifacts?: readonly T.UploadedAttemptArtifact[];
+  artifactWarnings?: readonly string[];
 };
 type NeedOp = { needId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type NeedRes = { type: "need.resolved"; needId: string; runId?: string };
@@ -106,7 +108,7 @@ type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: s
 type UsageRec = {
   attemptId?: string;
   laneId?: string;
-  role?: T.ModelRole | T.AdvisorRole | "combiner" | "bootstrap";
+  role?: T.ModelRole | T.AdvisorRole | "combiner" | "bootstrap" | "judge_generator";
   model?: T.AttemptModelProvenance;
   usage: T.UsageTotals;
 };
@@ -345,14 +347,19 @@ export type DomainEvent =
   | R<
       { type: "job.dispatched"; machineId: string } & Omit<
         T.JobSpec,
-        "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts"
+        "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts" | "hiddenFiles"
       >
     >
   | MEv<"job.finished", JF1 & JF2>
   | AEv<"attempt.submitted", AttSub>
   | AEv<
       "attempt.judged",
-      Omit<T.JudgedVerdictRecord, "judgedAt"> & { changedFiles?: readonly string[] }
+      Omit<T.JudgedVerdictRecord, "judgedAt"> & {
+        changedFiles?: readonly string[];
+        metrics?: Readonly<Record<string, number>>;
+        dynamicSummary?: string;
+        heldOutOk?: number;
+      }
     >
   | AEv<
       "attempt.aborted",

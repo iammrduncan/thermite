@@ -267,6 +267,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     artifactPrepTokenProviders: new Map<string, T.ArtifactPrepTokenProvider>(),
     bootstrapExtensions: new Map<string, T.BootstrapExtension>(),
     agentExtensions: new Map<string, AgentRoleExtension>(),
+    hiddenInputGenerators: new Map<string, T.HiddenInputGenerator>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -397,6 +398,22 @@ export function createPluginHost(opts: PluginHostOptions) {
           "AgentRoleExtension",
         );
       },
+      registerHiddenInputGenerator: (gen) => {
+        const genId = gen.id?.trim();
+        if (!genId) throw err("VALIDATION_ERROR", "HiddenInputGenerator id must be non-empty.");
+        if (gen.pluginName !== undefined && gen.pluginName !== name) {
+          throw err(
+            "FORBIDDEN",
+            `Plugin "${name}" cannot register HiddenInputGenerator for plugin "${gen.pluginName}".`,
+          );
+        }
+        put(
+          reg.hiddenInputGenerators,
+          genId,
+          { ...gen, id: genId, pluginName: name },
+          "HiddenInputGenerator",
+        );
+      },
       registerResourceLeaseProvider: (fn) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
         if (typeof fn !== "function") {
@@ -494,6 +511,10 @@ export function createPluginHost(opts: PluginHostOptions) {
     ],
     agentExtensions: reg.agentExtensions as ReadonlyMap<string, AgentRoleExtension>,
     getAgentExtensions: (): readonly AgentRoleExtension[] => [...reg.agentExtensions.values()],
+    hiddenInputGenerators: reg.hiddenInputGenerators as ReadonlyMap<string, T.HiddenInputGenerator>,
+    getHiddenInputGenerators: (): readonly T.HiddenInputGenerator[] => [
+      ...reg.hiddenInputGenerators.values(),
+    ],
     getExternalMachineLeases: (machineId?: string): readonly ExternalMachineLease[] => {
       const out: ExternalMachineLease[] = [];
       for (const entry of [...resourceLeaseProviders]) {

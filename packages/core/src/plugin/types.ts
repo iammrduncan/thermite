@@ -362,6 +362,37 @@ export type SocketOpts = R<
     readonly maxPayloadBytes?: number;
   }
 >;
+export type HiddenInputFile = R<{ name: string; content: string | Uint8Array }>;
+export type HiddenInputModelRequest = R<{
+  system: string;
+  prompt: string;
+  maxTokens?: number;
+  jsonSchema?: Record<string, unknown>;
+}>;
+export type HiddenInputPublicArtifact = R<{
+  name: string;
+  bytes: number;
+  readText(): P<string>;
+}>;
+export type HiddenInputGeneratorContext = R<{
+  runId: string;
+  attemptId: string;
+  commitRef: string;
+  diff: string;
+  changedFiles: Strs;
+  publicMetrics: NumMap;
+  publicArtifacts: readonly HiddenInputPublicArtifact[];
+  callModel: (req: HiddenInputModelRequest) => P<{ text: string }>;
+}>;
+export type HiddenInputGeneratorResult = R<{
+  files: readonly HiddenInputFile[];
+  summary?: string;
+}>;
+export type HiddenInputGenerator = R<{
+  id: string;
+  pluginName?: string;
+  generate(ctx: HiddenInputGeneratorContext): P<HiddenInputGeneratorResult | null>;
+}>;
 export type ResourceLeaseProvider = () => readonly ExternalMachineLease[];
 export type PluginRoute = (req: RouteReq) => RouteRes | P<RouteRes>;
 export type PluginSocketHandler = (ws: Sock, req: SockReq) => void | P<void>;
@@ -388,6 +419,7 @@ type A10 = {
   registerArtifactPrepTokenProvider(providerId: string, provider: ArtifactPrepTokenProvider): void;
   registerBootstrapExtension(ext: BootstrapExtension): void;
   registerAgentExtension(ext: AgentRoleExtension): void;
+  registerHiddenInputGenerator(gen: HiddenInputGenerator): void;
   registerResourceLeaseProvider(fn: ResourceLeaseProvider): () => void;
   isOfflineMode(): P<boolean>;
   dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;

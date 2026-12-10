@@ -531,6 +531,12 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "jobs.artifact_upload|PUT|/v1/jobs/:jobId/artifacts/:name|runs|job_token",
+    "Upload a bounded judge-captured attempt artifact verified by scoped job token and SHA-256.",
+    "Binary runner-to-Control upload transport restricted to judge/clean_room job tokens (<= 2 MiB/file, <= 4 MiB/attempt, <= 16 files).",
+    { tryable: false },
+  ),
+  sp(
     "runs.git|GET/POST|/git/runs/:runId.git/*|runs|runs:read",
     "Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository.",
     "Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403).",
@@ -553,6 +559,8 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "logs.facets": { runId: "run_demo", buckets: 24 },
   "logs.context": { entryId: "ev:1", before: 20, after: 20 },
   "attempts.logs": { runId: "run_demo", attemptId: "att_demo", limit: 100 },
+  "attempts.artifacts": { runId: "run_demo", attemptId: "att_demo" },
+  "attempts.artifact_get": { runId: "run_demo", attemptId: "att_demo", name: "summary.json" },
   "llm_requests.list": { runId: "run_demo", limit: 25 },
   "llm_requests.get": { requestId: "req_demo" },
   "explorer.views_list": {},

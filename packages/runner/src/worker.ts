@@ -1,14 +1,34 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, posix as posixPath } from "node:path";
+import {
+  DYNAMIC_HIDDEN_MOUNT_AT,
+  inferAttemptArtifactMime,
+  isValidAttemptArtifactName,
+  MAX_ATTEMPT_ARTIFACT_FILE_BYTES,
+  MAX_ATTEMPT_ARTIFACT_FILES,
+  MAX_ATTEMPT_ARTIFACT_TOTAL_BYTES,
+  MAX_DYNAMIC_HIDDEN_FILES_BYTES,
+} from "@thermite/core/api";
 import { jobMsgId } from "@thermite/core/bus";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   createBuiltinDevicePlugins,
   normalizeDeviceAllocateOptions,
+  parseLastLineHiddenFeedbackCategory,
   parseLastLineMetrics,
 } from "./devices/index.ts";
 import { fetchCommitFromControl } from "./git-fetch.ts";
@@ -76,7 +96,12 @@ type W3 = {
   deviceAcquireWaitMs?: number;
   deviceAcquirePollMs?: number;
 };
-type W4 = { pollTimeoutMs?: number; now?: () => number; onError?: (e: unknown, c: string) => void };
+type W4 = {
+  pollTimeoutMs?: number;
+  now?: () => number;
+  fetch?: typeof globalThis.fetch;
+  onError?: (e: unknown, c: string) => void;
+};
 type W5 = { onWallChecked?: (p: WallCheckProof) => void | Promise<void> };
 export type RunnerWorkerOptions = R<W1 & W2 & W3 & W4 & W5>;
 export type RunnerWorker = {
@@ -227,6 +252,96 @@ export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string, force = 
   return `${ctrl.origin}${ctrlBase}${repo.pathname}${repo.search}`;
 }
 
+export function resolveControlApiUrl(rawUrl: string, controlUrl?: string, force = false): string {
+  const trimmedCtrl = controlUrl?.trim();
+  if (!trimmedCtrl) return rawUrl;
+  const target = URL.parse(rawUrl.trim());
+  const ctrl = URL.parse(trimmedCtrl);
+  if (
+    !target ||
+    !ctrl ||
+    (target.protocol !== "http:" && target.protocol !== "https:") ||
+    (ctrl.protocol !== "http:" && ctrl.protocol !== "https:")
+  ) {
+    return rawUrl;
+  }
+  const targetHost = normalizeHost(target.hostname);
+  const ctrlHost = normalizeHost(ctrl.hostname);
+  const isInternalHost =
+    isWildcardHost(targetHost) || isLoopbackHost(targetHost) || isSingleLabelHost(targetHost);
+  if ((!force && !isInternalHost) || isWildcardHost(ctrlHost)) return rawUrl;
+  const ctrlBase = ctrl.pathname.replace(/\/+$/, "");
+  if (target.origin === ctrl.origin && !ctrlBase) return rawUrl;
+  return `${ctrl.origin}${ctrlBase}${target.pathname}${target.search}`;
+}
+
+function resolveArtifactUploadBaseUrl(
+  job: N.RunnerJobDispatch,
+  runnerControlUrl?: string,
+  force = false,
+): string | null {
+  if (job.artifactUploadUrl?.trim()) {
+    return resolveControlApiUrl(job.artifactUploadUrl.trim(), runnerControlUrl, force).replace(
+      /\/+$/,
+      "",
+    );
+  }
+  const rawBase =
+    runnerControlUrl?.trim() || job.controlUrl?.trim() || job.runtime?.controlUrl?.trim();
+  if (rawBase) {
+    const resolved = resolveControlApiUrl(rawBase, runnerControlUrl, force).replace(/\/+$/, "");
+    return `${resolved}/v1/jobs/${encodeURIComponent(job.jobId)}/artifacts`;
+  }
+  if (job.repoUrl?.trim()) {
+    const resolvedRepo = resolveJobRepoUrl(job.repoUrl.trim(), runnerControlUrl, force);
+    const parsed = URL.parse(resolvedRepo);
+    if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) {
+      const gitIdx = parsed.pathname.indexOf("/git/");
+      const basePath = gitIdx > 0 ? parsed.pathname.slice(0, gitIdx) : "";
+      return `${parsed.origin}${basePath}/v1/jobs/${encodeURIComponent(job.jobId)}/artifacts`;
+    }
+  }
+  return null;
+}
+
+async function stageHiddenDynamicFiles(
+  jobDir: string,
+  files: readonly M.JobHiddenFileSpec[],
+): Promise<string> {
+  const seen = new Set<string>();
+  const decoded: Array<{ name: string; data: Buffer }> = [];
+  let totalBytes = 0;
+  for (const item of files) {
+    if (!item || typeof item.name !== "string" || !isValidAttemptArtifactName(item.name)) {
+      throw new Error(`Invalid hiddenFiles filename "${String(item?.name ?? "")}"`);
+    }
+    if (seen.has(item.name)) {
+      throw new Error(`Duplicate hiddenFiles filename "${item.name}"`);
+    }
+    if (typeof item.contentBase64 !== "string") {
+      throw new Error(`Invalid hiddenFiles contentBase64 for "${item.name}"`);
+    }
+    const buf = Buffer.from(item.contentBase64, "base64");
+    totalBytes += buf.byteLength;
+    if (totalBytes > MAX_DYNAMIC_HIDDEN_FILES_BYTES) {
+      throw new Error(
+        `hiddenFiles decoded payload exceeds ${MAX_DYNAMIC_HIDDEN_FILES_BYTES} byte cap (${totalBytes} bytes)`,
+      );
+    }
+    seen.add(item.name);
+    decoded.push({ name: item.name, data: buf });
+  }
+  const hiddenDynamicDir = join(jobDir, "hidden-dynamic");
+  await mkdir(hiddenDynamicDir, { recursive: true, mode: 0o755 });
+  for (const item of decoded) {
+    const filePath = join(hiddenDynamicDir, item.name);
+    await writeFile(filePath, item.data, { mode: 0o444 });
+    await chmod(filePath, 0o444);
+  }
+  await chmod(hiddenDynamicDir, 0o555);
+  return hiddenDynamicDir;
+}
+
 export async function runActiveWallSelfTest(
   wall: P.WallPlugin,
   override?: P.WallSelfTestTargets,
@@ -356,6 +471,7 @@ type JobPathScrub = R<{
   scratchDir: string;
   jobDir: string;
   hiddenDir?: string;
+  hiddenDynamicDir?: string;
 }>;
 type RawStepDiag = R<{ stdout: string; stderr: string; fallback: string }>;
 
@@ -622,6 +738,9 @@ function summarizeErrorLine(combinedDiag: string, maxLen = MAX_JOB_ERROR_LINE_LE
 
 function scrubJobPathsForHash(text: string, paths: JobPathScrub): string {
   let out = text;
+  if (paths.hiddenDynamicDir) {
+    out = out.replaceAll(paths.hiddenDynamicDir, DYNAMIC_HIDDEN_MOUNT_AT);
+  }
   if (paths.hiddenDir) out = out.replaceAll(paths.hiddenDir, DEFAULT_HIDDEN_MOUNT_AT);
   return out
     .replaceAll(paths.workspaceDir, "/workspace")
@@ -1014,6 +1133,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     let prepared: PreparedRuntime | null = null;
     let preparedBuildCache: PreparedBuildCache | null = null;
     let hiddenRepoDir: string | null = null;
+    let hiddenDynamicDir: string | null = null;
     let zone: P.Zone | null = null;
     let seq = 0;
     let live: Promise<void> = Promise.resolve();
@@ -1167,11 +1287,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       }
       const hasHiddenInputs =
         job.hiddenRepo !== undefined ||
-        (job.hiddenMounts !== undefined && job.hiddenMounts.length > 0);
+        (job.hiddenMounts !== undefined && job.hiddenMounts.length > 0) ||
+        (job.hiddenFiles !== undefined && job.hiddenFiles.length > 0);
       const isHiddenAllowedRole =
         job.executionRole === "judge" || job.executionRole === "clean_room";
       if (hasHiddenInputs && (job.kind === "worker_preview" || !isHiddenAllowedRole)) {
-        const detail = `FORBIDDEN: hiddenRepo and hiddenMounts are restricted to judge/clean_room jobs (got kind=${job.kind}, executionRole=${job.executionRole ?? "unset"})`;
+        const detail = `FORBIDDEN: hiddenRepo and hiddenMounts (and hiddenFiles) are restricted to judge/clean_room jobs (got kind=${job.kind}, executionRole=${job.executionRole ?? "unset"})`;
         return {
           jobId,
           runId,
@@ -1229,6 +1350,27 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           signal: ac.signal,
         });
       }
+      if (job.hiddenFiles && job.hiddenFiles.length > 0) {
+        try {
+          hiddenDynamicDir = await stageHiddenDynamicFiles(jobDir, job.hiddenFiles);
+        } catch (stageErr) {
+          const detail = stageErr instanceof Error ? stageErr.message : String(stageErr);
+          return {
+            jobId,
+            runId,
+            machineId,
+            outcome: "invalid",
+            errorCode: "VALIDATION_ERROR",
+            errorHash: sha256(detail),
+            error: detail,
+            finishedAt: now(),
+          };
+        }
+        if (hiddenRepoDir && hiddenMountAt === DEFAULT_HIDDEN_MOUNT_AT) {
+          // Ensure /judge-hidden/dynamic mountpoint exists inside the :ro hiddenRepo bind mount.
+          await mkdir(join(hiddenRepoDir, "dynamic"), { recursive: true });
+        }
+      }
       if (job.runtime) {
         const prepRemainingMs = Math.max(1, deadlineAt - now());
         const clampedRuntime =
@@ -1275,6 +1417,9 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         ...(hiddenRepoDir && hiddenMountAt
           ? [{ kind: "bind" as const, source: hiddenRepoDir, target: hiddenMountAt }]
           : []),
+        ...(hiddenDynamicDir
+          ? [{ kind: "bind" as const, source: hiddenDynamicDir, target: DYNAMIC_HIDDEN_MOUNT_AT }]
+          : []),
         ...validatedHiddenMounts,
       ];
       // Clean-room confirmation jobs MUST NEVER attach any :rw build-cache mounts.
@@ -1290,7 +1435,11 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       }
       let effectiveCacheMounts: readonly P.WallCacheMount[] = requestedCacheMounts;
       if (requestedCacheMounts.length > 0 && typeof provisioner.prepareBuildCache === "function") {
-        const blockedCacheTargets = new Set<string>(["/workspace", DEFAULT_HIDDEN_MOUNT_AT]);
+        const blockedCacheTargets = new Set<string>([
+          "/workspace",
+          DEFAULT_HIDDEN_MOUNT_AT,
+          DYNAMIC_HIDDEN_MOUNT_AT,
+        ]);
         for (const ro of readOnlyMounts) {
           const tgt = typeof ro === "string" ? ro : ro.target;
           if (tgt.startsWith("/")) {
@@ -1342,13 +1491,22 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         wall.capabilities.boundary === "container"
           ? "/workspace/.thermite-artifacts"
           : attemptArtifactsDir;
-      const hiddenEnv: Record<string, string> =
-        hiddenRepoDir && hiddenMountAt
+      const hiddenEnv: Record<string, string> = {
+        ...(hiddenRepoDir && hiddenMountAt
           ? {
               THERMITE_HIDDEN_DIR:
                 wall.capabilities.boundary === "container" ? hiddenMountAt : hiddenRepoDir,
             }
-          : {};
+          : {}),
+        ...(hiddenDynamicDir
+          ? {
+              THERMITE_HIDDEN_DYNAMIC_DIR:
+                wall.capabilities.boundary === "container"
+                  ? DYNAMIC_HIDDEN_MOUNT_AT
+                  : hiddenDynamicDir,
+            }
+          : {}),
+      };
       const hasContainerBuildCache =
         !isCleanRoom &&
         wall.capabilities.boundary === "container" &&
@@ -1381,6 +1539,120 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         scratchDir,
         jobDir,
         ...(hiddenRepoDir ? { hiddenDir: hiddenRepoDir } : {}),
+        ...(hiddenDynamicDir ? { hiddenDynamicDir } : {}),
+      };
+
+      const uploadAttemptArtifacts = async (): Promise<{
+        uploadedArtifacts: M.UploadedAttemptArtifact[];
+        artifactWarnings: string[];
+      }> => {
+        const uploadedArtifacts: M.UploadedAttemptArtifact[] = [];
+        const artifactWarnings: string[] = [];
+        if (!isHiddenAllowedRole || job.kind === "worker_preview" || !job.attemptId || !jobToken) {
+          return { uploadedArtifacts, artifactWarnings };
+        }
+        const uploadBaseUrl = resolveArtifactUploadBaseUrl(
+          job,
+          opts.controlUrl,
+          opts.forceControlGitProxy,
+        );
+        if (!uploadBaseUrl) return { uploadedArtifacts, artifactWarnings };
+        let names: string[];
+        try {
+          names = (await readdir(attemptArtifactsDir)).sort((a, b) => a.localeCompare(b));
+        } catch {
+          return { uploadedArtifacts, artifactWarnings };
+        }
+        if (names.length === 0) return { uploadedArtifacts, artifactWarnings };
+        const fetchImpl = opts.fetch ?? globalThis.fetch;
+        let totalBytes = 0;
+        for (const name of names) {
+          if (!isValidAttemptArtifactName(name)) {
+            artifactWarnings.push(`Skipped attempt artifact "${name}": invalid flat filename.`);
+            continue;
+          }
+          const fullPath = join(attemptArtifactsDir, name);
+          let st: Awaited<ReturnType<typeof lstat>>;
+          try {
+            st = await lstat(fullPath);
+          } catch {
+            artifactWarnings.push(`Skipped attempt artifact "${name}": could not stat entry.`);
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile()) {
+            artifactWarnings.push(
+              `Skipped attempt artifact "${name}": only regular non-symlink files are allowed.`,
+            );
+            continue;
+          }
+          if (st.size > MAX_ATTEMPT_ARTIFACT_FILE_BYTES) {
+            artifactWarnings.push(
+              `Skipped attempt artifact "${name}": exceeds ${MAX_ATTEMPT_ARTIFACT_FILE_BYTES} byte per-file cap (${st.size} bytes).`,
+            );
+            continue;
+          }
+          if (uploadedArtifacts.length >= MAX_ATTEMPT_ARTIFACT_FILES) {
+            artifactWarnings.push(
+              `Skipped attempt artifact "${name}": exceeds max ${MAX_ATTEMPT_ARTIFACT_FILES} files per job.`,
+            );
+            continue;
+          }
+          if (totalBytes + st.size > MAX_ATTEMPT_ARTIFACT_TOTAL_BYTES) {
+            artifactWarnings.push(
+              `Skipped attempt artifact "${name}": exceeds ${MAX_ATTEMPT_ARTIFACT_TOTAL_BYTES} byte total attempt cap.`,
+            );
+            continue;
+          }
+          let data: Buffer;
+          try {
+            data = await readFile(fullPath);
+          } catch {
+            artifactWarnings.push(`Skipped attempt artifact "${name}": failed to read file.`);
+            continue;
+          }
+          if (
+            data.byteLength > MAX_ATTEMPT_ARTIFACT_FILE_BYTES ||
+            totalBytes + data.byteLength > MAX_ATTEMPT_ARTIFACT_TOTAL_BYTES
+          ) {
+            artifactWarnings.push(
+              `Skipped attempt artifact "${name}": size exceeded upload limits after read.`,
+            );
+            continue;
+          }
+          const shaHex = createHash("sha256").update(data).digest("hex");
+          const mime = inferAttemptArtifactMime(name);
+          const putUrl = `${uploadBaseUrl}/${encodeURIComponent(name)}`;
+          try {
+            const putRes = await fetchImpl(putUrl, {
+              method: "PUT",
+              headers: {
+                authorization: `Bearer ${jobToken}`,
+                "content-type": mime,
+                "x-thermite-sha256": shaHex,
+              },
+              body: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+              signal: ac.signal,
+            });
+            if (!putRes.ok) {
+              const errBody = (await putRes.text().catch(() => "")).slice(0, 160);
+              artifactWarnings.push(
+                `Failed to upload attempt artifact "${name}" (HTTP ${putRes.status}${errBody ? `: ${errBody}` : ""}).`,
+              );
+              continue;
+            }
+            totalBytes += data.byteLength;
+            uploadedArtifacts.push({
+              name,
+              sha256: shaHex,
+              bytes: data.byteLength,
+              mime,
+            });
+          } catch (uploadErr) {
+            const msg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+            artifactWarnings.push(`Failed to upload attempt artifact "${name}": ${msg}`);
+          }
+        }
+        return { uploadedArtifacts, artifactWarnings };
       };
 
       if (job.steps && job.steps.length > 0) {
@@ -1552,6 +1824,10 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
                   : failedNormalized.join("\n"),
               )
             : undefined;
+        const artUpload = await uploadAttemptArtifacts();
+        const hiddenFeedbackCategory = isHiddenAllowedRole
+          ? parseLastLineHiddenFeedbackCategory(combinedStdout)
+          : undefined;
         return {
           jobId,
           runId,
@@ -1565,6 +1841,13 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           ...runtimeMeta,
           stepResults: boundedStepResults,
           artifactsDigest,
+          ...(artUpload.uploadedArtifacts.length
+            ? { uploadedArtifacts: artUpload.uploadedArtifacts }
+            : {}),
+          ...(artUpload.artifactWarnings.length
+            ? { artifactWarnings: artUpload.artifactWarnings }
+            : {}),
+          ...(hiddenFeedbackCategory ? { hiddenFeedbackCategory } : {}),
           finishedAt: now(),
         };
       }
@@ -1592,7 +1875,25 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             }
           : {};
       const m = metrics ? { metrics } : {};
-      return { ...base, ...err, ...m, ...runtimeMeta, artifactsDigest, finishedAt: now() };
+      const artUpload = await uploadAttemptArtifacts();
+      const hiddenFeedbackCategory = isHiddenAllowedRole
+        ? parseLastLineHiddenFeedbackCategory(ex.stdout)
+        : undefined;
+      return {
+        ...base,
+        ...err,
+        ...m,
+        ...runtimeMeta,
+        artifactsDigest,
+        ...(artUpload.uploadedArtifacts.length
+          ? { uploadedArtifacts: artUpload.uploadedArtifacts }
+          : {}),
+        ...(artUpload.artifactWarnings.length
+          ? { artifactWarnings: artUpload.artifactWarnings }
+          : {}),
+        ...(hiddenFeedbackCategory ? { hiddenFeedbackCategory } : {}),
+        finishedAt: now(),
+      };
     } catch (err) {
       await live;
       const error = err instanceof Error ? err.message : String(err);
@@ -1609,6 +1910,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       if (preparedBuildCache)
         await preparedBuildCache.release().catch(onErr("build_cache_release"));
       if (prepared) await prepared.release().catch(onErr("runtime_release"));
+      if (hiddenDynamicDir) {
+        await chmod(hiddenDynamicDir, 0o755).catch(() => {});
+        await rm(hiddenDynamicDir, { recursive: true, force: true }).catch(
+          onErr("hidden_dynamic_cleanup"),
+        );
+      }
       if (hiddenRepoDir) {
         await rm(hiddenRepoDir, { recursive: true, force: true }).catch(onErr("hidden_cleanup"));
       }

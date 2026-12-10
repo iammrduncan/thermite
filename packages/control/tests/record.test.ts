@@ -26,13 +26,13 @@ const BASE_CONFIG: RunConfig = {
   gitPolicy: { onChampion: "none" },
 };
 
-test("migrateControlDb creates all 29 tables and is idempotent", async () => {
+test("migrateControlDb creates all 30 tables and is idempotent", async () => {
   const sql = await createTestPgSql();
   try {
     await migrateControlDb(sql);
     await migrateControlDb(sql);
 
-    assert.equal(CONTROL_TABLES.length, 29);
+    assert.equal(CONTROL_TABLES.length, 30);
     const rows = await sql<{ tablename: string }>`
       SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
     `;

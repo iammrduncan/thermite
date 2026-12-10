@@ -53,6 +53,7 @@ import {
   ObservabilitySettingsSchema,
   QuerySpecSchema,
 } from "../telemetry/index.ts";
+import { isValidAttemptArtifactName } from "./artifacts.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
 export type {
@@ -147,9 +148,10 @@ const isMid = (v: string) =>
   utf8.encode(v).length <= 1024 && [...v].every((c) => c.charCodeAt(0) >= 32 && c !== "\x7f");
 const mIdStr = s.trim().min(1).max(1024).refine(isMid, "Invalid modelId");
 const pIdStr = s.trim().min(1).max(128);
-const rolesOf = <V extends z.ZodType>(v: V) => o({ worker: v, advisor: v, research: v }).strict();
+const rolesOf = <V extends z.ZodType>(v: V) =>
+  o({ worker: v, advisor: v, research: v, judge: v }).strict();
 export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh"]);
-export const ModelRoleSchema = e(["worker", "advisor", "research"]);
+export const ModelRoleSchema = e(["worker", "advisor", "research", "judge"]);
 export const ModelApplyModeSchema = e(["next_attempt", "apply_now"]);
 const [efO, pO, mO] = [ReasoningEffortSchema.optional(), pIdStr.optional(), mIdStr.optional()];
 const efN = ReasoningEffortSchema.nullable().optional();
@@ -1733,6 +1735,7 @@ const rO = Run.extend({
   research: ResearchProgressSchema.optional(),
   campaignProgress: CampaignProgressOutSchema.optional(),
   runtime: CampaignRuntimeSchema.optional(),
+  extensions: CampaignExtensionsSchema.optional(),
   modeRequirements: ModeRuntimeRequirementsSchema.optional(),
   activeCampaignRevision: uInt,
   teacherIntervalMs: uInt,
@@ -2545,6 +2548,32 @@ const attLogsO = o({
   retentionDays: z.number().int().positive(),
   maxJobLogBytes: z.number().int().positive(),
 });
+export const AttemptArtifactSummarySchema = o({
+  name: s,
+  sha256: s,
+  bytes: nnInt,
+  mime: s,
+  createdAt: s,
+});
+export type AttemptArtifactSummary = z.output<typeof AttemptArtifactSummarySchema>;
+const attArtsI = o({ runId: id, attemptId: id });
+const attArtsO = o({ artifacts: arr(AttemptArtifactSummarySchema) });
+const attArtGetI = o({
+  runId: id,
+  attemptId: id,
+  name: s.refine(isValidAttemptArtifactName, "Invalid attempt artifact filename."),
+});
+const attArtGetO = o({
+  runId: s,
+  attemptId: s,
+  name: s,
+  sha256: s,
+  bytes: nnInt,
+  mime: s,
+  encoding: lit("base64"),
+  contentBase64: s,
+  createdAt: s,
+});
 const llmReqListI = o({
   runId: s.min(1).max(128).optional(),
   campaignId: s.min(1).max(128).optional(),
@@ -3056,6 +3085,26 @@ export const CORE_ACTIONS = [
     `GET ${AP}/logs|runs:read|Inspect durable stdout, stderr, and optional agent trace logs for an attempt.`,
     attLogsI,
     attLogsO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+  })(
+    "attempts.artifacts",
+    `GET ${AP}/artifacts|runs:read|List bounded judge-captured artifacts for an attempt.`,
+    attArtsI,
+    attArtsO,
+  ),
+  mk({
+    idempotent: true,
+    mcp: { readOnly: true },
+    deferScopeToHandler: true,
+  })(
+    "attempts.artifact_get",
+    `GET ${AP}/artifacts/:name|runs:read|Fetch a judge-captured artifact for an attempt (raw bytes over REST; base64 JSON envelope via MCP or x-thermite-artifact-format: json).`,
+    attArtGetI,
+    attArtGetO,
   ),
   act("attempts.rejudge", `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`, aW, rjO),
   ds(

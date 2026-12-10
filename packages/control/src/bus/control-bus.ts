@@ -35,6 +35,7 @@ import type {
   MachineDeviceProbe,
   MachineRuntimeCapabilities,
   MetricSamples,
+  UploadedAttemptArtifact,
 } from "@thermite/core/machine";
 import type { MachineArtifactOpSpec } from "@thermite/core/plugin";
 import { type NatsUsersConfigOptions, renderNatsUsersConfig } from "./nats-config.ts";
@@ -77,6 +78,8 @@ export type JobDispatchPayload = JobSpec &
   R<{
     repoUrl?: string;
     jobToken?: string;
+    controlUrl?: string;
+    artifactUploadUrl?: string;
     command?: readonly string[];
     steps?: readonly JobStepSpec[];
     runtime?: JobDispatchRuntime;
@@ -99,6 +102,9 @@ export type JobResultMessage = R<{
   errorCode?: string;
   metrics?: MetricSamples;
   artifactsDigest?: string;
+  uploadedArtifacts?: readonly UploadedAttemptArtifact[];
+  artifactWarnings?: readonly string[];
+  hiddenFeedbackCategory?: string;
   exitCode?: number | null;
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;

@@ -1497,6 +1497,15 @@ function handleCoreAction(
     case "attempts.invalidate":
       return { body: { attemptId: str(input.attemptId), invalidated: true } };
 
+    case "attempts.artifacts":
+      return { body: { artifacts: [] } };
+
+    case "attempts.artifact_get":
+      return {
+        status: 404,
+        body: { error: { code: "NOT_FOUND", message: "Attempt artifact not found." } },
+      };
+
     case "promotions.approve":
       return { body: { attemptId: str(input.attemptId), promoted: true } };
 

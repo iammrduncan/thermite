@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import type { ExecutionRole } from "@thermite/core/machine";
 import type { PluginSql } from "@thermite/core/plugin";
 import { evaluatePolicy, isGrantActive, type PolicyGrant } from "@thermite/core/policy";
 import {
@@ -31,10 +32,19 @@ export type JobTokenIssueParams = Readonly<{
   repoId: string;
   ttlMs?: number;
   hidden?: boolean;
+  executionRole?: ExecutionRole;
+}>;
+export type ValidatedJobToken = Readonly<{
+  jobId: string;
+  machineId: string;
+  repoId: string;
+  hidden: boolean;
+  executionRole?: ExecutionRole;
 }>;
 export type JobTokenStore = {
   issue(params: JobTokenIssueParams): string;
   validate(token: string, repoId: string): boolean;
+  validateForJob(token: string, jobId: string): ValidatedJobToken | null;
   revoke(token: string): void;
 };
 export type JobTokenStoreOptions = Readonly<{
@@ -173,6 +183,7 @@ type GitTokenV2Payload = {
   e: number;
   n: string;
   h?: 1;
+  x?: ExecutionRole;
 };
 
 export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore {
@@ -182,7 +193,14 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
   const isJobFinished = opts?.isJobFinished;
   const map = new Map<
     string,
-    { repoId: string; jobId: string; expiresAt: number; hidden: boolean }
+    {
+      repoId: string;
+      jobId: string;
+      machineId: string;
+      expiresAt: number;
+      hidden: boolean;
+      executionRole?: ExecutionRole;
+    }
   >();
   const revoked = new Map<string, number>();
 
@@ -239,13 +257,21 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
           e: expiresAt,
           n: randomBytes(8).toString("base64url"),
           ...(isHidden ? { h: 1 } : {}),
+          ...(p.executionRole ? { x: p.executionRole } : {}),
         };
         const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
         const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
         return `${TOKEN_V2_PREFIX}${payloadB64}.${sigB64}`;
       }
       const token = `thm_git_${randomBytes(24).toString("base64url")}`;
-      map.set(hashTok(token), { repoId: p.repoId, jobId: p.jobId, expiresAt, hidden: isHidden });
+      map.set(hashTok(token), {
+        repoId: p.repoId,
+        jobId: p.jobId,
+        machineId: p.machineId,
+        expiresAt,
+        hidden: isHidden,
+        ...(p.executionRole ? { executionRole: p.executionRole } : {}),
+      });
       return token;
     },
     validate(token, repoId) {
@@ -279,6 +305,47 @@ export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore 
         return false;
       }
       return true;
+    },
+    validateForJob(token, jobId) {
+      const ts = now();
+      if (token.startsWith(TOKEN_V2_PREFIX)) {
+        const key = hashTok(token);
+        const revExp = revoked.get(key);
+        if (revExp !== undefined) {
+          if (revExp <= ts) revoked.delete(key);
+          else return null;
+        }
+        const payload = parseV2(token);
+        if (!payload) return null;
+        if (payload.e <= ts || payload.j !== jobId) return null;
+        if (isJobFinished?.(payload.j)) return null;
+        return {
+          jobId: payload.j,
+          machineId: payload.m,
+          repoId: payload.r,
+          hidden: payload.h === 1,
+          ...(payload.x ? { executionRole: payload.x } : {}),
+        };
+      }
+      const key = hashTok(token);
+      const entry = map.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt <= ts) {
+        map.delete(key);
+        return null;
+      }
+      if (entry.jobId !== jobId) return null;
+      if (isJobFinished?.(entry.jobId)) {
+        map.delete(key);
+        return null;
+      }
+      return {
+        jobId: entry.jobId,
+        machineId: entry.machineId,
+        repoId: entry.repoId,
+        hidden: entry.hidden,
+        ...(entry.executionRole ? { executionRole: entry.executionRole } : {}),
+      };
     },
     revoke(token) {
       const key = hashTok(token);

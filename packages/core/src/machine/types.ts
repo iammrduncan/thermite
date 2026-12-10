@@ -79,7 +79,7 @@ export type AuditTimeoutAction = "proceed" | "need_owner";
 export type VerdictOutcome = "pass" | "fail" | "improve" | "regress" | "neutral" | "invalid";
 export type GitAction = "push" | "pr" | "tag" | "none";
 export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
-export type ModelRole = "worker" | "advisor" | "research";
+export type ModelRole = "worker" | "advisor" | "research" | "judge";
 export type ModelApplyMode = "next_attempt" | "apply_now";
 export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutable";
 export type CampaignRevisionTier = "initial" | "bootstrap" | "runtime" | "scope" | "judge";
@@ -571,6 +571,16 @@ export type JobHiddenRepoSpec = R<{
   mountAt?: string;
 }>;
 export type JobHiddenMountSpec = ReadOnlyMount;
+export type JobHiddenFileSpec = R<{
+  name: string;
+  contentBase64: string;
+}>;
+export type UploadedAttemptArtifact = R<{
+  name: string;
+  sha256: string;
+  bytes: number;
+  mime: string;
+}>;
 type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string };
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
 type Job3 = {
@@ -581,6 +591,7 @@ type Job3 = {
   cacheMounts?: readonly WallCacheMount[];
   hiddenRepo?: JobHiddenRepoSpec;
   hiddenMounts?: readonly JobHiddenMountSpec[];
+  hiddenFiles?: readonly JobHiddenFileSpec[];
   cleanRoom?: boolean;
   resourceLease?: ResourceLease;
 };

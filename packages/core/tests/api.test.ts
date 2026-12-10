@@ -488,6 +488,28 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     }),
     "attempts.rejudge": (i) => ({ runId: i.runId, attemptId: i.attemptId, jobId: "job-9" }),
     "attempts.invalidate": (i) => ({ runId: i.runId, attemptId: i.attemptId, invalidated: true }),
+    "attempts.artifacts": () => ({
+      artifacts: [
+        {
+          name: "report.json",
+          sha256: "a".repeat(64),
+          bytes: 18,
+          mime: "application/json",
+          createdAt: "2026-12-10T00:00:00Z",
+        },
+      ],
+    }),
+    "attempts.artifact_get": (i) => ({
+      runId: i.runId,
+      attemptId: i.attemptId,
+      name: i.name,
+      sha256: "a".repeat(64),
+      bytes: 18,
+      mime: "application/json",
+      encoding: "base64" as const,
+      contentBase64: "eyJvayI6dHJ1ZX0=",
+      createdAt: "2026-12-10T00:00:00Z",
+    }),
     "promotions.approve": (i) => ({ runId: i.runId, attemptId: i.attemptId, promoted: true }),
     "needs.list": () => ({
       needs: [
@@ -930,6 +952,8 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "attempts.logs": { runId: "run-1", attemptId: "att-1", limit: 100 },
   "attempts.rejudge": { runId: "run-1", attemptId: "att-1", reason: "verify thermal drift" },
   "attempts.invalidate": { runId: "run-1", attemptId: "att-1", reason: "stale harness" },
+  "attempts.artifacts": { runId: "run-1", attemptId: "att-1" },
+  "attempts.artifact_get": { runId: "run-1", attemptId: "att-1", name: "report.json" },
   "promotions.approve": { runId: "run-1", attemptId: "att-1", note: "verified" },
   "needs.list": { runId: "run-1", status: "open" },
   "needs.resolve": { needId: "need-1", runId: "run-1", resolution: "approve" },
@@ -1018,7 +1042,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 86);
+    assert.equal(CORE_ACTIONS.length, 88);
 
     const names = new Set<string>();
     const routes = new Set<string>();

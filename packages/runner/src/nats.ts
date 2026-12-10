@@ -72,7 +72,14 @@ export type RunnerJobRuntimeSpec = R<{
   artifactPrepToken?: string;
   controlUrl?: string;
 }>;
-type J1 = { machineId?: string; repoUrl?: string; jobToken?: string; limits?: Limits };
+type J1 = {
+  machineId?: string;
+  repoUrl?: string;
+  jobToken?: string;
+  controlUrl?: string;
+  artifactUploadUrl?: string;
+  limits?: Limits;
+};
 type J2 = {
   command?: readonly string[];
   env?: R<Record<string, string>>;
@@ -103,6 +110,9 @@ type R2 = {
 type R3 = {
   metrics?: M.MetricSamples;
   artifactsDigest?: string;
+  uploadedArtifacts?: readonly M.UploadedAttemptArtifact[];
+  artifactWarnings?: readonly string[];
+  hiddenFeedbackCategory?: string;
   finishedAt?: number;
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;

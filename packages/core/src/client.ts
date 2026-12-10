@@ -15,6 +15,12 @@ export type CallOptions = {
   readonly headers?: Readonly<Record<string, string>>;
 };
 export type PluginHttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
+export type AttemptArtifactBinaryResult = Readonly<{
+  bytes: Uint8Array;
+  mime: string;
+  sha256: string | null;
+  etag: string | null;
+}>;
 export type ThermiteClient = {
   call<K extends A.CoreActionName>(
     name: K,
@@ -32,6 +38,10 @@ export type ThermiteClient = {
     input?: Record<string, unknown>,
     opts?: CallOptions,
   ): Promise<T>;
+  fetchAttemptArtifact?(
+    input: A.InputOf<"attempts.artifact_get">,
+    opts?: CallOptions,
+  ): Promise<AttemptArtifactBinaryResult>;
 };
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -87,6 +97,7 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
     const isQuery = def.http.method === "GET" || def.http.method === "DELETE";
     const headers: Record<string, string> = {
       accept: "application/json",
+      ...(def.name === "attempts.artifact_get" ? { "x-thermite-artifact-format": "json" } : {}),
       ...options.headers,
       ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
       ...opts?.headers,
@@ -166,9 +177,52 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
     return payload as T;
   }
 
+  async function fetchAttemptArtifact(
+    input: A.InputOf<"attempts.artifact_get">,
+    opts?: CallOptions,
+  ): Promise<AttemptArtifactBinaryResult> {
+    const def = getCoreAction("attempts.artifact_get") as A.AnyActionDef;
+    const pIn = def.input.safeParse(input);
+    if (!pIn.success)
+      fail("VALIDATION_ERROR", 'Invalid input: "attempts.artifact_get".', pIn.error.issues);
+    const fields = pIn.data as { runId: string; attemptId: string; name: string };
+    const path = `/v1/runs/${encodeURIComponent(fields.runId)}/attempts/${encodeURIComponent(fields.attemptId)}/artifacts/${encodeURIComponent(fields.name)}`;
+    const headers: Record<string, string> = {
+      ...options.headers,
+      ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+      ...opts?.headers,
+    };
+    const res = await fetchImpl(`${baseUrl}${path}`, {
+      method: "GET",
+      headers,
+      ...(!options.token ? { credentials: "same-origin" } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      let payload: unknown;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = { message: text };
+        }
+      }
+      throw mapHttpError(res.status, "attempts.artifact_get", payload);
+    }
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return {
+      bytes: buf,
+      mime: res.headers.get("content-type") ?? "application/octet-stream",
+      sha256: res.headers.get("x-thermite-sha256"),
+      etag: res.headers.get("etag"),
+    };
+  }
+
   return {
     call: (n, i, o) => invoke(getCoreAction(n) as A.AnyActionDef, i, o),
     callAction: (d, i, o) => invoke(d as A.AnyActionDef, i, o),
     callPlugin,
+    fetchAttemptArtifact,
   };
 }

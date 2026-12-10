@@ -39,6 +39,13 @@ import {
 } from "./agent-extensions.ts";
 import { sanitizeJobStepResults } from "./diagnostics.ts";
 import {
+  createJudgeGeneratorModelCaller,
+  extractPublicMetrics,
+  findEnabledHiddenInputGenerators,
+  type JudgeGeneratorModelCaller,
+  runDynamicHiddenStage,
+} from "./dynamic-hidden.ts";
+import {
   evaluateGuards,
   type GoalCheckOutcome,
   type JudgeEvalExtras,
@@ -72,6 +79,7 @@ type JC3 = {
   executionRole?: M.ExecutionRole;
   cleanRoom?: boolean;
   includeHidden?: boolean;
+  hiddenFiles?: readonly M.JobHiddenFileSpec[];
   resourceLease?: M.ResourceLease;
   runSignal?: AbortSignal;
   rawCommand?: boolean;
@@ -91,6 +99,9 @@ type JR2 = {
   durationMs?: number;
   output?: string;
   truncated?: boolean;
+  uploadedArtifacts?: readonly M.UploadedAttemptArtifact[];
+  artifactWarnings?: readonly string[];
+  hiddenFeedbackCategory?: string;
 };
 export type JobRunResult = R<JR1 & JR2>;
 export type JobRunner = (job: M.JobSpec, ctx: JobRunContext) => Promise<JobRunResult>;
@@ -210,6 +221,7 @@ const NON_WORKER_STEER_ROLES: ReadonlySet<string> = new Set([
   "combiner",
   "bootstrap",
   "planner",
+  "judge_generator",
 ]);
 
 function isNonWorkerSteerRole(role: string | undefined): boolean {
@@ -530,6 +542,11 @@ type D6 = {
   getAgentExtensionApprovals?: GetAgentExtensionApprovalsFn;
   isOfflineMode?: IsOfflineModeFn;
   getCampaignExtensions?: GetCampaignExtensionsFn;
+  listAttemptArtifacts?: (
+    runId: string,
+    attemptId: string,
+  ) => Promise<readonly P.HiddenInputPublicArtifact[]>;
+  callJudgeGeneratorModel?: JudgeGeneratorModelCaller;
 };
 export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
@@ -589,6 +606,7 @@ type MSpec = MS1 & {
   maxBlocks?: number;
   scoreMetric?: string;
   heldOutCases?: Strs;
+  hiddenFeedback?: "binary" | "category";
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
@@ -2587,6 +2605,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       effectiveLease !== undefined
         ? { ...spec, deviceIds: resolvedDeviceIds, resourceLease: effectiveLease }
         : { ...spec, deviceIds: resolvedDeviceIds };
+    const { hiddenFiles: _dropSpecHiddenFiles, ...dispatchableSpec } = specWithLease;
 
     const slotWaitDeadline = now() + Math.max(timeoutMs, 60_000);
     const previewReconnectGraceMs = Math.max(0, deps.previewReconnectGraceMs ?? 30_000);
@@ -2718,7 +2737,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         type: "job.dispatched",
         jobId,
         machineId,
-        ...specWithLease,
+        ...dispatchableSpec,
         deadlineAt,
       });
       const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
@@ -2787,7 +2806,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
     let res: JobRunResult;
     try {
-      res = await deps.runJob({ ...specWithLease, jobId, deadlineAt }, ctx);
+      res = await deps.runJob({ ...dispatchableSpec, jobId, deadlineAt }, ctx);
     } catch (err) {
       if (st().jobs[jobId]?.status !== "finished") {
         const errText = M.sanitizeJobError(err instanceof Error ? err.message : String(err));
@@ -2807,8 +2826,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       runtimeImageDigest,
       runtimeCacheHit,
       stepResults: rawStepResults,
+      uploadedArtifacts,
+      artifactWarnings,
     } = res;
-    const error = M.sanitizeJobError(res.error);
+    const rawError = M.sanitizeJobError(res.error);
+    const error =
+      ctx.hiddenFiles?.length && outcome !== "ok" ? "Dynamic hidden verification failed" : rawError;
     const stepResults = sanitizeJobStepResults(rawStepResults);
     if (st().jobs[jobId]?.status !== "finished") {
       await dispatch({
@@ -2821,6 +2844,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
         ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
         ...(stepResults !== undefined ? { stepResults } : {}),
+        ...(uploadedArtifacts?.length ? { uploadedArtifacts } : {}),
+        ...(artifactWarnings?.length ? { artifactWarnings } : {}),
       });
     }
     return {
@@ -5166,14 +5191,51 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     ref: string,
     on?: M.VerdictOutcome,
     prov?: EpochProv,
+    eventExtra?: R<{
+      metrics?: R<Record<string, number>>;
+      dynamicSummary?: string;
+      heldOutOk?: number;
+      verdictDetailsPatch?: R<Record<string, unknown>>;
+    }>,
   ) {
-    const { verdict, judgePlugin, judgeVersion } = await j.evaluate(ctx);
+    const { verdict: rawVerdict, judgePlugin, judgeVersion } = await j.evaluate(ctx);
+    const verdict: M.Verdict = eventExtra?.verdictDetailsPatch
+      ? {
+          ...rawVerdict,
+          details: {
+            ...(rawVerdict.details && typeof rawVerdict.details === "object"
+              ? rawVerdict.details
+              : {}),
+            ...eventExtra.verdictDetailsPatch,
+          },
+        }
+      : rawVerdict;
     const { runId, attemptId, rejudgeOf } = ctx;
+    const eventMetrics: Record<string, number> = {
+      ...extractPublicMetrics(ctx.candidateMetrics),
+      ...(verdict.metrics?.extra ?? {}),
+      ...(verdict.metrics?.primary !== undefined && Number.isFinite(verdict.metrics.primary)
+        ? { primary: verdict.metrics.primary }
+        : {}),
+      ...(eventExtra?.metrics ?? {}),
+    };
+    const eventHeldOutOk =
+      eventExtra?.heldOutOk ??
+      (typeof ctx.candidateMetrics?.heldOutOk === "number"
+        ? ctx.candidateMetrics.heldOutOk
+        : typeof verdict.metrics?.extra?.heldOutOk === "number"
+          ? verdict.metrics.extra.heldOutOk
+          : undefined);
     const jEv = { type: "attempt.judged" as const, runId, attemptId, verdict, judgePlugin };
     await dispatch({
       ...jEv,
       judgeVersion,
       rejudgeOf,
+      ...(Object.keys(eventMetrics).length > 0 ? { metrics: eventMetrics } : {}),
+      ...(eventExtra?.dynamicSummary !== undefined
+        ? { dynamicSummary: eventExtra.dynamicSummary }
+        : {}),
+      ...(eventHeldOutOk !== undefined ? { heldOutOk: eventHeldOutOk } : {}),
       ...(prov?.campaignRevision !== undefined ? { campaignRevision: prov.campaignRevision } : {}),
       ...(prov?.judgeEpoch !== undefined ? { judgeEpoch: prov.judgeEpoch } : {}),
       ...(prov?.judgeDigest !== undefined ? { judgeDigest: prov.judgeDigest } : {}),
@@ -5684,10 +5746,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
         }
         const j1 = { runId, attemptId, mode: "hill_climb" as const };
-        const j2 = {
-          baselineMetrics: meas.baselineMetrics,
-          candidateMetrics: meas.candidateMetrics,
-        };
         const j3: JudgeEvalExtras = {
           ...(req.scale ? { scale: req.scale } : {}),
           ...(req.deterministic ? { deterministic: true } : {}),
@@ -5699,6 +5757,125 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
               : {}),
         };
+        let finalCandidateMetrics = meas.candidateMetrics;
+        let finalRuntimeImageDigest = meas.runtimeImageDigest;
+        let finalRuntimeCacheHit = meas.runtimeCacheHit;
+        let dynamicSummary: string | undefined;
+        let dynamicHeldOutOk: number | undefined = meas.heldOutOk;
+        let dynamicMetrics: R<Record<string, number>> | undefined;
+        let verdictDetailsPatch: Record<string, unknown> | undefined;
+
+        const curRunForExt = st().runs[runId];
+        const effExtensions =
+          req.campaignExtensions ??
+          (curRunForExt && deps.getCampaignExtensions
+            ? await deps.getCampaignExtensions(curRunForExt)
+            : undefined);
+        const enabledGenerators = findEnabledHiddenInputGenerators(deps.pluginHost, effExtensions);
+        if (enabledGenerators.length > 0 && meas.heldOutOk !== 0) {
+          const presentGuards = (req.guards ?? []).filter(
+            (g) => meas.candidateMetrics[g.metric] !== undefined,
+          );
+          const staticGuardsOk =
+            presentGuards.length === 0 || evaluateGuards(presentGuards, meas.candidateMetrics).ok;
+          if (staticGuardsOk) {
+            const prelimCtx: JCtx & JudgeEvalExtras = {
+              ...j1,
+              baselineMetrics: meas.baselineMetrics,
+              candidateMetrics: meas.candidateMetrics,
+              ...j3,
+              guards: presentGuards.length > 0 ? presentGuards : undefined,
+            };
+            const prelim = await judge.evaluate(prelimCtx);
+            if (prelim.verdict.outcome === "improve") {
+              let diffText = "";
+              if (deps.readAttemptDiff) {
+                const rawDiff = await deps
+                  .readAttemptDiff({ runId, attemptId, compareTo: "parent" })
+                  .catch(() => null);
+                if (
+                  rawDiff &&
+                  typeof rawDiff === "object" &&
+                  typeof (rawDiff as { diffText?: unknown }).diffText === "string"
+                ) {
+                  diffText = (rawDiff as { diffText: string }).diffText;
+                }
+              }
+              const publicArtifacts = deps.listAttemptArtifacts
+                ? await deps.listAttemptArtifacts(runId, attemptId).catch(() => [])
+                : [];
+              const callModel =
+                deps.callJudgeGeneratorModel ??
+                createJudgeGeneratorModelCaller({
+                  harness: deps.harness,
+                  modelConfig: deps.modelConfig,
+                  campaignId: st().runs[runId]?.campaignId,
+                  now,
+                });
+              const dyn = await runDynamicHiddenStage({
+                runId,
+                attemptId,
+                laneId: req.laneId,
+                commitRef: commit.commitRef,
+                machineId: req.machineId,
+                deviceIds,
+                snapshotDir: req.snapshotDir,
+                diff: diffText,
+                changedFiles: commit.changedFiles,
+                staticCandidateMetrics: meas.candidateMetrics,
+                publicArtifacts,
+                generators: enabledGenerators,
+                guards: req.guards,
+                hiddenFeedback: req.hiddenFeedback,
+                runtime: req.runtime,
+                timeoutMs: req.timeoutMs,
+                resourceLease: req.resourceLease,
+                runSignal: req.runSignal,
+                callModel,
+                execDynamicJob: (hiddenFiles, jobCtx) =>
+                  execJob(
+                    {
+                      runId,
+                      attemptId,
+                      laneId: req.laneId,
+                      deviceIds,
+                      kind: "measure",
+                      commitRef: commit.commitRef,
+                      executionRole: "judge",
+                      ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
+                    },
+                    req.machineId,
+                    { ...jobCtx, hiddenFiles },
+                  ),
+              });
+              if (dyn.ran) {
+                finalCandidateMetrics = dyn.mergedCandidateMetrics;
+                dynamicHeldOutOk = dyn.heldOutOk;
+                dynamicSummary = dyn.dynamicSummary;
+                dynamicMetrics = dyn.dynamicMetrics;
+                if (dyn.runtimeImageDigest !== undefined) {
+                  finalRuntimeImageDigest = dyn.runtimeImageDigest;
+                  if (dyn.runtimeCacheHit !== undefined) {
+                    finalRuntimeCacheHit = dyn.runtimeCacheHit;
+                  }
+                }
+                verdictDetailsPatch = {
+                  hiddenPassed: dyn.passed,
+                  ...(dyn.hiddenFeedbackSummary !== undefined
+                    ? { hiddenFeedbackSummary: dyn.hiddenFeedbackSummary }
+                    : {}),
+                  ...(dyn.dynamicSummary !== undefined
+                    ? { dynamicSummary: dyn.dynamicSummary }
+                    : {}),
+                };
+              }
+            }
+          }
+        }
+        const j2 = {
+          baselineMetrics: meas.baselineMetrics,
+          candidateMetrics: finalCandidateMetrics,
+        };
         const res = await judgeAndPromote(
           judge,
           { ...j1, ...j2, ...j3 },
@@ -5708,12 +5885,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             campaignRevision: req.campaignRevision,
             judgeEpoch: req.judgeEpoch,
             judgeDigest: req.judgeDigest,
-            ...(meas.runtimeImageDigest !== undefined
-              ? { runtimeImageDigest: meas.runtimeImageDigest }
+            ...(finalRuntimeImageDigest !== undefined
+              ? { runtimeImageDigest: finalRuntimeImageDigest }
               : {}),
-            ...(meas.runtimeCacheHit !== undefined
-              ? { runtimeCacheHit: meas.runtimeCacheHit }
+            ...(finalRuntimeCacheHit !== undefined
+              ? { runtimeCacheHit: finalRuntimeCacheHit }
               : {}),
+          },
+          {
+            ...(dynamicMetrics ? { metrics: dynamicMetrics } : {}),
+            ...(dynamicSummary !== undefined ? { dynamicSummary } : {}),
+            ...(dynamicHeldOutOk !== undefined ? { heldOutOk: dynamicHeldOutOk } : {}),
+            ...(verdictDetailsPatch ? { verdictDetailsPatch } : {}),
           },
         );
         return { ...b1, ...res, ...tail };

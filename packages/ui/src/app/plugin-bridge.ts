@@ -48,6 +48,8 @@ type SlotCbs = {
   onClose?: () => void;
   onRefresh?: () => void;
   runContext?: PluginRunSlotContext;
+  /** Renders the built-in core fallback view inside a matching `run.summary.main` plugin slot. */
+  renderDefault?: () => ReactNode;
   surface?: RuntimeArtifactsSurface;
   mode?: string;
   campaignMode?: string;
@@ -114,6 +116,8 @@ type SlotMeta = {
   order?: number;
   campaignMode?: string;
   width?: "default" | "wide";
+  /** Optional per-run predicate for run-scoped slots (`run.summary.main`, `run.header.action`). */
+  matches?: (ctx: PluginRunSlotContext) => boolean;
 };
 export type PluginSlotSpec = Omit<PluginTabSpec, "label" | "render"> &
   SlotMeta & { render: (ctx: PluginSlotContext) => ReactNode };

@@ -27,6 +27,7 @@ import * as A from "../auth/index.ts";
 import type { ControlBus, LiveMessage, SubscriptionHandle } from "../bus/index.ts";
 import type { RunLiveBuffer } from "../engine/live-buffer.ts";
 import { type GitAuthContext, type GitCredentialStore, testGitConnection } from "../git/index.ts";
+import type { JobTokenStore } from "../git-http.ts";
 import type { ProviderModelCache } from "../providers/cache.ts";
 import * as Prov from "../providers/index.ts";
 import {
@@ -35,7 +36,7 @@ import {
   type ResolveProviderHost,
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
-import type { ControlRecord } from "../record/index.ts";
+import type { AttemptArtifactStore, ControlRecord } from "../record/index.ts";
 import {
   handleExplorerExport,
   type LlmExchangeStore,
@@ -140,7 +141,7 @@ export type RestNonActionBucket =
   | "meta"
   | "plugin_mount";
 export type RestNonActionEntry = Readonly<{
-  method: "GET" | "POST" | "PATCH" | "DELETE" | "*";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "*";
   path: S;
   bucket: RestNonActionBucket;
   reason: S;
@@ -325,6 +326,12 @@ export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
     bucket: "transport",
     reason: "Pre-enrollment join-token check.",
   },
+  {
+    method: "PUT",
+    path: "/v1/jobs/:jobId/artifacts/:name",
+    bucket: "transport",
+    reason: "Scoped job-token bounded artifact upload from judge runners.",
+  },
   { method: "POST", path: "/mcp", bucket: "transport", reason: "JSON-RPC 2.0 MCP transport." },
   {
     method: "*",
@@ -354,6 +361,8 @@ type O2 = {
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
   record?: ControlRecord;
+  attemptArtifacts?: AttemptArtifactStore;
+  jobTokens?: JobTokenStore;
   logIngestWriter?: LogIngestWriter;
   llmExchangeStore?: LlmExchangeStore;
   telemetryStore?: TelemetryQueryStore;
@@ -741,6 +750,36 @@ export const flatHeaders = (req: IncomingMessage): StrMap =>
   Object.fromEntries(
     Object.entries(req.headers).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : [])),
   );
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const rawLen = req.headers["content-length"];
+  if (typeof rawLen === "string" && /^\d+$/.test(rawLen.trim())) {
+    const declared = Number(rawLen.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new ThermiteError("VALIDATION_ERROR", `Body exceeds maximum size (${maxBytes} bytes).`);
+    }
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const c of req) {
+    const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+    total += b.length;
+    if (total > maxBytes) {
+      throw new ThermiteError("VALIDATION_ERROR", `Body exceeds maximum size (${maxBytes} bytes).`);
+    }
+    chunks.push(b);
+  }
+  return Buffer.concat(chunks, total);
+}
+function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(ifNoneMatch) ? ifNoneMatch.join(",") : ifNoneMatch;
+  if (!raw) return false;
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === "*" || token === etag || token === `W/${etag}`) return true;
+  }
+  return false;
+}
 async function readJson(req: IncomingMessage, maxBytes = MAX_BODY): Promise<unknown> {
   const chunks: Buffer[] = [];
   let n = 0;
@@ -1551,6 +1590,95 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const { t } = await peekJoin(sql, await readObj(req), now());
         return send(200, { valid: true, label: t.label, expiresAt: t.expiresAt });
       }
+      const putJobArt = method === "PUT" ? matchPath("/v1/jobs/:jobId/artifacts/:name", p) : null;
+      if (putJobArt) {
+        const rawAuth = Array.isArray(req.headers.authorization)
+          ? req.headers.authorization[0]
+          : req.headers.authorization;
+        const authHdr = rawAuth?.trim() ?? "";
+        const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHdr);
+        const token = bearerMatch?.[1]?.trim() ?? "";
+        if (!token) throw new ThermiteError("UNAUTHORIZED", "Bearer job token required.");
+        if (token.startsWith("thm_tok_") || token.startsWith("thm_sess_")) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "API and session tokens cannot upload job artifacts; use a scoped job token.",
+          );
+        }
+        if (!opts.jobTokens || !opts.record || !opts.attemptArtifacts) {
+          throw new ThermiteError("INTERNAL", "Attempt artifact upload is not configured.");
+        }
+        const jobId = putJobArt.jobId ?? "";
+        const name = putJobArt.name ?? "";
+        const tokenInfo = opts.jobTokens.validateForJob(token, jobId);
+        if (!tokenInfo || tokenInfo.hidden) {
+          throw new ThermiteError("FORBIDDEN", "Invalid, expired, or mismatched job token.");
+        }
+        const job = opts.record.getState().jobs[jobId];
+        if (!job) throw new ThermiteError("NOT_FOUND", `Job "${jobId}" not found.`);
+        if (job.status === "finished") {
+          throw new ThermiteError("FORBIDDEN", `Job "${jobId}" is already finished.`);
+        }
+        if (job.machineId !== tokenInfo.machineId) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "Job token machineId does not match dispatched job.",
+          );
+        }
+        const jobRoleOk =
+          job.kind !== "worker_preview" &&
+          (job.executionRole === "judge" || job.executionRole === "clean_room");
+        const tokenRoleOk =
+          tokenInfo.executionRole === "judge" || tokenInfo.executionRole === "clean_room";
+        if (!jobRoleOk || !tokenRoleOk) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "Attempt artifact upload is restricted to judge and clean_room jobs.",
+          );
+        }
+        if (!job.runId || !job.attemptId) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Attempt artifact upload requires an attempt-scoped job.",
+          );
+        }
+        if (!Api.isValidAttemptArtifactName(name)) {
+          throw new ThermiteError("VALIDATION_ERROR", `Invalid artifact filename "${name}".`);
+        }
+        const rawSha = Array.isArray(req.headers["x-thermite-sha256"])
+          ? req.headers["x-thermite-sha256"][0]
+          : req.headers["x-thermite-sha256"];
+        const expectedSha256 = typeof rawSha === "string" ? rawSha.trim().toLowerCase() : "";
+        if (!Api.ATTEMPT_ARTIFACT_SHA256_RE.test(expectedSha256)) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Missing or invalid X-Thermite-Sha256 header.",
+          );
+        }
+        const rawMime = Array.isArray(req.headers["content-type"])
+          ? req.headers["content-type"][0]
+          : req.headers["content-type"];
+        const bodyBuf = await readRawBody(req, Api.MAX_ATTEMPT_ARTIFACT_FILE_BYTES);
+        const stored = await opts.attemptArtifacts.storeUpload({
+          runId: job.runId,
+          attemptId: job.attemptId,
+          jobId,
+          name,
+          expectedSha256,
+          ...(typeof rawMime === "string" ? { mime: rawMime } : {}),
+          data: bodyBuf,
+        });
+        return send(201, {
+          runId: stored.runId,
+          attemptId: stored.attemptId,
+          jobId: stored.jobId,
+          name: stored.name,
+          sha256: stored.sha256,
+          bytes: stored.bytes,
+          mime: stored.mime,
+          createdAt: stored.createdAt,
+        });
+      }
       if (key === "POST /mcp") {
         try {
           const a = await A.authenticateRequest(req, sql, authOpts());
@@ -1586,6 +1714,41 @@ export function createRestHandler(opts: RestHandlerOptions) {
           ...best.params,
         });
         const out = await door.execute(best.action.name, inp, auth);
+        if (best.action.name === "attempts.artifact_get") {
+          const art = out as Api.OutputOf<"attempts.artifact_get">;
+          const etag = `"${art.sha256}"`;
+          const cacheControl = "private, max-age=31536000, immutable";
+          if (etagMatches(req.headers["if-none-match"], etag)) {
+            res.writeHead(304, {
+              etag,
+              "cache-control": cacheControl,
+              "x-thermite-sha256": art.sha256,
+            });
+            res.end();
+            return true;
+          }
+          const wantJson =
+            url.searchParams.get("format") === "json" ||
+            req.headers["x-thermite-artifact-format"] === "json";
+          if (wantJson) {
+            return send(200, art, {
+              etag,
+              "cache-control": cacheControl,
+              "x-thermite-sha256": art.sha256,
+            });
+          }
+          const raw = Buffer.from(art.contentBase64, "base64");
+          res.writeHead(200, {
+            "content-type": art.mime,
+            "content-length": String(raw.byteLength),
+            etag,
+            "cache-control": cacheControl,
+            "x-thermite-sha256": art.sha256,
+            "x-content-type-options": "nosniff",
+          });
+          res.end(raw);
+          return true;
+        }
         const status = best.action.http.status ?? 200;
         const headers = best.action.http.cacheControl
           ? { "cache-control": best.action.http.cacheControl }

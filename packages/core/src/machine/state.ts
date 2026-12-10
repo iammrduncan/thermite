@@ -165,8 +165,13 @@ type JE2 = {
   runtimeImageDigest?: string;
   runtimeCacheHit?: boolean;
   stepResults?: readonly T.JobStepResult[];
+  uploadedArtifacts?: readonly T.UploadedAttemptArtifact[];
+  artifactWarnings?: Strs;
 };
-export type JobState = Omit<T.JobSpec, "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts"> &
+export type JobState = Omit<
+  T.JobSpec,
+  "commitRef" | "reason" | "hiddenRepo" | "hiddenMounts" | "hiddenFiles"
+> &
   R<JE1 & JE2>;
 type A1 = { attemptId: string; runId: string; laneId: string; parentId?: string };
 type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?: T.Verdict };
@@ -504,7 +509,7 @@ function mergeSpec(base?: T.ModelSpec, over?: T.ModelSpec): T.ModelSpec {
   if (!b) return o;
   return switchedProvider(b, o) ? { ...(b.effort && { effort: b.effort }), ...o } : { ...b, ...o };
 }
-const ACTIVE_MODEL_ROLES = new Set<string>(["worker", "advisor", "research"]);
+const ACTIVE_MODEL_ROLES = new Set<string>(["worker", "advisor", "research", "judge"]);
 
 export function stripLegacyRunModelConfig(
   raw: T.RunModelConfig | Readonly<Record<string, unknown>> | undefined,

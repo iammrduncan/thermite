@@ -37,6 +37,7 @@ export const CONTROL_TABLES = [
   "thermite_llm_requests",
   "thermite_explorer_views",
   "thermite_metric_samples",
+  "thermite_attempt_artifacts",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -152,6 +153,10 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE INDEX IF NOT EXISTS idx_metric_samples_run_bucket ON thermite_metric_samples (run_id, metric, bucket_ms DESC) WHERE run_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_metric_samples_machine_bucket ON thermite_metric_samples (machine_id, metric, bucket_ms DESC) WHERE machine_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_metric_samples_bucket ON thermite_metric_samples (bucket_ms ASC)",
+  ]),
+  mig("015_attempt_artifacts", "thermite_attempt_artifacts", [
+    "CREATE TABLE IF NOT EXISTS thermite_attempt_artifacts (run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, job_id TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INT NOT NULL, mime TEXT NOT NULL, storage_path TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (run_id, attempt_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_attempt_artifacts_run ON thermite_attempt_artifacts (run_id, created_at DESC)",
   ]),
 ];
 

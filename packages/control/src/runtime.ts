@@ -146,6 +146,7 @@ import {
   classifyModelTurnError,
   createAdvisorRunner,
   createCampaignEngine,
+  createJudgeGeneratorModelCaller,
   createKbBridge,
   createTrialRecoveryTracker,
   type EngineAuditEntry,
@@ -1393,7 +1394,7 @@ export type WorkerPromptContext = Readonly<{
   wipHandoff?: boolean;
 }>;
 
-function formatRecentRunnerFeedback(
+export function formatRecentRunnerFeedback(
   run: RunState,
   state?: ControlState,
   laneId?: string,
@@ -1464,6 +1465,10 @@ function formatRecentRunnerFeedback(
     const stepResults = (latestJob?.stepResults ?? []).filter(
       (sr) => !(sr.kind === "goal" && hiddenGoalIds?.has(sr.id)),
     );
+    const hiddenFailed =
+      a.verdict?.details &&
+      typeof a.verdict.details === "object" &&
+      (a.verdict.details as { hiddenPassed?: unknown }).hiddenPassed === false;
     if (stepResults.length > 0) {
       const matrix = stepResults
         .map((sr) => {
@@ -1491,7 +1496,7 @@ function formatRecentRunnerFeedback(
           lines.push(`    ${el}`);
         }
       }
-    } else if (latestJob?.outcome && latestJob.outcome !== "ok") {
+    } else if (!hiddenFailed && latestJob?.outcome && latestJob.outcome !== "ok") {
       const excerpt = latestJob.error ? sanitizeJobExcerpt(latestJob.error, excerptBudget) : "";
       if (excerpt) {
         lines.push(`  Job error (${latestJob.outcome}): ${excerpt}`);
@@ -3400,7 +3405,7 @@ export async function bootControlRuntime(
     });
 
     const toKbBridgeRole = (role: EngineKbRole): KbBridgeRole =>
-      role === "combiner" || role === "advisor" ? "teacher" : role;
+      role === "combiner" || role === "advisor" || role === "judge" ? "teacher" : role;
     const kbToolsForRole = (ctx: EngineKbContext) =>
       kbBridge.buildKbTools({
         runId: ctx.run.runId,
@@ -3988,6 +3993,24 @@ export async function bootControlRuntime(
       const recordEngineAudit = async (entry: EngineAuditEntry) => {
         await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date(clock.now()).toISOString()},${entry.action},${entry.capability},${entry.principalId},${entry.principalKind},${entry.grantId ?? null},${entry.ok},${entry.errorCode ?? null},${JSON.stringify(entry.scope ?? {})}::jsonb)`;
       };
+      const listAttemptArtifacts = async (rid: string, aid: string) => {
+        const items = await srv.attemptArtifacts.listForAttempt(rid, aid);
+        return items.map((item) => ({
+          name: item.name,
+          bytes: item.bytes,
+          readText: async () => {
+            const blob = await srv.attemptArtifacts.readForAttempt(rid, aid, item.name);
+            return blob ? blob.data.toString("utf8") : "";
+          },
+        }));
+      };
+      const callJudgeGeneratorModel = createJudgeGeneratorModelCaller({
+        harness: makeHarness(runId, false),
+        modelConfig: resolveModel,
+        campaignId: initialRun.campaignId,
+        llmExchangeStore,
+        now: () => clock.now(),
+      });
       const engineHooks = {
         now: () => clock.now(),
         modelConfig: resolveModel,
@@ -4002,6 +4025,8 @@ export async function bootControlRuntime(
         getAgentExtensionApprovals,
         isOfflineMode,
         getCampaignExtensions,
+        listAttemptArtifacts,
+        callJudgeGeneratorModel,
         runSignal: signal,
         getTurnSignal: (rid: string, lid?: string) =>
           registerSlotTurn(runSlots.get(rid), lid)?.signal,
@@ -4831,9 +4856,15 @@ export async function bootControlRuntime(
               jobId,
               machineId: targetMid,
               repoId: repo.repoId,
+              executionRole: effExecRole,
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
-            const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const controlBase = gitBaseUrl();
+            const repoUrl = `${controlBase}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const allowArtifactUpload = effExecRole === "judge" || effExecRole === "clean_room";
+            const artifactUploadUrl = allowArtifactUpload
+              ? `${controlBase}/v1/jobs/${encodeURIComponent(jobId)}/artifacts`
+              : undefined;
             let hiddenRepo: JobHiddenRepoSpec | undefined;
             if (allowHidden && hiddenRepoMirrored) {
               hiddenJobToken = srv.jobTokens.issue({
@@ -4879,8 +4910,11 @@ export async function bootControlRuntime(
               cacheMounts: _dropSpecCache,
               hiddenRepo: _dropSpecHiddenRepo,
               hiddenMounts: _dropSpecHiddenMounts,
+              hiddenFiles: _dropSpecHiddenFiles,
               ...jobRest
             } = job;
+            const effectiveHiddenFiles =
+              allowHidden && ctx.hiddenFiles?.length ? ctx.hiddenFiles : undefined;
             const payload: JobDispatchPayload = {
               ...jobRest,
               jobId,
@@ -4892,8 +4926,11 @@ export async function bootControlRuntime(
               ...(cacheMounts.length > 0 ? { cacheMounts } : {}),
               ...(hiddenRepo ? { hiddenRepo } : {}),
               ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
+              ...(effectiveHiddenFiles ? { hiddenFiles: effectiveHiddenFiles } : {}),
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
+              ...(allowArtifactUpload ? { controlUrl: controlBase } : {}),
+              ...(artifactUploadUrl ? { artifactUploadUrl } : {}),
               jobToken,
               ...(builtCmd ? { command: builtCmd.command } : {}),
               ...(hasMultiSteps ? { steps: ctx.steps } : {}),
@@ -5032,6 +5069,11 @@ export async function bootControlRuntime(
               durationMs: jobDurationMs,
               ...(ctx.captureOutput
                 ? { output: capturedOutput, truncated: capturedTruncated }
+                : {}),
+              ...(r.uploadedArtifacts?.length ? { uploadedArtifacts: r.uploadedArtifacts } : {}),
+              ...(r.artifactWarnings?.length ? { artifactWarnings: r.artifactWarnings } : {}),
+              ...(r.hiddenFeedbackCategory
+                ? { hiddenFeedbackCategory: r.hiddenFeedbackCategory }
                 : {}),
               passed: r.outcome === "ok",
             };
@@ -6465,6 +6507,12 @@ export async function bootControlRuntime(
                         ? { maxBlocks: curManifest.score?.maxBlocks ?? opts.hillClimbBlocks ?? 4 }
                         : {}),
                       heldOutCases: Object.keys(snapshot.hiddenCases),
+                      ...(epochManifest.judge?.hidden?.hiddenFeedback
+                        ? { hiddenFeedback: epochManifest.judge.hidden.hiddenFeedback }
+                        : {}),
+                      ...((curManifest.extensions ?? epochManifest.extensions)
+                        ? { campaignExtensions: curManifest.extensions ?? epochManifest.extensions }
+                        : {}),
                       ...(epochManifest.guards?.length ? { guards: epochManifest.guards } : {}),
                       ...(curManifest.secondaryMetrics?.length
                         ? { secondaryMetrics: curManifest.secondaryMetrics }
@@ -7902,9 +7950,16 @@ export async function bootControlRuntime(
               jobId: innerJobId,
               machineId: targetMid,
               repoId: repo.repoId,
+              executionRole: rejudgeExecRole,
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
-            const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const controlBase = gitBaseUrl();
+            const repoUrl = `${controlBase}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const allowArtifactUpload =
+              rejudgeExecRole === "judge" || rejudgeExecRole === "clean_room";
+            const artifactUploadUrl = allowArtifactUpload
+              ? `${controlBase}/v1/jobs/${encodeURIComponent(innerJobId)}/artifacts`
+              : undefined;
             let hiddenRepo: JobHiddenRepoSpec | undefined;
             if (allowRejudgeHidden && rejudgeHiddenRepo) {
               hiddenJobToken = srv.jobTokens.issue({
@@ -7915,7 +7970,7 @@ export async function bootControlRuntime(
                 ttlMs: Math.max(30_000, timeoutMs + 15_000),
               });
               hiddenRepo = {
-                repoUrl: `${gitBaseUrl()}/git/${encodeURIComponent(rejudgeHiddenRepo.repoId)}.git`,
+                repoUrl: `${controlBase}/git/${encodeURIComponent(rejudgeHiddenRepo.repoId)}.git`,
                 commitRef: rejudgeHiddenRepo.commitRef,
                 jobToken: hiddenJobToken,
                 ...(rejudgeHiddenRepo.mountAt ? { mountAt: rejudgeHiddenRepo.mountAt } : {}),
@@ -7984,6 +8039,8 @@ export async function bootControlRuntime(
               ...(finalLease.memoryMb !== undefined ? { memoryMb: finalLease.memoryMb } : {}),
               ...(finalLease.cpuCores !== undefined ? { cpuCores: finalLease.cpuCores } : {}),
             };
+            const effectiveHiddenFiles =
+              allowRejudgeHidden && ctx.hiddenFiles?.length ? ctx.hiddenFiles : undefined;
             const payload: JobDispatchPayload = {
               ...innerJob,
               jobId: innerJobId,
@@ -7993,8 +8050,11 @@ export async function bootControlRuntime(
               resourceLease: finalLease,
               ...(hiddenRepo ? { hiddenRepo } : {}),
               ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
+              ...(effectiveHiddenFiles ? { hiddenFiles: effectiveHiddenFiles } : {}),
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
+              ...(allowArtifactUpload ? { controlUrl: controlBase } : {}),
+              ...(artifactUploadUrl ? { artifactUploadUrl } : {}),
               jobToken,
               ...(builtCmd ? { command: builtCmd.command } : {}),
               ...(hasMultiSteps ? { steps: ctx.steps } : {}),
@@ -8030,6 +8090,11 @@ export async function bootControlRuntime(
               ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
               ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
               ...(stepResults ? { stepResults } : {}),
+              ...(r.uploadedArtifacts?.length ? { uploadedArtifacts: r.uploadedArtifacts } : {}),
+              ...(r.artifactWarnings?.length ? { artifactWarnings: r.artifactWarnings } : {}),
+              ...(r.hiddenFeedbackCategory
+                ? { hiddenFeedbackCategory: r.hiddenFeedbackCategory }
+                : {}),
               passed: r.outcome === "ok",
             };
           } finally {

@@ -133,7 +133,7 @@ import type {
   ProviderStore,
   UpdateProviderConfigInput,
 } from "../providers/store.ts";
-import type { ControlRecord } from "../record/index.ts";
+import type { AttemptArtifactStore, ControlRecord } from "../record/index.ts";
 import {
   createSystemRegistryClient,
   extractTemplateDeviceFromYaml,
@@ -240,6 +240,7 @@ type D3 = {
   pluginMutex?: PluginSlugMutex;
   corePluginSlugs?: readonly S[];
   telemetryStore?: TelemetryQueryStore;
+  attemptArtifacts?: AttemptArtifactStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
   getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
@@ -3539,6 +3540,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(gitSync ? { gitSync } : {}),
         ...detailProg,
         ...(effMf?.runtime ? { runtime: effMf.runtime } : {}),
+        ...(effMf?.extensions ? { extensions: effMf.extensions } : {}),
         modeRequirements: modeReqsFor(r.mode),
         ...(activeCampaignRevision !== undefined ? { activeCampaignRevision } : {}),
         ...(teacherIntervalMs > 0 ? { teacherIntervalMs } : {}),
@@ -5398,6 +5400,61 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const dec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
       if (!dec.ok) return fail(dec.code, dec.reason);
       return telemetry.getAttemptLogs(input, scopeCtx);
+    },
+    "attempts.artifacts": async ({ runId, attemptId }, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      const curState = st();
+      const run = curState.runs[runId];
+      if (!run) {
+        if (!scopeCtx.unrestricted) {
+          return fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+        }
+        return fail("NOT_FOUND", `Run "${runId}" not found.`);
+      }
+      const dec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
+      if (!dec.ok) return fail(dec.code, dec.reason);
+      const att = curState.attempts[attemptId];
+      if (!att || att.runId !== runId) {
+        return fail("NOT_FOUND", `Attempt "${attemptId}" not found in run "${runId}".`);
+      }
+      if (!deps.attemptArtifacts) return { artifacts: [] };
+      const artifacts = await deps.attemptArtifacts.listForAttempt(runId, attemptId);
+      return { artifacts: [...artifacts] };
+    },
+    "attempts.artifact_get": async ({ runId, attemptId, name }, { grant, actor, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      const curState = st();
+      const run = curState.runs[runId];
+      if (!run) {
+        if (!scopeCtx.unrestricted) {
+          return fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+        }
+        return fail("NOT_FOUND", `Run "${runId}" not found.`);
+      }
+      const dec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
+      if (!dec.ok) return fail(dec.code, dec.reason);
+      const att = curState.attempts[attemptId];
+      if (!att || att.runId !== runId) {
+        return fail("NOT_FOUND", `Attempt "${attemptId}" not found in run "${runId}".`);
+      }
+      if (!deps.attemptArtifacts) {
+        return fail("NOT_FOUND", `Artifact "${name}" not found for attempt "${attemptId}".`);
+      }
+      const rec = await deps.attemptArtifacts.readForAttempt(runId, attemptId, name);
+      if (!rec) {
+        return fail("NOT_FOUND", `Artifact "${name}" not found for attempt "${attemptId}".`);
+      }
+      return {
+        runId: rec.runId,
+        attemptId: rec.attemptId,
+        name: rec.name,
+        sha256: rec.sha256,
+        bytes: rec.bytes,
+        mime: rec.mime,
+        encoding: "base64" as const,
+        contentBase64: rec.data.toString("base64"),
+        createdAt: rec.createdAt,
+      };
     },
     "attempts.rejudge": async ({ runId, attemptId, reason }, { actor }) => {
       reqAtt(runId, attemptId);

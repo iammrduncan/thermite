@@ -75,7 +75,13 @@ import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import type { PluginSlugMutex } from "./plugins/loader.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
-import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
+import {
+  type AttemptArtifactStore,
+  type ControlRecord,
+  createAttemptArtifactStore,
+  createControlRecord,
+  migrateControlDb,
+} from "./record/index.ts";
 import { createSystemRegistryClient, type SystemRegistryClient } from "./registries.ts";
 import { createSecretsStore, type SecretsStore } from "./secrets.ts";
 import {
@@ -123,6 +129,7 @@ type O5 = {
   llmExchangeStore?: LlmExchangeStore;
   metricRollupWriter?: MetricRollupWriter;
   telemetryStore?: TelemetryQueryStore;
+  attemptArtifacts?: AttemptArtifactStore;
   exportMaxBytes?: number;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
@@ -165,6 +172,7 @@ type S3 = {
   llmExchangeStore: LlmExchangeStore;
   metricRollupWriter: MetricRollupWriter;
   telemetryStore: TelemetryQueryStore;
+  attemptArtifacts: AttemptArtifactStore;
   jobTokens: JobTokenStore;
   pluginHost?: PluginHost;
   machineTransports: ReadonlyMap<S, S>;
@@ -633,6 +641,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       getSettings: getObservabilitySettings,
       now,
     });
+  const attemptArtifacts =
+    opts.attemptArtifacts ??
+    createAttemptArtifactStore({
+      sql,
+      ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
+    });
   const domainEventListeners = new Set<(entry: LogEntry) => void>();
   const subscribeLiveDomainEvents = (listener: (entry: LogEntry) => void) => {
     domainEventListeners.add(listener);
@@ -814,6 +828,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         runtimeCapabilities: _rc,
         artifacts: _art,
         artifactOpData: _aod,
+        hiddenFeedbackCategory: _hfc,
         errorCode: _ec,
         error: rawError,
         ...m
@@ -1165,6 +1180,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     controlVersion: opts.controlVersion,
     pluginMutex: opts.pluginMutex,
     telemetryStore,
+    attemptArtifacts,
     getObservabilitySettings,
     onObservabilitySettingsUpdated,
     resolveProviderHost: opts.resolveProviderHost,
@@ -1198,6 +1214,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     allowLoopbackGit: opts.allowLoopbackGit,
     resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
     record,
+    attemptArtifacts,
+    jobTokens,
     logIngestWriter,
     llmExchangeStore,
     telemetryStore,
@@ -1233,6 +1251,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     llmExchangeStore,
     metricRollupWriter,
     telemetryStore,
+    attemptArtifacts,
     jobTokens,
     pluginHost,
     machineTransports: mt,

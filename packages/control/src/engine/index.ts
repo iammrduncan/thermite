@@ -2,6 +2,7 @@ export * from "./advisors.ts";
 export * from "./agent-extensions.ts";
 export * from "./bootstrap.ts";
 export * from "./diagnostics.ts";
+export * from "./dynamic-hidden.ts";
 export * from "./judge.ts";
 export * from "./kb-bridge.ts";
 export * from "./live-buffer.ts";

@@ -1967,6 +1967,8 @@ function reducePersisted(
         ...(e.runtimeImageDigest !== undefined ? { runtimeImageDigest: e.runtimeImageDigest } : {}),
         ...(e.runtimeCacheHit !== undefined ? { runtimeCacheHit: e.runtimeCacheHit } : {}),
         ...(e.stepResults !== undefined ? { stepResults: e.stepResults } : {}),
+        ...(e.uploadedArtifacts !== undefined ? { uploadedArtifacts: e.uploadedArtifacts } : {}),
+        ...(e.artifactWarnings !== undefined ? { artifactWarnings: e.artifactWarnings } : {}),
       };
       const done: S.JobState = { ...f1, metrics, artifactsDigest };
       const cleaned = { ...m, activeJobs: m.activeJobs.filter((id) => id !== e.jobId) };
