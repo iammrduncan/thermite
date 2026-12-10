@@ -42,7 +42,7 @@ Per-run model selection, live mid-run switching, and provider catalog UX in `pac
 
 | Work | By | Licence | How Thermite v1 draws on it |
 | --- | --- | --- | --- |
-| [`Aider`](https://github.com/Aider-AI/aider) | Paul Gauthier & contributors | Apache-2.0 | Studied for multi-role model splitting (`Worker` / `Planner` / `Advisor` + `Fallback`) and live mid-session `/model` switching ergonomics (no code copied). |
+| [`Aider`](https://github.com/Aider-AI/aider) | Paul Gauthier & contributors | Apache-2.0 | Studied for multi-role model splitting (`Worker` / `Planner` / `Advisor` + `Fallback`), live mid-session `/model` switching ergonomics, and the local edit → test/lint verification → auto-commit / undo-on-dead-end git draft loop informing the worker-verified submission loop (architectural inspiration only; zero code copied or vendored). |
 
 Existing credited works below also informed this phase (no code copied beyond `libfx` and `@iammrduncan/magnesium` listed above): **Claude Code** & **Codex CLI** (orthogonal `Model` + `Effort` controls in one compact selector), **OpenCode** & **Pi** (canonical `Provider / Model` identity, layered precedence, and separating per-run switches from workspace defaults), and **OpenRouter** & **models.dev** (dense 100–300+ model catalog search, capability subtitles, and `Default & recent` grouping).
 
@@ -207,6 +207,18 @@ The bundled Core `notebooks` plugin (`packages/control/src/plugins/notebooks/`, 
 | [`marimo`](https://github.com/marimo-team/marimo) | marimo team | Apache-2.0 | Studied for calm secondary hardware/attachments drawer ergonomics, live top-bar GPU VRAM/RAM readout, idle timeout reclamation, and stdout flood coalescing (no code copied). |
 | [Google Colab](https://colab.research.google.com/) | Google | Proprietary (studied UX only; no code copied) | Studied for compact hardware-bar ergonomics, automatic idle runtime reclamation, and separate-origin untrusted notebook HTML isolation guidance (no code copied; see also the existing `Modal` entry above for `Modal` Notebooks). |
 
+### Thermite v1 Unified Worker-Verified Submission Loop (Prior Art Studied)
+
+The unified worker-verified submission loop (`REQ-111`–`REQ-115`) across `packages/{core,control,ui}` — persistent per-lane Git draft and shelved refs, content-addressed tree-hash `submit_attempt` admission gating, and Goal multi-lane rebase-on-submit — drew on architectural patterns from the following public specifications and systems (architectural inspiration only; zero code copied or vendored, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [Bazel Remote Execution API (`REAPI`)](https://github.com/bazelbuild/remote-apis) | The Bazel Authors | Apache-2.0 | Studied for content-addressed tree/action digest verification (`git write-tree` SHA matching the last verified `worker_preview` tree) guaranteeing that submitted code matches the exact verified tree (architectural inspiration only; zero code vendored). |
+| [Bors-ng](https://github.com/bors-ng/bors-ng) | The Bors-ng Contributors | MIT OR Apache-2.0 | Studied for merge-queue rebase-on-submit onto a moving mainline (`bestFrontierAttemptId`) paired with mandatory post-rebase re-verification before judging/promotion (architectural inspiration only; zero code vendored). |
+| [Gerrit Code Review](https://www.gerritcodereview.com/) | The Gerrit Contributors | Apache-2.0 | Studied for dedicated patchset and shelved-draft Git ref namespaces (`refs/thermite/runs/<runId>/draft/*`, `shelved/*`) kept cleanly separate from promoted commits (architectural inspiration only; zero code vendored). |
+
+Existing credited works above and below also informed this phase (architectural inspiration only; zero code copied or vendored): **SWE-agent & mini-swe-agent** (explicit `submit` tool separated from exploratory edit/test turns), **OpenHands / CodeAct** (explicit agent finish/blocked signaling and sandboxed diagnostic execution separated from evaluation scoring), and **Aider** (local edit → verify → auto-commit / undo-on-dead-end git draft loop).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
@@ -340,7 +352,7 @@ Thermite studied these and took none of them as its engine. Searching a populati
 
 ### Coding agents compared
 
-[OpenHands / CodeAct](https://github.com/OpenHands/OpenHands) (OpenHands / All Hands AI; MIT core) and [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk) (MIT), [SWE-agent](https://github.com/SWE-agent/SWE-agent) ([arXiv:2405.15793](https://arxiv.org/abs/2405.15793), Yang, Jimenez, Wettig et al. / Princeton NLP; code MIT, paper CC BY 4.0), and [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent) (MIT) were compared as worker harnesses; none of their code was taken. From SWE-agent: bounded edit-compile-test Agent-Computer Interface feedback and line-windowed file inspection. From OpenHands' `StuckDetector`: semantic stuck-loop detection that normalizes volatile IDs, timestamps, and temp paths where raw byte-hash breakers fail (`normalizeDiagnosticForHash`).
+[OpenHands / CodeAct](https://github.com/OpenHands/OpenHands) (OpenHands / All Hands AI; MIT core) and [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk) (MIT), [SWE-agent](https://github.com/SWE-agent/SWE-agent) ([arXiv:2405.15793](https://arxiv.org/abs/2405.15793), Yang, Jimenez, Wettig et al. / Princeton NLP; code MIT, paper CC BY 4.0), and [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent) (MIT) were compared as worker harnesses; none of their code was taken. From SWE-agent and mini-swe-agent: bounded edit-compile-test Agent-Computer Interface feedback, line-windowed file inspection, and separating an explicit `submit` tool from exploratory edit/test turns (`submit_attempt` in the unified worker-verified submission loop; architectural inspiration only, zero code vendored). From OpenHands: `StuckDetector`'s semantic stuck-loop detection normalizing volatile IDs, timestamps, and temp paths where raw byte-hash breakers fail (`normalizeDiagnosticForHash`), plus explicit agent finish/blocked-state signaling (`escalate_blocker`) and sandboxed diagnostic command execution (`run_probe`) separated from authoritative evaluation harness scoring (architectural inspiration only; zero code vendored).
 
 ### Fleet, rig and tracking tools compared
 
