@@ -36,9 +36,12 @@ interface SynthesizedKernelSpec {
   readonly name: string;
   readonly displayName: string;
   readonly machineId?: string;
+  readonly machineLabel?: string;
   readonly deviceIds?: readonly string[];
   readonly gpuMilliShare?: number;
   readonly wallPlugin?: string;
+  readonly available?: boolean;
+  readonly isAllGpus?: boolean;
 }
 
 interface SchemaCatalogEntry {
@@ -218,8 +221,23 @@ function isCpuDevice(d: Readonly<{ id: string; kind?: string }>): boolean {
 export function synthesizeKernelSpecs(
   machines: Readonly<Record<string, MachineState>> | undefined,
   machineNames?: Readonly<Record<string, string>>,
+  availability?: Readonly<{
+    isTargetAdmittable?: (
+      machineId: string,
+      deviceIds: readonly string[],
+      gpuMilliShare: number,
+    ) => boolean;
+  }>,
 ): readonly SynthesizedKernelSpec[] {
   const specs: SynthesizedKernelSpec[] = [];
+  const checkAvail = (
+    machineId: string,
+    deviceIds: readonly string[],
+    gpuMilliShare: number,
+  ): boolean => {
+    if (!availability?.isTargetAdmittable) return true;
+    return availability.isTargetAdmittable(machineId, deviceIds, gpuMilliShare);
+  };
   if (machines) {
     const eligible = Object.values(machines)
       .filter(
@@ -247,13 +265,25 @@ export function synthesizeKernelSpecs(
 
       if (gpuDevs.length > 1) {
         const gpuLabel = gpuDevs[0]?.name || "GPU";
+        const allIds = gpuDevs.map((d) => d.id);
+        const allMilli = gpuDevs.length * 1000;
+        const allAvail = checkAvail(m.machineId, allIds, allMilli);
+        const freeCount = gpuDevs.filter((d) => checkAvail(m.machineId, [d.id], 1000)).length;
+        const busyTag = allAvail
+          ? ""
+          : freeCount > 0
+            ? ` [busy · ${freeCount}/${gpuDevs.length} GPUs free]`
+            : " [busy]";
         specs.push({
           name: `thermite-${machineSlug}-all-gpus`,
-          displayName: `Thermite · ${machineLabel} · All GPUs (${gpuDevs.length}x ${gpuLabel})`,
+          displayName: `Thermite · ${machineLabel} · All GPUs (${gpuDevs.length}x ${gpuLabel})${busyTag}`,
           machineId: m.machineId,
-          deviceIds: gpuDevs.map((d) => d.id),
-          gpuMilliShare: gpuDevs.length * 1000,
+          machineLabel,
+          deviceIds: allIds,
+          gpuMilliShare: allMilli,
           wallPlugin: m.wallPlugin,
+          available: allAvail,
+          isAllGpus: true,
         });
       }
 
@@ -264,22 +294,48 @@ export function synthesizeKernelSpecs(
         const name = `thermite-${machineSlug}-${devSlug}`;
         const label = d.name || d.id;
         const shareText = isCpu ? "CPU" : "1.0 GPU";
+        const avail = isCpu ? true : checkAvail(m.machineId, [d.id], milliShare);
+        const busyTag = avail ? "" : " [busy]";
         specs.push({
           name,
-          displayName: `Thermite · ${machineLabel} · ${label} (${d.id} · ${shareText})`,
+          displayName: `Thermite · ${machineLabel} · ${label} (${d.id} · ${shareText})${busyTag}`,
           machineId: m.machineId,
+          machineLabel,
           deviceIds: [d.id],
           gpuMilliShare: milliShare,
           wallPlugin: m.wallPlugin,
+          available: avail,
+          isAllGpus: false,
         });
       }
     }
   }
 
+  // Sort available GPU targets ahead of busy GPU targets so Notebook 7 / VS Code default
+  // prefers a free GPU target (with All GPUs first when a multi-GPU machine is fully free).
+  specs.sort((a, b) => {
+    const aGpu = (a.gpuMilliShare ?? 0) > 0 ? 1 : 0;
+    const bGpu = (b.gpuMilliShare ?? 0) > 0 ? 1 : 0;
+    const aAvailGpu = aGpu && a.available !== false ? 1 : 0;
+    const bAvailGpu = bGpu && b.available !== false ? 1 : 0;
+    if (aAvailGpu !== bAvailGpu) return bAvailGpu - aAvailGpu;
+    if (aGpu !== bGpu) return bGpu - aGpu;
+    const aAvail = a.available !== false ? 1 : 0;
+    const bAvail = b.available !== false ? 1 : 0;
+    if (aAvail !== bAvail) return bAvail - aAvail;
+    if (Boolean(a.isAllGpus) !== Boolean(b.isAllGpus)) return a.isAllGpus ? -1 : 1;
+    const byMachine = (a.machineLabel ?? a.machineId ?? "").localeCompare(
+      b.machineLabel ?? b.machineId ?? "",
+    );
+    if (byMachine !== 0) return byMachine;
+    return a.name.localeCompare(b.name);
+  });
+
   if (specs.length === 0) {
     specs.push({
       name: "python3",
       displayName: "Python 3 (Thermite Preview)",
+      available: true,
     });
   }
   return specs;
@@ -302,14 +358,16 @@ function mapKernelModel(s: SessionSummaryView) {
 }
 
 function mapSessionModel(s: SessionSummaryView) {
-  const path = s.notebookId ? `${s.notebookId}.ipynb` : `${s.sessionId}.ipynb`;
+  const defaultPath = s.notebookId ? `${s.notebookId}.ipynb` : `${s.sessionId}.ipynb`;
+  const path = s.jupyterPath || defaultPath;
+  const name = s.jupyterName || defaultPath;
   return {
     id: s.sessionId,
     path,
-    name: path,
+    name,
     type: "notebook",
     kernel: mapKernelModel(s),
-    notebook: { path, name: path },
+    notebook: { path, name },
   };
 }
 
@@ -366,14 +424,22 @@ function mapNotebookRecordToContentModel(
   writable: boolean,
   includeContent: boolean,
   resolvedSpec?: SynthesizedKernelSpec,
+  suppressAutoStart = false,
 ) {
   const filename = `${nb.id}.ipynb`;
   let doc = nb.doc;
-  if (includeContent && resolvedSpec) {
+  if (includeContent) {
     const meta = asObj(nb.doc.metadata);
     const ks = asObj(meta.kernelspec);
     const curName = typeof ks.name === "string" ? ks.name.trim() : "";
-    if (!curName || curName === "python3") {
+    const isManagedSpec = !curName || curName === "python3" || curName.startsWith("thermite-");
+    if (suppressAutoStart && isManagedSpec) {
+      // Saved target is currently leased and no kernel is running: omit kernelspec so
+      // Notebook 7 opens cleanly in No Kernel state instead of firing a doomed auto-start 409.
+      const nextMeta = { ...meta };
+      delete nextMeta.kernelspec;
+      doc = { ...nb.doc, metadata: nextMeta };
+    } else if (resolvedSpec && isManagedSpec) {
       doc = {
         ...nb.doc,
         metadata: {
@@ -514,7 +580,9 @@ export function registerJupyterApiRoutes(
     "/jupyter-api/api/kernelspecs",
     async () => {
       const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
-      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
+      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames, {
+        isTargetAdmittable: (mid, devIds, milli) => sessions.isTargetAdmittable(mid, devIds, milli),
+      });
       const kernelspecs: Record<string, unknown> = {};
       for (const sp of specs) {
         kernelspecs[sp.name] = {
@@ -598,9 +666,12 @@ export function registerJupyterApiRoutes(
     const nb = await store.get(grant, nbId);
     const includeContent = req.query.content !== "0";
     let resolvedSpec: SynthesizedKernelSpec | undefined;
+    let suppressAutoStart = false;
     if (includeContent) {
       const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
-      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
+      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames, {
+        isTargetAdmittable: (mid, devIds, milli) => sessions.isTargetAdmittable(mid, devIds, milli),
+      });
       const active = sessions.findActiveSessionForNotebook(nb.id);
       resolvedSpec = matchSynthesizedKernelSpec(
         specs,
@@ -608,11 +679,20 @@ export function registerJupyterApiRoutes(
         active?.deviceIds ?? nb.defaultTarget?.deviceIds,
         active?.kernelSpec ?? nb.defaultTarget?.kernelSpec,
       );
+      if (!active && resolvedSpec && resolvedSpec.available === false) {
+        suppressAutoStart = true;
+      }
     }
     return {
       status: 200,
       headers: { "cache-control": "no-store" },
-      body: mapNotebookRecordToContentModel(nb, writable, includeContent, resolvedSpec),
+      body: mapNotebookRecordToContentModel(
+        nb,
+        writable,
+        includeContent,
+        resolvedSpec,
+        suppressAutoStart,
+      ),
     };
   };
 
@@ -789,7 +869,13 @@ export function registerJupyterApiRoutes(
   );
 
   // --- Helper: resolve target machine/device from a Jupyter kernelspec name ---
-  async function resolveSpecTarget(specName: string | undefined) {
+  async function resolveSpecTarget(specName: string | undefined): Promise<{
+    kernelSpec?: string;
+    runnerKernelSpec?: string;
+    machineId?: string;
+    deviceIds?: readonly string[];
+    gpuMilliShare?: number;
+  }> {
     if (!specName) return {};
     const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
     const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
@@ -850,6 +936,28 @@ export function registerJupyterApiRoutes(
     { auth: { capability: "notebooks:read" }, acceptJupyterToken: true, deferScopeToHandler: true },
   );
 
+  // --- Helper: resolve notebook from Jupyter session body (Notebook 7 sends a temp UUID in path and real filename in name) ---
+  async function resolveNotebookFromSessionBody(
+    body: Record<string, unknown>,
+  ): Promise<NotebookSummary | null> {
+    const nbObj = asObj(body.notebook);
+    const candidates = [
+      typeof body.path === "string" ? body.path.trim() : "",
+      typeof body.name === "string" ? body.name.trim() : "",
+      typeof nbObj.path === "string" ? nbObj.path.trim() : "",
+      typeof nbObj.name === "string" ? nbObj.name.trim() : "",
+    ].filter(Boolean);
+    const seen = new Set<string>();
+    for (const raw of candidates) {
+      const id = extractNotebookIdFromJupyterPath(raw);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const hit = await store.getRawSummaryUnscoped(id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
   t.route(
     "POST",
     "/jupyter-api/api/sessions",
@@ -858,9 +966,9 @@ export function registerJupyterApiRoutes(
       const grant = requireGrant(req);
       const principalId = req.auth?.principalId ?? "thermite";
       const body = asObj(req.body);
-      const pathStr = typeof body.path === "string" ? body.path : "";
-      const candidateNbId = pathStr ? extractNotebookIdFromJupyterPath(pathStr) : "";
-      const existingNb = candidateNbId ? await store.getRawSummaryUnscoped(candidateNbId) : null;
+      const pathStr = typeof body.path === "string" ? body.path.trim() : "";
+      const nameStr = typeof body.name === "string" ? body.name.trim() : "";
+      const existingNb = await resolveNotebookFromSessionBody(body);
       const kernelBody = asObj(body.kernel);
       const reqKernelId = typeof kernelBody.id === "string" ? kernelBody.id.trim() : "";
       const reqKernelName =
@@ -868,21 +976,35 @@ export function registerJupyterApiRoutes(
 
       if (reqKernelId) {
         const existingSession = await sessions.getSession(grant, reqKernelId);
+        const updated =
+          pathStr || nameStr
+            ? await sessions.updateSessionMetadata(grant, existingSession.sessionId, {
+                ...(pathStr ? { jupyterPath: pathStr } : {}),
+                ...(nameStr ? { jupyterName: nameStr } : {}),
+              })
+            : existingSession;
         return {
           status: 201,
           headers: { "cache-control": "no-store" },
-          body: mapSessionModel(existingSession),
+          body: mapSessionModel(updated),
         };
       }
       if (existingNb) {
         const existingActive = sessions.findActiveSessionForNotebook(existingNb.id);
         if (existingActive) {
-          const verified = await sessions.getSession(grant, existingActive.sessionId);
-          return {
-            status: 201,
-            headers: { "cache-control": "no-store" },
-            body: mapSessionModel(verified),
-          };
+          const sameKernel = !reqKernelName || reqKernelName === existingActive.kernelSpec;
+          if (sameKernel) {
+            const verified = await sessions.updateSessionMetadata(grant, existingActive.sessionId, {
+              ...(pathStr ? { jupyterPath: pathStr } : {}),
+              ...(nameStr ? { jupyterName: nameStr } : {}),
+            });
+            return {
+              status: 201,
+              headers: { "cache-control": "no-store" },
+              body: mapSessionModel(verified),
+            };
+          }
+          await sessions.stopKernel(grant, existingActive.sessionId, "kernel_switch");
         }
       }
 
@@ -890,6 +1012,8 @@ export function registerJupyterApiRoutes(
       const started = await sessions.startKernel(grant, principalId, {
         ...(existingNb ? { notebookId: existingNb.id } : {}),
         ...specTarget,
+        ...(pathStr ? { jupyterPath: pathStr } : {}),
+        ...(nameStr ? { jupyterName: nameStr } : {}),
         clientKind: detectClientKind(req),
         ...(req.auth?.viaWebPairing ? { viaWebPairing: true } : {}),
       });
@@ -912,12 +1036,91 @@ export function registerJupyterApiRoutes(
     async (req) => {
       assertJupyterXsrfAndOrigin(req);
       const grant = requireGrant(req);
+      const principalId = req.auth?.principalId ?? "thermite";
       const sid = req.params?.sessionId ?? "";
-      const session = await sessions.getSession(grant, sid);
+      const body = asObj(req.body);
+      const nbObj = asObj(body.notebook);
+      const nextPath =
+        (typeof body.path === "string" ? body.path.trim() : "") ||
+        (typeof nbObj.path === "string" ? nbObj.path.trim() : "");
+      const nextName =
+        (typeof body.name === "string" ? body.name.trim() : "") ||
+        (typeof nbObj.name === "string" ? nbObj.name.trim() : "");
+      const kernelBody = asObj(body.kernel);
+      const reqKernelId = typeof kernelBody.id === "string" ? kernelBody.id.trim() : "";
+      const reqKernelName =
+        typeof kernelBody.name === "string" ? kernelBody.name.trim() : undefined;
+
+      const current = await sessions.getSession(grant, sid);
+
+      if (reqKernelId && reqKernelId !== current.sessionId) {
+        const target = await sessions.getSession(grant, reqKernelId);
+        const updated =
+          nextPath || nextName
+            ? await sessions.updateSessionMetadata(grant, target.sessionId, {
+                ...(nextPath ? { jupyterPath: nextPath } : {}),
+                ...(nextName ? { jupyterName: nextName } : {}),
+              })
+            : target;
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: mapSessionModel(updated),
+        };
+      }
+
+      if (reqKernelName && reqKernelName !== current.kernelSpec) {
+        const specTarget = await resolveSpecTarget(reqKernelName);
+        await sessions.stopKernel(grant, current.sessionId, "kernel_switch");
+        const started = await sessions.startKernel(grant, principalId, {
+          ...(current.notebookId ? { notebookId: current.notebookId } : {}),
+          ...specTarget,
+          ...(nextPath || current.jupyterPath
+            ? { jupyterPath: nextPath || current.jupyterPath }
+            : {}),
+          ...(nextName || current.jupyterName
+            ? { jupyterName: nextName || current.jupyterName }
+            : {}),
+          clientKind: detectClientKind(req),
+          ...(req.auth?.viaWebPairing ? { viaWebPairing: true } : {}),
+        });
+        if (current.notebookId && specTarget.machineId && canWriteGrant(grant, now())) {
+          const nb = await store.getRawSummaryUnscoped(current.notebookId).catch(() => null);
+          if (nb) {
+            await store
+              .save(grant, principalId, {
+                notebookId: nb.id,
+                defaultTarget: {
+                  ...nb.defaultTarget,
+                  machineId: specTarget.machineId,
+                  ...(specTarget.deviceIds ? { deviceIds: [...specTarget.deviceIds] } : {}),
+                  ...(specTarget.gpuMilliShare !== undefined
+                    ? { gpuMilliShare: specTarget.gpuMilliShare }
+                    : {}),
+                  ...(specTarget.kernelSpec ? { kernelSpec: specTarget.kernelSpec } : {}),
+                },
+              })
+              .catch(() => {});
+          }
+        }
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: mapSessionModel(started),
+        };
+      }
+
+      const updated =
+        nextPath || nextName
+          ? await sessions.updateSessionMetadata(grant, sid, {
+              ...(nextPath ? { jupyterPath: nextPath } : {}),
+              ...(nextName ? { jupyterName: nextName } : {}),
+            })
+          : current;
       return {
         status: 200,
         headers: { "cache-control": "no-store" },
-        body: mapSessionModel(session),
+        body: mapSessionModel(updated),
       };
     },
     {

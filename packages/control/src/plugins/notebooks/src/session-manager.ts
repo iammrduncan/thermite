@@ -5,6 +5,7 @@ import {
   type ControlState,
   canAdmitJobOnMachine,
   type DomainEvent,
+  deriveDeviceLeaseSummary,
   type ExternalMachineLease,
   type MachineState,
   type ResourceLease,
@@ -101,6 +102,8 @@ export interface StartKernelInput {
   readonly mounts?: readonly CampaignRuntimeMount[];
   readonly clientKind?: KernelClientKind;
   readonly viaWebPairing?: boolean;
+  readonly jupyterPath?: string;
+  readonly jupyterName?: string;
 }
 
 export interface SessionSummaryView extends KernelSessionRecord {
@@ -108,6 +111,8 @@ export interface SessionSummaryView extends KernelSessionRecord {
   readonly workspaceMode: NotebookWorkspaceMode;
   readonly wallProofDigest?: string;
   readonly imageDigest?: string;
+  readonly jupyterPath?: string;
+  readonly jupyterName?: string;
   readonly connections: number;
   readonly telemetry?: Readonly<{
     at: number;
@@ -155,6 +160,8 @@ interface LiveSession {
   imageDigest?: string;
   workspaceMode: NotebookWorkspaceMode;
   workspaceVolume?: string;
+  jupyterPath?: string;
+  jupyterName?: string;
   previewMode: boolean;
   executionCount: number;
   telemetry?: {
@@ -284,6 +291,16 @@ export interface NotebookSessionManager {
   ): Promise<SessionSummaryView[]>;
   getSession(grant: PolicyGrant, sessionId: string): Promise<SessionSummaryView>;
   findActiveSessionForNotebook(notebookId: string): SessionSummaryView | null;
+  isTargetAdmittable(
+    machineId: string,
+    deviceIds: readonly string[],
+    gpuMilliShare: number,
+  ): boolean;
+  updateSessionMetadata(
+    grant: PolicyGrant,
+    sessionId: string,
+    patch: Readonly<{ jupyterPath?: string; jupyterName?: string }>,
+  ): Promise<SessionSummaryView>;
   startKernel(
     grant: PolicyGrant,
     principalId: string,
@@ -402,6 +419,8 @@ export function createNotebookSessionManager(
       workspaceMode: live.workspaceMode,
       ...(live.wallProofDigest ? { wallProofDigest: live.wallProofDigest } : {}),
       ...(live.imageDigest ? { imageDigest: live.imageDigest } : {}),
+      ...(live.jupyterPath ? { jupyterPath: live.jupyterPath } : {}),
+      ...(live.jupyterName ? { jupyterName: live.jupyterName } : {}),
       connections: live.wsListeners.size,
       ...(live.telemetry ? { telemetry: live.telemetry } : {}),
     };
@@ -469,6 +488,180 @@ export function createNotebookSessionManager(
       byId.set(own.leaseId, own);
     }
     return [...byId.values()];
+  }
+
+  function isTargetAdmittable(
+    machineId: string,
+    deviceIds: readonly string[],
+    gpuMilliShare: number,
+  ): boolean {
+    const state = deps.getState?.();
+    if (!state) return true;
+    const machine = state.machines[machineId];
+    if (!machine) return false;
+    if (
+      machine.status !== "online" ||
+      !machine.wallPassed ||
+      machine.degraded ||
+      machine.runtimeCapabilities?.notebooksSupported !== true
+    ) {
+      return false;
+    }
+    const { lease } = buildResourceLease(
+      machine,
+      deviceIds,
+      gpuMilliShare,
+      undefined,
+      undefined,
+      undefined,
+    );
+    return canAdmitJobOnMachine(state, machine, lease, combinedExternalLeasesForMachine(machineId))
+      .ok;
+  }
+
+  function describeLeaseHolders(
+    state: ControlState,
+    machineId: string,
+    deviceId: string,
+    externalLeases: readonly ExternalMachineLease[],
+  ): string {
+    const summary = deriveDeviceLeaseSummary(state, machineId, deviceId, externalLeases);
+    if (summary.activeJobIds.length === 0) return "";
+    const labels: string[] = [];
+    const seen = new Set<string>();
+    for (const holderId of summary.activeJobIds) {
+      let label = holderId;
+      if (holderId.startsWith("nb:")) {
+        const sid = holderId.slice(3);
+        const sess = liveSessions.get(sid);
+        label = sess?.record.notebookId
+          ? `notebook session (${sess.record.notebookId})`
+          : `notebook session (${sid})`;
+      } else {
+        const job = state.jobs[holderId];
+        let runId = job?.runId;
+        if (!runId && holderId.startsWith("preview:")) {
+          runId = holderId.split(":")[1];
+        }
+        const run = runId ? state.runs[runId] : undefined;
+        const yamlName = run?.campaignYaml
+          ?.match(/^\s*name:\s*["']?([^"'\r\n]+?)["']?\s*$/m)?.[1]
+          ?.trim();
+        const campaignLabel = yamlName || run?.campaignId;
+        if (runId && campaignLabel) {
+          label = `active run "${campaignLabel}" (${runId})`;
+        } else if (runId) {
+          label = `active run ${runId}`;
+        } else {
+          label = `active job ${holderId}`;
+        }
+      }
+      if (!seen.has(label)) {
+        seen.add(label);
+        labels.push(label);
+      }
+    }
+    return labels.join(", ");
+  }
+
+  function findFreeAlternativeTargets(
+    state: ControlState,
+    machineNames: Readonly<Record<string, string>> | undefined,
+    excludeMachineId: string,
+    excludeDeviceIds: readonly string[],
+  ): string[] {
+    const excludeKey = `${excludeMachineId}:${[...excludeDeviceIds].sort().join(",")}`;
+    const suggestions: string[] = [];
+    const eligible = Object.values(state.machines)
+      .filter(
+        (m) =>
+          m.status === "online" &&
+          m.wallPassed &&
+          !m.degraded &&
+          m.runtimeCapabilities?.notebooksSupported === true,
+      )
+      .sort((a, b) => {
+        const aLabel = machineNames?.[a.machineId]?.trim() || a.machineId;
+        const bLabel = machineNames?.[b.machineId]?.trim() || b.machineId;
+        return aLabel.localeCompare(bLabel);
+      });
+
+    for (const m of eligible) {
+      const mLabel = machineNames?.[m.machineId]?.trim() || m.machineId;
+      const ext = combinedExternalLeasesForMachine(m.machineId);
+      const gpuDevs = m.devices.filter((d) => isGpuDeviceId(d.id));
+      const freeGpus = gpuDevs.filter(
+        (d) =>
+          canAdmitJobOnMachine(
+            state,
+            m,
+            { gpuMilliShare: 1000, deviceIds: [d.id], exclusive: true },
+            ext,
+          ).ok,
+      );
+      if (freeGpus.length === 0) continue;
+      if (
+        freeGpus.length === gpuDevs.length &&
+        gpuDevs.length > 1 &&
+        `${m.machineId}:${gpuDevs
+          .map((d) => d.id)
+          .sort()
+          .join(",")}` !== excludeKey
+      ) {
+        suggestions.push(`${mLabel} › All ${gpuDevs.length} GPUs`);
+      } else {
+        for (const d of freeGpus) {
+          if (`${m.machineId}:${d.id}` === excludeKey) continue;
+          suggestions.push(`${mLabel} › ${d.id}`);
+        }
+      }
+      if (suggestions.length >= 3) break;
+    }
+    return suggestions.slice(0, 3);
+  }
+
+  function formatAdmissionConflictMessage(
+    state: ControlState,
+    machine: MachineState,
+    requestedDeviceIds: readonly string[],
+    reason: string | undefined,
+    machineNames: Readonly<Record<string, string>> | undefined,
+    externalLeases: readonly ExternalMachineLease[],
+  ): string {
+    const machineLabel = machineNames?.[machine.machineId]?.trim() || machine.machineId;
+    const rawReason = reason ?? "device_busy";
+    let base = `Cannot start notebook kernel on "${machineLabel}": ${rawReason}.`;
+    const colonIdx = rawReason.indexOf(":");
+    const kind = colonIdx > 0 ? rawReason.slice(0, colonIdx) : rawReason;
+    const busyDevId = colonIdx > 0 ? rawReason.slice(colonIdx + 1) : "";
+
+    if (
+      busyDevId &&
+      (kind === "device_exclusively_leased" ||
+        kind === "device_busy_for_exclusive_lease" ||
+        kind === "insufficient_device_milli_share")
+    ) {
+      const holders = describeLeaseHolders(state, machine.machineId, busyDevId, externalLeases);
+      const holderSuffix = holders ? ` by ${holders}` : "";
+      if (kind === "device_exclusively_leased") {
+        base = `Cannot start notebook kernel on "${machineLabel}": ${busyDevId} is exclusively leased${holderSuffix}.`;
+      } else if (kind === "device_busy_for_exclusive_lease") {
+        base = `Cannot start notebook kernel on "${machineLabel}": ${busyDevId} is busy${holderSuffix} and cannot grant an exclusive lease.`;
+      } else {
+        base = `Cannot start notebook kernel on "${machineLabel}": ${busyDevId} does not have enough free GPU capacity${holderSuffix}.`;
+      }
+    }
+
+    const freeAlternatives = findFreeAlternativeTargets(
+      state,
+      machineNames,
+      machine.machineId,
+      requestedDeviceIds,
+    );
+    if (freeAlternatives.length > 0) {
+      return `${base} Free GPU targets available: ${freeAlternatives.join(", ")}.`;
+    }
+    return `${base} Switch to a free device or wait for active jobs to finish.`;
   }
 
   function broadcastToListeners(live: LiveSession, env: NotebookIoEnvelope): void {
@@ -741,31 +934,35 @@ export function createNotebookSessionManager(
     }
 
     const machine = state?.machines[machineId];
+    const machineNames = state
+      ? await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined)
+      : undefined;
+    const machineLabel = machineNames?.[machineId]?.trim() || machineId;
     const hasRealBus = Boolean(deps.bus?.notebookBus);
     const previewMode = !hasRealBus;
 
     if (state) {
       if (!machine) {
-        throw new ThermiteError("NOT_FOUND", `Target machine "${machineId}" not found.`);
+        throw new ThermiteError("NOT_FOUND", `Target machine "${machineLabel}" not found.`);
       }
       if (machine.runtimeCapabilities?.notebooksSupported !== true) {
         throw new ThermiteError(
           "CONFLICT",
-          `Runner on "${machineId}" does not support remote notebooks (RUNNER_UPGRADE_REQUIRED). Run 'join.sh --upgrade' on that machine.`,
+          `Runner on "${machineLabel}" does not support remote notebooks (RUNNER_UPGRADE_REQUIRED). Run 'join.sh --upgrade' on that machine.`,
           { code: "RUNNER_UPGRADE_REQUIRED", machineId },
         );
       }
       if (machine.status !== "online" || !machine.wallPassed || machine.degraded) {
         throw new ThermiteError(
           "CONFLICT",
-          `Machine "${machineId}" is not eligible for notebook execution (status=${machine.status}, wallPassed=${String(machine.wallPassed)}, degraded=${String(machine.degraded)}).`,
+          `Machine "${machineLabel}" is not eligible for notebook execution (status=${machine.status}, wallPassed=${String(machine.wallPassed)}, degraded=${String(machine.degraded)}).`,
           { code: "MACHINE_INELIGIBLE", machineId },
         );
       }
       if (networkMode === "egress" && machine.runtimeCapabilities?.allowNotebookEgress !== true) {
         throw new ThermiteError(
           "FORBIDDEN",
-          `Machine "${machineId}" does not permit notebook egress (allowNotebookEgress is false).`,
+          `Machine "${machineLabel}" does not permit notebook egress (allowNotebookEgress is false).`,
           { code: "EGRESS_DENIED", machineId },
         );
       }
@@ -782,16 +979,19 @@ export function createNotebookSessionManager(
     );
 
     if (state && machine) {
-      const admit = canAdmitJobOnMachine(
-        state,
-        machine,
-        lease,
-        combinedExternalLeasesForMachine(machineId),
-      );
+      const extLeases = combinedExternalLeasesForMachine(machineId);
+      const admit = canAdmitJobOnMachine(state, machine, lease, extLeases);
       if (!admit.ok) {
         throw new ThermiteError(
           "CONFLICT",
-          `Cannot admit notebook kernel on "${machineId}": ${admit.reason ?? "device_busy"}.`,
+          formatAdmissionConflictMessage(
+            state,
+            machine,
+            deviceIds,
+            admit.reason,
+            machineNames,
+            extLeases,
+          ),
           { code: "DEVICE_BUSY", reason: admit.reason, machineId },
         );
       }
@@ -909,6 +1109,8 @@ export function createNotebookSessionManager(
       ...(machine?.wallProofDigest ? { wallProofDigest: machine.wallProofDigest } : {}),
       workspaceMode,
       ...(workspaceVolume ? { workspaceVolume } : {}),
+      ...(input.jupyterPath ? { jupyterPath: input.jupyterPath } : {}),
+      ...(input.jupyterName ? { jupyterName: input.jupyterName } : {}),
       previewMode,
       executionCount: 0,
       wsListeners: new Set(),
@@ -1076,6 +1278,24 @@ export function createNotebookSessionManager(
       if (live.record.notebookId === notebookId) return toView(live);
     }
     return null;
+  }
+
+  async function updateSessionMetadata(
+    grant: PolicyGrant,
+    sessionId: string,
+    patch: Readonly<{ jupyterPath?: string; jupyterName?: string }>,
+  ): Promise<SessionSummaryView> {
+    const { live, record } = await requireSession(grant, sessionId);
+    if (!live) return toOfflineView(record);
+    const trimmedPath = patch.jupyterPath?.trim();
+    if (trimmedPath) {
+      live.jupyterPath = trimmedPath;
+    }
+    const trimmedName = patch.jupyterName?.trim();
+    if (trimmedName) {
+      live.jupyterName = trimmedName;
+    }
+    return toView(live);
   }
 
   async function stopKernel(
@@ -1909,6 +2129,8 @@ export function createNotebookSessionManager(
     listSessions,
     getSession,
     findActiveSessionForNotebook,
+    isTargetAdmittable,
+    updateSessionMetadata,
     startKernel,
     stopKernel,
     restartKernel,

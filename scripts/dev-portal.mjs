@@ -631,6 +631,17 @@ const loadDevNotebooksPlugin = async () => {
     getState: () => ctl.record.getState(),
     bus,
     getExternalMachineLeases: (machineId) => pluginHost.getExternalMachineLeases(machineId),
+    getMachineNames: async () => {
+      const rows = await sql`SELECT machine_id, name FROM thermite_machines`;
+      /** @type {Record<string, string>} */
+      const out = {};
+      for (const row of rows) {
+        const id = typeof row.machine_id === "string" ? row.machine_id : "";
+        const name = typeof row.name === "string" ? row.name.trim() : "";
+        if (id && name) out[id] = name;
+      }
+      return out;
+    },
     getControlUrl: () => ctl.url,
     audit: async (entry) => {
       await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date().toISOString()},${entry.action},${entry.capability},${entry.principalId},${entry.principalKind},${entry.grantId},${entry.ok},${entry.errorCode ?? null},${JSON.stringify(entry.scope ?? {})}::jsonb)`;

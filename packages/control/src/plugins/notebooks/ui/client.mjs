@@ -183,6 +183,24 @@ export function buildTargetOptions(machines) {
           ? " [offline]"
           : " [unavailable]";
 
+    const telemetryById = new Map();
+    if (Array.isArray(m.telemetry)) {
+      for (const t of m.telemetry) {
+        if (t?.id) telemetryById.set(t.id, t);
+      }
+    }
+    const isDeviceBusyForShare = (devId, shareMilli, isCpu) => {
+      if (isCpu) return false;
+      const tel = telemetryById.get(devId);
+      if (!tel) return false;
+      const alloc = Number(tel.allocatedMilliShare) || 0;
+      const slots = Number(tel.activeSlots) || 0;
+      const hasExclusive = slots > 0 && (tel.isolationMode === "exclusive" || alloc >= 1000);
+      if (hasExclusive) return true;
+      if (shareMilli >= 1000) return alloc > 0 || slots > 0;
+      return alloc + shareMilli > 1000;
+    };
+
     const gpuDevs = [];
     const cpuDevs = [];
     for (const dev of devices) {
@@ -205,6 +223,16 @@ export function buildTargetOptions(machines) {
       );
       const gpuLabel = gpuDevs[0]?.name || "GPU";
       const milliShare = gpuIds.length * 1000;
+      const busyGpuIds = gpuIds.filter((id) => isDeviceBusyForShare(id, 1000, false));
+      const freeGpuCount = gpuIds.length - busyGpuIds.length;
+      const busy = busyGpuIds.length > 0;
+      const available = eligible && !busy;
+      const busySuffix =
+        eligible && busy
+          ? freeGpuCount > 0
+            ? ` · ${freeGpuCount}/${gpuIds.length} GPUs free`
+            : " · busy"
+          : "";
       options.push({
         id: `${m.machineId}|${gpuIds.join(",")}|${milliShare}`,
         machineId: m.machineId,
@@ -218,7 +246,7 @@ export function buildTargetOptions(machines) {
         shortShare: `All ${gpuIds.length} GPUs`,
         kernelspecId: buildKernelSpecId(m.machineId, gpuIds),
         shortTarget: `${mName} › All ${gpuIds.length} GPUs`,
-        optionLabel: `${mName} · All GPUs (${gpuIds.length}x ${gpuLabel})${statusSuffix}`,
+        optionLabel: `${mName} · All GPUs (${gpuIds.length}x ${gpuLabel})${statusSuffix}${busySuffix}`,
         wallPlugin,
         wallBoundary,
         vramTotalGiB: totalVramGiB,
@@ -226,6 +254,8 @@ export function buildTargetOptions(machines) {
         wallDefaultImage,
         allowEgress,
         eligible,
+        available,
+        busyDeviceIds: busyGpuIds,
         needsUpgrade,
         status: m.status || "offline",
       });
@@ -255,6 +285,9 @@ export function buildTargetOptions(machines) {
 
       for (const sh of shares) {
         const id = `${m.machineId}|${devId}|${sh.milliShare}`;
+        const busy = isDeviceBusyForShare(devId, sh.milliShare, isCpu);
+        const available = eligible && !busy;
+        const busySuffix = eligible && busy ? " · busy" : "";
         options.push({
           id,
           machineId: m.machineId,
@@ -268,7 +301,7 @@ export function buildTargetOptions(machines) {
           shortShare: sh.shortShare,
           kernelspecId: buildKernelSpecId(m.machineId, [devId]),
           shortTarget: `${mName} › ${devId} · ${sh.shortShare}`,
-          optionLabel: `${mName} · ${devId} · ${devLabel} (${sh.shortShare})${statusSuffix}`,
+          optionLabel: `${mName} · ${devId} · ${devLabel} (${sh.shortShare})${statusSuffix}${busySuffix}`,
           wallPlugin,
           wallBoundary,
           vramTotalGiB,
@@ -276,6 +309,8 @@ export function buildTargetOptions(machines) {
           wallDefaultImage,
           allowEgress,
           eligible,
+          available,
+          busyDeviceIds: busy ? [devId] : [],
           needsUpgrade,
           status: m.status || "offline",
         });
@@ -287,10 +322,14 @@ export function buildTargetOptions(machines) {
     if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
     const aGpu = a.gpuMilliShare > 0 ? 1 : 0;
     const bGpu = b.gpuMilliShare > 0 ? 1 : 0;
+    const aAvailGpu = aGpu && a.available ? 1 : 0;
+    const bAvailGpu = bGpu && b.available ? 1 : 0;
+    if (aAvailGpu !== bAvailGpu) return bAvailGpu - aAvailGpu;
     if (aGpu !== bGpu) return bGpu - aGpu;
+    if (a.available !== b.available) return a.available ? -1 : 1;
+    if (a.isAllGpus !== b.isAllGpus) return a.isAllGpus ? -1 : 1;
     const byName = a.machineName.localeCompare(b.machineName);
     if (byName !== 0) return byName;
-    if (a.isAllGpus !== b.isAllGpus) return a.isAllGpus ? -1 : 1;
     const byDev = a.deviceId.localeCompare(b.deviceId);
     if (byDev !== 0) return byDev;
     return b.gpuMilliShare - a.gpuMilliShare;
@@ -839,10 +878,17 @@ function makeNewNotebookLauncher(rt, icons) {
   }) {
     const initialTarget = useMemo(() => {
       if (initialMachineId) {
+        const freeHit = targetOptions.find((t) => t.machineId === initialMachineId && t.available);
+        if (freeHit) return freeHit;
         const hit = targetOptions.find((t) => t.machineId === initialMachineId);
         if (hit) return hit;
       }
-      return targetOptions.find((t) => t.eligible) || targetOptions[0] || null;
+      return (
+        targetOptions.find((t) => t.available) ||
+        targetOptions.find((t) => t.eligible) ||
+        targetOptions[0] ||
+        null
+      );
     }, [targetOptions, initialMachineId]);
 
     const initialRun = useMemo(() => {
@@ -1366,6 +1412,27 @@ function makeNotebooksWorkbench(rt, icons) {
       return () => window.clearInterval(timer);
     }, [hasActiveKernel, refreshData]);
 
+    // Re-sync notebook revisions and live GPU availability on tab focus without idle polling
+    useEffect(() => {
+      if (typeof window === "undefined") return undefined;
+      const onFocus = () => void refreshData({ silent: true });
+      const onVisibility = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "visible") {
+          void refreshData({ silent: true });
+        }
+      };
+      window.addEventListener("focus", onFocus);
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVisibility);
+      }
+      return () => {
+        window.removeEventListener("focus", onFocus);
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisibility);
+        }
+      };
+    }, [refreshData]);
+
     const targetOptions = useMemo(() => buildTargetOptions(machines), [machines]);
 
     const activeNotebook = useMemo(
@@ -1389,6 +1456,16 @@ function makeNotebooksWorkbench(rt, icons) {
         : activeNotebook?.defaultTarget;
       return resolveTargetOption(targetOptions, spec);
     }, [targetOptions, activeSession, activeNotebook]);
+
+    const firstFreeTarget = useMemo(
+      () =>
+        targetOptions.find((o) => o.available && o.gpuMilliShare > 0) ||
+        targetOptions.find((o) => o.available) ||
+        null,
+      [targetOptions],
+    );
+    const targetIsBusyStopped =
+      !activeSession && Boolean(activeTarget?.eligible) && activeTarget?.available === false;
 
     const attachedRunId =
       activeSession?.attachRunId || activeNotebook?.defaultTarget?.attachRun?.runId || "";
@@ -1554,8 +1631,12 @@ function makeNotebooksWorkbench(rt, icons) {
         setNotice(target ? `Kernel ready on ${target.shortTarget}.` : "Kernel started.");
         setIframeNonce((n) => n + 1);
         await refreshData({ silent: true });
+        return true;
       } catch (err) {
         setError(errMsg(err));
+        // Refresh silently so React picks up any updated revision/target/telemetry after failure.
+        await refreshData({ silent: true });
+        return false;
       } finally {
         setBusyAction("");
       }
@@ -1567,45 +1648,87 @@ function makeNotebooksWorkbench(rt, icons) {
       if (!next) return;
       setBusyAction("switch");
       setError("");
+      setNotice("");
       try {
-        if (
-          activeSession?.sessionId &&
-          isActiveSessionState(activeSession.state) &&
-          perms.canExecute
-        ) {
-          await client.callPlugin(
-            "POST",
-            `/v1/plugins/notebooks/sessions/${encodeURIComponent(activeSession.sessionId)}/stop`,
-            { reason: "retarget" },
-          );
+        if (perms.canExecute) {
+          // Stop any live session for this notebook — including one Notebook 7 may have
+          // auto-started inside the iframe since our last poll — so retargeting never collides
+          // with this notebook's own GPU lease.
+          const sessionsToStop = new Set();
+          if (activeSession?.sessionId && isActiveSessionState(activeSession.state)) {
+            sessionsToStop.add(activeSession.sessionId);
+          } else {
+            const liveRes = await client
+              .callPlugin(
+                "GET",
+                `/v1/plugins/notebooks/sessions?notebookId=${encodeURIComponent(activeNotebook.id)}&activeOnly=true`,
+              )
+              .catch(() => null);
+            for (const s of Array.isArray(liveRes?.sessions) ? liveRes.sessions : []) {
+              if (s?.sessionId && isActiveSessionState(s.state)) {
+                sessionsToStop.add(s.sessionId);
+              }
+            }
+          }
+          for (const sid of sessionsToStop) {
+            await client.callPlugin(
+              "POST",
+              `/v1/plugins/notebooks/sessions/${encodeURIComponent(sid)}/stop`,
+              { reason: "retarget" },
+            );
+          }
         }
         const prevDefaultTarget = { ...(activeNotebook.defaultTarget || {}) };
         if (prevDefaultTarget.image && prevDefaultTarget.image === next.wallDefaultImage) {
           delete prevDefaultTarget.image;
         }
         const nextDeviceIds = next.deviceIds?.length ? next.deviceIds : [next.deviceId];
-        await client.callPlugin(
+        const nextDefaultTarget = {
+          ...prevDefaultTarget,
+          machineId: next.machineId,
+          deviceIds: nextDeviceIds,
+          gpuMilliShare: next.gpuMilliShare,
+          kernelSpec: next.kernelspecId,
+        };
+        // Omit expectedRevision for metadata-only defaultTarget switches so background Notebook 7
+        // autosaves never trigger spurious revision conflicts; doc cells remain untouched.
+        const savedRes = await client.callPlugin(
           "PATCH",
           `/v1/plugins/notebooks/items/${encodeURIComponent(activeNotebook.id)}`,
-          {
-            expectedRevision: activeNotebook.revision,
-            defaultTarget: {
-              ...prevDefaultTarget,
-              machineId: next.machineId,
-              deviceIds: nextDeviceIds,
-              gpuMilliShare: next.gpuMilliShare,
-              kernelSpec: next.kernelspecId,
-            },
-          },
+          { defaultTarget: nextDefaultTarget },
         );
-        if (perms.canExecute && next.eligible) {
-          await handleStartKernel(next);
+        if (savedRes?.notebook) {
+          setNotebooks((prev) =>
+            prev.map((nb) =>
+              nb.id === activeNotebook.id
+                ? {
+                    ...nb,
+                    revision: savedRes.notebook.revision ?? nb.revision,
+                    defaultTarget: savedRes.notebook.defaultTarget ?? nextDefaultTarget,
+                    updatedAt: savedRes.notebook.updatedAt ?? nb.updatedAt,
+                    activeSession: null,
+                  }
+                : nb,
+            ),
+          );
+        }
+        if (perms.canExecute && next.eligible && next.available) {
+          const startedOk = await handleStartKernel(next);
+          if (!startedOk) {
+            setIframeNonce((n) => n + 1);
+          }
         } else {
-          setNotice(`Default target updated to ${next.shortTarget}.`);
+          setNotice(
+            next.eligible && !next.available
+              ? `Default target updated to ${next.shortTarget} (currently busy — click Start kernel once free).`
+              : `Default target updated to ${next.shortTarget}.`,
+          );
+          setIframeNonce((n) => n + 1);
           await refreshData({ silent: true });
         }
       } catch (err) {
         setError(errMsg(err));
+        await refreshData({ silent: true });
       } finally {
         setBusyAction("");
       }
@@ -1722,7 +1845,6 @@ function makeNotebooksWorkbench(rt, icons) {
           "PATCH",
           `/v1/plugins/notebooks/items/${encodeURIComponent(activeNotebook.id)}`,
           {
-            expectedRevision: activeNotebook.revision,
             trustHtml: Boolean(nextTrusted),
           },
         );
@@ -2975,6 +3097,7 @@ function makeNotebooksWorkbench(rt, icons) {
                       // Contextual status banners above the Notebook 7 canvas
                       notice ||
                         error ||
+                        targetIsBusyStopped ||
                         perms.isReadOnly ||
                         kernelState === "starting" ||
                         kernelState === "restarting" ||
@@ -2998,6 +3121,43 @@ function makeNotebooksWorkbench(rt, icons) {
                                 )
                               : null,
                             error ? h(M.Wrong, { said: error }) : null,
+                            targetIsBusyStopped && !error
+                              ? h(
+                                  M.Callout,
+                                  {
+                                    tone: "needs",
+                                    "data-testid": "notebook-target-busy-callout",
+                                    eyebrow: `Target busy · ${activeTarget.shortTarget}`,
+                                    title: "Saved GPU target is currently leased by another job",
+                                    action:
+                                      perms.canWrite &&
+                                      firstFreeTarget &&
+                                      firstFreeTarget.id !== activeTarget.id
+                                        ? h(
+                                            M.Act,
+                                            {
+                                              look: "plain",
+                                              disabled: Boolean(busyAction),
+                                              "data-testid": "notebook-switch-free-target-btn",
+                                              onClick: () =>
+                                                void handleSwitchTarget(firstFreeTarget.id),
+                                              className: "h-7 px-2.5 text-xs",
+                                            },
+                                            `Switch to ${firstFreeTarget.shortTarget}`,
+                                          )
+                                        : undefined,
+                                  },
+                                  h(
+                                    "span",
+                                    { className: "text-xs text-soft" },
+                                    `${
+                                      activeTarget.busyDeviceIds?.length
+                                        ? `Busy device(s): ${activeTarget.busyDeviceIds.join(", ")}. `
+                                        : ""
+                                    }Auto-start was paused so you can pick a free target above or start once the lease finishes.`,
+                                  ),
+                                )
+                              : null,
                             perms.isReadOnly
                               ? h(
                                   M.Callout,

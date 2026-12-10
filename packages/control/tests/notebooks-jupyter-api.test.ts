@@ -1101,4 +1101,448 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
       await env.pluginHost.unload("notebooks");
     }
   });
+
+  test("Notebook 7 UUID-path session handshake, PATCH rename/kernel switch, friendly DEVICE_BUSY errors, kernelspec target sync, busy auto-start guard, and UI availability sorting", async () => {
+    const dualBusyMachine = makeMachine({
+      machineId: "m_gpu_a",
+      wallPlugin: "wall-container",
+      devices: [
+        { id: "cpu-0", kind: "cpu", name: "Xeon (8 cores)", cpuCores: 8 },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+        {
+          id: "cuda-1",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+      ],
+      activeJobs: ["preview:run_active_1:lane-1:1_1"],
+      telemetry: [
+        { id: "cuda-0", allocatedMilliShare: 0, activeSlots: 0, drained: true },
+        {
+          id: "cuda-1",
+          allocatedMilliShare: 1000,
+          activeSlots: 1,
+          isolationMode: "exclusive",
+          drained: false,
+        },
+      ],
+    });
+    const dualFreeMachine = makeMachine({
+      machineId: "m_gpu_b",
+      wallPlugin: "wall-container",
+      devices: [
+        { id: "cpu-0", kind: "cpu", name: "Xeon (8 cores)", cpuCores: 8 },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+        {
+          id: "cuda-1",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+      ],
+      telemetry: [
+        { id: "cuda-0", allocatedMilliShare: 0, activeSlots: 0, drained: true },
+        { id: "cuda-1", allocatedMilliShare: 0, activeSlots: 0, drained: true },
+      ],
+    });
+
+    const sql = await createTestPgSql();
+    await migrateControlDb(sql);
+    const pluginSql = await createPluginSql(sql, "notebooks");
+    const state: ControlState = {
+      ...createInitialState(),
+      machines: {
+        m_gpu_a: dualBusyMachine,
+        m_gpu_b: dualFreeMachine,
+      },
+      runs: {
+        run_active_1: {
+          runId: "run_active_1",
+          campaignId: "camp_1",
+          campaignYaml: "name: gpu-kernel-campaign\nmode: goal\n",
+          status: "running",
+          mode: "goal",
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          judgeEpoch: 1,
+          attempts: [],
+          lanes: {},
+          directives: [],
+          needs: [],
+        } as unknown as ControlState["runs"][string],
+      },
+      jobs: {
+        "preview:run_active_1:lane-1:1_1": {
+          jobId: "preview:run_active_1:lane-1:1_1",
+          runId: "run_active_1",
+          machineId: "m_gpu_a",
+          deviceIds: ["cuda-1"],
+          resourceLease: { gpuMilliShare: 1000, deviceIds: ["cuda-1"], exclusive: true },
+          status: "running",
+          createdAt: 1_700_000_000_000,
+        } as unknown as ControlState["jobs"][string],
+      },
+    };
+
+    const inMemNb = createInMemoryNotebookBus();
+    const runnerCtrl: NotebookCtrlCommand[] = [];
+    for (const mid of ["m_gpu_a", "m_gpu_b"]) {
+      inMemNb.registerRunner(mid, {
+        onCtrl: (cmd): NotebookCtrlReply => {
+          runnerCtrl.push(cmd);
+          return {
+            reqId: cmd.reqId,
+            ok: true,
+            machineId: mid,
+            bootId: "boot-1",
+            sessionId: "sessionId" in cmd ? cmd.sessionId : undefined,
+            state: "idle",
+          };
+        },
+        onIn: async () => {},
+      });
+    }
+    const door = createDoorExecutor({ handlers: {}, installedPluginPrefixes: ["notebooks"] });
+    const pluginHost = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:notebooks", grant, nowMs: Date.now() }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+    let providedRef: NotebooksProvidedApi | null = null;
+    const def = createNotebooksPlugin(
+      {
+        getState: () => state,
+        getMachineNames: () => ({ m_gpu_a: "gpu-node-a", m_gpu_b: "gpu-node-b" }),
+        bus: { notebookBus: inMemNb.bus } as unknown as ControlBus,
+      },
+      { skipBootReconcile: true },
+    );
+    await pluginHost.load({
+      manifest: def.manifest,
+      setup: async (t) => {
+        const origProvide = t.provide.bind(t);
+        const cleanup = await def.setup({
+          ...t,
+          provide: (api) => {
+            providedRef = api as unknown as NotebooksProvidedApi;
+            origProvide(api);
+          },
+        });
+        return cleanup ?? undefined;
+      },
+      sql: pluginSql,
+    });
+    assert.ok(providedRef);
+    const provided: NotebooksProvidedApi = providedRef;
+    const server = await createControlServer({
+      sql,
+      pluginHost,
+      port: 0,
+      host: "127.0.0.1",
+      natsUrl: "nats://127.0.0.1:4222",
+      noAuthLoopback: false,
+    });
+
+    try {
+      await bootstrapOwner(sql, "owner", "test-secret-pass");
+      const opToken = (
+        await createGrantToken(
+          sql,
+          { label: "op", principalKind: "operator_token", profile: "operator" },
+          "owner",
+        )
+      ).token;
+      const tokHdr = { authorization: `token ${opToken}`, "content-type": "application/json" };
+      const ownerGrant = createGrantFromProfile({
+        id: "g-owner-reg",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+      });
+
+      // Seed a notebook whose saved defaultTarget is gpu-node-a All 2 GPUs (where cuda-1 is leased!)
+      const nb = await provided.store.create(ownerGrant, "owner", {
+        title: "v100-check.ipynb",
+        defaultTarget: {
+          machineId: "m_gpu_a",
+          deviceIds: ["cuda-0", "cuda-1"],
+          gpuMilliShare: 2000,
+          kernelSpec: "thermite-m-gpu-a-all-gpus",
+        },
+        doc: {
+          nbformat: 4,
+          nbformat_minor: 5,
+          metadata: {
+            kernelspec: {
+              name: "thermite-m-gpu-a-all-gpus",
+              display_name: "Thermite · gpu-node-a · All GPUs",
+              language: "python",
+            },
+          },
+          cells: [],
+        },
+      });
+
+      // 1. /api/kernelspecs marks busy specs and picks an AVAILABLE GPU spec (gpu-node-b) as default!
+      const rSpecs = await fetch(`${server.url}/v1/plugins/notebooks/jupyter-api/api/kernelspecs`, {
+        headers: { authorization: `token ${opToken}` },
+      });
+      assert.equal(rSpecs.status, 200);
+      const specsJson = (await rSpecs.json()) as {
+        default: string;
+        kernelspecs: Record<string, { spec: { display_name: string } }>;
+      };
+      assert.equal(
+        specsJson.default,
+        "thermite-m-gpu-b-all-gpus",
+        "default kernelspec must prefer an available GPU target over a busy one",
+      );
+      assert.ok(
+        specsJson.kernelspecs["thermite-m-gpu-a-all-gpus"]?.spec.display_name
+          .toLowerCase()
+          .includes("busy"),
+        `busy kernelspec must indicate busy status, got: ${specsJson.kernelspecs["thermite-m-gpu-a-all-gpus"]?.spec.display_name}`,
+      );
+
+      // 2. GET /api/contents while stopped on a busy target suppresses kernelspec auto-start (no immediate 409 modal!)
+      const rBusyContent = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/contents/${nb.id}.ipynb`,
+        { headers: { authorization: `token ${opToken}` } },
+      );
+      assert.equal(rBusyContent.status, 200);
+      const busyContent = (await rBusyContent.json()) as {
+        content: { metadata: { kernelspec?: { name?: string } } };
+      };
+      assert.equal(
+        busyContent.content.metadata.kernelspec?.name ?? "",
+        "",
+        "GET /api/contents must suppress auto-start kernelspec when saved target is currently leased and stopped",
+      );
+
+      // 3. Explicit POST /api/sessions on leased gpu-node-a All GPUs returns friendly machine name, lease holder, & free alternatives!
+      const rBusyStart = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/sessions`,
+        {
+          method: "POST",
+          headers: tokHdr,
+          body: JSON.stringify({
+            path: "temp-uuid-busy-1",
+            name: `${nb.id}.ipynb`,
+            type: "notebook",
+            kernel: { name: "thermite-m-gpu-a-all-gpus" },
+          }),
+        },
+      );
+      assert.equal(rBusyStart.status, 409);
+      const busyErr = (await rBusyStart.json()) as { message?: string };
+      assert.ok(
+        busyErr.message?.includes("gpu-node-a"),
+        `409 must use friendly machine name, got: ${busyErr.message}`,
+      );
+      assert.ok(
+        busyErr.message?.includes("cuda-1") && busyErr.message?.includes("gpu-kernel-campaign"),
+        `409 must identify leased device and active run holder, got: ${busyErr.message}`,
+      );
+      assert.ok(
+        busyErr.message?.includes("gpu-node-b") || busyErr.message?.includes("cuda-0"),
+        `409 must suggest free alternative GPU targets, got: ${busyErr.message}`,
+      );
+
+      // 4. Updating defaultTarget via store.save syncs doc.metadata.kernelspec on GET /api/contents (even over previous thermite-* kernelspec)
+      await provided.store.save(ownerGrant, "owner", {
+        notebookId: nb.id,
+        defaultTarget: {
+          machineId: "m_gpu_b",
+          deviceIds: ["cuda-0", "cuda-1"],
+          gpuMilliShare: 2000,
+          kernelSpec: "thermite-m-gpu-b-all-gpus",
+        },
+      });
+      const rSyncedContent = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/contents/${nb.id}.ipynb`,
+        { headers: { authorization: `token ${opToken}` } },
+      );
+      assert.equal(rSyncedContent.status, 200);
+      const syncedContent = (await rSyncedContent.json()) as {
+        content: { metadata: { kernelspec?: { name?: string } } };
+      };
+      assert.equal(
+        syncedContent.content.metadata.kernelspec?.name,
+        "thermite-m-gpu-b-all-gpus",
+        "GET /api/contents must reflect updated defaultTarget over stale thermite-* metadata",
+      );
+
+      // 5. Notebook 7 UUID-path handshake: POST /api/sessions with path=<uuid>, name=<nbId>.ipynb
+      const tempUuid = "9f12a0e4-1234-4abc-8def-0123456789ab";
+      const rUuidStart = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/sessions`,
+        {
+          method: "POST",
+          headers: tokHdr,
+          body: JSON.stringify({
+            path: tempUuid,
+            name: `${nb.id}.ipynb`,
+            type: "notebook",
+            kernel: { name: "thermite-m-gpu-b-all-gpus" },
+          }),
+        },
+      );
+      assert.equal(rUuidStart.status, 201);
+      const uuidSess = (await rUuidStart.json()) as {
+        id: string;
+        path: string;
+        name: string;
+        kernel: { id: string; name: string };
+      };
+      assert.equal(
+        uuidSess.path,
+        tempUuid,
+        "POST /api/sessions must echo Notebook 7's temporary UUID path so SessionContext does not immediately shut it down",
+      );
+      const startCmd = runnerCtrl.find(
+        (c): c is Extract<NotebookCtrlCommand, { type: "session.start" }> =>
+          c.type === "session.start",
+      );
+      assert.ok(startCmd, "runner must receive session.start");
+      assert.equal(
+        startCmd.notebookId,
+        nb.id,
+        "POST /api/sessions must resolve notebookId from body.name when body.path is a temp UUID (preventing orphan volumes)",
+      );
+      assert.equal(startCmd.workspaceVolume, nb.workspaceVolume);
+
+      // 6. Notebook 7 immediately calls PATCH /api/sessions/:id to set final path + name
+      const rPatchPath = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/sessions/${uuidSess.id}`,
+        {
+          method: "PATCH",
+          headers: tokHdr,
+          body: JSON.stringify({ path: `${nb.id}.ipynb`, name: `${nb.id}.ipynb` }),
+        },
+      );
+      assert.equal(rPatchPath.status, 200);
+      const renamedSess = (await rPatchPath.json()) as { id: string; path: string; name: string };
+      assert.equal(renamedSess.path, `${nb.id}.ipynb`);
+
+      // 7. PATCH /api/sessions/:id with a new kernel.name switches the running kernel to gpu-node-a cuda-0!
+      const rPatchKernel = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/sessions/${uuidSess.id}`,
+        {
+          method: "PATCH",
+          headers: tokHdr,
+          body: JSON.stringify({ kernel: { name: "thermite-m-gpu-a-cuda-0" } }),
+        },
+      );
+      assert.equal(rPatchKernel.status, 200);
+      const switchedSess = (await rPatchKernel.json()) as {
+        id: string;
+        kernel: { id: string; name: string };
+      };
+      assert.equal(switchedSess.kernel.name, "thermite-m-gpu-a-cuda-0");
+      assert.notEqual(switchedSess.kernel.id, uuidSess.kernel.id);
+      assert.equal(
+        pluginHost.getExternalMachineLeases("m_gpu_b").length,
+        0,
+        "old gpu-node-b lease must be released after PATCH kernel switch",
+      );
+      assert.equal(pluginHost.getExternalMachineLeases("m_gpu_a").length, 1);
+
+      // 7b. POST /api/sessions with a DIFFERENT kernel on the same notebook cleanly replaces its active session!
+      const rReplaceViaSessions = await fetch(
+        `${server.url}/v1/plugins/notebooks/jupyter-api/api/sessions`,
+        {
+          method: "POST",
+          headers: tokHdr,
+          body: JSON.stringify({
+            path: "temp-uuid-replace-2",
+            name: `${nb.id}.ipynb`,
+            type: "notebook",
+            kernel: { name: "thermite-m-gpu-b-cuda-0" },
+          }),
+        },
+      );
+      assert.equal(rReplaceViaSessions.status, 201);
+      const replaced = (await rReplaceViaSessions.json()) as {
+        id: string;
+        path: string;
+        kernel: { id: string; name: string };
+      };
+      assert.equal(replaced.path, "temp-uuid-replace-2");
+      assert.equal(replaced.kernel.name, "thermite-m-gpu-b-cuda-0");
+      assert.notEqual(replaced.kernel.id, switchedSess.kernel.id);
+      assert.equal(pluginHost.getExternalMachineLeases("m_gpu_a").length, 0);
+      assert.equal(pluginHost.getExternalMachineLeases("m_gpu_b").length, 1);
+
+      // 8. UI buildTargetOptions marks busy devices from telemetry & sorts free GPUs ahead of busy GPUs
+      const uiModuleUrl = new URL("../src/plugins/notebooks/ui/client.mjs", import.meta.url).href;
+      const uiMod = (await import(uiModuleUrl)) as {
+        buildTargetOptions: (machines: unknown[]) => Array<{
+          id: string;
+          machineId: string;
+          deviceIds: string[];
+          isAllGpus: boolean;
+          available: boolean;
+          optionLabel: string;
+        }>;
+      };
+      const opts = uiMod.buildTargetOptions([
+        { ...dualBusyMachine, name: "gpu-node-a" },
+        { ...dualFreeMachine, name: "gpu-node-b" },
+      ]);
+      assert.equal(
+        opts[0]?.machineId,
+        "m_gpu_b",
+        "free gpu-node-b must sort ahead of busy gpu-node-a",
+      );
+      assert.equal(opts[0]?.available, true);
+      const aAll = opts.find((o) => o.machineId === "m_gpu_a" && o.isAllGpus);
+      const aCuda0 = opts.find(
+        (o) => o.machineId === "m_gpu_a" && !o.isAllGpus && o.deviceIds[0] === "cuda-0",
+      );
+      const aCuda1 = opts.find(
+        (o) => o.machineId === "m_gpu_a" && !o.isAllGpus && o.deviceIds[0] === "cuda-1",
+      );
+      assert.equal(aAll?.available, false);
+      assert.ok(aAll?.optionLabel.includes("1/2 GPUs free"));
+      assert.equal(aCuda0?.available, true);
+      assert.equal(aCuda1?.available, false);
+      assert.ok(aCuda1?.optionLabel.includes("busy"));
+    } finally {
+      await server.close();
+      await pluginHost.unload("notebooks");
+    }
+  });
 });
