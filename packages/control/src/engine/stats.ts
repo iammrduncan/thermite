@@ -1,14 +1,29 @@
 export type ScoreDirection = "min" | "max";
+export type ScoreScale = "ratio" | "diff";
 export type PairedBlocksOutcome = "improve" | "regress" | "neutral";
 type R<T> = Readonly<T>;
 type Nums = readonly number[];
-type PIn = { baseline: Nums; candidate: Nums; direction: ScoreDirection; minEffect?: number };
+type PIn = {
+  baseline: Nums;
+  candidate: Nums;
+  direction: ScoreDirection;
+  scale?: ScoreScale;
+  minEffect?: number;
+};
 export type PairedBlocksInput = R<
   PIn & { equivalenceBand?: number; alpha?: number; looks?: number }
 >;
+export type DeterministicPairInput = R<{
+  baseline: number;
+  candidate: number;
+  direction: ScoreDirection;
+  scale?: ScoreScale;
+  minEffect?: number;
+  equivalenceBand?: number;
+}>;
 type PO1 = { outcome: PairedBlocksOutcome; n: number; mean: number; sd: number; se: number };
 type PO2 = { tStat: number; df: number; pValue: number; ciLow: number; ciHigh: number };
-type PO3 = { pctDelta: number; alphaAdjusted: number; reason: string };
+type PO3 = { pctDelta: number; alphaAdjusted: number; reason: string; meanDiff?: number };
 export type PairedBlocksResult = R<PO1 & PO2 & PO3>;
 export type Block2OffRampResult = R<{
   stop: boolean;
@@ -17,7 +32,12 @@ export type Block2OffRampResult = R<{
   result: PairedBlocksResult;
 }>;
 export type AABlock = R<{ a1: Nums; a2: Nums }>;
-type AO = { alpha?: number; maxFalsePositiveRate?: number; maxNoiseFloor?: number };
+type AO = {
+  alpha?: number;
+  maxFalsePositiveRate?: number;
+  maxNoiseFloor?: number;
+  scale?: ScoreScale;
+};
 export type AACalibrationOptions = R<AO & { minBlocks?: number }>;
 type AR = { ok: boolean; sampleCount: number; falsePositiveRate: number; noiseFloor: number };
 export type AACalibrationResult = R<AR & { detail: string }>;
@@ -77,33 +97,76 @@ export function studentTCritical(df: number, alpha = 0.05): number {
   }
   return (lo + hi) / 2;
 }
-export function pairedLogRatios(bArr: Nums, cArr: Nums, dir: ScoreDirection): number[] {
+export function pairedEffects(
+  bArr: Nums,
+  cArr: Nums,
+  dir: ScoreDirection,
+  scale: ScoreScale = "ratio",
+): number[] {
   if (!bArr.length || bArr.length !== cArr.length)
     throw new RangeError("Baseline and candidate arrays must have equal non-zero length");
   return bArr.map((b, i) => {
     const c = cArr[i] ?? Number.NaN;
+    if (scale === "diff") {
+      if (!Number.isFinite(b) || !Number.isFinite(c))
+        throw new RangeError(`Non-finite sample at index ${i}`);
+      return dir === "min" ? b - c : c - b;
+    }
     if (!Number.isFinite(b) || b <= 0 || !Number.isFinite(c) || c <= 0)
       throw new RangeError(`Non-positive or non-finite sample at index ${i}`);
     return dir === "min" ? Math.log(b / c) : Math.log(c / b);
   });
 }
+export function pairedLogRatios(bArr: Nums, cArr: Nums, dir: ScoreDirection): number[] {
+  return pairedEffects(bArr, cArr, dir, "ratio");
+}
+export function computeScaledPctDelta(
+  baselineMean: number,
+  meanEffect: number,
+  scale: ScoreScale = "ratio",
+): number {
+  if (scale === "diff") {
+    if (!Number.isFinite(baselineMean) || !Number.isFinite(meanEffect)) return 0;
+    return Math.abs(baselineMean) > 1e-9 ? (meanEffect / Math.abs(baselineMean)) * 100 : 0;
+  }
+  return Math.expm1(meanEffect) * 100;
+}
+export function evaluateDeterministicPair(input: DeterministicPairInput): PairedBlocksOutcome {
+  const scale: ScoreScale = input.scale ?? "ratio";
+  const minE = input.minEffect ?? 0.03;
+  const eq = input.equivalenceBand ?? 0;
+  if (!Number.isFinite(minE) || minE < 0) throw new RangeError("Invalid minEffect");
+  if (!Number.isFinite(eq) || eq < 0) throw new RangeError("Invalid equivalenceBand");
+  const [effect = Number.NaN] = pairedEffects(
+    [input.baseline],
+    [input.candidate],
+    input.direction,
+    scale,
+  );
+  if (effect > 0 && effect >= minE) return "improve";
+  if (effect < -eq) return "regress";
+  return "neutral";
+}
 export function evaluatePairedBlocks(input: PairedBlocksInput): PairedBlocksResult {
+  const scale: ScoreScale = input.scale ?? "ratio";
   const [minE, eq] = [input.minEffect ?? 0.03, input.equivalenceBand ?? 0.01];
   const [alpha, looks] = [input.alpha ?? 0.05, input.looks ?? 1];
   if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) throw new RangeError("Invalid alpha");
   if (!Number.isFinite(looks) || looks < 1) throw new RangeError("Invalid looks");
   const alphaAdjusted = alpha / Math.floor(looks);
-  const ratios = pairedLogRatios(input.baseline, input.candidate, input.direction);
-  const n = ratios.length;
-  const mean = ratios.reduce((acc, v) => acc + v, 0) / n;
-  const pctDelta = Math.expm1(mean) * 100;
+  const effects = pairedEffects(input.baseline, input.candidate, input.direction, scale);
+  const n = effects.length;
+  const mean = effects.reduce((acc, v) => acc + v, 0) / n;
+  const baselineMean = input.baseline.reduce((acc, v) => acc + v, 0) / n;
+  const pctDelta = computeScaledPctDelta(baselineMean, mean, scale);
+  const diffExtra = scale === "diff" ? { meanDiff: mean } : {};
   if (n < 2) {
     const a = { outcome: "neutral" as const, n, mean, sd: 0, se: INF, tStat: 0, df: 0, pValue: 1 };
     const b = { ciLow: -INF, ciHigh: INF, pctDelta, alphaAdjusted };
-    return { ...a, ...b, reason: "insufficient_samples" };
+    return { ...a, ...b, ...diffExtra, reason: "insufficient_samples" };
   }
   const df = n - 1;
-  const sd = Math.sqrt(ratios.reduce((acc, v) => acc + (v - mean) ** 2, 0) / df);
+  const sd = Math.sqrt(effects.reduce((acc, v) => acc + (v - mean) ** 2, 0) / df);
   const se = sd / Math.sqrt(n);
   const tStat = se === 0 ? (mean === 0 ? 0 : Math.sign(mean) * INF) : mean / se;
   const pValue = se === 0 ? (mean === 0 ? 1 : 0) : twoSidedPValue(tStat, df);
@@ -114,17 +177,18 @@ export function evaluatePairedBlocks(input: PairedBlocksInput): PairedBlocksResu
   else if (ciHigh < 0) [outcome, reason] = ["regress", "significant_regression"];
   else if (ciLow >= -eq && ciHigh <= eq) [outcome, reason] = ["neutral", "within_equivalence_band"];
   const s = { outcome, n, mean, sd, se, tStat, df, pValue };
-  return { ...s, ciLow, ciHigh, pctDelta, alphaAdjusted, reason };
+  return { ...s, ciLow, ciHigh, pctDelta, alphaAdjusted, ...diffExtra, reason };
 }
 export function computeHillClimbLooks(maxBlocks: number): number {
   if (!Number.isFinite(maxBlocks) || maxBlocks <= 4) return 1;
   return Math.max(1, Math.floor((Math.trunc(maxBlocks) - 2) / 2));
 }
 export function evaluateBlock2OffRamp(input: PairedBlocksInput): Block2OffRampResult {
-  const result = evaluatePairedBlocks({ ...input, looks: 1 });
+  const scale: ScoreScale = input.scale ?? "ratio";
+  const result = evaluatePairedBlocks({ ...input, scale, looks: 1 });
   if (result.n < 2) return { stop: false, reason: "insufficient_samples", result };
-  const ratios = pairedLogRatios(input.baseline, input.candidate, input.direction);
-  const [r0 = 0, r1 = 0] = ratios;
+  const effects = pairedEffects(input.baseline, input.candidate, input.direction, scale);
+  const [r0 = 0, r1 = 0] = effects;
   const minE = input.minEffect ?? 0.03;
   const eq = input.equivalenceBand ?? 0.01;
   if ((r0 < 0 && r1 < 0) || result.ciHigh < 0) {
@@ -143,6 +207,7 @@ const median = (xs: Nums) => {
 export function runAACalibration(blocks: readonly AABlock[], opts?: AACalibrationOptions) {
   const [alpha, maxFpr] = [opts?.alpha ?? 0.05, opts?.maxFalsePositiveRate ?? 0.1];
   const [maxNoise, minB, n] = [opts?.maxNoiseFloor ?? 0.25, opts?.minBlocks ?? 3, blocks.length];
+  const scale: ScoreScale = opts?.scale ?? "ratio";
   const f0 = { ok: false, sampleCount: n, falsePositiveRate: 1, noiseFloor: INF };
   const fail = (detail: string): AACalibrationResult => ({ ...f0, detail });
   if (n < minB) return fail(`Need >= ${minB} A/A blocks (got ${n})`);
@@ -153,7 +218,13 @@ export function runAACalibration(blocks: readonly AABlock[], opts?: AACalibratio
     if (!blk || blk.a1.length < 2 || blk.a1.length !== blk.a2.length)
       return fail(`A/A block ${i} must have >= 2 paired samples`);
     try {
-      const a = { baseline: blk.a1, candidate: blk.a2, direction: "min" as const, minEffect: 0 };
+      const a = {
+        baseline: blk.a1,
+        candidate: blk.a2,
+        direction: "min" as const,
+        scale,
+        minEffect: 0,
+      };
       const r = evaluatePairedBlocks({ ...a, alpha });
       if (r.pValue < alpha) fp += 1;
       absMeans.push(Math.abs(r.mean));

@@ -1406,3 +1406,143 @@ test("A4a: shared per-(runId, judgeEpoch) build cache sanitizes names, serialize
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("hill_climb measure judge leg mounts hiddenRepo at /judge-hidden, exports THERMITE_HIDDEN_DIR, and preserves negative diff metrics while worker_preview fails closed", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-hc-hidden-measure-"));
+  let server: http.Server | null = null;
+  try {
+    const srcRepo = path.join(dir, "hidden-src");
+    const bareRepo = path.join(dir, "hidden.git");
+    await fs.mkdir(srcRepo, { recursive: true });
+    await execFileAsync("git", ["init", "-q"], { cwd: srcRepo });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: srcRepo });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: srcRepo });
+    await fs.writeFile(path.join(srcRepo, "hidden_metric.json"), '{"offset":-3.25}\n', "utf8");
+    await execFileAsync("git", ["add", "."], { cwd: srcRepo });
+    await execFileAsync("git", ["commit", "-q", "-m", "hidden fixture"], { cwd: srcRepo });
+    const hiddenSha = (
+      await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: srcRepo })
+    ).stdout.trim();
+    await execFileAsync("git", ["clone", "-q", "--bare", srcRepo, bareRepo]);
+    await execFileAsync("git", ["--git-dir", bareRepo, "update-server-info"]);
+
+    const expectedToken = "thm_hc_hidden_tok_12345";
+    server = http.createServer((req, res) => {
+      if ((req.headers.authorization ?? "") !== `Bearer ${expectedToken}`) {
+        res.writeHead(401);
+        res.end("unauthorized");
+        return;
+      }
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const rel = reqUrl.pathname.replace(/^\/git\/hidden\.git\//, "");
+      if (rel === "info/refs" && reqUrl.searchParams.get("service") === "git-upload-pack") {
+        void execFileAsync(
+          "git",
+          ["upload-pack", "--stateless-rpc", "--advertise-refs", bareRepo],
+          { encoding: "buffer" as never },
+        ).then(({ stdout }) => {
+          const pkt = "# service=git-upload-pack\n";
+          const header = `${(pkt.length + 4).toString(16).padStart(4, "0")}${pkt}0000`;
+          res.writeHead(200, { "content-type": "application/x-git-upload-pack-advertisement" });
+          res.end(Buffer.concat([Buffer.from(header, "utf8"), Buffer.from(stdout)]));
+        });
+        return;
+      }
+      if (rel === "git-upload-pack" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        req.on("data", (d: Buffer) => chunks.push(d));
+        req.on("end", () => {
+          const child = execFile(
+            "git",
+            ["upload-pack", "--stateless-rpc", bareRepo],
+            { encoding: "buffer" as never, maxBuffer: 10 * 1024 * 1024 },
+            (err, stdout) => {
+              if (err) {
+                res.writeHead(500);
+                res.end(String(err));
+                return;
+              }
+              res.writeHead(200, { "content-type": "application/x-git-upload-pack-result" });
+              res.end(stdout);
+            },
+          );
+          child.stdin?.end(Buffer.concat(chunks));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    const srv = server;
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+    const hiddenRepoUrl = `http://127.0.0.1:${port}/git/hidden.git`;
+
+    const { bus } = createMemoryBus();
+    const seenSpecs: ZoneSpec[] = [];
+    const baseWall = createHostTestWallPlugin();
+    const spyWall = {
+      ...baseWall,
+      async createZone(spec: ZoneSpec) {
+        seenSpecs.push(spec);
+        return baseWall.createZone(spec);
+      },
+    };
+    const worker = createRunnerWorker({
+      machineId: "m-hc-hidden",
+      bus,
+      wall: spyWall,
+      devicePlugins: [],
+      workRoot: path.join(dir, "work"),
+    });
+
+    // 1. worker_preview with hiddenRepo fails closed with FORBIDDEN
+    const previewDenied = await worker.processOne({
+      job: {
+        jobId: "job-hc-prev-denied",
+        runId: "run-hc-hid",
+        kind: "worker_preview",
+        executionRole: "worker_preview",
+        deviceIds: [],
+        deadlineAt: Date.now() + 10_000,
+        hiddenRepo: { repoUrl: hiddenRepoUrl, commitRef: hiddenSha, jobToken: expectedToken },
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(previewDenied.outcome, "invalid");
+    assert.equal(previewDenied.errorCode, "FORBIDDEN");
+    assert.equal(seenSpecs.length, 0);
+
+    // 2. hill_climb judge measure leg mounts hiddenRepo at /judge-hidden, sets THERMITE_HIDDEN_DIR, and parses negative score
+    const measureRes = await worker.processOne({
+      job: {
+        jobId: "job-hc-judge-measure",
+        runId: "run-hc-hid",
+        kind: "measure",
+        executionRole: "judge",
+        deviceIds: [],
+        deadlineAt: Date.now() + 20_000,
+        hiddenRepo: { repoUrl: hiddenRepoUrl, commitRef: hiddenSha, jobToken: expectedToken },
+        command: [
+          process.execPath,
+          "-e",
+          'const fs=require("node:fs"); const p=require("node:path"); const cfg=JSON.parse(fs.readFileSync(p.join(process.env.THERMITE_HIDDEN_DIR, "hidden_metric.json"), "utf8")); console.log(JSON.stringify({ quality: cfg.offset }));',
+        ],
+      },
+      ack: async () => {},
+    });
+    assert.equal(measureRes.outcome, "ok", JSON.stringify(measureRes));
+    assert.equal(measureRes.metrics?.primary, -3.25);
+    assert.equal(measureRes.metrics?.extra?.quality, -3.25);
+    assert.ok(
+      seenSpecs[0]?.readOnlyMounts?.some(
+        (m) => typeof m !== "string" && m.kind === "bind" && m.target === "/judge-hidden",
+      ),
+    );
+  } finally {
+    const activeServer = server;
+    if (activeServer) await new Promise<void>((resolve) => activeServer.close(() => resolve()));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

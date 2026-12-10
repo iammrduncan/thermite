@@ -81,7 +81,13 @@ test("campaigns yaml: parses all 3 exact 7-12 line manifests and defaults", () =
     large: { size: 512 },
     held: { size: 384, hidden: true },
   });
-  assert.deepEqual(hc.manifest.score, { metric: "time_s", direction: "min", minEffect: 0.03 });
+  assert.deepEqual(hc.manifest.score, {
+    metric: "time_s",
+    direction: "min",
+    scale: "ratio",
+    deterministic: false,
+    minEffect: 0.03,
+  });
   assert.deepEqual(hc.manifest.git, { onChampion: "push", branch: "thermite/matmul-speed" });
   assert.equal(hc.manifest.live, false);
 

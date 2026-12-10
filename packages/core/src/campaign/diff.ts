@@ -120,6 +120,8 @@ export function canonicalizeJudgeContract(
   const scoreContract = {
     metric: manifest.score.metric,
     direction: manifest.score.direction,
+    ...(manifest.score.scale !== "ratio" ? { scale: manifest.score.scale } : {}),
+    ...(manifest.score.deterministic ? { deterministic: manifest.score.deterministic } : {}),
     ...(manifest.score.target !== undefined ? { target: manifest.score.target } : {}),
     ...(manifest.score.targetOp !== undefined ? { targetOp: manifest.score.targetOp } : {}),
   };
@@ -216,6 +218,13 @@ const RULES: readonly FieldRule[] = [
   ],
   ["score.metric", "judge", (m) => m.score.metric, "Changes primary scored metric."],
   ["score.direction", "judge", (m) => m.score.direction, "Changes optimization direction."],
+  ["score.scale", "judge", (m) => m.score.scale, "Changes primary score comparison scale."],
+  [
+    "score.deterministic",
+    "judge",
+    (m) => m.score.deterministic,
+    "Changes deterministic single-pass evaluation mode.",
+  ],
   ["score.target", "judge", (m) => m.score.target ?? null, "Changes metric completion target."],
   [
     "score.targetOp",

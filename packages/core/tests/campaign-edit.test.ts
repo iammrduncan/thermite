@@ -910,4 +910,54 @@ describe("PolicyGrant runs:edit_judge matrix & CORE_ACTIONS contract", () => {
     );
     assert.deepEqual(audits[0]?.scope, { runId: "r-scope-1" });
   });
+
+  it("parses score.scale and score.deterministic with defaults, aliases, validation, and Tier 3 judge diff classification", () => {
+    const defParsed = mustParse(BASE_YAML);
+    assert.equal(defParsed.score.scale, "ratio");
+    assert.equal(defParsed.score.deterministic, false);
+
+    const diffDetYaml = `${BASE_YAML.replace(
+      "score: { metric: time_ms, direction: min, minEffect: 0.03 }",
+      "score: { metric: quality, direction: max, score_scale: diff, is_deterministic: true, min_effect: 0.25, equivalence_band: 0.05 }",
+    )}`;
+    const parsed = mustParse(diffDetYaml);
+    assert.equal(parsed.score.scale, "diff");
+    assert.equal(parsed.score.deterministic, true);
+    assert.equal(parsed.score.minEffect, 0.25);
+    assert.equal(parsed.score.equivalenceBand, 0.05);
+
+    // Direct camel/snake YAML keys also parse cleanly and round-trip through renderCampaignYaml
+    const directYaml = `${BASE_YAML.replace(
+      "score: { metric: time_ms, direction: min, minEffect: 0.03 }",
+      "score: { metric: quality, direction: max, scale: diff, deterministic: true, minEffect: 0.25 }",
+    )}`;
+    const direct = mustParse(directYaml);
+    const rendered = renderCampaignYaml(direct);
+    const reparsed = mustParse(rendered);
+    assert.equal(reparsed.score.scale, "diff");
+    assert.equal(reparsed.score.deterministic, true);
+    assert.equal(canonicalizeJudgeContract(direct), canonicalizeJudgeContract(reparsed));
+
+    // Invalid score.scale or non-boolean score.deterministic is rejected
+    assert.equal(
+      parseCampaignYaml(`${BASE_YAML.replace("minEffect: 0.03", "scale: linear, minEffect: 0.03")}`)
+        .valid,
+      false,
+    );
+    assert.equal(
+      parseCampaignYaml(
+        `${BASE_YAML.replace("minEffect: 0.03", 'deterministic: "yes", minEffect: 0.03')}`,
+      ).valid,
+      false,
+    );
+
+    // Tier 3 judge classification & contract digest change on score.scale / score.deterministic edits
+    const diffScale = classifyCampaignDiff(defParsed, direct, { hasCurrentEpochAttempts: true });
+    assert.equal(diffScale.tier, "judge");
+    assert.ok(diffScale.changedFields.includes("score.scale"));
+    assert.ok(diffScale.changedFields.includes("score.deterministic"));
+    assert.notEqual(canonicalizeJudgeContract(defParsed), canonicalizeJudgeContract(direct));
+    assert.ok(getCampaignFieldTiers("hill_climb").judgeFields.includes("score.scale"));
+    assert.ok(getCampaignFieldTiers("hill_climb").judgeFields.includes("score.deterministic"));
+  });
 });

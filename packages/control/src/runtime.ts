@@ -154,6 +154,7 @@ import {
   evaluateGoalSteps,
   evaluateGuards,
   extractCampaignExtensions,
+  extractExtraMetrics,
   fetchAndArchiveSeeds,
   formatModelSpecLabel,
   type HarnessModelConfig,
@@ -5284,15 +5285,16 @@ export async function bootControlRuntime(
         const hasCurrentEpochAttempts = Object.values(rec.getState().attempts).some(
           (a) => a.runId === runId && (a.judgeEpoch ?? 1) === coordinatorEpoch,
         );
-        const needsInitialGoalBaseline =
-          epochManifest.mode === "goal" &&
+        const needsInitialBaseline =
+          (epochManifest.mode === "goal" ||
+            (epochManifest.mode === "hill_climb" && epochManifest.score?.deterministic === true)) &&
           !hasCurrentEpochAttempts &&
           (!pendingBaseline || pendingBaseline.judgeEpoch !== coordinatorEpoch);
         const shouldRunBaseline =
           (pendingBaseline !== undefined &&
             (pendingBaseline.status === "pending" || pendingBaseline.status === "failed") &&
             pendingBaseline.judgeEpoch === coordinatorEpoch) ||
-          needsInitialGoalBaseline;
+          needsInitialBaseline;
         if (shouldRunBaseline) {
           const resolvedHeadSha =
             pendingBaseline?.baseCommitRef ||
@@ -5496,7 +5498,10 @@ export async function bootControlRuntime(
             }
           } else {
             const curBaseRun = rec.getState().runs[runId];
+            const scoreScale = epochManifest.score?.scale ?? "ratio";
+            const scoreDeterministic = epochManifest.score?.deterministic === true;
             const wantAA =
+              !scoreDeterministic &&
               curBaseRun?.pendingAACalibrationEpoch === coordinatorEpoch &&
               curBaseRun?.aaCalibratedEpoch !== coordinatorEpoch;
             const runLeg = async (
@@ -5520,6 +5525,8 @@ export async function bootControlRuntime(
                   snapshotDir: snapshot.dir,
                   commitRef: baseCommitRef,
                   role,
+                  executionRole: "judge",
+                  includeHidden: true,
                   blockOrder: "AB",
                   blockIndex,
                 },
@@ -5547,7 +5554,12 @@ export async function bootControlRuntime(
               const extraBuckets = new Map<string, number[]>();
               const collectLeg = (res: JobRunResult): number | null => {
                 const p = res.metrics?.primary;
-                if (res.outcome !== "ok" || p === undefined || !Number.isFinite(p) || p <= 0) {
+                if (
+                  res.outcome !== "ok" ||
+                  p === undefined ||
+                  !Number.isFinite(p) ||
+                  (scoreScale === "ratio" && p <= 0)
+                ) {
                   return null;
                 }
                 allPrimaries.push(p);
@@ -5563,7 +5575,18 @@ export async function bootControlRuntime(
               let falsePositiveRate: number | undefined;
               const detailParts: string[] = [];
 
-              if (wantAA) {
+              if (scoreDeterministic) {
+                const r1 = await runLeg(0, "baseline", 0);
+                const v1 = collectLeg(r1);
+                if (v1 === null) {
+                  await failBaseline(
+                    `Epoch ${coordinatorEpoch} baseline failed on leg 1 (outcome=${r1.outcome}, primary=${String(r1.metrics?.primary)}).`,
+                  );
+                  return;
+                }
+                noiseFloor = 0;
+                detailParts.push(`1-pass deterministic baseline: primary=${v1.toFixed(4)}`);
+              } else if (wantAA) {
                 const blocks: AABlock[] = [];
                 let legCounter = 0;
                 for (let b = 0; b < 3; b += 1) {
@@ -5591,7 +5614,7 @@ export async function bootControlRuntime(
                   }
                   blocks.push({ a1, a2 });
                 }
-                const cal = runAACalibration(blocks, { minBlocks: 3 });
+                const cal = runAACalibration(blocks, { minBlocks: 3, scale: scoreScale });
                 noiseFloor = Number.isFinite(cal.noiseFloor) ? cal.noiseFloor : undefined;
                 falsePositiveRate = cal.falsePositiveRate;
                 detailParts.push(cal.detail);
@@ -5612,7 +5635,8 @@ export async function bootControlRuntime(
                   );
                   return;
                 }
-                noiseFloor = Math.abs(Math.log(v1 / v2));
+                noiseFloor =
+                  scoreScale === "diff" ? Math.abs(v1 - v2) : Math.abs(Math.log(v1 / v2));
                 detailParts.push(
                   `1-block baseline: primary=${((v1 + v2) / 2).toFixed(4)}, spread=${noiseFloor.toFixed(4)}`,
                 );
@@ -5636,6 +5660,8 @@ export async function bootControlRuntime(
                     snapshotDir: snapshot.dir,
                     commitRef: baseCommitRef,
                     role: "held_out",
+                    executionRole: "judge",
+                    includeHidden: true,
                     caseName,
                   },
                 );
@@ -5651,6 +5677,10 @@ export async function bootControlRuntime(
               for (const [k, vals] of extraBuckets.entries()) {
                 avgExtras[k] = vals.reduce((s, v) => s + v, 0) / vals.length;
               }
+              const secondaryBaselineExtras = extractExtraMetrics(
+                epochManifest.secondaryMetrics,
+                avgExtras,
+              );
               let guardsOk: number | undefined;
               if (epochManifest.guards?.length) {
                 const gRes = evaluateGuards(epochManifest.guards, avgExtras);
@@ -5703,6 +5733,7 @@ export async function bootControlRuntime(
                 ...(falsePositiveRate !== undefined ? { falsePositiveRate } : {}),
                 judgeDigest: snapshot.digest,
                 metrics: {
+                  ...secondaryBaselineExtras,
                   ...(guardsOk !== undefined ? { guardsOk } : {}),
                   heldOutOk,
                   calibratedAA: wantAA ? 1 : 0,
@@ -6425,6 +6456,8 @@ export async function bootControlRuntime(
                   : await engine.runHillClimbAttempt({
                       ...baseReq,
                       direction: epochManifest.score?.direction ?? "min",
+                      scale: epochManifest.score?.scale,
+                      deterministic: epochManifest.score?.deterministic,
                       minEffect: curManifest.score?.minEffect,
                       equivalenceBand: curManifest.score?.equivalenceBand,
                       blocks: opts.hillClimbBlocks ?? curManifest.score?.maxBlocks ?? 4,
@@ -7765,6 +7798,33 @@ export async function bootControlRuntime(
           forbiddenRoots: [worktreesDir],
         });
         const dispatchRuntime = buildJobDispatchRuntime(manifest, snapshot, serverUrl);
+        const rejudgeHiddenCfg = manifest.judge?.hidden;
+        let rejudgeHiddenRepo: { repoId: string; commitRef: string; mountAt?: string } | null =
+          null;
+        if (rejudgeHiddenCfg?.repo?.url) {
+          const hRepoId = hiddenMirrorRepoId(runId);
+          await worktrees.ensureBareMirror(hRepoId, rejudgeHiddenCfg.repo.url, {
+            gitCredentialId: rejudgeHiddenCfg.repo.credentialId ?? null,
+          });
+          const hSha = await worktrees.resolveCommitSha(
+            hRepoId,
+            rejudgeHiddenCfg.repo.ref ?? "HEAD",
+          );
+          if (hSha) {
+            rejudgeHiddenRepo = {
+              repoId: hRepoId,
+              commitRef: hSha,
+              ...(rejudgeHiddenCfg.repo.mountAt ? { mountAt: rejudgeHiddenCfg.repo.mountAt } : {}),
+            };
+          }
+        }
+        const rejudgeHiddenMounts: readonly JobHiddenMountSpec[] = (
+          rejudgeHiddenCfg?.mounts ?? []
+        ).map((m) => ({
+          kind: "bind" as const,
+          source: m.source ?? m.artifact,
+          target: m.target,
+        }));
         const jobEpoch = randomBytes(3).toString("hex");
         const scopeJobId = (id: string) => (id.startsWith("job:") ? `${id}_rj_${jobEpoch}` : id);
         const scopedRecord: ControlRecord = {
@@ -7828,7 +7888,15 @@ export async function bootControlRuntime(
           };
           const commitRef = ctx.commitRef ?? innerJob.commitRef;
           const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, innerJob.deadlineAt - clock.now());
+          const rejudgeExecRole =
+            ctx.executionRole ??
+            innerJob.executionRole ??
+            (innerJob.cleanRoom ? "clean_room" : "judge");
+          const allowRejudgeHidden =
+            (rejudgeExecRole === "judge" || rejudgeExecRole === "clean_room") &&
+            (ctx.includeHidden === true || innerJob.cleanRoom === true);
           let jobToken = "";
+          let hiddenJobToken = "";
           try {
             jobToken = srv.jobTokens.issue({
               jobId: innerJobId,
@@ -7837,6 +7905,26 @@ export async function bootControlRuntime(
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
             const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            let hiddenRepo: JobHiddenRepoSpec | undefined;
+            if (allowRejudgeHidden && rejudgeHiddenRepo) {
+              hiddenJobToken = srv.jobTokens.issue({
+                jobId: innerJobId,
+                machineId: targetMid,
+                repoId: rejudgeHiddenRepo.repoId,
+                hidden: true,
+                ttlMs: Math.max(30_000, timeoutMs + 15_000),
+              });
+              hiddenRepo = {
+                repoUrl: `${gitBaseUrl()}/git/${encodeURIComponent(rejudgeHiddenRepo.repoId)}.git`,
+                commitRef: rejudgeHiddenRepo.commitRef,
+                jobToken: hiddenJobToken,
+                ...(rejudgeHiddenRepo.mountAt ? { mountAt: rejudgeHiddenRepo.mountAt } : {}),
+              };
+            }
+            const effectiveHiddenMounts =
+              allowRejudgeHidden && rejudgeHiddenMounts.length > 0
+                ? rejudgeHiddenMounts
+                : undefined;
             const hasMultiSteps = Boolean(ctx.steps?.length);
             const builtCmd = hasMultiSteps ? null : buildJobCommand(manifest, ctx, matmulJudge);
             const env: Record<string, string> = builtCmd
@@ -7901,7 +7989,10 @@ export async function bootControlRuntime(
               jobId: innerJobId,
               deviceIds: resolvedRejudgeDeviceIds,
               deadlineAt: clock.now() + timeoutMs,
+              executionRole: rejudgeExecRole,
               resourceLease: finalLease,
+              ...(hiddenRepo ? { hiddenRepo } : {}),
+              ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
@@ -7943,6 +8034,7 @@ export async function bootControlRuntime(
             };
           } finally {
             if (jobToken) srv.jobTokens.revoke(jobToken);
+            if (hiddenJobToken) srv.jobTokens.revoke(hiddenJobToken);
             await realPluginHost?.revokeArtifactPrepTokensForJob(innerJobId).catch(() => {});
           }
         };
@@ -8021,6 +8113,8 @@ export async function bootControlRuntime(
             ? { maxBlocks: manifest.score?.maxBlocks ?? opts.hillClimbBlocks ?? 4 }
             : {}),
           direction: manifest.score?.direction,
+          scale: manifest.score?.scale,
+          deterministic: manifest.score?.deterministic,
           minEffect: manifest.score?.minEffect,
           equivalenceBand: manifest.score?.equivalenceBand,
           heldOutCases: Object.keys(snapshot.hiddenCases),

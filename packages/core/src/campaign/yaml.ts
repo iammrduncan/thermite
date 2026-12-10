@@ -581,6 +581,8 @@ const MaxBlocksS = z.union([z.literal(4), z.literal(6), z.literal(8)], {
 });
 const ScoreS = o({
   ...S1,
+  scale: en(["ratio", "diff"]).default("ratio"),
+  deterministic: b.default(false),
   minEffect: nn.default(0.03),
   equivalenceBand: nn.optional(),
   maxBlocks: MaxBlocksS.optional(),
@@ -621,7 +623,13 @@ const GoalS = o({
   }
 });
 const SeedS = z.string().refine(isHttp, "Seed URL must use http:// or https://.");
-const DEF_SC = { metric: "time_s", direction: "min" as const, minEffect: 0.03 };
+const DEF_SC = {
+  metric: "time_s",
+  direction: "min" as const,
+  scale: "ratio" as const,
+  deterministic: false,
+  minEffect: 0.03,
+};
 const MODE = en(["hill_climb", "goal", "research"]).default("hill_climb");
 const M1 = { name: ne, mode: MODE, repo: opt, kit: opt, device: ne.default("cpu") };
 const M2 = { editable_paths: arr(ne).default(["**"]), live: b.default(false) };
@@ -1061,8 +1069,12 @@ const normManifest = (i: unknown) => {
       "equivalenceBand:equivalence_band",
       "maxBlocks:max_blocks",
       "targetOp:target_op",
+      "scale:score_scale",
+      "deterministic:is_deterministic",
     );
     delete sc.target_op;
+    delete sc.score_scale;
+    delete sc.is_deterministic;
     o1.score = sc;
   }
   if (isObj(o1.limits)) {

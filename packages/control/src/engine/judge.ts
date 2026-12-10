@@ -9,19 +9,31 @@ import type {
 import type * as P from "@thermite/core/plugin";
 import {
   type AABlock,
+  computeScaledPctDelta,
+  evaluateDeterministicPair,
   evaluatePairedBlocks,
+  pairedEffects,
   runAACalibration,
   type ScoreDirection,
+  type ScoreScale,
 } from "./stats.ts";
 
 export const STATISTICAL_JUDGE_ID = "thermite-stat-judge";
 export const STATISTICAL_JUDGE_VERSION = "1.0.0";
 type R<T> = Readonly<T>;
 type Bks = readonly AABlock[];
-type O1 = { direction?: ScoreDirection; minEffect?: number; equivalenceBand?: number };
+type O1 = {
+  direction?: ScoreDirection;
+  scale?: ScoreScale;
+  deterministic?: boolean;
+  minEffect?: number;
+  equivalenceBand?: number;
+};
 type O2 = { alpha?: number; looks?: number; maxFalsePositiveRate?: number; maxNoiseFloor?: number };
 type O3 = { aaBlocks?: Bks; runAABlocks?: () => Promise<Bks> | Bks };
 type O4 = {
+  scale?: ScoreScale;
+  deterministic?: boolean;
   guards?: readonly GuardMetric[];
   secondaryMetrics?: readonly MetricSpec[];
   tertiaryMetrics?: readonly MetricSpec[];
@@ -169,6 +181,33 @@ function extractBlocks(m: R<Record<string, number>> | undefined, pref: "b" | "c"
   if (own.length) return own.sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   return m.primary !== undefined ? [m.primary] : [];
 }
+function findSecondaryTiebreakWinner(
+  secondarySpecs: readonly MetricSpec[] | undefined,
+  base: R<Record<string, number>> | undefined,
+  cand: R<Record<string, number>> | undefined,
+): string | undefined {
+  if (!secondarySpecs?.length) return undefined;
+  for (const spec of secondarySpecs) {
+    const bVal = base?.[spec.metric];
+    const cVal = cand?.[spec.metric];
+    if (
+      bVal === undefined ||
+      cVal === undefined ||
+      !Number.isFinite(bVal) ||
+      !Number.isFinite(cVal)
+    ) {
+      continue;
+    }
+    const sDir = spec.direction ?? "min";
+    const improved = sDir === "min" ? cVal < bVal : cVal > bVal;
+    const regressed = sDir === "min" ? cVal > bVal : cVal < bVal;
+    if (improved) return spec.metric;
+    // Higher-priority secondary metric regressed; do not override with lower-priority tiebreakers.
+    if (regressed) return undefined;
+  }
+  return undefined;
+}
+
 function evalHillClimb(
   ctx: P.JudgeEvalContext & JudgeEvalExtras,
   opts?: StatisticalJudgeOptions,
@@ -237,14 +276,92 @@ function evalHillClimb(
     };
   }
   const [bVals, cVals] = [extractBlocks(base, "b"), extractBlocks(cand, "c")];
-  if (!bVals.length || bVals.length !== cVals.length)
-    return inv(`Mismatched paired samples (b=${bVals.length}, c=${cVals.length})`);
   const dir: ScoreDirection = cand?.direction_max === 1 ? "max" : (opts?.direction ?? "min");
+  const scale: ScoreScale =
+    ctx.scale ?? (cand?.scale_diff === 1 ? "diff" : (opts?.scale ?? "ratio"));
+  const deterministic =
+    ctx.deterministic ?? (cand?.deterministic === 1 ? true : (opts?.deterministic ?? false));
   const me = cand?.min_effect;
   const minEffect = me !== undefined && Number.isFinite(me) && me >= 0 ? me : opts?.minEffect;
   const eb = cand?.equivalence_band;
   const equivalenceBand =
     eb !== undefined && Number.isFinite(eb) && eb >= 0 ? eb : opts?.equivalenceBand;
+
+  if (deterministic) {
+    if (!bVals.length || !cVals.length) {
+      return inv(`Missing deterministic samples (b=${bVals.length}, c=${cVals.length})`);
+    }
+    try {
+      const baseMean = bVals.reduce((s, v) => s + v, 0) / bVals.length;
+      const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
+      const [effect = Number.NaN] = pairedEffects([baseMean], [candMean], dir, scale);
+      const detEq = equivalenceBand ?? 0;
+      let outcome = evaluateDeterministicPair({
+        baseline: baseMean,
+        candidate: candMean,
+        direction: dir,
+        scale,
+        minEffect,
+        equivalenceBand: detEq,
+      });
+      let reason =
+        outcome === "improve"
+          ? "deterministic_improvement"
+          : outcome === "regress"
+            ? "deterministic_regression"
+            : Math.abs(effect) <= detEq
+              ? "within_equivalence_band"
+              : "below_min_effect";
+      let secondaryTiebreakMetric: string | undefined;
+      if (
+        outcome === "neutral" &&
+        secondarySpecs?.length &&
+        (reason === "within_equivalence_band" || effect >= -detEq)
+      ) {
+        const winner = findSecondaryTiebreakWinner(secondarySpecs, base, cand);
+        if (winner) {
+          outcome = "improve";
+          reason = `secondary_tiebreak:${winner}`;
+          secondaryTiebreakMetric = winner;
+        }
+      }
+      const pctDelta = computeScaledPctDelta(baseMean, effect, scale);
+      const scaleExtra: Record<string, number> =
+        scale === "diff" ? { meanDiff: effect } : { meanLogRatio: effect };
+      const extra: Record<string, number> = {
+        ...extraReadings,
+        ...guardChecked,
+        ...scaleExtra,
+        pctDelta,
+        n: cVals.length,
+        deterministic: 1,
+        blocksExecuted: cVals.length,
+        heldOutOk: cand?.heldOutOk ?? 1,
+        baselinePrimary: baseMean,
+        ...(guards?.length || cand?.guardsOk !== undefined ? { guardsOk: 1 } : {}),
+      };
+      const summary =
+        scale === "diff"
+          ? `${outcome} (${reason}): diff=${effect >= 0 ? "+" : ""}${effect.toFixed(4)} (${pctDelta.toFixed(2)}%), deterministic, n=${cVals.length}`
+          : `${outcome} (${reason}): delta=${pctDelta.toFixed(2)}%, deterministic, n=${cVals.length}`;
+      const v = { outcome, metricDelta: Number(pctDelta.toFixed(4)), score: effect };
+      const details: Record<string, unknown> = {
+        reason,
+        deterministic: true,
+        scale,
+        ...(secondaryTiebreakMetric ? { secondaryTiebreakMetric } : {}),
+        ...(Object.keys(informationalReadings).length > 0
+          ? { informationalMetrics: informationalReadings }
+          : {}),
+      };
+      return { ...v, summary, metrics: { primary: candMean, values: cVals, extra }, details };
+    } catch (e) {
+      return inv(`Invalid samples: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  if (!bVals.length || bVals.length !== cVals.length)
+    return inv(`Mismatched paired samples (b=${bVals.length}, c=${cVals.length})`);
   const lk = cand?.looks;
   const looks = lk !== undefined && Number.isFinite(lk) && lk >= 1 ? lk : opts?.looks;
   const minBlocksToPromote =
@@ -270,7 +387,7 @@ function evalHillClimb(
         ? ("neutral" as const)
         : undefined;
   try {
-    const p1 = { baseline: bVals, candidate: cVals, direction: dir, minEffect, looks };
+    const p1 = { baseline: bVals, candidate: cVals, direction: dir, scale, minEffect, looks };
     const p2 = { equivalenceBand, alpha: opts?.alpha };
     const r = evaluatePairedBlocks({ ...p1, ...p2 });
     let outcome = r.outcome;
@@ -295,35 +412,18 @@ function evalHillClimb(
       // REQ-099: Ordered secondaryMetrics tiebreakers apply strictly when primary is
       // statistically neutral (within equivalence band or ciLow >= -equivalenceBand)
       // and guards + held-out checks already passed above.
-      for (const spec of secondarySpecs) {
-        const bVal = base?.[spec.metric];
-        const cVal = cand?.[spec.metric];
-        if (
-          bVal === undefined ||
-          cVal === undefined ||
-          !Number.isFinite(bVal) ||
-          !Number.isFinite(cVal)
-        ) {
-          continue;
-        }
-        const sDir = spec.direction ?? "min";
-        const improved = sDir === "min" ? cVal < bVal : cVal > bVal;
-        const regressed = sDir === "min" ? cVal > bVal : cVal < bVal;
-        if (improved) {
-          outcome = "improve";
-          reason = `secondary_tiebreak:${spec.metric}`;
-          secondaryTiebreakMetric = spec.metric;
-          break;
-        }
-        if (regressed) {
-          // Higher-priority secondary metric regressed; do not override with lower-priority tiebreakers.
-          break;
-        }
+      const winner = findSecondaryTiebreakWinner(secondarySpecs, base, cand);
+      if (winner) {
+        outcome = "improve";
+        reason = `secondary_tiebreak:${winner}`;
+        secondaryTiebreakMetric = winner;
       }
     }
     const baseMean = bVals.reduce((s, v) => s + v, 0) / bVals.length;
     const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
-    const e1 = { meanLogRatio: r.mean, pctDelta: r.pctDelta, pValue: r.pValue, ciLow: r.ciLow };
+    const scaleExtra: Record<string, number> =
+      scale === "diff" ? { meanDiff: r.mean } : { meanLogRatio: r.mean };
+    const e1 = { ...scaleExtra, pctDelta: r.pctDelta, pValue: r.pValue, ciLow: r.ciLow };
     const extra: Record<string, number> = {
       ...extraReadings,
       ...guardChecked,
@@ -339,10 +439,14 @@ function evalHillClimb(
       baselinePrimary: baseMean,
       ...(guards?.length || cand?.guardsOk !== undefined ? { guardsOk: 1 } : {}),
     };
-    const summary = `${outcome} (${reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
+    const summary =
+      scale === "diff"
+        ? `${outcome} (${reason}): diff=${r.mean >= 0 ? "+" : ""}${r.mean.toFixed(4)} (${r.pctDelta.toFixed(2)}%), p=${r.pValue.toFixed(4)}, n=${r.n}`
+        : `${outcome} (${reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
     const v = { outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };
     const details: Record<string, unknown> = {
       reason,
+      ...(scale === "diff" ? { scale } : {}),
       ...(secondaryTiebreakMetric ? { secondaryTiebreakMetric } : {}),
       ...(Object.keys(informationalReadings).length > 0
         ? { informationalMetrics: informationalReadings }

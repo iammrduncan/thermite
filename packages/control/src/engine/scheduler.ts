@@ -49,8 +49,10 @@ import * as Res from "./research.ts";
 import {
   computeHillClimbLooks,
   evaluateBlock2OffRamp,
+  evaluateDeterministicPair,
   evaluatePairedBlocks,
   type ScoreDirection,
+  type ScoreScale,
 } from "./stats.ts";
 
 type R<T> = Readonly<T>;
@@ -575,12 +577,17 @@ type TrialBase = TB1 &
 type MS1 = {
   snapshotDir: string;
   direction?: ScoreDirection;
+  scale?: ScoreScale;
+  deterministic?: boolean;
   minEffect?: number;
   equivalenceBand?: number;
+  baselinePrimary?: number;
+  baselineExtras?: R<Record<string, number>>;
 };
 type MSpec = MS1 & {
   blocks?: number;
   maxBlocks?: number;
+  scoreMetric?: string;
   heldOutCases?: Strs;
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
@@ -1930,6 +1937,8 @@ function packMetrics(
   const baselineMetrics: Record<string, number> = { ...baseExtras, primary: avg(b) };
   const candidateMetrics: Record<string, number> = { ...candExtras, primary: avg(c), heldOutOk };
   if (o.direction === "max") candidateMetrics.direction_max = 1;
+  if (o.scale === "diff") candidateMetrics.scale_diff = 1;
+  if (o.deterministic) candidateMetrics.deterministic = 1;
   if (o.minEffect !== undefined) candidateMetrics.min_effect = o.minEffect;
   if (o.equivalenceBand !== undefined) candidateMetrics.equivalence_band = o.equivalenceBand;
   if (seqMeta?.looks !== undefined) candidateMetrics.looks = seqMeta.looks;
@@ -5214,8 +5223,78 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     return { verdict, promoted: actuallyPromoted, held };
   }
+  function resolveCachedDeterministicBaseline(
+    runId: string,
+    baselineRef: string,
+    explicitPrimary?: number,
+    explicitExtras?: R<Record<string, number>>,
+  ): R<{ primary: number; extras: Record<string, number> }> | null {
+    const pickNumeric = (raw: Readonly<Record<string, unknown>> | undefined) => {
+      const out: Record<string, number> = {};
+      if (!raw) return out;
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    };
+    if (explicitPrimary !== undefined && Number.isFinite(explicitPrimary)) {
+      return { primary: explicitPrimary, extras: pickNumeric(explicitExtras) };
+    }
+    const curState = st();
+    const curRun = curState.runs[runId];
+    if (!curRun) return null;
+    const curEpoch = curRun.judgeEpoch ?? 1;
+    const champAtt = curRun.championAttemptId
+      ? curState.attempts[curRun.championAttemptId]
+      : undefined;
+    if (
+      champAtt &&
+      champAtt.runId === runId &&
+      champAtt.commitRef === baselineRef &&
+      (champAtt.judgeEpoch ?? 1) === curEpoch &&
+      champAtt.status !== "invalidated" &&
+      champAtt.status !== "aborted" &&
+      typeof champAtt.verdict?.metrics?.primary === "number" &&
+      Number.isFinite(champAtt.verdict.metrics.primary)
+    ) {
+      return {
+        primary: champAtt.verdict.metrics.primary,
+        extras: pickNumeric(champAtt.verdict.metrics.extra),
+      };
+    }
+    const eb = curRun.epochBaseline;
+    if (
+      eb &&
+      eb.status === "measured" &&
+      eb.judgeEpoch === curEpoch &&
+      typeof eb.primary === "number" &&
+      Number.isFinite(eb.primary) &&
+      (!eb.baseCommitRef || eb.baseCommitRef === "HEAD" || eb.baseCommitRef === baselineRef)
+    ) {
+      return { primary: eb.primary, extras: pickNumeric(eb.metrics) };
+    }
+    const matchingAtt = Object.values(curState.attempts).find(
+      (a) =>
+        a.runId === runId &&
+        a.commitRef === baselineRef &&
+        (a.judgeEpoch ?? 1) === curEpoch &&
+        a.status !== "invalidated" &&
+        a.status !== "aborted" &&
+        typeof a.verdict?.metrics?.primary === "number" &&
+        Number.isFinite(a.verdict.metrics.primary),
+    );
+    if (matchingAtt && typeof matchingAtt.verdict?.metrics?.primary === "number") {
+      return {
+        primary: matchingAtt.verdict.metrics.primary,
+        extras: pickNumeric(matchingAtt.verdict.metrics.extra),
+      };
+    }
+    return null;
+  }
+
   async function measureInterleaved(opts: MeasureOpts) {
     const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;
+    const scoreScale: ScoreScale = opts.scale ?? "ratio";
     const legacyFixed =
       opts.maxBlocks === undefined && opts.blocks !== undefined && opts.blocks < 4;
     const targetMaxBlocks = legacyFixed
@@ -5234,9 +5313,165 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       laneId,
       deviceIds,
       kind: "measure" as const,
+      executionRole: "judge" as const,
       rejudgeOf,
       ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
     };
+
+    const runHeldOutCases = async (): Promise<number> => {
+      let heldOutOk = 1;
+      for (const caseName of opts.heldOutCases ?? []) {
+        const commitRef = opts.candidateRef;
+        const c = {
+          snapshotDir,
+          commitRef,
+          role: "held_out" as const,
+          executionRole: "judge" as const,
+          includeHidden: true,
+          caseName,
+          rejudgeOf,
+          ...(opts.runtime ? { runtime: opts.runtime } : {}),
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...("runSignal" in opts && opts.runSignal
+            ? { runSignal: opts.runSignal as AbortSignal }
+            : {}),
+        };
+        const h = await execJob({ ...jBase, commitRef }, machineId, c);
+        if (h.runtimeImageDigest !== undefined) {
+          runtimeImageDigest = h.runtimeImageDigest;
+          if (h.runtimeCacheHit !== undefined) runtimeCacheHit = h.runtimeCacheHit;
+        }
+        if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
+      }
+      return heldOutOk;
+    };
+
+    const collectExtras = (
+      buckets: Map<string, number[]>,
+      extra: Readonly<Record<string, number>> | undefined,
+    ) => {
+      if (!extra) return;
+      for (const [k, v] of Object.entries(extra)) {
+        if (typeof v !== "number" || !Number.isFinite(v)) continue;
+        const list = buckets.get(k);
+        if (list) list.push(v);
+        else buckets.set(k, [v]);
+      }
+    };
+
+    if (opts.deterministic) {
+      const cachedBase = resolveCachedDeterministicBaseline(
+        runId,
+        opts.baselineRef,
+        opts.baselinePrimary,
+        opts.baselineExtras,
+      );
+      let basePrimary: number;
+      let baseExtras: Record<string, number>;
+      if (cachedBase) {
+        basePrimary = cachedBase.primary;
+        baseExtras = cachedBase.extras;
+      } else {
+        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease);
+        const bCtx = {
+          snapshotDir,
+          commitRef: opts.baselineRef,
+          blockOrder: "AB" as const,
+          blockIndex: 0,
+          role: "baseline" as const,
+          executionRole: "judge" as const,
+          includeHidden: true,
+          rejudgeOf,
+          ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+          ...(opts.runtime ? { runtime: opts.runtime } : {}),
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...("runSignal" in opts && opts.runSignal
+            ? { runSignal: opts.runSignal as AbortSignal }
+            : {}),
+        };
+        const bRes = await execJob({ ...jBase, commitRef: opts.baselineRef }, machineId, bCtx);
+        if (bRes.runtimeImageDigest !== undefined) {
+          runtimeImageDigest = bRes.runtimeImageDigest;
+          if (bRes.runtimeCacheHit !== undefined) runtimeCacheHit = bRes.runtimeCacheHit;
+        }
+        if (bRes.outcome !== "ok" || bRes.metrics?.primary === undefined) {
+          return { ok: false as const, schedule, outcome: bRes.outcome };
+        }
+        basePrimary = bRes.metrics.primary;
+        collectExtras(baseExtraBuckets, bRes.metrics.extra);
+        baseExtras = avgBuckets(baseExtraBuckets);
+      }
+
+      assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease);
+      schedule.push("AB");
+      const cCtx = {
+        snapshotDir,
+        commitRef: opts.candidateRef,
+        blockOrder: "AB" as const,
+        blockIndex: 0,
+        role: "candidate" as const,
+        executionRole: "judge" as const,
+        includeHidden: true,
+        rejudgeOf,
+        ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+        ...(opts.runtime ? { runtime: opts.runtime } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...("runSignal" in opts && opts.runSignal
+          ? { runSignal: opts.runSignal as AbortSignal }
+          : {}),
+      };
+      const cRes = await execJob({ ...jBase, commitRef: opts.candidateRef }, machineId, cCtx);
+      if (cRes.runtimeImageDigest !== undefined) {
+        runtimeImageDigest = cRes.runtimeImageDigest;
+        if (cRes.runtimeCacheHit !== undefined) runtimeCacheHit = cRes.runtimeCacheHit;
+      }
+      if (cRes.outcome !== "ok" || cRes.metrics?.primary === undefined) {
+        return { ok: false as const, schedule, outcome: cRes.outcome };
+      }
+      const candPrimary = cRes.metrics.primary;
+      collectExtras(candExtraBuckets, cRes.metrics.extra);
+      const candExtras = avgBuckets(candExtraBuckets);
+
+      const candGuardMap: Record<string, number> = { ...candExtras, primary: candPrimary };
+      if (opts.scoreMetric && candGuardMap[opts.scoreMetric] === undefined) {
+        candGuardMap[opts.scoreMetric] = candPrimary;
+      }
+      const guardsPass = opts.guards?.length ? evaluateGuards(opts.guards, candGuardMap).ok : true;
+      let candidatePasses = false;
+      try {
+        const pairOutcome = evaluateDeterministicPair({
+          baseline: basePrimary,
+          candidate: candPrimary,
+          direction: opts.direction ?? "min",
+          scale: scoreScale,
+          minEffect: opts.minEffect,
+          equivalenceBand: opts.equivalenceBand,
+        });
+        candidatePasses =
+          pairOutcome === "improve" ||
+          (pairOutcome === "neutral" && (opts.secondaryMetrics?.length ?? 0) > 0);
+      } catch {
+        candidatePasses = false;
+      }
+
+      const heldOutOk = guardsPass && candidatePasses ? await runHeldOutCases() : 1;
+      const packed = packMetrics(
+        [basePrimary],
+        [candPrimary],
+        heldOutOk,
+        opts,
+        baseExtras,
+        candExtras,
+      );
+      return {
+        ok: true as const,
+        schedule,
+        ...packed,
+        heldOutOk,
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+      };
+    }
 
     const runSingleBlock = async (blockIndex: number): Promise<M.JobOutcome | null> => {
       const blockOrder: BlockOrder = blockIndex % 2 === 0 ? "AB" : "BA";
@@ -5252,6 +5487,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           blockOrder,
           blockIndex,
           role,
+          executionRole: "judge" as const,
+          includeHidden: true,
           rejudgeOf,
           ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
@@ -5267,15 +5504,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
         if (res.outcome !== "ok" || res.metrics?.primary === undefined) return res.outcome;
         (role === "baseline" ? bVals : cVals).push(res.metrics.primary);
-        if (res.metrics.extra) {
-          const buckets = role === "baseline" ? baseExtraBuckets : candExtraBuckets;
-          for (const [k, v] of Object.entries(res.metrics.extra)) {
-            if (typeof v !== "number" || !Number.isFinite(v)) continue;
-            const list = buckets.get(k);
-            if (list) list.push(v);
-            else buckets.set(k, [v]);
-          }
-        }
+        collectExtras(role === "baseline" ? baseExtraBuckets : candExtraBuckets, res.metrics.extra);
       }
       return null;
     };
@@ -5295,6 +5524,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         baseline: bVals,
         candidate: cVals,
         direction: opts.direction ?? "min",
+        scale: scoreScale,
         minEffect: opts.minEffect,
         equivalenceBand: opts.equivalenceBand,
       });
@@ -5339,6 +5569,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             baseline: bVals,
             candidate: cVals,
             direction: opts.direction ?? "min",
+            scale: scoreScale,
             minEffect: opts.minEffect,
             equivalenceBand: opts.equivalenceBand,
             looks,
@@ -5353,28 +5584,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
       }
     }
-    let heldOutOk = 1;
-    for (const caseName of opts.heldOutCases ?? []) {
-      const commitRef = opts.candidateRef;
-      const c = {
-        snapshotDir,
-        commitRef,
-        role: "held_out" as const,
-        caseName,
-        rejudgeOf,
-        ...(opts.runtime ? { runtime: opts.runtime } : {}),
-        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-        ...("runSignal" in opts && opts.runSignal
-          ? { runSignal: opts.runSignal as AbortSignal }
-          : {}),
-      };
-      const h = await execJob({ ...jBase, commitRef }, machineId, c);
-      if (h.runtimeImageDigest !== undefined) {
-        runtimeImageDigest = h.runtimeImageDigest;
-        if (h.runtimeCacheHit !== undefined) runtimeCacheHit = h.runtimeCacheHit;
-      }
-      if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
-    }
+    const heldOutOk = await runHeldOutCases();
     const packed = packMetrics(
       bVals,
       cVals,
@@ -5479,6 +5689,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           candidateMetrics: meas.candidateMetrics,
         };
         const j3: JudgeEvalExtras = {
+          ...(req.scale ? { scale: req.scale } : {}),
+          ...(req.deterministic ? { deterministic: true } : {}),
           ...(req.guards?.length ? { guards: req.guards } : {}),
           ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
           ...(req.informationalMetrics?.length
@@ -5571,6 +5783,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const j1 = { runId, attemptId, mode, rejudgeOf: attemptId };
     const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
     const j3: JudgeEvalExtras = {
+      ...(req.scale ? { scale: req.scale } : {}),
+      ...(req.deterministic ? { deterministic: true } : {}),
       ...(req.guards?.length ? { guards: req.guards } : {}),
       ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
       ...(req.informationalMetrics?.length
@@ -5771,6 +5985,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const j1 = { runId, attemptId, mode, rejudgeOf: attemptId };
     const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
     const j3: JudgeEvalExtras = {
+      ...(req.scale ? { scale: req.scale } : {}),
+      ...(req.deterministic ? { deterministic: true } : {}),
       ...(req.guards?.length ? { guards: req.guards } : {}),
       ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
       ...(req.informationalMetrics?.length
