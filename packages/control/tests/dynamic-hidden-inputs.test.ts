@@ -270,7 +270,13 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
         live: false,
         git: { onChampion: "none" },
         run: "./bench",
-        score: { metric: "time_s", direction: "min", minEffect: 0.03 },
+        score: {
+          metric: "time_s",
+          direction: "min",
+          scale: "ratio",
+          deterministic: false,
+          minEffect: 0.03,
+        },
       },
       { snapshotRoot: snapRoot },
     );
@@ -363,6 +369,7 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
     const dispatchedJobCtxs: Array<{ jobId: string; ctx: JobRunContext }> = [];
     let dynamicBehavior: "fail_guard" | "fail_outcome" | "pass" = "fail_guard";
 
+    let signedDiffMode = false;
     const runJob = async (job: { jobId: string }, ctx: JobRunContext): Promise<JobRunResult> => {
       dispatchedJobCtxs.push({ jobId: job.jobId, ctx });
       if (ctx.hiddenFiles?.length) {
@@ -370,7 +377,7 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
           return {
             outcome: "ok",
             passed: true,
-            metrics: { primary: 0.7, extra: { dynamic_ok: 0 } },
+            metrics: { primary: signedDiffMode ? 4.5 : 0.7, extra: { dynamic_ok: 0 } },
             hiddenFeedbackCategory: "edge_case_overflow",
           };
         }
@@ -385,7 +392,15 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
         return {
           outcome: "ok",
           passed: true,
-          metrics: { primary: 0.7, extra: { dynamic_ok: 1 } },
+          metrics: { primary: signedDiffMode ? 4.5 : 0.7, extra: { dynamic_ok: 1 } },
+        };
+      }
+      if (signedDiffMode) {
+        const val = ctx.role === "baseline" ? -3.0 : 4.5;
+        return {
+          outcome: "ok",
+          passed: true,
+          metrics: { primary: val, extra: { static_ok: 1, dynamic_ok: 1 } },
         };
       }
       // Static paired A/B blocks: candidate is clearly faster than baseline
@@ -548,6 +563,49 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
     });
     assert.equal(res4.verdict?.outcome, "improve");
     assert.equal(generatorCallCount, beforeDisabledCount);
+
+    // Case 5: Combined deterministic=true + scale="diff" (signed negative->positive) invokes HiddenInputGenerator cleanly
+    signedDiffMode = true;
+    const beforeDetCount = generatorCallCount;
+    const beforeDetJobs = dispatchedJobCtxs.length;
+    dynamicBehavior = "fail_guard";
+    const res5Fail = await engine.runHillClimbAttempt({
+      ...commonReq,
+      attemptId: "att-dyn-det-fail",
+      direction: "max",
+      scale: "diff",
+      deterministic: true,
+      minEffect: 0.25,
+      equivalenceBand: 0.1,
+      baselinePrimary: -3.0,
+      hiddenFeedback: "category",
+    });
+    assert.equal(res5Fail.verdict?.outcome, "regress");
+    assert.equal(res5Fail.promoted, false);
+    assert.equal(res5Fail.held, false);
+    assert.equal(generatorCallCount, beforeDetCount + 1);
+    const detFailJobs = dispatchedJobCtxs.slice(beforeDetJobs);
+    assert.equal(
+      detFailJobs.some((j) => j.ctx.includeHidden === true && (j.ctx.hiddenFiles?.length ?? 0) > 0),
+      true,
+      "deterministic path must dispatch dynamic hiddenFiles job with includeHidden=true",
+    );
+
+    dynamicBehavior = "pass";
+    const res5Pass = await engine.runHillClimbAttempt({
+      ...commonReq,
+      attemptId: "att-dyn-det-pass",
+      direction: "max",
+      scale: "diff",
+      deterministic: true,
+      minEffect: 0.25,
+      equivalenceBand: 0.1,
+      baselinePrimary: -3.0,
+      hiddenFeedback: "category",
+    });
+    assert.equal(res5Pass.verdict?.outcome, "improve");
+    assert.equal(res5Pass.promoted, true);
+    assert.equal(generatorCallCount, beforeDetCount + 2);
   } finally {
     await llmStore.close();
     await sql.end();
