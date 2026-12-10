@@ -51,6 +51,7 @@ export type IopubCoalescer = Readonly<{
 export type NotebookBridgeServerOptions = Readonly<{
   socketPath: string;
   authToken?: string;
+  dirMode?: number;
   socketMode?: number;
   authTimeoutMs?: number;
   coalesceWindowMs?: number;
@@ -475,8 +476,9 @@ export async function createNotebookBridgeServer(
     Math.floor(opts.authTimeoutMs ?? DEFAULT_BRIDGE_AUTH_TIMEOUT_MS),
   );
 
-  await mkdir(dirname(opts.socketPath), { recursive: true, mode: 0o700 });
-  await chmod(dirname(opts.socketPath), 0o700);
+  const dirMode = opts.dirMode ?? 0o700;
+  await mkdir(dirname(opts.socketPath), { recursive: true, mode: dirMode });
+  await chmod(dirname(opts.socketPath), dirMode);
   await rm(opts.socketPath, { force: true });
 
   const coalescer = createIopubCoalescer({

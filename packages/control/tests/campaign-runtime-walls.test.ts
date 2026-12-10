@@ -159,6 +159,8 @@ async function seedMachine(
       cacheUsedBytes?: number;
       cacheLimitBytes?: number;
       defaultImage?: string;
+      notebooksSupported?: boolean;
+      allowNotebookEgress?: boolean;
     };
     artifacts?: Array<{
       name: string;
@@ -222,6 +224,8 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
           imagePolicyMode: "any",
           cacheUsedBytes: 4_200_000_000,
           cacheLimitBytes: 40_000_000_000,
+          notebooksSupported: true,
+          allowNotebookEgress: false,
         },
         artifacts: [
           { name: "models/llama-3", kind: "dir", sizeBytes: 8_000_000_000, available: true },
@@ -241,6 +245,11 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       assert.equal(m1.deviceProbes?.[0]?.devicePluginId, "device-cuda");
       assert.equal(m1.runtimeCapabilities?.cdiReady, true);
       assert.equal(m1.runtimeCapabilities?.containerEngine, "podman");
+      assert.equal(m1.runtimeCapabilities?.notebooksSupported, true);
+      assert.equal(m1.runtimeCapabilities?.allowNotebookEgress, false);
+      const got = await env.ownerClient.call("machines.get", { machineId: "m-gpu-1" });
+      assert.equal(got.runtimeCapabilities?.notebooksSupported, true);
+      assert.equal(got.runtimeCapabilities?.allowNotebookEgress, false);
       assert.deepEqual(m1.artifacts, [
         { name: "models/llama-3", kind: "dir", sizeBytes: 8_000_000_000, available: true },
       ]);

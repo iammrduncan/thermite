@@ -65,6 +65,9 @@ export type NotebooksPluginDeps = Readonly<{
     req: ArtifactPrepTokenRequest,
   ) => Promise<string | null>;
   revokeArtifactPrepToken?: (jobId: string) => Promise<void>;
+  getMachineNames?: () =>
+    | Promise<Readonly<Record<string, string>>>
+    | Readonly<Record<string, string>>;
   getControlUrl?: () => string;
   now?: () => number;
   idleCheckIntervalMs?: number;
@@ -955,7 +958,7 @@ export function createNotebookSessionManager(
       };
 
       const reply: NotebookCtrlReply = await nbBus.sendCtrl(machineId, cmd, {
-        timeoutMs: 90_000,
+        timeoutMs: 300_000,
       });
 
       if (!reply.ok) {

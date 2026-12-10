@@ -1600,24 +1600,51 @@ export function createRestHandler(opts: RestHandlerOptions) {
         );
         if (matched) {
           const { ep, params } = matched;
+          const sendJupyterErr = (err: unknown) => {
+            const msg = err instanceof Error ? err.message : "Internal error.";
+            const e = isThermiteError(err)
+              ? err
+              : err instanceof z.ZodError
+                ? new ThermiteError("VALIDATION_ERROR", "Validation failed.", {
+                    issues: err.issues,
+                  })
+                : new ThermiteError("INTERNAL", msg);
+            return send(e.status, {
+              message: e.message,
+              reason: e.code,
+              error: e.toJSON(),
+            });
+          };
           const queryToken = url.searchParams.get("token") ?? undefined;
-          const pluginAuth = await authorizePluginEndpoint(
-            req,
-            sql,
-            authOpts(),
-            ep.auth,
-            ep.pluginName,
-            {
-              acceptJupyterToken: ep.acceptJupyterToken === true,
-              deferScopeToHandler: ep.deferScopeToHandler === true,
-              ...(queryToken !== undefined ? { queryToken } : {}),
-            },
-          );
+          let pluginAuth: Awaited<ReturnType<typeof authorizePluginEndpoint>>;
+          try {
+            pluginAuth = await authorizePluginEndpoint(
+              req,
+              sql,
+              authOpts(),
+              ep.auth,
+              ep.pluginName,
+              {
+                acceptJupyterToken: ep.acceptJupyterToken === true,
+                deferScopeToHandler: ep.deferScopeToHandler === true,
+                ...(queryToken !== undefined ? { queryToken } : {}),
+              },
+            );
+          } catch (authErr) {
+            if (ep.acceptJupyterToken === true) return sendJupyterErr(authErr);
+            throw authErr;
+          }
           const ac = new AbortController();
           res.on("close", () => ac.abort());
           const maxBodyBytes = ep.acceptJupyterToken === true ? MAX_JUPYTER_BODY : MAX_BODY;
-          const body =
-            method === "GET" || method === "HEAD" ? undefined : await readJson(req, maxBodyBytes);
+          let body: unknown;
+          try {
+            body =
+              method === "GET" || method === "HEAD" ? undefined : await readJson(req, maxBodyBytes);
+          } catch (bodyErr) {
+            if (ep.acceptJupyterToken === true) return sendJupyterErr(bodyErr);
+            throw bodyErr;
+          }
           const [headers, query] = [flatHeaders(req), Object.fromEntries(url.searchParams)];
           const { signal } = ac;
           const isMutating =
@@ -1662,6 +1689,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
             const errStatus = isThermiteError(handlerErr) ? handlerErr.status : 500;
             const errCode = isThermiteError(handlerErr) ? handlerErr.code : "INTERNAL";
             await writePluginAudit(errStatus, false, errCode).catch(() => {});
+            if (ep.acceptJupyterToken === true) return sendJupyterErr(handlerErr);
             throw handlerErr;
           }
           await writePluginAudit(out.status, out.status < 400);

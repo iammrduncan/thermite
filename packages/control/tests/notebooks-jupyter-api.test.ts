@@ -196,7 +196,12 @@ describe("Jupyter WS v1 binary codec", () => {
 });
 
 describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
-  async function startTestServer(opts?: { distDir?: string }) {
+  async function startTestServer(opts?: {
+    distDir?: string;
+    extraMachines?: Record<string, MachineState>;
+    machineNames?: Record<string, string>;
+    onCtrlOverride?: (machineId: string, cmd: NotebookCtrlCommand) => NotebookCtrlReply | undefined;
+  }) {
     const sql = await createTestPgSql();
     await migrateControlDb(sql);
     const pluginSql = await createPluginSql(sql, "notebooks");
@@ -218,16 +223,19 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
           machineId: "legacy-box",
           runtimeCapabilities: { notebooksSupported: false },
         }),
+        ...(opts?.extraMachines ?? {}),
       },
     };
 
     const inMemNb = createInMemoryNotebookBus();
     const runnerReceivedCtrl: NotebookCtrlCommand[] = [];
     const runnerReceivedIn: NotebookIoEnvelope[] = [];
-    for (const mid of ["gpu-box-1", "mac-studio-1"]) {
+    for (const mid of ["gpu-box-1", "mac-studio-1", ...Object.keys(opts?.extraMachines ?? {})]) {
       inMemNb.registerRunner(mid, {
         onCtrl: (cmd): NotebookCtrlReply => {
           runnerReceivedCtrl.push(cmd);
+          const custom = opts?.onCtrlOverride?.(mid, cmd);
+          if (custom) return custom;
           return {
             reqId: cmd.reqId,
             ok: true,
@@ -305,6 +313,7 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
     const def = createNotebooksPlugin(
       {
         getState: () => state,
+        ...(opts?.machineNames ? { getMachineNames: () => opts.machineNames ?? {} } : {}),
         bus: { notebookBus: inMemNb.bus } as unknown as ControlBus,
       },
       { ...(opts?.distDir ? { distDir: opts.distDir } : {}), skipBootReconcile: true },
@@ -868,6 +877,228 @@ describe("Standard Jupyter Server REST/WS API & Notebook 7 HTML Host", () => {
       await offlineEnv.server.close();
       await offlineEnv.pluginHost.unload("notebooks");
       await rm(emptyDist, { recursive: true, force: true });
+    }
+  });
+
+  test("Jupyter API errors include top-level message/reason, /api/kernelspecs synthesizes friendly-named All GPUs multi-device specs, /api/contents binds defaultTarget kernelspec, and UI buildTargetOptions handles multi-GPU without Alpine defaultImage", async () => {
+    const dualMachine = makeMachine({
+      machineId: "m_dual_gpu",
+      wallPlugin: "wall-container",
+      devices: [
+        { id: "cpu-0", kind: "cpu", name: "Xeon (8 cores)", cpuCores: 8 },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+        {
+          id: "cuda-1",
+          kind: "cuda",
+          name: "Tesla V100-32GB",
+          memoryBytes: 32 * 1024 ** 3,
+          fractionalCapabilities: {
+            supported: true,
+            modes: ["exclusive", "unisolated_time_slice"],
+            minMilliShare: 100,
+          },
+        },
+      ],
+      runtimeCapabilities: {
+        containerEngine: "podman",
+        defaultImage: "docker.io/library/alpine:3.20",
+        notebooksSupported: true,
+        allowNotebookEgress: false,
+      },
+    });
+    const env = await startTestServer({
+      extraMachines: { m_dual_gpu: dualMachine },
+      machineNames: {
+        m_dual_gpu: "dual-v100-box",
+        "gpu-box-1": "gpu-box-1",
+        "mac-studio-1": "mac-studio-1",
+      },
+      onCtrlOverride: (mid, cmd) => {
+        if (mid === "gpu-box-1" && cmd.type === "session.start") {
+          return {
+            reqId: cmd.reqId,
+            ok: false,
+            machineId: mid,
+            bootId: "boot-1",
+            errorCode: "KERNEL_SPEC_MISSING",
+            error: "Kernel spec 'python3' requires ipykernel and jupyter_client in image 'alpine'.",
+          };
+        }
+        return undefined;
+      },
+    });
+    try {
+      const tokHdr = { authorization: `token ${env.opToken}` };
+
+      // 1. /api/kernelspecs emits friendly machine name + All GPUs multi-device spec first
+      const rSpecs = await fetch(
+        `${env.baseUrl}/v1/plugins/notebooks/jupyter-api/api/kernelspecs`,
+        { headers: tokHdr },
+      );
+      assert.equal(rSpecs.status, 200);
+      const specsJson = (await rSpecs.json()) as {
+        default: string;
+        kernelspecs: Record<
+          string,
+          {
+            name: string;
+            spec: {
+              display_name: string;
+              metadata?: {
+                thermite?: { machineId: string; deviceIds: string[]; gpuMilliShare: number };
+              };
+            };
+          }
+        >;
+      };
+      const allGpusSpec = specsJson.kernelspecs["thermite-m-dual-gpu-all-gpus"];
+      assert.ok(allGpusSpec, "multi-GPU machine must synthesize an all-gpus kernelspec");
+      assert.ok(
+        allGpusSpec.spec.display_name.includes("dual-v100-box"),
+        `expected friendly machine name, got: ${allGpusSpec.spec.display_name}`,
+      );
+      assert.ok(allGpusSpec.spec.display_name.includes("All GPUs (2x Tesla V100-32GB)"));
+      assert.deepEqual(allGpusSpec.spec.metadata?.thermite?.deviceIds, ["cuda-0", "cuda-1"]);
+      assert.equal(allGpusSpec.spec.metadata?.thermite?.gpuMilliShare, 2000);
+      assert.equal(specsJson.default, "thermite-m-dual-gpu-all-gpus");
+
+      // 2. Starting session on All GPUs dispatches BOTH GPUs and leases both on Control
+      const ownerGrant = createGrantFromProfile({
+        id: "g-owner-allgpu",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+      });
+      const nb = await env.provided.store.create(ownerGrant, "owner", {
+        title: "multi-gpu.ipynb",
+        defaultTarget: {
+          machineId: "m_dual_gpu",
+          deviceIds: ["cuda-0", "cuda-1"],
+          gpuMilliShare: 2000,
+        },
+      });
+      const rContent = await fetch(
+        `${env.baseUrl}/v1/plugins/notebooks/jupyter-api/api/contents/${nb.id}.ipynb`,
+        { headers: tokHdr },
+      );
+      assert.equal(rContent.status, 200);
+      const contentJson = (await rContent.json()) as {
+        content: { metadata: { kernelspec: { name: string; display_name: string } } };
+      };
+      assert.equal(
+        contentJson.content.metadata.kernelspec.name,
+        "thermite-m-dual-gpu-all-gpus",
+        "GET /api/contents must bind generic python3 metadata to matching synthesized All GPUs kernelspec",
+      );
+
+      const rStartAll = await fetch(
+        `${env.baseUrl}/v1/plugins/notebooks/jupyter-api/api/sessions`,
+        {
+          method: "POST",
+          headers: { ...tokHdr, "content-type": "application/json" },
+          body: JSON.stringify({
+            path: `${nb.id}.ipynb`,
+            name: `${nb.id}.ipynb`,
+            type: "notebook",
+            kernel: { name: "thermite-m-dual-gpu-all-gpus" },
+          }),
+        },
+      );
+      assert.equal(rStartAll.status, 201);
+      const startCmd = env.runnerReceivedCtrl.find(
+        (c): c is Extract<NotebookCtrlCommand, { type: "session.start" }> =>
+          c.type === "session.start" && c.notebookId === nb.id,
+      );
+      assert.ok(startCmd);
+      assert.deepEqual(startCmd.deviceIds, ["cuda-0", "cuda-1"]);
+      assert.equal(startCmd.milliShare, 2000);
+      const leases = env.pluginHost.getExternalMachineLeases("m_dual_gpu");
+      assert.equal(leases.length, 1);
+      assert.deepEqual(leases[0]?.resourceLease.deviceIds, ["cuda-0", "cuda-1"]);
+
+      // 3. Error on /jupyter-api/api/sessions returns top-level `message` + `reason` for Notebook 7
+      const rErr = await fetch(`${env.baseUrl}/v1/plugins/notebooks/jupyter-api/api/sessions`, {
+        method: "POST",
+        headers: { ...tokHdr, "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "missing-ipykernel.ipynb",
+          name: "missing-ipykernel.ipynb",
+          type: "notebook",
+          kernel: { name: "thermite-gpu-box-1-cuda0" },
+        }),
+      });
+      assert.equal(rErr.status, 409);
+      const errBody = (await rErr.json()) as {
+        message?: string;
+        reason?: string;
+        error?: { code: string; message: string };
+      };
+      assert.ok(
+        errBody.message?.includes("ipykernel"),
+        `Jupyter API 409 must include top-level message, got: ${JSON.stringify(errBody)}`,
+      );
+      assert.equal(errBody.reason, "CONFLICT");
+      assert.equal(errBody.error?.code, "CONFLICT");
+
+      // 4. UI buildTargetOptions & resolveTargetOption expose All GPUs + distinct device IDs & drop Alpine defaultImage
+      const uiModuleUrl = new URL("../src/plugins/notebooks/ui/client.mjs", import.meta.url).href;
+      const uiMod = (await import(uiModuleUrl)) as {
+        buildTargetOptions: (machines: unknown[]) => Array<{
+          id: string;
+          machineId: string;
+          deviceIds: string[];
+          isAllGpus: boolean;
+          gpuMilliShare: number;
+          optionLabel: string;
+          defaultImage: string;
+          kernelspecId: string;
+        }>;
+        resolveTargetOption: (
+          options: unknown[],
+          spec: { machineId?: string; deviceIds?: string[]; gpuMilliShare?: number },
+        ) => { id: string; isAllGpus: boolean; deviceIds: string[] } | null;
+      };
+      const opts = uiMod.buildTargetOptions([
+        {
+          machineId: "m_dual_gpu",
+          name: "dual-v100-box",
+          status: "online",
+          wallPlugin: "wall-container",
+          wallPassed: true,
+          degraded: false,
+          devices: dualMachine.devices,
+          runtimeCapabilities: dualMachine.runtimeCapabilities,
+        },
+      ]);
+      assert.equal(opts[0]?.isAllGpus, true);
+      assert.deepEqual(opts[0]?.deviceIds, ["cuda-0", "cuda-1"]);
+      assert.equal(opts[0]?.gpuMilliShare, 2000);
+      assert.equal(opts[0]?.kernelspecId, "thermite-m-dual-gpu-all-gpus");
+      assert.equal(opts[0]?.defaultImage, "", "must not prefill wall self-test alpine image");
+      const labels = opts.map((o) => o.optionLabel);
+      assert.equal(new Set(labels).size, labels.length, "target labels must be unique per device");
+      assert.ok(labels.some((l) => l.includes("cuda-0")));
+      assert.ok(labels.some((l) => l.includes("cuda-1")));
+      const resolved = uiMod.resolveTargetOption(opts, {
+        machineId: "m_dual_gpu",
+        deviceIds: ["cuda-1", "cuda-0"],
+        gpuMilliShare: 2000,
+      });
+      assert.equal(resolved?.isAllGpus, true);
+      assert.deepEqual(resolved?.deviceIds, ["cuda-0", "cuda-1"]);
+    } finally {
+      await env.server.close();
+      await env.pluginHost.unload("notebooks");
     }
   });
 });

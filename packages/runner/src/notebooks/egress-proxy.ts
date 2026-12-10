@@ -53,6 +53,7 @@ export type NotebookEgressProxyOptions = Readonly<{
   allowedDomains?: readonly string[];
   resolveHost?: ResolveHostFn;
   dialTarget?: DialTargetFn;
+  dirMode?: number;
   connectTimeoutMs?: number;
   maxConnections?: number;
   socketMode?: number;
@@ -294,7 +295,9 @@ export async function startNotebookEgressProxy(
       return sock;
     });
 
-  await mkdir(dirname(opts.socketPath), { recursive: true, mode: 0o700 });
+  const dirMode = opts.dirMode ?? 0o700;
+  await mkdir(dirname(opts.socketPath), { recursive: true, mode: dirMode });
+  await chmod(dirname(opts.socketPath), dirMode);
   await rm(opts.socketPath, { force: true });
 
   const activeSockets = new Set<net.Socket>();

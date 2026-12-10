@@ -7771,6 +7771,16 @@ export async function bootControlRuntime(
                 realPluginHost
                   ? realPluginHost.revokeArtifactPrepTokensForJob(jobId)
                   : Promise.resolve(),
+              getMachineNames: async () => {
+                const rows = await sql`SELECT machine_id, name FROM thermite_machines`;
+                const out: Record<string, string> = {};
+                for (const row of rows) {
+                  const id = typeof row.machine_id === "string" ? row.machine_id : "";
+                  const name = typeof row.name === "string" ? row.name.trim() : "";
+                  if (id && name) out[id] = name;
+                }
+                return out;
+              },
               getControlUrl: () => gitBaseUrl(),
               now: () => clock.now(),
               audit: async (entry) => {

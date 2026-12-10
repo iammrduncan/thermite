@@ -5,6 +5,7 @@
 const PLUGIN_NAME = "notebooks";
 const TAB_ID = "notebooks";
 const KERNEL_POLL_MS = 5_000;
+const DEFAULT_NOTEBOOK_IMAGE = "quay.io/jupyter/minimal-notebook:python-3.12";
 
 function errMsg(err) {
   return err instanceof Error ? err.message : String(err);
@@ -22,16 +23,28 @@ function sanitizeSlug(raw) {
     .replace(/^-+|-+$/g, "");
 }
 
-function buildKernelSpecId(machineId, deviceId) {
+function buildKernelSpecId(machineId, deviceIdsOrId) {
   if (!machineId) return "python3";
-  return `thermite-${sanitizeSlug(machineId)}-${sanitizeSlug(deviceId || "cpu:0")}`;
+  if (Array.isArray(deviceIdsOrId)) {
+    const clean = deviceIdsOrId.filter(Boolean);
+    if (clean.length > 1) {
+      return `thermite-${sanitizeSlug(machineId)}-all-gpus`;
+    }
+    return `thermite-${sanitizeSlug(machineId)}-${sanitizeSlug(clean[0] || "cpu:0")}`;
+  }
+  return `thermite-${sanitizeSlug(machineId)}-${sanitizeSlug(deviceIdsOrId || "cpu:0")}`;
 }
 
-export function resolveDisplayKernelSpec(sessionKernelSpec, targetKernelSpec, machineId, deviceId) {
+export function resolveDisplayKernelSpec(
+  sessionKernelSpec,
+  targetKernelSpec,
+  machineId,
+  deviceIdsOrId,
+) {
   if (typeof sessionKernelSpec === "string" && sessionKernelSpec.startsWith("thermite-")) {
     return sessionKernelSpec;
   }
-  return targetKernelSpec || buildKernelSpecId(machineId, deviceId);
+  return targetKernelSpec || buildKernelSpecId(machineId, deviceIdsOrId);
 }
 
 function evaluateNotebookPermissions(grant) {
@@ -137,12 +150,13 @@ function readQueryParams(ctxQuery) {
   return { notebook: "", machine: "", run: "", isNew: false };
 }
 
-function buildTargetOptions(machines) {
+export function buildTargetOptions(machines) {
   const list = Array.isArray(machines) ? machines : [];
   const options = [];
 
   for (const m of list) {
     if (!m?.machineId) continue;
+    const mName = m.name || m.machineId;
     const eligible =
       m.status === "online" &&
       Boolean(m.wallPassed) &&
@@ -155,14 +169,69 @@ function buildTargetOptions(machines) {
       m.runtimeCapabilities?.notebooksSupported !== true;
     const wallPlugin = m.wallPlugin || "wall-container";
     const wallBoundary = wallPlugin === "wall-host" ? "app" : "container";
-    const defaultImage = m.runtimeCapabilities?.defaultImage || "";
+    const wallDefaultImage = m.runtimeCapabilities?.defaultImage || "";
     const allowEgress = m.runtimeCapabilities?.allowNotebookEgress === true;
     const devices =
       Array.isArray(m.devices) && m.devices.length > 0
         ? m.devices
         : [{ id: "cpu:0", kind: "cpu", name: "CPU" }];
+    const statusSuffix = eligible
+      ? ""
+      : needsUpgrade
+        ? " [upgrade runner]"
+        : m.status !== "online"
+          ? " [offline]"
+          : " [unavailable]";
 
+    const gpuDevs = [];
+    const cpuDevs = [];
     for (const dev of devices) {
+      const devId = dev.id || "cpu:0";
+      const isCpu =
+        String(dev.kind || "").toLowerCase() === "cpu" || devId.toLowerCase().startsWith("cpu");
+      if (isCpu) cpuDevs.push(dev);
+      else gpuDevs.push(dev);
+    }
+
+    if (gpuDevs.length > 1) {
+      const gpuIds = gpuDevs.map((d) => d.id);
+      const totalVramGiB = gpuDevs.reduce(
+        (sum, d) =>
+          sum +
+          (Number.isFinite(Number(d.memoryBytes)) && Number(d.memoryBytes) > 0
+            ? Number(d.memoryBytes) / (1024 * 1024 * 1024)
+            : 0),
+        0,
+      );
+      const gpuLabel = gpuDevs[0]?.name || "GPU";
+      const milliShare = gpuIds.length * 1000;
+      options.push({
+        id: `${m.machineId}|${gpuIds.join(",")}|${milliShare}`,
+        machineId: m.machineId,
+        machineName: mName,
+        deviceId: gpuIds.join(", "),
+        deviceIds: gpuIds,
+        deviceLabel: `${gpuIds.length}x ${gpuLabel}`,
+        isAllGpus: true,
+        gpuMilliShare: milliShare,
+        shareLabel: `All ${gpuIds.length} GPUs (${gpuIds.length}.0)`,
+        shortShare: `All ${gpuIds.length} GPUs`,
+        kernelspecId: buildKernelSpecId(m.machineId, gpuIds),
+        shortTarget: `${mName} › All ${gpuIds.length} GPUs`,
+        optionLabel: `${mName} · All GPUs (${gpuIds.length}x ${gpuLabel})${statusSuffix}`,
+        wallPlugin,
+        wallBoundary,
+        vramTotalGiB: totalVramGiB,
+        defaultImage: "",
+        wallDefaultImage,
+        allowEgress,
+        eligible,
+        needsUpgrade,
+        status: m.status || "offline",
+      });
+    }
+
+    for (const dev of [...gpuDevs, ...cpuDevs]) {
       const devId = dev.id || "cpu:0";
       const isCpu =
         String(dev.kind || "").toLowerCase() === "cpu" || devId.toLowerCase().startsWith("cpu");
@@ -186,28 +255,25 @@ function buildTargetOptions(machines) {
 
       for (const sh of shares) {
         const id = `${m.machineId}|${devId}|${sh.milliShare}`;
-        const statusSuffix = eligible
-          ? ""
-          : needsUpgrade
-            ? " [upgrade runner]"
-            : m.status !== "online"
-              ? " [offline]"
-              : " [unavailable]";
         options.push({
           id,
           machineId: m.machineId,
-          machineName: m.name || m.machineId,
+          machineName: mName,
           deviceId: devId,
+          deviceIds: [devId],
           deviceLabel: devLabel,
+          isAllGpus: false,
           gpuMilliShare: sh.milliShare,
           shareLabel: sh.shareLabel,
-          kernelspecId: buildKernelSpecId(m.machineId, devId),
-          shortTarget: `${m.name || m.machineId} › ${devId} · ${sh.shortShare}`,
-          optionLabel: `${m.name || m.machineId} · ${devLabel} (${sh.shortShare})${statusSuffix}`,
+          shortShare: sh.shortShare,
+          kernelspecId: buildKernelSpecId(m.machineId, [devId]),
+          shortTarget: `${mName} › ${devId} · ${sh.shortShare}`,
+          optionLabel: `${mName} · ${devId} · ${devLabel} (${sh.shortShare})${statusSuffix}`,
           wallPlugin,
           wallBoundary,
           vramTotalGiB,
-          defaultImage,
+          defaultImage: "",
+          wallDefaultImage,
           allowEgress,
           eligible,
           needsUpgrade,
@@ -222,30 +288,42 @@ function buildTargetOptions(machines) {
     const aGpu = a.gpuMilliShare > 0 ? 1 : 0;
     const bGpu = b.gpuMilliShare > 0 ? 1 : 0;
     if (aGpu !== bGpu) return bGpu - aGpu;
-    return a.id.localeCompare(b.id);
+    const byName = a.machineName.localeCompare(b.machineName);
+    if (byName !== 0) return byName;
+    if (a.isAllGpus !== b.isAllGpus) return a.isAllGpus ? -1 : 1;
+    const byDev = a.deviceId.localeCompare(b.deviceId);
+    if (byDev !== 0) return byDev;
+    return b.gpuMilliShare - a.gpuMilliShare;
   });
 
   return options;
 }
 
-function resolveTargetOption(options, targetSpec) {
+export function resolveTargetOption(options, targetSpec) {
   if (!Array.isArray(options) || options.length === 0) return null;
   const machineId = targetSpec?.machineId || "";
-  const deviceId = Array.isArray(targetSpec?.deviceIds) ? targetSpec.deviceIds[0] || "" : "";
+  const reqDevs = Array.isArray(targetSpec?.deviceIds) ? targetSpec.deviceIds.filter(Boolean) : [];
+  const reqKey = [...reqDevs].sort().join(",");
   const milli = Number.isFinite(Number(targetSpec?.gpuMilliShare))
     ? Number(targetSpec.gpuMilliShare)
     : Number.isFinite(Number(targetSpec?.milliShare))
       ? Number(targetSpec.milliShare)
       : undefined;
 
-  if (machineId && deviceId && milli !== undefined) {
+  if (machineId && reqKey && milli !== undefined) {
     const exact = options.find(
-      (o) => o.machineId === machineId && o.deviceId === deviceId && o.gpuMilliShare === milli,
+      (o) =>
+        o.machineId === machineId &&
+        [...(o.deviceIds || [o.deviceId])].sort().join(",") === reqKey &&
+        o.gpuMilliShare === milli,
     );
     if (exact) return exact;
   }
-  if (machineId && deviceId) {
-    const byDev = options.find((o) => o.machineId === machineId && o.deviceId === deviceId);
+  if (machineId && reqKey) {
+    const byDev = options.find(
+      (o) =>
+        o.machineId === machineId && [...(o.deviceIds || [o.deviceId])].sort().join(",") === reqKey,
+    );
     if (byDev) return byDev;
   }
   if (machineId) {
@@ -506,6 +584,7 @@ function makeNotebooksRail(rt, icons) {
 
   return function NotebooksRailContent({
     notebooks,
+    machines,
     activeId,
     launcherOpen,
     canWrite,
@@ -515,10 +594,15 @@ function makeNotebooksRail(rt, icons) {
     onNew,
     onClose,
   }) {
+    const machineNames = new Map();
+    for (const m of Array.isArray(machines) ? machines : []) {
+      if (m?.machineId && m?.name) machineNames.set(m.machineId, m.name);
+    }
     const q = (search || "").trim().toLowerCase();
     const filtered = notebooks.filter((nb) => {
       if (!q) return true;
-      const machine = nb.activeSession?.machineId || nb.defaultTarget?.machineId || "";
+      const machineId = nb.activeSession?.machineId || nb.defaultTarget?.machineId || "";
+      const machineName = machineNames.get(machineId) || machineId;
       return (
         String(nb.title || "")
           .toLowerCase()
@@ -526,7 +610,8 @@ function makeNotebooksRail(rt, icons) {
         String(nb.id || "")
           .toLowerCase()
           .includes(q) ||
-        machine.toLowerCase().includes(q)
+        machineId.toLowerCase().includes(q) ||
+        machineName.toLowerCase().includes(q)
       );
     });
 
@@ -542,11 +627,15 @@ function makeNotebooksRail(rt, icons) {
       const sess = nb.activeSession;
       const state = sess?.state || "stopped";
       const st = kernelStatusMeta(state);
-      const machineLabel = sess?.machineId || nb.defaultTarget?.machineId || "preview";
-      const devLabel =
-        (Array.isArray(sess?.deviceIds) && sess.deviceIds[0]) ||
-        (Array.isArray(nb.defaultTarget?.deviceIds) && nb.defaultTarget.deviceIds[0]) ||
-        "cpu:0";
+      const rawMachineId = sess?.machineId || nb.defaultTarget?.machineId || "";
+      const machineLabel = machineNames.get(rawMachineId) || rawMachineId || "preview";
+      const rawDevs = (Array.isArray(sess?.deviceIds) &&
+        sess.deviceIds.length > 0 &&
+        sess.deviceIds) ||
+        (Array.isArray(nb.defaultTarget?.deviceIds) &&
+          nb.defaultTarget.deviceIds.length > 0 &&
+          nb.defaultTarget.deviceIds) || ["cpu:0"];
+      const devLabel = rawDevs.length > 1 ? `All ${rawDevs.length} GPUs` : rawDevs[0] || "cpu:0";
       const vramUsedBytes = sess?.telemetry?.vramUsedBytes;
       const rightMeta =
         state === "stopped"
@@ -771,9 +860,7 @@ function makeNewNotebookLauncher(rt, icons) {
     );
     const [targetId, setTargetId] = useState(initialTarget?.id || "");
     const [attachedRunId, setAttachedRunId] = useState(initialRunId || "");
-    const [runtimeImage, setRuntimeImage] = useState(
-      initialRunId ? `inherit:${initialRunId}` : initialTarget?.defaultImage || "",
-    );
+    const [runtimeImage, setRuntimeImage] = useState(initialRunId ? `inherit:${initialRunId}` : "");
     const [modelMountInput, setModelMountInput] = useState("");
     const [idleTimeout, setIdleTimeout] = useState("1800");
     const [allowEgress, setAllowEgress] = useState(false);
@@ -794,9 +881,6 @@ function makeNewNotebookLauncher(rt, icons) {
     const handleSelectTarget = (nextId) => {
       setTargetId(nextId);
       const next = targetOptions.find((t) => t.id === nextId);
-      if (next && !runtimeImage.startsWith("inherit:")) {
-        setRuntimeImage(next.defaultImage || "");
-      }
       if (!next?.allowEgress) setAllowEgress(false);
     };
 
@@ -808,7 +892,7 @@ function makeNewNotebookLauncher(rt, icons) {
             : `${template.replaceAll("_", "-")}-notebook`),
       );
       const resolvedImage = runtimeImage.startsWith("inherit:")
-        ? inheritedRunImage || activeTarget?.defaultImage || undefined
+        ? inheritedRunImage || undefined
         : runtimeImage.trim() || undefined;
       const trimmedArtifact = modelMountInput.trim();
       const mounts = trimmedArtifact
@@ -902,8 +986,8 @@ function makeNewNotebookLauncher(rt, icons) {
         h(
           M.Field,
           {
-            label: "Target machine & device slice",
-            help: "Interactive kernels acquire a real device lease on the selected runner.",
+            label: "Target machine & devices",
+            help: "Pick All GPUs on a machine, a single GPU slice, or CPU. Interactive kernels acquire a real device lease on the selected runner.",
             htmlFor: "nb-new-target",
           },
           targetOptions.length > 0
@@ -938,7 +1022,7 @@ function makeNewNotebookLauncher(rt, icons) {
           M.Field,
           {
             label: "Kernel runtime image",
-            help: "Container image pulled by the runner, or blank to use the runner default.",
+            help: `Container image with python3 + ipykernel. Leave blank for runner default (${DEFAULT_NOTEBOOK_IMAGE}).`,
             htmlFor: "nb-new-image",
           },
           attachedRunId && inheritedRunImage
@@ -956,20 +1040,20 @@ function makeNewNotebookLauncher(rt, icons) {
                   { value: `inherit:${attachedRunId}` },
                   `Inherit from run (${inheritedRunImage})`,
                 ),
-                activeTarget?.defaultImage && activeTarget.defaultImage !== inheritedRunImage
-                  ? h(
-                      P.NativeSelectOption,
-                      { value: activeTarget.defaultImage },
-                      activeTarget.defaultImage,
-                    )
-                  : null,
-                h(P.NativeSelectOption, { value: "" }, "Runner default image"),
+                h(
+                  P.NativeSelectOption,
+                  { value: "" },
+                  `Runner default (${DEFAULT_NOTEBOOK_IMAGE})`,
+                ),
               )
             : h(M.TextInput, {
                 id: "nb-new-image",
                 value: runtimeImage.startsWith("inherit:") ? inheritedRunImage : runtimeImage,
                 onChange: (e) => setRuntimeImage(e.target.value),
-                placeholder: activeTarget?.defaultImage || "Runner default image",
+                placeholder:
+                  activeTarget?.wallPlugin === "wall-host"
+                    ? "Host Python (no container)"
+                    : `${DEFAULT_NOTEBOOK_IMAGE} (default)`,
                 className: "max-w-none font-mono text-base sm:text-xs",
               }),
         ),
@@ -1012,7 +1096,7 @@ function makeNewNotebookLauncher(rt, icons) {
                 setAttachedRunId(nextRun);
                 if (nextRun) setRuntimeImage(`inherit:${nextRun}`);
                 else if (runtimeImage.startsWith("inherit:")) {
-                  setRuntimeImage(activeTarget?.defaultImage || "");
+                  setRuntimeImage("");
                 }
               },
               className:
@@ -1330,7 +1414,7 @@ function makeNotebooksWorkbench(rt, icons) {
       activeSession?.kernelSpec,
       activeTarget?.kernelspecId,
       activeSession?.machineId || activeNotebook?.defaultTarget?.machineId,
-      activeSession?.deviceIds?.[0] || activeNotebook?.defaultTarget?.deviceIds?.[0],
+      activeSession?.deviceIds || activeNotebook?.defaultTarget?.deviceIds,
     );
 
     // Load workspace files on-demand when opening Files tab in BesidePanel
@@ -1366,10 +1450,16 @@ function makeNotebooksWorkbench(rt, icons) {
       setBusyAction("create");
       setError("");
       try {
+        const targetDeviceIds = draft.target?.deviceIds?.length
+          ? draft.target.deviceIds
+          : draft.target?.deviceId
+            ? [draft.target.deviceId]
+            : undefined;
         const defaultTarget = {
           ...(draft.target ? { machineId: draft.target.machineId } : {}),
-          ...(draft.target ? { deviceIds: [draft.target.deviceId] } : {}),
+          ...(targetDeviceIds ? { deviceIds: targetDeviceIds } : {}),
           ...(draft.target ? { gpuMilliShare: draft.target.gpuMilliShare } : {}),
+          ...(draft.target?.kernelspecId ? { kernelSpec: draft.target.kernelspecId } : {}),
           ...(draft.image ? { image: draft.image } : {}),
           networkMode: draft.networkMode,
           workspaceMode: "persistent",
@@ -1395,8 +1485,9 @@ function makeNotebooksWorkbench(rt, icons) {
               `/v1/plugins/notebooks/items/${encodeURIComponent(nb.id)}/kernel/start`,
               {
                 machineId: draft.target.machineId,
-                deviceIds: [draft.target.deviceId],
+                ...(targetDeviceIds ? { deviceIds: targetDeviceIds } : {}),
                 gpuMilliShare: draft.target.gpuMilliShare,
+                ...(draft.target.kernelspecId ? { kernelSpec: draft.target.kernelspecId } : {}),
                 ...(draft.image ? { image: draft.image } : {}),
                 networkMode: draft.networkMode,
                 workspaceMode: "persistent",
@@ -1406,7 +1497,7 @@ function makeNotebooksWorkbench(rt, icons) {
                 clientKind: "web",
               },
             );
-            startNotice = `Kernel started on ${draft.target.machineName} (${draft.target.deviceId}).`;
+            startNotice = `Kernel started on ${draft.target.shortTarget}.`;
           } catch (startErr) {
             setError(`Notebook saved, but kernel start failed: ${errMsg(startErr)}`);
           }
@@ -1426,18 +1517,22 @@ function makeNotebooksWorkbench(rt, icons) {
     const handleStartKernel = async (overrideTarget) => {
       if (!activeNotebook || !perms.canExecute) return;
       const target = overrideTarget || activeTarget;
+      const targetDeviceIds = target?.deviceIds?.length
+        ? target.deviceIds
+        : target?.deviceId
+          ? [target.deviceId]
+          : undefined;
+      const savedImg = activeNotebook.defaultTarget?.image;
+      const effectiveImg = savedImg && savedImg !== target?.wallDefaultImage ? savedImg : undefined;
       setBusyAction("start");
       setError("");
       try {
         const payload = {
           ...(target ? { machineId: target.machineId } : {}),
-          ...(target ? { deviceIds: [target.deviceId] } : {}),
+          ...(targetDeviceIds ? { deviceIds: targetDeviceIds } : {}),
           ...(target ? { gpuMilliShare: target.gpuMilliShare } : {}),
-          ...(activeNotebook.defaultTarget?.image
-            ? { image: activeNotebook.defaultTarget.image }
-            : target?.defaultImage
-              ? { image: target.defaultImage }
-              : {}),
+          ...(target?.kernelspecId ? { kernelSpec: target.kernelspecId } : {}),
+          ...(effectiveImg ? { image: effectiveImg } : {}),
           networkMode: activeNotebook.defaultTarget?.networkMode || "offline",
           workspaceMode: activeNotebook.defaultTarget?.workspaceMode || "persistent",
           ...(activeNotebook.defaultTarget?.idleTimeoutSec !== undefined
@@ -1456,11 +1551,7 @@ function makeNotebooksWorkbench(rt, icons) {
           `/v1/plugins/notebooks/items/${encodeURIComponent(activeNotebook.id)}/kernel/start`,
           payload,
         );
-        setNotice(
-          target
-            ? `Kernel ready on ${target.machineName} (${target.deviceId}).`
-            : "Kernel started.",
-        );
+        setNotice(target ? `Kernel ready on ${target.shortTarget}.` : "Kernel started.");
         setIframeNonce((n) => n + 1);
         await refreshData({ silent: true });
       } catch (err) {
@@ -1488,17 +1579,22 @@ function makeNotebooksWorkbench(rt, icons) {
             { reason: "retarget" },
           );
         }
+        const prevDefaultTarget = { ...(activeNotebook.defaultTarget || {}) };
+        if (prevDefaultTarget.image && prevDefaultTarget.image === next.wallDefaultImage) {
+          delete prevDefaultTarget.image;
+        }
+        const nextDeviceIds = next.deviceIds?.length ? next.deviceIds : [next.deviceId];
         await client.callPlugin(
           "PATCH",
           `/v1/plugins/notebooks/items/${encodeURIComponent(activeNotebook.id)}`,
           {
             expectedRevision: activeNotebook.revision,
             defaultTarget: {
-              ...activeNotebook.defaultTarget,
+              ...prevDefaultTarget,
               machineId: next.machineId,
-              deviceIds: [next.deviceId],
+              deviceIds: nextDeviceIds,
               gpuMilliShare: next.gpuMilliShare,
-              ...(next.defaultImage ? { image: next.defaultImage } : {}),
+              kernelSpec: next.kernelspecId,
             },
           },
         );
@@ -1812,23 +1908,34 @@ function makeNotebooksWorkbench(rt, icons) {
       activeSession?.networkMode || activeNotebook?.defaultTarget?.networkMode || "offline";
     const effectiveImage =
       activeSession?.image ||
-      activeNotebook?.defaultTarget?.image ||
-      activeTarget?.defaultImage ||
-      "runner default";
+      (activeNotebook?.defaultTarget?.image &&
+      activeNotebook.defaultTarget.image !== activeTarget?.wallDefaultImage
+        ? activeNotebook.defaultTarget.image
+        : "") ||
+      (effectiveWall === "wall-host" ? "Host Python" : DEFAULT_NOTEBOOK_IMAGE);
     const effectiveMachineId =
       activeSession?.machineId ||
       activeTarget?.machineId ||
       activeNotebook?.defaultTarget?.machineId ||
       "";
     const effectiveMachineName = activeTarget?.machineName || effectiveMachineId || "preview";
-    const effectiveDeviceId =
-      activeSession?.deviceIds?.[0] ||
-      activeTarget?.deviceId ||
-      activeNotebook?.defaultTarget?.deviceIds?.[0] ||
-      "cpu:0";
+    const effectiveDeviceIds = (Array.isArray(activeSession?.deviceIds) &&
+    activeSession.deviceIds.length > 0
+      ? activeSession.deviceIds
+      : null) ||
+      (Array.isArray(activeTarget?.deviceIds) && activeTarget.deviceIds.length > 0
+        ? activeTarget.deviceIds
+        : null) ||
+      (Array.isArray(activeNotebook?.defaultTarget?.deviceIds) &&
+      activeNotebook.defaultTarget.deviceIds.length > 0
+        ? activeNotebook.defaultTarget.deviceIds
+        : null) || ["cpu:0"];
+    const effectiveDeviceId = effectiveDeviceIds.join(", ");
     const effectiveShareLabel =
       activeSession?.milliShare > 0
-        ? `${(activeSession.milliShare / 1000).toFixed(1)} GPU`
+        ? effectiveDeviceIds.length > 1
+          ? `All ${effectiveDeviceIds.length} GPUs (${(activeSession.milliShare / 1000).toFixed(1)})`
+          : `${(activeSession.milliShare / 1000).toFixed(1)} GPU`
         : activeTarget?.shareLabel || "CPU";
 
     const showLauncher = launcherOpen || (!loading && !activeNotebook && perms.canWrite);
@@ -2694,7 +2801,7 @@ function makeNotebooksWorkbench(rt, icons) {
                       value: activeTarget?.id || "",
                       onChange: (e) => void handleSwitchTarget(e.target.value),
                       className:
-                        "w-full min-w-0 sm:w-[262px] [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs",
+                        "w-full min-w-0 sm:w-[300px] [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs",
                     },
                     ...targetOptions.map((opt) =>
                       h(P.NativeSelectOption, { key: opt.id, value: opt.id }, opt.optionLabel),
@@ -2802,6 +2909,7 @@ function makeNotebooksWorkbench(rt, icons) {
             },
             h(NotebooksRailContent, {
               notebooks,
+              machines,
               activeId: activeNotebook?.id ?? null,
               launcherOpen: showLauncher,
               canWrite: perms.canWrite,
@@ -3002,6 +3110,7 @@ function makeNotebooksWorkbench(rt, icons) {
           ),
           h(NotebooksRailContent, {
             notebooks,
+            machines,
             activeId: activeNotebook?.id ?? null,
             launcherOpen: showLauncher,
             canWrite: perms.canWrite,
@@ -3506,9 +3615,16 @@ function makeMachineDetailNotebookKernels(rt, icons) {
                   const nbLabel = sess.notebookId
                     ? normalizeTitleToFilename(notebookTitles[sess.notebookId] || sess.notebookId)
                     : sess.sessionId;
-                  const devId = sess.deviceIds?.[0] || "cpu:0";
+                  const devId =
+                    Array.isArray(sess.deviceIds) && sess.deviceIds.length > 0
+                      ? sess.deviceIds.join(", ")
+                      : "cpu:0";
                   const shareText =
-                    sess.milliShare > 0 ? `${(sess.milliShare / 1000).toFixed(1)} GPU` : "CPU";
+                    sess.milliShare > 0
+                      ? Array.isArray(sess.deviceIds) && sess.deviceIds.length > 1
+                        ? `All ${sess.deviceIds.length} GPUs`
+                        : `${(sess.milliShare / 1000).toFixed(1)} GPU`
+                      : "CPU";
                   const vramUsed = sess.telemetry?.vramUsedBytes;
                   const vramTotal = sess.telemetry?.vramTotalBytes;
                   const vramText =

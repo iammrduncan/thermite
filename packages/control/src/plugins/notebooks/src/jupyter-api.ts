@@ -210,8 +210,14 @@ function sanitizeSlug(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+function isCpuDevice(d: Readonly<{ id: string; kind?: string }>): boolean {
+  const kind = (d.kind ?? "").toLowerCase();
+  return kind === "cpu" || d.id.toLowerCase().startsWith("cpu");
+}
+
 export function synthesizeKernelSpecs(
   machines: Readonly<Record<string, MachineState>> | undefined,
+  machineNames?: Readonly<Record<string, string>>,
 ): readonly SynthesizedKernelSpec[] {
   const specs: SynthesizedKernelSpec[] = [];
   if (machines) {
@@ -223,20 +229,44 @@ export function synthesizeKernelSpecs(
           !m.degraded &&
           m.runtimeCapabilities?.notebooksSupported === true,
       )
-      .sort((a, b) => a.machineId.localeCompare(b.machineId));
+      .sort((a, b) => {
+        const aHasGpu = a.devices.some((d) => !isCpuDevice(d)) ? 0 : 1;
+        const bHasGpu = b.devices.some((d) => !isCpuDevice(d)) ? 0 : 1;
+        if (aHasGpu !== bHasGpu) return aHasGpu - bHasGpu;
+        const aLabel = machineNames?.[a.machineId]?.trim() || a.machineId;
+        const bLabel = machineNames?.[b.machineId]?.trim() || b.machineId;
+        return aLabel.localeCompare(bLabel) || a.machineId.localeCompare(b.machineId);
+      });
 
     for (const m of eligible) {
+      const machineLabel = machineNames?.[m.machineId]?.trim() || m.machineId;
+      const machineSlug = sanitizeSlug(m.machineId);
       const devs = m.devices.length > 0 ? m.devices : [{ id: "cpu:0", kind: "cpu", name: "CPU" }];
-      for (const d of devs) {
-        const isCpu = d.id.toLowerCase().startsWith("cpu");
+      const gpuDevs = devs.filter((d) => !isCpuDevice(d));
+      const cpuDevs = devs.filter((d) => isCpuDevice(d));
+
+      if (gpuDevs.length > 1) {
+        const gpuLabel = gpuDevs[0]?.name || "GPU";
+        specs.push({
+          name: `thermite-${machineSlug}-all-gpus`,
+          displayName: `Thermite · ${machineLabel} · All GPUs (${gpuDevs.length}x ${gpuLabel})`,
+          machineId: m.machineId,
+          deviceIds: gpuDevs.map((d) => d.id),
+          gpuMilliShare: gpuDevs.length * 1000,
+          wallPlugin: m.wallPlugin,
+        });
+      }
+
+      for (const d of [...gpuDevs, ...cpuDevs]) {
+        const isCpu = isCpuDevice(d);
         const milliShare = isCpu ? 0 : 1000;
         const devSlug = sanitizeSlug(d.id);
-        const name = `thermite-${sanitizeSlug(m.machineId)}-${devSlug}`;
+        const name = `thermite-${machineSlug}-${devSlug}`;
         const label = d.name || d.id;
         const shareText = isCpu ? "CPU" : "1.0 GPU";
         specs.push({
           name,
-          displayName: `Thermite · ${m.machineId} · ${label} (${d.id} · ${shareText})`,
+          displayName: `Thermite · ${machineLabel} · ${label} (${d.id} · ${shareText})`,
           machineId: m.machineId,
           deviceIds: [d.id],
           gpuMilliShare: milliShare,
@@ -299,19 +329,71 @@ function mapNotebookSummaryToContentModel(nb: NotebookSummary, writable: boolean
   };
 }
 
+function matchSynthesizedKernelSpec(
+  specs: readonly SynthesizedKernelSpec[],
+  machineId: string | undefined,
+  deviceIds: readonly string[] | undefined,
+  preferredName?: string,
+): SynthesizedKernelSpec | undefined {
+  if (preferredName) {
+    const byName = specs.find((sp) => sp.name === preferredName);
+    if (byName) return byName;
+  }
+  if (!machineId) return specs[0];
+  const reqDevs = (deviceIds ?? []).filter(Boolean);
+  if (reqDevs.length > 0) {
+    const reqKey = [...reqDevs].sort().join(",");
+    const exact = specs.find(
+      (sp) =>
+        sp.machineId === machineId && sp.deviceIds && [...sp.deviceIds].sort().join(",") === reqKey,
+    );
+    if (exact) return exact;
+    if (reqDevs.length === 1) {
+      const single = specs.find(
+        (sp) =>
+          sp.machineId === machineId &&
+          sp.deviceIds?.length === 1 &&
+          sp.deviceIds[0] === reqDevs[0],
+      );
+      if (single) return single;
+    }
+  }
+  return specs.find((sp) => sp.machineId === machineId) ?? specs[0];
+}
+
 function mapNotebookRecordToContentModel(
   nb: NotebookRecord,
   writable: boolean,
   includeContent: boolean,
+  resolvedSpec?: SynthesizedKernelSpec,
 ) {
   const filename = `${nb.id}.ipynb`;
-  const serialized = includeContent ? JSON.stringify(nb.doc) : "";
+  let doc = nb.doc;
+  if (includeContent && resolvedSpec) {
+    const meta = asObj(nb.doc.metadata);
+    const ks = asObj(meta.kernelspec);
+    const curName = typeof ks.name === "string" ? ks.name.trim() : "";
+    if (!curName || curName === "python3") {
+      doc = {
+        ...nb.doc,
+        metadata: {
+          ...meta,
+          kernelspec: {
+            name: resolvedSpec.name,
+            display_name: resolvedSpec.displayName,
+            language: "python",
+          },
+        },
+      };
+    }
+  }
+  const serialized = includeContent ? JSON.stringify(doc) : "";
   return {
     name: filename,
     path: filename,
     last_modified: nb.updatedAt,
     created: nb.createdAt,
-    content: includeContent ? nb.doc : null,
+    content: includeContent ? doc : null,
     format: includeContent ? "json" : null,
     mimetype: null,
     size: includeContent ? Buffer.byteLength(serialized, "utf8") : null,
@@ -431,7 +513,8 @@ export function registerJupyterApiRoutes(
     "GET",
     "/jupyter-api/api/kernelspecs",
     async () => {
-      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines);
+      const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
+      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
       const kernelspecs: Record<string, unknown> = {};
       for (const sp of specs) {
         kernelspecs[sp.name] = {
@@ -514,10 +597,22 @@ export function registerJupyterApiRoutes(
     const nbId = extractNotebookIdFromJupyterPath(cleaned);
     const nb = await store.get(grant, nbId);
     const includeContent = req.query.content !== "0";
+    let resolvedSpec: SynthesizedKernelSpec | undefined;
+    if (includeContent) {
+      const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
+      const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
+      const active = sessions.findActiveSessionForNotebook(nb.id);
+      resolvedSpec = matchSynthesizedKernelSpec(
+        specs,
+        active?.machineId ?? nb.defaultTarget?.machineId,
+        active?.deviceIds ?? nb.defaultTarget?.deviceIds,
+        active?.kernelSpec ?? nb.defaultTarget?.kernelSpec,
+      );
+    }
     return {
       status: 200,
       headers: { "cache-control": "no-store" },
-      body: mapNotebookRecordToContentModel(nb, writable, includeContent),
+      body: mapNotebookRecordToContentModel(nb, writable, includeContent, resolvedSpec),
     };
   };
 
@@ -694,9 +789,10 @@ export function registerJupyterApiRoutes(
   );
 
   // --- Helper: resolve target machine/device from a Jupyter kernelspec name ---
-  function resolveSpecTarget(specName: string | undefined) {
+  async function resolveSpecTarget(specName: string | undefined) {
     if (!specName) return {};
-    const specs = synthesizeKernelSpecs(deps.getState?.()?.machines);
+    const machineNames = await Promise.resolve(deps.getMachineNames?.()).catch(() => undefined);
+    const specs = synthesizeKernelSpecs(deps.getState?.()?.machines, machineNames);
     const hit = specs.find((s) => s.name === specName);
     if (!hit) return { kernelSpec: specName };
     return {
@@ -790,7 +886,7 @@ export function registerJupyterApiRoutes(
         }
       }
 
-      const specTarget = resolveSpecTarget(reqKernelName);
+      const specTarget = await resolveSpecTarget(reqKernelName);
       const started = await sessions.startKernel(grant, principalId, {
         ...(existingNb ? { notebookId: existingNb.id } : {}),
         ...specTarget,
@@ -876,7 +972,7 @@ export function registerJupyterApiRoutes(
       const pathStr = typeof body.path === "string" ? body.path.trim() : "";
       const candidateNbId = pathStr ? extractNotebookIdFromJupyterPath(pathStr) : "";
       const existingNb = candidateNbId ? await store.getRawSummaryUnscoped(candidateNbId) : null;
-      const specTarget = resolveSpecTarget(specName);
+      const specTarget = await resolveSpecTarget(specName);
       const started = await sessions.startKernel(grant, principalId, {
         ...(existingNb ? { notebookId: existingNb.id } : {}),
         ...specTarget,

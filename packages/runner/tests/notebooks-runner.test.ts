@@ -26,6 +26,7 @@ import {
   createRunnerWorker,
   createRuntimeProvisioner,
   createWallContainerPlugin,
+  DEFAULT_NOTEBOOK_IMAGE,
   encodeNotebookFrames,
   listWorkspaceFilesSafe,
   NOTEBOOK_MAX_NATS_FRAME_BYTES,
@@ -1796,6 +1797,143 @@ describe("Runner Notebooks M2 — Chunker, Bridge, Egress Proxy, Wall, Bus & Sup
         );
       } finally {
         await containerSup.stop();
+      }
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test("container-wall session.start defaults to DEFAULT_NOTEBOOK_IMAGE, keeps sessionDir 0700 while opening ipcDir/sock for non-root UIDs, injects /tmp Jupyter dirs, and supports multi-GPU deviceIds", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-nb-container-defaults-"));
+    try {
+      const workRoot = path.join(base, "work");
+      await fs.mkdir(workRoot, { recursive: true });
+      const seenImages: string[] = [];
+      let seenZoneSpec: P.ZoneSpec | null = null;
+      let seenPreflightEnv: Readonly<Record<string, string>> | undefined;
+      let observedModes: { sessionDir: number; ipcDir: number; sock: number } | null = null;
+
+      const dualGpuPlugin: RunnerDevicePlugin = {
+        id: "device-cuda-mock",
+        version: "1.0.0",
+        probe: async () => [
+          { id: "cuda-0", kind: "cuda", name: "Tesla V100", memoryBytes: 32 * 1024 ** 3 },
+          { id: "cuda-1", kind: "cuda", name: "Tesla V100", memoryBytes: 32 * 1024 ** 3 },
+        ],
+        allocate: async (deviceIds) => ({
+          deviceIds: [...deviceIds],
+          env: { CUDA_VISIBLE_DEVICES: deviceIds.map((d) => d.replace("cuda-", "")).join(",") },
+          containerDevices: deviceIds.map((d) => `nvidia.com/gpu=${d.replace("cuda-", "")}`),
+          release: async () => {},
+        }),
+        measure: async () => ({ ok: true }),
+        checkDrained: async () => ({ drained: true }),
+      };
+
+      const fakeContainerWall: P.WallPlugin & { defaultImage: string } = {
+        id: "wall-container",
+        version: "1.0.0",
+        defaultImage: "docker.io/library/alpine:3.20",
+        capabilities: {
+          boundary: "container",
+          localShell: true,
+          externalCli: true,
+          networkProxy: true,
+        },
+        probeAvailable: async () => ({ ok: true }),
+        selfTest: async () => ({
+          ok: true,
+          wallId: "wall-container",
+          boundary: "container",
+          probes: {},
+          skipped: [],
+        }),
+        createZone: async (spec) => {
+          seenZoneSpec = spec;
+          return {
+            spec,
+            exec: async (
+              _argv: readonly string[],
+              o?: { env?: Readonly<Record<string, string>> },
+            ) => {
+              seenPreflightEnv = o?.env;
+              return { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+            },
+            startDetached: async () => {
+              const ipcHost = spec.bridgeSocketMount?.hostDir ?? "";
+              const sessHost = path.dirname(ipcHost);
+              const sockPath = path.join(ipcHost, "bridge.sock");
+              const [sSt, iSt, sockSt] = await Promise.all([
+                fs.stat(sessHost),
+                fs.stat(ipcHost),
+                fs.stat(sockPath),
+              ]);
+              observedModes = {
+                sessionDir: sSt.mode & 0o777,
+                ipcDir: iSt.mode & 0o777,
+                sock: sockSt.mode & 0o777,
+              };
+              throw new Error("stop-after-mode-check");
+            },
+            destroy: async () => {},
+          } as unknown as P.Zone;
+        },
+      };
+
+      const fakeProvisioner = {
+        prepare: async (req: { runtime?: { image?: string } }) => {
+          if (req.runtime?.image) seenImages.push(req.runtime.image);
+          return {
+            image: req.runtime?.image ?? DEFAULT_NOTEBOOK_IMAGE,
+            mounts: [],
+            env: {},
+            release: async () => {},
+          };
+        },
+      } as unknown as ReturnType<typeof createRuntimeProvisioner>;
+
+      const bus = createInMemoryRunnerNotebookBus();
+      const sup = createNotebookSupervisor({
+        machineId: "m_dual_v100",
+        bootId: "boot-dual",
+        wall: fakeContainerWall,
+        workRoot,
+        devicePlugins: [dualGpuPlugin],
+        provisioner: fakeProvisioner,
+        notebookBus: bus.notebookBus,
+      });
+      await sup.start();
+      try {
+        const reply = await bus.dispatchCtrl({
+          reqId: "req-default-img",
+          type: "session.start",
+          sessionId: "s-dual-1",
+          notebookId: "nb-dual-1",
+          deviceIds: ["cuda-0", "cuda-1"],
+          milliShare: 2000,
+          networkMode: "none",
+          workspaceMode: "persistent",
+          idleTimeoutSec: 1800,
+        });
+        assert.equal(reply.ok, false);
+        assert.deepEqual(
+          seenImages,
+          [DEFAULT_NOTEBOOK_IMAGE],
+          "container wall must default omitted notebook image to DEFAULT_NOTEBOOK_IMAGE, never alpine:3.20",
+        );
+        const zoneSpec = seenZoneSpec as P.ZoneSpec | null;
+        assert.ok(zoneSpec);
+        assert.deepEqual(zoneSpec.devices, ["nvidia.com/gpu=0", "nvidia.com/gpu=1"]);
+        assert.equal(seenPreflightEnv?.JUPYTER_RUNTIME_DIR, "/tmp/jupyter-runtime");
+        assert.equal(seenPreflightEnv?.IPYTHONDIR, "/tmp/ipython");
+        assert.equal(seenPreflightEnv?.CUDA_VISIBLE_DEVICES, "0,1");
+        const modes = observedModes as { sessionDir: number; ipcDir: number; sock: number } | null;
+        assert.ok(modes, "expected startDetached to observe socket modes");
+        assert.equal(modes.sessionDir, 0o700, "parent sessionDir must remain 0700 host-private");
+        assert.equal(modes.ipcDir, 0o755, "container-mounted ipcDir must allow non-root UID");
+        assert.equal(modes.sock, 0o666, "container-mounted bridge.sock must allow non-root UID");
+      } finally {
+        await sup.stop();
       }
     } finally {
       await fs.rm(base, { recursive: true, force: true });

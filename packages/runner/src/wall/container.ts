@@ -573,6 +573,21 @@ export async function ensureNotebookWorkspaceVolume(
           `exit ${String(res.exitCode)}`;
     throw new Error(`Failed to create notebook workspace volume ${volumeName}: ${detail}`);
   }
+  // Ensure newly created notebook volumes are writable by non-root container UIDs (e.g. jovyan
+  // UID 1000 in official quay.io/jupyter/* images) on rootful podman/docker hosts.
+  const insp = await exec(
+    [engine, "volume", "inspect", "--format", "{{.Mountpoint}}", volumeName],
+    { timeoutMs: 5_000, signal },
+  ).catch(() => null);
+  const mountpoint = insp && insp.exitCode === 0 ? insp.stdout.trim() : "";
+  if (
+    mountpoint &&
+    path.isAbsolute(mountpoint) &&
+    mountpoint !== "/" &&
+    mountpoint.includes(volumeName)
+  ) {
+    await fs.chmod(mountpoint, 0o1777).catch(() => {});
+  }
 }
 export async function removeNotebookWorkspaceVolume(
   engine: ContainerEngine,

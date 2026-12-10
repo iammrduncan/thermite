@@ -1289,6 +1289,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               ...(l.runtimeCapabilities.ctrlLane !== undefined
                 ? { ctrlLane: l.runtimeCapabilities.ctrlLane }
                 : {}),
+              ...(l.runtimeCapabilities.notebooksSupported !== undefined
+                ? { notebooksSupported: l.runtimeCapabilities.notebooksSupported }
+                : {}),
+              ...(l.runtimeCapabilities.allowNotebookEgress !== undefined
+                ? { allowNotebookEgress: l.runtimeCapabilities.allowNotebookEgress }
+                : {}),
             },
           }
         : {}),

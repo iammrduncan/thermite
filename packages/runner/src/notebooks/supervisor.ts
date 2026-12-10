@@ -53,12 +53,13 @@ import type {
 
 type R<T> = Readonly<T>;
 
+export const DEFAULT_NOTEBOOK_IMAGE = "quay.io/jupyter/minimal-notebook:python-3.12";
 export const DEFAULT_NOTEBOOK_IDLE_TIMEOUT_SEC = 1_800;
 export const DEFAULT_NOTEBOOK_TELEMETRY_MS = 10_000;
 export const DEFAULT_NOTEBOOK_IDLE_CHECK_MS = 15_000;
 export const DEFAULT_NOTEBOOK_INTERRUPT_FALLBACK_MS = 3_000;
 export const DEFAULT_NOTEBOOK_READY_TIMEOUT_MS = 30_000;
-export const DEFAULT_NOTEBOOK_PREFLIGHT_TIMEOUT_MS = 5_000;
+export const DEFAULT_NOTEBOOK_PREFLIGHT_TIMEOUT_MS = 15_000;
 export const MAX_NOTEBOOK_FILES_LIST_ENTRIES = 500;
 export const MAX_NOTEBOOK_FILES_LIST_DEPTH = 4;
 
@@ -667,7 +668,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
     const requestedImage =
       cmd.image?.trim() ||
       opts.runtimePolicy?.defaultNotebookImage?.trim() ||
-      wallWithMeta.defaultImage;
+      (isContainerWall ? DEFAULT_NOTEBOOK_IMAGE : wallWithMeta.defaultImage);
 
     if (isContainerWall && opts.runtimePolicy?.imagePolicyMode === "allowlist" && requestedImage) {
       const allowed = opts.runtimePolicy.allowedImages ?? [];
@@ -731,10 +732,21 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
     };
 
     try {
-      await fs.mkdir(ipcDir, { recursive: true, mode: 0o700 });
-      await fs.chmod(ipcDir, 0o700);
+      // Keep parent sessionDir strictly 0700 on host so other local host users can never
+      // traverse into per-session sockets or workspaces; inside container walls, ipcDir/egressDir
+      // are bind-mounted into the container so non-root container UIDs (e.g. jovyan UID 1000)
+      // need 0755 dir + 0666 socket (still authenticated by the 32-byte constant-time bridge token).
+      await fs.mkdir(sessionDir, { recursive: true, mode: 0o700 });
+      await fs.chmod(sessionDir, 0o700);
+      const ipcDirMode = isContainerWall ? 0o755 : 0o700;
+      const sockMode = isContainerWall ? 0o666 : 0o660;
+      await fs.mkdir(ipcDir, { recursive: true, mode: ipcDirMode });
+      await fs.chmod(ipcDir, ipcDirMode);
       await fs.mkdir(scratchDir, { recursive: true, mode: 0o700 });
       await fs.mkdir(workspaceDir, { recursive: true });
+      if (isContainerWall && !workspaceVolume) {
+        await fs.chmod(workspaceDir, 0o777).catch(() => {});
+      }
 
       // 1. Optional Run champion :ro checkout (always revoking/dropping jobToken immediately).
       let repoDir: string | undefined;
@@ -804,10 +816,13 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
       // 4. Optional runner-hosted SSRF-filtering egress proxy (container still stays --network=none!).
       let egressSockPath: string | undefined;
       if (cmd.networkMode === "egress" && opts.runtimePolicy?.allowNotebookEgress === true) {
-        await fs.mkdir(egressDir, { recursive: true, mode: 0o700 });
+        await fs.mkdir(egressDir, { recursive: true, mode: ipcDirMode });
+        await fs.chmod(egressDir, ipcDirMode);
         egressSockPath = path.join(egressDir, "egress.sock");
         egressProxy = await startNotebookEgressProxy({
           socketPath: egressSockPath,
+          dirMode: ipcDirMode,
+          socketMode: sockMode,
           allowedDomains: opts.runtimePolicy.allowedNotebookEgressDomains,
           resolveHost: opts.egressResolveHost,
           dialTarget: opts.egressDialTarget,
@@ -881,6 +896,15 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
         : opts.runtimePolicy?.notebookPythonBin?.trim() || "python3";
 
       const baseEnv: Record<string, string> = {
+        ...(isContainerWall
+          ? {
+              JUPYTER_RUNTIME_DIR: "/tmp/jupyter-runtime",
+              JUPYTER_DATA_DIR: "/tmp/jupyter-data",
+              IPYTHONDIR: "/tmp/ipython",
+              MPLCONFIGDIR: "/tmp/matplotlib",
+              XDG_CACHE_HOME: "/tmp/.cache",
+            }
+          : {}),
         ...alloc.env,
         ...(prepared?.env ?? {}),
         ...(cmd.mounts?.length ? { HF_HUB_OFFLINE: "1" } : {}),
@@ -890,6 +914,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
       delete baseEnv.THERMITE_NB_BRIDGE_TOKEN;
 
       // 6. Fast (< 500 ms) ipykernel / jupyter_client preflight.
+      const runtimeLabel = isContainerWall ? `image '${effectiveImage ?? "default"}'` : "host";
       if (typeof zone.exec === "function") {
         const preflightArgv =
           kernelSpec === "python3"
@@ -907,7 +932,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
           return failReply(
             cmd.reqId,
             "KERNEL_SPEC_MISSING",
-            `Python kernel runtime unavailable (${detail}). Install ipykernel and jupyter_client.`,
+            `Python kernel runtime unavailable in ${runtimeLabel} (${detail}). Select an image with python3, ipykernel, and jupyter_client (default: ${DEFAULT_NOTEBOOK_IMAGE}).`,
             sessionId,
           );
         }
@@ -917,7 +942,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
           return failReply(
             cmd.reqId,
             "KERNEL_SPEC_MISSING",
-            `Kernel spec '${kernelSpec}' requires ipykernel and jupyter_client (${stderr || `exit ${String(preflightRes.exitCode)}`}). Install with: pip install ipykernel jupyter_client`,
+            `Kernel spec '${kernelSpec}' requires ipykernel and jupyter_client in ${runtimeLabel} (${stderr || `exit ${String(preflightRes.exitCode)}`}). Install with: pip install ipykernel jupyter_client (or use ${DEFAULT_NOTEBOOK_IMAGE}).`,
             sessionId,
           );
         }
@@ -1014,6 +1039,8 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
       bridge = await createNotebookBridgeServer({
         socketPath: bridgeSockPath,
         authToken,
+        dirMode: ipcDirMode,
+        socketMode: sockMode,
         now,
         onEvent: onBridgeEvent,
         onDisconnect: (err) => {
