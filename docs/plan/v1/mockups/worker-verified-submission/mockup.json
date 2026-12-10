@@ -1,0 +1,179 @@
+{
+  "id": "worker-verified-submission",
+  "title": "Worker-Verified Submission Loop (Goal + Hill-Climb)",
+  "summary": "Unified Lab Bench (Worker Device) -> Tree-Hash Gate -> Courtroom (Judge Device) workflow across Goal and Hill-Climb runs, surfaced inline inside existing Run views with zero new Core nav slots and zero new Run tabs.",
+  "phaseDoc": "docs/plan/v1/phases/worker-verified-submission.md",
+  "baseCommit": "896eb1533b1c0edbb357d95b7dabd28949c73fd3",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "goal-working",
+      "label": "1. Goal · Working",
+      "hash": "#/runs/run_goal_sm90"
+    },
+    {
+      "id": "goal-blocked",
+      "label": "2. Goal · Blocked",
+      "hash": "#/runs/run_goal_blocked"
+    },
+    {
+      "id": "hill-climb-lab",
+      "label": "3. Hill-Climb · Lab Bench",
+      "hash": "#/runs/run_hc_fp8"
+    },
+    {
+      "id": "live-trace",
+      "label": "4. Live Trace",
+      "hash": "#/runs/run_goal_sm90?tab=live"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "laneState",
+      "label": "Lane state",
+      "options": [
+        {
+          "value": "working",
+          "label": "Working (2/3)"
+        },
+        {
+          "value": "ready",
+          "label": "Ready (3/3)"
+        },
+        {
+          "value": "blocked",
+          "label": "Blocked"
+        }
+      ],
+      "defaultValue": "working"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "goal-working",
+      "paths": [
+        "#/runs/run_goal_sm90"
+      ],
+      "when": {
+        "laneState": "working"
+      },
+      "title": "Goal Run · Single-Goal Focus, DAG Dependencies & Lab Bench Loop",
+      "req": "REQ-111 · REQ-113 · REQ-115",
+      "surface": "packages/ui/src/app/RunSummaryViews.tsx · packages/ui/src/app/AgentThreadView.tsx · packages/ui/src/app/api.ts (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Summary (run.summary.main) + BesidePanel Trace"
+      ],
+      "whatChanges": "Adds a flat 1px-hairline Active lanes (Lab Bench) band inside GoalSummaryMain showing focused activeGoalId (smoke-short), worker device stage (Previewing on cuda-1), tree-hash preview gate status (build ✓ · check ✓ · smoke-short ✗ (2/3 checks) — Judge untouched), and quiet mono WIP/shelved counts. Goal rows display explicit dependsOn prerequisite ordering (build-sm90 -> smoke-short -> throughput-medium, context-long -> receipts-audit) with zero new columns and zero colored left borders.",
+      "why": "Operators immediately see that workers verify edits on cuda-1 before touching the exclusive Judge (cuda-0), while preserving the locked 5-slot Core nav and 5-tab Run IA.",
+      "checks": [
+        "Verify Active lanes band shows lane-1 focused on smoke-short, 2/3 checks failing on cuda-1, Judge untouched, and quiet mono WIP/shelved metadata (zero pill soup, zero colored left borders).",
+        "Confirm Goal rows show dependsOn ordering: build-sm90 [Met], smoke-short [Active · lane-1], throughput-medium & context-long [Waiting on smoke-short], receipts-audit [Waiting on throughput-medium, context-long].",
+        "Inspect the right-hand Trace panel (or Tab 4 Live Trace) for checkpoint_wip, run_experiment, and submit_attempt NOT_READY vs accepted tool rows.",
+        "Switch Lane state to Ready (3/3) or Blocked, and check 1440px & 390px in Light and Dark modes (0px overflow)."
+      ],
+      "openQuestion": "Confirm default submissionGate='verified_preview' whenever a worker/shared device exists and whether laneSubmitPolicy defaults to 'await_verdict' for Goal runs."
+    },
+    {
+      "tabId": "goal-working",
+      "paths": [
+        "#/runs/run_goal_sm90"
+      ],
+      "when": {
+        "laneState": "ready"
+      },
+      "title": "Goal Run · Tree-Hash Verified & Submitting to Judge",
+      "req": "REQ-111 · REQ-113 · REQ-115",
+      "surface": "packages/ui/src/app/RunSummaryViews.tsx · packages/ui/src/app/AgentThreadView.tsx (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Summary (run.summary.main)"
+      ],
+      "whatChanges": "Shows lane-1 after its latest worker preview passes all 3 checks on cuda-1 and matches the worktree tree hash (tree 9c4e21a verified -> submitting to Judge cuda-0), updating the Goal row status, segmented bar, and collapsed Pipeline fold in lockstep.",
+      "why": "Makes the exact transition from Worker Lab Bench to Judge Courtroom explicit without adding a new tab or status banner.",
+      "checks": [
+        "Confirm build ✓ · check ✓ · smoke-short ✓ (3/3 checks) · tree 9c4e21a verified → submitting to Judge cuda-0 renders cleanly at 1440px and 390px.",
+        "Expand the Pipeline fold to verify all 4 stages reflect Lab Bench -> Worker Preview -> Tree-Hash Gate -> Judge."
+      ]
+    },
+    {
+      "tabId": "goal-working",
+      "paths": [
+        "#/runs/run_goal_sm90"
+      ],
+      "when": {
+        "laneState": "blocked"
+      },
+      "title": "Goal Run · External Blocker Escalated via Toggle",
+      "req": "REQ-111 · REQ-115",
+      "surface": "packages/ui/src/app/RunView.tsx · packages/ui/src/app/HomeView.tsx · packages/ui/src/app/RunSummaryViews.tsx · packages/ui/src/app/api.ts (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Summary (M.NeedCard + GoalSummaryMain)"
+      ],
+      "whatChanges": "Renders the deduplicated worker_blocked Need inside the existing M.NeedCard component (uniform 1px border-needs-edge, 6px circular amber dot, zero colored left stripe) with 0 Judge jobs wasted and interactive Resolve & resume lane / Redirect lane to other goal / Dismiss controls.",
+      "why": "Reuses Thermite's existing NeedCard surface so environment blockers halt only the affected lane/goal at 0 Judge cost instead of spamming dead attempts.",
+      "checks": [
+        "Click Resolve & resume lane or Redirect lane to other goal to verify interactive state transition and Need dismissal.",
+        "Confirm M.NeedCard uses a uniform 1px amber hairline with zero colored left stripe in both Light and Dark modes."
+      ]
+    },
+    {
+      "tabId": "goal-blocked",
+      "paths": [
+        "#/runs/run_goal_blocked"
+      ],
+      "title": "Goal Run · External Blocker Escalated (escalate_blocker)",
+      "req": "REQ-111 · REQ-115",
+      "surface": "packages/ui/src/app/RunView.tsx · packages/ui/src/app/HomeView.tsx · packages/ui/src/app/RunSummaryViews.tsx · packages/ui/src/app/api.ts (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Summary (M.NeedCard + GoalSummaryMain)"
+      ],
+      "whatChanges": "Extends RunNeedCard and getNeedResolutionActions('worker_blocked') to display blocker category, worker device, concise evidence, '0 Judge jobs wasted', and three crisp actions (Dismiss, Redirect lane to other goal, Resolve & resume lane) inside existing M.NeedCard with uniform 1px border-needs-edge and zero colored left border.",
+      "why": "When a worker discovers a missing pinned asset or broken environment on cuda-1, escalate_blocker pauses only the affected lane/goal and surfaces actionable recovery to the operator without burning Judge compute.",
+      "checks": [
+        "Verify M.NeedCard shows Worker blocked · lane-1 · smoke-short, category: missing_asset, 0 Judge jobs wasted, and all three actions (Resolve & resume lane, Redirect lane to other goal, Dismiss).",
+        "Confirm zero colored or thick left border exists on the NeedCard or lane strip.",
+        "Click Resolve & resume lane (or Redirect lane to other goal) and verify the Need clears and lane-1 resumes cleanly (use Reset in Mockup Bar to replay).",
+        "Verify 390px mobile layout wraps actions and evidence cleanly with 0px horizontal overflow."
+      ]
+    },
+    {
+      "tabId": "hill-climb-lab",
+      "paths": [
+        "#/runs/run_hc_fp8"
+      ],
+      "title": "Hill-Climb Run · Worker-Verified Lab Bench & Dead-End Shelving",
+      "req": "REQ-111 · REQ-112 · REQ-115",
+      "surface": "packages/ui/src/app/RunSummaryViews.tsx · packages/ui/src/app/AgentThreadView.tsx (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Summary (run.summary.main)"
+      ],
+      "whatChanges": "Adds a flat 1px-hairline Lab Bench strip directly beneath the Judge StepChart and Guards strip inside HillClimbSummaryMain. Shows lane-1's worker-device preview relative to the cached worker baseline (41.2 ms -> 37.8 ms (-8.3%) · build ✓ · check ✓ · tree 4e91b0a verified -> submitting to Judge cuda-0) alongside a compact discard_wip sub-row (44.9 ms (+9.0%) · shelved on worker · 0 Judge trials burned).",
+      "why": "Keeps the Judge StepChart clean for authoritative paired A/B confirmation on cuda-0 while making heterogeneous worker-device iteration and locally discarded dead-ends transparent to the operator.",
+      "checks": [
+        "Verify StepChart + Guards strip remain primary and the Lab bench strip sits cleanly underneath inside the same hairline panel (zero nested cards, zero colored left borders).",
+        "Confirm worker preview delta (41.2 ms → 37.8 ms (-8.3%)) and discard_wip dead-end (44.9 ms (+9.0%) · 0 Judge trials burned) align cleanly with tabular-nums.",
+        "Open the right-hand Trace panel (or switch to Live trace tab) to inspect run_experiment -> NOT_READY: WORKER_REGRESSION -> discard_wip -> passing run_experiment -> submit_attempt.",
+        "Check Light & Dark at 1440px and 390px for 0px horizontal overflow."
+      ],
+      "openQuestion": "Confirm 5% default Hill-Climb worker regression tolerance (workerMaxRegressionPct: 0.05) with soft-block + allowRegressionOverride escape hatch."
+    },
+    {
+      "tabId": "live-trace",
+      "paths": [
+        "#/runs/run_goal_sm90"
+      ],
+      "title": "Live Trace · Explicit Worker-Verified Tool Sequence",
+      "req": "REQ-111 · REQ-113 · REQ-115",
+      "surface": "packages/ui/src/app/AgentThreadView.tsx · packages/ui/src/app/LiveTracePanel.tsx · packages/ui/src/app/RunView.tsx (inline ui.patch)",
+      "slots": [
+        "Core IA: Campaigns › Run Workspace › Live trace"
+      ],
+      "whatChanges": "Adds domain-specific ToolLabelSpec labels in AgentThreadView for checkpoint_wip, run_experiment, run_probe, submit_attempt (highlighting NOT_READY rejections cleanly), discard_wip, and escalate_blocker inside Magnesium's existing compact 1-line TraceSteps rows, plus optional ?tab=live deep-link support.",
+      "why": "Operators auditing a lane can immediately trace every edit-preview-gate decision in-place — seeing exactly why an unverified submit_attempt was rejected at 0 Judge cost and which tree hash was accepted.",
+      "checks": [
+        "Expand the failed submit_attempt · NOT_READY row and verify structured TARGET_GOAL_FAILED detail and 0 Judge cost.",
+        "Expand the passing run_experiment and accepted submit_attempt rows to verify tree hash 9c4e21a matches across both calls.",
+        "Verify Agent | Events toggle and 390px mobile layout stay free of horizontal overflow."
+      ]
+    }
+  ]
+}
