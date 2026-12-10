@@ -74,6 +74,14 @@ environment — the command executes as the server user, and its last stdout
 line, if a JSON object of numbers, comes back as the measurement's metrics,
 the same shape a harness parses from a measurement stream.
 
+These are the calls the management interface already consumes, not new
+operations: the runner ships the same `probe()` at enrollment (machines
+show those `DeviceInfo` records in the UI), its heartbeat ships the same
+`telemetry()`, its worker gates each job on the same `checkDrained()` and
+parses each job's last stdout line with the same `parseLastLineMetrics`.
+The tree exposes the device plane as files; the campaign plane above it —
+runs, trials, judges — stays where the UI keeps it.
+
 ## Running it
 
     thermite-9pfs [--stdio] [--tcp PORT] [--host ADDR] [--ws PORT] [--token TOKEN] [--demo] [--devices ID,ID]
