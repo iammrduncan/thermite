@@ -1,0 +1,8 @@
+#!/bin/rc
+# Poll live telemetry: every cat is a fresh plugin call. The CPU plugin
+# reports the one-minute load average, so these move under sustained load.
+# Assumes the tree is mounted at /n/thermite — see the README.
+for(i in 1 2 3) {
+	cat /n/thermite/devices/cpu-0/status
+	sleep 1
+}

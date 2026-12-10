@@ -1,0 +1,111 @@
+# thermite-9pfs — the devices of this machine as a 9P file system
+
+A strict 9P2000 (styx) file server over Thermite's device abstraction: every
+device the plugins probe becomes a directory under `devices/`, and every file
+in it is one plugin call — nothing invented. Sessions negotiate `9P2000`
+(with an optional `+verbose` capability), answer with the canonical v9fs
+error literals, and refuse malformed frames rather than guessing.
+
+## The tree
+
+    /devices/<id>/info      probe(): the device's description, one JSON line
+    /devices/<id>/status    telemetry(): utilization, temperature, memory
+    /devices/<id>/drained   checkDrained(): whether the device is quiescent
+    /devices/<id>/use       allocate(): an open holds the device (DMEXCL), the
+                            first read is the job environment, clunk releases
+    /devices/<id>/measure   measure(): write {"command": [...], "timeoutMs": n},
+                            then read the result once it has finished
+
+Everything else at the mount root is the connection's own writable scratch,
+in memory. Device files are read-only and owned by `thermite`; `measure` is
+the one file a session writes. A measurement runs in the server's
+environment — the command executes as the server user, and its last stdout
+line, if a JSON object of numbers, comes back as the measurement's metrics,
+the same shape a harness parses from a measurement stream.
+
+## Running it
+
+    thermite-9pfs [--stdio] [--tcp PORT] [--host ADDR] [--ws PORT] [--token TOKEN] [--demo] [--devices ID,ID]
+
+With no transport flag, one session runs on stdin/stdout. `--demo` adds the
+labelled demo device to the probed hardware; `--devices` serves only the
+listed device ids. Defaults worth knowing: 128 connections per listener, 256
+in-flight requests per session, 16 K blocks of 64 KiB scratch per connection.
+
+The full stack — control, authenticated NATS JetStream, PostgreSQL, and this
+server, every port on 127.0.0.1:
+
+    docker compose -f deploy/compose.9p.yaml up --build -d
+
+serves raw 9P on tcp://127.0.0.1:19564 and one frame per binary message at
+ws://127.0.0.1:19565/9p.
+
+## Mounting, and the demos
+
+The scripts in `demos/` assume the tree is already mounted, per their header
+comments — the `srv` line belongs outside them. Mount once, then run the
+scripts that use what you need. From plan9web's Node machine, against the
+compose stack's WebSocket:
+
+    mkdir /n/thermite
+    srv -mc ws!127.0.0.1:19565!9p thermite /n/thermite
+    rc /demos/probe.rc
+
+`srv -m` mounts read-only; `srv -mc` also allows creates at the mount root,
+which Plan 9 refuses without the flag and which the scratch namespace wants.
+`contend.rc` is the one demo that needs the srv line twice — one mount per
+client, at `/n/a` and `/n/b`.
+
+From plan9port instead, one command per connection over TCP:
+
+    9p -n -a tcp!127.0.0.1!19564 ls /devices
+    9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/info
+    9p -n -a tcp!127.0.0.1!19564 stat /devices/cpu-0/use
+    9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/use
+    echo '{"command":["/bin/sh","-c","uname -s"]}' \
+      | 9p -n -a tcp!127.0.0.1!19564 write /devices/cpu-0/measure
+    9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/measure
+
+(`-n`: mount without authentication, which is what this server answers to
+Tauth.)
+
+| script | use |
+| --- | --- |
+| probe.rc | inventory: every probed device with its description |
+| job.rc | the whole job lifecycle in one block: check drained, hold cpu-0 for exactly the block, measure, release |
+| contend.rc | two clients, one device: the second is refused while the first holds |
+| metrics.rc | a measurement's last stdout line is the metrics object a harness parses |
+| onemeasure.rc | one measurement at a time: a second command is refused while one runs |
+| watch.rc | poll live telemetry: every cat is a fresh plugin call |
+| scratch.rc | the per-connection writable namespace: create, read, rename, remove |
+
+## Tests
+
+    VIRGIL=path/to/virgil node scripts/test.mjs 'packages/9pfs/tests/*.test.ts'
+
+Conformance (virgil's 9P2000 corpus): 196/196 over TCP; the WebSocket port
+runs the 166 tests its transport can carry. The demos are tested too, through
+plan9web's Node machine against a server spawned from source — set PLAN9WEB
+to its checkout (default `~/src/plan9web`) or those tests skip. The session's
+fid and exclusive-open interleavings are additionally model-checked:
+
+    npx --yes @informalsystems/quint verify --main session \
+      --invariant inv packages/9pfs/spec/session.qnt
+
+which proves, over all interleavings of attach, open-begin, open-finish,
+clunk, and reset: the exclusive node has at most one holder at a time, an
+installed handle is always on a live fid, and the bookkeeping agrees with
+the fids it tracks.
+
+## Security
+
+Every port binds to 127.0.0.1, and that is the trust boundary: `measure`
+executes commands as the server user, so reachability is authorization.
+The WebSocket has an optional bearer token (`--token`); TCP has none. Where
+a real gate belongs: Plan 9 authenticates at mount time — Tauth against
+factotum before the attach, the way fossil fronts an auth server — and
+per-operation enforcement is only permission bits, which this server already
+applies from the attach's uname. So an auth hook belongs at the attach (or
+per-connection, for WebSocket relays); plan9web's mount driver never issues
+Tauth at all, so its clients rely on the connection-level gate. Until one
+exists, keep the ports on loopback.

@@ -1,0 +1,8 @@
+#!/bin/rc
+# Inventory: every device this machine's plugins probe, with its description.
+# Assumes the tree is mounted at /n/thermite — see the README for the srv
+# line, which belongs outside the scripts.
+for(d in /n/thermite/devices/*) {
+	echo device: $d
+	cat $d/info
+}

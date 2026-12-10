@@ -1,0 +1,10 @@
+#!/bin/rc
+# The writable namespace: every connection gets its own scratch at the mount
+# root. Assumes the tree is mounted WITH the create flag (srv -mc) — Plan 9
+# refuses creates at a mount point without it. See the README.
+echo scratch notes > /n/thermite/notes
+cat /n/thermite/notes
+mv /n/thermite/notes /n/thermite/renamed
+cat /n/thermite/renamed
+rm /n/thermite/renamed
+ls /n/thermite
