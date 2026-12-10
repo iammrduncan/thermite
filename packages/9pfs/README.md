@@ -8,8 +8,42 @@ error literals, and refuse malformed frames rather than guessing.
 
 ## In practice
 
-From plan9port over TCP — the real hardware, and a measurement run on it
-(transcripts trimmed):
+The Plan 9 way: srv the server, and the hardware is files (transcripts
+trimmed; a plan9web namespace against the compose stack's WebSocket):
+
+    $ mkdir /n/thermite
+    $ srv -mc ws!127.0.0.1:19565!9p thermite /n/thermite
+    $ cat /n/thermite/devices/cpu-0/info
+    {"id":"cpu-0","kind":"cpu","name":"unknown (6 cores)","cpuCores":6,
+     "memoryBytes":8232710144,...,"plugin":"device-cpu"}
+
+The whole job lifecycle fits in one rc block — the block's stdin is the
+`use` file, so the device is held exactly while the block runs, and even
+the `drained` check inside it reports the allocation (demos/job.rc):
+
+    $ { cat /n/thermite/devices/cpu-0/drained
+        echo '{"command":["/bin/sh","-c","uname -srm"]}' \
+          > /n/thermite/devices/cpu-0/measure
+        cat /n/thermite/devices/cpu-0/measure
+      } < /n/thermite/devices/cpu-0/use
+    {"drained":false,"detail":"device allocated"}
+    {"id":"cpu-0","ok":true,"exitCode":0}
+    $ echo the block ended: cpu-0 is released
+    the block ended: cpu-0 is released
+
+Two clients, one device — the second refused while the first holds, served
+the moment it releases (demos/contend.rc):
+
+    $ srv -mc ws!127.0.0.1:19565!9p thermite /n/a
+    $ srv -mc ws!127.0.0.1:19565!9p thermite /n/b
+    $ { sleep 3 } < /n/a/devices/cpu-0/use &
+    $ sleep 1; cat /n/b/devices/cpu-0/use
+    cat: can't open /n/b/devices/cpu-0/use: ... Device or resource busy
+    $ sleep 3; cat /n/b/devices/cpu-0/use
+    {"THERMITE_DEVICE_IDS":"cpu-0"}
+
+From plan9port, without mounting anything — one command per connection
+over TCP, and the `l` in the stat line flags `use` exclusive (DMEXCL):
 
     $ 9p -n -a tcp!127.0.0.1!19564 ls /devices
     cpu-0
@@ -22,28 +56,6 @@ From plan9port over TCP — the real hardware, and a measurement run on it
       | 9p -n -a tcp!127.0.0.1!19564 write /devices/cpu-0/measure
     $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/measure
     {"id":"cpu-0","ok":true,"exitCode":0}
-
-The `l` in the qid flags `use` exclusive (DMEXCL): one open at a time, so an
-allocation cannot be stolen. From plan9web, the whole job lifecycle in one
-rc block — the block's stdin is `use`, so the device is held exactly while
-the block runs, and even the `drained` check inside it reports the
-allocation:
-
-    $ node k/build/src/main/node.js --mount=/demos:packages/9pfs/demos \
-        -- rc -c 'mkdir /n/thermite; srv -mc ws!127.0.0.1:19565!9p thermite \
-                  /n/thermite; rc /demos/job.rc'
-    {"drained":false,"detail":"device allocated"}
-    {"id":"cpu-0","ok":true,"exitCode":0}
-    the block ended: cpu-0 is released
-
-And two clients contending for one device — the second refused while the
-first holds, served the moment it releases:
-
-    $ rc /demos/contend.rc    # two mounts: /n/a holds, /n/b wants in
-    client B, client A holding:
-    cat: can't open /n/b/devices/cpu-0/use: ... Device or resource busy
-    client B, after A released:
-    {"THERMITE_DEVICE_IDS":"cpu-0"}
 
 ## The tree
 
