@@ -490,9 +490,14 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
     const stateJob = record.getState().jobs[dynJobDispatch.jobId] as Record<string, unknown>;
     assert.equal("hiddenFiles" in stateJob, false, "hiddenFiles must never be persisted in state");
 
-    // Verify judge_generator model session used models.roles.judge and logged row in thermite_llm_requests
+    // Verify judge_generator model session used models.roles.judge, safe libfx sessionId, and logged row in thermite_llm_requests
     const genSession = openedSessions.find((s) => s.role === "judge_generator");
     assert.ok(genSession);
+    assert.match(
+      genSession.sessionId,
+      /^[A-Za-z0-9._-]{1,255}$/,
+      `judge_generator sessionId must be libfx-safe without colons, got "${genSession.sessionId}"`,
+    );
     assert.equal(genSession.model.id, "judge-model-dedicated");
     assert.equal(genSession.provider.id, "prv-judge");
     const llmRows = await sql<{ role: string; model_id: string; attempt_id: string }>`
@@ -606,6 +611,143 @@ test("Enabler 5 (Control): dynamic hidden-input generator routes models.roles.ju
     assert.equal(res5Pass.verdict?.outcome, "improve");
     assert.equal(res5Pass.promoted, true);
     assert.equal(generatorCallCount, beforeDetCount + 2);
+
+    // Case 6: worker_preview (run_experiment) defers hidden/dynamic-only guard metrics when hasHiddenJudge
+    // or an enabled HiddenInputGenerator is active, while still failing closed on present public guards.
+    let previewEmitStaticOk = 1;
+    let previewJobCount = 0;
+    const prevRunJob = async (
+      job: { jobId: string; kind?: string },
+      ctx: JobRunContext,
+    ): Promise<JobRunResult> => {
+      if (job.kind === "worker_preview" || ctx.executionRole === "worker_preview") {
+        previewJobCount += 1;
+        // Public preview omits judge-only hidden/dynamic guards (hidden_ok, dynamic_ok)
+        return {
+          outcome: "ok",
+          passed: true,
+          metrics: { primary: 8.5, extra: { static_ok: previewEmitStaticOk } },
+        };
+      }
+      if (ctx.hiddenFiles?.length) {
+        return {
+          outcome: "ok",
+          passed: true,
+          metrics: { primary: 8.5, extra: { static_ok: 1, hidden_ok: 1, dynamic_ok: 1 } },
+        };
+      }
+      return {
+        outcome: "ok",
+        passed: true,
+        metrics: {
+          primary: ctx.role === "baseline" ? 4.5 : 8.5,
+          extra: { static_ok: 1, hidden_ok: 1, dynamic_ok: 1 },
+        },
+      };
+    };
+    type PreviewOutcome = {
+      guardsOk?: boolean;
+      gateStatus?: string;
+      guardViolations?: readonly { metric: string; reason: string }[];
+    };
+    const previewResults: PreviewOutcome[] = [];
+    const prevHarness: HarnessPlugin = {
+      ...harness,
+      id: "scripted-preview-dyn-harness",
+      async openSession(spec) {
+        if (spec.role === "judge_generator") return harness.openSession(spec);
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(_prompt): AsyncGenerator<HarnessEvent> {
+            const writeTool = spec.tools.find((t) => t.name === "write_file");
+            if (writeTool) {
+              await writeTool.execute(
+                {
+                  path: "kernel.c",
+                  content: `/* preview test ${Date.now()}-${Math.random()} */\n`,
+                },
+                { signal: new AbortController().signal, callId: "tc-prev-write" },
+              );
+            }
+            const sub = await submitWorkerTools(spec.tools, {
+              summary: "verified preview with deferred hidden guards",
+              runPreview: true,
+              instructions: spec.instructions,
+            });
+            if (sub.preview && typeof sub.preview === "object") {
+              previewResults.push(sub.preview as PreviewOutcome);
+            }
+            yield { type: "text_delta", delta: "Done." };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "st-p", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+    const prevEngine = createCampaignEngine({
+      record,
+      pluginHost: host,
+      harness: prevHarness,
+      wall: createWallToolsPlugin(),
+      worktrees,
+      runJob: prevRunJob,
+      modelConfig: resolveModel,
+      scratchRoot,
+      onAdvisor: async () => ({ finding: { kind: "clean", summary: "verified clean" } }),
+      readAttemptDiff: async () => ({ diffText: "+ preview_guard_change();" }),
+      listAttemptArtifacts: async () => [],
+      callJudgeGeneratorModel,
+    });
+    const res6Pass = await prevEngine.runHillClimbAttempt({
+      ...commonReq,
+      attemptId: "att-preview-deferred-ok",
+      enableWorkerPreview: true,
+      workerPreviewMachineId: "m-dyn-1",
+      hasHiddenJudge: true,
+      direction: "max",
+      scale: "diff",
+      deterministic: true,
+      minEffect: 0.25,
+      baselinePrimary: 4.5,
+      guards: [
+        { metric: "static_ok", op: "==", value: 1 },
+        { metric: "hidden_ok", op: "==", value: 1 },
+        { metric: "dynamic_ok", op: "==", value: 1 },
+      ],
+    });
+    assert.ok(previewJobCount >= 1, "worker_preview job must have executed");
+    const firstPreview = previewResults.at(-1);
+    assert.equal(firstPreview?.guardsOk, true);
+    assert.equal(firstPreview?.gateStatus, "ready");
+    assert.equal(res6Pass.verdict?.outcome, "improve");
+    assert.equal(res6Pass.promoted, true);
+
+    // Public guard violation during preview still fails closed (guardsOk=false, gateStatus="not_ready")
+    previewEmitStaticOk = 0;
+    await prevEngine.runHillClimbAttempt({
+      ...commonReq,
+      attemptId: "att-preview-public-guard-fail",
+      enableWorkerPreview: true,
+      workerPreviewMachineId: "m-dyn-1",
+      hasHiddenJudge: true,
+      direction: "max",
+      scale: "diff",
+      deterministic: true,
+      minEffect: 0.25,
+      baselinePrimary: 8.5,
+      guards: [
+        { metric: "static_ok", op: "==", value: 1 },
+        { metric: "hidden_ok", op: "==", value: 1 },
+      ],
+    });
+    const secondPreview = previewResults.at(-1);
+    assert.equal(secondPreview?.guardsOk, false);
+    assert.equal(secondPreview?.gateStatus, "not_ready");
+    assert.equal(secondPreview?.guardViolations?.[0]?.metric, "static_ok");
   } finally {
     await llmStore.close();
     await sql.end();

@@ -590,6 +590,8 @@ type TrialBase = TB1 &
     workerPreviewLease?: M.ResourceLease;
     workerPreviewMachineId?: string;
     campaignExtensions?: P.CampaignExtensions;
+    heldOutCases?: Strs;
+    hasHiddenJudge?: boolean;
   };
 type MS1 = {
   snapshotDir: string;
@@ -606,6 +608,7 @@ type MSpec = MS1 & {
   maxBlocks?: number;
   scoreMetric?: string;
   heldOutCases?: Strs;
+  hasHiddenJudge?: boolean;
   hiddenFeedback?: "binary" | "category";
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
@@ -3782,7 +3785,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                         metricMap[req.scoreMetric] = primary;
                       }
                     }
-                    const gEval = evaluateGuards(req.guards, metricMap);
+                    const curRunForPreview = st().runs[runId];
+                    const previewExt =
+                      req.campaignExtensions ??
+                      (curRunForPreview && deps.getCampaignExtensions
+                        ? await deps.getCampaignExtensions(curRunForPreview)
+                        : undefined);
+                    const hasDeferredHiddenGuards =
+                      req.hasHiddenJudge === true ||
+                      Boolean(req.heldOutCases?.length) ||
+                      findEnabledHiddenInputGenerators(deps.pluginHost, previewExt).length > 0;
+                    const guardsToCheck = hasDeferredHiddenGuards
+                      ? req.guards.filter((g) => metricMap[g.metric] !== undefined)
+                      : req.guards;
+                    const gEval = evaluateGuards(guardsToCheck, metricMap);
                     guardsOk = gEval.ok;
                     if (!gEval.ok) guardViolations = gEval.violations;
                   } else {

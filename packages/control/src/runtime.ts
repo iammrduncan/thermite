@@ -6507,6 +6507,11 @@ export async function bootControlRuntime(
                         ? { maxBlocks: curManifest.score?.maxBlocks ?? opts.hillClimbBlocks ?? 4 }
                         : {}),
                       heldOutCases: Object.keys(snapshot.hiddenCases),
+                      ...(epochManifest.judge?.hidden?.repo ||
+                      epochManifest.judge?.hidden?.mounts?.length ||
+                      Object.keys(snapshot.hiddenCases).length > 0
+                        ? { hasHiddenJudge: true }
+                        : {}),
                       ...(epochManifest.judge?.hidden?.hiddenFeedback
                         ? { hiddenFeedback: epochManifest.judge.hidden.hiddenFeedback }
                         : {}),

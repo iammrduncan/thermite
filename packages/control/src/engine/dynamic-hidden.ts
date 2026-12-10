@@ -164,8 +164,16 @@ export function createJudgeGeneratorModelCaller(opts: {
               harness: opts.harness.id,
             },
           };
-    const safeGen = generatorId.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 64);
-    const sessionId = `judge-gen:${runId}:${attemptId}:${safeGen}:${++seq}`.slice(0, 255);
+    const safePart = (raw: string, max: number): string =>
+      raw
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, max) || "x";
+    const sessionId =
+      `judge-gen_${safePart(runId, 64)}_${safePart(attemptId, 64)}_${safePart(generatorId, 64)}_${++seq}`.slice(
+        0,
+        255,
+      );
     const startedAtMs = clock();
     let capturedByStore = false;
     const unsub = opts.llmExchangeStore?.subscribe((frame) => {
