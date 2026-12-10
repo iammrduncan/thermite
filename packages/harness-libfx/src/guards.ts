@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { HarnessTool, TurnLimits } from "@thermite/core/plugin";
 import type { FxFetch } from "libfx";
+import { isControllerClosedError } from "./sse-usage.ts";
 import {
   computeBackoffMs,
   DEFAULT_RETRY_JITTER_RATIO,
@@ -552,21 +553,42 @@ export function createStreamErrorObserverFetch(
     const res = await inner(input, init);
     if (!res.body) return res;
     const reader = res.body.getReader();
+    let closed = false;
     const observed = new ReadableStream<Uint8Array>({
       async pull(controller) {
+        if (closed) return;
         try {
           const { done, value } = await reader.read();
+          if (closed) return;
           if (done) {
-            controller.close();
+            closed = true;
+            try {
+              controller.close();
+            } catch (err) {
+              if (!isControllerClosedError(err)) throw err;
+            }
             return;
           }
-          controller.enqueue(value);
+          try {
+            controller.enqueue(value);
+          } catch (err) {
+            if (!isControllerClosedError(err)) throw err;
+            closed = true;
+          }
         } catch (err) {
           onStreamError(err);
-          controller.error(err);
+          if (!closed) {
+            closed = true;
+            try {
+              controller.error(err);
+            } catch (e2) {
+              if (!isControllerClosedError(e2)) throw e2;
+            }
+          }
         }
       },
       cancel(reason) {
+        closed = true;
         return reader.cancel(reason);
       },
     });

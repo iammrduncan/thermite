@@ -76,6 +76,8 @@ export type RunState = R<
       frontierMetMask?: Strs;
       frontierProximity?: number;
       frontierGeneration?: number;
+      frontierPinGeneration?: number;
+      frontierAdvanceSeq?: number;
       wipHeadAttemptId?: string;
       wipStreak?: number;
       noProgressStreak?: number;

@@ -7,9 +7,11 @@ import {
   createLibfxHarnessPlugin,
   createLlmCaptureFetch,
   createRetryFetch,
+  createSseUsageFetch,
   type LlmCaptureMeta,
   type LlmExchangeRecord,
   SAFE_LLM_HEADER_ALLOWLIST,
+  type ScannedSseUsage,
 } from "../src/index.ts";
 
 function sseStreamResponse(
@@ -1171,5 +1173,264 @@ describe("createLlmCaptureFetch & harness-libfx LLM exchange capture", () => {
         await session.close();
       }
     }
+  });
+});
+
+describe("Track 1 F6(b): Responses API sse-usage, closed-controller guards & model.end usage backfill", () => {
+  it("extracts usage from OpenAI Responses API p.response.usage in createSseUsageFetch", async () => {
+    const seen: ScannedSseUsage[] = [];
+    const inner: FxFetch = async () =>
+      sseStreamResponse(
+        [
+          { data: { type: "response.output_text.delta", delta: "hello" } },
+          {
+            data: {
+              type: "response.completed",
+              response: {
+                status: "completed",
+                usage: {
+                  input_tokens: 640,
+                  output_tokens: 92,
+                  input_tokens_details: { cached_tokens: 320 },
+                  output_tokens_details: { reasoning_tokens: 18 },
+                },
+              },
+            },
+          },
+        ],
+        { doneMarker: false },
+      );
+
+    const wrapped = createSseUsageFetch(inner, (u) => seen.push(u));
+    const res = await wrapped("https://chatgpt.com/backend-api/codex/responses", {
+      method: "POST",
+      body: "{}",
+    });
+    await res.text();
+
+    assert.ok(seen.length >= 1, "createSseUsageFetch must emit usage from p.response.usage");
+    const last = seen.at(-1);
+    assert.equal(last?.tokensIn, 640);
+    assert.equal(last?.tokensOut, 92);
+    assert.equal(last?.cachedIn, 320);
+    assert.equal(last?.reasoning, 18);
+  });
+
+  it("guards closed-controller enqueue against ERR_INVALID_STATE in sse-usage, llm-capture, and harness runTurn", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => {
+      unhandled.push(err);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // Upstream pushes chunks even after consumer cancels mid-stream.
+      const makePushySse = (): Response => {
+        const enc = new TextEncoder();
+        let timer: ReturnType<typeof setInterval> | null = null;
+        let n = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(
+              enc.encode(
+                `data: ${JSON.stringify({
+                  id: "c-close",
+                  choices: [
+                    { index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null },
+                  ],
+                })}\n\n`,
+              ),
+            );
+            timer = setInterval(() => {
+              n += 1;
+              try {
+                ctrl.enqueue(
+                  enc.encode(
+                    `data: ${JSON.stringify({
+                      id: "c-close",
+                      choices: [{ index: 0, delta: { content: ` ${n}` }, finish_reason: null }],
+                    })}\n\n`,
+                  ),
+                );
+              } catch {
+                if (timer) clearInterval(timer);
+              }
+              if (n >= 4) {
+                if (timer) clearInterval(timer);
+                try {
+                  ctrl.close();
+                } catch {
+                  // Already cancelled/closed.
+                }
+              }
+            }, 5);
+          },
+          cancel() {
+            if (timer) clearInterval(timer);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+
+      const captured: LlmExchangeRecord[] = [];
+      const cap = createLlmCaptureFetch(async () => makePushySse(), {
+        onExchange: (ex) => {
+          captured.push(ex);
+        },
+        meta: baseMeta(),
+      });
+      const sse = createSseUsageFetch(cap, () => {});
+      const res = await sse("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        body: "{}",
+      });
+      const reader = res.body?.getReader();
+      assert.ok(reader);
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      await reader.cancel("done early");
+      await delay(40);
+
+      // Harness runTurn early cancel must also never throw ERR_INVALID_STATE
+      const plugin = createLibfxHarnessPlugin({
+        runId: "run-close-guard",
+        onLlmExchange: (ex) => {
+          captured.push(ex);
+        },
+        fetch: async () => makePushySse(),
+      });
+      const session = await plugin.openSession(baseSpec({ sessionId: "sess-close-guard" }));
+      try {
+        const stream = session.runTurn("start streaming") as ReadableStream<HarnessEvent>;
+        const turnReader = stream.getReader();
+        await turnReader.read();
+        await turnReader.cancel("stop turn");
+        await delay(40);
+      } finally {
+        await session.close();
+      }
+
+      assert.equal(
+        unhandled.length,
+        0,
+        `expected 0 unhandled rejections, got: ${unhandled.map(String).join("; ")}`,
+      );
+      assert.ok(captured.length >= 1, "capture callback should still finalize cleanly on cancel");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("backfills null capture usage on onLlmExchange from model.end native usage (e.g. apiShape='plan')", async () => {
+    const captured: LlmExchangeRecord[] = [];
+    // Construct a minimal unsigned test JWT payload containing chatgpt_account_id so libfx codex accepts it.
+    const jwtHeader = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString(
+      "base64url",
+    );
+    const jwtBody = Buffer.from(
+      JSON.stringify({
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_test_plan_1" },
+      }),
+    ).toString("base64url");
+    const fakePlanToken = `${jwtHeader}.${jwtBody}.sig`;
+
+    const plugin = createLibfxHarnessPlugin({
+      runId: "run-plan-backfill",
+      onLlmExchange: (ex) => {
+        captured.push(ex);
+      },
+      // Serve valid Codex Responses SSE with content-type: text/plain so llm-capture's non-SSE parser
+      // sees usage=null (0/0 tokens), while libfx parses the Responses SSE stream and reports real usage in model.end.
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.includes("/models")) {
+          return new Response(JSON.stringify({ models: [{ slug: "gpt-5.4" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const sseText = [
+          `data: ${JSON.stringify({
+            type: "response.output_text.delta",
+            delta: "Plan response.",
+          })}`,
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              id: "resp_plan_1",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "Plan response." }],
+                },
+              ],
+              usage: {
+                input_tokens: 777,
+                output_tokens: 123,
+                input_tokens_details: { cached_tokens: 200 },
+                output_tokens_details: { reasoning_tokens: 21 },
+              },
+            },
+          })}`,
+          "",
+        ].join("\n\n");
+        return new Response(sseText, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        });
+      },
+    });
+
+    const session = await plugin.openSession(
+      baseSpec({
+        sessionId: "sess-plan-backfill",
+        model: { id: "gpt-5.4" },
+        provider: {
+          id: "prov-chatgpt-plan",
+          authKind: "chatgpt_plan",
+          apiShape: "plan",
+        },
+        credentials: async () => ({
+          accessToken: fakePlanToken,
+          accountId: "acct_test_plan_1",
+          expiresAt: Date.now() + 3600_000,
+        }),
+      }),
+    );
+
+    let modelUsageEv: Extract<HarnessEvent, { type: "model_usage" }> | undefined;
+    try {
+      const events = await collectEvents(session.runTurn("Reply briefly."));
+      modelUsageEv = events.find(
+        (e): e is Extract<HarnessEvent, { type: "model_usage" }> => e.type === "model_usage",
+      );
+      assert.ok(events.some((e) => e.type === "turn_end" && e.stopReason === "end_turn"));
+    } finally {
+      await session.close();
+    }
+
+    assert.ok(modelUsageEv, "model_usage event must be emitted from model.end");
+    assert.equal(modelUsageEv.usage.tokensIn, 777);
+    assert.equal(modelUsageEv.usage.tokensOut, 123);
+    const responseExchanges = captured.filter((ex) => ex.requestBody !== null);
+    assert.equal(
+      responseExchanges.length,
+      1,
+      "onLlmExchange must emit exactly once for the model call with backfilled usage",
+    );
+    const respEx = responseExchanges[0];
+    assert.equal(respEx?.tokensIn, 777, "onLlmExchange tokensIn must be backfilled from model.end");
+    assert.equal(
+      respEx?.tokensOut,
+      123,
+      "onLlmExchange tokensOut must be backfilled from model.end",
+    );
+    assert.equal(respEx?.cacheReadTokens, 200);
+    assert.equal(respEx?.reasoningTokens, 21);
   });
 });

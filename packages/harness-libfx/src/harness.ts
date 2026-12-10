@@ -4,8 +4,12 @@ import type * as P from "@thermite/core/plugin";
 import * as Fx from "libfx";
 import { createAnthropicMessagesFetch } from "./anthropic-shim.ts";
 import * as G from "./guards.ts";
-import { createLlmCaptureFetch, type LlmExchangeCallback } from "./llm-capture.ts";
-import { createSseUsageFetch, type ScannedSseUsage } from "./sse-usage.ts";
+import {
+  createLlmCaptureFetch,
+  type LlmExchangeCallback,
+  type LlmExchangeRecord,
+} from "./llm-capture.ts";
+import { createSseUsageFetch, isControllerClosedError, type ScannedSseUsage } from "./sse-usage.ts";
 import * as T from "./transport-errors.ts";
 
 type LiveFn = (subject: string, event: P.AttributedHarnessEvent) => void | Promise<void>;
@@ -62,6 +66,9 @@ type Stop = Extract<P.HarnessEvent, { type: "turn_end" }>["stopReason"];
 type Purpose = P.ModelCallTelemetry["purpose"];
 type Creds = Fx.FxProviderCredentials;
 type S1 = { turn: Fx.FxEngineTurn | null; guard: G.TurnGuardState | null; emit: Emit | null };
+type NativeModelUsage = NonNullable<
+  Extract<Fx.FxHookEvent, { type: "model.end" }>["data"]["usage"]
+>;
 type S2 = {
   scanned: ScannedSseUsage | null;
   counted: boolean;
@@ -70,6 +77,8 @@ type S2 = {
   onModelStepSuccess: (() => void) | null;
   currentPurpose: Purpose;
   turnId: string | null;
+  pendingExchange: LlmExchangeRecord | null;
+  lastNativeUsage: NativeModelUsage | null;
 };
 type SessionState = S1 & S2;
 const CONTINUE_AFTER_STREAM_ERROR_PROMPT =
@@ -147,11 +156,73 @@ function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, s
 }
 
 type HookProv = Readonly<{ providerId: string; modelId: string; effort?: string }>;
+const nnUsageInt = (v: number | null | undefined): number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+function safeEmitLlmExchange(cb: LlmExchangeCallback | undefined, record: LlmExchangeRecord): void {
+  if (!cb) return;
+  try {
+    const res = cb(record);
+    if (res && typeof (res as PromiseLike<void>).then === "function") {
+      void Promise.resolve(res).catch(() => {
+        // Capture callbacks must never crash or reject back into the LLM turn.
+      });
+    }
+  } catch {
+    // Capture callbacks must never throw back into the LLM turn.
+  }
+}
+function backfillExchangeUsage(
+  ex: LlmExchangeRecord,
+  scanned: ScannedSseUsage | null,
+  native: NativeModelUsage | null | undefined,
+): LlmExchangeRecord {
+  if (ex.tokensIn > 0 || ex.tokensOut > 0) return ex;
+  const tokensIn = nnUsageInt(scanned?.tokensIn ?? native?.inputTokens);
+  const tokensOut = nnUsageInt(scanned?.tokensOut ?? native?.outputTokens);
+  const cacheReadTokens =
+    ex.cacheReadTokens || nnUsageInt(scanned?.cachedIn ?? native?.cacheReadTokens);
+  const cacheWriteTokens =
+    ex.cacheWriteTokens || nnUsageInt(scanned?.cacheWriteIn ?? native?.cacheWriteTokens);
+  const reasoningTokens =
+    ex.reasoningTokens || nnUsageInt(scanned?.reasoning ?? native?.reasoningTokens);
+  const costUsd = ex.costUsd ?? scanned?.costUsd ?? null;
+  if (
+    tokensIn === 0 &&
+    tokensOut === 0 &&
+    cacheReadTokens === 0 &&
+    cacheWriteTokens === 0 &&
+    reasoningTokens === 0 &&
+    costUsd === ex.costUsd
+  ) {
+    return ex;
+  }
+  return {
+    ...ex,
+    tokensIn,
+    tokensOut,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
+    costUsd,
+  };
+}
+function flushPendingExchange(
+  st: SessionState,
+  onExchange: LlmExchangeCallback | undefined,
+  native?: NativeModelUsage | null,
+): void {
+  const pending = st.pendingExchange;
+  if (!pending) return;
+  st.pendingExchange = null;
+  const enriched = backfillExchangeUsage(pending, st.scanned, native ?? st.lastNativeUsage);
+  safeEmitLlmExchange(onExchange, enriched);
+}
 function createHookHandler(
   st: SessionState,
   countTokens: (n: number) => void,
   prov: HookProv,
   defaultCostUsd: number | null,
+  onExchange?: LlmExchangeCallback,
 ) {
   const timings = new Map<number, { t0: number; out: number | null; p: Purpose }>();
   return (ev: Fx.FxHookEvent) => {
@@ -168,6 +239,12 @@ function createHookHandler(
       timings.delete(ev.data.modelCallId);
       if (timings.size === 0) st.currentPurpose = "agent";
       const [s, n] = [st.scanned, ev.data.usage];
+      if (st.pendingExchange) {
+        flushPendingExchange(st, onExchange, n ?? null);
+        st.lastNativeUsage = null;
+      } else {
+        st.lastNativeUsage = n ?? null;
+      }
       const tokensIn = s?.tokensIn ?? n?.inputTokens ?? 0;
       const tokensOut = s?.tokensOut ?? n?.outputTokens ?? 0;
       countTokens(tokensIn + tokensOut);
@@ -214,6 +291,8 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     onModelStepSuccess: null,
     currentPurpose: "agent",
     turnId: null,
+    pendingExchange: null,
+    lastNativeUsage: null,
   };
   let sessionId = spec.sessionId;
   const defaultCostUsd = spec.provider.authKind === "local_http" ? 0 : null;
@@ -226,11 +305,12 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const pName = safeName(spec.provider.id);
   const { route, baseUrl, isGw } = buildRouteFetch(spec, opts, pName, st);
   const guardedFetch: Fx.FxFetch = async (input, init) => {
+    flushPendingExchange(st, opts.onLlmExchange);
     if (st.scanned) countTokens((st.scanned.tokensIn ?? 0) + (st.scanned.tokensOut ?? 0));
     const g = st.guard;
     g?.beforeModelCall();
     st.modelCallEntered = true;
-    [st.scanned, st.counted, st.lastTransportError] = [null, false, null];
+    [st.scanned, st.counted, st.lastTransportError, st.lastNativeUsage] = [null, false, null, null];
     if (g) g.refused = null;
     let tr = route;
     const ms =
@@ -240,8 +320,32 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     const onStall = (m: number) => g?.trigger("error", `Stream stalled after ${m}ms`);
     if (ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
     if (opts.onLlmExchange) {
+      const targetOnExchange = opts.onLlmExchange;
       tr = createLlmCaptureFetch(tr, {
-        onExchange: opts.onLlmExchange,
+        onExchange: (exchange) => {
+          const isOkMissingUsage =
+            exchange.httpStatus !== null &&
+            exchange.httpStatus >= 200 &&
+            exchange.httpStatus < 300 &&
+            !exchange.errorMessage &&
+            exchange.tokensIn === 0 &&
+            exchange.tokensOut === 0;
+          if (!isOkMissingUsage) {
+            safeEmitLlmExchange(targetOnExchange, exchange);
+            return;
+          }
+          if (
+            st.lastNativeUsage ||
+            (st.scanned && ((st.scanned.tokensIn ?? 0) > 0 || (st.scanned.tokensOut ?? 0) > 0))
+          ) {
+            const enriched = backfillExchangeUsage(exchange, st.scanned, st.lastNativeUsage);
+            st.lastNativeUsage = null;
+            safeEmitLlmExchange(targetOnExchange, enriched);
+            return;
+          }
+          flushPendingExchange(st, targetOnExchange);
+          st.pendingExchange = exchange;
+        },
         meta: () => ({
           runId: opts.runId ?? sessionId,
           ...(opts.campaignId !== undefined ? { campaignId: opts.campaignId } : {}),
@@ -325,7 +429,9 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     modelId: id,
     ...(ef ? { effort: ef } : {}),
   };
-  const hooks = { onEvent: createHookHandler(st, countTokens, prov, defaultCostUsd) };
+  const hooks = {
+    onEvent: createHookHandler(st, countTokens, prov, defaultCostUsd, opts.onLlmExchange),
+  };
   const shared = { ...s1, fetch: guardedFetch, hooks, model };
   const subCreds = async (): Promise<Creds> => {
     const c = await spec.credentials();
@@ -384,7 +490,14 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
         start(chCtrl) {
           let liveTail = Promise.resolve();
           const emit: Emit = (ev) => {
-            if (open) chCtrl.enqueue(ev);
+            if (open) {
+              try {
+                chCtrl.enqueue(ev);
+              } catch (err) {
+                if (isControllerClosedError(err)) open = false;
+                else throw err;
+              }
+            }
             if (pub && subj) {
               const attributed: P.AttributedHarnessEvent = { ...ev, ...liveAttr };
               liveTail = liveTail.then(() => pub(subj, attributed)).catch(() => {});
@@ -471,8 +584,14 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                 } catch (err) {
                   st.turn = null;
                   if (isFenced(err)) {
-                    if (open) chCtrl.error(err);
-                    open = false;
+                    if (open) {
+                      open = false;
+                      try {
+                        chCtrl.error(err);
+                      } catch (e2) {
+                        if (!isControllerClosedError(e2)) throw e2;
+                      }
+                    }
                     return;
                   }
                   const triggeredBefore = getTriggered();
@@ -537,14 +656,22 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                 }
               }
             } finally {
+              flushPendingExchange(st, opts.onLlmExchange);
               st.turn = st.guard = st.emit = st.onModelStepSuccess = st.lastTransportError = null;
+              st.lastNativeUsage = null;
               st.modelCallEntered = false;
               st.turnId = null;
               st.currentPurpose = "agent";
               g.dispose();
               await liveTail;
-              if (open) chCtrl.close();
-              open = false;
+              if (open) {
+                open = false;
+                try {
+                  chCtrl.close();
+                } catch {
+                  // Stream controller may already be closed or cancelled during teardown.
+                }
+              }
             }
           })();
         },
@@ -568,6 +695,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     },
     close: async () => {
       try {
+        flushPendingExchange(st, opts.onLlmExchange);
         await engine.close();
       } finally {
         if (ownsBufferStore) bufferStore.clear();

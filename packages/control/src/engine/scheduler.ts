@@ -437,7 +437,13 @@ type D3 = {
   onAdvisor?: AdvisorHandler;
   onGitSync?: (ef: Extract<M.Effect, { kind: "sync_git" }>, state: M.ControlState) => Promise<void>;
 };
-type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
+type D4 = {
+  actor?: ActorRef;
+  now?: () => number;
+  judgeId?: string;
+  runSignal?: AbortSignal;
+  previewReconnectGraceMs?: number;
+};
 type TurnSigFn = (runId: string, laneId?: string) => AbortSignal | undefined;
 type D5 = {
   getTurnSignal?: TurnSigFn;
@@ -808,15 +814,22 @@ export function evaluateGoalSteps(
     }
     for (const g of req.goals) {
       if (!g.run.trim()) {
-        passedGoalIds.push(g.id);
+        const isReviewOnly = Boolean(g.review) || Boolean(req.reviewPanel);
+        const detOk = !failedPre;
+        // Never mark unreviewed review-only (empty-run) goals as deterministically passed before reviewer runs.
+        if (!isReviewOnly && detOk) passedGoalIds.push(g.id);
         if (goalChecks.length < 50) {
           goalChecks.push({
             goalId: g.id,
             command: "",
-            jobOutcome: "ok",
-            passed: true,
+            jobOutcome: detOk ? "ok" : "invalid",
+            passed: detOk,
             ...(g.hidden ? { hidden: true } : {}),
-            detail: g.review ? "Review-only goal (evaluated by reviewer)" : undefined,
+            detail: isReviewOnly
+              ? detOk
+                ? "Review-only goal (evaluated by reviewer)"
+                : `Skipped: ${failedPre?.kind ?? "build"} failed`
+              : undefined,
           });
         }
         continue;
@@ -898,6 +911,21 @@ export function evaluateGoalSteps(
       ? ` (${errText && res.errorHash.length > 16 ? res.errorHash.slice(0, 12) : res.errorHash})`
       : "";
     for (const g of req.goals) {
+      if (!g.run.trim()) {
+        const isReviewOnly = Boolean(g.review) || Boolean(req.reviewPanel);
+        if (!isReviewOnly && vPass) passedGoalIds.push(g.id);
+        if (goalChecks.length < 50) {
+          goalChecks.push({
+            goalId: g.id,
+            command: "",
+            jobOutcome: res.outcome,
+            passed: vPass,
+            ...(g.hidden ? { hidden: true } : {}),
+            detail: isReviewOnly ? "Review-only goal (evaluated by reviewer)" : undefined,
+          });
+        }
+        continue;
+      }
       let [actual, tPass] = [undefined as number | undefined, true];
       if (g.metric && g.op && g.value !== undefined) {
         const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
@@ -969,6 +997,26 @@ export function evaluateGoalSteps(
     reviewGoalIds,
     ...(Object.keys(collectedMetrics).length > 0 ? { collectedMetrics } : {}),
   };
+}
+function filterPassedGoalIdsForReview(
+  passedIds: readonly string[],
+  goals: readonly GoalCheckSpec[],
+  reviewGoalIds: readonly string[],
+  reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined,
+  reviewPanel: boolean | undefined,
+  detPreOk: boolean,
+): readonly string[] {
+  if (reviewGoalIds.length === 0) return M.canonicalizeGoalMask(passedIds);
+  if (reviewStatus === "passed") {
+    const reviewOnlyPassed = detPreOk
+      ? goals
+          .filter((g) => !g.run.trim() && (Boolean(g.review) || Boolean(reviewPanel)))
+          .map((g) => g.id)
+      : [];
+    return M.canonicalizeGoalMask([...passedIds, ...reviewOnlyPassed]);
+  }
+  const reviewSet = new Set(reviewGoalIds);
+  return M.canonicalizeGoalMask(passedIds.filter((id) => !reviewSet.has(id)));
 }
 function extractManifestTimeoutMs(campaignYaml: string | undefined): number | undefined {
   if (!campaignYaml) return undefined;
@@ -2163,6 +2211,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         : { ...spec, deviceIds: resolvedDeviceIds };
 
     const slotWaitDeadline = now() + Math.max(timeoutMs, 60_000);
+    const previewReconnectGraceMs = Math.max(0, deps.previewReconnectGraceMs ?? 30_000);
+    const previewReconnectDeadline = Math.min(slotWaitDeadline, now() + previewReconnectGraceMs);
+    const isTransientPreviewIneligible = (m: M.MachineState | undefined): boolean =>
+      isPreviewJob &&
+      m !== undefined &&
+      (m.status === "offline" || m.status === "draining") &&
+      !m.degraded &&
+      m.wallPassed;
     let deadlineAt = now() + timeoutMs;
     let dispatchedJobId: string | undefined;
 
@@ -2238,7 +2294,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             externalLeases,
           );
           if (!admission.ok) {
-            if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
+            if (
+              admission.reason === "machine_ineligible" &&
+              isTransientPreviewIneligible(targetMachine) &&
+              now() < previewReconnectDeadline
+            ) {
+              busyReason = "machine_ineligible";
+            } else if (isTransientAdmissionReason(admission.reason, hasActiveMachineJobs)) {
               busyReason = admission.reason;
             } else {
               const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
@@ -2254,6 +2316,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               return { outcome: "crash_infra" as const, passed: false, error: reason };
             }
           }
+        } else if (
+          isTransientPreviewIneligible(targetMachine) &&
+          now() < previewReconnectDeadline
+        ) {
+          busyReason = "machine_ineligible";
         }
       }
       if (busyReason) {
@@ -2314,10 +2381,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             (j) => j.machineId === machineId && j.status !== "finished",
           ));
       if (
-        retryAdmission &&
-        !retryAdmission.ok &&
-        isTransientAdmissionReason(retryAdmission.reason, retryActive) &&
-        now() < slotWaitDeadline
+        (isTransientPreviewIneligible(m) && now() < previewReconnectDeadline) ||
+        (retryAdmission &&
+          !retryAdmission.ok &&
+          isTransientAdmissionReason(retryAdmission.reason, retryActive) &&
+          now() < slotWaitDeadline)
       ) {
         await sleepWithSignal(75, ctx.runSignal);
         continue;
@@ -2701,7 +2769,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         await wt.destroy();
         return { abortedBySwitch: true as const, harnessEvents: turn.events };
       }
-      if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+      const stopReason = turn.turnEnd?.stopReason;
+      if (
+        stopReason === "error" ||
+        stopReason === "cancelled" ||
+        stopReason === "turns_limit" ||
+        stopReason === "wall_limit" ||
+        stopReason === "token_limit" ||
+        stopReason === "context_full"
+      ) {
         usageAccounted = true;
         await recordUsage({
           runId,
@@ -2711,12 +2787,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           model: turn.provenance,
           usage: turn.usage,
         });
+        const isTruncated =
+          stopReason === "turns_limit" ||
+          stopReason === "wall_limit" ||
+          stopReason === "token_limit" ||
+          stopReason === "context_full";
         throw new ThermiteError(
           "INTERNAL",
-          turn.turnEnd.error
+          turn.turnEnd?.error
             ? `Model turn failed: ${turn.turnEnd.error}`
-            : `Model turn stopped (${turn.turnEnd.stopReason})`,
-          { model: turn.provenance },
+            : isTruncated
+              ? `Model turn truncated before completion (${stopReason}); skipping Judge submission`
+              : `Model turn stopped (${stopReason})`,
+          { model: turn.provenance, stopReason, truncated: isTruncated },
         );
       }
       const msg = req.commitMessage ?? `Attempt ${attemptId}`;
@@ -3273,6 +3356,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         reviewStatus = "skipped";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
+      const rejudgePassedGoalIds = filterPassedGoalIdsForReview(
+        evalRes.passedGoalIds,
+        goals,
+        evalRes.reviewGoalIds,
+        reviewStatus,
+        req.reviewPanel,
+        !evalRes.blockedByBuild && evalRes.checkPassed !== false,
+      );
       if (evalRes.primary !== undefined) cm.primary = evalRes.primary;
       const { verdict } = await judgeAndPromote(
         judge,
@@ -3291,7 +3382,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ...(evalRes.checkPassed !== undefined ? { checkPassed: evalRes.checkPassed } : {}),
           blockedByBuild: evalRes.blockedByBuild,
           goalStage: evalRes.stage,
-          passedGoalIds: evalRes.passedGoalIds,
+          passedGoalIds: rejudgePassedGoalIds,
           thresholdProximity: evalRes.thresholdProximity,
         },
         prev.commitRef,
@@ -3384,12 +3475,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const publicGoals = req.goals.filter((g) => g.hidden !== true);
       const hiddenGoals = req.goals.filter((g) => g.hidden === true);
       const hiddenGoalIds = hiddenGoals.map((g) => g.id);
+      const isReviewOnlyGoal = (g: GoalCheckSpec) =>
+        !g.run.trim() && (Boolean(g.review) || Boolean(req.reviewPanel));
+      const allReviewGoalIds = req.reviewPanel
+        ? req.goals.map((g) => g.id)
+        : req.goals.filter((g) => g.review).map((g) => g.id);
+      const allReviewGoalIdSet = new Set(allReviewGoalIds);
 
-      const preRun = st().runs[runId];
+      const preState = st();
+      const preRun = preState.runs[runId];
       if (
         preRun?.status !== "running" ||
         preRun.advisorsPaused ||
-        !M.isMachineEligible(st().machines[machineId])
+        !M.isMachineEligible(preState.machines[machineId])
       ) {
         abortedOutcome = preRun?.status !== "running" ? "cancelled" : "crash_infra";
         abortReason =
@@ -3402,12 +3500,117 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const buildCmd = req.build?.trim() || "";
         const checkCmd = req.check?.trim() || "";
         const curEpoch = preRun.judgeEpoch ?? 1;
-        const frontierMet =
-          preRun.frontierMetMask ??
-          (preRun.epochBaseline?.judgeEpoch === curEpoch
-            ? preRun.epochBaseline.passedGoalIds
-            : undefined) ??
-          [];
+        const isValidEpochAtt = (att: M.AttemptState | undefined): att is M.AttemptState =>
+          Boolean(
+            att &&
+              att.runId === runId &&
+              att.status !== "invalidated" &&
+              att.status !== "aborted" &&
+              (att.judgeEpoch ?? 1) === curEpoch,
+          );
+        const findBaseAttempt = (): M.AttemptState | undefined => {
+          if (req.parentId) {
+            const p = preState.attempts[req.parentId];
+            if (isValidEpochAtt(p)) return p;
+          }
+          const preferredIds = [
+            preRun.lanes[laneId]?.frontierAttemptId,
+            preRun.frontierAttemptId,
+            preRun.bestFrontierAttemptId,
+            preRun.epochBaseAttemptId,
+          ];
+          for (const cid of preferredIds) {
+            if (!cid) continue;
+            const cand = preState.attempts[cid];
+            if (isValidEpochAtt(cand) && cand.commitRef === wt.baseCommit) return cand;
+          }
+          return Object.values(preState.attempts).find(
+            (a) => isValidEpochAtt(a) && a.commitRef === wt.baseCommit && a.verdict !== undefined,
+          );
+        };
+        const baseAtt = findBaseAttempt();
+        let baseMetMask: string[] = [];
+        let carriedFromAttemptId: string | undefined;
+        const diffBaseCommits = new Set<string>();
+        if (baseAtt?.verdict) {
+          const baseSteps = Object.values(preState.jobs).find(
+            (j) =>
+              j.runId === runId &&
+              j.attemptId === baseAtt.attemptId &&
+              j.rejudgeOf === undefined &&
+              j.kind !== "worker_preview" &&
+              j.executionRole !== "worker_preview" &&
+              j.stepResults !== undefined,
+          )?.stepResults;
+          const baseVec = M.extractGoalProgressVector(baseAtt.verdict, baseSteps);
+          const baseDetails =
+            baseAtt.verdict.details && typeof baseAtt.verdict.details === "object"
+              ? (baseAtt.verdict.details as Record<string, unknown>)
+              : {};
+          const baseReviewPassed = baseDetails.reviewStatus === "passed";
+          const rawChecks = Array.isArray(baseDetails.goalChecks)
+            ? (baseDetails.goalChecks as ReadonlyArray<Record<string, unknown>>)
+            : [];
+          const carriedFromByGoal = new Map<string, string>();
+          for (const chk of rawChecks) {
+            if (
+              typeof chk.goalId === "string" &&
+              chk.carriedForward === true &&
+              typeof chk.carriedFromAttemptId === "string"
+            ) {
+              carriedFromByGoal.set(chk.goalId, chk.carriedFromAttemptId);
+            }
+          }
+          const verifiedMet: string[] = [];
+          const sourceIds = new Set<string>();
+          for (const gid of baseVec.metGoalIds) {
+            if (!baseReviewPassed && allReviewGoalIdSet.has(gid)) continue;
+            const ancId = carriedFromByGoal.get(gid);
+            if (ancId) {
+              const ancAtt = preState.attempts[ancId];
+              if (!isValidEpochAtt(ancAtt) || !ancAtt.commitRef) continue;
+              verifiedMet.push(gid);
+              diffBaseCommits.add(ancAtt.commitRef);
+              sourceIds.add(ancAtt.attemptId);
+            } else {
+              verifiedMet.push(gid);
+              if (baseAtt.commitRef) diffBaseCommits.add(baseAtt.commitRef);
+              sourceIds.add(baseAtt.attemptId);
+            }
+          }
+          baseMetMask = verifiedMet;
+          carriedFromAttemptId = sourceIds.size === 1 ? [...sourceIds][0] : baseAtt.attemptId;
+        } else if (
+          (!baseAtt || baseAtt.attemptId === preRun.epochBaseAttemptId) &&
+          preRun.epochBaseline?.judgeEpoch === curEpoch &&
+          preRun.epochBaseline.status === "measured" &&
+          (!preRun.epochBaseline.baseCommitRef ||
+            preRun.epochBaseline.baseCommitRef === "HEAD" ||
+            preRun.epochBaseline.baseCommitRef === wt.baseCommit)
+        ) {
+          baseMetMask = (preRun.epochBaseline.passedGoalIds ?? []).filter(
+            (gid) => !allReviewGoalIdSet.has(gid),
+          );
+          if (baseMetMask.length > 0) diffBaseCommits.add(wt.baseCommit);
+        }
+
+        let effectiveChangedFiles: readonly string[] | undefined = commit.changedFiles;
+        if (baseMetMask.length > 0 && diffBaseCommits.size > 0) {
+          const cumulative = new Set<string>(commit.changedFiles);
+          let crossHopDiffUnknown = false;
+          for (const srcCommit of diffBaseCommits) {
+            const diffFiles = deps.worktrees.diffChangedFiles
+              ? await deps.worktrees.diffChangedFiles(req.repoId, srcCommit, commit.commitRef)
+              : null;
+            if (diffFiles !== null) {
+              for (const f of diffFiles) cumulative.add(f);
+            } else if (srcCommit !== wt.baseCommit) {
+              crossHopDiffUnknown = true;
+            }
+          }
+          effectiveChangedFiles = crossHopDiffUnknown ? undefined : [...cumulative];
+        }
+
         const selection = selectGoalsForAttempt(
           {
             build: buildCmd || undefined,
@@ -3425,13 +3628,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ...(req.goalValidation ? { goalValidation: req.goalValidation } : {}),
             ...(req.globalTriggerPaths ? { globalTriggerPaths: [...req.globalTriggerPaths] } : {}),
           },
-          frontierMet,
+          baseMetMask,
           req.targetGoalIds,
-          commit.changedFiles,
+          effectiveChangedFiles,
           preRun.goalFootprints,
           {
             includeHidden: false,
-            ...(preRun.frontierAttemptId ? { carriedFromAttemptId: preRun.frontierAttemptId } : {}),
+            ...(carriedFromAttemptId ? { carriedFromAttemptId } : {}),
           },
         );
         const selectedSet = new Set(selection.selectedGoalIds);
@@ -3555,7 +3758,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             !evalRes.blockedByBuild &&
             evalRes.checkPassed !== false &&
             (publicGoals.length > 0 || hiddenGoals.length > 0) &&
-            publicGoals.every((g) => passedSet.has(g.id));
+            publicGoals.every((g) => isReviewOnlyGoal(g) || passedSet.has(g.id));
 
           // Mandatory Uncached Clean-Room Promotion Gate (REQ-093 + REQ-095):
           // Before Goal promotion / goal_achieved, serialize and run ONE uncached clean-room
@@ -3655,8 +3858,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               carriedForwardGoalIds = [];
               finalGoalChecks = [...crEval.goalChecks];
               const crPassedSet = new Set(crEval.passedGoalIds);
-              const failedPublic = publicGoals.filter((g) => !crPassedSet.has(g.id));
-              const failedHidden = hiddenGoals.filter((g) => !crPassedSet.has(g.id));
+              const failedPublic = publicGoals.filter(
+                (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+              );
+              const failedHidden = hiddenGoals.filter(
+                (g) => !isReviewOnlyGoal(g) && !crPassedSet.has(g.id),
+              );
               const publicCleanOk =
                 !crEval.blockedByBuild && crEval.checkPassed !== false && failedPublic.length === 0;
               const hiddenCleanOk = failedHidden.length === 0;
@@ -3797,8 +4004,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         verifiersPassed: allGoalsSatisfied ? 1 : 0,
         thresholdsPassed: checked.tOk,
       };
+      const reviewRequired = allReviewGoalIds.length > 0;
       let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
-      if (checked.reviewRequired && allGoalsSatisfied) {
+      if (reviewRequired && allGoalsSatisfied) {
         const revRun = st().runs[runId];
         if (revRun?.status !== "running" || revRun.advisorsPaused) {
           const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
@@ -3845,12 +4053,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
         reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
-      } else if (checked.reviewRequired) {
+      } else if (reviewRequired) {
         // Deterministic verifiers, thresholds, or clean-room confirmation failed; skip LLM review panel.
         reviewStatus = "skipped";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
       if (checked.primary !== undefined) cm.primary = checked.primary;
+      const effectivePassedGoalIds = filterPassedGoalIdsForReview(
+        finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+        publicGoals,
+        allReviewGoalIds,
+        reviewStatus,
+        req.reviewPanel,
+        !checked.blockedByBuild && checked.checkPassed !== false,
+      );
       const jCtx: JCtx & JudgeEvalExtras = {
         runId,
         attemptId,
@@ -3858,14 +4074,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         candidateMetrics: cm,
         ...(req.guards?.length ? { guards: req.guards } : {}),
         goalChecks,
-        reviewRequired: checked.reviewRequired,
+        reviewRequired,
         ...(reviewStatus ? { reviewStatus } : {}),
-        reviewGoalIds: checked.reviewGoalIds,
+        reviewGoalIds: allReviewGoalIds,
         ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
         ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
         blockedByBuild: checked.blockedByBuild,
         goalStage: finalStage ?? checked.stage,
-        passedGoalIds: finalPassedGoalIds.length ? finalPassedGoalIds : checked.passedGoalIds,
+        passedGoalIds: effectivePassedGoalIds,
         ...(carriedForwardGoalIds.length ? { carriedForwardGoalIds } : {}),
         ...(cleanRoomVerified !== undefined ? { cleanRoomVerified } : {}),
         ...(cleanRoomDiverged !== undefined ? { cleanRoomDiverged } : {}),

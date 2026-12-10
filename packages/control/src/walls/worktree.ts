@@ -915,5 +915,37 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       const trimmed = out.trim();
       return trimmed ? trimmed.slice(0, 2048) : null;
     },
+    async diffChangedFiles(repoId: string, baseRef: string, headRef: string) {
+      if (
+        !baseRef ||
+        !headRef ||
+        baseRef.startsWith("-") ||
+        headRef.startsWith("-") ||
+        baseRef.includes("\0") ||
+        headRef.includes("\0")
+      ) {
+        return null;
+      }
+      let mirrorDir: string;
+      try {
+        mirrorDir = await resolveExistingMirrorDir(repoId);
+      } catch {
+        return null;
+      }
+      const out = await gDir(
+        mirrorDir,
+        "diff",
+        "--name-only",
+        "--no-color",
+        "--no-ext-diff",
+        baseRef,
+        headRef,
+      ).catch(() => null);
+      if (out === null) return null;
+      return out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    },
   };
 }

@@ -156,7 +156,7 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
       t += 200;
       const teacherEf = res.effects.find(
         (ef) =>
-          ef.kind === "trigger_advisor" && ef.role === "teacher" && ef.reason === "build_loop",
+          ef.kind === "trigger_advisor" && ef.role === "teacher" && ef.reason === "goal_stalled",
       );
       if (teacherEf) {
         teacherTriggerSteps.push(i);
@@ -181,9 +181,10 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
     assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.identicalInvalidStreak, 10);
     assert.equal(
-      Object.values(s.needs).filter((n) => n.kind === "build_loop").length,
+      Object.values(s.needs).filter((n) => n.kind === "build_loop" || n.kind === "goal_stalled")
+        .length,
       0,
-      "default config must never open build_loop Need",
+      "default config must never open build_loop or goal_stalled Need",
     );
     assert.deepEqual(
       teacherTriggerSteps,
@@ -286,9 +287,9 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
       t += 200;
     }
     assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.status, "paused");
-    assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.pauseReason, "build_loop");
+    assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.pauseReason, "goal_stalled");
     const goalFailNeed = Object.values(s.needs).find(
-      (n) => n.kind === "build_loop" && n.scope.laneId === "lane-a",
+      (n) => n.kind === "goal_stalled" && n.scope.laneId === "lane-a",
     );
     assert.ok(goalFailNeed);
     assert.match(goalFailNeed.summary, /3 identical failures \(chk-hash\)/);
@@ -331,7 +332,7 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
       t += 200;
     }
     assert.equal(
-      Object.values(s.needs).some((n) => n.kind === "goal_stalled"),
+      Object.values(s.needs).some((n) => n.kind === "goal_stalled" && n.scope.laneId === "lane-c"),
       false,
       "goal_stalled must not open before explicit goalStallLimit=5",
     );

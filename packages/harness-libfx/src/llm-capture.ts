@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { FxFetch } from "libfx";
-import { extractUsageObject, feedSseLines, type ScannedSseUsage } from "./sse-usage.ts";
+import {
+  extractUsageObject,
+  feedSseLines,
+  isControllerClosedError,
+  type ScannedSseUsage,
+} from "./sse-usage.ts";
 import { formatTransportError, sanitizeErrorDetail } from "./transport-errors.ts";
 
 export const SAFE_LLM_HEADER_ALLOWLIST = [
@@ -680,7 +685,7 @@ function parseNonSseResponse(
   const toolCalls: CapturedToolCall[] = [];
   let stopReason: string | null = null;
   let errorMessage: string | null = null;
-  const usageObj = asObj(p.usage);
+  const usageObj = asObj(p.usage) ?? asObj(asObj(p.response)?.usage);
   const usage = usageObj ? extractUsageObject(usageObj) : null;
 
   if (Array.isArray(p.choices)) {
@@ -991,13 +996,20 @@ export function createLlmCaptureFetch(inner: FxFetch, opts: LlmCaptureFetchOptio
         );
       };
 
+      let cancelled = false;
       const tee = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, ctrl) {
-          ctrl.enqueue(chunk);
           try {
             acc.push(chunk);
           } catch {
             // Never disrupt the LLM stream from capture parsing.
+          }
+          if (cancelled) return;
+          try {
+            ctrl.enqueue(chunk);
+          } catch (err) {
+            if (!isControllerClosedError(err)) throw err;
+            cancelled = true;
           }
         },
         flush() {
@@ -1009,7 +1021,17 @@ export function createLlmCaptureFetch(inner: FxFetch, opts: LlmCaptureFetchOptio
           finalize(null);
         },
         cancel(reason) {
-          finalize(reason ?? new DOMException("Stream cancelled", "AbortError"));
+          cancelled = true;
+          const snap = acc.snapshot();
+          const cleanDone =
+            reason === undefined &&
+            !init.signal?.aborted &&
+            snap.stopReason !== null &&
+            snap.stopReason !== "error" &&
+            snap.streamError === null;
+          finalize(
+            cleanDone ? null : (reason ?? new DOMException("Stream cancelled", "AbortError")),
+          );
         },
       });
       void res.body.pipeTo(tee.writable).catch((err) => {
@@ -1065,9 +1087,17 @@ export function createLlmCaptureFetch(inner: FxFetch, opts: LlmCaptureFetchOptio
       );
     };
 
+    let cancelled = false;
     const tee = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, ctrl) {
-        ctrl.enqueue(chunk);
+        if (!cancelled) {
+          try {
+            ctrl.enqueue(chunk);
+          } catch (err) {
+            if (!isControllerClosedError(err)) throw err;
+            cancelled = true;
+          }
+        }
         const rem = maxCaptureBytes - capturedBytes;
         if (rem <= 0) {
           captureTruncated = true;
@@ -1086,6 +1116,7 @@ export function createLlmCaptureFetch(inner: FxFetch, opts: LlmCaptureFetchOptio
         finalizeNonSse(null);
       },
       cancel(reason) {
+        cancelled = true;
         finalizeNonSse(reason ?? new DOMException("Stream cancelled", "AbortError"));
       },
     });

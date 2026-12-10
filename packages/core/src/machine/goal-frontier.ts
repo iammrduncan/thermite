@@ -163,11 +163,27 @@ export function extractGoalProgressVector(
 ): GoalProgressVector {
   const details = verdict.details ?? {};
   const checks = asGoalChecks(details.goalChecks);
-  const rawPassedIds = Array.isArray(details.passedGoalIds)
-    ? details.passedGoalIds.filter((x): x is string => typeof x === "string")
-    : checks
-        .filter((c) => c.passed === true && typeof c.goalId === "string")
-        .map((c) => c.goalId as string);
+  const reviewStatus = typeof details.reviewStatus === "string" ? details.reviewStatus : undefined;
+  const reviewGoalIds = Array.isArray(details.reviewGoalIds)
+    ? new Set(details.reviewGoalIds.filter((x): x is string => typeof x === "string"))
+    : undefined;
+  const reviewPassed =
+    reviewStatus === "passed" ||
+    (reviewStatus === undefined &&
+      (details.reviewPassed === true || verdict.metrics?.extra?.reviewPassed === 1));
+  const includeGoalId = (id: string): boolean => {
+    if (reviewPassed) return true;
+    if (reviewGoalIds && reviewGoalIds.size > 0) return !reviewGoalIds.has(id);
+    if (details.reviewRequired === true && reviewStatus !== undefined) return false;
+    return true;
+  };
+  const rawPassedIds = (
+    Array.isArray(details.passedGoalIds)
+      ? details.passedGoalIds.filter((x): x is string => typeof x === "string")
+      : checks
+          .filter((c) => c.passed === true && typeof c.goalId === "string")
+          .map((c) => c.goalId as string)
+  ).filter(includeGoalId);
   const metGoalIds = canonicalizeGoalMask(rawPassedIds);
 
   const thresholdProximity =
@@ -452,6 +468,8 @@ function withRunGoalTrack(
   next: GoalFrontierTrackState,
   extra?: Readonly<{
     frontierGeneration?: number;
+    frontierPinGeneration?: number;
+    frontierAdvanceSeq?: number;
     bestFrontierAttemptId?: string;
     lanes?: S.RunState["lanes"];
   }>,
@@ -480,6 +498,12 @@ function withRunGoalTrack(
     ...(next.frontierProximity !== undefined ? { frontierProximity: next.frontierProximity } : {}),
     ...(extra?.frontierGeneration !== undefined
       ? { frontierGeneration: extra.frontierGeneration }
+      : {}),
+    ...(extra?.frontierPinGeneration !== undefined
+      ? { frontierPinGeneration: extra.frontierPinGeneration }
+      : {}),
+    ...(extra?.frontierAdvanceSeq !== undefined
+      ? { frontierAdvanceSeq: extra.frontierAdvanceSeq }
       : {}),
     ...(next.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: next.wipHeadAttemptId } : {}),
     wipStreak: next.wipStreak ?? 0,
@@ -603,6 +627,12 @@ export function evaluateGoalJudgedOnRun(
   }
   const lanes = put(run.lanes, attempt.laneId, updatedLane);
   const nextGeneration = runStep.action === "advance" ? curGen + 1 : run.frontierGeneration;
+  const nextAdvanceSeq =
+    runStep.action === "advance" ? (run.frontierAdvanceSeq ?? curGen) + 1 : run.frontierAdvanceSeq;
+  const nextPinGeneration =
+    runStep.rolledBack || laneStep.rolledBack
+      ? (run.frontierPinGeneration ?? 0) + 1
+      : run.frontierPinGeneration;
   const bestFrontierAttemptId =
     runStep.action === "advance"
       ? attempt.attemptId
@@ -618,6 +648,8 @@ export function evaluateGoalJudgedOnRun(
 
   const builtRun = withRunGoalTrack(baseForTrack, runStep.next, {
     ...(nextGeneration !== undefined ? { frontierGeneration: nextGeneration } : {}),
+    ...(nextPinGeneration !== undefined ? { frontierPinGeneration: nextPinGeneration } : {}),
+    ...(nextAdvanceSeq !== undefined ? { frontierAdvanceSeq: nextAdvanceSeq } : {}),
     bestFrontierAttemptId,
     lanes,
   });
@@ -654,6 +686,7 @@ export function applyGoalFrontierPin(
   opts: Readonly<{ attemptId: string | null; laneId?: string }>,
 ): S.RunState | null {
   const nextGen = (run.frontierGeneration ?? 0) + 1;
+  const nextPinGen = (run.frontierPinGeneration ?? 0) + 1;
   const curEpoch = run.judgeEpoch ?? 1;
   const baseline =
     run.epochBaseline &&
@@ -680,6 +713,7 @@ export function applyGoalFrontierPin(
         ...run,
         lanes: put(run.lanes, opts.laneId, laneBase),
         frontierGeneration: nextGen,
+        frontierPinGeneration: nextPinGen,
       };
     }
     const { pinnedBaseAttemptId: _rp, ...runNoPin } = run;
@@ -690,6 +724,7 @@ export function applyGoalFrontierPin(
     }
     return withRunGoalTrack(runNoPin, baseTrack, {
       frontierGeneration: nextGen,
+      frontierPinGeneration: nextPinGen,
       bestFrontierAttemptId: undefined,
       lanes,
     });
@@ -724,6 +759,7 @@ export function applyGoalFrontierPin(
       ...run,
       lanes: put(run.lanes, opts.laneId, nextLane),
       frontierGeneration: nextGen,
+      frontierPinGeneration: nextPinGen,
     };
   }
 
@@ -734,6 +770,7 @@ export function applyGoalFrontierPin(
   }
   const updated = withRunGoalTrack(run, pinTrack, {
     frontierGeneration: nextGen,
+    frontierPinGeneration: nextPinGen,
     bestFrontierAttemptId: att.attemptId,
     lanes,
   });
@@ -763,6 +800,7 @@ export function seedGoalFrontierFromBaseline(
     ...(nextStage !== undefined ? { frontierStage: nextStage } : {}),
     ...(nextMask !== undefined ? { frontierMetMask: nextMask } : {}),
     frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+    frontierAdvanceSeq: (run.frontierAdvanceSeq ?? run.frontierGeneration ?? 0) + 1,
   };
 }
 
@@ -804,6 +842,7 @@ export function clearGoalFrontierForEpochBump(run: S.RunState): S.RunState {
     ...rest,
     lanes,
     frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+    frontierPinGeneration: (run.frontierPinGeneration ?? 0) + 1,
   };
 }
 
@@ -945,6 +984,7 @@ export function recomputeGoalFrontierAfterInvalidation(
 
   return withRunGoalTrack(cleanedRun, nextRunTrack, {
     frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+    frontierPinGeneration: (run.frontierPinGeneration ?? 0) + 1,
     bestFrontierAttemptId: recomputedRun.frontierAttemptId,
     lanes,
   });

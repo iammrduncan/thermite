@@ -5316,6 +5316,10 @@ export async function bootControlRuntime(
                 await recordGoalBaselineFailure(detail);
                 return;
               }
+              const baselineReviewSet = new Set(evalRes.reviewGoalIds);
+              const baselinePassedGoalIds = evalRes.passedGoalIds.filter(
+                (gid) => !baselineReviewSet.has(gid),
+              );
               await rec.dispatch({
                 type: "run.epoch_baseline_recorded",
                 runId,
@@ -5326,16 +5330,16 @@ export async function bootControlRuntime(
                 ...(evalRes.primary !== undefined ? { primary: evalRes.primary } : {}),
                 judgeDigest: snapshot.digest,
                 stage: evalRes.stage,
-                passedGoalIds: evalRes.passedGoalIds,
+                passedGoalIds: baselinePassedGoalIds,
                 metrics: {
                   verifiersPassed: evalRes.vOk,
                   thresholdsPassed: evalRes.tOk,
-                  passedCount: evalRes.passedGoalIds.length,
+                  passedCount: baselinePassedGoalIds.length,
                   totalGoals: goals.length,
                 },
                 detail: evalRes.blockedByBuild
                   ? `Goal baseline: build failed (0/${goals.length} verifiers passed)`
-                  : `Goal baseline: ${evalRes.passedGoalIds.length}/${goals.length} verifiers passed`,
+                  : `Goal baseline: ${baselinePassedGoalIds.length}/${goals.length} verifiers passed`,
               });
             } catch (err) {
               if (signal.aborted || closed) return;
@@ -5623,7 +5627,7 @@ export async function bootControlRuntime(
           const laneSignal = laneScope.signal;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
           let lastAttemptCommitRef: string | undefined;
-          let lastSeenFrontierGen = rec.getState().runs[runId]?.frontierGeneration ?? 0;
+          let lastSeenFrontierPinGen = rec.getState().runs[runId]?.frontierPinGeneration ?? 0;
           while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
@@ -5899,8 +5903,9 @@ export async function bootControlRuntime(
             }
             // Detect Goal frontier rollback / owner frontier pin change / forced base switch -> reset lane session generation
             const curFrontierGen = liveRunForIdea.frontierGeneration ?? 0;
+            const curFrontierPinGen = liveRunForIdea.frontierPinGeneration ?? 0;
             if (
-              curFrontierGen !== lastSeenFrontierGen ||
+              curFrontierPinGen !== lastSeenFrontierPinGen ||
               (epochManifest.mode === "goal" &&
                 lastAttemptCommitRef !== undefined &&
                 baseRef !== lastAttemptCommitRef &&
@@ -5911,7 +5916,7 @@ export async function bootControlRuntime(
                   goalBaseSource === "pinned"))
             ) {
               bumpLaneSessionGen(runId, laneId);
-              lastSeenFrontierGen = curFrontierGen;
+              lastSeenFrontierPinGen = curFrontierPinGen;
             }
             const epochBaseRef =
               liveRunForIdea.epochBaseCommitRef ??
@@ -8096,12 +8101,28 @@ export async function bootControlRuntime(
           await rawBus.ensureRunnerConsumer(r.machineId).catch(() => {});
         }
       }
+      const activeJobAttemptIds = new Set<string>();
       for (const j of Object.values(bootState.jobs)) {
         if (j.status === "running" || j.status === "cancelling") {
           const set = bootOrphanJobsByMachine.get(j.machineId) ?? new Set<string>();
           set.add(j.jobId);
           bootOrphanJobsByMachine.set(j.machineId, set);
+          if (j.attemptId) activeJobAttemptIds.add(j.attemptId);
         }
+      }
+      // Boot orphan cleanup: abort submitted attempts with 0 active jobs so they never stay stuck.
+      for (const att of Object.values(bootState.attempts)) {
+        if (att.status !== "submitted" || activeJobAttemptIds.has(att.attemptId)) continue;
+        await server.record
+          .dispatch({
+            type: "attempt.aborted",
+            runId: att.runId,
+            attemptId: att.attemptId,
+            laneId: att.laneId,
+            outcome: "cancelled",
+            reason: "orphaned_across_control_restart",
+          })
+          .catch(() => undefined);
       }
       // Boot orphan cleanup for P1 leases: release stale claimed ideas & expire stale teacherRun leases
       for (const idea of Object.values(bootState.ideas)) {

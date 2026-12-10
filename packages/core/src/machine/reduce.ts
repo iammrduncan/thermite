@@ -632,7 +632,14 @@ function resolveNeedRun(
       if (!l) return { ...run, noProgressStreak: 0, wipStreak: 0 };
       const res: S.LaneState = {
         ...l,
-        ...(l.pauseReason === "goal_stalled" ? { status: "active", pauseReason: undefined } : {}),
+        ...(l.pauseReason === "goal_stalled"
+          ? {
+              status: "active",
+              pauseReason: undefined,
+              lastInvalidHash: undefined,
+              identicalInvalidStreak: 0,
+            }
+          : {}),
         noProgressStreak: 0,
         wipStreak: 0,
       };

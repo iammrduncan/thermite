@@ -187,19 +187,23 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
             ? Math.trunc(rawLimit)
             : undefined;
         const trip = explicitLimit !== undefined && n >= explicitLimit;
+        const isBuildFailure =
+          job.kind === "build" ||
+          (ev.stepResults?.some((sr) => sr.kind === "build" && sr.outcome !== "ok") ?? false);
+        const isCheckFailure =
+          ev.stepResults?.some((sr) => sr.kind === "check" && sr.outcome !== "ok") ?? false;
+        const isGoalStall = run.mode === "goal" && !isBuildFailure && !isCheckFailure;
+        const breakerKind = isGoalStall ? ("goal_stalled" as const) : ("build_loop" as const);
         const upd: S.LaneState = { ...lane, lastInvalidHash: h, identicalInvalidStreak: n };
-        putL(trip ? { ...upd, status: "paused", pauseReason: "build_loop" } : upd);
+        putL(trip ? { ...upd, status: "paused", pauseReason: breakerKind } : upd);
         if (trip) {
-          const isBuildFailure =
-            job.kind === "build" ||
-            (ev.stepResults?.some((sr) => sr.kind === "build" && sr.outcome !== "ok") ?? false);
           const kindLabel = isBuildFailure ? "identical builds" : "identical failures";
           const summary = `Lane ${lid} paused: ${n} ${kindLabel} (${h})`;
-          addNeed(ctx, needs, { runId, kind: "build_loop", scope: { laneId: lid }, summary });
+          addNeed(ctx, needs, { runId, kind: breakerKind, scope: { laneId: lid }, summary });
           run = pushTeacherTrigger(
             ctx,
             run,
-            { reason: "build_loop", targetId: lid },
+            { reason: breakerKind, targetId: lid },
             effects,
             syntheticEvents,
           );
@@ -207,7 +211,7 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
           run = pushTeacherTrigger(
             ctx,
             run,
-            { reason: "build_loop", targetId: lid },
+            { reason: breakerKind, targetId: lid },
             effects,
             syntheticEvents,
           );

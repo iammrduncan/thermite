@@ -43,18 +43,50 @@ export function feedSseLines(onJson: (parsed: Obj) => void) {
   };
 }
 
+export function isControllerClosedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  if (rec.code === "ERR_INVALID_STATE") return true;
+  return (
+    typeof rec.message === "string" &&
+    /controller is already closed|invalid state|cannot enqueue|cannot close/i.test(rec.message)
+  );
+}
+
 export function extractUsageObject(u: Obj): ScannedSseUsage {
   const [pd, cd] = [obj(u.prompt_tokens_details), obj(u.completion_tokens_details)];
   const [id, od] = [obj(u.input_tokens_details), obj(u.output_tokens_details)];
   const [hit, miss] = [num(u.prompt_cache_hit_tokens), num(u.prompt_cache_miss_tokens)];
   const [aR, aW] = [num(u.cache_read_input_tokens), num(u.cache_creation_input_tokens)];
-  const [inp, ds] = [num(u.input_tokens), hit !== null && miss !== null ? hit + miss : null];
-  const cachedIn = pick(pd?.cached_tokens, id?.cached_tokens, hit, aR, u.cache_read_tokens);
+  const [inp, ds] = [
+    pick(u.input_tokens, u.inputTokens),
+    hit !== null && miss !== null ? hit + miss : null,
+  ];
+  const cachedIn = pick(
+    pd?.cached_tokens,
+    id?.cached_tokens,
+    hit,
+    aR,
+    u.cache_read_tokens,
+    u.cacheReadTokens,
+    u.cachedInputTokens,
+  );
   const w1 = pick(pd?.cache_write_tokens, pd?.cache_creation_tokens, id?.cache_write_tokens);
-  const w2 = pick(id?.cache_creation_tokens, aW, u.cache_write_tokens, u.cache_creation_tokens);
+  const w2 = pick(
+    id?.cache_creation_tokens,
+    aW,
+    u.cache_write_tokens,
+    u.cache_creation_tokens,
+    u.cacheWriteTokens,
+  );
   const tokensIn = num(u.prompt_tokens) ?? (inp !== null ? inp + (aR ?? 0) + (aW ?? 0) : ds);
-  const tokensOut = pick(u.completion_tokens, u.output_tokens);
-  const reasoning = pick(cd?.reasoning_tokens, od?.reasoning_tokens, u.reasoning_tokens);
+  const tokensOut = pick(u.completion_tokens, u.output_tokens, u.outputTokens);
+  const reasoning = pick(
+    cd?.reasoning_tokens,
+    od?.reasoning_tokens,
+    u.reasoning_tokens,
+    u.reasoningTokens,
+  );
   const costUsd = pickCost(u.cost, u.total_cost, u.cost_usd);
   const c = { cachedIn: cachedIn ?? num(u.cached_tokens), cacheWriteIn: w1 ?? w2, reasoning };
   return { tokensIn, tokensOut, ...c, costUsd };
@@ -74,19 +106,37 @@ export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
     if (!res.ok || !res.body || !/text\/event-stream/i.test(ct)) return res;
     let cur: ScannedSseUsage | null = null;
     const sse = feedSseLines((p) => {
-      const u = obj(p.usage) ?? obj(obj(p.message)?.usage);
+      const u = obj(p.usage) ?? obj(obj(p.message)?.usage) ?? obj(obj(p.response)?.usage);
       if (!u) return;
       cur = mergeUsage(cur, extractUsageObject(u));
       onUsage(cur);
     });
+    let cancelled = false;
     const tee = new TransformStream<Uint8Array, Uint8Array>({
       transform: (c, ctrl) => {
-        ctrl.enqueue(c);
-        sse.push(c);
+        try {
+          sse.push(c);
+        } catch {
+          // Never disrupt the LLM stream from SSE usage scanning.
+        }
+        if (cancelled) return;
+        try {
+          ctrl.enqueue(c);
+        } catch (err) {
+          if (!isControllerClosedError(err)) throw err;
+          cancelled = true;
+        }
       },
       flush: () => {
-        sse.flush();
+        try {
+          sse.flush();
+        } catch {
+          // Ignore trailing SSE usage parse errors on flush.
+        }
         if (cur) onUsage(cur);
+      },
+      cancel: () => {
+        cancelled = true;
       },
     });
     return new Response(res.body.pipeThrough(tee), { status: res.status, headers: res.headers });

@@ -2545,10 +2545,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return allOnline.filter((m) => devMatches(m, devicePool));
     })();
 
-    const laneList = Object.values(run.lanes);
-    const workerLanes = Math.max(1, parallelism?.workerLanes ?? (laneList.length || 1));
+    const nonWorkerLanes = new Set(["epoch-baseline", "prepare-runtime", "bootstrap"]);
+    const laneList = Object.values(run.lanes).filter((l) => !nonWorkerLanes.has(l.laneId));
+    const lanePools = pools.filter((p) => M.isLanePoolRole(p.role));
+    const allocCount = M.getMachineAllocations(run.config.resources).length;
+    const workerLanes = Math.max(
+      1,
+      Math.min(
+        64,
+        parallelism?.workerLanes ??
+          (lanePools.length > 0 ? lanePools.length : Math.max(laneList.length, allocCount, 1)),
+      ),
+    );
+    const configuredLanes = laneList.filter((l) => {
+      const m = /^lane-(\d+)$/.exec(l.laneId);
+      if (m) {
+        const idx = Number(m[1]);
+        return idx >= 1 && idx <= workerLanes;
+      }
+      return true;
+    });
     const activeWorkerLanes =
-      run.status === "running" ? laneList.filter((l) => l.status === "active").length : 0;
+      run.status === "running"
+        ? Math.min(workerLanes, configuredLanes.filter((l) => l.status === "active").length)
+        : 0;
     const judgeConcurrency = Math.max(1, parallelism?.judgeConcurrency ?? 1);
 
     let workerSlotsTotal = 0;
