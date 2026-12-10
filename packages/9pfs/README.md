@@ -6,6 +6,45 @@ in it is one plugin call — nothing invented. Sessions negotiate `9P2000`
 (with an optional `+verbose` capability), answer with the canonical v9fs
 error literals, and refuse malformed frames rather than guessing.
 
+## In practice
+
+From plan9port over TCP — the real hardware, and a measurement run on it
+(transcripts trimmed):
+
+    $ 9p -n -a tcp!127.0.0.1!19564 ls /devices
+    cpu-0
+    $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/info
+    {"id":"cpu-0","kind":"cpu","name":"unknown (6 cores)","cpuCores":6,
+     "memoryBytes":8232710144,...,"plugin":"device-cpu"}
+    $ 9p -n -a tcp!127.0.0.1!19564 stat /devices/cpu-0/use
+    'use' 'thermite' 'thermite' 'thermite' q (0001000000000003 0 l) m 04000000444 ...
+    $ echo '{"command":["/bin/sh","-c","uname -s"]}' \
+      | 9p -n -a tcp!127.0.0.1!19564 write /devices/cpu-0/measure
+    $ 9p -n -a tcp!127.0.0.1!19564 read /devices/cpu-0/measure
+    {"id":"cpu-0","ok":true,"exitCode":0}
+
+The `l` in the qid flags `use` exclusive (DMEXCL): one open at a time, so an
+allocation cannot be stolen. From plan9web, the whole job lifecycle in one
+rc block — the block's stdin is `use`, so the device is held exactly while
+the block runs, and even the `drained` check inside it reports the
+allocation:
+
+    $ node k/build/src/main/node.js --mount=/demos:packages/9pfs/demos \
+        -- rc -c 'mkdir /n/thermite; srv -mc ws!127.0.0.1:19565!9p thermite \
+                  /n/thermite; rc /demos/job.rc'
+    {"drained":false,"detail":"device allocated"}
+    {"id":"cpu-0","ok":true,"exitCode":0}
+    the block ended: cpu-0 is released
+
+And two clients contending for one device — the second refused while the
+first holds, served the moment it releases:
+
+    $ rc /demos/contend.rc    # two mounts: /n/a holds, /n/b wants in
+    client B, client A holding:
+    cat: can't open /n/b/devices/cpu-0/use: ... Device or resource busy
+    client B, after A released:
+    {"THERMITE_DEVICE_IDS":"cpu-0"}
+
 ## The tree
 
     /devices/<id>/info      probe(): the device's description, one JSON line
