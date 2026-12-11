@@ -7,17 +7,21 @@
 //   with no transport flag, one session runs on stdin/stdout
 //   --demo                                    add the labelled demo device
 //   --devices cpu-0,cuda-1                      serve only these device ids
+//   --nats URL                                 also serve the bus as files at /nats
+//   --nats-nkey SEED                           authenticate to the bus with an NKey
+//   --nats-timeout MS                          a request's timeout (default 5000)
 
 import process from "node:process";
 import { buildDeviceTree } from "./device.ts";
-import { MemFs } from "./fs.ts";
+import { MemFs, type Node } from "./fs.ts";
+import { buildNatsTree, type NatsClient } from "./nats.ts";
 import { serveStdio } from "./stdio.ts";
 import { serveTcp } from "./tcp.ts";
 import { serveWs } from "./ws.ts";
 
 const usage = (): never => {
   process.stderr.write(
-    `usage: thermite-9pfs [--stdio] [--tcp PORT] [--host ADDR] [--ws PORT] [--token TOKEN] [--demo] [--devices ID,ID]\n`,
+    `usage: thermite-9pfs [--stdio] [--tcp PORT] [--host ADDR] [--ws PORT] [--token TOKEN] [--demo] [--devices ID,ID] [--nats URL] [--nats-nkey SEED] [--nats-timeout MS]\n`,
   );
   process.exit(2);
 };
@@ -30,6 +34,9 @@ type Flags = {
   demo: boolean;
   devices?: string[];
   token?: string;
+  nats?: string;
+  natsNkey?: string;
+  natsTimeout?: number;
 };
 
 const parseArgs = (argv: readonly string[]): Flags => {
@@ -66,6 +73,15 @@ const parseArgs = (argv: readonly string[]): Flags => {
       case "--token":
         flags.token = nextValue();
         break;
+      case "--nats":
+        flags.nats = nextValue();
+        break;
+      case "--nats-nkey":
+        flags.natsNkey = nextValue();
+        break;
+      case "--nats-timeout":
+        flags.natsTimeout = nextNumber();
+        break;
       case "--devices":
         flags.devices = nextValue()
           .split(",")
@@ -95,6 +111,9 @@ const main = async (): Promise<void> => {
   if (flags.token !== undefined && flags.ws === undefined) fail("--token requires --ws");
   if (flags.host !== undefined && flags.tcp === undefined && flags.ws === undefined)
     fail("--host requires --tcp or --ws");
+  if (flags.natsNkey !== undefined && flags.nats === undefined) fail("--nats-nkey requires --nats");
+  if (flags.natsTimeout !== undefined && flags.nats === undefined)
+    fail("--nats-timeout requires --nats");
   // With no transport flag, one session runs on stdin/stdout.
   const stdio = flags.stdio || (flags.tcp === undefined && flags.ws === undefined);
   const host = flags.host ?? "127.0.0.1";
@@ -102,12 +121,26 @@ const main = async (): Promise<void> => {
     demo: flags.demo,
     ...(flags.devices !== undefined ? { deviceIds: flags.devices } : {}),
   });
+  // The bus as files at /nats, connected once and shared by every session:
+  // subscriptions live per open, so the tree itself holds no per-session
+  // state beyond what each open file does.
+  let nats: Node | undefined;
+  if (flags.nats !== undefined) {
+    const { connectNats } = await import("./nats-connect.ts");
+    const { client } = await connectNats({
+      url: flags.nats,
+      ...(flags.natsNkey !== undefined ? { nkey: flags.natsNkey } : {}),
+    });
+    const natsClient: NatsClient = client;
+    nats = buildNatsTree(natsClient, { requestTimeoutMs: flags.natsTimeout });
+  }
   // The device tree is built once and grafted into a fresh backing store
   // per connection: /devices is this machine as every session sees it,
   // /scratch is a namespace of the session's own.
   const connectionStore = (): MemFs => {
     const store = new MemFs();
     store.graft("devices", devices);
+    if (nats !== undefined) store.graft("nats", nats);
     return store;
   };
 

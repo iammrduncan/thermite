@@ -99,6 +99,45 @@ parses each job's last stdout line with the same `parseLastLineMetrics`.
 The tree exposes the device plane as files; the campaign plane above it —
 runs, trials, judges — stays where the UI keeps it.
 
+## The bus as files
+
+With `--nats URL` the server also connects to a NATS bus and serves it as a
+tree at `/nats` — srv(4)'s idea, applied to a message bus: the bus's own
+primitives were already file-shaped. A subject is one file name, dots and
+all (a 9P walk cannot tell a directory from a last component, so the tree
+is flat where srv's is); wildcards are file names like any other, because
+the walk does no globbing.
+
+    /nats/pub/<subject>            write-only: each write publishes a message
+    /nats/sub/<subject>            open subscribes; each read blocks for the
+                                   next message, '\n' ending each so `cat`
+                                   streams them as lines; clunk unsubscribes
+    /nats/queue/<group>/<subject>  as sub, in the queue group
+    /nats/req/<subject>            write the request, read the reply — it
+                                   blocks until the reply, and the answer
+                                   stays on the file, so `9p write` and
+                                   `9p read` (two connections) both see it
+
+    $ 9p -n -a tcp!host!19664 write /nats/req/t.demo.echo <<< 'ping'
+    $ 9p -n -a tcp!host!19664 read /nats/req/t.demo.echo
+    echo:ping
+
+The directories list nothing: core NATS has no registry of subjects, so `ls`
+is empty and every valid subject exists by construction. Delivery is
+at-most-once, as the bus is — a message published while no sub file is open
+is not seen, and a live stream cannot be rewound. `--nats-nkey SEED`
+authenticates to the bus; `--nats-timeout MS` bounds a request (default
+5000). A request with no responder is an error the read shows, by the
+server's 503 no-responders signal.
+
+For thermite's own bus, the subjects are already file-shaped:
+`t.run.<id>.live.<src>` streams a run's live events,
+`t.machine.<id>.hb` a machine's heartbeats, `t.machine.<id>.job.dispatch`
+carries a dispatch. With the bus mounted, a shell watches the fleet as
+files — and it is the same mount as the devices, one namespace for both.
+When the bus is authenticated, the server needs a principal: give it an
+NKey with `--nats-nkey`, as a runner's.
+
 ## Running it
 
     thermite-9pfs [--stdio] [--tcp PORT] [--host ADDR] [--ws PORT] [--token TOKEN] [--demo] [--devices ID,ID]
