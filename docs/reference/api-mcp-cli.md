@@ -252,7 +252,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`plugins.list`**<br>List installed plugins. | `GET /v1/plugins` | `plugins_list` | `thermite plugins list` | `settings:read`<br>read-only | `refresh` (boolean, optional) |
-| **`plugins.install`**<br>Install plugin package. | `POST /v1/plugins/install` | `plugins_install` | `thermite plugins install` | `plugins:manage`<br>mutating | `source` (string, required)<br>`settings` (Record<string, string>, optional) |
+| **`plugins.install`**<br>Install plugin package from slug or Git URL. | `POST /v1/plugins/install` | `plugins_install` | `thermite plugins install` | `plugins:manage`<br>mutating | `source` (string, required)<br>`ref` (string, optional)<br>`gitCredentialId` (string, optional)<br>`settings` (Record<string, string>, optional) |
 | **`plugins.set_enabled`**<br>Enable or disable an installed plugin. | `PATCH /v1/plugins/:name` | `plugins_set_enabled` | `thermite plugins set-enabled` | `settings:write`<br>idempotent | `name` (string, required)<br>`enabled` (boolean, required) |
 | **`plugins.update`**<br>Upgrade an installed plugin package safely in place. | `POST /v1/plugins/:name/update` | `plugins_update` | `thermite plugins update` | `plugins:manage`<br>idempotent | `name` (string, required)<br>`version` (string, optional)<br>`source` (`auto` \| `remote` \| `bundled` \| `local`, optional) |
 | **`plugins.uninstall`**<br>Uninstall plugin package. | `DELETE /v1/plugins/:pluginName` | `plugins_uninstall` | `thermite plugins uninstall` | `plugins:manage`<br>idempotent, destructive | `pluginName` (string, required) |

@@ -3,6 +3,7 @@ import * as P from "@iammrduncan/magnesium/primitives";
 import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
+import { isRemoteGitUrl } from "@thermite/core/git";
 import {
   ArrowUpCircleIcon,
   CheckIcon,
@@ -2628,7 +2629,7 @@ export function InstalledPluginsSection({
 }
 
 function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
-  const f = useForm({ source: "" });
+  const f = useForm({ source: "", ref: "", gitCredentialId: "" });
   const [busy, setBusy] = useState(false);
   const [installErr, setInstallErr] = useState("");
   const [installingSource, setInstallingSource] = useState("");
@@ -2644,7 +2645,7 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
   const view = useAsync(async () => {
     const refresh = forceRefreshRef.current;
     forceRefreshRef.current = false;
-    const [listRes, settingsRes, regRes] = await Promise.all([
+    const [listRes, settingsRes, regRes, credsRes] = await Promise.all([
       Api.listPlugins(client, refresh ? { refresh: true } : {}),
       client
         .call("settings.get", { section: "theme" })
@@ -2652,17 +2653,26 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
       Api.getSettings("registries", client).catch(() => ({
         settings: {} as Record<string, unknown>,
       })),
+      Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
     ]);
     const regs = Api.resolveSystemRegistriesSettings(regRes.settings.registries);
     return {
       ...listRes,
       activeTheme: readActiveThemePlugin(settingsRes.settings),
       offlineMode: listRes.offlineMode ?? regs.offlineMode,
+      gitCredentials: credsRes.credentials,
     };
   });
   const plugins = view.data?.plugins ?? [];
+  const gitCredentials = view.data?.gitCredentials ?? [];
   const activeTheme = view.data?.activeTheme ?? null;
   const offlineMode = Boolean(view.data?.offlineMode);
+  const isGitSource = isRemoteGitUrl(f.values.source);
+  const credBind = f.bind(
+    "gitCredentialId",
+    "Git credential (optional)",
+    "Used for private repositories. Auto-matches saved credentials by host when unset.",
+  );
   const outdatedPlugins = plugins.filter((p) => hasPluginUpdate(p, offlineMode));
   const installedNames = new Set(plugins.map((p) => p.name));
   const available = (view.data?.available ?? []).filter(
@@ -2757,14 +2767,33 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
     setInstallErr("");
     if (fromForm) setBusy(true);
     else setInstallingSource(trimmed);
+    const gitOpts =
+      fromForm && isRemoteGitUrl(trimmed)
+        ? {
+            ...(f.values.ref.trim() ? { ref: f.values.ref.trim() } : {}),
+            ...(f.values.gitCredentialId ? { gitCredentialId: f.values.gitCredentialId } : {}),
+          }
+        : {};
     void client
-      .call("plugins.install", { source: trimmed })
+      .call("plugins.install", { source: trimmed, ...gitOpts })
       .then(
         async (res) => {
           if (fromForm) f.reset();
+          if (res.restartRecommended) {
+            setRestartNotes((prev) => ({
+              ...prev,
+              [res.name]:
+                res.note ?? "Restart Control to finish applying this plugin installation.",
+            }));
+          }
           await view.reload();
           window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
-          setNote(`Installed ${res.name} v${res.version}.`);
+          const shortSha = res.commitSha ? ` (${res.commitSha.slice(0, 7)})` : "";
+          setNote(
+            res.restartRecommended
+              ? `Installed ${res.name} v${res.version}${shortSha} (restart Control to finish applying).`
+              : `Installed ${res.name} v${res.version}${shortSha}.`,
+          );
         },
         (er) => setInstallErr(Api.errMsg(er)),
       )
@@ -2862,11 +2891,40 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
             f={f.bind(
               "source",
               "Install from source",
-              "Bundled plugin slug (for example, net-wireguard), npm package name (for example, @thermite/plugin-example), or a local filesystem path on Control.",
+              "Plugin slug (for example, net-wireguard) or Git repository URL (https://github.com/org/plugin or git@host:org/plugin.git).",
             )}
             req
-            ph="net-wireguard or @thermite/plugin-example"
+            ph="net-wireguard or https://github.com/org/thermite-plugin"
           />
+          {isGitSource && (
+            <div className="grid gap-3 sm:grid-cols-2" data-testid="plugins-git-install-fields">
+              <FieldInput
+                f={f.bind(
+                  "ref",
+                  "Git ref (optional)",
+                  "Branch, tag, or commit SHA. Leave blank for the default branch.",
+                )}
+                ph="main or v1.0.0"
+              />
+              <M.Field label={credBind.label} help={credBind.help} htmlFor={credBind.id}>
+                <M.Select
+                  id={credBind.id}
+                  value={credBind.value}
+                  onChange={(e) => credBind.onChange(e.target.value)}
+                  className="[&_select]:text-base sm:[&_select]:text-sm"
+                >
+                  <P.NativeSelectOption value="">
+                    Auto-match saved credentials (or public)
+                  </P.NativeSelectOption>
+                  {gitCredentials.map((cred) => (
+                    <P.NativeSelectOption key={cred.id} value={cred.id}>
+                      {`${cred.name} (${cred.kind === "https_pat" ? "HTTPS PAT" : "SSH key"} · ${cred.host}${cred.pathPrefix ? `/${cred.pathPrefix}` : ""})`}
+                    </P.NativeSelectOption>
+                  ))}
+                </M.Select>
+              </M.Field>
+            </div>
+          )}
           {installErr && <M.FormError>{installErr}</M.FormError>}
           <M.Acts>
             {!offlineMode && (

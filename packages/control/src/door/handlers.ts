@@ -44,7 +44,7 @@ import {
   validateManifestRuntimeWarnings,
 } from "@thermite/core/campaign";
 import { isThermiteError, ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
-import { validateSafeRepoUrl } from "@thermite/core/git";
+import { isRemoteGitUrl, validateSafeRepoUrl } from "@thermite/core/git";
 import * as M from "@thermite/core/machine";
 import { isLoopbackHost, isValidSafeHttpsUrl } from "@thermite/core/net";
 import {
@@ -109,6 +109,7 @@ import {
   type KnowledgeStore,
   parseVirtualAttemptLogId,
 } from "../kb/index.ts";
+import { installPluginFromGit } from "../plugins/git-install.ts";
 import { normalizeBranchRef } from "../plugins/git-sync/pull.ts";
 import {
   createPluginSlugMutex,
@@ -6810,8 +6811,84 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "plugins.list": async ({ refresh }, { nowMs }) => {
       return collectPluginListState(Boolean(refresh), nowMs);
     },
-    "plugins.install": async ({ source, settings }) => {
+    "plugins.install": async (
+      { source, ref, gitCredentialId, settings },
+      { actor, nowMs, viaWebPairing, auth },
+    ) => {
       const trimmedSource = source.trim();
+      const trimmedRef = ref?.trim() || undefined;
+      const trimmedCredId = gitCredentialId?.trim() || undefined;
+
+      if (isRemoteGitUrl(trimmedSource)) {
+        const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+        if (isWebPaired) {
+          fail("FORBIDDEN", "Installing plugins from Git URLs is blocked via web pairing.");
+        }
+        if (!isOwnerSessionAuth(auth)) {
+          fail(
+            "FORBIDDEN",
+            "Installing plugins from Git URLs requires an interactive owner session.",
+          );
+        }
+        const dataDir = deps.dataDir;
+        if (!dataDir) {
+          return fail("CONFLICT", "Writable plugin overlay directory is unavailable on Control.");
+        }
+        const outcome = await installPluginFromGit({
+          source: trimmedSource,
+          ...(trimmedRef ? { ref: trimmedRef } : {}),
+          ...(trimmedCredId ? { gitCredentialId: trimmedCredId } : {}),
+          dataDir,
+          pluginsDir: resolvedPluginsDir,
+          bundledSlugs: bundledPluginSlugs,
+          controlVersion,
+          rawSettings: settings ?? {},
+          sql: q,
+          secrets: getPluginSecrets(),
+          pluginHost,
+          pluginMutex,
+          gitCredentialStore: deps.gitCredentialStore,
+          allowLoopback: deps.allowLoopbackGit,
+          resolveHost: deps.resolveGitHost,
+        });
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${outcome.manifest.name},${outcome.manifest.version},${outcome.manifest.description},${trimmedSource},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        if (outcome.restartRecommended) {
+          restartRecommendedPlugins.add(outcome.manifest.name);
+        } else {
+          restartRecommendedPlugins.delete(outcome.manifest.name);
+        }
+        const auditScope = {
+          pluginName: outcome.manifest.name,
+          version: outcome.manifest.version,
+          source: trimmedSource,
+          ...(trimmedRef ? { ref: trimmedRef } : {}),
+          ...(trimmedCredId ? { gitCredentialId: trimmedCredId } : {}),
+          commitSha: outcome.commitSha,
+          reloadedLive: outcome.reloadedLive,
+          restartRecommended: outcome.restartRecommended,
+        };
+        await q`
+          INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope)
+          VALUES (${iso(nowMs)},'plugin.installed','plugins:manage',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(auditScope)}::jsonb)
+        `;
+        return {
+          name: outcome.manifest.name,
+          version: outcome.manifest.version,
+          installed: true,
+          commitSha: outcome.commitSha,
+          reloadedLive: outcome.reloadedLive,
+          restartRecommended: outcome.restartRecommended,
+          ...(outcome.note ? { note: outcome.note } : {}),
+        };
+      }
+
+      if (trimmedRef || trimmedCredId) {
+        fail(
+          "VALIDATION_ERROR",
+          "ref and gitCredentialId are only supported when installing a plugin from a Git URL.",
+        );
+      }
+
       const lockSlug =
         (trimmedSource.startsWith("bundled:")
           ? trimmedSource.slice(8).trim()
@@ -6822,7 +6899,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           if (!loaded) {
             return fail(
               "VALIDATION_ERROR",
-              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or a Git URL (https://... or git@host:org/repo.git).`,
             );
           }
           await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
@@ -6840,7 +6917,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           if (!effective) {
             return fail(
               "VALIDATION_ERROR",
-              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+              `Unknown or missing plugin source "${source}". Use a bundled plugin slug or a Git URL (https://... or git@host:org/repo.git).`,
             );
           }
           const { manifest } = effective;

@@ -274,6 +274,50 @@ export function validateSafeRepoUrl(raw: string): ValidateGitRemoteResult {
   return { ok: true, parsed };
 }
 
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
+
+export function isRemoteGitUrl(raw: string): boolean {
+  const parsed = parseGitRemoteUrl(raw);
+  return parsed !== null && (parsed.transport === "https" || parsed.transport === "ssh");
+}
+
+export function validateGitRef(
+  raw: string,
+): Readonly<{ ok: true; ref: string }> | Readonly<{ ok: false; error: string }> {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Git ref must be a string." };
+  }
+  if (hasControlChars(raw)) {
+    return {
+      ok: false,
+      error:
+        "Invalid Git ref. Use a branch name, tag, or commit SHA (for example, main, v1.0.0, or a commit hash).",
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Git ref cannot be empty." };
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.includes("/.") ||
+    trimmed.includes("@{") ||
+    !SAFE_GIT_REF_RE.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      error:
+        "Invalid Git ref. Use a branch name, tag, or commit SHA (for example, main, v1.0.0, or a commit hash).",
+    };
+  }
+  return { ok: true, ref: trimmed };
+}
+
 function compareUpdatedAtDesc(a: GitCredentialSummary, b: GitCredentialSummary): number {
   const aMs = Date.parse(a.updatedAt);
   const bMs = Date.parse(b.updatedAt);

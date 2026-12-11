@@ -4,10 +4,12 @@ import { CORE_ACTIONS, getCoreAction } from "../src/api/index.ts";
 import {
   type GitCredentialSummary,
   hostsMatchWithAliases,
+  isRemoteGitUrl,
   matchGitCredential,
   normalizeGitHost,
   normalizePathPrefix,
   parseGitRemoteUrl,
+  validateGitRef,
   validateSafeRepoUrl,
 } from "../src/git/index.ts";
 
@@ -460,5 +462,67 @@ describe("Git credential API action contracts", () => {
     // Git credential CRUD routes must remain non-MCP, owner-session-only (never in CORE_ACTIONS)
     const gitCredActions = CORE_ACTIONS.filter((a) => a.http.path.includes("/git/credentials"));
     assert.equal(gitCredActions.length, 0);
+
+    const install = getCoreAction("plugins.install");
+    const installIn = install.input.parse({
+      source: "https://github.com/org/example-plugin",
+      ref: "v1.2.0",
+      gitCredentialId: "gcr_pat123",
+    });
+    assert.equal(installIn.source, "https://github.com/org/example-plugin");
+    assert.equal(installIn.ref, "v1.2.0");
+    assert.equal(installIn.gitCredentialId, "gcr_pat123");
+  });
+});
+
+describe("isRemoteGitUrl and validateGitRef", () => {
+  it("distinguishes remote Git URLs from plugin slugs and local paths", () => {
+    for (const remote of [
+      "https://github.com/org/plugin",
+      "https://github.com/org/plugin.git",
+      "http://127.0.0.1:8080/org/plugin.git",
+      "git@github.com:org/plugin.git",
+      "ssh://git@github.com/org/plugin.git",
+    ]) {
+      assert.equal(isRemoteGitUrl(remote), true, `expected ${remote} to be a remote Git URL`);
+    }
+    for (const nonRemote of [
+      "net-wireguard",
+      "bundled:nats",
+      "demo/git-sync",
+      "@thermite/plugin-example",
+      "/tmp/local-plugin",
+      "./local-plugin",
+      "file:///tmp/local-plugin",
+      "",
+    ]) {
+      assert.equal(
+        isRemoteGitUrl(nonRemote),
+        false,
+        `expected ${nonRemote} NOT to be a remote Git URL`,
+      );
+    }
+  });
+
+  it("validates safe Git refs and rejects option injection or traversal", () => {
+    for (const good of ["main", "v1.2.3", "release/2026-01", "a".repeat(40)]) {
+      const res = validateGitRef(good);
+      assert.equal(res.ok, true, `expected ref ${good} to be valid`);
+    }
+    for (const bad of [
+      "",
+      "   ",
+      "--upload-pack=evil",
+      "-b",
+      "main..other",
+      "refs//heads",
+      "feature/.hidden",
+      "branch.lock",
+      "main@{0}",
+      "branch with space",
+      "main\n",
+    ]) {
+      assert.equal(validateGitRef(bad).ok, false, `expected ref ${JSON.stringify(bad)} to fail`);
+    }
   });
 });

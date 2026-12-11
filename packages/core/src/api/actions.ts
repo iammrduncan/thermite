@@ -2389,8 +2389,21 @@ const plO = o({
   stale: ob,
   warning: opt,
 });
-const paI = o({ source: id, settings: z.record(s, s).optional() });
-const paO = o({ name: s, version: s, installed: lit(true) });
+const paI = o({
+  source: s.min(1).max(2048),
+  ref: s.min(1).max(256).optional(),
+  gitCredentialId: id.optional(),
+  settings: z.record(s, s).optional(),
+});
+const paO = o({
+  name: s,
+  version: s,
+  installed: lit(true),
+  commitSha: opt,
+  reloadedLive: ob,
+  restartRecommended: ob,
+  note: opt,
+});
 const pseI = o({ name: id, enabled: b });
 const pseO = o({ name: s, enabled: b });
 const pluginSlug = s.regex(PLUGIN_NAME_RE, "Expected lowercase plugin slug");
@@ -3239,7 +3252,12 @@ export const CORE_ACTIONS = [
   act("tokens.create", "POST /tokens|tokens:manage|Mint policy grant token.", tnI, tnO),
   ds("tokens.revoke", "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.", trI, trO),
   roNoStore("plugins.list", "GET /plugins|settings:read|List installed plugins.", plI, plO),
-  act("plugins.install", "POST /plugins/install|plugins:manage|Install plugin package.", paI, paO),
+  act(
+    "plugins.install",
+    "POST /plugins/install|plugins:manage|Install plugin package from slug or Git URL.",
+    paI,
+    paO,
+  ),
   idem(
     "plugins.set_enabled",
     "PATCH /plugins/:name|settings:write|Enable or disable an installed plugin.",
