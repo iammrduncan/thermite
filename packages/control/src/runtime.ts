@@ -1358,6 +1358,16 @@ export async function resolveAttemptModel(
     typeof c.contextWindow === "number" && Number.isInteger(c.contextWindow) && c.contextWindow > 0
       ? c.contextWindow
       : undefined;
+  const rawTemp = spec.temperature ?? c.temperature;
+  const temperature =
+    typeof rawTemp === "number" && Number.isFinite(rawTemp) && rawTemp >= 0 && rawTemp <= 2
+      ? rawTemp
+      : undefined;
+  const rawTopP = spec.topP ?? c.topP;
+  const topP =
+    typeof rawTopP === "number" && Number.isFinite(rawTopP) && rawTopP > 0 && rawTopP <= 1
+      ? rawTopP
+      : undefined;
   const [maxTurns, hdrs] = [
     run.config.caps?.maxTurns,
     Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {},
@@ -1368,7 +1378,13 @@ export async function resolveAttemptModel(
     await providerStore.updateCredentials(id, next);
   };
   const config: HarnessModelConfig = {
-    model: { id: modelId, ...(effort && { effort }), ...(cw && { contextWindow: cw }) },
+    model: {
+      id: modelId,
+      ...(effort && { effort }),
+      ...(cw && { contextWindow: cw }),
+      ...(temperature !== undefined && { temperature }),
+      ...(topP !== undefined && { topP }),
+    },
     provider: provSpec,
     credentials: () => providerStore.resolveCredentials(id),
     onCredentials,

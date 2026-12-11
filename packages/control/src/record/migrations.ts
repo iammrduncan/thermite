@@ -158,6 +158,9 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE TABLE IF NOT EXISTS thermite_attempt_artifacts (run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, job_id TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INT NOT NULL, mime TEXT NOT NULL, storage_path TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (run_id, attempt_id, name))",
     "CREATE INDEX IF NOT EXISTS idx_attempt_artifacts_run ON thermite_attempt_artifacts (run_id, created_at DESC)",
   ]),
+  mig("016_llm_server_completion_ms", "thermite_llm_requests", [
+    "ALTER TABLE thermite_llm_requests ADD COLUMN IF NOT EXISTS server_completion_ms DOUBLE PRECISION",
+  ]),
 ];
 
 export async function migrateControlDb(sql: PluginSql): Promise<void> {

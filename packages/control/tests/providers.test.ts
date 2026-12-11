@@ -545,6 +545,71 @@ test("store & probes: connects Anthropic, OAuth refresh, and keyless LAN HTTP on
       (err) => isThermiteError(err) && err.code === "UNAUTHORIZED",
     );
 
+    // Expanded catalog includes Cerebras and standard OpenAI-compatible inference providers.
+    const catalog = loadProviderCatalog();
+    const byId = new Map(catalog.map((c) => [c.id, c]));
+    assert.equal(byId.get("cerebras")?.baseUrl, "https://api.cerebras.ai/v1");
+    for (const id of [
+      "cerebras",
+      "sambanova",
+      "deepinfra",
+      "baseten",
+      "nebius",
+      "nvidia",
+      "kimi",
+      "qwen",
+      "zai",
+      "zhipuai",
+      "minimax",
+      "siliconflow",
+      "friendli",
+      "inception",
+      "perplexity",
+      "scaleway",
+      "venice",
+    ]) {
+      const entry = byId.get(id);
+      assert.ok(entry, `expected provider "${id}" in catalog`);
+      assert.equal(entry.connect, "key");
+      assert.ok(entry.baseUrl?.startsWith("https://"), `expected https baseUrl for "${id}"`);
+    }
+
+    // Provider config supports effort "max" plus optional temperature [0, 2] and topP (0, 1].
+    const cerebrasConn = await store.connectProvider({
+      id: "cbr-test",
+      kind: "cerebras",
+      apiKey: "synthetic-provider-key-for-test",
+    });
+    assert.equal(cerebrasConn.baseUrl, "https://api.cerebras.ai/v1");
+    const updatedSampling = await store.updateProviderConfig("cbr-test", {
+      defaultEffort: "max",
+      temperature: 1.0,
+      topP: 0.95,
+    });
+    assert.equal(updatedSampling.config.defaultEffort, "max");
+    assert.equal(updatedSampling.config.temperature, 1.0);
+    assert.equal(updatedSampling.config.topP, 0.95);
+
+    await assert.rejects(
+      () => store.updateProviderConfig("cbr-test", { temperature: 2.5 }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    await assert.rejects(
+      () => store.updateProviderConfig("cbr-test", { topP: 0 }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    await assert.rejects(
+      () => store.updateProviderConfig("cbr-test", { topP: 1.2 }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    const clearedSampling = await store.updateProviderConfig("cbr-test", {
+      temperature: null,
+      topP: null,
+    });
+    assert.equal(clearedSampling.config.temperature, undefined);
+    assert.equal(clearedSampling.config.topP, undefined);
+    await store.removeProvider("cbr-test");
+
     // removeProvider deletes both DB row and sealed secrets.
     await store.removeProvider("ant-main");
     assert.equal(await store.getProvider("ant-main"), null);

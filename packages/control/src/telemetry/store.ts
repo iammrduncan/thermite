@@ -147,6 +147,7 @@ type LlmRow = {
   started_at_ms: string | number;
   ttft_ms: string | number | null;
   duration_ms: string | number;
+  server_completion_ms?: string | number | null;
   tokens_in: string | number;
   tokens_out: string | number;
   total_tokens: string | number;
@@ -210,7 +211,7 @@ const CHUNK_SELECT_SQL = `
 const LLM_SUMMARY_COLUMNS = `
   request_id, run_id, campaign_id, attempt_id, lane_id, role, session_id, turn_id,
   provider_id, model_id, api_shape, purpose, retry_attempt, http_status,
-  started_at_ms, ttft_ms, duration_ms,
+  started_at_ms, ttft_ms, duration_ms, server_completion_ms,
   tokens_in, tokens_out, total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   cost_usd, stop_reason, error_message, payload_mode,
   request_bytes, response_bytes, request_truncated, response_truncated
@@ -567,6 +568,7 @@ function mapLlmSummary(r: LlmRow): LlmRequestSummary {
     startedAtMs: num(r.started_at_ms),
     ttftMs: nullableNum(r.ttft_ms),
     durationMs: num(r.duration_ms),
+    serverCompletionMs: nullableNum(r.server_completion_ms),
     tokensIn,
     tokensOut,
     totalTokens,
@@ -713,6 +715,7 @@ function llmRowToLogEntry(
     tokensOut: s.tokensOut,
     durationMs: s.durationMs,
     ttftMs: s.ttftMs,
+    serverCompletionMs: s.serverCompletionMs ?? null,
     costUsd: s.costUsd,
     stopReason: s.stopReason,
     errorMessage: s.errorMessage,

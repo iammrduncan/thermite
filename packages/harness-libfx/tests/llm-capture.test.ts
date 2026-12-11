@@ -1433,4 +1433,89 @@ describe("Track 1 F6(b): Responses API sse-usage, closed-controller guards & mod
     assert.equal(respEx?.cacheReadTokens, 200);
     assert.equal(respEx?.reasoningTokens, 21);
   });
+
+  it("forwards effort 'max', temperature, and top_p to OpenAI-compatible requests and captures server time_info.completion_time", async () => {
+    const captured: LlmExchangeRecord[] = [];
+    const seenBodies: Record<string, unknown>[] = [];
+    const plugin = createLibfxHarnessPlugin({
+      runId: "run-sampling-1",
+      campaignId: "cmp-sampling-1",
+      onLlmExchange: (ex) => {
+        captured.push(ex);
+      },
+      fetch: async (_url, init) => {
+        const rawBody = init?.body;
+        if (typeof rawBody === "string") {
+          seenBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+        } else if (rawBody instanceof Uint8Array) {
+          seenBodies.push(
+            JSON.parse(Buffer.from(rawBody).toString("utf8")) as Record<string, unknown>,
+          );
+        } else if (rawBody instanceof ArrayBuffer) {
+          seenBodies.push(
+            JSON.parse(Buffer.from(rawBody).toString("utf8")) as Record<string, unknown>,
+          );
+        }
+        return sseStreamResponse([
+          {
+            data: {
+              id: "chatcmpl_fast_1",
+              choices: [{ index: 0, delta: { role: "assistant", content: "Done." } }],
+            },
+          },
+          {
+            data: {
+              id: "chatcmpl_fast_1",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 120, completion_tokens: 400 },
+              time_info: { completion_time: 0.2 },
+            },
+          },
+        ]);
+      },
+    });
+
+    const session = await plugin.openSession({
+      sessionId: "sess-sampling-max",
+      role: "worker",
+      model: {
+        id: "fast-coder-test",
+        effort: "max",
+        temperature: 1.0,
+        topP: 0.95,
+      },
+      provider: {
+        id: "prv-fast",
+        authKind: "api_key",
+        apiShape: "openai_chat",
+        baseUrl: "https://api.example.invalid/v1",
+      },
+      instructions: "Be brief.",
+      credentials: async () => ({ apiKey: "synthetic-test-key" }),
+      tools: [],
+    });
+
+    let modelUsageEv: Extract<HarnessEvent, { type: "model_usage" }> | undefined;
+    try {
+      const events = await collectEvents(session.runTurn("Hello"));
+      modelUsageEv = events.find(
+        (e): e is Extract<HarnessEvent, { type: "model_usage" }> => e.type === "model_usage",
+      );
+    } finally {
+      await session.close();
+    }
+
+    assert.equal(seenBodies.length, 1);
+    assert.equal(seenBodies[0]?.reasoning_effort, "max");
+    assert.equal(seenBodies[0]?.temperature, 1.0);
+    assert.equal(seenBodies[0]?.top_p, 0.95);
+
+    assert.ok(modelUsageEv, "expected model_usage event");
+    assert.equal(modelUsageEv.usage.tokensOut, 400);
+    assert.equal(modelUsageEv.usage.serverCompletionMs, 200);
+
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]?.tokensOut, 400);
+    assert.equal(captured[0]?.serverCompletionMs, 200);
+  });
 });

@@ -494,10 +494,19 @@ export function resolveSubmissionGate(
     : "verified_preview";
 }
 
-const MKEYS = ["providerId", "providerKind", "modelId", "effort"] as const;
+const MSTR_KEYS = ["providerId", "providerKind", "modelId", "effort"] as const;
+const MNUM_KEYS = ["temperature", "topP"] as const;
+const MKEYS = [...MSTR_KEYS, ...MNUM_KEYS] as const;
 type MSpecVal = T.ModelSpec | T.ModelSpecPatch | null;
-const pickSpec = (s: T.ModelSpec | T.ModelSpecPatch): T.ModelSpec =>
-  Object.fromEntries(MKEYS.filter((k) => typeof s[k] === "string").map((k) => [k, s[k]]));
+const pickSpec = (s: T.ModelSpec | T.ModelSpecPatch): T.ModelSpec => {
+  const out: Record<string, string | number> = {};
+  for (const k of MSTR_KEYS) if (typeof s[k] === "string") out[k] = s[k];
+  for (const k of MNUM_KEYS) {
+    const v = s[k];
+    if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+  }
+  return out as T.ModelSpec;
+};
 function switchedProvider(b: T.ModelSpec, o: T.ModelSpec): boolean {
   const [p0, p1, k0, k1] = [b.providerId, o.providerId, b.providerKind, o.providerKind];
   if ((p1 && p0 && p1 !== p0) || (k1 && k0 && k1 !== k0)) return true;
@@ -507,7 +516,14 @@ function mergeSpec(base?: T.ModelSpec, over?: T.ModelSpec): T.ModelSpec {
   const [b, o] = [base && pickSpec(base), over && pickSpec(over)];
   if (!o) return b ?? {};
   if (!b) return o;
-  return switchedProvider(b, o) ? { ...(b.effort && { effort: b.effort }), ...o } : { ...b, ...o };
+  return switchedProvider(b, o)
+    ? {
+        ...(b.effort && { effort: b.effort }),
+        ...(b.temperature !== undefined && { temperature: b.temperature }),
+        ...(b.topP !== undefined && { topP: b.topP }),
+        ...o,
+      }
+    : { ...b, ...o };
 }
 const ACTIVE_MODEL_ROLES = new Set<string>(["worker", "advisor", "research", "judge"]);
 
@@ -651,7 +667,7 @@ export function resolveAdvisorModelSpec(c: T.RunConfig, role: T.AdvisorRole): T.
 
 function patchSpec(prev: T.ModelSpec | undefined, patch: MSpecVal) {
   if (patch === null) return undefined;
-  const out: Record<string, string> = { ...mergeSpec(prev, pickSpec(patch)) };
+  const out: Record<string, string | number> = { ...mergeSpec(prev, pickSpec(patch)) };
   for (const k of MKEYS) if (patch[k] === null) delete out[k];
   return Object.keys(out).length ? (out as T.ModelSpec) : undefined;
 }

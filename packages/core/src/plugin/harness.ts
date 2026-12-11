@@ -29,7 +29,14 @@ type Role =
   | "check"
   | "judge"
   | "judge_generator";
-type Model = { id: string; effort?: string; contextWindow?: number; maxOutputTokens?: number };
+type Model = {
+  id: string;
+  effort?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  temperature?: number;
+  topP?: number;
+};
 type Prov1 = { id: string; authKind: AuthKind; apiShape: ApiShape };
 type Prov = Prov1 & { baseUrl?: string; headers?: StrRec };
 type Cred1 = { apiKey?: string; accessToken?: string; refreshToken?: string };
@@ -57,7 +64,12 @@ export type TurnLimits = Lim1 & { wallMs?: number; stallMs?: number };
 type Purp = "agent" | "compaction" | "auxiliary";
 type Tel1 = { at: string; calls: number | null; tokensIn: number; cachedIn: number | null };
 type Tel2 = { cacheWriteIn: number | null; tokensOut: number; reasoning: number | null };
-type Tel3 = { firstTokenMs: number | null; callMs: number | null; purpose: Purp };
+type Tel3 = {
+  firstTokenMs: number | null;
+  callMs: number | null;
+  serverCompletionMs?: number | null;
+  purpose: Purp;
+};
 type Tel4 = { providerId?: string; modelId?: string; effort?: string; costUsd?: number | null };
 export type ModelCallTelemetry = R<Tel1 & Tel2 & Tel3 & Tel4>;
 type Stop1 = "end_turn" | "cancelled" | "turns_limit" | "wall_limit";

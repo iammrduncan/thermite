@@ -116,6 +116,143 @@ function normalizeTabId(raw: string | null): string {
   return raw;
 }
 
+function ProviderSamplingRow({
+  provider,
+  disabled,
+  onPatch,
+  onError,
+}: {
+  provider: Api.ProviderRecord;
+  disabled: boolean;
+  onPatch: (id: string, patch: Api.UpdateProviderPatch) => void;
+  onError: (msg: string) => void;
+}) {
+  const [tempDraft, setTempDraft] = useState(
+    provider.temperature !== undefined ? String(provider.temperature) : "",
+  );
+  const [topPDraft, setTopPDraft] = useState(
+    provider.topP !== undefined ? String(provider.topP) : "",
+  );
+  const effortId = useId();
+  const tempId = useId();
+  const topPId = useId();
+
+  useEffect(() => {
+    setTempDraft(provider.temperature !== undefined ? String(provider.temperature) : "");
+  }, [provider.temperature]);
+
+  useEffect(() => {
+    setTopPDraft(provider.topP !== undefined ? String(provider.topP) : "");
+  }, [provider.topP]);
+
+  const commitTemp = () => {
+    const t = tempDraft.trim();
+    if (!t) {
+      if (provider.temperature !== undefined) onPatch(provider.id, { temperature: null });
+      return;
+    }
+    const n = Number(t);
+    if (!Number.isFinite(n) || n < 0 || n > 2) {
+      onError("Temperature must be a number between 0 and 2.");
+      setTempDraft(provider.temperature !== undefined ? String(provider.temperature) : "");
+      return;
+    }
+    if (n !== provider.temperature) onPatch(provider.id, { temperature: n });
+  };
+
+  const commitTopP = () => {
+    const t = topPDraft.trim();
+    if (!t) {
+      if (provider.topP !== undefined) onPatch(provider.id, { topP: null });
+      return;
+    }
+    const n = Number(t);
+    if (!Number.isFinite(n) || n <= 0 || n > 1) {
+      onError("Top P must be a number greater than 0 and at most 1.");
+      setTopPDraft(provider.topP !== undefined ? String(provider.topP) : "");
+      return;
+    }
+    if (n !== provider.topP) onPatch(provider.id, { topP: n });
+  };
+
+  return (
+    <div
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t pt-2"
+      data-testid={`provider-sampling-${provider.id}`}
+    >
+      <div className="flex items-center gap-1.5">
+        <label htmlFor={effortId} className="shrink-0 text-xs font-medium text-soft">
+          Default effort
+        </label>
+        <M.Select
+          id={effortId}
+          value={provider.defaultEffort ?? "default"}
+          disabled={disabled}
+          onChange={(e) => {
+            const v = e.target.value as Api.ReasoningEffort;
+            onPatch(provider.id, { defaultEffort: v === "default" ? null : v });
+          }}
+          className="w-28 [&_select]:h-7 [&_select]:text-xs"
+        >
+          {MP.EFFORT_OPTIONS.map((opt) => (
+            <P.NativeSelectOption key={opt.value} value={opt.value}>
+              {opt.label}
+            </P.NativeSelectOption>
+          ))}
+        </M.Select>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <label htmlFor={tempId} className="shrink-0 text-xs font-medium text-soft">
+          Temp
+        </label>
+        <M.TextInput
+          id={tempId}
+          type="number"
+          min={0}
+          max={2}
+          step={0.1}
+          value={tempDraft}
+          disabled={disabled}
+          placeholder="auto"
+          onChange={(e) => setTempDraft(e.target.value)}
+          onBlur={commitTemp}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitTemp();
+            }
+          }}
+          className="h-7 w-20 font-mono text-xs tabular-nums"
+        />
+      </div>
+      <div className="flex items-center gap-1.5">
+        <label htmlFor={topPId} className="shrink-0 text-xs font-medium text-soft">
+          Top P
+        </label>
+        <M.TextInput
+          id={topPId}
+          type="number"
+          min={0.01}
+          max={1}
+          step={0.05}
+          value={topPDraft}
+          disabled={disabled}
+          placeholder="auto"
+          onChange={(e) => setTopPDraft(e.target.value)}
+          onBlur={commitTopP}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitTopP();
+            }
+          }}
+          className="h-7 w-20 font-mono text-xs tabular-nums"
+        />
+      </div>
+    </div>
+  );
+}
+
 export function ProvidersTab({ setErr, setNote }: Feedback) {
   const [tests, setTests] = useState<Record<string, Api.ProviderTestResult>>({});
   const [testingId, setTestingId] = useState("");
@@ -372,6 +509,12 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                       onChange={(m) => onPatch(p.id, { defaultModel: m || null })}
                     />
                   </div>
+                  <ProviderSamplingRow
+                    provider={p}
+                    disabled={savingId === p.id}
+                    onPatch={onPatch}
+                    onError={setErr}
+                  />
                   {r && (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <M.Status tone={r.ok ? "good" : "wrong"}>

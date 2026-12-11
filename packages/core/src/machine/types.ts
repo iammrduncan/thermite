@@ -78,7 +78,7 @@ export type NeedResolution = "approve" | "decline" | "override" | "resume" | "di
 export type AuditTimeoutAction = "proceed" | "need_owner";
 export type VerdictOutcome = "pass" | "fail" | "improve" | "regress" | "neutral" | "invalid";
 export type GitAction = "push" | "pr" | "tag" | "none";
-export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ModelRole = "worker" | "advisor" | "research" | "judge";
 export type ModelApplyMode = "next_attempt" | "apply_now";
 export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutable";
@@ -597,7 +597,7 @@ type Job3 = {
 };
 export type JobSpec = R<Job1 & Job2 & Job3>;
 type MS1 = { providerId?: string; providerKind?: string; modelId?: string };
-type MSpec = MS1 & { effort?: ReasoningEffort };
+type MSpec = MS1 & { effort?: ReasoningEffort; temperature?: number; topP?: number };
 export type ModelSpec = R<MSpec>;
 export type ModelSpecPatch = R<{ [K in keyof MSpec]?: MSpec[K] | null }>;
 type MRoles<V> = Readonly<Partial<Record<ModelRole, V>>>;

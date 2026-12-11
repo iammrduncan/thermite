@@ -19,12 +19,14 @@ export type ProviderRecord = R<P1 & P2 & P3>;
 type I1 = { id?: S; kind: S; name?: S; authKind?: AuthKind; apiShape?: C.ProviderApiShape };
 type I2 = { baseUrl?: S; headers?: StrMap; config?: R<Rec>; enabled?: boolean };
 export type ConnectProviderInput = R<I1 & I2 & ProviderCredentials>;
-export type ProviderDefaultEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
+export type ProviderDefaultEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 type U1 = { name?: S; enabled?: boolean; defaultModel?: S | null };
 type U2 = {
   defaultEffort?: ProviderDefaultEffort | null;
   modelIds?: readonly S[];
   contextWindow?: number | null;
+  temperature?: number | null;
+  topP?: number | null;
 };
 export type UpdateProviderConfigInput = R<U1 & U2>;
 type S1 = { connectProvider(i: ConnectProviderInput): P<ProviderRecord> };
@@ -50,13 +52,15 @@ const ALLOWED_UPD = new Set([
   "defaultEffort",
   "modelIds",
   "contextWindow",
+  "temperature",
+  "topP",
 ]);
 const FORBIDDEN_UPD = new Set(
   "baseUrl base_url headers apiKey accessToken refreshToken serviceAccount private_key privateKey accountId expiresAt secret token authorization".split(
     " ",
   ),
 );
-const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
+const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh", "max"]);
 const scope = (id: S) => `provider:${id}`;
 const bad = (m: S) => new ThermiteError("VALIDATION_ERROR", m);
 const jp = <T>(v: unknown): T => (typeof v === "string" ? JSON.parse(v) : v) as T;
@@ -133,6 +137,28 @@ function applyConfigPatch(base: R<Rec>, patch: UpdateProviderConfigInput): Rec {
     )
       cfg.contextWindow = patch.contextWindow;
     else throw bad("contextWindow must be a positive integer or null.");
+  }
+  if (patch.temperature !== undefined) {
+    if (patch.temperature === null) delete cfg.temperature;
+    else if (
+      typeof patch.temperature === "number" &&
+      Number.isFinite(patch.temperature) &&
+      patch.temperature >= 0 &&
+      patch.temperature <= 2
+    )
+      cfg.temperature = patch.temperature;
+    else throw bad("temperature must be a finite number in [0, 2] or null.");
+  }
+  if (patch.topP !== undefined) {
+    if (patch.topP === null) delete cfg.topP;
+    else if (
+      typeof patch.topP === "number" &&
+      Number.isFinite(patch.topP) &&
+      patch.topP > 0 &&
+      patch.topP <= 1
+    )
+      cfg.topP = patch.topP;
+    else throw bad("topP must be a finite number in (0, 1] or null.");
   }
   return cfg;
 }

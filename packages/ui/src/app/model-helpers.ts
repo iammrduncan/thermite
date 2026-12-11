@@ -11,6 +11,7 @@ export const EFFORT_OPTIONS: readonly { value: Api.ReasoningEffort; label: strin
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
 ];
 
 export const formatEffort = (e?: string) => (!e || e === "default" || e === "off" ? "" : e);

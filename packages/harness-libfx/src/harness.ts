@@ -92,7 +92,9 @@ const AUTH = new Set(AUTHS.split(" "));
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const CANONICAL_GW_URL = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 const RESERVED = new Set(["gateway", "codex", "grok"]);
-const EF = ["low", "medium", "high", "xhigh"].map((e) => [e, { reasoning_effort: e }] as const);
+const EF = ["low", "medium", "high", "xhigh", "max"].map(
+  (e) => [e, { reasoning_effort: e }] as const,
+);
 const EFFORTS: Record<string, Record<string, unknown>> = Object.fromEntries(EF);
 const SM1 = { end_turn: "end_turn", refused: "error" } as const;
 const SM2 = { max_output_tokens: "context_full", max_model_turns: "turns_limit" } as const;
@@ -254,7 +256,11 @@ function createHookHandler(
       const callMs = t ? Math.max(0, Math.round(ev.timestamp - t.t0)) : null;
       const u1 = { at: new Date(ev.timestamp).toISOString(), calls: 1, tokensIn, tokensOut };
       const u2 = { purpose, cachedIn: s?.cachedIn ?? n?.cacheReadTokens ?? null, firstTokenMs };
-      const u3 = { cacheWriteIn: s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null, callMs };
+      const u3 = {
+        cacheWriteIn: s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null,
+        callMs,
+        ...(s?.serverCompletionMs != null ? { serverCompletionMs: s.serverCompletionMs } : {}),
+      };
       const reasoning = s?.reasoning ?? n?.reasoningTokens ?? null;
       const costUsd = s?.costUsd ?? defaultCostUsd;
       st.emit?.({
@@ -416,7 +422,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   });
   const c0 = await spec.credentials();
   const key = c0.apiKey ?? c0.accessToken;
-  const { id, effort: ef, contextWindow: cw, maxOutputTokens: mo } = spec.model;
+  const { id, effort: ef, contextWindow: cw, maxOutputTokens: mo, temperature, topP } = spec.model;
   const activeEf = ef && ef !== "off" && ef !== "default";
   const model: Fx.FxModelOptions = activeEf ? { id, effort: ef } : { id };
   const cpB = opts.checkpointAfterBytes;
@@ -445,7 +451,22 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const onCreds = onC ? { onCredentials: async (n: Creds) => onC({ ...n }) } : {};
   const sub = { credentials: subCreds, ...onCreds };
   const extraEf = activeEf ? { [ef]: { reasoning_effort: ef } } : {};
-  const meta: Fx.FxCustomProviderModel = { reasoningEfforts: { ...EFFORTS, ...extraEf } };
+  const requestDefaults: Record<string, unknown> = {};
+  if (
+    typeof temperature === "number" &&
+    Number.isFinite(temperature) &&
+    temperature >= 0 &&
+    temperature <= 2
+  ) {
+    requestDefaults.temperature = temperature;
+  }
+  if (typeof topP === "number" && Number.isFinite(topP) && topP > 0 && topP <= 1) {
+    requestDefaults.top_p = topP;
+  }
+  const meta: Fx.FxCustomProviderModel = {
+    reasoningEfforts: { ...EFFORTS, ...extraEf },
+    ...(Object.keys(requestDefaults).length > 0 ? { request: requestDefaults } : {}),
+  };
   if (cw && cw > 0) meta.contextWindow = cw;
   if (mo && mo > 0 && (!cw || mo < cw)) meta.maxOutputTokens = mo;
   const keyOf = (c: typeof c0) => c.apiKey ?? c.accessToken ?? key ?? "";

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FxFetch } from "libfx";
 import {
+  extractServerCompletionMs,
   extractUsageObject,
   feedSseLines,
   isControllerClosedError,
@@ -35,6 +36,7 @@ export type LlmExchangeRecord = Readonly<{
   startedAtMs: number;
   ttftMs: number | null;
   durationMs: number;
+  serverCompletionMs?: number | null;
   tokensIn: number;
   tokensOut: number;
   cacheReadTokens: number;
@@ -112,6 +114,7 @@ const nonNegInt = (v: number | null | undefined): number =>
 
 function mergeUsage(c: ScannedSseUsage | null, n: ScannedSseUsage): ScannedSseUsage {
   if (!c) return n;
+  const serverCompletionMs = n.serverCompletionMs ?? c.serverCompletionMs ?? null;
   return {
     tokensIn: n.tokensIn ?? c.tokensIn,
     tokensOut: n.tokensOut ?? c.tokensOut,
@@ -119,6 +122,7 @@ function mergeUsage(c: ScannedSseUsage | null, n: ScannedSseUsage): ScannedSseUs
     cacheWriteIn: n.cacheWriteIn ?? c.cacheWriteIn,
     reasoning: n.reasoning ?? c.reasoning,
     costUsd: n.costUsd ?? c.costUsd,
+    ...(serverCompletionMs !== null ? { serverCompletionMs } : {}),
   };
 }
 
@@ -438,13 +442,29 @@ function createSseReassembler(startedAtMs: number, now: () => number, maxCapture
     if (patch.id || patch.name || patch.argsDelta) markFirstToken();
   };
 
-  const recordUsage = (u: Obj | null) => {
-    if (!u) return;
-    usage = mergeUsage(usage, extractUsageObject(u));
+  const recordUsage = (u: Obj | null, serverCompletionMs?: number | null) => {
+    if (!u && (serverCompletionMs === undefined || serverCompletionMs === null)) return;
+    const base: ScannedSseUsage = u
+      ? extractUsageObject(u)
+      : {
+          tokensIn: null,
+          tokensOut: null,
+          cachedIn: null,
+          cacheWriteIn: null,
+          reasoning: null,
+          costUsd: null,
+        };
+    usage = mergeUsage(
+      usage,
+      serverCompletionMs !== undefined && serverCompletionMs !== null
+        ? { ...base, serverCompletionMs }
+        : base,
+    );
   };
 
   const sse = feedSseLines((p) => {
-    recordUsage(asObj(p.usage));
+    const serverCompletionMs = extractServerCompletionMs(p);
+    recordUsage(asObj(p.usage), serverCompletionMs);
     recordUsage(asObj(asObj(p.message)?.usage));
     recordUsage(asObj(asObj(p.response)?.usage));
 
@@ -686,7 +706,21 @@ function parseNonSseResponse(
   let stopReason: string | null = null;
   let errorMessage: string | null = null;
   const usageObj = asObj(p.usage) ?? asObj(asObj(p.response)?.usage);
-  const usage = usageObj ? extractUsageObject(usageObj) : null;
+  const serverCompletionMs = extractServerCompletionMs(p);
+  const usageBase = usageObj
+    ? extractUsageObject(usageObj)
+    : serverCompletionMs !== null
+      ? {
+          tokensIn: null,
+          tokensOut: null,
+          cachedIn: null,
+          cacheWriteIn: null,
+          reasoning: null,
+          costUsd: null,
+        }
+      : null;
+  const usage =
+    usageBase && serverCompletionMs !== null ? { ...usageBase, serverCompletionMs } : usageBase;
 
   if (Array.isArray(p.choices)) {
     const choice = asObj(p.choices[0]);
@@ -801,6 +835,11 @@ function buildRecord(
   },
 ): LlmExchangeRecord {
   const costUsd = fields.usage?.costUsd ?? meta.defaultCostUsd ?? null;
+  const rawServerMs = fields.usage?.serverCompletionMs;
+  const serverCompletionMs =
+    typeof rawServerMs === "number" && Number.isFinite(rawServerMs) && rawServerMs > 0
+      ? rawServerMs
+      : null;
   return {
     requestId: fields.requestId,
     runId: meta.runId,
@@ -819,6 +858,7 @@ function buildRecord(
     startedAtMs: fields.startedAtMs,
     ttftMs: fields.ttftMs,
     durationMs: fields.durationMs,
+    ...(serverCompletionMs !== null ? { serverCompletionMs } : {}),
     tokensIn: nonNegInt(fields.usage?.tokensIn),
     tokensOut: nonNegInt(fields.usage?.tokensOut),
     cacheReadTokens: nonNegInt(fields.usage?.cachedIn),

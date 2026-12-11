@@ -3,7 +3,9 @@ import type { FxFetch } from "libfx";
 type N = number | null;
 type Obj = Record<string, unknown>;
 type U1 = { tokensIn: N; tokensOut: N; cachedIn: N };
-export type ScannedSseUsage = Readonly<U1 & { cacheWriteIn: N; reasoning: N; costUsd: N }>;
+export type ScannedSseUsage = Readonly<
+  U1 & { cacheWriteIn: N; reasoning: N; costUsd: N; serverCompletionMs?: N }
+>;
 type OnUsage = (u: ScannedSseUsage) => void;
 const obj = (v: unknown): Obj | null =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
@@ -92,11 +94,41 @@ export function extractUsageObject(u: Obj): ScannedSseUsage {
   return { tokensIn, tokensOut, ...c, costUsd };
 }
 
+function posNum(v: unknown): N {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * Extracts provider-reported server-side generation duration in milliseconds when present:
+ * - `time_info.completion_time` (seconds, returned by OpenAI-compatible fast inference APIs)
+ * - `x_groq.usage.completion_time` (seconds)
+ * - `timings.predicted_ms` (milliseconds, returned by llama.cpp servers)
+ */
+export function extractServerCompletionMs(frame: Obj): number | null {
+  const timeInfo = obj(frame.time_info);
+  const compSec = posNum(timeInfo?.completion_time);
+  if (compSec !== null) return compSec * 1000;
+  const xGroqUsage = obj(obj(frame.x_groq)?.usage);
+  const groqSec = posNum(xGroqUsage?.completion_time);
+  if (groqSec !== null) return groqSec * 1000;
+  const timings = obj(frame.timings);
+  const predictedMs = posNum(timings?.predicted_ms);
+  if (predictedMs !== null) return predictedMs;
+  return null;
+}
+
 function mergeUsage(c: ScannedSseUsage | null, n: ScannedSseUsage): ScannedSseUsage {
   if (!c) return n;
   const a = { tokensIn: n.tokensIn ?? c.tokensIn, tokensOut: n.tokensOut ?? c.tokensOut };
   const b = { cachedIn: n.cachedIn ?? c.cachedIn, cacheWriteIn: n.cacheWriteIn ?? c.cacheWriteIn };
-  return { ...a, ...b, reasoning: n.reasoning ?? c.reasoning, costUsd: n.costUsd ?? c.costUsd };
+  const serverCompletionMs = n.serverCompletionMs ?? c.serverCompletionMs ?? null;
+  return {
+    ...a,
+    ...b,
+    reasoning: n.reasoning ?? c.reasoning,
+    costUsd: n.costUsd ?? c.costUsd,
+    ...(serverCompletionMs !== null ? { serverCompletionMs } : {}),
+  };
 }
 
 export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
@@ -107,8 +139,19 @@ export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
     let cur: ScannedSseUsage | null = null;
     const sse = feedSseLines((p) => {
       const u = obj(p.usage) ?? obj(obj(p.message)?.usage) ?? obj(obj(p.response)?.usage);
-      if (!u) return;
-      cur = mergeUsage(cur, extractUsageObject(u));
+      const serverCompletionMs = extractServerCompletionMs(p);
+      if (!u && serverCompletionMs === null) return;
+      const base: ScannedSseUsage = u
+        ? extractUsageObject(u)
+        : {
+            tokensIn: null,
+            tokensOut: null,
+            cachedIn: null,
+            cacheWriteIn: null,
+            reasoning: null,
+            costUsd: null,
+          };
+      cur = mergeUsage(cur, serverCompletionMs !== null ? { ...base, serverCompletionMs } : base);
       onUsage(cur);
     });
     let cancelled = false;

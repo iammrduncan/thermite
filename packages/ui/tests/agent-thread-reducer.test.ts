@@ -2143,4 +2143,64 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       s.events.some((e) => e.kind === "run.archived_changed" && /unarchived/i.test(e.summary)),
     );
   });
+
+  it("aggregates serverCompletionMs into serverTpsSum/serverTpsCount while excluding untimed calls", () => {
+    const s = reduceLiveBatch(createInitialThreadState(), [
+      msg(
+        {
+          type: "model_usage",
+          sessionId: "s-speed",
+          laneId: "lane-1",
+          usage: {
+            calls: 1,
+            tokensIn: 500,
+            tokensOut: 400,
+            serverCompletionMs: 200,
+            modelId: "fast-model",
+          },
+        },
+        1000,
+      ),
+      msg(
+        {
+          type: "model_usage",
+          sessionId: "s-speed",
+          laneId: "lane-1",
+          usage: {
+            calls: 1,
+            tokensIn: 600,
+            tokensOut: 300,
+            modelId: "fast-model",
+          },
+        },
+        1200,
+      ),
+      msg(
+        {
+          type: "model_usage",
+          sessionId: "s-speed",
+          laneId: "lane-1",
+          usage: {
+            calls: 1,
+            tokensIn: 700,
+            tokensOut: 600,
+            serverCompletionMs: 400,
+            modelId: "fast-model",
+          },
+        },
+        1400,
+      ),
+    ]);
+    const turn = s.turns.find((t) => t.sessionId === "s-speed");
+    assert.ok(turn?.usage);
+    assert.equal(turn.usage.calls, 3);
+    assert.equal(turn.usage.outputTokens, 1300);
+    assert.equal(turn.usage.serverTpsCount, 2);
+    assert.equal(turn.usage.serverCompletionMs, 600);
+    // Call 1: 400 / 0.2s = 2000 tok/s; Call 3: 600 / 0.4s = 1500 tok/s -> mean = 1750 tok/s
+    assert.equal(
+      Math.round((turn.usage.serverTpsSum ?? 0) / (turn.usage.serverTpsCount ?? 1)),
+      1750,
+    );
+  });
 });

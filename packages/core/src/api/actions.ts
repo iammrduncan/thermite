@@ -150,14 +150,32 @@ const mIdStr = s.trim().min(1).max(1024).refine(isMid, "Invalid modelId");
 const pIdStr = s.trim().min(1).max(128);
 const rolesOf = <V extends z.ZodType>(v: V) =>
   o({ worker: v, advisor: v, research: v, judge: v }).strict();
-export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh"]);
+export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh", "max"]);
 export const ModelRoleSchema = e(["worker", "advisor", "research", "judge"]);
 export const ModelApplyModeSchema = e(["next_attempt", "apply_now"]);
 const [efO, pO, mO] = [ReasoningEffortSchema.optional(), pIdStr.optional(), mIdStr.optional()];
 const efN = ReasoningEffortSchema.nullable().optional();
 const [pN, mN] = [pIdStr.nullable().optional(), mIdStr.nullable().optional()];
-const msS = o({ providerId: pO, providerKind: pO, modelId: mO, effort: efO }).strict();
-const msP = o({ providerId: pN, providerKind: pN, modelId: mN, effort: efN }).strict();
+const tempO = z.number().min(0).max(2).optional();
+const topPO = z.number().gt(0).lte(1).optional();
+const tempN = z.number().min(0).max(2).nullable().optional();
+const topPN = z.number().gt(0).lte(1).nullable().optional();
+const msS = o({
+  providerId: pO,
+  providerKind: pO,
+  modelId: mO,
+  effort: efO,
+  temperature: tempO,
+  topP: topPO,
+}).strict();
+const msP = o({
+  providerId: pN,
+  providerKind: pN,
+  modelId: mN,
+  effort: efN,
+  temperature: tempN,
+  topP: topPN,
+}).strict();
 export const [ModelSpecSchema, ModelSpecPatchSchema] = [msS, msP];
 const [mOpt, mPOpt] = [msS.optional(), msP.nullable().optional()];
 const [rS, rP] = [rolesOf(mOpt).optional(), rolesOf(mPOpt).nullable().optional()];
@@ -206,7 +224,14 @@ export const UsageTotalsSchema = o({
 export const ModelCatalogSourceSchema = e(["live", "cache", "stale", "stale_cache", "static"]);
 const pv1 = { id: s, kind: s, name: s, authKind: s, apiShape: s, baseUrl: s.nullable() };
 const pv2 = { enabled: b, hasSecret: b, isDefault: b, defaultModel: opt, defaultEffort: efO };
-const pv3 = { modelIds: oss, contextWindow: pInt, createdAt: s, updatedAt: s };
+const pv3 = {
+  modelIds: oss,
+  contextWindow: pInt,
+  temperature: tempO,
+  topP: topPO,
+  createdAt: s,
+  updatedAt: s,
+};
 export const ProviderSummarySchema = o({ ...pv1, ...pv2, ...pv3 });
 const pm1 = { id: s, name: opt, contextWindow: pInt, supportsToolUse: ob, supportsVision: ob };
 const pm2 = { supportsReasoning: ob, supportedEfforts: arr(ReasoningEffortSchema).optional() };
@@ -2441,7 +2466,14 @@ const pvMO = o({ ...pvM1, cachedAt: opt, stale: ob, warning: opt });
 const cwNull = z.number().int().positive().nullable().optional();
 const pu1 = { providerId: id, name: s.trim().min(1).max(200).optional(), enabled: ob };
 const pu2 = { defaultModel: mN, defaultEffort: efN, modelIds: arr(mIdStr).max(200).optional() };
-const pvUI = o({ ...pu1, ...pu2, contextWindow: cwNull, setAsWorkspaceDefault: ob }).strict();
+const pvUI = o({
+  ...pu1,
+  ...pu2,
+  contextWindow: cwNull,
+  temperature: tempN,
+  topP: topPN,
+  setAsWorkspaceDefault: ob,
+}).strict();
 const pvUO = o({ provider: ProviderSummarySchema });
 const CampItem = o({
   campaignId: s,

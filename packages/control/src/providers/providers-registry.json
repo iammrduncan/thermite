@@ -105,6 +105,15 @@
       "defaultModels": ["mistral-large-latest", "codestral-latest"]
     },
     {
+      "id": "cerebras",
+      "name": "Cerebras",
+      "about": "Wafer-scale ultra-fast OpenAI-compatible inference API",
+      "group": "key",
+      "baseUrl": "https://api.cerebras.ai/v1",
+      "keyPage": "https://cloud.cerebras.ai/",
+      "defaultModels": ["llama-3.3-70b", "qwen-3-32b"]
+    },
+    {
       "id": "groq",
       "name": "Groq",
       "about": "Fast open-weights inference API",
@@ -127,6 +136,134 @@
       "group": "key",
       "baseUrl": "https://api.together.xyz/v1",
       "defaultModels": ["meta-llama/Llama-3.3-70B-Instruct-Turbo"]
+    },
+    {
+      "id": "sambanova",
+      "name": "SambaNova",
+      "about": "High-speed RDU open-weights inference API",
+      "group": "key",
+      "baseUrl": "https://api.sambanova.ai/v1",
+      "defaultModels": ["Meta-Llama-3.3-70B-Instruct"]
+    },
+    {
+      "id": "deepinfra",
+      "name": "DeepInfra",
+      "about": "Serverless open-weights inference API",
+      "group": "key",
+      "baseUrl": "https://api.deepinfra.com/v1/openai",
+      "defaultModels": ["meta-llama/Llama-3.3-70B-Instruct"]
+    },
+    {
+      "id": "baseten",
+      "name": "Baseten",
+      "about": "Serverless and dedicated model inference API",
+      "group": "key",
+      "baseUrl": "https://inference.baseten.co/v1",
+      "defaultModels": ["deepseek-ai/DeepSeek-V3-0324"]
+    },
+    {
+      "id": "nebius",
+      "name": "Nebius Token Factory",
+      "about": "AI cloud open-weights inference endpoints",
+      "group": "key",
+      "baseUrl": "https://api.studio.nebius.com/v1",
+      "defaultModels": ["meta-llama/Llama-3.3-70B-Instruct"]
+    },
+    {
+      "id": "nvidia",
+      "name": "NVIDIA NIM",
+      "about": "Hosted NVIDIA NIM OpenAI-compatible endpoints",
+      "group": "key",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "defaultModels": ["meta/llama-3.3-70b-instruct"]
+    },
+    {
+      "id": "kimi",
+      "name": "Moonshot AI (Kimi)",
+      "about": "Kimi OpenAI-compatible reasoning and coding API",
+      "group": "key",
+      "baseUrl": "https://api.moonshot.ai/v1",
+      "defaultModels": ["kimi-k2-0711-preview"]
+    },
+    {
+      "id": "qwen",
+      "name": "Alibaba Cloud (Qwen)",
+      "about": "DashScope OpenAI-compatible Qwen API",
+      "group": "key",
+      "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "defaultModels": ["qwen-max", "qwen3-coder-plus"]
+    },
+    {
+      "id": "zai",
+      "name": "Z.AI",
+      "about": "GLM open-weights and reasoning API",
+      "group": "key",
+      "baseUrl": "https://api.z.ai/api/paas/v4",
+      "defaultModels": ["glm-4.5"]
+    },
+    {
+      "id": "zhipuai",
+      "name": "Zhipu AI",
+      "about": "BigModel GLM OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "defaultModels": ["glm-4-plus"]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "about": "MiniMax OpenAI-compatible reasoning API",
+      "group": "key",
+      "baseUrl": "https://api.minimax.io/v1",
+      "defaultModels": ["MiniMax-M1"]
+    },
+    {
+      "id": "siliconflow",
+      "name": "SiliconFlow",
+      "about": "High-throughput open-weights inference API",
+      "group": "key",
+      "baseUrl": "https://api.siliconflow.com/v1",
+      "defaultModels": ["deepseek-ai/DeepSeek-V3"]
+    },
+    {
+      "id": "friendli",
+      "name": "FriendliAI",
+      "about": "Serverless and dedicated open-weights inference",
+      "group": "key",
+      "baseUrl": "https://api.friendli.ai/serverless/v1",
+      "defaultModels": ["meta-llama/Llama-3.3-70B-Instruct"]
+    },
+    {
+      "id": "inception",
+      "name": "Inception",
+      "about": "Diffusion LLM OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://api.inceptionlabs.ai/v1",
+      "defaultModels": ["mercury-coder"]
+    },
+    {
+      "id": "perplexity",
+      "name": "Perplexity",
+      "about": "Sonar search-grounded OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://api.perplexity.ai",
+      "defaultModels": ["sonar-pro"]
+    },
+    {
+      "id": "scaleway",
+      "name": "Scaleway",
+      "about": "European cloud generative OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://api.scaleway.ai/v1",
+      "defaultModels": ["llama-3.3-70b-instruct"]
+    },
+    {
+      "id": "venice",
+      "name": "Venice",
+      "about": "Privacy-first open-weights OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://api.venice.ai/api/v1",
+      "defaultModels": ["llama-3.3-70b"]
     },
     {
       "id": "vertex",

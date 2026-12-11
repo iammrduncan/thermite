@@ -89,7 +89,7 @@ const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const DEFAULT_MAX_PROBE_BODY_BYTES = 4 * 1024 * 1024;
 const NON_LANG_TYPES = new Set(["embedding", "audio", "image", "tts", "whisper", "moderation"]);
-const KNOWN_EFFORTS = new Set(["default", "off", "low", "medium", "high", "xhigh"]);
+const KNOWN_EFFORTS = new Set(["default", "off", "low", "medium", "high", "xhigh", "max"]);
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 function jwtClaims(token?: S): Rec | null {
   const part = token?.split(".")[1];

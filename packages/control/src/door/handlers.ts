@@ -445,7 +445,7 @@ function inferMetricUnit(metricName?: S): S | undefined {
   if (clean.endsWith("_pct") || clean === "pct") return "%";
   return clean;
 }
-const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
+const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh", "max"]);
 const SECRET_PATCH_KEYS = new Set(
   "apiKey accessToken refreshToken serviceAccount privateKey private_key pat gitToken git_token sshKey sshPrivateKey passphrase".split(
     " ",
@@ -568,6 +568,20 @@ function toProviderSummary(p: ProviderRecord, defaultId: S | null) {
     asEffort(p.config.defaultEffort),
     posInt(p.config.contextWindow),
   ];
+  const temperature =
+    typeof p.config.temperature === "number" &&
+    Number.isFinite(p.config.temperature) &&
+    p.config.temperature >= 0 &&
+    p.config.temperature <= 2
+      ? p.config.temperature
+      : undefined;
+  const topP =
+    typeof p.config.topP === "number" &&
+    Number.isFinite(p.config.topP) &&
+    p.config.topP > 0 &&
+    p.config.topP <= 1
+      ? p.config.topP
+      : undefined;
   const modelIds = Array.isArray(p.config.modelIds)
     ? p.config.modelIds.map(trimOpt).filter((x): x is S => Boolean(x))
     : undefined;
@@ -585,6 +599,8 @@ function toProviderSummary(p: ProviderRecord, defaultId: S | null) {
     ...(defaultEffort && { defaultEffort }),
     ...(modelIds?.length ? { modelIds } : {}),
     ...(contextWindow !== undefined && { contextWindow }),
+    ...(temperature !== undefined && { temperature }),
+    ...(topP !== undefined && { topP }),
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
   };

@@ -82,6 +82,9 @@ export type TurnUsageTotals = R<{
   costUsd: number;
   modelId?: string;
   effort?: string;
+  serverCompletionMs?: number;
+  serverTpsSum?: number;
+  serverTpsCount?: number;
 }>;
 
 export type ThreadNotice = R<{
@@ -519,15 +522,22 @@ function extractUsage(raw: unknown): TurnUsageTotals | null {
   const calls = num(raw.calls);
   const modelId = str(raw.modelId);
   const effort = str(raw.effort);
+  const outputTokens = num(raw.tokensOut) ?? num(raw.outputTokens) ?? 0;
+  const rawServerMs = num(raw.serverCompletionMs);
+  const hasServerTiming = rawServerMs !== undefined && rawServerMs > 0 && outputTokens > 0;
+  const serverTps = hasServerTiming ? outputTokens / (rawServerMs / 1000) : undefined;
   return {
     calls: calls !== undefined && calls > 0 ? calls : 1,
     inputTokens: num(raw.tokensIn) ?? num(raw.inputTokens) ?? 0,
-    outputTokens: num(raw.tokensOut) ?? num(raw.outputTokens) ?? 0,
+    outputTokens,
     cacheReadTokens: num(raw.cachedIn) ?? num(raw.cacheReadTokens) ?? 0,
     cacheWriteTokens: num(raw.cacheWriteIn) ?? num(raw.cacheWriteTokens) ?? 0,
     costUsd: num(raw.costUsd) ?? 0,
     ...(modelId ? { modelId } : {}),
     ...(effort ? { effort } : {}),
+    ...(hasServerTiming && serverTps !== undefined && Number.isFinite(serverTps)
+      ? { serverCompletionMs: rawServerMs, serverTpsSum: serverTps, serverTpsCount: 1 }
+      : {}),
   };
 }
 
@@ -535,6 +545,9 @@ function mergeUsage(prev: TurnUsageTotals | undefined, inc: TurnUsageTotals): Tu
   if (!prev) return inc;
   const modelId = inc.modelId ?? prev.modelId;
   const effort = inc.effort ?? prev.effort;
+  const serverCompletionMs = (prev.serverCompletionMs ?? 0) + (inc.serverCompletionMs ?? 0);
+  const serverTpsSum = (prev.serverTpsSum ?? 0) + (inc.serverTpsSum ?? 0);
+  const serverTpsCount = (prev.serverTpsCount ?? 0) + (inc.serverTpsCount ?? 0);
   return {
     calls: prev.calls + inc.calls,
     inputTokens: prev.inputTokens + inc.inputTokens,
@@ -544,6 +557,7 @@ function mergeUsage(prev: TurnUsageTotals | undefined, inc: TurnUsageTotals): Tu
     costUsd: prev.costUsd + inc.costUsd,
     ...(modelId ? { modelId } : {}),
     ...(effort ? { effort } : {}),
+    ...(serverTpsCount > 0 ? { serverCompletionMs, serverTpsSum, serverTpsCount } : {}),
   };
 }
 
@@ -1288,13 +1302,17 @@ function applyHarness(
       updatedAtMs: Math.max(prev.updatedAtMs, atMs),
       usage: mergeUsage(prev.usage, inc),
     };
+    const incTpsStr =
+      inc.serverTpsCount && inc.serverTpsCount > 0 && inc.serverTpsSum
+        ? ` · ${Math.round(inc.serverTpsSum / inc.serverTpsCount).toLocaleString()} tok/s`
+        : "";
     emitHarnessRow(
       d,
       attr,
       subject,
       atMs,
       "model_usage",
-      `${inc.inputTokens} in / ${inc.outputTokens} out${inc.modelId ? ` (${inc.modelId})` : ""}`,
+      `${inc.inputTokens} in / ${inc.outputTokens} out${incTpsStr}${inc.modelId ? ` (${inc.modelId})` : ""}`,
       "none",
       stringifyCompact(obj.usage ?? obj, d.s.maxToolPreviewBytes),
     );

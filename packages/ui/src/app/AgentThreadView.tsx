@@ -131,8 +131,13 @@ function formatClock(atMs: number): string {
 function formatTurnUsage(usage: TurnUsageTotals): { label: string; tooltip: string } | null {
   const total = Math.max(0, usage.inputTokens) + Math.max(0, usage.outputTokens);
   if (usage.calls <= 0 && total <= 0) return null;
+  const meanServerTps =
+    usage.serverTpsCount && usage.serverTpsCount > 0 && usage.serverTpsSum
+      ? usage.serverTpsSum / usage.serverTpsCount
+      : null;
   const parts: string[] = [];
   if (total > 0) parts.push(`${formatTokens(total)} tok`);
+  if (meanServerTps !== null) parts.push(`${Math.round(meanServerTps).toLocaleString()} tok/s`);
   if (usage.costUsd > 0) parts.push(formatCostUsd(usage.costUsd));
   const label = parts.join(" · ") || `${usage.calls} ${usage.calls === 1 ? "call" : "calls"}`;
   const tip = [
@@ -141,10 +146,30 @@ function formatTurnUsage(usage: TurnUsageTotals): { label: string; tooltip: stri
     ...(usage.cacheReadTokens > 0
       ? [`${Math.round(usage.cacheReadTokens).toLocaleString()} cached`]
       : []),
+    ...(meanServerTps !== null
+      ? [`${meanServerTps.toFixed(1)} tok/s server mean (${usage.serverTpsCount} measured)`]
+      : []),
     `${usage.calls} ${usage.calls === 1 ? "call" : "calls"}`,
     ...(usage.costUsd > 0 ? [formatCostUsd(usage.costUsd)] : []),
   ].join(" · ");
   return { label, tooltip: tip };
+}
+
+function summarizeSessionServerSpeed(
+  turns: readonly ThreadTurn[],
+): { meanTps: number; requests: number } | null {
+  let sum = 0;
+  let count = 0;
+  for (const t of turns) {
+    const u = t.usage;
+    if (u?.serverTpsCount && u.serverTpsCount > 0 && u.serverTpsSum) {
+      sum += u.serverTpsSum;
+      count += u.serverTpsCount;
+    }
+  }
+  if (count <= 0) return null;
+  const meanTps = sum / count;
+  return Number.isFinite(meanTps) && meanTps > 0 ? { meanTps, requests: count } : null;
 }
 
 function deliveryVisual(delivery: ThreadTurn["delivery"]): {
@@ -479,6 +504,7 @@ export function AgentThreadView({
   const showRunnerEvaluatingCue = Boolean(
     runnerEvaluating && !hasStreamingTurn && onViewRunnerLogs,
   );
+  const sessionServerSpeed = summarizeSessionServerSpeed(turns);
 
   return (
     <div
@@ -494,6 +520,25 @@ export function AgentThreadView({
             <M.Dot tone="wrong" className="size-1.5 shrink-0" />
             <span>
               Live stream disconnected — reconnecting automatically and restoring buffered turns.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {sessionServerSpeed && (
+        <div
+          data-testid="session-server-speed"
+          role="status"
+          title="Mean of per-request completion tokens divided by provider-reported server completion time. Requests without server timing are excluded."
+          className="shrink-0 border-b bg-surface-header px-3 py-1.5 text-[11px] text-soft md:px-4"
+        >
+          <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono tabular-nums">
+            <span className="text-quiet">Server generation speed</span>
+            <span>
+              <strong className="font-semibold text-brand-accent">
+                {sessionServerSpeed.meanTps.toFixed(1)} tok/s
+              </strong>{" "}
+              mean · {sessionServerSpeed.requests} measured
             </span>
           </div>
         </div>

@@ -971,6 +971,19 @@ export function LlmPromptResponsePanel({
               label: "Latency",
               value: <span className="font-mono tabular-nums">{fmtNum(detail.durationMs)} ms</span>,
             },
+            ...(detail.serverCompletionMs && detail.serverCompletionMs > 0 && detail.tokensOut > 0
+              ? [
+                  {
+                    label: "Server speed",
+                    value: (
+                      <span className="font-mono tabular-nums">
+                        {fmtNum(Math.round(detail.tokensOut / (detail.serverCompletionMs / 1000)))}{" "}
+                        tok/s ({fmtNum(Math.round(detail.serverCompletionMs))} ms)
+                      </span>
+                    ),
+                  },
+                ]
+              : []),
             {
               label: "Tokens",
               value: (

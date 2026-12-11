@@ -230,6 +230,7 @@ export const LlmRequestSummarySchema = z.object({
   startedAtMs: z.number().int(),
   ttftMs: z.number().int().nullable(),
   durationMs: z.number().int().nonnegative(),
+  serverCompletionMs: z.number().positive().nullable().optional(),
   tokensIn: z.number().int().nonnegative(),
   tokensOut: z.number().int().nonnegative(),
   totalTokens: z.number().int().nonnegative(),

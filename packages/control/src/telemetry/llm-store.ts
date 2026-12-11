@@ -60,6 +60,7 @@ export type LlmSummaryInput = Readonly<{
   tokensOut: number;
   durationMs: number;
   ttftMs: number | null;
+  serverCompletionMs?: number | null;
   costUsd: number | null;
   stopReason: string | null;
   errorMessage: string | null;
@@ -83,6 +84,7 @@ type PreparedLlmRow = {
   startedAtMs: number;
   ttftMs: number | null;
   durationMs: number;
+  serverCompletionMs: number | null;
   tokensIn: number;
   tokensOut: number;
   cacheReadTokens: number;
@@ -106,7 +108,7 @@ const INSERT_LLM_SQL = `
 INSERT INTO thermite_llm_requests (
   request_id, run_id, campaign_id, attempt_id, lane_id, role, session_id, turn_id,
   provider_id, model_id, api_shape, purpose, retry_attempt, http_status,
-  started_at_ms, ttft_ms, duration_ms,
+  started_at_ms, ttft_ms, duration_ms, server_completion_ms,
   tokens_in, tokens_out, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   cost_usd, stop_reason, error_message, payload_mode,
   request_bytes, response_bytes, request_truncated, response_truncated,
@@ -114,11 +116,11 @@ INSERT INTO thermite_llm_requests (
 ) VALUES (
   $1,$2,$3,$4,$5,$6,$7,$8,
   $9,$10,$11,$12,$13,$14,
-  $15,$16,$17,
-  $18,$19,$20,$21,$22,
-  $23,$24,$25,$26,
-  $27,$28,$29,$30,
-  $31::jsonb,$32::jsonb,$33
+  $15,$16,$17,$18,
+  $19,$20,$21,$22,$23,
+  $24,$25,$26,$27,
+  $28,$29,$30,$31,
+  $32::jsonb,$33::jsonb,$34
 )
 ON CONFLICT (request_id) DO NOTHING
 `;
@@ -150,10 +152,17 @@ export function formatLlmSummaryMessage(info: LlmSummaryInput): string {
   const statusStr = info.httpStatus === null ? "ERR" : `HTTP ${info.httpStatus}`;
   const retryStr = info.retryAttempt > 0 ? ` retry#${info.retryAttempt}` : "";
   const ttftStr = info.ttftMs !== null ? ` ttft ${info.ttftMs}ms` : "";
+  const tpsStr =
+    typeof info.serverCompletionMs === "number" &&
+    Number.isFinite(info.serverCompletionMs) &&
+    info.serverCompletionMs > 0 &&
+    info.tokensOut > 0
+      ? ` · ${Math.round(info.tokensOut / (info.serverCompletionMs / 1000))} tok/s`
+      : "";
   const costStr = info.costUsd !== null ? ` · $${info.costUsd.toFixed(4)}` : "";
   const stopStr = info.stopReason ? ` · ${info.stopReason}` : "";
   const errStr = info.errorMessage ? ` · ${info.errorMessage}` : "";
-  const raw = `${info.role} ${info.modelId} (${info.providerId}) ${statusStr}${retryStr} · ${info.tokensIn}/${info.tokensOut} tok · ${info.durationMs}ms${ttftStr}${costStr}${stopStr}${errStr}`;
+  const raw = `${info.role} ${info.modelId} (${info.providerId}) ${statusStr}${retryStr} · ${info.tokensIn}/${info.tokensOut} tok · ${info.durationMs}ms${ttftStr}${tpsStr}${costStr}${stopStr}${errStr}`;
   return sliceUtf8HeadTail(scrubLogText(raw), MAX_LOG_ENTRY_MESSAGE_BYTES);
 }
 
@@ -171,6 +180,7 @@ function buildLiveLlmFrame(row: PreparedLlmRow): LogEntry {
     tokensOut: row.tokensOut,
     durationMs: row.durationMs,
     ttftMs: row.ttftMs,
+    serverCompletionMs: row.serverCompletionMs,
     costUsd: row.costUsd,
     stopReason: row.stopReason,
     errorMessage: row.errorMessage,
@@ -207,6 +217,7 @@ function buildLiveLlmFrame(row: PreparedLlmRow): LogEntry {
       httpStatus: row.httpStatus,
       ttftMs: row.ttftMs,
       durationMs: row.durationMs,
+      ...(row.serverCompletionMs !== null ? { serverCompletionMs: row.serverCompletionMs } : {}),
       tokensIn: row.tokensIn,
       tokensOut: row.tokensOut,
       totalTokens,
@@ -342,6 +353,12 @@ export function createLlmExchangeStore(opts: LlmExchangeStoreOptions): LlmExchan
       startedAtMs,
       ttftMs: nullableInt(exchange.ttftMs),
       durationMs,
+      serverCompletionMs:
+        typeof exchange.serverCompletionMs === "number" &&
+        Number.isFinite(exchange.serverCompletionMs) &&
+        exchange.serverCompletionMs > 0
+          ? exchange.serverCompletionMs
+          : null,
       tokensIn: nonNegInt(exchange.tokensIn),
       tokensOut: nonNegInt(exchange.tokensOut),
       cacheReadTokens: nonNegInt(exchange.cacheReadTokens),
@@ -382,6 +399,7 @@ export function createLlmExchangeStore(opts: LlmExchangeStoreOptions): LlmExchan
       row.startedAtMs,
       row.ttftMs,
       row.durationMs,
+      row.serverCompletionMs,
       row.tokensIn,
       row.tokensOut,
       row.cacheReadTokens,
