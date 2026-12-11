@@ -41,6 +41,9 @@
     "typescript": "7.0.2"
   },
   "optionalDependencies": {
+    "@rolldown/binding-linux-arm64-gnu": "^1.3.4",
+    "@tailwindcss/oxide-linux-arm64-gnu": "^4.3.5",
+    "lightningcss-linux-arm64-gnu": "^1.33.0",
     "node-datachannel": "^0.33.7"
   }
 }

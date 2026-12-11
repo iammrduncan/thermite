@@ -1,0 +1,8 @@
+#!/bin/rc
+# One measurement at a time per device: the first command below spins for
+# seconds, so the immediate second write is refused while it runs; cat then
+# waits for and returns the first command's result.
+# Assumes the tree is mounted at /n/thermite — see the README.
+echo '{"command":["/bin/sh","-c","i=0; while [ $i -lt 5000000 ]; do i=$((i+1)); done"]}' > /n/thermite/devices/cpu-0/measure
+echo '{"command":["/bin/sh","-c","true"]}' > /n/thermite/devices/cpu-0/measure
+cat /n/thermite/devices/cpu-0/measure

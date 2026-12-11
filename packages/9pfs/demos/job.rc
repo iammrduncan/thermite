@@ -1,0 +1,12 @@
+#!/bin/rc
+# The whole job lifecycle in one block. The block's stdin is the use file:
+# opening it allocates cpu-0, the block's end clunks and releases it, and
+# everything inside runs while the device is ours.
+# Assumes the tree is mounted at /n/thermite — see the README.
+{
+	cat /n/thermite/devices/cpu-0/drained
+	echo '{"command":["/bin/sh","-c","uname -srm"]}' > /n/thermite/devices/cpu-0/measure
+	cat /n/thermite/devices/cpu-0/measure
+	sleep 1
+} < /n/thermite/devices/cpu-0/use
+echo the block ended: cpu-0 is released

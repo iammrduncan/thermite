@@ -1,0 +1,27 @@
+{
+  "name": "@thermite/9pfs",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "description": "9P2000 file server over the Thermite device abstraction: probe, allocate, drain, and measure hardware devices as files.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "thermite-9pfs": "./src/bin.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nats-io/nats-core": "^3.5.0",
+    "@nats-io/transport-node": "^3.5.0",
+    "@thermite/core": "*",
+    "@thermite/runner": "*",
+    "ws": "^8.23.1"
+  }
+}

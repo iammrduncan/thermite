@@ -1,0 +1,12 @@
+#!/bin/rc
+# Two clients, one device: client A holds cpu-0 for three seconds, and client
+# B is refused while it is held and served the moment it is released.
+# Assumes TWO connections, mounted at /n/a and /n/b — this is the one demo
+# that needs the srv line twice; see the README.
+{ sleep 3 } < /n/a/devices/cpu-0/use &
+sleep 1
+echo client B, client A holding:
+cat /n/b/devices/cpu-0/use
+sleep 3
+echo client B, after A released:
+cat /n/b/devices/cpu-0/use

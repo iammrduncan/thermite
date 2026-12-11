@@ -1,0 +1,6 @@
+#!/bin/rc
+# The harness contract: a measurement's last stdout line is a JSON metrics
+# object, and measure answers with exactly what a harness would parse.
+# Assumes the tree is mounted at /n/thermite — see the README.
+echo '{"command":["/bin/sh","-c","uname -s; echo {\\\"score\\\":42}"]}' > /n/thermite/devices/cpu-0/measure
+cat /n/thermite/devices/cpu-0/measure
