@@ -2574,8 +2574,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return allOnline.filter((m) => devMatches(m, devicePool));
     })();
 
-    const nonWorkerLanes = new Set(["epoch-baseline", "prepare-runtime", "bootstrap"]);
-    const laneList = Object.values(run.lanes).filter((l) => !nonWorkerLanes.has(l.laneId));
+    const laneList = Object.values(run.lanes).filter((l) => !M.isNonWorkerLaneId(l.laneId));
     const lanePools = pools.filter((p) => M.isLanePoolRole(p.role));
     const allocCount = M.getMachineAllocations(run.config.resources).length;
     const workerLanes = Math.max(
@@ -2586,14 +2585,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           (lanePools.length > 0 ? lanePools.length : Math.max(laneList.length, allocCount, 1)),
       ),
     );
-    const configuredLanes = laneList.filter((l) => {
-      const m = /^lane-(\d+)$/.exec(l.laneId);
-      if (m) {
-        const idx = Number(m[1]);
-        return idx >= 1 && idx <= workerLanes;
-      }
-      return true;
-    });
+    const configuredLanes = laneList.filter((l) => M.isConfiguredWorkerLaneId(run, l.laneId));
     const activeWorkerLanes =
       run.status === "running"
         ? Math.min(workerLanes, configuredLanes.filter((l) => l.status === "active").length)
@@ -3351,164 +3343,170 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const primaryEnabled = Prog.hasPrimaryMetric(r.mode, effMf);
       const fallbackMetricUnit = primaryEnabled ? inferMetricUnit(effMf?.score?.metric) : undefined;
       const fallbackMetricDirection = primaryEnabled ? effMf?.score?.direction : undefined;
-      const lanes = Object.values(r.lanes).map((l) => {
-        const activeJobId = activeJobByLane.get(l.laneId);
-        const activeJob = activeJobId ? curState.jobs[activeJobId] : undefined;
-        const hasActiveJudgeJob = Boolean(
-          activeJob &&
-            activeJob.kind !== "worker_preview" &&
-            activeJob.executionRole !== "worker_preview",
-        );
-        const laneBlockedNeeds = openWorkerBlockedNeeds.filter(
-          (n) => (n.scope.laneId ?? n.blocker?.laneId) === l.laneId,
-        );
-        const blockedNeed =
-          (l.activeGoalId
-            ? laneBlockedNeeds.find((n) => (n.scope.goalId ?? n.blocker?.goalId) === l.activeGoalId)
-            : undefined) ?? laneBlockedNeeds[0];
-        const blockedGoalId = blockedNeed
-          ? (blockedNeed.scope.goalId ?? blockedNeed.blocker?.goalId)
-          : undefined;
-        const blockedReason = blockedNeed
-          ? blockedNeed.summary.trim() ||
-            (blockedNeed.blocker
-              ? `Blocked (${blockedNeed.blocker.category}): ${blockedNeed.blocker.evidence}`
-              : undefined)
-          : undefined;
-        const workingPhase = l.workingPhase ?? (blockedNeed ? ("blocked" as const) : undefined);
-        const hasLabBench = Boolean(
-          workingPhase ||
-            l.activeGoalId ||
-            l.activeIdeaId ||
-            l.lastPreview ||
-            l.wipTreeHash ||
-            l.wipCommitRef ||
-            l.wipTurns !== undefined ||
-            l.shelvedCount !== undefined ||
-            l.recentShelved?.length ||
-            blockedNeed,
-        );
-        const judgeDeviceLabel =
-          l.judgeDeviceLabel ?? (hasLabBench ? fallbackJudgeLabel : undefined);
-        const lastPreview = l.lastPreview
-          ? (() => {
-              const lp = l.lastPreview;
-              const matchesWorktree = !l.wipTreeHash || l.wipTreeHash === lp.treeHash;
-              const metricUnit = lp.metricUnit ?? fallbackMetricUnit;
-              const metricDirection = lp.metricDirection ?? fallbackMetricDirection;
-              const judgeLabel = lp.judgeLabel ?? l.judgeDeviceLabel ?? fallbackJudgeLabel;
-              const targetGoalForCheck =
-                lp.targetGoalId ??
-                (r.mode === "goal"
-                  ? (l.activeGoalId ?? lp.failedGoalIds?.[0] ?? lp.passedGoalIds?.[0])
-                  : undefined);
-              const targetGoalOk = targetGoalForCheck
-                ? lp.failedGoalIds?.includes(targetGoalForCheck)
-                  ? false
-                  : lp.passedGoalIds?.includes(targetGoalForCheck)
-                    ? true
-                    : lp.outcome === "ok"
-                : lp.outcome === "ok";
-              const previewAllChecksOk =
-                lp.outcome === "ok" &&
-                lp.buildPassed !== false &&
-                lp.checkPassed !== false &&
-                lp.guardsOk !== false &&
-                (r.mode !== "goal" || targetGoalOk);
-              const judgeUntouched =
-                lp.judgeUntouched ??
-                !(
-                  hasActiveJudgeJob ||
-                  ((workingPhase === "ready" || workingPhase === "awaiting_verdict") &&
-                    matchesWorktree &&
-                    previewAllChecksOk)
-                );
-              return {
-                treeHash: lp.treeHash,
-                commitRef: lp.commitRef,
-                outcome: lp.outcome,
-                matchesWorktree,
-                ...(lp.buildPassed !== undefined ? { buildPassed: lp.buildPassed } : {}),
-                ...(lp.checkPassed !== undefined ? { checkPassed: lp.checkPassed } : {}),
-                ...(lp.passedGoalIds !== undefined
-                  ? { passedGoalIds: [...lp.passedGoalIds.slice(0, 64)] }
+      const lanes = Object.values(r.lanes)
+        .filter((l) => M.isConfiguredWorkerLaneId(r, l.laneId))
+        .map((l) => {
+          const activeJobId = activeJobByLane.get(l.laneId);
+          const activeJob = activeJobId ? curState.jobs[activeJobId] : undefined;
+          const hasActiveJudgeJob = Boolean(
+            activeJob &&
+              activeJob.kind !== "worker_preview" &&
+              activeJob.executionRole !== "worker_preview",
+          );
+          const laneBlockedNeeds = openWorkerBlockedNeeds.filter(
+            (n) => (n.scope.laneId ?? n.blocker?.laneId) === l.laneId,
+          );
+          const blockedNeed =
+            (l.activeGoalId
+              ? laneBlockedNeeds.find(
+                  (n) => (n.scope.goalId ?? n.blocker?.goalId) === l.activeGoalId,
+                )
+              : undefined) ?? laneBlockedNeeds[0];
+          const blockedGoalId = blockedNeed
+            ? (blockedNeed.scope.goalId ?? blockedNeed.blocker?.goalId)
+            : undefined;
+          const blockedReason = blockedNeed
+            ? blockedNeed.summary.trim() ||
+              (blockedNeed.blocker
+                ? `Blocked (${blockedNeed.blocker.category}): ${blockedNeed.blocker.evidence}`
+                : undefined)
+            : undefined;
+          const workingPhase = l.workingPhase ?? (blockedNeed ? ("blocked" as const) : undefined);
+          const hasLabBench = Boolean(
+            workingPhase ||
+              l.activeGoalId ||
+              l.activeIdeaId ||
+              l.lastPreview ||
+              l.wipTreeHash ||
+              l.wipCommitRef ||
+              l.wipTurns !== undefined ||
+              l.shelvedCount !== undefined ||
+              l.recentShelved?.length ||
+              blockedNeed,
+          );
+          const judgeDeviceLabel =
+            l.judgeDeviceLabel ?? (hasLabBench ? fallbackJudgeLabel : undefined);
+          const lastPreview = l.lastPreview
+            ? (() => {
+                const lp = l.lastPreview;
+                const matchesWorktree = !l.wipTreeHash || l.wipTreeHash === lp.treeHash;
+                const metricUnit = lp.metricUnit ?? fallbackMetricUnit;
+                const metricDirection = lp.metricDirection ?? fallbackMetricDirection;
+                const judgeLabel = lp.judgeLabel ?? l.judgeDeviceLabel ?? fallbackJudgeLabel;
+                const targetGoalForCheck =
+                  lp.targetGoalId ??
+                  (r.mode === "goal"
+                    ? (l.activeGoalId ?? lp.failedGoalIds?.[0] ?? lp.passedGoalIds?.[0])
+                    : undefined);
+                const targetGoalOk = targetGoalForCheck
+                  ? lp.failedGoalIds?.includes(targetGoalForCheck)
+                    ? false
+                    : lp.passedGoalIds?.includes(targetGoalForCheck)
+                      ? true
+                      : lp.outcome === "ok"
+                  : lp.outcome === "ok";
+                const previewAllChecksOk =
+                  lp.outcome === "ok" &&
+                  lp.buildPassed !== false &&
+                  lp.checkPassed !== false &&
+                  lp.guardsOk !== false &&
+                  (r.mode !== "goal" || targetGoalOk);
+                const judgeUntouched =
+                  lp.judgeUntouched ??
+                  !(
+                    hasActiveJudgeJob ||
+                    ((workingPhase === "ready" || workingPhase === "awaiting_verdict") &&
+                      matchesWorktree &&
+                      previewAllChecksOk)
+                  );
+                return {
+                  treeHash: lp.treeHash,
+                  commitRef: lp.commitRef,
+                  outcome: lp.outcome,
+                  matchesWorktree,
+                  ...(lp.buildPassed !== undefined ? { buildPassed: lp.buildPassed } : {}),
+                  ...(lp.checkPassed !== undefined ? { checkPassed: lp.checkPassed } : {}),
+                  ...(lp.passedGoalIds !== undefined
+                    ? { passedGoalIds: [...lp.passedGoalIds.slice(0, 64)] }
+                    : {}),
+                  ...(lp.failedGoalIds !== undefined
+                    ? { failedGoalIds: [...lp.failedGoalIds.slice(0, 64)] }
+                    : {}),
+                  ...(lp.targetGoalId !== undefined ? { targetGoalId: lp.targetGoalId } : {}),
+                  ...(lp.targetIdeaId !== undefined ? { targetIdeaId: lp.targetIdeaId } : {}),
+                  ...(lp.checksPassed !== undefined
+                    ? { checksPassed: Math.max(0, Math.trunc(lp.checksPassed)) }
+                    : {}),
+                  ...(lp.checksTotal !== undefined
+                    ? { checksTotal: Math.max(0, Math.trunc(lp.checksTotal)) }
+                    : {}),
+                  ...(finNum(lp.primary) !== undefined ? { primary: lp.primary } : {}),
+                  ...(finNum(lp.baselinePrimary) !== undefined
+                    ? { baselinePrimary: lp.baselinePrimary }
+                    : {}),
+                  ...(finNum(lp.relativeDeltaPct) !== undefined
+                    ? { relativeDeltaPct: lp.relativeDeltaPct }
+                    : {}),
+                  ...(lp.guardsOk !== undefined ? { guardsOk: lp.guardsOk } : {}),
+                  ...(metricUnit !== undefined ? { metricUnit } : {}),
+                  ...(metricDirection !== undefined ? { metricDirection } : {}),
+                  ...(lp.caseName !== undefined ? { caseName: lp.caseName } : {}),
+                  ...(lp.machineId !== undefined ? { machineId: lp.machineId } : {}),
+                  ...(lp.deviceLabel !== undefined ? { deviceLabel: lp.deviceLabel } : {}),
+                  ...(judgeLabel !== undefined ? { judgeLabel } : {}),
+                  judgeUntouched,
+                  ...(lp.errorHash !== undefined ? { errorHash: lp.errorHash } : {}),
+                  at: Math.max(0, Math.trunc(lp.at)),
+                };
+              })()
+            : undefined;
+          const recentShelved = l.recentShelved?.length
+            ? l.recentShelved.slice(-M.MAX_LANE_RECENT_SHELVED).map((item) => ({
+                seq: Math.max(0, Math.trunc(item.seq)),
+                ref: item.ref,
+                reason: item.reason,
+                ...(finNum(item.primary) !== undefined ? { primary: item.primary } : {}),
+                ...(finNum(item.baselinePrimary) !== undefined
+                  ? { baselinePrimary: item.baselinePrimary }
                   : {}),
-                ...(lp.failedGoalIds !== undefined
-                  ? { failedGoalIds: [...lp.failedGoalIds.slice(0, 64)] }
+                ...(finNum(item.relativeDeltaPct) !== undefined
+                  ? { relativeDeltaPct: item.relativeDeltaPct }
                   : {}),
-                ...(lp.targetGoalId !== undefined ? { targetGoalId: lp.targetGoalId } : {}),
-                ...(lp.targetIdeaId !== undefined ? { targetIdeaId: lp.targetIdeaId } : {}),
-                ...(lp.checksPassed !== undefined
-                  ? { checksPassed: Math.max(0, Math.trunc(lp.checksPassed)) }
-                  : {}),
-                ...(lp.checksTotal !== undefined
-                  ? { checksTotal: Math.max(0, Math.trunc(lp.checksTotal)) }
-                  : {}),
-                ...(finNum(lp.primary) !== undefined ? { primary: lp.primary } : {}),
-                ...(finNum(lp.baselinePrimary) !== undefined
-                  ? { baselinePrimary: lp.baselinePrimary }
-                  : {}),
-                ...(finNum(lp.relativeDeltaPct) !== undefined
-                  ? { relativeDeltaPct: lp.relativeDeltaPct }
-                  : {}),
-                ...(lp.guardsOk !== undefined ? { guardsOk: lp.guardsOk } : {}),
-                ...(metricUnit !== undefined ? { metricUnit } : {}),
-                ...(metricDirection !== undefined ? { metricDirection } : {}),
-                ...(lp.caseName !== undefined ? { caseName: lp.caseName } : {}),
-                ...(lp.machineId !== undefined ? { machineId: lp.machineId } : {}),
-                ...(lp.deviceLabel !== undefined ? { deviceLabel: lp.deviceLabel } : {}),
-                ...(judgeLabel !== undefined ? { judgeLabel } : {}),
-                judgeUntouched,
-                ...(lp.errorHash !== undefined ? { errorHash: lp.errorHash } : {}),
-                at: Math.max(0, Math.trunc(lp.at)),
-              };
-            })()
-          : undefined;
-        const recentShelved = l.recentShelved?.length
-          ? l.recentShelved.slice(-M.MAX_LANE_RECENT_SHELVED).map((item) => ({
-              seq: Math.max(0, Math.trunc(item.seq)),
-              ref: item.ref,
-              reason: item.reason,
-              ...(finNum(item.primary) !== undefined ? { primary: item.primary } : {}),
-              ...(finNum(item.baselinePrimary) !== undefined
-                ? { baselinePrimary: item.baselinePrimary }
-                : {}),
-              ...(finNum(item.relativeDeltaPct) !== undefined
-                ? { relativeDeltaPct: item.relativeDeltaPct }
-                : {}),
-              ...(item.metricSummary !== undefined ? { metricSummary: item.metricSummary } : {}),
-              ...(item.deviceLabel !== undefined ? { deviceLabel: item.deviceLabel } : {}),
-              at: Math.max(0, Math.trunc(item.at)),
-            }))
-          : undefined;
-        return {
-          laneId: l.laneId,
-          status: l.status,
-          ...(activeJobId ? { activeJobId } : {}),
-          ...(workingPhase !== undefined ? { workingPhase } : {}),
-          ...(l.activeGoalId !== undefined ? { activeGoalId: l.activeGoalId } : {}),
-          ...(l.activeGoalCompeting !== undefined
-            ? { activeGoalCompeting: l.activeGoalCompeting }
-            : {}),
-          ...(l.activeIdeaId !== undefined ? { activeIdeaId: l.activeIdeaId } : {}),
-          ...(l.workerDeviceLabel !== undefined ? { workerDeviceLabel: l.workerDeviceLabel } : {}),
-          ...(judgeDeviceLabel !== undefined ? { judgeDeviceLabel } : {}),
-          ...(l.wipCommitRef !== undefined ? { wipCommitRef: l.wipCommitRef } : {}),
-          ...(l.wipTreeHash !== undefined ? { wipTreeHash: l.wipTreeHash } : {}),
-          ...(l.wipTurns !== undefined ? { wipTurns: Math.max(0, Math.trunc(l.wipTurns)) } : {}),
-          ...(lastPreview !== undefined ? { lastPreview } : {}),
-          ...(l.noSubmitTurns !== undefined
-            ? { noSubmitTurns: Math.max(0, Math.trunc(l.noSubmitTurns)) }
-            : {}),
-          ...(l.shelvedCount !== undefined
-            ? { shelvedCount: Math.max(0, Math.trunc(l.shelvedCount)) }
-            : {}),
-          ...(recentShelved !== undefined ? { recentShelved } : {}),
-          ...(blockedNeed ? { blockedNeedId: blockedNeed.needId } : {}),
-          ...(blockedGoalId !== undefined ? { blockedGoalId } : {}),
-          ...(blockedReason !== undefined ? { blockedReason } : {}),
-        };
-      });
+                ...(item.metricSummary !== undefined ? { metricSummary: item.metricSummary } : {}),
+                ...(item.deviceLabel !== undefined ? { deviceLabel: item.deviceLabel } : {}),
+                at: Math.max(0, Math.trunc(item.at)),
+              }))
+            : undefined;
+          return {
+            laneId: l.laneId,
+            status: l.status,
+            ...(activeJobId ? { activeJobId } : {}),
+            ...(workingPhase !== undefined ? { workingPhase } : {}),
+            ...(l.activeGoalId !== undefined ? { activeGoalId: l.activeGoalId } : {}),
+            ...(l.activeGoalCompeting !== undefined
+              ? { activeGoalCompeting: l.activeGoalCompeting }
+              : {}),
+            ...(l.activeIdeaId !== undefined ? { activeIdeaId: l.activeIdeaId } : {}),
+            ...(l.workerDeviceLabel !== undefined
+              ? { workerDeviceLabel: l.workerDeviceLabel }
+              : {}),
+            ...(judgeDeviceLabel !== undefined ? { judgeDeviceLabel } : {}),
+            ...(l.wipCommitRef !== undefined ? { wipCommitRef: l.wipCommitRef } : {}),
+            ...(l.wipTreeHash !== undefined ? { wipTreeHash: l.wipTreeHash } : {}),
+            ...(l.wipTurns !== undefined ? { wipTurns: Math.max(0, Math.trunc(l.wipTurns)) } : {}),
+            ...(lastPreview !== undefined ? { lastPreview } : {}),
+            ...(l.noSubmitTurns !== undefined
+              ? { noSubmitTurns: Math.max(0, Math.trunc(l.noSubmitTurns)) }
+              : {}),
+            ...(l.shelvedCount !== undefined
+              ? { shelvedCount: Math.max(0, Math.trunc(l.shelvedCount)) }
+              : {}),
+            ...(recentShelved !== undefined ? { recentShelved } : {}),
+            ...(blockedNeed ? { blockedNeedId: blockedNeed.needId } : {}),
+            ...(blockedGoalId !== undefined ? { blockedGoalId } : {}),
+            ...(blockedReason !== undefined ? { blockedReason } : {}),
+          };
+        });
       const directives = RD.listVisibleDirectives(r, nowMs);
       const gs = r.lastGitSync;
       const gitSync = gs

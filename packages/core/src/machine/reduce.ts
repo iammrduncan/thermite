@@ -499,14 +499,22 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
       effects.push(liveEffect(`run.${r.runId}.advisor`, toEv, r.runId, S.isPublicLiveRun(r)));
     }
 
-    // Periodic non-overlapping Teacher trigger (persisted via tickStored + persist_pg)
+    // Periodic non-overlapping Teacher trigger (persisted via tickStored + persist_pg).
+    // Gate on BOTH at least one runnable configured worker lane AND real worker/run activity
+    // since the last completed Teacher turn (failed/timed-out Teacher runs still retry).
     if (r.status === "running" && !r.advisorsPaused && r.teacherRun === undefined) {
       const cfg = S.resolveBreakerConfig(r.config);
       const baseline = r.teacherLastStartedAt ?? r.startedAt;
+      const hasRunnable = S.hasRunnableWorkerLane(r);
+      const hasNewActivity =
+        r.teacherLastCompletedAt === undefined ||
+        (r.lastWorkerActivityAt !== undefined && r.lastWorkerActivityAt > r.teacherLastCompletedAt);
       if (
         cfg.teacherIntervalMs > 0 &&
         baseline !== undefined &&
-        t - baseline >= cfg.teacherIntervalMs
+        t - baseline >= cfg.teacherIntervalMs &&
+        hasRunnable &&
+        hasNewActivity
       ) {
         seq += 1;
         const token = `teacher:${r.runId}:${seq}`;
@@ -802,10 +810,17 @@ function resolveNeedRun(
         nextBlocked = filtered.length > 0 ? filtered : undefined;
       }
     }
+    const nextDirectives = S.pruneStalePauseDirectivesForLane(
+      run.activeDirectives,
+      lid,
+      prev.needId,
+    );
     const { blockedGoalIds: _dropBg, ...runRest } = run;
     return {
       ...runRest,
       lanes: nextLanes,
+      activeDirectives: nextDirectives,
+      lastWorkerActivityAt: Math.max(run.lastWorkerActivityAt ?? 0, now),
       ...(nextBlocked !== undefined ? { blockedGoalIds: nextBlocked } : {}),
     };
   }
@@ -878,7 +893,24 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
     ...(models && { models }),
   };
   const config: T.RunConfig = S.stripLegacyRunConfig({ ...base, ...rest, mode: run.mode });
-  return { ...run, mode: run.mode, config };
+  const nextRun: S.RunState = { ...run, mode: run.mode, config };
+  const rawLimit = config.parallelism?.workerLanes;
+  if (typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 1) {
+    let prunedLanes: Record<string, S.LaneState> | null = null;
+    for (const [lid, lane] of Object.entries(nextRun.lanes)) {
+      if (
+        /^lane-\d+$/.test(lid) &&
+        !S.isConfiguredWorkerLaneId(nextRun, lid) &&
+        !lane.wipCommitRef &&
+        !lane.wipHeadAttemptId
+      ) {
+        if (!prunedLanes) prunedLanes = { ...nextRun.lanes };
+        delete prunedLanes[lid];
+      }
+    }
+    if (prunedLanes) return { ...nextRun, lanes: prunedLanes };
+  }
+  return nextRun;
 }
 
 type FO1 = { p?: S.StatePatch; draft?: S.ControlState; rid?: string };
@@ -889,6 +921,27 @@ type FinOpts = FO1 & {
   synEvents?: readonly B.SyntheticEvent[];
   storedEvent?: PersistedDomainEvent;
 };
+
+const WORKER_ACTIVITY_EVENTS = new Set<PersistedDomainEvent["type"]>([
+  "attempt.submitted",
+  "attempt.judged",
+  "job.dispatched",
+  "job.finished",
+  "lane.wip_updated",
+  "lane.wip_shelved",
+  "idea.claimed",
+  "need.opened",
+  "need.resolved",
+  "run.campaign_updated",
+  "run.frontier_updated",
+  "research.round_recorded",
+  "research.grade_updated",
+]);
+
+function isWorkerActivityEvent(e: PersistedDomainEvent): boolean {
+  if (WORKER_ACTIVITY_EVENTS.has(e.type)) return true;
+  return e.type === "run.status_changed" && e.status === "running";
+}
 
 function reducePersisted(
   s: S.ControlState,
@@ -908,7 +961,18 @@ function reducePersisted(
   const run = eRid ? s.runs[eRid] : undefined;
   const fin = (tag: string, o: FinOpts = {}): ReduceResult => {
     const rid = o.rid ?? eRid;
-    const base = o.draft ?? (o.p ? S.mergeState(s, o.p) : s);
+    let base = o.draft ?? (o.p ? S.mergeState(s, o.p) : s);
+    const touchActivity = (targetRid: string | undefined, ev: PersistedDomainEvent) => {
+      if (!targetRid || !isWorkerActivityEvent(ev)) return;
+      const targetRun = base.runs[targetRid];
+      if (targetRun && (targetRun.lastWorkerActivityAt ?? 0) < now) {
+        base = {
+          ...base,
+          runs: S.put(base.runs, targetRid, { ...targetRun, lastWorkerActivityAt: now }),
+        };
+      }
+    };
+    touchActivity(rid, e);
     let needs = base.needs;
     const evToStore = o.storedEvent ?? e;
     const primary: StoredEvent = { seq: pSeq, at: now, event: evToStore };
@@ -919,16 +983,19 @@ function reducePersisted(
     const synEvents = replayingPersisted ? [] : (o.synEvents ?? []);
     for (const item of synNeeds) {
       needs = S.put(needs, item.need.needId, item.need);
+      touchActivity(item.need.runId, item.event);
       const sn: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(sn);
       pubs.push(buildEventPublishEffect(sn, item.need.runId));
     }
     for (const item of synJobs) {
+      touchActivity(item.job.runId, item.event);
       const sj: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(sj);
       pubs.push(buildEventPublishEffect(sj, item.job.runId));
     }
     for (const item of synEvents) {
+      touchActivity(item.runId, item.event);
       const se: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(se);
       pubs.push(buildEventPublishEffect(se, item.runId));
@@ -2845,10 +2912,10 @@ function reducePersisted(
             : cur;
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
       const clearedTeacher =
-        e.role === "teacher" && withDir.teacherRun !== undefined
+        e.role === "teacher"
           ? (() => {
               const { teacherRun: _dropTr, ...rest } = withDir;
-              return rest;
+              return { ...rest, teacherLastCompletedAt: now };
             })()
           : withDir;
       const aud = B.evaluateAuditFinding(ctx, clearedTeacher, e);

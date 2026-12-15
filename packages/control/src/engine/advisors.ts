@@ -806,7 +806,9 @@ function buildRunSummaryContext(
   const laneWips =
     run.mode === "goal"
       ? Object.values(run.lanes)
-          .filter((l) => l.wipHeadAttemptId !== undefined)
+          .filter(
+            (l) => M.isConfiguredWorkerLaneId(run, l.laneId) && l.wipHeadAttemptId !== undefined,
+          )
           .map((l) => `${l.laneId}:${l.wipHeadAttemptId}(${l.wipStreak ?? 0}/${goalWipLimit})`)
       : [];
   const hasGoalFrontierLine =
@@ -926,6 +928,7 @@ function buildRunSummaryContext(
   const activeDirs = M.selectActiveDirectives(run, undefined, nowMs);
   const laneFocusLines: string[] = [];
   for (const lane of Object.values(run.lanes)) {
+    if (!M.isConfiguredWorkerLaneId(run, lane.laneId)) continue;
     const parts: string[] = [];
     if (lane.workingPhase) parts.push(`phase=${lane.workingPhase}`);
     if (lane.activeGoalId) {

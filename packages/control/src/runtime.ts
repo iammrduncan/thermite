@@ -43,6 +43,7 @@ import {
   HILL_CLIMB_MAX_FAILED_COMPLETION_REASON,
   HILL_CLIMB_TARGET_COMPLETION_REASON,
   type IdeaState,
+  isConfiguredWorkerLaneId,
   isGpuDevicePool,
   isHillClimbMaxFailedAttemptsReached,
   isHillClimbMetricTargetMet,
@@ -75,6 +76,7 @@ import {
   resolveRunModelSpec,
   sanitizeJobError,
   sanitizeJobExcerpt,
+  selectNextIdea,
   toGpuMilliShare,
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
@@ -4701,6 +4703,7 @@ export async function bootControlRuntime(
       );
 
       const inFlightJudges = new Set<Promise<void>>();
+      let exitingLanesLoop = false;
       try {
         const jobEpoch = randomBytes(3).toString("hex");
         const scopeJobId = (id: string) => (id.startsWith("job:") ? `${id}_${jobEpoch}` : id);
@@ -6114,14 +6117,61 @@ export async function bootControlRuntime(
             // Priority Idea Queue claim (REQ-094 + REQ-113):
             // Preserve an already-claimed idea across multi-turn WIP iterations (renewing its lease)
             // instead of draining a second idea from the queue; claim fresh only when none is held.
-            const preClaimState = rec.getState();
-            const existingClaimed = Object.values(preClaimState.ideas).find(
+            // In Goal mode, skip/release ideas whose targetGoalIds are all dependency-blocked so
+            // lanes work ready prerequisite goals first instead of locking onto blocked downstream goals.
+            let curStateSnap = rec.getState();
+            const preClaimRun = curStateSnap.runs[runId] ?? postDrainRun;
+            let goalReadySet: ReadonlySet<string> | null = null;
+            if (epochManifest.mode === "goal") {
+              const preMetSet = new Set(
+                preClaimRun.frontierMetMask ?? preClaimRun.epochBaseline?.passedGoalIds ?? [],
+              );
+              const preBlockedSet = new Set(preClaimRun.blockedGoalIds ?? []);
+              const publicGoals = (curManifest.goals ?? []).filter((g) => g.hidden !== true);
+              const preAllDetMet = publicGoals
+                .filter((g) => g.review !== true)
+                .every((g) => preMetSet.has(g.id));
+              goalReadySet = new Set(
+                publicGoals
+                  .filter(
+                    (g) =>
+                      !preMetSet.has(g.id) &&
+                      !preBlockedSet.has(g.id) &&
+                      (g.review !== true || preAllDetMet) &&
+                      (g.dependsOn ?? []).every((dep) => preMetSet.has(dep)),
+                  )
+                  .map((g) => g.id),
+              );
+            }
+            const isGoalIdeaReady = (idea: IdeaState): boolean => {
+              if (!goalReadySet || goalReadySet.size === 0) return true;
+              if (idea.payload.mode !== "goal" || !idea.payload.targetGoalIds?.length) return true;
+              return idea.payload.targetGoalIds.some((gid) => goalReadySet.has(gid));
+            };
+            let existingClaimed = Object.values(curStateSnap.ideas).find(
               (idea) =>
                 idea.runId === runId &&
                 idea.status === "claimed" &&
                 idea.claimedByLaneId === laneId,
             );
-            let curStateSnap = preClaimState;
+            if (
+              existingClaimed &&
+              existingClaimed.claimToken !== undefined &&
+              !isGoalIdeaReady(existingClaimed)
+            ) {
+              const relBlockedRes = await rec
+                .dispatch({
+                  type: "idea.released",
+                  runId,
+                  ideaId: existingClaimed.ideaId,
+                  claimToken: existingClaimed.claimToken,
+                  reason: "goal_deps_unmet",
+                  infra: true,
+                })
+                .catch(() => null);
+              if (relBlockedRes) curStateSnap = relBlockedRes.state;
+              existingClaimed = undefined;
+            }
             if (existingClaimed && existingClaimed.claimToken !== undefined) {
               const renewRes = await rec
                 .dispatch({
@@ -6134,10 +6184,26 @@ export async function bootControlRuntime(
                 .catch(() => null);
               if (renewRes) curStateSnap = renewRes.state;
             } else if (!existingClaimed) {
-              const claimRes = await rec
-                .dispatch({ type: "idea.claimed", runId, laneId })
-                .catch(() => null);
-              if (claimRes) curStateSnap = claimRes.state;
+              if (goalReadySet && goalReadySet.size > 0) {
+                const eligibleIdeas: Record<string, IdeaState> = {};
+                for (const [id, idea] of Object.entries(curStateSnap.ideas)) {
+                  if (idea.runId !== runId || idea.status !== "queued" || isGoalIdeaReady(idea)) {
+                    eligibleIdeas[id] = idea;
+                  }
+                }
+                const picked = selectNextIdea({ ideas: eligibleIdeas }, runId, laneId, clock.now());
+                if (picked) {
+                  const claimRes = await rec
+                    .dispatch({ type: "idea.claimed", runId, laneId, ideaId: picked.ideaId })
+                    .catch(() => null);
+                  if (claimRes) curStateSnap = claimRes.state;
+                }
+              } else {
+                const claimRes = await rec
+                  .dispatch({ type: "idea.claimed", runId, laneId })
+                  .catch(() => null);
+                if (claimRes) curStateSnap = claimRes.state;
+              }
             }
             const claimedIdea = Object.values(curStateSnap.ideas).find(
               (idea) =>
@@ -6209,9 +6275,22 @@ export async function bootControlRuntime(
                 : [];
               const inFlightGoalSet = new Set(inFlightGoalIds);
               const curLane = liveRunForIdea.lanes[laneId];
+              const publicGoals = (curManifest.goals ?? []).filter((g) => g.hidden !== true);
+              const allDetPublicMet = publicGoals
+                .filter((g) => g.review !== true)
+                .every((g) => metGoalSet.has(g.id));
+              const curGoalDef = curLane?.activeGoalId
+                ? publicGoals.find((g) => g.id === curLane.activeGoalId)
+                : undefined;
+              const curGoalDepsMet = Boolean(
+                curGoalDef &&
+                  (curGoalDef.review !== true || allDetPublicMet) &&
+                  (curGoalDef.dependsOn ?? []).every((dep) => metGoalSet.has(dep)),
+              );
               const curGoalStillValid = Boolean(
                 curLane?.wipCommitRef &&
                   curLane.activeGoalId &&
+                  curGoalDepsMet &&
                   !metGoalSet.has(curLane.activeGoalId) &&
                   !blockedGoalSet.has(curLane.activeGoalId) &&
                   !inFlightGoalSet.has(curLane.activeGoalId),
@@ -6222,7 +6301,13 @@ export async function bootControlRuntime(
               } else {
                 const activeLaneGoals: Record<string, string> = {};
                 for (const [otherId, otherLane] of Object.entries(liveRunForIdea.lanes)) {
-                  if (otherId === laneId || otherLane.status === "paused") continue;
+                  if (
+                    otherId === laneId ||
+                    otherLane.status === "paused" ||
+                    !isConfiguredWorkerLaneId(liveRunForIdea, otherId)
+                  ) {
+                    continue;
+                  }
                   if (otherLane.activeGoalId) activeLaneGoals[otherId] = otherLane.activeGoalId;
                 }
                 const preferredGoalIds =
@@ -6574,7 +6659,9 @@ export async function bootControlRuntime(
                   turnOutcome: res.turnOutcome,
                   ...(laneBlocked ? { laneBlocked: true } : {}),
                 });
-                if (laneBlocked || rec.getState().runs[runId]?.lanes[laneId]?.status === "paused") {
+                const laneStillPaused =
+                  rec.getState().runs[runId]?.lanes[laneId]?.status === "paused";
+                if (laneStillPaused) {
                   break;
                 }
                 continue;
@@ -6733,7 +6820,7 @@ export async function bootControlRuntime(
           preferredMachineId?: string,
           poolId?: string,
         ): boolean => {
-          if (runScope.closed || signal.aborted || closed) return false;
+          if (exitingLanesLoop || runScope.closed || signal.aborted || closed) return false;
           const existing = lanes.get(laneId);
           if (existing) {
             if (existing.draining) {
@@ -6764,6 +6851,18 @@ export async function bootControlRuntime(
             clearSlotTurn(runSlots.get(runId), laneId);
             if (lanes.get(laneId) === handle) lanes.delete(laneId);
             await laneScope.close("lane_exit").catch(() => {});
+            if (handle.respawnRequested && !handle.draining && !closed && !signal.aborted) {
+              const liveRun = rec.getState().runs[runId];
+              if (liveRun?.status === "running" && liveRun.lanes[laneId]?.status !== "paused") {
+                const slotNow = runSlots.get(runId);
+                if (slotNow && slotNow.state === "running" && slotNow.runScope === runScope) {
+                  const entry = slotNow.topology.find((t) => t.laneId === laneId);
+                  if (!entry || !spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId)) {
+                    slotNow.restartQueued = true;
+                  }
+                }
+              }
+            }
           });
           return true;
         };
@@ -6773,6 +6872,13 @@ export async function bootControlRuntime(
           applyMode: ModelApplyMode = "next_attempt",
         ) => {
           if (runScope.closed || signal.aborted || closed || nextRun.status !== "running") return;
+          if (exitingLanesLoop) {
+            const curSlotRef = runSlots.get(runId);
+            if (curSlotRef && curSlotRef.state === "running" && curSlotRef.runScope === runScope) {
+              curSlotRef.restartQueued = true;
+            }
+            return;
+          }
           const nextMf = refreshManifest(nextRun) ?? activeManifest;
           const nextTopo = computeDesiredCodeTopology(nextRun, nextMf);
           const curSlotRef = runSlots.get(runId);
@@ -6833,6 +6939,7 @@ export async function bootControlRuntime(
         while (lanes.size > 0) {
           await Promise.allSettled([...lanes.values()].map((h) => h.done));
         }
+        exitingLanesLoop = true;
         while (inFlightJudges.size > 0) {
           await Promise.allSettled([...inFlightJudges]);
         }
@@ -6841,6 +6948,7 @@ export async function bootControlRuntime(
           await markCompletedOnce("max_attempts_reached");
         }
       } finally {
+        exitingLanesLoop = true;
         while (inFlightJudges.size > 0) {
           await Promise.allSettled([...inFlightJudges]);
         }
@@ -6938,10 +7046,16 @@ export async function bootControlRuntime(
       if (existing.state === "preparing") {
         return;
       }
-      if (existing.lanes.has(laneId)) return;
+      const existingHandle = existing.lanes.get(laneId);
+      if (existingHandle) {
+        existingHandle.respawnRequested = true;
+        return;
+      }
       const entry = existing.topology.find((t) => t.laneId === laneId);
       if (entry) {
-        existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+        if (!existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId)) {
+          existing.restartQueued = true;
+        }
       } else {
         existing.restartQueued = true;
       }
@@ -6959,8 +7073,11 @@ export async function bootControlRuntime(
       }
       if (existing.state === "running") {
         for (const entry of existing.topology) {
-          if (!existing.lanes.has(entry.laneId)) {
-            existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+          const existingHandle = existing.lanes.get(entry.laneId);
+          if (existingHandle) {
+            existingHandle.respawnRequested = true;
+          } else if (!existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId)) {
+            existing.restartQueued = true;
           }
         }
       }
@@ -7462,7 +7579,7 @@ export async function bootControlRuntime(
             if (
               resolvedNeed?.kind === "worker_blocked" &&
               laneId &&
-              (ev.resolution === "override" || ev.action === "redirect")
+              (isResumeResolution || ev.action === "redirect")
             ) {
               bumpLaneSessionGen(runId, laneId);
             }

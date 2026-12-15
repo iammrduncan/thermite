@@ -712,6 +712,181 @@ describe("P1.3 Periodic Bounded Teacher, Frontier Pinning, Directives & worker_p
     assert.equal(s.runs["run-1"]?.teacherRun, undefined);
   });
 
+  it("gates periodic Teacher when all configured worker lanes are paused or no worker activity happened, prunes ghost lanes on shrink, and clears stale pause directives on worker_blocked resume", () => {
+    let s = setupRun({
+      config: {
+        teacherIntervalMs: 60_000,
+        teacherLeaseMs: 20_000,
+        advisorCooldownMs: 5_000,
+        parallelism: { workerLanes: 2 },
+      },
+      now: 1_000,
+    });
+
+    // Seed lane-1 and lane-2 as active
+    s = reduce(
+      s,
+      { type: "lane.wip_updated", runId: "run-1", laneId: "lane-1", workingPhase: "working" },
+      1_500,
+    ).state;
+    s = reduce(
+      s,
+      { type: "lane.wip_updated", runId: "run-1", laneId: "lane-2", workingPhase: "idle" },
+      1_600,
+    ).state;
+    assert.ok(s.runs["run-1"]?.lanes["lane-2"]);
+
+    // Shrink workerLanes 2 -> 1: idle ghost lane-2 must be pruned from run.lanes
+    s = reduce(
+      s,
+      {
+        type: "run.config_updated",
+        runId: "run-1",
+        patch: { parallelism: { workerLanes: 1 } },
+        actor: OWNER,
+      },
+      2_000,
+    ).state;
+    assert.equal(
+      s.runs["run-1"]?.lanes["lane-2"],
+      undefined,
+      "shrinking workerLanes 2 -> 1 must prune idle ghost lane-2",
+    );
+
+    // Pause lane-1 via worker_blocked need + add both owner and stale teacher directives
+    s = reduce(
+      s,
+      {
+        type: "need.opened",
+        needId: "need:run-1:worker_blocked:lane-1:10",
+        runId: "run-1",
+        kind: "worker_blocked",
+        scope: { laneId: "lane-1", goalId: "short" },
+        summary: "No CUDA device detected",
+      },
+      3_000,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+
+    // Inject an owner directive and a stale Teacher "remain paused" directive
+    s = reduce(
+      s,
+      {
+        type: "run.directive_added",
+        runId: "run-1",
+        directive: {
+          id: "owner-dir-1",
+          kind: "focus",
+          instruction: "Keep owner pin verified",
+          sourceRole: "owner",
+          createdAt: 3_100,
+        },
+        actor: OWNER,
+      },
+      3_100,
+    ).state;
+    s = reduce(
+      s,
+      {
+        type: "advisor.completed",
+        runId: "run-1",
+        role: "teacher",
+        directives: [
+          {
+            id: "t-lane1-pause",
+            kind: "focus",
+            laneId: "lane-1",
+            instruction: "Remain paused awaiting resolution of need:run-1:worker_blocked:lane-1:10",
+            sourceRole: "teacher",
+            createdAt: 3_200,
+          },
+          {
+            id: "t-global-need",
+            kind: "constraint",
+            instruction:
+              "Wait until need:run-1:worker_blocked:lane-1:10 is resolved before previewing",
+            sourceRole: "teacher",
+            createdAt: 3_200,
+          },
+        ],
+      },
+      3_200,
+    ).state;
+
+    // Periodic tick while ALL configured worker lanes (lane-1) are paused -> MUST NOT trigger Teacher
+    const tickWhilePaused = reduce(s, { type: "clock.tick", now: 100_000 }, 100_000);
+    assert.equal(
+      tickWhilePaused.state.runs["run-1"]?.teacherRun,
+      undefined,
+      "periodic Teacher must not fire when every configured worker lane is paused",
+    );
+    assert.equal(
+      tickWhilePaused.effects.some((ef) => ef.kind === "trigger_advisor"),
+      false,
+    );
+
+    // Resolving worker_blocked with resume unpauses lane-1 AND prunes stale Teacher pause directives (keeping owner directive)
+    s = reduce(
+      tickWhilePaused.state,
+      {
+        type: "need.resolved",
+        needId: "need:run-1:worker_blocked:lane-1:10",
+        runId: "run-1",
+        resolution: "resume",
+        actor: OWNER,
+      },
+      105_000,
+    ).state;
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    const remainingIds = (s.runs["run-1"]?.activeDirectives ?? []).map((d) => d.id);
+    assert.ok(
+      remainingIds.includes("owner-dir-1"),
+      "owner directives must survive need resolution",
+    );
+    assert.equal(
+      remainingIds.includes("t-lane1-pause"),
+      false,
+      "stale Teacher directive scoped to resumed lane must be pruned",
+    );
+    assert.equal(
+      remainingIds.includes("t-global-need"),
+      false,
+      "stale Teacher directive referencing resolved needId must be pruned",
+    );
+
+    // With lane-1 active + activity at 105_000 (after teacherLastCompletedAt=3_200), periodic Teacher fires at 170_000
+    const tActive = reduce(s, { type: "clock.tick", now: 170_000 }, 170_000);
+    s = tActive.state;
+    assert.equal(s.runs["run-1"]?.teacherRun?.reason, "periodic");
+    s = reduce(
+      s,
+      { type: "advisor.completed", runId: "run-1", role: "teacher", directives: [] },
+      171_000,
+    ).state;
+    assert.equal(s.runs["run-1"]?.teacherRun, undefined);
+
+    // Another full interval with ZERO new worker activity -> MUST NOT re-fire periodic Teacher
+    const tIdle = reduce(s, { type: "clock.tick", now: 240_000 }, 240_000);
+    assert.equal(
+      tIdle.state.runs["run-1"]?.teacherRun,
+      undefined,
+      "periodic Teacher must not re-fire on unchanged state with zero worker activity since last completion",
+    );
+    assert.equal(
+      tIdle.effects.some((ef) => ef.kind === "trigger_advisor"),
+      false,
+    );
+
+    // Once real worker activity happens (wip update), the next interval DOES trigger periodic Teacher again
+    s = reduce(
+      tIdle.state,
+      { type: "lane.wip_updated", runId: "run-1", laneId: "lane-1", workingPhase: "working" },
+      245_000,
+    ).state;
+    const tAfterWork = reduce(s, { type: "clock.tick", now: 310_000 }, 310_000);
+    assert.equal(tAfterWork.state.runs["run-1"]?.teacherRun?.reason, "periodic");
+  });
+
   it("isolates worker_preview jobs from Breaker 2 (build_loop), wipStreak, AttemptState, and attempt.aborted", () => {
     let s = setupRun({ config: { identicalBuildLimit: 2 }, now: 1_000 });
     s = reduce(

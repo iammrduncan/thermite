@@ -108,6 +108,8 @@ export type RunState = R<
       goalFootprints?: Readonly<Record<string, Strs>>;
       teacherRun?: T.TeacherRunLease;
       teacherLastStartedAt?: number;
+      teacherLastCompletedAt?: number;
+      lastWorkerActivityAt?: number;
       gitMode?: T.RunGitMode;
       gitPreflight?: T.GitPreflightResult;
       parentRunId?: string;
@@ -349,6 +351,93 @@ export const selectEligibleMachine = (s: ControlState, run?: RunState, devicePoo
     })
     .sort(cmpM)[0];
 };
+export const NON_WORKER_LANE_IDS: ReadonlySet<string> = new Set([
+  "epoch-baseline",
+  "prepare-runtime",
+  "bootstrap",
+]);
+
+export function isNonWorkerLaneId(laneId: string): boolean {
+  return NON_WORKER_LANE_IDS.has(laneId);
+}
+
+/**
+ * Returns `true` when `laneId` belongs to the run's currently configured worker lanes:
+ * - Excludes internal non-worker lanes (`epoch-baseline`, `prepare-runtime`, `bootstrap`).
+ * - When `config.parallelism.workerLanes` is explicitly configured, excludes numbered
+ *   retired ghost lanes `lane-<k>` with `k > workerLanes` (e.g. `lane-2` after shrinking to 1).
+ */
+export function isConfiguredWorkerLaneId(run: RunState, laneId: string): boolean {
+  if (NON_WORKER_LANE_IDS.has(laneId)) return false;
+  const rawLimit = run.config.parallelism?.workerLanes;
+  if (typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 1) {
+    const limit = Math.max(1, Math.min(64, Math.trunc(rawLimit)));
+    const match = /^lane-(\d+)$/.exec(laneId);
+    if (match?.[1]) {
+      const idx = Number(match[1]);
+      return idx >= 1 && idx <= limit;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns `true` iff at least one configured worker lane (or research hypothesis) can still run.
+ * Used to prevent periodic Teacher triggers from firing endlessly when every configured worker
+ * lane is paused (e.g. on an open `worker_blocked` / `build_loop` / `goal_stalled` Need).
+ */
+export function hasRunnableWorkerLane(run: RunState): boolean {
+  if (run.mode === "research") {
+    const hyps = Object.values(run.hypotheses);
+    return hyps.length === 0 || hyps.some((h) => h.status !== "stalled" && h.status !== "settled");
+  }
+  const rawLimit = run.config.parallelism?.workerLanes;
+  if (typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 1) {
+    const limit = Math.max(1, Math.min(64, Math.trunc(rawLimit)));
+    for (let i = 1; i <= limit; i += 1) {
+      const lane = run.lanes[`lane-${i}`];
+      if (lane?.status !== "paused") return true;
+    }
+    for (const lane of Object.values(run.lanes)) {
+      if (!isConfiguredWorkerLaneId(run, lane.laneId)) continue;
+      if (/^lane-\d+$/.test(lane.laneId)) continue;
+      if (lane.status !== "paused") return true;
+    }
+    return false;
+  }
+  const configured = Object.values(run.lanes).filter((l) =>
+    isConfiguredWorkerLaneId(run, l.laneId),
+  );
+  return configured.length === 0 || configured.some((l) => l.status !== "paused");
+}
+
+/**
+ * Drops stale non-owner (e.g. Teacher) directives targeting a newly resumed lane or referencing
+ * the resolved `worker_blocked` Need so the worker does not wake up reading an obsolete
+ * "remain paused awaiting resolution of need:..." instruction. Owner directives are never pruned.
+ */
+export function pruneStalePauseDirectivesForLane(
+  directives: Dirs,
+  laneId: string | undefined,
+  needId: string,
+): Dirs {
+  const shortSuffix = needId.split(":").pop()?.trim() ?? "";
+  const hasNumericSuffix = /^\d{3,}$/.test(shortSuffix);
+  const shortNeedRe = hasNumericSuffix
+    ? new RegExp(`\\bneed[\\s:#-]*${shortSuffix}\\b`, "i")
+    : null;
+  const pauseCueRe =
+    /\b(remain paused|stay paused|await(?:ing)? operator resolution|worker_blocked)\b/i;
+  return directives.filter((d) => {
+    if (d.sourceRole === "owner") return true;
+    if (laneId && d.laneId === laneId) return false;
+    if (d.instruction.includes(needId)) return false;
+    if (shortNeedRe?.test(d.instruction)) return false;
+    if (!d.laneId && pauseCueRe.test(d.instruction)) return false;
+    return true;
+  });
+}
+
 export const ensureLane = (run: RunState, laneId: string): LaneState =>
   run.lanes[laneId] ?? { laneId, status: "active", identicalInvalidStreak: 0 };
 export const selectActiveDirectives = (run: RunState, laneId: string | undefined, now: number) => {

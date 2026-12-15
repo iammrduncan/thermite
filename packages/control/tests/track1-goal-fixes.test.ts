@@ -1430,4 +1430,282 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("Goal dependsOn re-check on preserved WIP, goal-ready idea claiming, worker_blocked resume session reset, and ghost-lane exclusion in runs.get & Teacher", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-weekend-5bugs-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const clock = createFakeClock();
+    const auth = OWNER_AUTH(clock.now());
+    const dataDir = path.join(tmp, "data");
+    const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "goal-dag-repo");
+    const repoPath = origin.bareRepoPath;
+
+    const workerSessions: string[] = [];
+    const seenPrompts: string[] = [];
+    const teacherPrompts: string[] = [];
+    let workerTurn = 0;
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      clock,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      trialPollMs: 10,
+      harness: makeHarness(async (spec, prompt) => {
+        if (spec.role === "teacher") {
+          teacherPrompts.push(prompt);
+          const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+          await submit?.execute(
+            {
+              summary: "teacher check",
+              directives: [
+                {
+                  kind: "focus",
+                  laneId: "lane-1",
+                  instruction: "Remain paused awaiting operator resolution of worker_blocked need",
+                },
+              ],
+            },
+            { callId: "t-sub", signal: new AbortController().signal },
+          );
+          return { text: "teacher done" };
+        }
+        workerSessions.push(spec.sessionId);
+        seenPrompts.push(prompt);
+        workerTurn += 1;
+        if (workerTurn === 1) {
+          // Turn 1: lane-1 should have dropped from `short` to `sm70-build`; escalate a blocker to test resume
+          const esc = spec.tools.find((t) => t.name === "escalate_blocker");
+          await esc?.execute(
+            {
+              category: "env_broken",
+              summary: "Simulated GPU missing on first turn",
+              evidence: "CUDA_ERROR_NO_DEVICE",
+            },
+            { callId: "esc-1", signal: new AbortController().signal },
+          );
+          return { text: "escalated" };
+        }
+        // Turn 2 (after owner clicks Resume): submit sm70-build cleanly
+        const wr = spec.tools.find((t) => t.name === "write_file");
+        await wr?.execute(
+          { path: "src/matmul.mjs", content: "// sm70 ok\nexport const x = 1;\n" },
+          { callId: "wr-2", signal: new AbortController().signal },
+        );
+        await submitWorkerTools(spec.tools, {
+          goalId: "sm70-build",
+          summary: "SM70 build verified",
+          callIdPrefix: "sub-2",
+        });
+        return { text: "submitted" };
+      }),
+    });
+    try {
+      const { machineId } = await enrollMockRunner(
+        rt,
+        bus,
+        auth,
+        "m-goal-dag",
+        async (mid, payload, port) => {
+          if (payload.laneId === "epoch-baseline") {
+            await port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "invalid",
+              stepResults: [{ id: "build", kind: "build", outcome: "invalid", exitCode: 1 }],
+            });
+            return;
+          }
+          await port.publishJobResult({
+            jobId: payload.jobId,
+            machineId: mid,
+            outcome: "ok",
+            stepResults: [
+              { id: "build", kind: "build", outcome: "ok", exitCode: 0 },
+              { id: "sm70-build", kind: "goal", outcome: "ok", exitCode: 0 },
+            ],
+          });
+        },
+      );
+
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prov-dag",
+        kind: "ollama",
+        name: "Mock DAG",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const yaml = [
+        "name: goal-dag-recovery",
+        "mode: goal",
+        "device: cpu",
+        "objective: Pass sm70-build then short",
+        "build: echo build",
+        "goals:",
+        "  - id: sm70-build",
+        "    run: echo sm70",
+        "  - id: short",
+        "    run: echo short",
+        "    dependsOn: [sm70-build]",
+        "editable_paths: ['src/**']",
+        "parallelism:",
+        "  workerLanes: 1",
+        "git: { onChampion: none }",
+      ].join("\n");
+
+      const created = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "goal-dag-recovery", repoUrl: repoPath, yaml },
+        auth,
+      );
+
+      const started = await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: created.campaignId,
+          models: { default: { providerId: prov.id, modelId: "test-model" } },
+          resources: { machines: [{ machineId, deviceIds: ["cpu-0"] }] },
+          parallelism: { workerLanes: 1 },
+          teacherIntervalMs: 0,
+        },
+        auth,
+      );
+      const runId = started.runId;
+
+      // Pause briefly to seed: (a) preserved WIP on dependency-blocked `short`, (b) ghost `lane-2`,
+      // (c) urgent idea for `short` + high idea for `sm70-build`.
+      await rt.server.door.execute("runs.pause", { runId, reason: "seed" }, auth);
+      await waitFor(
+        () => rt.server.record.getState().runs[runId]?.status === "paused",
+        5_000,
+        "run paused for seeding",
+      );
+
+      await rt.server.record.dispatch({
+        type: "lane.goal_assigned",
+        runId,
+        laneId: "lane-1",
+        goalId: "short",
+        competing: false,
+      });
+      await rt.server.record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-1",
+        workingPhase: "working",
+        wipRef: `refs/thermite/runs/${runId}/draft/lane-1`,
+        wipCommitRef: "HEAD",
+        wipTreeHash: "1111111111111111111111111111111111111111",
+      });
+      // Inject a ghost lane-2 (beyond workerLanes=1) directly into RunState.lanes
+      await rt.server.record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-2",
+        workingPhase: "idle",
+      });
+      await rt.server.record.dispatch({
+        type: "idea.enqueued",
+        runId,
+        ideaId: `idea:${runId}:short-urgent`,
+        title: "Run short serving goal",
+        priority: "urgent",
+        payload: { mode: "goal", targetGoalIds: ["short"] },
+        provenance: { producerKind: "teacher", producerId: "teacher" },
+      });
+      await rt.server.record.dispatch({
+        type: "idea.enqueued",
+        runId,
+        ideaId: `idea:${runId}:build-ready`,
+        title: "Verify sm70-build prerequisite first",
+        priority: "high",
+        payload: { mode: "goal", targetGoalIds: ["sm70-build"] },
+        provenance: { producerKind: "teacher", producerId: "teacher" },
+      });
+
+      // Verify runs.get excludes ghost lane-2 when workerLanes=1
+      const detailSeeded = (await rt.server.door.execute("runs.get", { runId }, auth)) as {
+        lanes?: Array<{ laneId: string }>;
+      };
+      assert.equal(
+        detailSeeded.lanes?.some((l) => l.laneId === "lane-2"),
+        false,
+        "runs.get must omit ghost lane-2 beyond workerLanes=1",
+      );
+
+      // Resume run -> Turn 1 runs, MUST reassign lane-1 from `short` -> `sm70-build` and claim `build-ready`
+      await rt.server.door.execute("runs.resume", { runId }, auth);
+      await waitFor(
+        () =>
+          Object.values(rt.server.record.getState().needs).some(
+            (n) => n.runId === runId && n.kind === "worker_blocked" && n.status === "open",
+          ),
+        12_000,
+        "worker_blocked need opened on turn 1",
+      );
+
+      assert.equal(
+        rt.server.record.getState().runs[runId]?.lanes["lane-1"]?.activeGoalId,
+        "sm70-build",
+        "lane-1 with WIP on dependency-blocked `short` must drop back to unmet prerequisite `sm70-build`",
+      );
+      assert.ok(
+        seenPrompts[0]?.includes("Verify sm70-build prerequisite first"),
+        `lane-1 must claim ready sm70-build idea ahead of dependency-blocked short idea; got prompt: ${seenPrompts[0]?.slice(0, 400)}`,
+      );
+
+      // Trigger Teacher once while ghost lane-2 exists in RunState.lanes -> Teacher prompt MUST NOT mention lane-2
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tch-ghost-check",
+        leaseUntil: clock.now() + 60_000,
+        reason: "manual",
+      });
+      await waitFor(() => teacherPrompts.length >= 1, 8_000, "teacher completed");
+      assert.equal(
+        teacherPrompts[0]?.includes("- lane-2 ("),
+        false,
+        `Teacher prompt must omit ghost lane-2 beyond workerLanes=1; got:\n${teacherPrompts[0]}`,
+      );
+
+      // Resolve worker_blocked need with `resume` -> MUST clear stale Teacher directive AND open a NEW session ID!
+      const openBlocker = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === runId && n.kind === "worker_blocked" && n.status === "open",
+      );
+      assert.ok(openBlocker);
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: openBlocker.needId, resolution: "resume" },
+        auth,
+      );
+      await waitFor(() => workerSessions.length >= 2, 8_000, "turn 2 started after resume");
+      assert.notEqual(
+        workerSessions[1],
+        workerSessions[0],
+        "resolving worker_blocked with resolution=resume must bump lane session generation to a fresh session",
+      );
+      assert.equal(
+        seenPrompts[1]?.includes("Remain paused awaiting operator resolution"),
+        false,
+        "resumed worker prompt must not carry stale Teacher pause directive",
+      );
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

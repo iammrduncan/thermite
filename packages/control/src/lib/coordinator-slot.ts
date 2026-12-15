@@ -14,6 +14,8 @@ export interface LaneHandle {
   readonly laneScope: TaskScope;
   /** Mutable draining flag toggled on live scale-down (`next_attempt`) and cleared on scale-back-up (`4 -> 3 -> 4`). */
   draining: boolean;
+  /** Set when `ensureLaneSpawned` arrives while this lane handle is mid-exit after pausing on a Need. */
+  respawnRequested?: boolean;
   activeTurn?: AbortController;
   done: Promise<void>;
 }
