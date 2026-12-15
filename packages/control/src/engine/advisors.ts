@@ -945,10 +945,25 @@ function buildRunSummaryContext(
     }
     if (lane.lastPreview) {
       const lp = lane.lastPreview;
-      parts.push(`lastPreview=${lp.outcome}(tree=${lp.treeHash.slice(0, 7)})`);
+      parts.push(
+        `lastPreview=${lp.outcome}(tree=${lp.treeHash.slice(0, 7)}${
+          lp.failedStepId ? `, failedStep=${lp.failedStepId}` : ""
+        })`,
+      );
     }
     if (parts.length > 0) {
       laneFocusLines.push(`- ${lane.laneId} (${lane.status}): ${parts.join(", ")}`);
+      if (lane.lastPreview?.error) {
+        const stepTag = lane.lastPreview.failedStepId ? `[${lane.lastPreview.failedStepId}] ` : "";
+        laneFocusLines.push(
+          `  lastPreviewError: ${stepTag}${M.sanitizeJobExcerpt(lane.lastPreview.error, 400).replace(/\n+/g, " | ")}`,
+        );
+      }
+      if (lane.wipSummary) {
+        laneFocusLines.push(
+          `  wipSummary: ${M.sanitizeJobExcerpt(lane.wipSummary, 300).replace(/\n+/g, " | ")}`,
+        );
+      }
     }
   }
   if (laneFocusLines.length > 0) {
@@ -1052,7 +1067,7 @@ function roleInstructions(
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
     step3,
-    "4. Watch for refusal stubs or missing-interface stalls (workers exiting because a CLI flag, telemetry endpoint, or runtime hook is absent): remind workers they own editable_paths and enqueue concrete implementation ideas targeting the underlying runtime/source files rather than warning them away from implementing missing hooks. For genuine external blockers outside editable_paths (missing external assets, broken container environment, impossible spec, or external dependencies), NEVER instruct workers to spam propose_idea — workers now have the escalate_blocker tool to pause their lane and open an operator worker_blocked Need at 0 Judge cost.",
+    "4. Watch for refusal stubs, missing-interface stalls, or over-cautious capability-gate refusal loops (workers exiting, reverting, or spending zero-edit turns because a CLI flag, telemetry endpoint, runtime hook, or target-arch/admission/version guard inside editable_paths blocks the campaign objective): remind workers they own editable_paths and are expected to implement the real underlying support (kernels, fallbacks, hooks) and update the corresponding guards once backed by real code — give concrete incremental next steps (e.g. single-file compile checks with run_probe or fast run_experiment with check: false before a final check: true) rather than warning them away from implementing missing support. For genuine external blockers strictly outside editable_paths (missing external assets, broken container environment, impossible spec, or external dependencies), NEVER instruct workers to spam propose_idea — workers have the escalate_blocker tool to pause their lane and open an operator worker_blocked Need at 0 Judge cost.",
     "5. Emit a concise, self-contained set of current scoped directives (avoid, focus, constraint) via submit_advisor_output. Your new directives supersede prior teacher directives while owner/operator directives stay sticky.",
   ].join(" ");
 }

@@ -887,6 +887,72 @@ describe("P1.3 Periodic Bounded Teacher, Frontier Pinning, Directives & worker_p
     assert.equal(tAfterWork.state.runs["run-1"]?.teacherRun?.reason, "periodic");
   });
 
+  it("includes scrubbed lastPreview.error, failedStepId, and wipSummary in Stage 2 worker_blocked Need evidence", () => {
+    let s = setupRun({ config: { mode: "goal" }, now: 1_000 });
+    s = reduce(
+      s,
+      { type: "lane.goal_assigned", runId: "run-1", laneId: "lane-1", goalId: "short" },
+      1_050,
+    ).state;
+    s = reduce(
+      s,
+      {
+        type: "lane.wip_updated",
+        runId: "run-1",
+        laneId: "lane-1",
+        workingPhase: "working",
+        wipSummary:
+          "Kernel image gated to min_sm=80; bearer Authorization=Bearer sk-secret-1234567890",
+        lastPreview: {
+          treeHash: "tree-abc",
+          commitRef: "commit-abc",
+          targetGoalId: "short",
+          outcome: "invalid",
+          buildPassed: true,
+          checkPassed: true,
+          passedGoalIds: [],
+          failedGoalIds: ["short"],
+          errorHash: "err-empty-img",
+          error: "error: empty GPU image (Bearer sk-secret-1234567890)",
+          failedStepId: "short",
+          at: 1_100,
+        },
+        noSubmitTurns: 7,
+      },
+      1_100,
+    ).state;
+
+    // 8th turn without verified submission trips Stage 2 worker_blocked Need
+    const blocked = reduce(
+      s,
+      {
+        type: "lane.wip_updated",
+        runId: "run-1",
+        laneId: "lane-1",
+        workingPhase: "working",
+        incrementNoSubmitTurns: true,
+      },
+      1_200,
+    );
+    const need = Object.values(blocked.state.needs).find(
+      (n) => n.runId === "run-1" && n.kind === "worker_blocked" && n.status === "open",
+    );
+    assert.ok(need, "Stage 2 stagnation must open a worker_blocked Need");
+    assert.ok(
+      need.blocker?.evidence.includes("[short] error: empty GPU image"),
+      `blocker.evidence must include failedStepId and lastPreview.error; got: ${need.blocker?.evidence}`,
+    );
+    assert.ok(
+      need.blocker?.evidence.includes("Kernel image gated to min_sm=80"),
+      `blocker.evidence must include wipSummary; got: ${need.blocker?.evidence}`,
+    );
+    assert.equal(
+      need.blocker?.evidence.includes("sk-secret-1234567890"),
+      false,
+      "blocker.evidence must redact secret-shaped tokens",
+    );
+  });
+
   it("isolates worker_preview jobs from Breaker 2 (build_loop), wipStreak, AttemptState, and attempt.aborted", () => {
     let s = setupRun({ config: { identicalBuildLimit: 2 }, now: 1_000 });
     s = reduce(

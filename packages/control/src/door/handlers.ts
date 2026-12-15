@@ -3456,6 +3456,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                   ...(judgeLabel !== undefined ? { judgeLabel } : {}),
                   judgeUntouched,
                   ...(lp.errorHash !== undefined ? { errorHash: lp.errorHash } : {}),
+                  ...(lp.error !== undefined ? { error: lp.error } : {}),
+                  ...(lp.failedStepId !== undefined ? { failedStepId: lp.failedStepId } : {}),
                   at: Math.max(0, Math.trunc(lp.at)),
                 };
               })()
@@ -3493,6 +3495,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(judgeDeviceLabel !== undefined ? { judgeDeviceLabel } : {}),
             ...(l.wipCommitRef !== undefined ? { wipCommitRef: l.wipCommitRef } : {}),
             ...(l.wipTreeHash !== undefined ? { wipTreeHash: l.wipTreeHash } : {}),
+            ...(l.wipSummary !== undefined ? { wipSummary: l.wipSummary } : {}),
             ...(l.wipTurns !== undefined ? { wipTurns: Math.max(0, Math.trunc(l.wipTurns)) } : {}),
             ...(lastPreview !== undefined ? { lastPreview } : {}),
             ...(l.noSubmitTurns !== undefined

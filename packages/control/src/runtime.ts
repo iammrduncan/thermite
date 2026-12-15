@@ -1567,11 +1567,11 @@ export function buildWorkerPrompts(
     (run.config.parallelism?.workerMaxRegressionPct ?? DEFAULT_WORKER_MAX_REGRESSION_PCT) * 100,
   );
   const probeHint = extra?.workerProbeEnabled
-    ? " You may also call run_probe({ command, timeoutMs? }) for offline diagnostic commands on the worker device (never satisfies the submit_attempt gate)."
+    ? " Use local search_files/read_file for code search; you may also call run_probe({ command, timeoutMs? }) for walled remote container diagnostics such as single-file compiler or GPU checks (default timeoutMs=120000 includes container checkout/boot; never satisfies the submit_attempt gate)."
     : "";
   const previewNote = extra?.enableWorkerPreview
     ? manifest.mode === "goal"
-      ? ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ goalId: "${focusGoalId ?? "<activeGoalId>"}", build: true, check: true }) (build and check default to true) before calling submit_attempt({ goalId: "${focusGoalId ?? "<activeGoalId>"}", summary }).${probeHint}`
+      ? ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ goalId: "${focusGoalId ?? "<activeGoalId>"}", build: true, check: true }) (build and check default to true; pass check: false during fast build/runtime debugging, then run check: true right before calling submit_attempt({ goalId: "${focusGoalId ?? "<activeGoalId>"}", summary })).${probeHint}`
       : ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ ideaId: "${focusIdeaId ?? "<ideaId>"}" }) (lazily caches a worker-device baseline and enforces the ${maxRegressPct}% soft regression guard) before calling submit_attempt({ ideaId: "${focusIdeaId ?? "<ideaId>"}", summary }) or discard_wip({ reason, ideaId }).${probeHint}`
     : "";
   const explicitLoopGuide =
@@ -1580,7 +1580,7 @@ export function buildWorkerPrompts(
       : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) for genuine external blockers.`;
   const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with list_attempts and read_attempt_diff/read_attempt_logs (accepts full ID or >= 6-char prefix), enqueue follow-up leads with propose_idea, and apply concrete edits inside editable_paths using edit_file or write_file.${previewNote} ${explicitLoopGuide}`;
   const remoteExecNote =
-    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs — diagnose the code and runner feedback and apply concrete code fixes (use escalate_blocker only when remote runner evidence proves an unfixable missing asset or broken container environment). Never fabricate fake metrics or synthetic receipts, AND never submit refusal stubs that unconditionally raise/exit because a runtime, CLI, or telemetry hook does not exist yet: you own the code inside editable_paths, so implement any missing runtime, CLI, or telemetry hooks directly in source and wire the harness to execute real verification.";
+    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, and never waste turns emitting zero-edit text-only refusals repeating a known blocker — either make concrete incremental code/verification progress inside editable_paths or (strictly when remote runner evidence proves an unfixable external missing asset or broken container environment outside editable_paths) call escalate_blocker once. Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end.";
 
   const envParts: string[] = [];
   for (const m of manifest.runtime?.mounts ?? []) {
@@ -1643,7 +1643,7 @@ export function buildWorkerPrompts(
     }
   }
 
-  if (lane?.wipCommitRef || extra?.wipHandoff) {
+  if (lane?.wipCommitRef || lane?.lastPreview || extra?.wipHandoff) {
     const lp = lane?.lastPreview;
     const lpDesc = lp
       ? `lastPreview=${lp.outcome} (tree=${lp.treeHash.slice(0, 10)}${
@@ -1661,6 +1661,10 @@ export function buildWorkerPrompts(
       : "Active Lane WIP Draft (already loaded in your worktree — continue iterating from here):";
     contextLines.push(
       `${handoffHeader}\n- draftCommit=${lane?.wipCommitRef ? lane.wipCommitRef.slice(0, 12) : "clean"}, wipTurns=${lane?.wipTurns ?? 0}, noSubmitTurns=${lane?.noSubmitTurns ?? 0}, ${lpDesc}${
+        lp?.error
+          ? `\n- lastPreviewError: ${lp.failedStepId ? `[${lp.failedStepId}] ` : ""}${lp.error.replace(/\n+/g, " | ")}`
+          : ""
+      }${
         lane?.wipSummary ? `\n- lastSummary: ${lane.wipSummary}` : ""
       }\n- Next: verify with run_experiment and conclude via submit_attempt, discard_wip, or escalate_blocker.`,
     );

@@ -1708,4 +1708,212 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("failed run_experiment populates lastPreview.error + failedStepId in runs.get, Teacher prompt, and resumed worker prompt", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-preview-diag-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const clock = createFakeClock();
+    const auth = OWNER_AUTH(clock.now());
+    const dataDir = path.join(tmp, "data");
+    const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "preview-diag-repo");
+    const repoPath = origin.bareRepoPath;
+
+    const teacherPrompts: string[] = [];
+    const workerPrompts: string[] = [];
+    const workerInstructions: string[] = [];
+    let workerTurn = 0;
+    let releaseTurn2: (() => void) | undefined;
+    const turn2Hold = new Promise<void>((resolve) => {
+      releaseTurn2 = resolve;
+    });
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      clock,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      trialPollMs: 10,
+      harness: makeHarness(async (spec, prompt, turnOpts) => {
+        if (spec.role === "teacher") {
+          teacherPrompts.push(prompt);
+          const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+          await submit?.execute(
+            {
+              summary: "Saw exact preview error",
+              directives: [
+                {
+                  kind: "focus",
+                  laneId: "lane-1",
+                  instruction: "Port the missing SM70 kernel image.",
+                },
+              ],
+            },
+            { callId: "t-diag", signal: new AbortController().signal },
+          );
+          return { text: "teacher done" };
+        }
+        workerTurn += 1;
+        workerPrompts.push(prompt);
+        workerInstructions.push(spec.instructions);
+        if (workerTurn === 1) {
+          const runExp = spec.tools.find((t) => t.name === "run_experiment");
+          assert.ok(runExp, "run_experiment tool must be exposed");
+          await runExp.execute(
+            { goalId: "short", build: true, check: false },
+            { callId: "exp-1", signal: new AbortController().signal },
+          );
+          return {
+            text: "Short preview failed because the SM70 image omits min_sm=80 kernels; preparing incremental port.",
+          };
+        }
+        await Promise.race([
+          turn2Hold,
+          new Promise<void>((resolve) => {
+            if (turnOpts?.signal?.aborted) resolve();
+            else turnOpts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        return { text: "" };
+      }),
+    });
+    try {
+      const { machineId } = await enrollMockRunner(
+        rt,
+        bus,
+        auth,
+        "m-preview-diag",
+        async (mid, payload, port) => {
+          await port.publishJobResult({
+            jobId: payload.jobId,
+            machineId: mid,
+            outcome: "invalid",
+            error: "native server exited (1): empty GPU image",
+            stepResults: [
+              { id: "build", kind: "build", outcome: "ok", exitCode: 0, durationMs: 50 },
+              {
+                id: "short",
+                kind: "goal",
+                outcome: "invalid",
+                exitCode: 1,
+                durationMs: 25,
+                error: "error: empty GPU image: this binary was built without kernels",
+              },
+            ],
+          });
+        },
+      );
+
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prov-diag",
+        kind: "ollama",
+        name: "Mock Diag",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const yaml = [
+        "name: preview-diag-observability",
+        "mode: goal",
+        "device: cpu",
+        "objective: Port target kernels to SM70 and pass short serving.",
+        "build: echo build",
+        "check: echo check",
+        "goals:",
+        "  - id: short",
+        "    run: echo short",
+        "editable_paths: ['src/**']",
+        "parallelism:",
+        "  workerLanes: 1",
+        "git: { onChampion: none }",
+      ].join("\n");
+
+      const created = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "preview-diag-observability", repoUrl: repoPath, yaml },
+        auth,
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: created.campaignId,
+          models: { default: { providerId: prov.id, modelId: "test-model" } },
+          resources: {
+            pools: [{ poolId: "shared-cpu", role: "shared", machineId, deviceIds: ["cpu-0"] }],
+          },
+          parallelism: { workerLanes: 1 },
+          teacherIntervalMs: 0,
+        },
+        auth,
+      );
+      const { runId } = started;
+
+      await waitFor(() => workerTurn >= 2, 10_000, "worker completed turn 1 and started turn 2");
+
+      // 1. Trigger Teacher while run is running -> Teacher MUST see both lastPreviewError and wipSummary!
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tch-diag-obs",
+        leaseUntil: clock.now() + 60_000,
+        reason: "manual",
+      });
+      await waitFor(() => teacherPrompts.length >= 1, 8_000, "teacher saw preview diagnostic");
+      await rt.server.door.execute("runs.pause", { runId, reason: "inspect" }, auth);
+
+      // 2. runs.get projects lastPreview.error, lastPreview.failedStepId, and wipSummary
+      const detail = (await rt.server.door.execute("runs.get", { runId }, auth)) as {
+        lanes?: Array<{
+          laneId: string;
+          wipSummary?: string;
+          lastPreview?: { error?: string; failedStepId?: string };
+        }>;
+      };
+      const lane1 = detail.lanes?.find((l) => l.laneId === "lane-1");
+      assert.equal(lane1?.lastPreview?.failedStepId, "short");
+      assert.ok(
+        lane1?.lastPreview?.error?.includes("empty GPU image"),
+        `runs.get must project lastPreview.error; got: ${JSON.stringify(lane1?.lastPreview)}`,
+      );
+      assert.ok(
+        lane1?.wipSummary?.includes("min_sm=80"),
+        `runs.get must project wipSummary; got: ${lane1?.wipSummary}`,
+      );
+
+      // 3. Turn 2 worker prompt includes lastPreviewError AND anti-refusal / incremental check:false guidance
+      assert.ok(
+        workerPrompts[1]?.includes("lastPreviewError: [short] error: empty GPU image"),
+        `turn 2 worker prompt must include lastPreviewError; got:\n${workerPrompts[1]}`,
+      );
+      assert.match(workerInstructions[0] ?? "", /zero-edit text-only refusals/i);
+      assert.match(workerInstructions[0] ?? "", /check: false/i);
+
+      // 4. Verify Teacher prompt received both lastPreviewError and wipSummary!
+      assert.ok(
+        teacherPrompts[0]?.includes("lastPreviewError: [short] error: empty GPU image"),
+        `Teacher prompt must include lastPreviewError; got:\n${teacherPrompts[0]}`,
+      );
+      assert.ok(
+        teacherPrompts[0]?.includes(
+          "wipSummary: Short preview failed because the SM70 image omits min_sm=80",
+        ),
+        `Teacher prompt must include lane wipSummary; got:\n${teacherPrompts[0]}`,
+      );
+    } finally {
+      releaseTurn2?.();
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

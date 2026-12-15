@@ -1,3 +1,4 @@
+import { sanitizeJobExcerpt } from "./diagnostics.ts";
 import { buildEventPublishEffect, type Effect, liveEffect } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
@@ -680,12 +681,24 @@ export function evaluateLaneStagnationBreaker(
       laneId: lane.laneId,
       ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
     };
+    const evidenceParts = [detail];
+    const previewErr = lane.lastPreview?.error
+      ? sanitizeJobExcerpt(lane.lastPreview.error, 400)
+      : "";
+    if (previewErr) {
+      const stepTag = lane.lastPreview?.failedStepId ? `[${lane.lastPreview.failedStepId}] ` : "";
+      evidenceParts.push(`Last preview error: ${stepTag}${previewErr}`);
+    }
+    const wipNote = lane.wipSummary ? sanitizeJobExcerpt(lane.wipSummary, 300) : "";
+    if (wipNote) {
+      evidenceParts.push(`Latest worker note: ${wipNote}`);
+    }
     const blocker: T.NeedBlockerDetail = {
       category: "other",
       laneId: lane.laneId,
       ...(lane.activeGoalId ? { goalId: lane.activeGoalId } : {}),
       ...(lane.workerDeviceLabel ? { deviceLabel: lane.workerDeviceLabel } : {}),
-      evidence: detail,
+      evidence: evidenceParts.join("\n"),
       judgeJobsWasted: 0,
     };
     return {

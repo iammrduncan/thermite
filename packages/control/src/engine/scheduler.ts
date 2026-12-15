@@ -1976,7 +1976,7 @@ function packMetrics(
 }
 
 const PROBE_MAX_OUTPUT_BYTES = 60 * 1024;
-const PROBE_DEFAULT_TIMEOUT_MS = 60_000;
+const PROBE_DEFAULT_TIMEOUT_MS = 120_000;
 const PROBE_MAX_TIMEOUT_MS = 300_000;
 const BLOCKER_CATEGORIES_SET = new Set<M.BlockerCategory>([
   "missing_asset",
@@ -3222,6 +3222,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               `goal:${pOpts.goal.id}:${res.outcome}`,
             ])
           : undefined;
+        const rawPreviewErr =
+          firstFailedStep?.error?.trim() ||
+          firstFailedStep?.detail?.trim() ||
+          evalRes.goalChecks.find((c) => !c.passed)?.detail?.trim() ||
+          res.error?.trim() ||
+          "";
+        const previewError =
+          previewFailed && rawPreviewErr ? M.sanitizeJobExcerpt(rawPreviewErr, 600) : undefined;
+        const previewFailedStepId = previewFailed
+          ? (firstFailedStep?.id ?? failedGoalIds[0])
+          : undefined;
         const readyToSubmit =
           !previewFailed &&
           (!hasBuildCmd || buildPassed === true) &&
@@ -3243,6 +3254,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           machineId: previewMachineId,
           deviceLabel: workerDeviceLabel,
           ...(previewErrorHash ? { errorHash: previewErrorHash } : {}),
+          ...(previewError ? { error: previewError } : {}),
+          ...(previewFailedStepId ? { failedStepId: previewFailedStepId } : {}),
           at: now(),
         };
         const wipRes = await dispatch({
@@ -3411,7 +3424,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                         check: {
                           type: "boolean",
                           description:
-                            "Run the check step (defaults to true; submit_attempt requires checkPassed === true when campaign defines check).",
+                            "Run the check step (defaults to true; pass check: false during fast build/runtime debugging iterations, then run check: true right before submit_attempt, which requires checkPassed === true when campaign defines check).",
                         },
                       }
                     : {
@@ -3431,7 +3444,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                         check: {
                           type: "boolean",
                           description:
-                            "Run the check step (defaults to true; submit_attempt requires checkPassed === true when campaign defines check).",
+                            "Run the check step (defaults to true; pass check: false during fast build/runtime debugging iterations, then run check: true right before submit_attempt, which requires checkPassed === true when campaign defines check).",
                         },
                       }),
                 },
@@ -3839,6 +3852,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       `hc:${liveActiveIdeaId}:${res.outcome}`,
                     ])
                   : undefined;
+                const rawPreviewErr =
+                  firstFailedStep?.error?.trim() ||
+                  firstFailedStep?.detail?.trim() ||
+                  guardViolations?.map((v) => v.reason).join("; ") ||
+                  res.error?.trim() ||
+                  "";
+                const previewError =
+                  previewFailed && rawPreviewErr
+                    ? M.sanitizeJobExcerpt(rawPreviewErr, 600)
+                    : undefined;
+                const previewFailedStepId = previewFailed ? firstFailedStep?.id : undefined;
                 const readyToSubmit =
                   !previewFailed &&
                   (!hasBuildCmd || buildPassed === true) &&
@@ -3861,6 +3885,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   machineId: previewMachineId,
                   deviceLabel: workerDeviceLabel,
                   ...(previewErrorHash ? { errorHash: previewErrorHash } : {}),
+                  ...(previewError ? { error: previewError } : {}),
+                  ...(previewFailedStepId ? { failedStepId: previewFailedStepId } : {}),
                   at: now(),
                 };
                 const wipRes = await dispatch({
@@ -3936,7 +3962,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               extraTools.push({
                 name: "run_probe",
                 description:
-                  "Run a walled offline diagnostic command on the worker/shared device (--network=none, public mounts only, zero hidden tests/mounts). Output is capped at 60 KiB. NEVER satisfies the submit_attempt verification gate — always run run_experiment before submit_attempt.",
+                  "Run a walled offline diagnostic command inside the remote worker container (--network=none, public mounts only, zero hidden tests/mounts). Use local search_files/read_file for code search instead of run_probe; use run_probe for remote compiler/toolchain/GPU checks (e.g. compiling a single source file or inspecting device/runtime state). timeoutMs defaults to 120000 and includes container checkout/boot overhead (~30-60s on large repos; max 300000). Output is capped at 60 KiB. NEVER satisfies the submit_attempt verification gate — always run run_experiment before submit_attempt.",
                 inputSchema: {
                   type: "object",
                   properties: {

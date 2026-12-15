@@ -1443,6 +1443,8 @@ export const LaneLastPreviewSchema = o({
   judgeLabel: opt,
   judgeUntouched: ob,
   errorHash: opt,
+  error: opt,
+  failedStepId: opt,
   at: nnInt,
 });
 export const LaneShelvedWipSchema = o({
@@ -1484,6 +1486,7 @@ const RunLane = o({
   judgeDeviceLabel: opt,
   wipCommitRef: opt,
   wipTreeHash: opt,
+  wipSummary: opt,
   wipTurns: uInt,
   lastPreview: LaneLastPreviewSchema.optional(),
   noSubmitTurns: uInt,

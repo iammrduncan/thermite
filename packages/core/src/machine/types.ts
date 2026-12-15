@@ -220,6 +220,10 @@ export type LaneLastPreview = R<{
   judgeLabel?: string;
   judgeUntouched?: boolean;
   errorHash?: string;
+  /** Bounded, scrubbed excerpt of the first failing step / job error from this worker preview. */
+  error?: string;
+  /** Step identifier (`build`, `check`, or goal ID) that first failed in this worker preview. */
+  failedStepId?: string;
   at: number;
 }>;
 export type LaneShelvedWip = R<{
