@@ -2,7 +2,8 @@
   "id": "worker-verified-submission",
   "title": "Worker-Verified Submission Loop (Goal + Hill-Climb)",
   "summary": "Unified Lab Bench (Worker Device) -> Tree-Hash Gate -> Courtroom (Judge Device) workflow across Goal and Hill-Climb runs, surfaced inline inside existing Run views with zero new Core nav slots and zero new Run tabs.",
-  "phaseDoc": "docs/plan/v1/phases/worker-verified-submission.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/worker-verified-submission.md",
+  "archivedAt": "2026-12-15",
   "baseCommit": "896eb1533b1c0edbb357d95b7dabd28949c73fd3",
   "defaultScenario": "active-lab",
   "tabs": [

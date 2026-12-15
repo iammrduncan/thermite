@@ -2,7 +2,8 @@
   "id": "notebooks",
   "title": "Core Notebooks Plugin — Option C (Notebook 7 + Jupyter Server API)",
   "summary": "Bundled core plugin (core: true) exposing standard Jupyter Server REST/WS API on Control, embedding single-document Jupyter Notebook 7 inside Thermite's Magnesium workbench chrome, and supporting VS Code remote GPU kernels over NATS.",
-  "phaseDoc": "docs/plan/v1/phases/notebooks.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/notebooks.md",
+  "archivedAt": "2026-12-15",
   "baseCommit": "3e1f0844a10c73d54ca2a4fd71880ba10dab39cc",
   "defaultScenario": "active-lab",
   "tabs": [

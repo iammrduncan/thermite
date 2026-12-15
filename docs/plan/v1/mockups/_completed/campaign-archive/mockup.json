@@ -2,7 +2,8 @@
   "id": "campaign-archive",
   "title": "Campaign / Run Archive (Left Nav & Overflow Menu)",
   "summary": "Archive campaigns/runs by right-clicking an item in the left nav or via the ... overflow menu on the campaign page. Archived runs stay hidden from the left nav rail and remain findable and restorable on the Campaigns list.",
-  "phaseDoc": "docs/plan/v1/phases/campaign-archive.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/campaign-archive.md",
+  "archivedAt": "2026-12-15",
   "baseCommit": "d464100dd1012c4bd75b87d965d23d615542f9d6",
   "defaultScenario": "active-lab",
   "tabs": [
