@@ -7,6 +7,7 @@ import type {
   DeviceRuntimeHints,
   DeviceSelfTestContext,
   DeviceSelfTestReport,
+  WallBoundary,
 } from "@thermite/core/plugin";
 import {
   CONTAINER_MPS_PIPE_DIR,
@@ -49,6 +50,38 @@ export const CUDA_MPS_SOFT_NOTICE =
   "SM % and VRAM capped via NVIDIA MPS; shared GPU fault domain and L2/PCIe bandwidth";
 export const CUDA_UNISOLATED_TIME_SLICE_NOTICE =
   "UNISOLATED_GPU_SHARE: cooperative CUDA time-slicing only; zero hardware VRAM/SM enforcement";
+
+/**
+ * Inside CDI container walls (`--device nvidia.com/gpu=<hostIdx>`), the OCI runtime mounts
+ * ONLY the allocated physical GPU(s), so CUDA re-indexes them inside the container as
+ * ordinals `0..N-1`. Keeping host indices (e.g. `CUDA_VISIBLE_DEVICES=1` for `cuda-1`)
+ * masks out the container's only GPU (`cuInit: CUDA_ERROR_NO_DEVICE`).
+ *
+ * Remaps numeric `CUDA_VISIBLE_DEVICES` lists to `0..N-1` strictly when running inside a
+ * container wall with physical `nvidia.com/gpu=<idx>` CDI devices. Host walls and MIG UUIDs
+ * (`MIG-...`) are preserved untouched.
+ */
+export function remapContainerCudaEnv(
+  env: Readonly<Record<string, string>>,
+  containerDevices: readonly string[],
+  wallBoundary: WallBoundary,
+): Readonly<Record<string, string>> {
+  if (wallBoundary !== "container") return env;
+  const rawVisible = env.CUDA_VISIBLE_DEVICES?.trim();
+  if (!rawVisible) return env;
+  const physicalCdiCount = containerDevices.filter((d) =>
+    /^nvidia\.com\/gpu=\d+$/.test(d.trim()),
+  ).length;
+  if (physicalCdiCount === 0) return env;
+  const parts = rawVisible
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0 || !parts.every((p) => /^\d+$/.test(p))) return env;
+  const localOrdinals = Array.from({ length: physicalCdiCount }, (_, i) => String(i)).join(",");
+  if (localOrdinals === rawVisible) return env;
+  return { ...env, CUDA_VISIBLE_DEVICES: localOrdinals };
+}
 
 type R1 = { index: string; id: string; name: string; mem?: number; used?: number };
 type Row = Readonly<R1 & { util?: number; temp?: number; driver?: string }>;

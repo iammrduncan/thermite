@@ -1940,6 +1940,31 @@ describe("Runner Notebooks M2 — Chunker, Bridge, Egress Proxy, Wall, Bus & Sup
         assert.equal(modes.sessionDir, 0o700, "parent sessionDir must remain 0700 host-private");
         assert.equal(modes.ipcDir, 0o755, "container-mounted ipcDir must allow non-root UID");
         assert.equal(modes.sock, 0o666, "container-mounted bridge.sock must allow non-root UID");
+
+        // Single non-zero GPU (cuda-1) inside CDI container must remap CUDA_VISIBLE_DEVICES to "0"
+        seenZoneSpec = null;
+        seenPreflightEnv = undefined;
+        const replySingle = await bus.dispatchCtrl({
+          reqId: "req-single-cuda1",
+          type: "session.start",
+          sessionId: "s-cuda1-only",
+          notebookId: "nb-cuda1",
+          deviceIds: ["cuda-1"],
+          milliShare: 1000,
+          networkMode: "none",
+          workspaceMode: "persistent",
+          idleTimeoutSec: 1800,
+        });
+        assert.equal(replySingle.ok, false);
+        const singleZoneSpec = seenZoneSpec as P.ZoneSpec | null;
+        assert.ok(singleZoneSpec);
+        assert.deepEqual(singleZoneSpec.devices, ["nvidia.com/gpu=1"]);
+        const singlePreflightEnv = seenPreflightEnv as Readonly<Record<string, string>> | undefined;
+        assert.equal(
+          singlePreflightEnv?.CUDA_VISIBLE_DEVICES,
+          "0",
+          "single cuda-1 notebook inside CDI container must see CUDA_VISIBLE_DEVICES=0",
+        );
       } finally {
         await sup.stop();
       }

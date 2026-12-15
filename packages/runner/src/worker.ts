@@ -30,6 +30,7 @@ import {
   normalizeDeviceAllocateOptions,
   parseLastLineHiddenFeedbackCategory,
   parseLastLineMetrics,
+  remapContainerCudaEnv,
 } from "./devices/index.ts";
 import { fetchCommitFromControl } from "./git-fetch.ts";
 import type * as N from "./nats.ts";
@@ -1519,11 +1520,16 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         !isCleanRoom && wall.capabilities.boundary === "container" && job.runtime?.buildCache?.env
           ? job.runtime.buildCache.env
           : {};
+      const effectiveAllocEnv = remapContainerCudaEnv(
+        alloc.env,
+        alloc.containerDevices,
+        wall.capabilities.boundary,
+      );
       const env: Record<string, string> = {
         ...resourceEnv,
         THERMITE_ATTEMPT_ARTIFACTS: artifactsEnvPath,
         ...hiddenEnv,
-        ...alloc.env,
+        ...effectiveAllocEnv,
         ...defaultBuildCacheEnv,
         ...(prepared?.env ?? {}),
         ...explicitBuildCacheEnv,

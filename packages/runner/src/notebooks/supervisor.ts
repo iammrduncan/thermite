@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import { isSafeNotebookWorkspaceVolumeName } from "@thermite/core/plugin";
-import { normalizeDeviceAllocateOptions } from "../devices/index.ts";
+import { normalizeDeviceAllocateOptions, remapContainerCudaEnv } from "../devices/index.ts";
 import { fetchCommitFromControl } from "../git-fetch.ts";
 import type { RunnerNotebookBus, RunnerUnsubscribe } from "../nats.ts";
 import { spawnInProcessGroup } from "../pgid.ts";
@@ -896,6 +896,11 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
         ? "python3"
         : opts.runtimePolicy?.notebookPythonBin?.trim() || "python3";
 
+      const effectiveAllocEnv = remapContainerCudaEnv(
+        alloc.env,
+        alloc.containerDevices,
+        opts.wall.capabilities.boundary,
+      );
       const baseEnv: Record<string, string> = {
         ...(isContainerWall
           ? {
@@ -906,7 +911,7 @@ export function createNotebookSupervisor(opts: NotebookSupervisorOptions): Noteb
               XDG_CACHE_HOME: "/tmp/.cache",
             }
           : {}),
-        ...alloc.env,
+        ...effectiveAllocEnv,
         ...(prepared?.env ?? {}),
         ...(cmd.mounts?.length ? { HF_HUB_OFFLINE: "1" } : {}),
         ...(repoDir && !isContainerWall ? { THERMITE_NB_REPO_DIR: repoDir } : {}),

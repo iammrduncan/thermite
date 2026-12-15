@@ -765,3 +765,158 @@ test("multi-step Goal execution emits structured stepId on RunnerLiveChunk while
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createRunnerWorker remaps physical CUDA_VISIBLE_DEVICES to container-local 0..N-1 inside CDI containers while keeping host indices and MIG UUIDs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-cuda-remap-"));
+  try {
+    const seenEnvs: Array<Record<string, string> | undefined> = [];
+    const baseWall = createHostTestWallPlugin();
+    const containerSpyWall: WallPlugin = {
+      ...baseWall,
+      id: "wall-container",
+      capabilities: { ...baseWall.capabilities, boundary: "container" },
+      async createZone(spec) {
+        const zone = await baseWall.createZone(spec);
+        return {
+          ...zone,
+          async exec(_argv, opts) {
+            seenEnvs.push(opts?.env ? { ...opts.env } : undefined);
+            return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+          },
+        };
+      },
+    };
+    const cudaPlugin: RunnerDevicePlugin = {
+      id: "device-cuda",
+      version: "1.0.0",
+      probe: async () => [
+        { id: "cuda-0", kind: "cuda", name: "GPU 0" },
+        { id: "cuda-1", kind: "cuda", name: "GPU 1" },
+        { id: "cuda-3", kind: "cuda", name: "GPU 3" },
+        { id: "cuda-0:mig-0", kind: "cuda", name: "GPU 0 MIG" },
+      ],
+      allocate: async (ids) => {
+        if (ids[0]?.includes(":mig-")) {
+          return {
+            deviceIds: ids,
+            env: {
+              THERMITE_DEVICE_IDS: ids.join(","),
+              CUDA_VISIBLE_DEVICES: "MIG-11111111-1111-1111-1111-111111111111",
+            },
+            containerDevices: ["nvidia.com/gpu=0:0"],
+            release: async () => {},
+          };
+        }
+        const indices = ids.map((id) => id.replace("cuda-", ""));
+        return {
+          deviceIds: ids,
+          env: {
+            THERMITE_DEVICE_IDS: ids.join(","),
+            CUDA_VISIBLE_DEVICES: indices.join(","),
+          },
+          containerDevices: indices.map((idx) => `nvidia.com/gpu=${idx}`),
+          release: async () => {},
+        };
+      },
+      checkDrained: async () => ({ drained: true }),
+      measure: async () => ({ ok: true }),
+      telemetry: async () => [],
+    };
+
+    const containerWorker = createRunnerWorker({
+      machineId: "m-cuda-c",
+      bus: createNoopBus(),
+      wall: containerSpyWall,
+      devicePlugins: [cudaPlugin],
+      workRoot: join(dir, "work-c"),
+    });
+
+    // 1. Single cuda-1 inside CDI container -> CUDA_VISIBLE_DEVICES remapped "1" -> "0"
+    const r1 = await containerWorker.processOne({
+      job: {
+        jobId: "job-cuda-1",
+        runId: "run-cuda",
+        kind: "worker_preview",
+        deviceIds: ["cuda-1"],
+        deadlineAt: Date.now() + 10_000,
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r1.outcome, "ok");
+    assert.equal(
+      seenEnvs[0]?.CUDA_VISIBLE_DEVICES,
+      "0",
+      "CDI container mounting only nvidia.com/gpu=1 must see CUDA_VISIBLE_DEVICES=0",
+    );
+    assert.equal(seenEnvs[0]?.THERMITE_DEVICE_IDS, "cuda-1");
+
+    // 2. Non-contiguous cuda-1 + cuda-3 inside CDI container -> CUDA_VISIBLE_DEVICES remapped "1,3" -> "0,1"
+    const r2 = await containerWorker.processOne({
+      job: {
+        jobId: "job-cuda-1-3",
+        runId: "run-cuda",
+        kind: "measure",
+        deviceIds: ["cuda-1", "cuda-3"],
+        deadlineAt: Date.now() + 10_000,
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r2.outcome, "ok");
+    assert.equal(seenEnvs[1]?.CUDA_VISIBLE_DEVICES, "0,1");
+    assert.equal(seenEnvs[1]?.THERMITE_DEVICE_IDS, "cuda-1,cuda-3");
+
+    // 3. MIG slice inside CDI container preserves its MIG UUID untouched
+    const r3 = await containerWorker.processOne({
+      job: {
+        jobId: "job-cuda-mig",
+        runId: "run-cuda",
+        kind: "measure",
+        deviceIds: ["cuda-0:mig-0"],
+        deadlineAt: Date.now() + 10_000,
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r3.outcome, "ok");
+    assert.equal(seenEnvs[2]?.CUDA_VISIBLE_DEVICES, "MIG-11111111-1111-1111-1111-111111111111");
+
+    // 4. Host wall keeps host GPU ordinal CUDA_VISIBLE_DEVICES="1"
+    const hostSpyWall: WallPlugin = {
+      ...baseWall,
+      async createZone(spec) {
+        const zone = await baseWall.createZone(spec);
+        return {
+          ...zone,
+          async exec(_argv, opts) {
+            seenEnvs.push(opts?.env ? { ...opts.env } : undefined);
+            return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+          },
+        };
+      },
+    };
+    const hostWorker = createRunnerWorker({
+      machineId: "m-cuda-h",
+      bus: createNoopBus(),
+      wall: hostSpyWall,
+      devicePlugins: [cudaPlugin],
+      workRoot: join(dir, "work-h"),
+    });
+    const r4 = await hostWorker.processOne({
+      job: {
+        jobId: "job-cuda-host-1",
+        runId: "run-cuda",
+        kind: "measure",
+        deviceIds: ["cuda-1"],
+        deadlineAt: Date.now() + 10_000,
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(r4.outcome, "ok");
+    assert.equal(seenEnvs[3]?.CUDA_VISIBLE_DEVICES, "1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
