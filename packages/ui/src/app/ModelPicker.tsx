@@ -10,6 +10,7 @@ import { ChevronDownIcon, ChevronRightIcon, PlusIcon, RefreshCwIcon, XIcon } fro
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import {
+  buildRunModelConfigPatch,
   countRoleOverrides,
   defaultModelFor,
   defaultProviderFor,
@@ -17,10 +18,16 @@ import {
   EFFORT_OPTIONS,
   formatEffort,
   formatModelShort,
+  hasModelSpecOverride,
   providerMarkEntry,
+  ROLE_EFFORT_OPTIONS,
+  type RoleEffortValue,
+  updateRoleSpecEffort,
+  updateRoleSpecModel,
 } from "./model-helpers.ts";
 
 export {
+  buildRunModelConfigPatch,
   countRoleOverrides,
   defaultModelFor,
   defaultProviderFor,
@@ -28,7 +35,12 @@ export {
   EFFORT_OPTIONS,
   formatEffort,
   formatModelShort,
+  hasModelSpecOverride,
   providerMarkEntry,
+  ROLE_EFFORT_OPTIONS,
+  type RoleEffortValue,
+  updateRoleSpecEffort,
+  updateRoleSpecModel,
 };
 
 type Pv = Api.ProviderRecord;
@@ -138,6 +150,46 @@ export function TeacherCadenceSelect({
         </P.NativeSelectOption>
       )}
     </M.Select>
+  );
+}
+
+function RoleEffortSelect({
+  id,
+  ariaLabel,
+  testId,
+  value,
+  disabled,
+  onChange,
+}: {
+  id: string;
+  ariaLabel: string;
+  testId: string;
+  value?: Api.ReasoningEffort;
+  disabled?: boolean;
+  onChange: (next: RoleEffortValue) => void;
+}) {
+  return (
+    <div className="flex items-center gap-2 sm:w-[104px] sm:shrink-0">
+      <label htmlFor={id} className="w-11 shrink-0 text-[11px] font-medium text-quiet sm:hidden">
+        Effort
+      </label>
+      <M.Select
+        id={id}
+        data-testid={testId}
+        aria-label={ariaLabel}
+        title="Thinking effort"
+        value={value ?? ""}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value as RoleEffortValue)}
+        className="max-w-none flex-1 sm:w-[104px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+      >
+        {ROLE_EFFORT_OPTIONS.map((opt) => (
+          <P.NativeSelectOption key={opt.value || "inherit"} value={opt.value}>
+            {opt.label}
+          </P.NativeSelectOption>
+        ))}
+      </M.Select>
+    </div>
   );
 }
 
@@ -417,6 +469,7 @@ export function CrossProviderModelBox({
   clearLabel,
   disabled,
   size = "sm",
+  preserveEffort = true,
 }: {
   providers: readonly Pv[];
   catalog?: Cat;
@@ -428,6 +481,7 @@ export function CrossProviderModelBox({
   clearLabel: string;
   disabled?: boolean;
   size?: "sm" | "md";
+  preserveEffort?: boolean;
 }) {
   const enabled = useMemo(() => providers.filter((p) => p.enabled), [providers]);
 
@@ -546,12 +600,12 @@ export function CrossProviderModelBox({
       }}
       onChange={(raw) => {
         if (!raw) {
-          onChange(undefined);
+          onChange(preserveEffort ? updateRoleSpecModel(value, undefined, undefined) : undefined);
           return;
         }
         const { providerId, modelId } = decodeComposite(raw);
         if (!modelId) {
-          onChange(undefined);
+          onChange(preserveEffort ? updateRoleSpecModel(value, undefined, undefined) : undefined);
           return;
         }
         const pickedPv =
@@ -560,7 +614,7 @@ export function CrossProviderModelBox({
           fallbackProvider ??
           defaultProviderFor(enabled);
         if (pickedPv) recordRecentModel(pickedPv.id, modelId);
-        onChange(toSpec(pickedPv, modelId));
+        onChange(updateRoleSpecModel(value, pickedPv, modelId));
       }}
     />
   );
@@ -569,15 +623,16 @@ export function CrossProviderModelBox({
 function cleanAdvisors(next: AdvCfg): AdvCfg | undefined {
   const teachers = next.teachers;
   const hasMeaningfulTeachers = Boolean(
-    teachers && (teachers.length > 1 || (teachers.length === 1 && teachers[0]?.modelId)),
+    teachers &&
+      (teachers.length > 1 || (teachers.length === 1 && hasModelSpecOverride(teachers[0]))),
   );
   const hasMultiTeachers = Boolean(teachers && teachers.length >= 2);
   const out: AdvCfg = {
     ...(hasMeaningfulTeachers ? { teachers } : {}),
-    ...(hasMultiTeachers && next.combiner?.modelId ? { combiner: next.combiner } : {}),
+    ...(hasMultiTeachers && hasModelSpecOverride(next.combiner) ? { combiner: next.combiner } : {}),
     ...(hasMultiTeachers && next.combinerEnabled === false ? { combinerEnabled: false } : {}),
-    ...(next.auditor?.modelId ? { auditor: next.auditor } : {}),
-    ...(next.reviewer?.modelId ? { reviewer: next.reviewer } : {}),
+    ...(hasModelSpecOverride(next.auditor) ? { auditor: next.auditor } : {}),
+    ...(hasModelSpecOverride(next.reviewer) ? { reviewer: next.reviewer } : {}),
   };
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -631,7 +686,7 @@ export function ModelPicker(p: {
 
   const setFallback = (next?: Spec) => {
     const { fallback: _f, ...rest } = p.value;
-    p.onChange(next ? { ...rest, fallback: next } : rest);
+    p.onChange(next?.modelId ? { ...rest, fallback: next } : rest);
   };
 
   const updateAdvisors = (mut: (cur: AdvCfg) => AdvCfg, clearLegacyAdvisor = false) => {
@@ -778,21 +833,41 @@ export function ModelPicker(p: {
         </P.CollapsibleTrigger>
         <P.CollapsibleContent className="flex flex-col gap-3 border-t px-3 py-2.5">
           <div className="flex flex-col gap-1">
-            <span className="inline-flex items-center gap-1.5">
-              <span className={LBL}>Worker</span>
-              <M.Info>{ROLE_HELP.worker}</M.Info>
-            </span>
-            <CrossProviderModelBox
-              providers={enabled}
-              catalog={p.catalog}
-              modelsCache={modelsCache}
-              fallbackProvider={prov}
-              value={p.value.roles?.worker}
-              placeholder="Same as run model"
-              clearLabel="Same as run model"
-              disabled={p.disabled}
-              onChange={setWorkerRole}
-            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5">
+                <span className={LBL}>Worker</span>
+                <M.Info>{ROLE_HELP.worker}</M.Info>
+              </span>
+              <label
+                htmlFor={`${id}-effort-worker`}
+                className="hidden w-[104px] shrink-0 text-[11px] font-medium text-quiet sm:block"
+              >
+                Effort
+              </label>
+            </div>
+            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+              <div className="min-w-0 flex-1">
+                <CrossProviderModelBox
+                  providers={enabled}
+                  catalog={p.catalog}
+                  modelsCache={modelsCache}
+                  fallbackProvider={prov}
+                  value={p.value.roles?.worker}
+                  placeholder="Same as run model"
+                  clearLabel="Same as run model"
+                  disabled={p.disabled}
+                  onChange={setWorkerRole}
+                />
+              </div>
+              <RoleEffortSelect
+                id={`${id}-effort-worker`}
+                testId="role-effort-worker"
+                ariaLabel="Worker reasoning effort"
+                value={p.value.roles?.worker?.effort}
+                disabled={p.disabled}
+                onChange={(ef) => setWorkerRole(updateRoleSpecEffort(p.value.roles?.worker, ef))}
+              />
+            </div>
           </div>
 
           <div
@@ -823,6 +898,8 @@ export function ModelPicker(p: {
               const isPrimary = idx === 0;
               const placeholder = isPrimary ? "Same as run model" : "Same as Teacher 1";
               const slotKey = TEACHER_SLOT_KEYS[idx] ?? `teacher-slot-${tSpec.modelId ?? "empty"}`;
+              const effortId = `${id}-effort-teacher-${idx}`;
+              const currentSpec = hasModelSpecOverride(tSpec) ? tSpec : undefined;
               return (
                 <div key={slotKey} className="flex flex-col gap-1">
                   {(hasMultiTeachers || !isPrimary) && (
@@ -841,17 +918,33 @@ export function ModelPicker(p: {
                       )}
                     </div>
                   )}
-                  <CrossProviderModelBox
-                    providers={enabled}
-                    catalog={p.catalog}
-                    modelsCache={modelsCache}
-                    fallbackProvider={isPrimary ? prov : teacher0FallbackPv}
-                    value={tSpec?.modelId ? tSpec : undefined}
-                    placeholder={placeholder}
-                    clearLabel={placeholder}
-                    disabled={p.disabled}
-                    onChange={(next) => setTeacherAt(idx, next)}
-                  />
+                  <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                    <div className="min-w-0 flex-1">
+                      <CrossProviderModelBox
+                        providers={enabled}
+                        catalog={p.catalog}
+                        modelsCache={modelsCache}
+                        fallbackProvider={isPrimary ? prov : teacher0FallbackPv}
+                        value={currentSpec}
+                        placeholder={placeholder}
+                        clearLabel={placeholder}
+                        disabled={p.disabled}
+                        onChange={(next) => setTeacherAt(idx, next)}
+                      />
+                    </div>
+                    <RoleEffortSelect
+                      id={effortId}
+                      testId={`role-effort-teacher-${idx}`}
+                      ariaLabel={
+                        hasMultiTeachers
+                          ? `Teacher ${idx + 1} reasoning effort`
+                          : "Teacher reasoning effort"
+                      }
+                      value={currentSpec?.effort}
+                      disabled={p.disabled}
+                      onChange={(ef) => setTeacherAt(idx, updateRoleSpecEffort(currentSpec, ef))}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -885,17 +978,34 @@ export function ModelPicker(p: {
                     </label>
                   </div>
                 </div>
-                <CrossProviderModelBox
-                  providers={enabled}
-                  catalog={p.catalog}
-                  modelsCache={modelsCache}
-                  fallbackProvider={teacher0FallbackPv}
-                  value={p.value.advisors?.combiner}
-                  placeholder={combinerEnabled ? "Same as Teacher 1" : "Combiner disabled"}
-                  clearLabel="Same as Teacher 1"
-                  disabled={p.disabled || !combinerEnabled}
-                  onChange={(next) => updateAdvisors((cur) => ({ ...cur, combiner: next }))}
-                />
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                  <div className="min-w-0 flex-1">
+                    <CrossProviderModelBox
+                      providers={enabled}
+                      catalog={p.catalog}
+                      modelsCache={modelsCache}
+                      fallbackProvider={teacher0FallbackPv}
+                      value={p.value.advisors?.combiner}
+                      placeholder={combinerEnabled ? "Same as Teacher 1" : "Combiner disabled"}
+                      clearLabel="Same as Teacher 1"
+                      disabled={p.disabled || !combinerEnabled}
+                      onChange={(next) => updateAdvisors((cur) => ({ ...cur, combiner: next }))}
+                    />
+                  </div>
+                  <RoleEffortSelect
+                    id={`${id}-effort-combiner`}
+                    testId="role-effort-combiner"
+                    ariaLabel="Combiner reasoning effort"
+                    value={p.value.advisors?.combiner?.effort}
+                    disabled={p.disabled || !combinerEnabled}
+                    onChange={(ef) =>
+                      updateAdvisors((cur) => ({
+                        ...cur,
+                        combiner: updateRoleSpecEffort(cur.combiner, ef),
+                      }))
+                    }
+                  />
+                </div>
               </div>
             )}
 
@@ -936,38 +1046,84 @@ export function ModelPicker(p: {
               ] as const
             ).map(([key, label]) => (
               <div key={key} className="flex flex-col gap-1">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className={LBL}>{label}</span>
-                  <M.Info>{ROLE_HELP[key]}</M.Info>
-                </span>
-                <CrossProviderModelBox
-                  providers={enabled}
-                  catalog={p.catalog}
-                  modelsCache={modelsCache}
-                  fallbackProvider={teacher0FallbackPv}
-                  value={p.value.advisors?.[key]}
-                  placeholder="Same as Teacher 1"
-                  clearLabel="Same as Teacher 1"
-                  disabled={p.disabled}
-                  onChange={(next) => updateAdvisors((cur) => ({ ...cur, [key]: next }))}
-                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className={LBL}>{label}</span>
+                    <M.Info>{ROLE_HELP[key]}</M.Info>
+                  </span>
+                  <label
+                    htmlFor={`${id}-effort-${key}`}
+                    className="hidden w-[104px] shrink-0 text-[11px] font-medium text-quiet sm:block"
+                  >
+                    Effort
+                  </label>
+                </div>
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                  <div className="min-w-0 flex-1">
+                    <CrossProviderModelBox
+                      providers={enabled}
+                      catalog={p.catalog}
+                      modelsCache={modelsCache}
+                      fallbackProvider={teacher0FallbackPv}
+                      value={p.value.advisors?.[key]}
+                      placeholder="Same as Teacher 1"
+                      clearLabel="Same as Teacher 1"
+                      disabled={p.disabled}
+                      onChange={(next) => updateAdvisors((cur) => ({ ...cur, [key]: next }))}
+                    />
+                  </div>
+                  <RoleEffortSelect
+                    id={`${id}-effort-${key}`}
+                    testId={`role-effort-${key}`}
+                    ariaLabel={`${label} reasoning effort`}
+                    value={p.value.advisors?.[key]?.effort}
+                    disabled={p.disabled}
+                    onChange={(ef) =>
+                      updateAdvisors((cur) => ({
+                        ...cur,
+                        [key]: updateRoleSpecEffort(cur[key], ef),
+                      }))
+                    }
+                  />
+                </div>
               </div>
             ))}
           </div>
 
           <div className="flex flex-col gap-1 border-t pt-2.5">
-            <span className={LBL}>Fallback model</span>
-            <CrossProviderModelBox
-              providers={enabled}
-              catalog={p.catalog}
-              modelsCache={modelsCache}
-              fallbackProvider={prov}
-              value={p.value.fallback}
-              placeholder="No fallback"
-              clearLabel="No fallback"
-              disabled={p.disabled}
-              onChange={setFallback}
-            />
+            <div className="flex items-center justify-between gap-2">
+              <span className={LBL}>Fallback model</span>
+              <label
+                htmlFor={`${id}-effort-fallback`}
+                className="hidden w-[104px] shrink-0 text-[11px] font-medium text-quiet sm:block"
+              >
+                Effort
+              </label>
+            </div>
+            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+              <div className="min-w-0 flex-1">
+                <CrossProviderModelBox
+                  providers={enabled}
+                  catalog={p.catalog}
+                  modelsCache={modelsCache}
+                  fallbackProvider={prov}
+                  value={p.value.fallback}
+                  placeholder="No fallback"
+                  clearLabel="No fallback"
+                  disabled={p.disabled}
+                  preserveEffort={false}
+                  onChange={setFallback}
+                />
+              </div>
+              <RoleEffortSelect
+                id={`${id}-effort-fallback`}
+                testId="role-effort-fallback"
+                ariaLabel="Fallback model reasoning effort"
+                value={p.value.fallback?.modelId ? p.value.fallback?.effort : undefined}
+                disabled={p.disabled || !p.value.fallback?.modelId}
+                onChange={(ef) => setFallback(updateRoleSpecEffort(p.value.fallback, ef))}
+              />
+            </div>
           </div>
         </P.CollapsibleContent>
       </P.Collapsible>

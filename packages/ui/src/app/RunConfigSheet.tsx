@@ -3192,14 +3192,22 @@ export function RunConfigSheet({
                               )
                             }
                             disabled={saving}
-                            onChange={(nextModels) =>
+                            onChange={(nextModels) => {
+                              const prevModels =
+                                activeManifest.models ??
+                                (activeManifest.model
+                                  ? { default: activeManifest.model }
+                                  : undefined);
                               applyStructuredPatch(
                                 {
-                                  models: Object.keys(nextModels).length > 0 ? nextModels : null,
+                                  models:
+                                    Object.keys(nextModels).length > 0
+                                      ? MP.buildRunModelConfigPatch(prevModels, nextModels)
+                                      : null,
                                 },
                                 ["models", "model"],
-                              )
-                            }
+                              );
+                            }}
                           />
                           <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
                             <div className="min-w-0">

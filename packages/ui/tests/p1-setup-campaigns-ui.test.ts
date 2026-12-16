@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { patchRunModelConfig } from "@thermite/core";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -288,6 +289,211 @@ describe("Wave 3B P1 UI: Setup Policy & Grants, ModelPicker, GoalListEditor & Pr
       }),
       6,
     );
+  });
+
+  it("renders inline per-role Effort selectors, preserves effort across model changes, and round-trips effort-only patches & YAML", () => {
+    const providers = [makeProvider()];
+    const html = renderToStaticMarkup(
+      createElement(modelPickerMod.ModelPicker, {
+        providers,
+        value: {
+          default: {
+            providerId: "pv_anthropic",
+            providerKind: "anthropic",
+            modelId: "claude-sonnet-4",
+            effort: "medium",
+          },
+          roles: {
+            worker: {
+              providerId: "pv_anthropic",
+              providerKind: "anthropic",
+              modelId: "claude-opus-4",
+              effort: "high",
+            },
+          },
+          advisors: {
+            teachers: [{ effort: "xhigh" }, { modelId: "claude-sonnet-4", effort: "low" }],
+            combiner: { effort: "default" },
+            reviewer: { effort: "off" },
+            auditor: { modelId: "claude-opus-4", effort: "max" },
+          },
+          fallback: {
+            providerId: "pv_anthropic",
+            providerKind: "anthropic",
+            modelId: "claude-sonnet-4",
+            effort: "low",
+          },
+        },
+        onChange: () => {},
+        defaultRolesOpen: true,
+      }),
+    );
+
+    for (const tid of [
+      "role-effort-worker",
+      "role-effort-teacher-0",
+      "role-effort-teacher-1",
+      "role-effort-combiner",
+      "role-effort-reviewer",
+      "role-effort-auditor",
+      "role-effort-fallback",
+    ]) {
+      assert.match(html, new RegExp(`data-testid="${tid}"`));
+    }
+    for (const label of ["Inherit", "Auto", "Off", "Low", "Medium", "High", "XHigh", "Max"]) {
+      assert.match(html, new RegExp(`>${label}<`));
+    }
+    assert.match(html, /6 overrides · \+ fallback/);
+
+    // No fallback model -> fallback effort select is rendered disabled
+    const noFbHtml = renderToStaticMarkup(
+      createElement(modelPickerMod.ModelPicker, {
+        providers,
+        value: {
+          default: { providerId: "pv_anthropic", modelId: "claude-sonnet-4" },
+          roles: { worker: { effort: "high" } },
+        },
+        onChange: () => {},
+        defaultRolesOpen: true,
+      }),
+    );
+    assert.match(noFbHtml, /1 override/);
+    assert.match(noFbHtml, /data-testid="role-effort-fallback"[^>]*disabled/);
+
+    // Pure helpers: countRoleOverrides counts effort-only overrides
+    assert.equal(
+      modelPickerMod.countRoleOverrides({
+        roles: { worker: { effort: "high" } },
+        advisors: {
+          teachers: [{ effort: "xhigh" }],
+          reviewer: { effort: "off" },
+          auditor: { effort: "default" },
+        },
+      }),
+      4,
+    );
+
+    // Pure helpers: switching model preserves effort; clearing model keeps effort; clearing effort keeps model
+    const pv = makeProvider();
+    const switched = modelPickerMod.updateRoleSpecModel(
+      {
+        providerId: "pv_anthropic",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4",
+        effort: "high",
+      },
+      pv,
+      "claude-opus-4",
+    );
+    assert.deepEqual(switched, {
+      providerId: "pv_anthropic",
+      providerKind: "anthropic",
+      modelId: "claude-opus-4",
+      effort: "high",
+    });
+
+    const clearedModel = modelPickerMod.updateRoleSpecModel(switched, undefined, undefined);
+    assert.deepEqual(clearedModel, { effort: "high" });
+
+    const clearedEffort = modelPickerMod.updateRoleSpecEffort(switched, "");
+    assert.deepEqual(clearedEffort, {
+      providerId: "pv_anthropic",
+      providerKind: "anthropic",
+      modelId: "claude-opus-4",
+    });
+    assert.equal(modelPickerMod.updateRoleSpecEffort(clearedModel, ""), undefined);
+
+    // buildRunModelConfigPatch + Core patchRunModelConfig round-trip
+    const prevCfg: Api.RunModelConfig = {
+      default: {
+        providerId: "pv_anthropic",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4",
+        effort: "medium",
+      },
+      roles: {
+        worker: {
+          providerId: "pv_anthropic",
+          providerKind: "anthropic",
+          modelId: "claude-opus-4",
+          effort: "high",
+        },
+      },
+      advisors: {
+        reviewer: {
+          providerId: "pv_anthropic",
+          providerKind: "anthropic",
+          modelId: "claude-opus-4",
+          effort: "high",
+        },
+      },
+      fallback: {
+        providerId: "pv_anthropic",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4",
+        effort: "low",
+      },
+    };
+
+    // Case 1: clear worker effort back to Inherit, switch reviewer to effort-only ("off"), keep fallback effort cleared
+    const nextCfg: Api.RunModelConfig = {
+      default: {
+        providerId: "pv_anthropic",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4",
+        effort: "medium",
+      },
+      roles: {
+        worker: { providerId: "pv_anthropic", providerKind: "anthropic", modelId: "claude-opus-4" },
+      },
+      advisors: {
+        reviewer: { effort: "off" },
+      },
+      fallback: {
+        providerId: "pv_anthropic",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4",
+      },
+    };
+    const patch = modelPickerMod.buildRunModelConfigPatch(prevCfg, nextCfg);
+    const merged = patchRunModelConfig(prevCfg, patch);
+    assert.equal(merged?.roles?.worker?.modelId, "claude-opus-4");
+    assert.equal(merged?.roles?.worker?.effort, undefined);
+    assert.deepEqual(merged?.advisors?.reviewer, { effort: "off" });
+    assert.equal(merged?.fallback?.modelId, "claude-sonnet-4");
+    assert.equal(merged?.fallback?.effort, undefined);
+
+    // Case 2: buildStructuredYaml serializes effort-only overrides & parseCampaignYaml accepts them
+    const yaml = buildStructuredYaml(
+      {
+        ...INITIAL_DRAFT,
+        name: "effort-role-test",
+        mode: "hill_climb",
+        run: "python bench.py",
+        metric: "time_ms",
+      },
+      {},
+      {
+        default: {
+          providerId: "pv_anthropic",
+          providerKind: "anthropic",
+          modelId: "claude-sonnet-4",
+        },
+        roles: { worker: { effort: "high" } },
+        advisors: {
+          teachers: [{ effort: "xhigh" }],
+          reviewer: { effort: "off" },
+          auditor: { effort: "default" },
+        },
+      },
+      providers,
+    );
+    const parsed = parseCampaignYaml(yaml, { strict: true });
+    assert.equal(parsed.valid, true, parsed.errors.join("; "));
+    assert.deepEqual(parsed.manifest?.models?.roles?.worker, { effort: "high" });
+    assert.deepEqual(parsed.manifest?.models?.advisors?.teachers, [{ effort: "xhigh" }]);
+    assert.deepEqual(parsed.manifest?.models?.advisors?.reviewer, { effort: "off" });
+    assert.deepEqual(parsed.manifest?.models?.advisors?.auditor, { effort: "default" });
   });
 
   it("renders upgraded 2-column GoalListEditor with collapsible per-row Options (Judge Type, Hidden, watchPaths, threshold triple)", () => {

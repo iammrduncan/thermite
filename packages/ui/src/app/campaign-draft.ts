@@ -9,6 +9,7 @@ import {
   defaultModelFor,
   defaultProviderFor,
   formatEffort,
+  hasModelSpecOverride,
 } from "./model-helpers.ts";
 
 export type CampaignMode = "hill_climb" | "goal" | "research";
@@ -1703,9 +1704,13 @@ export function buildStructuredYaml(
   }
 
   if (!isDefaultModel(models, ps, cat)) {
-    const flow = (s: Api.ModelSpec) => {
+    const flow = (s: Api.ModelSpec, preserveExplicitDefault = false) => {
       const k = s.providerKind || ps.find((p) => p.id === s.providerId)?.kind;
-      const ef = formatEffort(s.effort);
+      const ef = preserveExplicitDefault
+        ? s.effort
+        : s.effort && s.effort !== "default"
+          ? s.effort
+          : undefined;
       return `{ ${[
         k && `provider_kind: ${yamlScalar(k, true)}`,
         s.modelId && `model: ${yamlScalar(s.modelId, true)}`,
@@ -1715,43 +1720,47 @@ export function buildStructuredYaml(
         .join(", ")} }`;
     };
     const rEnts = Object.entries(models.roles ?? {}).filter(
-      ([k, v]) => k !== "planner" && Boolean(v?.modelId),
+      ([k, v]) => k !== "planner" && hasModelSpecOverride(v),
     );
     const adv = models.advisors;
     const hasAdv = Boolean(
       adv &&
-        ((adv.teachers && (adv.teachers.length > 1 || adv.teachers[0]?.modelId)) ||
-          adv.combiner?.modelId ||
+        ((adv.teachers && (adv.teachers.length > 1 || hasModelSpecOverride(adv.teachers[0]))) ||
+          hasModelSpecOverride(adv.combiner) ||
           adv.combinerEnabled === false ||
-          adv.auditor?.modelId ||
-          adv.reviewer?.modelId),
+          hasModelSpecOverride(adv.auditor) ||
+          hasModelSpecOverride(adv.reviewer)),
     );
     if (!rEnts.length && !hasAdv && !models.fallback?.modelId && models.default?.modelId) {
       lines.push(`model: ${flow(models.default)}`);
     } else {
       lines.push("models:");
       if (models.default?.modelId) lines.push(`  default: ${flow(models.default)}`);
-      if (models.fallback?.modelId) lines.push(`  fallback: ${flow(models.fallback)}`);
+      if (models.fallback?.modelId) lines.push(`  fallback: ${flow(models.fallback, true)}`);
       if (rEnts.length) {
-        lines.push("  roles:", ...rEnts.map(([k, v]) => `    ${k}: ${flow(v)}`));
+        lines.push("  roles:", ...rEnts.map(([k, v]) => `    ${k}: ${flow(v, true)}`));
       }
       if (hasAdv && adv) {
         lines.push("  advisors:");
-        if (adv.teachers && (adv.teachers.length > 1 || adv.teachers[0]?.modelId)) {
+        if (adv.teachers && (adv.teachers.length > 1 || hasModelSpecOverride(adv.teachers[0]))) {
           lines.push("    teachers:");
           for (const t of adv.teachers) {
-            lines.push(`      - ${t.modelId ? flow(t) : "{}"}`);
+            lines.push(`      - ${hasModelSpecOverride(t) ? flow(t, true) : "{}"}`);
           }
         }
         if (adv.teachers && adv.teachers.length >= 2) {
           if (adv.combinerEnabled === false) {
             lines.push("    combinerEnabled: false");
-          } else if (adv.combiner?.modelId) {
-            lines.push(`    combiner: ${flow(adv.combiner)}`);
+          } else if (hasModelSpecOverride(adv.combiner)) {
+            lines.push(`    combiner: ${flow(adv.combiner, true)}`);
           }
         }
-        if (adv.auditor?.modelId) lines.push(`    auditor: ${flow(adv.auditor)}`);
-        if (adv.reviewer?.modelId) lines.push(`    reviewer: ${flow(adv.reviewer)}`);
+        if (hasModelSpecOverride(adv.auditor)) {
+          lines.push(`    auditor: ${flow(adv.auditor, true)}`);
+        }
+        if (hasModelSpecOverride(adv.reviewer)) {
+          lines.push(`    reviewer: ${flow(adv.reviewer, true)}`);
+        }
       }
     }
   }

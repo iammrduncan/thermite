@@ -196,54 +196,6 @@ const MODEL_ERR_RE =
 const MODEL_BTN_CLS =
   "inline-flex h-7.5 max-w-[160px] cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring sm:max-w-[185px]";
 
-function buildModelPatch(
-  prev: Api.RunModelConfig | undefined,
-  next: Api.RunModelConfig,
-): Api.RunModelConfigPatch {
-  const roles: Partial<Record<Api.ModelRole, Api.ModelSpec | null>> = {};
-  for (const k of ["worker", "advisor", "research", "judge"] as const) {
-    if (next.roles?.[k]?.modelId) roles[k] = next.roles[k];
-    else if (prev?.roles?.[k]) roles[k] = null;
-  }
-  const fb = next.fallback?.modelId
-    ? { fallback: next.fallback }
-    : prev?.fallback
-      ? { fallback: null }
-      : {};
-  const prevAdv = prev?.advisors;
-  const nextAdv = next.advisors;
-  let advisors: Api.AdvisorModelsConfigPatch | null | undefined;
-  if (nextAdv || prevAdv) {
-    const patchAdv: {
-      teachers?: readonly Api.ModelSpec[] | null;
-      combiner?: Api.ModelSpec | null;
-      combinerEnabled?: boolean | null;
-      auditor?: Api.ModelSpec | null;
-      reviewer?: Api.ModelSpec | null;
-    } = {};
-    if (nextAdv?.teachers && nextAdv.teachers.length > 0) {
-      patchAdv.teachers = nextAdv.teachers;
-    } else if (prevAdv?.teachers && prevAdv.teachers.length > 0) {
-      patchAdv.teachers = null;
-    }
-    if (nextAdv?.combiner?.modelId) patchAdv.combiner = nextAdv.combiner;
-    else if (prevAdv?.combiner) patchAdv.combiner = null;
-    if (nextAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = nextAdv.combinerEnabled;
-    else if (prevAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = null;
-    for (const k of ["auditor", "reviewer"] as const) {
-      if (nextAdv?.[k]?.modelId) patchAdv[k] = nextAdv[k];
-      else if (prevAdv?.[k]) patchAdv[k] = null;
-    }
-    if (Object.keys(patchAdv).length > 0) advisors = patchAdv;
-  }
-  return {
-    ...(next.default && { default: next.default }),
-    ...fb,
-    ...(Object.keys(roles).length && { roles }),
-    ...(advisors !== undefined && { advisors }),
-  };
-}
-
 function findModelErrorNeed(needs: readonly Api.NeedSummary[]): Api.NeedSummary | undefined {
   return needs.find(
     (n) =>
@@ -5095,7 +5047,9 @@ export function RunView({
     [onRunsChanged, view],
   );
   const [cfgDef, activeMod] = [run?.models?.default, run?.activeModel];
-  const workerTarget = run?.models?.roles?.worker?.modelId ? run.models.roles.worker : cfgDef;
+  const workerTarget = run?.models?.roles?.worker
+    ? { ...cfgDef, ...run.models.roles.worker }
+    : cfgDef;
   const topProv =
     enabledProviders.find((p) => p.id === (cfgDef?.providerId ?? activeMod?.providerId)) ??
     enabledProviders.find((p) => p.kind === (cfgDef?.providerKind ?? activeMod?.providerKind)) ??
@@ -5148,7 +5102,7 @@ export function RunView({
     act("model", async () => {
       await client.call("runs.update_config", {
         runId,
-        patch: { models: buildModelPatch(run.models, nextCfg) },
+        patch: { models: MP.buildRunModelConfigPatch(run.models, nextCfg) },
         applyMode: mode,
       });
       if (resume) {
@@ -5849,7 +5803,7 @@ export function RunView({
                     <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
                     <P.PopoverContent
                       align="end"
-                      className="max-h-[75vh] w-[380px] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[400px]"
+                      className="max-h-[75vh] w-[380px] max-w-[calc(100vw-24px)] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[440px]"
                     >
                       <strong className="text-[13px] font-semibold text-foreground">
                         Run model
