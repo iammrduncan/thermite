@@ -1,0 +1,82 @@
+{
+  "id": "provider-auth-refresh-and-relogin",
+  "title": "Provider Auth Status, OAuth Refresh & In-Place Re-Login",
+  "summary": "Replaces the static Key sealed badge in Setup › Providers with live auth-health status, adds inline Sign in again (DeviceCodePanel) and Update key flows that preserve providerId and active runs, and deep-links auth-paused runs directly to the failing provider.",
+  "phaseDoc": "docs/plan/v1/phases/provider-auth-refresh-and-relogin.md",
+  "baseCommit": "8fd7743d1a19a4215543758061d5159521d82732",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "providers-overview",
+      "label": "1. Setup › Providers",
+      "hash": "#/setup/providers"
+    },
+    {
+      "id": "inline-relogin",
+      "label": "2. Inline Re-Login (Deep Link)",
+      "hash": "#/setup/providers?reauth=prov_chatgpt"
+    },
+    {
+      "id": "paused-run",
+      "label": "3. Paused Run Auth Banner",
+      "hash": "#/runs/run_auth_paused_demo"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "authPreset",
+      "label": "Provider health",
+      "options": [
+        { "value": "expired-and-rejected", "label": "Expired OAuth + Rejected Key" },
+        { "value": "refreshable", "label": "Auto-refreshable OAuth" },
+        { "value": "all-healthy", "label": "All healthy" }
+      ],
+      "defaultValue": "expired-and-rejected"
+    }
+  ],
+  "notes": [
+    {
+      "paths": ["#/setup", "#/setup/providers"],
+      "title": "Live Auth Health & Inline In-Place Re-Authentication",
+      "req": "REQ-124 · REQ-125",
+      "surface": "packages/ui/src/app/SetupView.tsx · ProviderPanel.tsx · ModelPicker.tsx (inline ui.patch)",
+      "slots": ["Core IA: Setup › Providers"],
+      "whatChanges": "Replaces the static 'Key sealed' pill with live auth status (Signed in, Auto-refresh ready, Expiring soon, Sign-in expired, Key sealed, Key rejected, Keyless). Adds contextual 'Sign in again' (expanding Magnesium's existing DeviceCodePanel inline in the provider row with providerId) and 'Update key' (inline password/JSON form) actions that update credentials in place without changing providerId, defaults, or active runs.",
+      "why": "Previously, an expired OAuth session or revoked API key still showed a green 'Key sealed' badge with no way to re-authenticate except deleting and recreating the provider (breaking running campaigns).",
+      "checks": [
+        "Confirm ChatGPT Plan shows 'Sign-in expired' (red 6px dot) with a uniform 1px hairline alert (zero colored left border) and an accent-outlined 'Sign in again' action.",
+        "Confirm Grok Plan shows 'Signed in · Auto-refresh active' with a quiet 'Sign in again' action, and llama.cpp shows 'Keyless'.",
+        "Click 'Update key' on Anthropic (Key rejected), paste a replacement key, and verify credentials update in place while status flips to 'Key sealed'.",
+        "Switch Provider health toggle to 'Auto-refreshable OAuth' and click Test on ChatGPT Plan to see transparent refresh ('Connected · ... · token refreshed').",
+        "Check 1440px and 390px in Light and Dark modes (0 horizontal overflow, >= 16px mobile inputs, 0 console errors)."
+      ],
+      "openQuestion": "Confirm whether API-key/service-account rows should also include inline 'Update key' / 'Update credentials' alongside OAuth 'Sign in again' (recommended: Yes)."
+    },
+    {
+      "paths": ["#/setup/providers?reauth=prov_chatgpt"],
+      "title": "Inline DeviceCodePanel Re-Login via Deep Link",
+      "req": "REQ-125",
+      "surface": "packages/ui/src/app/SetupView.tsx · ProviderPanel.tsx (inline ui.patch)",
+      "slots": ["Core IA: Setup › Providers"],
+      "whatChanges": "Navigating to #/setup/providers?reauth=<providerId> automatically expands the failing provider's inline Sign in again panel (reusing Magnesium's DeviceCodePanel with device code, QR code, countdown, and paste fallback). Completing sign-in updates the existing provider in place and invalidates ModelPicker's stale cache.",
+      "why": "Lets operators jump directly from a provider_auth-paused run to re-signing in without hunting for the provider or opening a modal.",
+      "checks": [
+        "Verify the inline 'Sign in again · ChatGPT Plan' panel opens automatically with DeviceCodePanel (user code, copy button, QR toggle, paste fallback, and Cancel).",
+        "Switch to paste fallback, submit any test code (e.g. demo-code), and verify ChatGPT Plan flips in place to 'Signed in · Auto-refresh active' with Workspace default and defaultModel preserved."
+      ]
+    },
+    {
+      "paths": ["#/runs/run_auth_paused_demo"],
+      "title": "Paused Run Workspace Auth-Failure Deep Link",
+      "req": "REQ-124 · REQ-125",
+      "surface": "packages/ui/src/app/RunView.tsx (inline ui.patch)",
+      "slots": ["Core IA: Campaigns › Run Workspace"],
+      "whatChanges": "Recognizes OAuth refresh failures (HTTP 400 invalid_grant / LIBFX_*_REFRESH_FAILED / token_expired) as provider_auth instead of bad_request, and links the alert banner's primary CTA ('Sign in again in Setup') directly to #/setup/providers?reauth=<providerId>.",
+      "why": "Previously, RFC 6749 HTTP 400 refresh failures were misclassified as bad_request, hiding the Setup CTA and blaming model parameters instead of expired credentials.",
+      "checks": [
+        "Confirm the paused run banner shows the provider auth error with a primary 'Sign in again in Setup' button.",
+        "Click 'Sign in again in Setup' and confirm it lands directly on Setup › Providers with ChatGPT Plan's inline Sign in again panel expanded."
+      ]
+    }
+  ]
+}
