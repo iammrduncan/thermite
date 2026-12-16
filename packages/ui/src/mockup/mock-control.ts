@@ -2667,6 +2667,27 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
     state.providers[idx] = updated;
     return { body: { provider: updated } };
   }
+  const provCredentials = /^\/v1\/providers\/([^/]+)\/credentials$/.exec(pathname);
+  if (method === "PATCH" && provCredentials?.[1]) {
+    const providerId = decodeURIComponent(provCredentials[1]);
+    const idx = state.providers.findIndex((p) => p.id === providerId);
+    const cur = state.providers[idx];
+    if (!cur)
+      return {
+        status: 404,
+        body: { error: { code: "NOT_FOUND", message: "Provider not found." } },
+      };
+    const { authError: _dropErr, ...rest } = cur;
+    const updated = {
+      ...rest,
+      hasSecret: true,
+      authStatus: "valid" as const,
+      authCheckedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    state.providers[idx] = updated;
+    return { body: { provider: updated } };
+  }
   if (method === "GET" && pathname === "/v1/git/credentials") {
     return { body: { credentials: state.gitCredentials } };
   }

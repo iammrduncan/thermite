@@ -22,7 +22,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import * as MP from "./ModelPicker.tsx";
-import { ProviderPanel } from "./ProviderPanel.tsx";
+import { ProviderPanel, ProviderSignInFlow } from "./ProviderPanel.tsx";
 import * as Bridge from "./plugin-bridge.ts";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
@@ -253,6 +253,127 @@ function ProviderSamplingRow({
   );
 }
 
+type ProviderAuthPresentation = Readonly<{
+  tone: M.Tone;
+  label: string;
+  meta?: string;
+  alert?: Readonly<{ tone: "wrong" | "needs"; text: string }>;
+  needsAttention: boolean;
+}>;
+
+function readReauthProviderParam(): string {
+  const h = window.location.hash || "";
+  const qIdx = h.indexOf("?");
+  if (qIdx < 0) return "";
+  return new URLSearchParams(h.slice(qIdx + 1)).get("reauth")?.trim() ?? "";
+}
+
+function formatTokenExpiryShort(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return undefined;
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return "Expired";
+  const hours = Math.round(diffMs / 3_600_000);
+  if (hours < 1) {
+    const mins = Math.max(1, Math.round(diffMs / 60_000));
+    return `Expires in ${mins}m`;
+  }
+  if (hours < 48) return `Expires in ${hours}h`;
+  const days = Math.round(hours / 24);
+  return `Expires in ${days}d`;
+}
+
+function supportsProviderSignIn(
+  p: Api.ProviderRecord,
+  catEntry?: Api.ProviderCatalogItem,
+): boolean {
+  return (
+    p.authKind === "chatgpt_plan" ||
+    p.authKind === "grok_plan" ||
+    Boolean(catEntry?.signIn) ||
+    catEntry?.connect === "device"
+  );
+}
+
+function supportsProviderKeyUpdate(
+  p: Api.ProviderRecord,
+  catEntry?: Api.ProviderCatalogItem,
+): boolean {
+  if (p.authKind === "chatgpt_plan" || p.authKind === "grok_plan") return false;
+  if (p.authKind === "service_account" || p.authKind === "api_key") return true;
+  if (p.authKind === "gateway") return catEntry?.connect !== "device";
+  if (p.authKind === "local_http") return p.hasSecret;
+  return catEntry?.connect === "key";
+}
+
+function describeProviderAuth(
+  p: Api.ProviderRecord,
+  catEntry?: Api.ProviderCatalogItem,
+): ProviderAuthPresentation {
+  const canSignIn = supportsProviderSignIn(p, catEntry);
+  const isOAuth =
+    p.authKind === "chatgpt_plan" ||
+    p.authKind === "grok_plan" ||
+    (canSignIn && (p.authKind === "gateway" || Boolean(p.tokenExpiresAt) || Boolean(p.canRefresh)));
+  const status = p.authStatus;
+  if (status === "reauth_required") {
+    return {
+      tone: "wrong",
+      label: isOAuth ? "Sign-in expired" : "Key rejected",
+      alert: {
+        tone: "wrong",
+        text:
+          p.authError ||
+          (isOAuth
+            ? "Sign-in session expired or was revoked. Sign in again to restore model access."
+            : "Provider rejected the sealed credentials. Update the key to restore access."),
+      },
+      needsAttention: true,
+    };
+  }
+  if (status === "expired") {
+    return {
+      tone: "wrong",
+      label: "Sign-in expired",
+      alert: {
+        tone: "wrong",
+        text: p.authError || "Access token expired. Sign in again to restore model access.",
+      },
+      needsAttention: true,
+    };
+  }
+  if (status === "expiring") {
+    return {
+      tone: "needs",
+      label: "Expiring soon",
+      meta: formatTokenExpiryShort(p.tokenExpiresAt),
+      alert: {
+        tone: "needs",
+        text: "Access token expires soon and cannot auto-refresh. Sign in again to avoid interrupting runs.",
+      },
+      needsAttention: true,
+    };
+  }
+  if (status === "refreshable") {
+    return {
+      tone: "working",
+      label: "Auto-refresh ready",
+      meta: "Refreshes automatically on next request",
+      needsAttention: false,
+    };
+  }
+  if (status === "none" || !p.hasSecret) {
+    return { tone: "none", label: "Keyless", needsAttention: false };
+  }
+  return {
+    tone: "good",
+    label: isOAuth ? "Signed in" : "Key sealed",
+    meta: p.canRefresh ? "Auto-refresh active" : formatTokenExpiryShort(p.tokenExpiresAt),
+    needsAttention: false,
+  };
+}
+
 export function ProvidersTab({ setErr, setNote }: Feedback) {
   const [tests, setTests] = useState<Record<string, Api.ProviderTestResult>>({});
   const [testingId, setTestingId] = useState("");
@@ -261,12 +382,44 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
   const [epDraft, setEpDraft] = useState("");
   const [epErr, setEpErr] = useState("");
   const [savingEpId, setSavingEpId] = useState("");
+  const [reauthId, setReauthId] = useState("");
+  const [updatingKeyId, setUpdatingKeyId] = useState("");
+  const [keyDraft, setKeyDraft] = useState("");
+  const [keyErr, setKeyErr] = useState("");
+  const [savingKeyId, setSavingKeyId] = useState("");
+  const consumedReauthParamRef = useRef("");
   const view = useAsync(async () => {
     const [c, l] = await Promise.all([Api.getProviderCatalog(), Api.listProviders()]);
     return { cat: c.providers, list: l.providers };
   });
   const list = view.data?.list ?? [];
   const cat = view.data?.cat ?? null;
+
+  useEffect(() => {
+    const applyHashReauth = () => {
+      const targetId = readReauthProviderParam();
+      if (!targetId || consumedReauthParamRef.current === targetId || !list.length) return;
+      const target = list.find((p) => p.id === targetId);
+      if (!target) return;
+      consumedReauthParamRef.current = targetId;
+      const entry = cat?.find((c) => c.id === target.kind);
+      setEditingEpId("");
+      setEpErr("");
+      if (supportsProviderSignIn(target, entry)) {
+        setUpdatingKeyId("");
+        setKeyErr("");
+        setReauthId(target.id);
+      } else if (supportsProviderKeyUpdate(target, entry)) {
+        setReauthId("");
+        setKeyDraft("");
+        setKeyErr("");
+        setUpdatingKeyId(target.id);
+      }
+    };
+    applyHashReauth();
+    window.addEventListener("hashchange", applyHashReauth);
+    return () => window.removeEventListener("hashchange", applyHashReauth);
+  }, [list, cat]);
 
   const onPatch = (id: string, patch: Api.UpdateProviderPatch) => {
     setErr("");
@@ -286,9 +439,89 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
       setEpErr("");
       return;
     }
+    setReauthId("");
+    setUpdatingKeyId("");
+    setKeyErr("");
     setEditingEpId(p.id);
     setEpDraft(p.baseUrl ?? "");
     setEpErr("");
+  };
+
+  const toggleReauth = (p: Api.ProviderRecord) => {
+    if (reauthId === p.id) {
+      setReauthId("");
+      return;
+    }
+    setEditingEpId("");
+    setEpErr("");
+    setUpdatingKeyId("");
+    setKeyErr("");
+    setReauthId(p.id);
+  };
+
+  const toggleUpdateKey = (p: Api.ProviderRecord) => {
+    if (updatingKeyId === p.id) {
+      setUpdatingKeyId("");
+      setKeyDraft("");
+      setKeyErr("");
+      return;
+    }
+    setEditingEpId("");
+    setEpErr("");
+    setReauthId("");
+    setKeyDraft("");
+    setKeyErr("");
+    setUpdatingKeyId(p.id);
+  };
+
+  const onSaveCredentials = (p: Api.ProviderRecord) => (e: FormEvent) => {
+    e.preventDefault();
+    const secret = keyDraft.trim();
+    const isServiceAccount = p.authKind === "service_account";
+    if (!secret) {
+      setKeyErr(
+        isServiceAccount ? "Paste the service-account JSON credentials." : "Enter an API key.",
+      );
+      return;
+    }
+    setErr("");
+    setNote("");
+    setKeyErr("");
+    setSavingKeyId(p.id);
+    const body = isServiceAccount ? { serviceAccount: secret } : { apiKey: secret };
+    void Api.updateProviderCredentials(p.id, body)
+      .then(
+        async () => {
+          setUpdatingKeyId("");
+          setKeyDraft("");
+          setKeyErr("");
+          MP.invalidateProviderModelsCache(p.id);
+          setTests((m) => {
+            if (!(p.id in m)) return m;
+            const next = { ...m };
+            delete next[p.id];
+            return next;
+          });
+          await view.refresh();
+          setNote(`Updated credentials for ${p.name}. Active runs and defaults preserved.`);
+        },
+        (er) => setKeyErr(Api.errMsg(er)),
+      )
+      .finally(() => setSavingKeyId(""));
+  };
+
+  const onReauthDone = async (p: Api.ProviderRecord) => {
+    setReauthId("");
+    setErr("");
+    MP.invalidateProviderModelsCache(p.id);
+    setTests((m) => {
+      if (!(p.id in m)) return m;
+      const next = { ...m };
+      delete next[p.id];
+      return next;
+    });
+    await view.refresh();
+    setNote(`Signed in again to ${p.name}. Credentials updated in place.`);
   };
 
   const onSaveEndpoint = (p: Api.ProviderRecord) => (e: FormEvent) => {
@@ -317,6 +550,7 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
         async () => {
           setEditingEpId("");
           setEpErr("");
+          MP.invalidateProviderModelsCache(p.id);
           setTests((m) => {
             if (!(p.id in m)) return m;
             const next = { ...m };
@@ -337,7 +571,11 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
     const body = { providerId: p.id, kind: p.kind, ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}) };
     void Api.testProvider(body)
       .then(
-        (r) => setTests((m) => ({ ...m, [p.id]: r })),
+        async (r) => {
+          setTests((m) => ({ ...m, [p.id]: r }));
+          if (r.ok && r.refreshed) MP.invalidateProviderModelsCache(p.id);
+          await view.refresh();
+        },
         (e) => setErr(Api.errMsg(e)),
       )
       .finally(() => setTestingId(""));
@@ -366,7 +604,24 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
           <div className="divide-y overflow-hidden rounded-md border bg-card">
             {list.map((p) => {
               const r = tests[p.id];
+              const catEntry = cat?.find((c) => c.id === p.kind);
+              const auth = describeProviderAuth(p, catEntry);
+              const canSignIn = supportsProviderSignIn(p, catEntry);
+              const canUpdateKey = supportsProviderKeyUpdate(p, catEntry);
               const isEditingEp = editingEpId === p.id;
+              const isReauthing = reauthId === p.id;
+              const isUpdatingKey = updatingKeyId === p.id;
+              const attentionBtnCls =
+                "border-brand-accent/50 text-brand-accent hover:bg-brand-accent/10 hover:text-brand-accent";
+              const signInEntry: Api.ProviderCatalogItem = catEntry ?? {
+                id: p.kind,
+                name: p.name,
+                about: "",
+                group: "sign-in",
+                connect: "device",
+                signIn: true,
+              };
+              const sublineParts = [p.baseUrl, auth.meta].filter(Boolean);
               return (
                 <div
                   key={p.id}
@@ -386,9 +641,9 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                           <P.Badge variant="outline" className="font-mono text-[11px]">
                             {p.kind}
                           </P.Badge>
-                          <M.Status tone={p.hasSecret ? "good" : "none"}>
-                            {p.hasSecret ? "Key sealed" : "Keyless"}
-                          </M.Status>
+                          <span data-testid={`provider-auth-status-${p.id}`}>
+                            <M.Status tone={auth.tone}>{auth.label}</M.Status>
+                          </span>
                           {list.length > 1 && p.isDefault && (
                             <P.Badge
                               variant="outline"
@@ -398,9 +653,11 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                             </P.Badge>
                           )}
                         </div>
-                        {p.baseUrl && (
-                          <div className="mt-0.5 truncate font-mono text-xs text-quiet">
-                            {p.baseUrl}
+                        {sublineParts.length > 0 && (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-quiet">
+                            {p.baseUrl && <span className="truncate font-mono">{p.baseUrl}</span>}
+                            {p.baseUrl && auth.meta && <span aria-hidden="true">·</span>}
+                            {auth.meta && <span>{auth.meta}</span>}
                           </div>
                         )}
                       </div>
@@ -415,6 +672,41 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                           onClick={() => onPatch(p.id, { setAsWorkspaceDefault: true })}
                         >
                           Set default
+                        </P.Button>
+                      )}
+                      {canSignIn && (
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid={`provider-reauth-btn-${p.id}`}
+                          onClick={() => toggleReauth(p)}
+                          className={
+                            auth.needsAttention && !isReauthing ? attentionBtnCls : undefined
+                          }
+                        >
+                          {isReauthing ? "Close" : "Sign in again"}
+                        </P.Button>
+                      )}
+                      {canUpdateKey && (
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid={`provider-update-key-btn-${p.id}`}
+                          disabled={savingKeyId === p.id}
+                          onClick={() => toggleUpdateKey(p)}
+                          className={
+                            auth.needsAttention && !canSignIn && !isUpdatingKey
+                              ? attentionBtnCls
+                              : undefined
+                          }
+                        >
+                          {isUpdatingKey
+                            ? "Close"
+                            : p.authKind === "service_account"
+                              ? "Update credentials"
+                              : "Update key"}
                         </P.Button>
                       )}
                       <P.Button
@@ -446,6 +738,137 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                       </P.Button>
                     </div>
                   </div>
+                  {auth.alert && !isReauthing && !isUpdatingKey && (
+                    <div
+                      data-testid={`provider-auth-alert-${p.id}`}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-2 text-xs ${
+                        auth.alert.tone === "wrong"
+                          ? "border-wrong-edge bg-wrong-tint/40 text-wrong"
+                          : "border-needs-edge bg-needs-tint/40 text-needs"
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 break-words">{auth.alert.text}</span>
+                      {(canSignIn || canUpdateKey) && (
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => (canSignIn ? toggleReauth(p) : toggleUpdateKey(p))}
+                          className="shrink-0 bg-card text-foreground"
+                        >
+                          {canSignIn
+                            ? "Sign in again"
+                            : p.authKind === "service_account"
+                              ? "Update credentials"
+                              : "Update key"}
+                        </P.Button>
+                      )}
+                    </div>
+                  )}
+                  {isReauthing && (
+                    <div
+                      data-testid={`provider-reauth-panel-${p.id}`}
+                      className="flex flex-col gap-2.5 rounded-sm border bg-sidebar/50 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-foreground">
+                            Sign in again · {p.name}
+                          </div>
+                          <div className="text-xs text-quiet">
+                            Updates sealed credentials in place — active runs and model defaults are
+                            preserved.
+                          </div>
+                        </div>
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => setReauthId("")}
+                        >
+                          Cancel
+                        </P.Button>
+                      </div>
+                      <ProviderSignInFlow
+                        key={`reauth-${p.id}`}
+                        entry={signInEntry}
+                        providerId={p.id}
+                        providerName={p.name}
+                        autoStart
+                        onConnected={() => onReauthDone(p)}
+                      />
+                    </div>
+                  )}
+                  {isUpdatingKey && (
+                    <form
+                      data-testid={`provider-update-key-panel-${p.id}`}
+                      onSubmit={onSaveCredentials(p)}
+                      className="flex flex-col gap-2 rounded-sm border bg-sidebar/50 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <label htmlFor={`cred-${p.id}`} className="font-medium text-foreground">
+                          {p.authKind === "service_account"
+                            ? "New service-account JSON"
+                            : "New API key"}
+                        </label>
+                        <span className="text-quiet">
+                          Replaces sealed secret in place — active runs and defaults are preserved.
+                        </span>
+                      </div>
+                      {p.authKind === "service_account" ? (
+                        <M.TextArea
+                          id={`cred-${p.id}`}
+                          rows={4}
+                          value={keyDraft}
+                          onChange={(e) => {
+                            setKeyDraft(e.target.value);
+                            if (keyErr) setKeyErr("");
+                          }}
+                          placeholder='{"type":"service_account","client_email":"...","private_key":"..."}'
+                          className="w-full font-mono text-base sm:text-xs"
+                          disabled={savingKeyId === p.id}
+                        />
+                      ) : (
+                        <M.TextInput
+                          id={`cred-${p.id}`}
+                          type="password"
+                          autoComplete="off"
+                          value={keyDraft}
+                          onChange={(e) => {
+                            setKeyDraft(e.target.value);
+                            if (keyErr) setKeyErr("");
+                          }}
+                          placeholder="Paste new API key..."
+                          className="w-full min-w-0 max-w-none font-mono text-base sm:min-w-[220px] sm:flex-1 sm:text-xs"
+                          disabled={savingKeyId === p.id}
+                        />
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <P.Button
+                          type="submit"
+                          size="xs"
+                          variant="outline"
+                          disabled={savingKeyId === p.id || !keyDraft.trim()}
+                        >
+                          {savingKeyId === p.id ? "Saving..." : "Save credentials"}
+                        </P.Button>
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={savingKeyId === p.id}
+                          onClick={() => {
+                            setUpdatingKeyId("");
+                            setKeyDraft("");
+                            setKeyErr("");
+                          }}
+                        >
+                          Cancel
+                        </P.Button>
+                      </div>
+                      {keyErr && <M.FormError>{keyErr}</M.FormError>}
+                    </form>
+                  )}
                   {isEditingEp && (
                     <form
                       onSubmit={onSaveEndpoint(p)}
@@ -518,7 +941,9 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
                   {r && (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <M.Status tone={r.ok ? "good" : "wrong"}>
-                        {r.ok ? `Connected · ${r.latencyMs} ms` : "Check failed"}
+                        {r.ok
+                          ? `Connected · ${r.latencyMs} ms${r.refreshed ? " · token refreshed" : ""}`
+                          : "Check failed"}
                       </M.Status>
                       <span className="text-soft">
                         {r.ok ? `${r.models?.length ?? 0} models` : (r.error ?? "Check config.")}

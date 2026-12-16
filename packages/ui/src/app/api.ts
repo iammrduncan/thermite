@@ -26,6 +26,7 @@ import type {
 import type { KbPathValidationResult } from "@thermite/core/kb";
 import type { DeviceInfo, NeedResolution, ResourceAllocation } from "@thermite/core/machine";
 import type { PolicyGrant as CorePolicyGrant, PolicyScope } from "@thermite/core/policy";
+import type { ProviderAuthStatus } from "@thermite/core/providers";
 import {
   type AnalyticsQueryInput,
   type AnalyticsQueryOutput,
@@ -432,6 +433,7 @@ export type UpdateOwnerProfileBody = Readonly<{
   avatarUrl?: S | null;
 }>;
 export type DemoLoginInfo = { username: S; password: S };
+export type { ProviderAuthStatus };
 export type ProviderCatalogItem = ProviderCatalogEntry & { defaultModels?: readonly S[] };
 export type ProviderRecord = OutputOf<"providers.list">["providers"][number];
 export type ProviderModelOption = OutputOf<"providers.models">["models"][number];
@@ -442,6 +444,8 @@ export type ProviderTestResult = {
   latencyMs: number;
   models?: Array<{ id: S; name?: S }>;
   error?: S;
+  refreshed?: B;
+  authStatus?: ProviderAuthStatus;
 };
 export type ProviderSignInState = Readonly<
   DeviceSignInState & {
@@ -773,10 +777,22 @@ export const updateProviderEndpoint = (providerId: S, baseUrl: S) =>
       body: JSON.stringify({ baseUrl }),
     },
   );
+export const updateProviderCredentials = (
+  providerId: S,
+  body: { apiKey?: S; serviceAccount?: S },
+) =>
+  reqJson<{ provider: ProviderRecord }>(
+    `/v1/providers/${encodeURIComponent(providerId)}/credentials`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
 export const connectProvider = (body: ConnectProviderBody) =>
   post<{ provider: ProviderRecord }>("/v1/providers", body);
 export const startProviderSignIn = (body: {
   kind: S;
+  providerId?: S;
   way?: "device" | "redirect" | "paste";
   name?: S;
   callbackOrigin?: S;

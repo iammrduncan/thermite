@@ -18,14 +18,20 @@ type Props = {
 type SignInWay = "device" | "redirect" | "paste";
 type SignInReq = { seq: number; way?: SignInWay };
 
-function ProviderSignInFlow({
+export function ProviderSignInFlow({
   entry,
+  providerId,
+  providerName,
+  autoStart: autoStartOverride,
   onConnected,
 }: {
   entry: ProviderCatalogEntry;
+  providerId?: string;
+  providerName?: string;
+  autoStart?: boolean;
   onConnected: (p: Api.ProviderRecord) => void | Promise<void>;
 }) {
-  const autoStart = entry.connect === "device";
+  const autoStart = autoStartOverride ?? (entry.connect === "device" || Boolean(providerId));
   const [req, setReq] = useState<SignInReq>(() => ({ seq: autoStart ? 1 : 0 }));
   const [signIn, setSignIn] = useState<Api.ProviderSignInState | null>(null);
   const [loading, setLoading] = useState(autoStart);
@@ -119,7 +125,8 @@ function ProviderSignInFlow({
       try {
         const { signIn: started } = await Api.startProviderSignIn({
           kind: entry.id,
-          name: entry.name,
+          ...(providerId ? { providerId } : {}),
+          name: providerName ?? entry.name,
           callbackOrigin: window.location.origin,
           ...(req.way ? { way: req.way } : {}),
         });
@@ -146,7 +153,7 @@ function ProviderSignInFlow({
       activeSessionIdRef.current = null;
       cancelActive();
     };
-  }, [entry.id, entry.name, req]);
+  }, [entry.id, entry.name, providerId, providerName, req]);
 
   const handleSubmitCode = async (code: string) => {
     if (!signIn || settledRef.current) return;
@@ -171,7 +178,7 @@ function ProviderSignInFlow({
 
   return (
     <DeviceCodePanel
-      providerName={entry.name}
+      providerName={providerName ?? entry.name}
       appName="Thermite"
       signIn={signIn}
       started={req.seq > 0}

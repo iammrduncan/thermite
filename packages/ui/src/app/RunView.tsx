@@ -249,10 +249,10 @@ function findModelErrorNeed(needs: readonly Api.NeedSummary[]): Api.NeedSummary 
     (n) =>
       n.kind === "model_error" ||
       (n.kind === "custom" &&
-        /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|rejected by|\bmodel\b/i.test(
+        /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|invalid_grant|token_expired|token refresh failed|refresh_token_reused|rejected by|\bmodel\b/i.test(
           n.summary,
         )) ||
-      /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|rejected by/i.test(
+      /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|invalid_grant|token_expired|token refresh failed|refresh_token_reused|rejected by/i.test(
         n.summary,
       ),
   );
@@ -273,6 +273,7 @@ function detectModelError(
       summary: need?.summary || "No enabled provider in Setup. Connect one to resume agent turns.",
       isAuth: false,
       needId: need?.needId,
+      providerId: undefined as string | undefined,
     };
   if (run.status !== "paused") return null;
   const pEv = [...events]
@@ -297,7 +298,36 @@ function detectModelError(
     need?.summary ||
     (typeof live?.summary === "string" ? live.summary : "") ||
     `Run paused (${code}). Switch to an available model to continue without restarting.`;
-  return { code, summary, isAuth: code === "provider_auth", needId: need?.needId };
+  const liveModel =
+    live?.model && typeof live.model === "object" ? (live.model as Record<string, unknown>) : null;
+  const liveProvId =
+    typeof liveModel?.providerId === "string" && liveModel.providerId.trim()
+      ? liveModel.providerId.trim()
+      : undefined;
+  const cfgModels =
+    run.config &&
+    typeof run.config === "object" &&
+    "models" in run.config &&
+    run.config.models &&
+    typeof run.config.models === "object"
+      ? (run.config.models as { default?: { providerId?: string } })
+      : null;
+  const cfgProvId =
+    typeof cfgModels?.default?.providerId === "string" && cfgModels.default.providerId.trim()
+      ? cfgModels.default.providerId.trim()
+      : undefined;
+  const isAuth =
+    code === "provider_auth" ||
+    /provider auth failed|invalid_grant|token_expired|token refresh failed|refresh_token_reused/i.test(
+      summary,
+    );
+  return {
+    code,
+    summary,
+    isAuth,
+    needId: need?.needId,
+    providerId: liveProvId ?? cfgProvId,
+  };
 }
 
 function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
@@ -5659,8 +5689,16 @@ export function RunView({
           <M.Wrong said={modelError.summary}>
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               {(modelError.isAuth || !enabledProviders.length) && (
-                <M.Act look="main" href="#/setup" className={actSm}>
-                  Setup › Providers
+                <M.Act
+                  look="main"
+                  href={
+                    modelError.isAuth && modelError.providerId
+                      ? `#/setup/providers?reauth=${encodeURIComponent(modelError.providerId)}`
+                      : "#/setup"
+                  }
+                  className={actSm}
+                >
+                  {modelError.isAuth ? "Sign in again in Setup" : "Setup › Providers"}
                 </M.Act>
               )}
               {enabledProviders.length > 0 && (

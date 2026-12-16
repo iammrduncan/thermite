@@ -57,6 +57,11 @@ function notifyCache() {
   for (const fn of cacheListeners) fn();
 }
 
+export function invalidateProviderModelsCache(pid: string): void {
+  if (!pid) return;
+  if (cache.delete(pid)) notifyCache();
+}
+
 const LBL = "text-xs font-semibold text-foreground";
 const SUB_LBL = "text-[11px] font-semibold uppercase tracking-wider text-quiet";
 const LINK = "shrink-0 font-semibold text-brand-accent hover:underline";

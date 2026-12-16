@@ -219,6 +219,16 @@ The unified worker-verified submission loop (`REQ-111`–`REQ-115`) across `pack
 
 Existing credited works above and below also informed this phase (architectural inspiration only; zero code copied or vendored): **SWE-agent & mini-swe-agent** (explicit `submit` tool separated from exploratory edit/test turns), **OpenHands / CodeAct** (explicit agent finish/blocked signaling and sandboxed diagnostic execution separated from evaluation scoring), and **Aider** (local edit → verify → auto-commit / undo-on-dead-end git draft loop).
 
+### Thermite v1 Provider Auth Status, Single-Flight OAuth Refresh & In-Place Re-Login (Specifications Studied)
+
+Provider auth-health projection, single-flight refresh locking (`ProviderAuthCoordinator`), `HTTP 400` OAuth refresh-failure classification, and in-place re-authentication (`REQ-124`–`REQ-125`) across `packages/{core,harness-libfx,control,ui}` implement standard IETF OAuth 2.0 semantics alongside `libfx@0.0.18` (credited above; zero new runtime dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [OAuth 2.0 Authorization Framework (`RFC 6749` §5.2 & §6)](https://www.rfc-editor.org/rfc/rfc6749) | The IETF | The IETF Trust's licence | Standard `refresh_token` grant semantics and `HTTP 400` (`invalid_grant`) terminal refresh-failure classification into `provider_auth` (distinct from transient `5xx`/`429` outages). |
+| [OAuth 2.0 Device Authorization Grant (`RFC 8628`)](https://www.rfc-editor.org/rfc/rfc8628) | The IETF | The IETF Trust's licence | Device-code polling re-authentication preserving an existing `providerId`, workspace default, and active runs without duplicating provider rows. |
+| [OAuth 2.0 Security Best Current Practice (`RFC 9700` §4.14.2)](https://www.rfc-editor.org/rfc/rfc9700) | The IETF | The IETF Trust's licence | Refresh-token rotation guidance motivating one shared per-provider single-flight `refreshLock` across `libfx` agent turns, `providers.models`, `POST /v1/providers/test`, and in-place re-login so concurrent callers never double-spend single-use rotated refresh tokens. |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
