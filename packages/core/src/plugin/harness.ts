@@ -56,7 +56,11 @@ type Spec1 = {
   provider: Prov;
   instructions: string;
 };
-type Spec2 = { credentials: () => P<Creds>; onCredentials?: (next: ObjRec) => P<void> };
+type Spec2 = {
+  credentials: () => P<Creds>;
+  onCredentials?: (next: ObjRec) => P<void>;
+  refreshLock?: (refresh: () => P<void>) => P<void>;
+};
 type Spec3 = { workspaceDir?: string; tools: readonly HarnessTool[]; toolBridge?: Bridge };
 export type HarnessSessionSpec = R<Spec1 & Spec2 & Spec3 & { persistence?: Persist }>;
 type Lim1 = { maxTurns?: number; maxTokens?: number };

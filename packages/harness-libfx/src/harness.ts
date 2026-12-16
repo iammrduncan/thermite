@@ -449,7 +449,16 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   };
   const onC = spec.onCredentials;
   const onCreds = onC ? { onCredentials: async (n: Creds) => onC({ ...n }) } : {};
-  const sub = { credentials: subCreds, ...onCreds };
+  const rLock = spec.refreshLock;
+  const refreshLockOpt = rLock
+    ? {
+        refreshLock: async (
+          _info: { provider: string; sessionId?: string },
+          refresh: () => Promise<void>,
+        ) => rLock(refresh),
+      }
+    : {};
+  const sub = { credentials: subCreds, ...onCreds, ...refreshLockOpt };
   const extraEf = activeEf ? { [ef]: { reasoning_effort: ef } } : {};
   const requestDefaults: Record<string, unknown> = {};
   if (

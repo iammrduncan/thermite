@@ -20,6 +20,7 @@ import {
   ThemeMetaSchema,
 } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
+import { ProviderAuthStatusSchema } from "../providers/auth-status.ts";
 import {
   type ControlUpdateChannel,
   ControlUpdateChannelSchema,
@@ -229,6 +230,11 @@ const pv3 = {
   contextWindow: pInt,
   temperature: tempO,
   topP: topPO,
+  authStatus: ProviderAuthStatusSchema.optional(),
+  tokenExpiresAt: opt,
+  canRefresh: ob,
+  authError: opt,
+  authCheckedAt: opt,
   createdAt: s,
   updatedAt: s,
 };
@@ -2465,7 +2471,13 @@ const pvM1 = {
   models: arr(ProviderModelOptionSchema),
   source: ModelCatalogSourceSchema,
 };
-const pvMO = o({ ...pvM1, cachedAt: opt, stale: ob, warning: opt });
+const pvMO = o({
+  ...pvM1,
+  cachedAt: opt,
+  stale: ob,
+  warning: opt,
+  authStatus: ProviderAuthStatusSchema.optional(),
+});
 const cwNull = z.number().int().positive().nullable().optional();
 const pu1 = { providerId: id, name: s.trim().min(1).max(200).optional(), enabled: ob };
 const pu2 = { defaultModel: mN, defaultEffort: efN, modelIds: arr(mIdStr).max(200).optional() };

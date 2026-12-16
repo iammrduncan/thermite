@@ -192,6 +192,7 @@ export function createJudgeGeneratorModelCaller(opts: {
       instructions: buildGeneratorInstructions(req),
       credentials: resolved.config.credentials,
       ...(resolved.config.onCredentials ? { onCredentials: resolved.config.onCredentials } : {}),
+      ...(resolved.config.refreshLock ? { refreshLock: resolved.config.refreshLock } : {}),
       tools: [],
       persistence: createInMemoryPersistence(),
     });

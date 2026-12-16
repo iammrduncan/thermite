@@ -30,6 +30,7 @@ export type PublicSignInState = Readonly<{
 
 export type StartProviderSignInInput = Readonly<{
   kind: string;
+  providerId?: string;
   way?: SignInWay;
   name?: string;
   callbackOrigin?: string;
@@ -57,6 +58,8 @@ export type ProviderSignInManagerOptions = Readonly<{
   fetch?: typeof fetch;
   now?: () => number;
   env?: Readonly<Record<string, string | undefined>>;
+  withRefreshLock?: <T>(providerId: string, fn: () => Promise<T>) => Promise<T>;
+  onProviderUpdated?: (providerId: string) => void;
 }>;
 
 export type ProviderSignInManager = Readonly<{
@@ -98,6 +101,7 @@ type SessionSecret =
 type SignInSession = {
   readonly id: string;
   readonly kind: string;
+  readonly providerId?: string;
   readonly way: SignInWay;
   readonly name?: string;
   readonly expiresAt: number;
@@ -303,14 +307,43 @@ export function createProviderSignInManager(
     s.retentionUntil = now() + TERMINAL_RETENTION_MS;
   };
 
+  const persistCredentials = async (
+    s: SignInSession,
+    kind: string,
+    creds: Record<string, string | number>,
+  ): Promise<ProviderRecord> => {
+    if (s.providerId) {
+      const targetId = s.providerId;
+      const run = async (): Promise<ProviderRecord> => {
+        await providerStore.updateCredentials(targetId, creds, {
+          replace: true,
+          clearAuthError: true,
+          nowMs: now(),
+        });
+        const updated = await providerStore.getProvider(targetId);
+        if (!updated) {
+          throw new ThermiteError("NOT_FOUND", `Provider "${targetId}" no longer exists.`);
+        }
+        opts.onProviderUpdated?.(updated.id);
+        return updated;
+      };
+      return opts.withRefreshLock ? opts.withRefreshLock(targetId, run) : run();
+    }
+    const created = await providerStore.connectProvider({
+      kind,
+      ...(s.name ? { name: s.name } : {}),
+      ...creds,
+    });
+    opts.onProviderUpdated?.(created.id);
+    return created;
+  };
+
   const saveSubscription = (
+    s: SignInSession,
     kind: "openai-chatgpt" | "grok",
-    name: string | undefined,
     creds: { accessToken: string; refreshToken?: string; accountId?: string; expiresAt?: number },
   ) =>
-    providerStore.connectProvider({
-      kind,
-      ...(name ? { name } : {}),
+    persistCredentials(s, kind, {
       accessToken: creds.accessToken,
       ...(creds.refreshToken ? { refreshToken: creds.refreshToken } : {}),
       ...(creds.accountId ? { accountId: creds.accountId } : {}),
@@ -321,7 +354,23 @@ export function createProviderSignInManager(
     ensureCapacity();
     const kind = input.kind.trim();
     const name = input.name?.trim() || undefined;
+    const rawProviderId = input.providerId?.trim() || undefined;
+    let providerId: string | undefined;
+    if (rawProviderId) {
+      const existing = await providerStore.getProvider(rawProviderId);
+      if (!existing) {
+        throw new ThermiteError("NOT_FOUND", `Provider "${rawProviderId}" not found.`);
+      }
+      if (existing.kind !== kind) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Provider "${rawProviderId}" has kind "${existing.kind}", not "${kind}".`,
+        );
+      }
+      providerId = existing.id;
+    }
     const id = randomBytes(24).toString("base64url");
+    const target = providerId ? { providerId } : {};
 
     if (kind === "openai-chatgpt") {
       const way = input.way ?? "device";
@@ -335,6 +384,7 @@ export function createProviderSignInManager(
         const session: SignInSession = {
           id,
           kind,
+          ...target,
           way: "device",
           ...(name ? { name } : {}),
           expiresAt: device.expiresAt,
@@ -353,6 +403,7 @@ export function createProviderSignInManager(
         const session: SignInSession = {
           id,
           kind,
+          ...target,
           way: "paste",
           ...(name ? { name } : {}),
           expiresAt: now() + PASTE_TTL_MS,
@@ -382,6 +433,7 @@ export function createProviderSignInManager(
         const session: SignInSession = {
           id,
           kind,
+          ...target,
           way: "device",
           ...(name ? { name } : {}),
           expiresAt: device.expiresAt,
@@ -400,6 +452,7 @@ export function createProviderSignInManager(
         const session: SignInSession = {
           id,
           kind,
+          ...target,
           way: "paste",
           ...(name ? { name } : {}),
           expiresAt: now() + PASTE_TTL_MS,
@@ -438,6 +491,7 @@ export function createProviderSignInManager(
       const session: SignInSession = {
         id,
         kind,
+        ...target,
         way: "device",
         ...(name ? { name } : {}),
         expiresAt: st.expiresAt,
@@ -475,6 +529,7 @@ export function createProviderSignInManager(
       const session: SignInSession = {
         id,
         kind,
+        ...target,
         way,
         ...(name ? { name } : {}),
         expiresAt: now() + PASTE_TTL_MS,
@@ -526,6 +581,7 @@ export function createProviderSignInManager(
       const session: SignInSession = {
         id,
         kind,
+        ...target,
         way,
         ...(name ? { name } : {}),
         expiresAt: now() + PASTE_TTL_MS,
@@ -577,12 +633,12 @@ export function createProviderSignInManager(
       const expiresAt = Number.isFinite(expSec) && expSec > 0 ? now() + expSec * 1000 : undefined;
       const apiKey = await tryProvisionVercelGatewayKey(accessToken, doFetch);
       if (!sessions.has(s.id)) return { status: "error", error: "Sign-in session was cancelled." };
-      const provider = await providerStore.connectProvider(
+      const provider = await persistCredentials(
+        s,
+        "vercel",
         apiKey
-          ? { kind: "vercel", ...(s.name ? { name: s.name } : {}), apiKey }
+          ? { apiKey }
           : {
-              kind: "vercel",
-              ...(s.name ? { name: s.name } : {}),
               accessToken,
               ...(refreshToken ? { refreshToken } : {}),
               ...(expiresAt !== undefined ? { expiresAt } : {}),
@@ -626,7 +682,7 @@ export function createProviderSignInManager(
         if (!creds) return { status: "pending", signIn: toPublicState(s) };
         if (!sessions.has(s.id))
           return { status: "error", error: "Sign-in session was cancelled." };
-        const provider = await saveSubscription("openai-chatgpt", s.name, creds);
+        const provider = await saveSubscription(s, "openai-chatgpt", creds);
         markDone(s, provider);
         return { status: "done", provider };
       }
@@ -635,7 +691,7 @@ export function createProviderSignInManager(
         if (!creds) return { status: "pending", signIn: toPublicState(s) };
         if (!sessions.has(s.id))
           return { status: "error", error: "Sign-in session was cancelled." };
-        const provider = await saveSubscription("grok", s.name, creds);
+        const provider = await saveSubscription(s, "grok", creds);
         markDone(s, provider);
         return { status: "done", provider };
       }
@@ -703,7 +759,7 @@ export function createProviderSignInManager(
         if (!sessions.has(s.id)) {
           throw new ThermiteError("NOT_FOUND", "Sign-in session was cancelled.");
         }
-        const provider = await saveSubscription("openai-chatgpt", s.name, creds);
+        const provider = await saveSubscription(s, "openai-chatgpt", creds);
         markDone(s, provider);
         return { status: "done", provider };
       }
@@ -718,7 +774,7 @@ export function createProviderSignInManager(
         if (!sessions.has(s.id)) {
           throw new ThermiteError("NOT_FOUND", "Sign-in session was cancelled.");
         }
-        const provider = await saveSubscription("grok", s.name, creds);
+        const provider = await saveSubscription(s, "grok", creds);
         markDone(s, provider);
         return { status: "done", provider };
       }
@@ -732,11 +788,7 @@ export function createProviderSignInManager(
         if (!sessions.has(s.id)) {
           throw new ThermiteError("NOT_FOUND", "Sign-in session was cancelled.");
         }
-        const provider = await providerStore.connectProvider({
-          kind: "openrouter",
-          ...(s.name ? { name: s.name } : {}),
-          apiKey,
-        });
+        const provider = await persistCredentials(s, "openrouter", { apiKey });
         markDone(s, provider);
         return { status: "done", provider };
       }
@@ -761,9 +813,7 @@ export function createProviderSignInManager(
       if (!sessions.has(s.id)) {
         throw new ThermiteError("NOT_FOUND", "Sign-in session was cancelled.");
       }
-      const provider = await providerStore.connectProvider({
-        kind: "huggingface",
-        ...(s.name ? { name: s.name } : {}),
+      const provider = await persistCredentials(s, "huggingface", {
         accessToken: tok.accessToken,
         ...(tok.refreshToken ? { refreshToken: tok.refreshToken } : {}),
         ...(tok.expiresAt !== undefined ? { expiresAt: tok.expiresAt } : {}),
@@ -821,11 +871,7 @@ export function createProviderSignInManager(
           { fetch: doFetch, now },
         );
         if (!sessions.has(s.id)) return { ok: false, error: "Sign-in session was cancelled." };
-        const provider = await providerStore.connectProvider({
-          kind: "openrouter",
-          ...(s.name ? { name: s.name } : {}),
-          apiKey,
-        });
+        const provider = await persistCredentials(s, "openrouter", { apiKey });
         markDone(s, provider);
         return { ok: true };
       } catch (err) {
@@ -872,9 +918,7 @@ export function createProviderSignInManager(
           { fetch: doFetch, now },
         );
         if (!sessions.has(s.id)) return { ok: false, error: "Sign-in session was cancelled." };
-        const provider = await providerStore.connectProvider({
-          kind: "huggingface",
-          ...(s.name ? { name: s.name } : {}),
+        const provider = await persistCredentials(s, "huggingface", {
           accessToken: tok.accessToken,
           ...(tok.refreshToken ? { refreshToken: tok.refreshToken } : {}),
           ...(tok.expiresAt !== undefined ? { expiresAt: tok.expiresAt } : {}),

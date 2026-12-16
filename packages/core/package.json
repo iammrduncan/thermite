@@ -12,6 +12,7 @@
     ".": "./src/index.ts",
     "./errors": "./src/errors.ts",
     "./policy": "./src/policy/index.ts",
+    "./providers": "./src/providers/index.ts",
     "./machine": "./src/machine/index.ts",
     "./bus": "./src/bus/index.ts",
     "./api": "./src/api/index.ts",

@@ -1481,7 +1481,7 @@ export async function runTeacherBootstrap(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const { model, provider, credentials, onCredentials, limits } = resolved.config;
+      const { model, provider, credentials, onCredentials, refreshLock, limits } = resolved.config;
       const bootSessionId = `boot-${sanitizeId(runId, "run")}-${attempt}`;
       session = await deps.harness.openSession({
         sessionId: bootSessionId,
@@ -1491,6 +1491,7 @@ export async function runTeacherBootstrap(
         provider,
         credentials,
         ...(onCredentials ? { onCredentials } : {}),
+        ...(refreshLock ? { refreshLock } : {}),
         instructions,
         tools: [...tools, ...readOnlyKbTools, ...resolvedExt.allSessionTools],
         workspaceDir: activeZone.workspaceDir,

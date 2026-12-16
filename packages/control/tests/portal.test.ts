@@ -93,6 +93,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers/test", "post"],
       ["/v1/providers/{providerId}", "delete"],
       ["/v1/providers/{providerId}/endpoint", "patch"],
+      ["/v1/providers/{providerId}/credentials", "patch"],
       ["/v1/providers/signin/start", "post"],
       ["/v1/providers/signin/{id}", "get"],
       ["/v1/providers/signin/{id}/finish", "post"],
@@ -115,7 +116,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 32);
+    assert.equal(cat.summary.nonMcpEndpoints, 33);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(

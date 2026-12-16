@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { type ProviderAuthMeta, parseProviderAuthMeta } from "@thermite/core";
 import { ThermiteError } from "@thermite/core/errors";
 import type { AuthKind, PluginSql } from "@thermite/core/plugin";
 import type { SecretsStore } from "../secrets.ts";
@@ -32,7 +33,18 @@ export type UpdateProviderConfigInput = R<U1 & U2>;
 type S1 = { connectProvider(i: ConnectProviderInput): P<ProviderRecord> };
 type S2 = { listProviders(): P<ProviderRecord[]>; getProvider(id: S): P<ProviderRecord | null> };
 type S3 = { removeProvider(id: S): P<void>; resolveCredentials(id: S): P<ProviderCredentials> };
-type S4 = { updateCredentials(id: S, next: R<Rec>): P<ProviderCredentials> };
+export type UpdateCredentialsOptions = R<{
+  /** Replace all stored credentials instead of merging with prior fields (used for in-place re-auth / key rotation). */
+  replace?: boolean;
+  /** Clear any recorded `_auth` failure state (defaults to `true`). */
+  clearAuthError?: boolean;
+  /** Optional deterministic timestamp in ms for `_auth.checkedAt` / `refreshedAt`. */
+  nowMs?: number;
+}>;
+type S4 = {
+  updateCredentials(id: S, next: R<Rec>, opts?: UpdateCredentialsOptions): P<ProviderCredentials>;
+  recordAuthState(id: S, meta: ProviderAuthMeta | null): P<ProviderRecord>;
+};
 type S5 = {
   updateProviderConfig(id: S, patch: UpdateProviderConfigInput): P<ProviderRecord>;
   updateProviderBaseUrl(id: S, baseUrl: S): P<ProviderRecord>;
@@ -43,8 +55,16 @@ export type ProviderStore = R<S1 & S2 & S3 & S4 & S5>;
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const [CRED_KEY, MODELS_SEC, MAX_MODEL_BYTES, MAX_NAME] = ["credentials", "models", 1024, 200];
 const STR_KEYS = ["apiKey", "accessToken", "refreshToken", "accountId", "serviceAccount"] as const;
+const AUTH_META_KEY = "_auth";
 const BAD_HDRS = new Set(["authorization", "x-api-key", "api-key"]);
-const BAD_CFG = new Set(["apiKey", "accessToken", "refreshToken", "serviceAccount", "private_key"]);
+const BAD_CFG = new Set([
+  "apiKey",
+  "accessToken",
+  "refreshToken",
+  "serviceAccount",
+  "private_key",
+  AUTH_META_KEY,
+]);
 const ALLOWED_UPD = new Set([
   "name",
   "enabled",
@@ -56,7 +76,7 @@ const ALLOWED_UPD = new Set([
   "topP",
 ]);
 const FORBIDDEN_UPD = new Set(
-  "baseUrl base_url headers apiKey accessToken refreshToken serviceAccount private_key privateKey accountId expiresAt secret token authorization".split(
+  "baseUrl base_url headers apiKey accessToken refreshToken serviceAccount private_key privateKey accountId expiresAt secret token authorization _auth".split(
     " ",
   ),
 );
@@ -248,7 +268,12 @@ export function createProviderStore(sql: PluginSql, secrets: SecretsStore): Prov
       throw bad("enabled must be a boolean.");
     const existing = await getProvider(id);
     if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${id}" not found.`);
-    const { cj } = cleanMaps(undefined, applyConfigPatch(existing.config, patch));
+    const existingAuth = parseProviderAuthMeta(existing.config[AUTH_META_KEY]);
+    const baseCfg: Rec = { ...existing.config };
+    delete baseCfg[AUTH_META_KEY];
+    const patchedCfg = applyConfigPatch(baseCfg, patch);
+    if (existingAuth) patchedCfg[AUTH_META_KEY] = existingAuth;
+    const cj = JSON.stringify(patchedCfg);
     const [finalName, finalEn] = [nextName ?? existing.name, patch.enabled ?? existing.enabled];
     await sql`UPDATE thermite_providers SET name=${finalName},enabled=${finalEn},config=${cj}::jsonb,updated_at=NOW() WHERE id=${id}`;
     const updated = await getProvider(id);
@@ -286,16 +311,60 @@ export function createProviderStore(sql: PluginSql, secrets: SecretsStore): Prov
     await mustExist(id);
     return load(id);
   };
-  const updateCredentials = async (id: S, next: R<Rec>): P<ProviderCredentials> => {
-    await mustExist(id);
-    const merged: Record<S, S | number> = { ...pickCreds(await load(id)) };
+  const recordAuthState = async (id: S, meta: ProviderAuthMeta | null): P<ProviderRecord> => {
+    const existing = await getProvider(id);
+    if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${id}" not found.`);
+    const cfg: Rec = { ...existing.config };
+    if (meta === null) delete cfg[AUTH_META_KEY];
+    else {
+      const validated = parseProviderAuthMeta(meta);
+      if (!validated) throw bad("Invalid provider auth metadata.");
+      cfg[AUTH_META_KEY] = validated;
+    }
+    await sql`UPDATE thermite_providers SET config=${JSON.stringify(cfg)}::jsonb,updated_at=NOW() WHERE id=${id}`;
+    const updated = await getProvider(id);
+    if (!updated) throw new ThermiteError("INTERNAL", `Failed to load provider "${id}".`);
+    return updated;
+  };
+  const updateCredentials = async (
+    id: S,
+    next: R<Rec>,
+    opts?: UpdateCredentialsOptions,
+  ): P<ProviderCredentials> => {
+    const existing = await getProvider(id);
+    if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${id}" not found.`);
+    const merged: Record<S, S | number> = opts?.replace ? {} : { ...pickCreds(await load(id)) };
     for (const [k, v] of Object.entries(next)) if (v === null) delete merged[k];
     Object.assign(merged, pickCreds(next));
+    if (existing.authKind === "service_account" && merged.serviceAccount !== undefined) {
+      parseServiceAccount(String(merged.serviceAccount));
+    }
     await save(id, merged);
-    await sql`UPDATE thermite_providers SET updated_at=NOW() WHERE id=${id}`;
+    const clearAuth = opts?.clearAuthError ?? true;
+    const prevAuth = parseProviderAuthMeta(existing.config[AUTH_META_KEY]);
+    if (clearAuth && (prevAuth?.status === "reauth_required" || opts?.nowMs !== undefined)) {
+      const tsIso = new Date(opts?.nowMs ?? Date.now()).toISOString();
+      const nextCfg: Rec = {
+        ...existing.config,
+        [AUTH_META_KEY]: {
+          status: "ok",
+          checkedAt: tsIso,
+          refreshedAt: tsIso,
+        } satisfies ProviderAuthMeta,
+      };
+      await sql`UPDATE thermite_providers SET config=${JSON.stringify(nextCfg)}::jsonb,updated_at=NOW() WHERE id=${id}`;
+    } else {
+      await sql`UPDATE thermite_providers SET updated_at=NOW() WHERE id=${id}`;
+    }
     return merged as ProviderCredentials;
   };
   const m1 = { connectProvider, listProviders, getProvider, removeProvider };
-  const m2 = { resolveCredentials, updateCredentials, updateProviderConfig, updateProviderBaseUrl };
+  const m2 = {
+    resolveCredentials,
+    updateCredentials,
+    recordAuthState,
+    updateProviderConfig,
+    updateProviderBaseUrl,
+  };
   return { ...m1, ...m2, getWorkspaceDefaultProviderId, setWorkspaceDefaultProviderId };
 }

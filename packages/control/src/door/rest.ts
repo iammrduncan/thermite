@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { THERMITE_VERSION } from "@thermite/core";
+import { type ProviderAuthStatus, THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
@@ -58,6 +58,7 @@ const SPA_STATIC = new Set(
 );
 const START_SIGNIN_SCHEMA = z.object({
   kind: z.string().trim().min(1),
+  providerId: z.string().trim().min(1).max(64).optional(),
   way: z.enum(["device", "redirect", "paste"]).optional(),
   name: z.string().max(200).optional(),
   callbackOrigin: z.string().max(512).optional(),
@@ -107,6 +108,18 @@ const TEST_PROVIDER_SCHEMA = z.object({
 const UPDATE_PROVIDER_ENDPOINT_SCHEMA = z.object({
   baseUrl: z.string().max(2048),
 });
+const UPDATE_PROVIDER_CREDENTIALS_SCHEMA = z
+  .object({
+    apiKey: z.string().trim().min(1).max(16_384).optional(),
+    serviceAccount: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64 * 1024)
+      .optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.apiKey || v.serviceAccount), "Provide either apiKey or serviceAccount.");
 const UPDATE_OWNER_PROFILE_SCHEMA = z.object({
   username: z.string().optional(),
   displayName: z.string().nullable().optional(),
@@ -131,6 +144,8 @@ export type TestProviderResult = Readonly<{
   latencyMs: number;
   models?: readonly Prov.ProviderModelInfo[];
   error?: S;
+  refreshed?: boolean;
+  authStatus?: ProviderAuthStatus;
 }>;
 export type { ResolveProviderHost };
 export type RestNonActionBucket =
@@ -267,6 +282,12 @@ export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
     reason: "Update sealed provider base URL.",
   },
   {
+    method: "PATCH",
+    path: "/v1/providers/:providerId/credentials",
+    bucket: "owner_session_credential",
+    reason: "Rotate sealed provider credentials in place.",
+  },
+  {
     method: "DELETE",
     path: "/v1/providers/:providerId",
     bucket: "owner_session_credential",
@@ -357,6 +378,7 @@ type O2 = {
   portalDistDir?: S;
   providerStore?: Prov.ProviderStore;
   providerModelCache?: ProviderModelCache;
+  providerAuthCoordinator?: Prov.ProviderAuthCoordinator;
   gitCredentialStore?: GitCredentialStore;
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
@@ -385,6 +407,9 @@ async function defaultTestProvider(
   input: TestProviderInput,
   store?: Prov.ProviderStore,
   resolveHost: ResolveProviderHost = defaultResolveProviderHost,
+  authCoordinator?: Prov.ProviderAuthCoordinator,
+  modelCache?: ProviderModelCache,
+  oauthFetch?: typeof fetch,
 ): Promise<TestProviderResult> {
   const saved = input.providerId && store ? await store.getProvider(input.providerId) : null;
   if (input.providerId && store && !saved)
@@ -420,8 +445,33 @@ async function defaultTestProvider(
   }
   let { apiKey, accessToken } = input;
   let accountId: S | undefined;
-  if (usingStored && input.providerId && store) {
-    const creds = await store.resolveCredentials(input.providerId);
+  let creds: Prov.ProviderCredentials | undefined;
+  let refreshed = false;
+  const currentAuthStatus = async (): Promise<ProviderAuthStatus | undefined> => {
+    if (!usingStored || !saved || !authCoordinator || !store) return undefined;
+    const latest = (await store.getProvider(saved.id)) ?? saved;
+    return (await authCoordinator.summarizeAuth(latest)).authStatus;
+  };
+  if (usingStored && saved && store) {
+    if (authCoordinator) {
+      try {
+        const fresh = await authCoordinator.resolveFreshCredentials(saved, {
+          ...(oauthFetch ? { fetch: oauthFetch } : {}),
+        });
+        creds = fresh.creds;
+        refreshed = fresh.refreshed;
+      } catch (err) {
+        const authStatus = await currentAuthStatus();
+        return {
+          ok: false,
+          latencyMs: 0,
+          error: Prov.sanitizeProviderWarning(err, creds),
+          ...(authStatus ? { authStatus } : {}),
+        };
+      }
+    } else {
+      creds = await store.resolveCredentials(saved.id);
+    }
     [apiKey, accessToken, accountId] = [creds.apiKey, creds.accessToken, creds.accountId];
   }
   if (authKind === "api_key" && !apiKey && !accessToken)
@@ -429,16 +479,75 @@ async function defaultTestProvider(
   const dnsCheck = await verifySafeProviderHost(baseUrl, resolveHost);
   if (!dnsCheck.ok) return { ok: false, latencyMs: 0, error: dnsCheck.error };
   const headers = usingStored ? saved?.headers : undefined;
-  const probe = await Prov.testProviderConnection(
-    { kind: entry.id, authKind, apiShape, baseUrl, headers, apiKey, accessToken, accountId },
-    { timeoutMs: 3_000, resolveHost },
-  );
+  const runCheck = (ak?: S, tok?: S, acct?: S) =>
+    Prov.testProviderConnection(
+      {
+        kind: entry.id,
+        authKind,
+        apiShape,
+        baseUrl,
+        headers,
+        apiKey: ak,
+        accessToken: tok,
+        accountId: acct,
+      },
+      { timeoutMs: 3_000, resolveHost },
+    );
+  let probe = await runCheck(apiKey, accessToken, accountId);
+  if (
+    !probe.ok &&
+    probe.status === 401 &&
+    usingStored &&
+    saved &&
+    authCoordinator &&
+    creds &&
+    authCoordinator.canRefresh(saved, creds)
+  ) {
+    try {
+      const retried = await authCoordinator.resolveFreshCredentials(saved, {
+        forceRefresh: true,
+        failedAccessToken: creds.accessToken,
+        ...(oauthFetch ? { fetch: oauthFetch } : {}),
+      });
+      creds = retried.creds;
+      refreshed = true;
+      probe = await runCheck(creds.apiKey, creds.accessToken, creds.accountId);
+    } catch (err) {
+      const authStatus = await currentAuthStatus();
+      return {
+        ok: false,
+        latencyMs: probe.latencyMs,
+        error: Prov.sanitizeProviderWarning(err, creds),
+        ...(authStatus ? { authStatus } : {}),
+      };
+    }
+  }
+  if (usingStored && saved && authCoordinator) {
+    if (probe.ok) {
+      await authCoordinator.recordSuccess(saved.id);
+      if (refreshed) modelCache?.invalidate(saved.id);
+    } else if (probe.status === 401 || probe.status === 403) {
+      const authErr = new ThermiteError("UNAUTHORIZED", probe.error ?? `HTTP ${probe.status}`, {
+        status: probe.status,
+      });
+      await authCoordinator.recordFailure(saved.id, authErr, creds);
+      modelCache?.invalidate(saved.id);
+    }
+  }
+  const authStatus = await currentAuthStatus();
   return probe.ok
-    ? { ok: true, latencyMs: probe.latencyMs, models: probe.models }
+    ? {
+        ok: true,
+        latencyMs: probe.latencyMs,
+        models: probe.models,
+        ...(refreshed ? { refreshed: true } : {}),
+        ...(authStatus ? { authStatus } : {}),
+      }
     : {
         ok: false,
         latencyMs: probe.latencyMs,
         error: probe.status ? `HTTP ${probe.status}` : (probe.error ?? "Connection failed."),
+        ...(authStatus ? { authStatus } : {}),
       };
 }
 
@@ -1033,11 +1142,23 @@ export function createRestHandler(opts: RestHandlerOptions) {
           },
         }
       : opts.providerStore;
+  const authCoordinator =
+    opts.providerAuthCoordinator ??
+    (opts.providerStore
+      ? Prov.createProviderAuthCoordinator({
+          providerStore: opts.providerStore,
+          modelCache: opts.providerModelCache,
+          fetch: opts.oauthFetch,
+          now,
+        })
+      : undefined);
   const providerSignIn = signInStore
     ? Prov.createProviderSignInManager({
         providerStore: signInStore,
         fetch: opts.oauthFetch,
         now,
+        ...(authCoordinator ? { withRefreshLock: authCoordinator.withRefreshLock } : {}),
+        onProviderUpdated: (pid) => opts.providerModelCache?.invalidate(pid),
       })
     : null;
   const readObj = async (req: IncomingMessage, maxBytes = MAX_BODY) =>
@@ -1344,9 +1465,95 @@ export function createRestHandler(opts: RestHandlerOptions) {
         };
         const out = opts.testProvider
           ? await opts.testProvider(inp)
-          : await defaultTestProvider(inp, opts.providerStore, opts.resolveProviderHost);
+          : await defaultTestProvider(
+              inp,
+              opts.providerStore,
+              opts.resolveProviderHost,
+              authCoordinator,
+              opts.providerModelCache,
+              opts.oauthFetch,
+            );
         await recordAudit("providers.test", "settings:write", auth);
         return send(200, out);
+      }
+      const updProvCreds =
+        method === "PATCH" ? matchPath("/v1/providers/:providerId/credentials", p) : null;
+      if (updProvCreds) {
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to update provider credentials.",
+        );
+        const store = opts.providerStore;
+        if (!store) throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const parsed = UPDATE_PROVIDER_CREDENTIALS_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider credentials payload.", {
+            issues: parsed.error.issues,
+          });
+        const providerId = updProvCreds.providerId ?? "";
+        const existing = await store.getProvider(providerId);
+        if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${providerId}" not found.`);
+        if (existing.authKind === "chatgpt_plan" || existing.authKind === "grok_plan") {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `Provider "${existing.name}" uses OAuth sign-in. Use Sign in again to refresh credentials.`,
+          );
+        }
+        const nextCreds: Record<S, S> = {};
+        if (existing.authKind === "service_account") {
+          if (!parsed.data.serviceAccount) {
+            throw new ThermiteError(
+              "VALIDATION_ERROR",
+              "Service-account providers require serviceAccount JSON credentials.",
+            );
+          }
+          Prov.parseServiceAccount(parsed.data.serviceAccount);
+          nextCreds.serviceAccount = parsed.data.serviceAccount;
+        } else {
+          if (!parsed.data.apiKey) {
+            throw new ThermiteError("VALIDATION_ERROR", "apiKey is required.");
+          }
+          nextCreds.apiKey = parsed.data.apiKey;
+        }
+        const applyUpdate = async () => {
+          await store.updateCredentials(providerId, nextCreds, {
+            replace: true,
+            clearAuthError: true,
+            nowMs: auth.nowMs,
+          });
+          opts.providerModelCache?.invalidate(providerId);
+          return (await store.getProvider(providerId)) ?? existing;
+        };
+        const provider = authCoordinator
+          ? await authCoordinator.withRefreshLock(providerId, applyUpdate)
+          : await applyUpdate();
+        const defaultId = await store.getWorkspaceDefaultProviderId();
+        const authSummary = authCoordinator
+          ? await authCoordinator.summarizeAuth(provider)
+          : undefined;
+        await recordAudit("providers.credentials_update", "settings:write", auth);
+        return send(
+          200,
+          {
+            provider: {
+              ...provider,
+              isDefault: provider.enabled && defaultId === provider.id,
+              ...(authSummary
+                ? {
+                    authStatus: authSummary.authStatus,
+                    ...(authSummary.tokenExpiresAt
+                      ? { tokenExpiresAt: authSummary.tokenExpiresAt }
+                      : {}),
+                    canRefresh: authSummary.canRefresh,
+                    ...(authSummary.authCheckedAt
+                      ? { authCheckedAt: authSummary.authCheckedAt }
+                      : {}),
+                  }
+                : {}),
+            },
+          },
+          { "cache-control": "no-store" },
+        );
       }
       const updProvEp =
         method === "PATCH" ? matchPath("/v1/providers/:providerId/endpoint", p) : null;

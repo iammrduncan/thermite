@@ -89,7 +89,13 @@ function parseTokens(d: Rec, nowMs: number, fbRefresh?: S): OAuthTokenSet {
 }
 async function postToken(url: S, p: Form, label: S, o?: OAuthRuntime, fb?: S) {
   const res = await postForm(url, p, o);
-  if (!res.ok) throw unauth(`${label}: ${desc(res)}`);
+  if (!res.ok) {
+    const oauthError = str(res.data.error).trim() || undefined;
+    throw unauth(`${label}: ${desc(res)}`, {
+      status: res.status,
+      ...(oauthError ? { oauthError } : {}),
+    });
+  }
   return parseTokens(res.data, (o?.now ?? Date.now)(), fb);
 }
 export async function startDeviceCodeFlow(cfg: DeviceFlowConfig, o?: OAuthRuntime) {

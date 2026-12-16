@@ -228,9 +228,10 @@ const PLAYGROUND_DEMO_PROVIDERS = {
 
 /**
  * @param {() => ProviderStore | undefined} getStore
+ * @param {() => import("@thermite/control").ProviderAuthCoordinator | undefined} getAuthCoord
  * @returns {(input: TestProviderInput) => Promise<TestProviderResult>}
  */
-function createPlaygroundTestProvider(getStore) {
+function createPlaygroundTestProvider(getStore, getAuthCoord) {
   /** @param {string | undefined} raw */
   const trimSlash = (raw) => (raw ?? "").trim().replace(/\/+$/, "");
 
@@ -295,8 +296,11 @@ function createPlaygroundTestProvider(getStore) {
 
     let apiKey = input.apiKey;
     let accessToken = input.accessToken;
+    /** @type {import("@thermite/control").ProviderCredentials | undefined} */
+    let creds;
+    const authCoord = getAuthCoord();
     if (input.providerId && !hasInlineCreds && store) {
-      const creds = await store.resolveCredentials(input.providerId);
+      creds = await store.resolveCredentials(input.providerId);
       apiKey = creds.apiKey;
       accessToken = creds.accessToken;
     }
@@ -307,12 +311,36 @@ function createPlaygroundTestProvider(getStore) {
       { kind: entry.id, authKind, apiShape, baseUrl, headers: saved?.headers, apiKey, accessToken },
       { timeoutMs: 3_000, fetch: (u, init) => fetch(u, { ...init, redirect: "manual" }) },
     );
+    if (saved && !hasInlineCreds && authCoord) {
+      if (probe.ok) {
+        await authCoord.recordSuccess(saved.id);
+      } else if (probe.status === 401 || probe.status === 403) {
+        await authCoord.recordFailure(
+          saved.id,
+          new ThermiteError("UNAUTHORIZED", probe.error ?? `HTTP ${probe.status}`, {
+            status: probe.status,
+          }),
+          creds,
+        );
+      }
+    }
+    const latestSaved = saved && store ? ((await store.getProvider(saved.id)) ?? saved) : saved;
+    const authSummary =
+      latestSaved && !hasInlineCreds && authCoord
+        ? await authCoord.summarizeAuth(latestSaved)
+        : undefined;
     return probe.ok
-      ? { ok: true, latencyMs: probe.latencyMs, models: probe.models }
+      ? {
+          ok: true,
+          latencyMs: probe.latencyMs,
+          models: probe.models,
+          ...(authSummary ? { authStatus: authSummary.authStatus } : {}),
+        }
       : {
           ok: false,
           latencyMs: probe.latencyMs,
           error: probe.status ? `HTTP ${probe.status}` : (probe.error ?? "Connection failed."),
+          ...(authSummary ? { authStatus: authSummary.authStatus } : {}),
         };
   };
 }
@@ -551,6 +579,8 @@ const demoPayload = {
 let doorRef = null;
 /** @type {ProviderStore | undefined} */
 let providerStoreRef;
+/** @type {import("@thermite/control").ProviderAuthCoordinator | undefined} */
+let providerAuthCoordRef;
 const pluginHost = createPluginHost({
   thermiteVersion: "1.0.0",
   callAction: async (name, input, grant) => {
@@ -810,10 +840,14 @@ const ctl = await createControlServer({
     }
   },
   devDemoTokens: () => demoPayload,
-  testProvider: createPlaygroundTestProvider(() => providerStoreRef),
+  testProvider: createPlaygroundTestProvider(
+    () => providerStoreRef,
+    () => providerAuthCoordRef,
+  ),
 });
 doorRef = ctl.door;
 providerStoreRef = ctl.providerStore;
+providerAuthCoordRef = ctl.providerAuthCoordinator;
 secretsRef = ctl.secrets;
 
 // 1. Bootstrap dev owner account

@@ -1206,6 +1206,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         provider: config.provider,
         credentials: config.credentials,
         ...(config.onCredentials ? { onCredentials: config.onCredentials } : {}),
+        ...(config.refreshLock ? { refreshLock: config.refreshLock } : {}),
         instructions,
         tools: [...extraTools, ...kbTools, ...resolvedExt.allSessionTools],
       });

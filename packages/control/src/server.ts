@@ -74,7 +74,12 @@ import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from ".
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import type { PluginSlugMutex } from "./plugins/loader.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
-import { createProviderStore, type ProviderStore } from "./providers/index.ts";
+import {
+  createProviderAuthCoordinator,
+  createProviderStore,
+  type ProviderAuthCoordinator,
+  type ProviderStore,
+} from "./providers/index.ts";
 import {
   type AttemptArtifactStore,
   type ControlRecord,
@@ -115,6 +120,7 @@ type O5 = {
   controlRequestsDir?: S;
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
+  providerAuthCoordinator?: ProviderAuthCoordinator;
   gitCredentialStore?: GitCredentialStore;
   gitPreflightCache?: GitPreflightCache;
   allowLoopbackGit?: boolean;
@@ -166,6 +172,7 @@ type S3 = {
   secrets?: SecretsStore;
   providerStore?: ProviderStore;
   providerModelCache: ProviderModelCache;
+  providerAuthCoordinator?: ProviderAuthCoordinator;
   gitCredentialStore?: GitCredentialStore;
   registryClient: SystemRegistryClient;
   logIngestWriter: LogIngestWriter;
@@ -588,6 +595,16 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       now,
       ...(opts.resolveProviderHost ? { resolveHost: opts.resolveProviderHost } : {}),
     });
+  const providerAuthCoordinator =
+    opts.providerAuthCoordinator ??
+    (providerStore
+      ? createProviderAuthCoordinator({
+          providerStore,
+          modelCache: providerModelCache,
+          fetch: opts.oauthFetch,
+          now,
+        })
+      : undefined);
   let localObsSettings = resolveObservabilitySettings();
   if (!opts.getObservabilitySettings) {
     const [obsRow] = await sql<{ value: unknown }>`
@@ -1168,6 +1185,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     natsUsersConfig: opts.natsUsersConfig,
     providerStore,
     providerModelCache,
+    providerAuthCoordinator,
     gitCredentialStore,
     gitPreflightCache: opts.gitPreflightCache,
     allowLoopbackGit: opts.allowLoopbackGit,
@@ -1209,6 +1227,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     pluginHost,
     providerStore,
     providerModelCache,
+    providerAuthCoordinator,
     gitCredentialStore,
     gitPreflightCache: opts.gitPreflightCache,
     allowLoopbackGit: opts.allowLoopbackGit,
@@ -1245,6 +1264,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     secrets,
     providerStore,
     providerModelCache,
+    providerAuthCoordinator,
     gitCredentialStore,
     registryClient,
     logIngestWriter,

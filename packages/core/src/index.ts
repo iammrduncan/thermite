@@ -16,5 +16,6 @@ export * from "./machine/index.ts";
 export * from "./net/index.ts";
 export * from "./plugin/index.ts";
 export * from "./policy/index.ts";
+export * from "./providers/index.ts";
 export * from "./registries.ts";
 export * from "./telemetry/index.ts";

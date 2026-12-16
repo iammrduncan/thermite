@@ -11,7 +11,7 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Schema / Core version | `1.0.0-alpha.0` |
 | Core actions (`CORE_ACTIONS`) | **88** |
 | MCP tool coverage | **88 / 88 (100%)** |
-| Special non-MCP endpoints | **32** |
+| Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
 
 ## Policy Profile Coverage Matrix
@@ -320,9 +320,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`logs.facets`**<br>Aggregate facet counts and histogram buckets for unified log queries. | `GET /v1/logs/facets` | `logs_facets` | `thermite logs facets` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`buckets` (integer, optional, default `24`)<br>`topN` (integer, optional, default `12`) |
 | **`logs.context`**<br>Fetch surrounding lines before and after a log entry. | `GET /v1/logs/:entryId/context` | `logs_context` | `thermite logs context` | `runs:read`<br>read-only | `entryId` (string, required)<br>`before` (integer, optional, default `20`)<br>`after` (integer, optional, default `20`) |
 
-## Special Non-MCP Endpoints (32)
+## Special Non-MCP Endpoints (33)
 
-The Control server exposes 32 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -345,10 +345,11 @@ The Control server exposes 32 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `DELETE /v1/git/credentials/:credentialId`<br>(`git.credentials_delete`) | `settings` | `session_cookie` | Delete a Git credential and its sealed secret. | Owner browser session route removing sealed Git credentials outside MCP. |
 | `POST /v1/git/credentials/test`<br>(`git.credentials_test`) | `settings` | `session_cookie` | Test Git repository connectivity via git ls-remote with host-matched credentials. | Owner browser session SSRF-hardened connectivity probe enforcing strict host matching for stored credentials outside MCP. |
 | `POST /v1/providers`<br>(`providers.connect`) | `settings` | `session_cookie` | Connect or update a model provider and seal its credentials at rest. | Owner browser session route ingesting raw provider credentials into Control's encrypted secrets store outside MCP. |
-| `POST /v1/providers/test`<br>(`providers.test`) | `settings` | `session_cookie` | Run an SSRF-hardened live connectivity check against a model provider. | Owner browser session outbound connectivity probe for Setup and onboarding outside MCP. |
+| `POST /v1/providers/test`<br>(`providers.test`) | `settings` | `session_cookie` | Run an SSRF-hardened live connectivity check against a model provider (auto-refreshing OAuth tokens when needed). | Owner browser session outbound connectivity probe for Setup and onboarding outside MCP. |
 | `DELETE /v1/providers/:providerId`<br>(`providers.remove`) | `settings` | `session_cookie` | Remove a connected model provider and delete its sealed credentials. | Owner browser session provider removal route outside MCP. |
 | `PATCH /v1/providers/:providerId/endpoint`<br>(`providers.endpoint_update`) | `settings` | `session_cookie` | Update a connected model provider's custom base URL endpoint. | Owner browser session route outside MCP so bearer tokens cannot redirect sealed provider credentials. |
-| `POST /v1/providers/signin/start`<br>(`providers.signin_start`) | `settings` | `session_cookie` | Start an OAuth or device-code provider sign-in session. | Owner browser session OAuth/device-code start inside Control; OAuth secrets never leave Control. |
+| `PATCH /v1/providers/:providerId/credentials`<br>(`providers.credentials_update`) | `settings` | `session_cookie` | Rotate sealed API key or service-account credentials for an existing model provider in place. | Owner browser session route rotating sealed provider credentials without changing provider ID, defaults, or active runs outside MCP. |
+| `POST /v1/providers/signin/start`<br>(`providers.signin_start`) | `settings` | `session_cookie` | Start an OAuth or device-code provider sign-in session (optionally updating an existing providerId in place). | Owner browser session OAuth/device-code start inside Control; OAuth secrets never leave Control. |
 | `GET /v1/providers/signin/:id`<br>(`providers.signin_poll`) | `settings` | `session_cookie` | Poll an active provider sign-in session once without blocking. | Owner browser session OAuth/device-code status poll without exposing tokens or device secrets. |
 | `POST /v1/providers/signin/:id/finish`<br>(`providers.signin_finish`) | `settings` | `session_cookie` | Complete a paste-based provider sign-in with an authorization code or callback URL. | Owner browser session OAuth code exchange sealing credentials directly into Control's secrets store. |
 | `DELETE /v1/providers/signin/:id`<br>(`providers.signin_cancel`) | `settings` | `session_cookie` | Cancel and discard an in-progress provider sign-in session. | Owner browser session cleanup discarding in-memory OAuth/device-code secrets outside MCP. |

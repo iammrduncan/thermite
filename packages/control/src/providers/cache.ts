@@ -6,6 +6,7 @@ import {
   type ProviderProbeSpec,
   probeProviderModels,
 } from "./catalog.ts";
+import { isHttpUnauthorizedError, type ProviderAuthCoordinator } from "./refresh.ts";
 import type { ResolveProviderHost } from "./ssrf.ts";
 import type { ProviderCredentials, ProviderRecord } from "./store.ts";
 
@@ -29,7 +30,12 @@ export type ProviderModelProbeFn = (
 type Co1 = { successTtlMs?: number; errorTtlMs?: number; now?: () => number };
 type Co2 = { fetch?: typeof fetch; resolveHost?: ResolveProviderHost; timeoutMs?: number };
 export type ProviderModelCacheOptions = R<Co1 & Co2>;
-type Go1 = { refresh?: boolean; probeFn?: ProviderModelProbeFn; signal?: AbortSignal };
+type Go1 = {
+  refresh?: boolean;
+  probeFn?: ProviderModelProbeFn;
+  signal?: AbortSignal;
+  authCoordinator?: ProviderAuthCoordinator;
+};
 export type GetProviderModelsOptions = R<Go1 & Co2>;
 export type ProviderModelCache = R<{
   getModels(
@@ -174,27 +180,56 @@ export function createProviderModelCache(
       }
       const startEpoch = curEpoch(p.id);
       let creds: ProviderCredentials | undefined;
-      try {
-        creds = await resolveCredentials(p.id);
+      const auth = opts?.authCoordinator;
+      const fetchImpl = opts?.fetch ?? cacheOpts?.fetch;
+      const resolveHost = opts?.resolveHost ?? cacheOpts?.resolveHost;
+      const timeoutMs = opts?.timeoutMs ?? cacheOpts?.timeoutMs;
+      const probeWith = (c: ProviderCredentials) => {
         const spec: ProviderProbeSpec = {
           kind: p.kind,
           authKind: p.authKind,
           apiShape: p.apiShape,
           ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
           ...(Object.keys(p.headers).length ? { headers: p.headers } : {}),
-          ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
-          ...(creds.accessToken ? { accessToken: creds.accessToken } : {}),
-          ...(creds.accountId ? { accountId: creds.accountId } : {}),
+          ...(c.apiKey ? { apiKey: c.apiKey } : {}),
+          ...(c.accessToken ? { accessToken: c.accessToken } : {}),
+          ...(c.accountId ? { accountId: c.accountId } : {}),
         };
-        const fetchImpl = opts?.fetch ?? cacheOpts?.fetch;
-        const resolveHost = opts?.resolveHost ?? cacheOpts?.resolveHost;
-        const timeoutMs = opts?.timeoutMs ?? cacheOpts?.timeoutMs;
-        const probed = await (opts?.probeFn ?? probeProviderModels)(spec, {
+        return (opts?.probeFn ?? probeProviderModels)(spec, {
           ...(fetchImpl ? { fetch: fetchImpl } : {}),
           ...(resolveHost ? { resolveHost } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(opts?.signal ? { signal: opts.signal } : {}),
         });
+      };
+      try {
+        if (auth) {
+          const fresh = await auth.resolveFreshCredentials(p, {
+            ...(fetchImpl ? { fetch: fetchImpl } : {}),
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+          });
+          creds = fresh.creds;
+        } else {
+          creds = await resolveCredentials(p.id);
+        }
+        let probed: ProbeProviderModelsResult;
+        try {
+          probed = await probeWith(creds);
+        } catch (probeErr) {
+          if (auth && isHttpUnauthorizedError(probeErr) && auth.canRefresh(p, creds)) {
+            const retried = await auth.resolveFreshCredentials(p, {
+              forceRefresh: true,
+              failedAccessToken: creds.accessToken,
+              ...(fetchImpl ? { fetch: fetchImpl } : {}),
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+            });
+            creds = retried.creds;
+            probed = await probeWith(creds);
+          } else {
+            throw probeErr;
+          }
+        }
+        await auth?.recordSuccess(p.id);
         const doneAt = now();
         if (curEpoch(p.id) === startEpoch)
           entries.set(p.id, { liveModels: probed.models, liveAt: doneAt });
@@ -205,6 +240,7 @@ export function createProviderModelCache(
           cachedAt: iso(doneAt),
         };
       } catch (err) {
+        await auth?.recordFailure(p.id, err, creds);
         const [failAt, warning] = [now(), sanitizeProviderWarning(err, creds)];
         const next: CacheEntry = {
           ...(entry?.liveModels !== undefined

@@ -128,6 +128,11 @@ import {
 import { applyLocalPluginUpdate, applyRemotePluginUpdate } from "../plugins/updater.ts";
 import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
 import { getProviderCatalogEntry, loadProviderCatalog } from "../providers/catalog.ts";
+import {
+  createProviderAuthCoordinator,
+  type ProviderAuthCoordinator,
+  type ProviderAuthSummary,
+} from "../providers/refresh.ts";
 import type { ResolveProviderHost } from "../providers/ssrf.ts";
 import type {
   ProviderRecord,
@@ -228,6 +233,7 @@ type D3 = {
   machineTransports?: ReadonlyMap<S, S>;
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
+  providerAuthCoordinator?: ProviderAuthCoordinator;
   gitCredentialStore?: GitCredentialStore;
   gitPreflightCache?: GitPreflightCache;
   allowLoopbackGit?: boolean;
@@ -562,7 +568,7 @@ function pickProvider(
       : enabled.find((p) => p.kind === spec.providerKind);
   return wsDef;
 }
-function toProviderSummary(p: ProviderRecord, defaultId: S | null) {
+function toProviderSummary(p: ProviderRecord, defaultId: S | null, auth?: ProviderAuthSummary) {
   const [defaultModel, defaultEffort, contextWindow] = [
     trimOpt(p.config.defaultModel),
     asEffort(p.config.defaultEffort),
@@ -601,6 +607,15 @@ function toProviderSummary(p: ProviderRecord, defaultId: S | null) {
     ...(contextWindow !== undefined && { contextWindow }),
     ...(temperature !== undefined && { temperature }),
     ...(topP !== undefined && { topP }),
+    ...(auth
+      ? {
+          authStatus: auth.authStatus,
+          ...(auth.tokenExpiresAt ? { tokenExpiresAt: auth.tokenExpiresAt } : {}),
+          canRefresh: auth.canRefresh,
+          ...(auth.authError ? { authError: auth.authError } : {}),
+          ...(auth.authCheckedAt ? { authCheckedAt: auth.authCheckedAt } : {}),
+        }
+      : {}),
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
   };
@@ -1005,6 +1020,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     createProviderModelCache(
       deps.resolveProviderHost ? { resolveHost: deps.resolveProviderHost } : undefined,
     );
+  const authCoord =
+    deps.providerAuthCoordinator ??
+    (deps.providerStore
+      ? createProviderAuthCoordinator({
+          providerStore: deps.providerStore,
+          modelCache,
+          now: deps.now,
+        })
+      : undefined);
   const gitPreflightCache = deps.gitPreflightCache ?? createGitPreflightCache({ now: deps.now });
   const loadRegistriesSettings = async (): Promise<SystemRegistriesSettings> => {
     const [row] = await q<{ value: unknown }>`
@@ -6759,7 +6783,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "providers.list": async () => {
       const ps = await loadProviders();
-      return { providers: ps ? ps.list.map((p) => toProviderSummary(p, ps.defId)) : [] };
+      if (!ps) return { providers: [] };
+      const providers = await Promise.all(
+        ps.list.map(async (p) =>
+          toProviderSummary(p, ps.defId, authCoord ? await authCoord.summarizeAuth(p) : undefined),
+        ),
+      );
+      return { providers };
     },
     "providers.catalog": () => {
       const hfSignInReady = Boolean(process.env.THERMITE_HF_OAUTH_CLIENT_ID?.trim());
@@ -6779,7 +6809,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const res = await modelCache.getModels(prov, (id) => store.resolveCredentials(id), {
         ...(refresh !== undefined && { refresh }),
         ...(deps.resolveProviderHost && { resolveHost: deps.resolveProviderHost }),
+        ...(authCoord ? { authCoordinator: authCoord } : {}),
       });
+      const latestProv = (await store.getProvider(providerId)) ?? prov;
+      const authSummary = authCoord ? await authCoord.summarizeAuth(latestProv) : undefined;
       return {
         providerId: res.providerId,
         models: res.models.map((m) => {
@@ -6799,6 +6832,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(res.cachedAt && { cachedAt: res.cachedAt }),
         ...(res.stale !== undefined && { stale: res.stale }),
         ...(res.warning && { warning: res.warning }),
+        ...(authSummary ? { authStatus: authSummary.authStatus } : {}),
       };
     },
     "providers.update": async ({ providerId, setAsWorkspaceDefault, ...rest }) => {
@@ -6817,7 +6851,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         await store.setWorkspaceDefaultProviderId(null);
       modelCache.invalidate(providerId);
       const ps = await loadProviders();
-      return { provider: toProviderSummary(updated, ps?.defId ?? null) };
+      const authSummary = authCoord ? await authCoord.summarizeAuth(updated) : undefined;
+      return { provider: toProviderSummary(updated, ps?.defId ?? null, authSummary) };
     },
     "tokens.list": async (i) => ({ grants: (await A.listGrants(q, i.includeRevoked)).map(toG) }),
     "tokens.create": async (i, { actor }) => {

@@ -79,6 +79,7 @@ const BOOL_K = new Set([
   "noAuthLoopback",
   "removed",
   "cancelled",
+  "refreshed",
 ]);
 const strObj = (keys: S, req = keys): Schema => {
   const prop = (k: S) =>
@@ -456,12 +457,12 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
   ),
   sp(
     "providers.test|POST|/v1/providers/test|settings|session_cookie",
-    "Run an SSRF-hardened live connectivity check against a model provider.",
+    "Run an SSRF-hardened live connectivity check against a model provider (auto-refreshing OAuth tokens when needed).",
     "Owner browser session outbound connectivity probe for Setup and onboarding outside MCP.",
     {
       exampleInput: PROV_EX,
       inputSchema: strObj("providerId kind baseUrl apiKey accessToken", "kind"),
-      outputSchema: strObj("ok latencyMs models error", "ok latencyMs"),
+      outputSchema: strObj("ok latencyMs models error refreshed authStatus", "ok latencyMs"),
     },
   ),
   sp(
@@ -481,12 +482,28 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
+    "providers.credentials_update|PATCH|/v1/providers/:providerId/credentials|settings|session_cookie",
+    "Rotate sealed API key or service-account credentials for an existing model provider in place.",
+    "Owner browser session route rotating sealed provider credentials without changing provider ID, defaults, or active runs outside MCP.",
+    {
+      exampleInput: { apiKey: "sk-example-replacement" },
+      inputSchema: {
+        type: "object",
+        properties: {
+          apiKey: { type: "string" },
+          serviceAccount: { type: "string" },
+        },
+      },
+      outputSchema: strObj("provider"),
+    },
+  ),
+  sp(
     "providers.signin_start|POST|/v1/providers/signin/start|settings|session_cookie",
-    "Start an OAuth or device-code provider sign-in session.",
+    "Start an OAuth or device-code provider sign-in session (optionally updating an existing providerId in place).",
     "Owner browser session OAuth/device-code start inside Control; OAuth secrets never leave Control.",
     {
       exampleInput: { kind: "openai-chatgpt" },
-      inputSchema: strObj("kind way name callbackOrigin", "kind"),
+      inputSchema: strObj("kind providerId way name callbackOrigin", "kind"),
       outputSchema: strObj("signIn"),
     },
   ),

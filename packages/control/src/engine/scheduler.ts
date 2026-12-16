@@ -122,6 +122,7 @@ type MC1 = { model: P.HarnessSessionSpec["model"]; provider: P.HarnessSessionSpe
 type MC2 = {
   credentials: P.HarnessSessionSpec["credentials"];
   onCredentials?: P.HarnessSessionSpec["onCredentials"];
+  refreshLock?: P.HarnessSessionSpec["refreshLock"];
   limits?: P.TurnLimits;
 };
 export type HarnessModelConfig = R<MC1 & MC2>;
@@ -2422,13 +2423,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   }
   async function runTurn(t: TurnReq) {
     const { config, provenance } = t.preResolvedModel ?? (await resolveModel(t));
-    const { model, provider, credentials, onCredentials, limits } = config;
+    const { model, provider, credentials, onCredentials, refreshLock, limits } = config;
     const turnSig = t.turnSignal ?? deps.getTurnSignal?.(t.runId, t.laneId);
     const outerSig = t.runSignal ?? deps.runSignal;
     const sig = outerSig && turnSig ? AbortSignal.any([outerSig, turnSig]) : (outerSig ?? turnSig);
     const sw = (e?: TurnEndEvent) =>
       Boolean(turnSig?.aborted && !outerSig?.aborted && e?.stopReason !== "end_turn");
     const oc = onCredentials ? { onCredentials } : {};
+    const rl = refreshLock ? { refreshLock } : {};
     const s1 = {
       sessionId: t.sid,
       role: t.role,
@@ -2438,6 +2440,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       provider,
       credentials,
       ...oc,
+      ...rl,
     };
     const events: P.HarnessEvent[] = [];
     let text = "";

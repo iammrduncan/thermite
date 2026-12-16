@@ -69,8 +69,15 @@ export type TrialRecoveryDecision =
     }>
   | Readonly<{ action: "retry_now"; streak: number; maxErrors: number }>;
 
+const AUTH_ERR_CODES = new Set([
+  "LIBFX_CHATGPT_REFRESH_FAILED",
+  "LIBFX_GROK_REFRESH_FAILED",
+  "LIBFX_GROK_ACCOUNT_CHANGED",
+  "LIBFX_GROK_ACCOUNT_UNAVAILABLE",
+]);
+
 const AUTH_ERR_RE =
-  /\b(?:HTTP|status)\s*[:=]?\s*(?:401|403)\b|\b(?:invalid_api_key|authentication_error|permission_error|unauthorized|invalid\s+api\s+key|expired\s+token)\b/i;
+  /\b(?:HTTP|status)\s*[:=]?\s*(?:401|403)\b|\b(?:invalid_api_key|authentication_error|permission_error|unauthorized|invalid\s+api\s+key|expired\s+token|token_expired|invalid_grant|refresh_token_reused|token\s+refresh\s+failed|LIBFX_CHATGPT_REFRESH_FAILED|LIBFX_GROK_REFRESH_FAILED|LIBFX_GROK_ACCOUNT_CHANGED|LIBFX_GROK_ACCOUNT_UNAVAILABLE)\b/i;
 
 const MODEL_ERR_RE =
   /\b(?:model_not_found|invalid_model|unknown_model|unsupported_model|not_found_error|LIBFX_MODEL_UNSUPPORTED_EFFORT)\b|\b(?:HTTP|status)\s*[:=]?\s*404\b|\b(?:HTTP|status)\s*[:=]?\s*400\b[^\n]*\b(?:model|effort|reasoning|thinking)\b|\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+supported|unsupported|invalid|unknown|deprecated)\b|\b(?:unsupported|invalid)\b[^.\n]{0,60}\b(?:model|effort|reasoning)\b/i;
@@ -215,13 +222,26 @@ export function isNonSubmittingWipError(err: unknown): boolean {
 export function classifyTrialError(err: unknown): TrialErrorClassification {
   const { text, bodyText, codes, statuses, isUnauthorized, wipNoopReason } =
     collectErrorSignals(err);
-  if (isUnauthorized || statuses.has(401) || statuses.has(403) || AUTH_ERR_RE.test(text)) {
-    return { kind: "hard", reason: "provider_auth", tag: "provider_auth" };
-  }
+  let hasTransientStatus = false;
   for (const s of statuses) {
     if (TRANSIENT_STATUS_CODES.has(s)) {
-      return { kind: "transient", reason: "transient_stream" };
+      hasTransientStatus = true;
+      break;
     }
+  }
+  const hasAuthRefreshCode = [...codes].some((c) => AUTH_ERR_CODES.has(c));
+  if (
+    !hasTransientStatus &&
+    (isUnauthorized ||
+      statuses.has(401) ||
+      statuses.has(403) ||
+      hasAuthRefreshCode ||
+      AUTH_ERR_RE.test(text))
+  ) {
+    return { kind: "hard", reason: "provider_auth", tag: "provider_auth" };
+  }
+  if (hasTransientStatus) {
+    return { kind: "transient", reason: "transient_stream" };
   }
   if (TRANSIENT_STATUS_RE.test(text)) {
     return { kind: "transient", reason: "transient_stream" };

@@ -405,6 +405,16 @@ test("secret-handling provider routes enforce isOwnerSessionAuth + thermite_audi
         403,
       );
       assert.equal(
+        (
+          await fetch(`${ctl.url}/v1/providers/${providerId}/credentials`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json", ...auth },
+            body: JSON.stringify({ apiKey: "example-key-rejected" }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
         (await fetch(`${ctl.url}/v1/providers/${providerId}`, { method: "DELETE", headers: auth }))
           .status,
         403,
@@ -452,6 +462,16 @@ test("secret-handling provider routes enforce isOwnerSessionAuth + thermite_audi
     );
     assert.equal(
       (
+        await fetch(`${ctl.url}/v1/providers/${providerId}/credentials`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json", cookie: ownerCookie },
+          body: JSON.stringify({ apiKey: "example-key-audited" }),
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
         await fetch(`${ctl.url}/v1/providers/${providerId}`, {
           method: "DELETE",
           headers: { cookie: ownerCookie },
@@ -486,6 +506,7 @@ test("secret-handling provider routes enforce isOwnerSessionAuth + thermite_audi
       "providers.connect",
       "providers.test",
       "providers.endpoint_update",
+      "providers.credentials_update",
       "providers.remove",
       "auth.profile_update",
       "auth.password_change",

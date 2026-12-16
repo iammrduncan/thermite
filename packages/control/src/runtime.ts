@@ -233,6 +233,7 @@ import {
   createProviderModelCache,
   createProviderStore,
   getProviderCatalogEntry,
+  type ProviderAuthCoordinator,
   type ProviderModelCache,
   type ProviderStore,
 } from "./providers/index.ts";
@@ -1315,11 +1316,16 @@ type RMO1 = {
   harnessId: string;
   specOverride?: ModelSpec;
 };
-type RMO2 = { providerStore: ProviderStore; modelCache: ProviderModelCache; fetch?: typeof fetch };
+type RMO2 = {
+  providerStore: ProviderStore;
+  modelCache: ProviderModelCache;
+  authCoordinator?: ProviderAuthCoordinator;
+  fetch?: typeof fetch;
+};
 export async function resolveAttemptModel(
   opts: Readonly<RMO1 & RMO2 & { skipUnmockedProbe?: boolean }>,
 ): Promise<ResolvedAttemptModel> {
-  const { run, role, laneId, providerStore, modelCache } = opts;
+  const { run, role, laneId, providerStore, modelCache, authCoordinator } = opts;
   const spec = opts.specOverride ?? resolveRunModelSpec(run.config, role, laneId);
   const enabled = (await providerStore.listProviders()).filter((p) => p.enabled);
   const noProv = "No enabled model provider configured. Connect a provider in Setup, then resume.";
@@ -1347,7 +1353,10 @@ export async function resolveAttemptModel(
   let modelId = nonEmpty(spec.modelId) || nonEmpty(c.defaultModel) || nonEmpty(c.model) || firstId;
   if (!modelId && !opts.skipUnmockedProbe) {
     const getC = (id: string) => providerStore.resolveCredentials(id);
-    const fOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
+    const fOpt = {
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+      ...(authCoordinator ? { authCoordinator } : {}),
+    };
     const res = await modelCache.getModels(provider, getC, fOpt).catch(() => null);
     modelId = nonEmpty(res?.models[0]?.id);
   }
@@ -1377,8 +1386,12 @@ export async function resolveAttemptModel(
   const { id, kind, name, authKind, apiShape, baseUrl } = provider;
   const provSpec = { id, authKind, apiShape, ...(baseUrl && { baseUrl }), ...hdrs };
   const onCredentials: HarnessModelConfig["onCredentials"] = async (next) => {
-    await providerStore.updateCredentials(id, next);
+    await providerStore.updateCredentials(id, next, { clearAuthError: true });
+    modelCache.invalidate(id);
   };
+  const refreshLock: HarnessModelConfig["refreshLock"] = authCoordinator
+    ? (fn) => authCoordinator.withRefreshLock(id, fn)
+    : undefined;
   const config: HarnessModelConfig = {
     model: {
       id: modelId,
@@ -1390,6 +1403,7 @@ export async function resolveAttemptModel(
     provider: provSpec,
     credentials: () => providerStore.resolveCredentials(id),
     onCredentials,
+    ...(refreshLock ? { refreshLock } : {}),
     limits: { ...(maxTurns ? { maxTurns } : {}), stallMs: DEFAULT_STALL_MS },
   };
   const p1 = { providerId: id, providerKind: kind, providerName: name, modelId };
@@ -3681,6 +3695,7 @@ export async function bootControlRuntime(
               harnessId: harness.id,
               providerStore,
               modelCache: srv.providerModelCache,
+              authCoordinator: srv.providerAuthCoordinator,
               fetch: opts.fetch,
               skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
             }),
@@ -3877,6 +3892,12 @@ export async function bootControlRuntime(
               ? `Request to ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Check model settings or switch models, then resume.`
               : `Model ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Switch to an available model to continue without restarting this run.`;
         const extra = { ...(attemptId && { attemptId }), ...(prov && { model: prov }) };
+        if (reason === "provider_auth" && prov?.providerId) {
+          await srv.providerAuthCoordinator
+            ?.recordFailure(prov.providerId, err)
+            .catch(() => undefined);
+          srv.providerModelCache.invalidate(prov.providerId);
+        }
         publishLive(runId, { type: "control.blocked", reason, ...extra, summary });
         await blockRun(runId, summary, tag, reason);
         return true;
@@ -3909,6 +3930,7 @@ export async function bootControlRuntime(
           harnessId: harness.id,
           providerStore,
           modelCache: srv.providerModelCache,
+          authCoordinator: srv.providerAuthCoordinator,
           fetch: opts.fetch,
           skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
         });
@@ -7773,6 +7795,7 @@ export async function bootControlRuntime(
             harnessId: harness.id,
             providerStore,
             modelCache: srv.providerModelCache,
+            authCoordinator: srv.providerAuthCoordinator,
             fetch: opts.fetch,
             skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
           });
@@ -8260,6 +8283,7 @@ export async function bootControlRuntime(
             harnessId: harness.id,
             providerStore,
             modelCache: srv.providerModelCache,
+            authCoordinator: srv.providerAuthCoordinator,
             fetch: opts.fetch,
             skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
           });
