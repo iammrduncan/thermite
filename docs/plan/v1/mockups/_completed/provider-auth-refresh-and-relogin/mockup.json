@@ -2,7 +2,8 @@
   "id": "provider-auth-refresh-and-relogin",
   "title": "Provider Auth Status, OAuth Refresh & In-Place Re-Login",
   "summary": "Replaces the static Key sealed badge in Setup › Providers with live auth-health status, adds inline Sign in again (DeviceCodePanel) and Update key flows that preserve providerId and active runs, and deep-links auth-paused runs directly to the failing provider.",
-  "phaseDoc": "docs/plan/v1/phases/provider-auth-refresh-and-relogin.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/provider-auth-refresh-and-relogin.md",
+  "archivedAt": "2026-12-16",
   "baseCommit": "8fd7743d1a19a4215543758061d5159521d82732",
   "defaultScenario": "active-lab",
   "tabs": [
