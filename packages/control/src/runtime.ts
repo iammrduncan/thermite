@@ -161,6 +161,7 @@ import {
   fetchAndArchiveSeeds,
   formatModelSpecLabel,
   type HarnessModelConfig,
+  hasExplicitStallPauseLimit,
   type JobRunContext,
   type JobRunner,
   type JobRunResult,
@@ -1425,6 +1426,7 @@ export type WorkerPromptContext = Readonly<{
   judgeDeviceLabel?: string;
   workerProbeEnabled?: boolean;
   wipHandoff?: boolean;
+  zeroActionStreak?: number;
 }>;
 
 export function formatRecentRunnerFeedback(
@@ -1589,13 +1591,19 @@ export function buildWorkerPrompts(
       ? ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ goalId: "${focusGoalId ?? "<activeGoalId>"}", build: true, check: true }) (build and check default to true; pass check: false during fast build/runtime debugging, then run check: true right before calling submit_attempt({ goalId: "${focusGoalId ?? "<activeGoalId>"}", summary })).${probeHint}`
       : ` Local bash is a lightweight virtual shell without compilers, Python, or GPUs; verify edits on the worker device via run_experiment({ ideaId: "${focusIdeaId ?? "<ideaId>"}" }) (lazily caches a worker-device baseline and enforces the ${maxRegressPct}% soft regression guard) before calling submit_attempt({ ideaId: "${focusIdeaId ?? "<ideaId>"}", summary }) or discard_wip({ reason, ideaId }).${probeHint}`
     : "";
+  const allowEscalateBlocker = hasExplicitStallPauseLimit(run.config);
   const explicitLoopGuide =
     manifest.mode === "goal"
-      ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, discard_wip({ reason }) to shelve a dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence, goalId }) to ask Teacher to diagnose and steer around a suspected external blocker.`
-      : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) to ask Teacher to diagnose a suspected external blocker.`;
+      ? allowEscalateBlocker
+        ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, discard_wip({ reason }) to shelve a dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence, goalId }) only for confirmed external blockers strictly outside editable_paths.`
+        : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, or discard_wip({ reason }) to shelve a dead-end and pivot to a different approach at 0 Judge cost.`
+      : allowEscalateBlocker
+        ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) only for confirmed external blockers strictly outside editable_paths.`
+        : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), or discard_wip({ reason, ideaId }) to shelve a regression/dead-end and try a different approach at 0 Judge cost.`;
   const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with list_attempts and read_attempt_diff/read_attempt_logs (accepts full ID or >= 6-char prefix), enqueue follow-up leads with propose_idea, and apply concrete edits inside editable_paths using edit_file or write_file.${previewNote} ${explicitLoopGuide}`;
-  const remoteExecNote =
-    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, and never waste turns emitting zero-edit text-only refusals repeating a known blocker — make concrete incremental code/verification progress inside editable_paths (or report confirmed external failures to Teacher via escalate_blocker). Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end.";
+  const remoteExecNote = allowEscalateBlocker
+    ? "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, and never waste turns emitting zero-edit text-only refusals repeating a known blocker — make concrete incremental code/verification progress inside editable_paths (or escalate confirmed external blockers strictly outside editable_paths via escalate_blocker). Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end."
+    : "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, never give up or wait for a human operator, and never waste turns emitting zero-edit text-only refusals — inspect the live container with run_probe, make concrete incremental code edits inside editable_paths, and verify with run_experiment (or discard_wip to try a different approach). Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end.";
 
   const envParts: string[] = [];
   for (const m of manifest.runtime?.mounts ?? []) {
@@ -1681,7 +1689,17 @@ export function buildWorkerPrompts(
           : ""
       }${
         lane?.wipSummary ? `\n- lastSummary: ${lane.wipSummary}` : ""
-      }\n- Next: verify with run_experiment and conclude via submit_attempt, discard_wip, or escalate_blocker.`,
+      }\n- Next: verify with run_experiment and conclude via ${
+        allowEscalateBlocker
+          ? "submit_attempt, discard_wip, or escalate_blocker."
+          : "submit_attempt or discard_wip."
+      }`,
+    );
+  }
+
+  if (extra?.zeroActionStreak && extra.zeroActionStreak >= 1) {
+    contextLines.push(
+      `Action Required (zero-action turn #${extra.zeroActionStreak}): Your previous turn made 0 file edits and ran 0 remote commands (run_experiment / run_probe). Do NOT narrate obstacles, declare the task blocked, or wait for a human — take concrete action this turn: inspect the live container with run_probe, edit code inside ${editable}, and verify with run_experiment (or call discard_wip to shelve a dead-end and try a different approach).`,
     );
   }
 
@@ -6132,6 +6150,7 @@ export async function bootControlRuntime(
           let lastAttemptCommitRef: string | undefined;
           let lastSeenFrontierPinGen = rec.getState().runs[runId]?.frontierPinGeneration ?? 0;
           let wipHandoffNextTurn = false;
+          let zeroActionStreak = 0;
           while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
@@ -6711,6 +6730,7 @@ export async function bootControlRuntime(
                 judgeDeviceLabel,
                 workerProbeEnabled,
                 ...(useWipHandoff ? { wipHandoff: true } : {}),
+                ...(zeroActionStreak > 0 ? { zeroActionStreak } : {}),
               },
             );
             const specOverride = recovery.activeSpecOverride(liveRunForIdea.config, laneId);
@@ -6838,6 +6858,7 @@ export async function bootControlRuntime(
                     });
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                zeroActionStreak = 0;
                 bumpLaneSessionGen(runId, laneId);
                 await releaseClaimedIdea("aborted_by_model_switch", true);
                 recovery.recordSwitch();
@@ -6847,6 +6868,31 @@ export async function bootControlRuntime(
               if ("turnOutcome" in res && res.turnOutcome !== undefined) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
                 recovery.recordWipTurn();
+                const isZeroAction =
+                  res.turnOutcome === "wip_checkpointed" &&
+                  "zeroActionTurn" in res &&
+                  res.zeroActionTurn === true;
+                if (isZeroAction) {
+                  zeroActionStreak += 1;
+                  if (zeroActionStreak >= 2 && zeroActionStreak % 2 === 0) {
+                    const liveNowRun = rec.getState().runs[runId];
+                    const tLeaseMs = resolveBreakerConfig(
+                      liveNowRun?.config ?? curRun.config,
+                    ).teacherLeaseMs;
+                    await rec
+                      .dispatch({
+                        type: "teacher.triggered",
+                        runId,
+                        token: `teacher:${runId}:zero_action:${clock.now()}:${laneId}`,
+                        leaseUntil: clock.now() + tLeaseMs,
+                        reason: "worker_zero_action",
+                        targetId: laneId,
+                      })
+                      .catch(() => undefined);
+                  }
+                } else {
+                  zeroActionStreak = 0;
+                }
                 const isContextFull =
                   res.turnOutcome === "wip_checkpointed" &&
                   "contextFull" in res &&
@@ -6864,6 +6910,7 @@ export async function bootControlRuntime(
                   laneId,
                   turnOutcome: res.turnOutcome,
                   ...(laneBlocked ? { laneBlocked: true } : {}),
+                  ...(isZeroAction ? { zeroActionTurn: true, zeroActionStreak } : {}),
                 });
                 const laneStillPaused =
                   rec.getState().runs[runId]?.lanes[laneId]?.status === "paused";
@@ -6872,6 +6919,7 @@ export async function bootControlRuntime(
                 }
                 continue;
               }
+              zeroActionStreak = 0;
               if ("commitRef" in res && typeof res.commitRef === "string" && res.commitRef) {
                 lastAttemptCommitRef = res.commitRef;
               }

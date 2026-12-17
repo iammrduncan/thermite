@@ -67,6 +67,22 @@ type Strs = readonly string[];
 type Obj = Record<string, unknown>;
 export type BlockOrder = "AB" | "BA";
 export type ThresholdOp = "<" | "<=" | ">" | ">=" | "==";
+
+/**
+ * Returns true only when a run explicitly opted into automatic stall-pause limits
+ * (`goalStallLimit >= 1` or `identicalBuildLimit >= 1`). In default autonomous mode
+ * this is false, so workers do not get an `escalate_blocker` self-bail escape hatch.
+ */
+export function hasExplicitStallPauseLimit(config?: M.RunConfig): boolean {
+  return (
+    (config?.goalStallLimit !== undefined &&
+      Number.isFinite(config.goalStallLimit) &&
+      Math.trunc(config.goalStallLimit) >= 1) ||
+    (config?.identicalBuildLimit !== undefined &&
+      Number.isFinite(config.identicalBuildLimit) &&
+      Math.trunc(config.identicalBuildLimit) >= 1)
+  );
+}
 type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge" | "worker_preview";
 type JC1 = { snapshotDir?: string; worktreeDir?: string; commitRef?: string; role?: Role };
 type JC2 = { blockOrder?: BlockOrder; blockIndex?: number; goalId?: string; command?: string };
@@ -3050,6 +3066,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         (req.goals ?? []).filter((g) => g.hidden === true).map((g) => g.id),
       );
       const visibleCasesSet = req.visibleCases ? new Set(req.visibleCases) : null;
+      const preTurnTreeState = await computeWorktreeTreeState(wt.worktreeDir, {
+        editablePaths: allowedPaths,
+        baseCommitRef: wipBaseCommitRef,
+        includePatch: false,
+        ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+      }).catch(() => null);
+      const preTurnTreeHash = preTurnTreeState?.treeHash;
+      let remoteExecCalls = 0;
 
       await dispatch({
         type: "lane.wip_updated",
@@ -3144,6 +3168,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }).catch(() => undefined);
 
         const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
+        remoteExecCalls += 1;
         const res = await execJob(
           {
             customJobId: previewJobId,
@@ -3730,6 +3755,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 }).catch(() => undefined);
 
                 const previewJobId = `preview:${runId}:${laneId}:${pSeq}`;
+                remoteExecCalls += 1;
                 const res = await execJob(
                   {
                     customJobId: previewJobId,
@@ -4034,6 +4060,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                     ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
                   });
                   const probeJobId = `probe:${runId}:${laneId}:${pSeq}`;
+                  remoteExecCalls += 1;
                   const startedAt = now();
                   const res = await execJob(
                     {
@@ -4845,191 +4872,184 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             },
           });
 
-          // 6. escalate_blocker (M1 — non-blocking Teacher escalation by default; opt-in pause only)
-          extraTools.push({
-            name: "escalate_blocker",
-            description:
-              "Report a suspected external environment, missing-asset, impossible-spec, or toolchain blocker that appears unsolvable inside editable_paths. Auto-checkpoints WIP and triggers Teacher immediately to diagnose and steer the next turn at 0 Judge cost (only pauses the lane if the run explicitly opted into stall pause limits).",
-            inputSchema: {
-              type: "object",
-              properties: {
-                category: {
-                  type: "string",
-                  enum: [
-                    "missing_asset",
-                    "env_broken",
-                    "impossible_spec",
-                    "toolchain_error",
-                    "external_dependency",
-                    "other",
-                  ],
+          // 6. escalate_blocker (M1 — opt-in only when explicit stall pause limits are configured;
+          // hidden in default autonomous mode so workers cannot bail out on hard tasks)
+          if (hasExplicitStallPauseLimit(run.config)) {
+            extraTools.push({
+              name: "escalate_blocker",
+              description:
+                "Escalate a confirmed external environment, missing-asset, impossible-spec, or toolchain blocker that cannot be solved inside editable_paths. Auto-checkpoints WIP, pauses ONLY this lane (sibling lanes continue), and opens a deduplicated worker_blocked Need at 0 Judge cost.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  category: {
+                    type: "string",
+                    enum: [
+                      "missing_asset",
+                      "env_broken",
+                      "impossible_spec",
+                      "toolchain_error",
+                      "external_dependency",
+                      "other",
+                    ],
+                  },
+                  summary: { type: "string", minLength: 1, maxLength: 500 },
+                  evidence: { type: "string", minLength: 1, maxLength: 2000 },
+                  goalId: { type: "string" },
                 },
-                summary: { type: "string", minLength: 1, maxLength: 500 },
-                evidence: { type: "string", minLength: 1, maxLength: 2000 },
-                goalId: { type: "string" },
+                required: ["category", "summary", "evidence"],
               },
-              required: ["category", "summary", "evidence"],
-            },
-            idempotent: true,
-            writes: true,
-            async execute(input) {
-              const o = of(input ?? {});
-              const rawCat = str(o.category).trim() as M.BlockerCategory;
-              const category: M.BlockerCategory = BLOCKER_CATEGORIES_SET.has(rawCat)
-                ? rawCat
-                : "other";
-              const summary = str(o.summary).trim().slice(0, 500);
-              const evidence = str(o.evidence).trim().slice(0, 2_000);
-              if (!summary || !evidence) {
-                throw new ThermiteError(
-                  "VALIDATION_ERROR",
-                  "escalate_blocker requires non-empty summary and evidence.",
-                );
-              }
-              // Auto-checkpoint dirty WIP safely (ignore out-of-scope errors so escalation never crashes)
-              const preTree = await computeWorktreeTreeState(wt.worktreeDir, {
-                editablePaths: allowedPaths,
-                baseCommitRef: wipBaseCommitRef,
-                includePatch: false,
-                ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
-              }).catch(() => null);
-              if (preTree?.ok && preTree.dirty) {
-                const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+              idempotent: true,
+              writes: true,
+              async execute(input) {
+                const o = of(input ?? {});
+                const rawCat = str(o.category).trim() as M.BlockerCategory;
+                const category: M.BlockerCategory = BLOCKER_CATEGORIES_SET.has(rawCat)
+                  ? rawCat
+                  : "other";
+                const summary = str(o.summary).trim().slice(0, 500);
+                const evidence = str(o.evidence).trim().slice(0, 2_000);
+                if (!summary || !evidence) {
+                  throw new ThermiteError(
+                    "VALIDATION_ERROR",
+                    "escalate_blocker requires non-empty summary and evidence.",
+                  );
+                }
+                // Auto-checkpoint dirty WIP safely (ignore out-of-scope errors so escalation never crashes)
+                const preTree = await computeWorktreeTreeState(wt.worktreeDir, {
                   editablePaths: allowedPaths,
                   baseCommitRef: wipBaseCommitRef,
-                  message: `Blocked WIP (${category}): ${summary.slice(0, 100)}`,
+                  includePatch: false,
                   ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
                 }).catch(() => null);
-                if (cp) {
-                  await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+                if (preTree?.ok && preTree.dirty) {
+                  const cp = await checkpointWorktreeToRef(wt.worktreeDir, draftRefName, {
+                    editablePaths: allowedPaths,
+                    baseCommitRef: wipBaseCommitRef,
+                    message: `Blocked WIP (${category}): ${summary.slice(0, 100)}`,
+                    ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+                  }).catch(() => null);
+                  if (cp) {
+                    await deps.worktrees.pinWipDraftRef?.(repoId, runId, laneId, cp.commitRef);
+                    await dispatch({
+                      type: "lane.wip_updated",
+                      runId,
+                      laneId,
+                      wipRef: draftRefName,
+                      wipCommitRef: cp.commitRef,
+                      wipTreeHash: cp.treeHash,
+                      wipBaseCommitRef,
+                      ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
+                      wipSummary: summary.slice(0, 300),
+                    }).catch(() => undefined);
+                  }
+                }
+
+                const liveState = st();
+                const liveRun = liveState.runs[runId];
+                const goalId =
+                  str(o.goalId).trim() || liveRun?.lanes[laneId]?.activeGoalId || undefined;
+                if (!hasExplicitStallPauseLimit(liveRun?.config)) {
+                  const reportNote = `[blocker-report:${category}] ${summary} — ${evidence}`.slice(
+                    0,
+                    300,
+                  );
                   await dispatch({
                     type: "lane.wip_updated",
                     runId,
                     laneId,
-                    wipRef: draftRefName,
-                    wipCommitRef: cp.commitRef,
-                    wipTreeHash: cp.treeHash,
-                    wipBaseCommitRef,
-                    ...(wipBaseAttemptId !== undefined ? { wipBaseAttemptId } : {}),
-                    wipSummary: summary.slice(0, 300),
+                    workingPhase: "working",
+                    wipSummary: reportNote,
                   }).catch(() => undefined);
+                  const tLeaseMs = liveRun
+                    ? M.resolveBreakerConfig(liveRun.config).teacherLeaseMs
+                    : M.DEFAULT_TEACHER_LEASE_MS;
+                  await dispatch({
+                    type: "teacher.triggered",
+                    runId,
+                    token: `teacher:${runId}:blocker:${now()}:${laneId}`,
+                    leaseUntil: now() + tLeaseMs,
+                    reason: "worker_blocker_report",
+                    targetId: laneId,
+                  }).catch(() => undefined);
+                  return {
+                    ok: true,
+                    routedToTeacher: true,
+                    lanePaused: false,
+                    judgeJobsUsed: 0,
+                    nextAction:
+                      "Stall pause limits were cleared mid-turn; blocker report routed to Teacher and lane stays active. Keep making progress inside editable_paths.",
+                  };
                 }
-              }
 
-              const liveState = st();
-              const liveRun = liveState.runs[runId];
-              const goalId =
-                str(o.goalId).trim() || liveRun?.lanes[laneId]?.activeGoalId || undefined;
-              const explicitStallPause =
-                (liveRun?.config.goalStallLimit !== undefined &&
-                  Number.isFinite(liveRun.config.goalStallLimit) &&
-                  Math.trunc(liveRun.config.goalStallLimit) >= 1) ||
-                (liveRun?.config.identicalBuildLimit !== undefined &&
-                  Number.isFinite(liveRun.config.identicalBuildLimit) &&
-                  Math.trunc(liveRun.config.identicalBuildLimit) >= 1);
-
-              // By default (zero hidden self-pause buttons): route blocker reports to Teacher so the
-              // lane stays active and autonomous runs self-recover instead of halting for a human.
-              if (!explicitStallPause) {
-                const reportNote = `[blocker-report:${category}] ${summary} — ${evidence}`.slice(
-                  0,
-                  300,
-                );
-                await dispatch({
-                  type: "lane.wip_updated",
-                  runId,
+                const scope: M.NeedScope = {
                   laneId,
-                  workingPhase: "working",
-                  wipSummary: reportNote,
-                }).catch(() => undefined);
-                const tLeaseMs = liveRun
-                  ? M.resolveBreakerConfig(liveRun.config).teacherLeaseMs
-                  : M.DEFAULT_TEACHER_LEASE_MS;
-                await dispatch({
-                  type: "teacher.triggered",
-                  runId,
-                  token: `teacher:${runId}:blocker:${now()}:${laneId}`,
-                  leaseUntil: now() + tLeaseMs,
-                  reason: "worker_blocker_report",
-                  targetId: laneId,
-                }).catch(() => undefined);
+                  ...(goalId ? { goalId } : {}),
+                };
+                let alternateGoalIds: readonly string[] | undefined;
+                if (run.mode === "goal") {
+                  const metGoalIds =
+                    liveRun?.frontierMetMask ?? liveRun?.epochBaseline?.passedGoalIds ?? [];
+                  const blockedWithCurrent = goalId
+                    ? [...new Set([...(liveRun?.blockedGoalIds ?? []), goalId])]
+                    : (liveRun?.blockedGoalIds ?? []);
+                  const altSel = selectNextGoalForLane({
+                    goals: req.goals ?? [],
+                    metGoalIds,
+                    laneId,
+                    activeLaneGoals: buildActiveLaneGoalsMap(liveRun, laneId),
+                    blockedGoalIds: blockedWithCurrent,
+                  });
+                  alternateGoalIds = altSel?.readyGoalIds ?? [];
+                }
+                const existingNeed = Object.values(liveState.needs).find(
+                  (n) =>
+                    n.runId === runId &&
+                    n.status === "open" &&
+                    n.kind === "worker_blocked" &&
+                    n.scope.laneId === scope.laneId &&
+                    n.scope.goalId === scope.goalId,
+                );
+                let needId: string;
+                let deduplicated = false;
+                if (existingNeed) {
+                  needId = existingNeed.needId;
+                  deduplicated = true;
+                } else {
+                  needId = `need:${runId}:worker_blocked:${laneId}:${liveState.seq + 1}`;
+                  await dispatch({
+                    type: "need.opened",
+                    runId,
+                    needId,
+                    kind: "worker_blocked",
+                    scope,
+                    summary,
+                    blocker: {
+                      category,
+                      laneId,
+                      ...(goalId ? { goalId } : {}),
+                      deviceLabel: workerDeviceLabel,
+                      evidence,
+                      judgeJobsWasted: 0,
+                      ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
+                    },
+                  });
+                }
+                await releaseActiveIdea(`worker_blocked:${category}`, false);
+                turnAction = { kind: "escalated", needId, deduplicated };
                 return {
                   ok: true,
-                  routedToTeacher: true,
-                  lanePaused: false,
-                  judgeJobsUsed: 0,
-                  nextAction:
-                    "Blocker report checkpointed and routed to Teacher for diagnosis and steering (lane remains active; autonomous runs do not self-pause by default). End your turn so Teacher can review and steer the next turn.",
-                };
-              }
-
-              const scope: M.NeedScope = {
-                laneId,
-                ...(goalId ? { goalId } : {}),
-              };
-              let alternateGoalIds: readonly string[] | undefined;
-              if (run.mode === "goal") {
-                const metGoalIds =
-                  liveRun?.frontierMetMask ?? liveRun?.epochBaseline?.passedGoalIds ?? [];
-                const blockedWithCurrent = goalId
-                  ? [...new Set([...(liveRun?.blockedGoalIds ?? []), goalId])]
-                  : (liveRun?.blockedGoalIds ?? []);
-                const altSel = selectNextGoalForLane({
-                  goals: req.goals ?? [],
-                  metGoalIds,
-                  laneId,
-                  activeLaneGoals: buildActiveLaneGoalsMap(liveRun, laneId),
-                  blockedGoalIds: blockedWithCurrent,
-                });
-                alternateGoalIds = altSel?.readyGoalIds ?? [];
-              }
-              const existingNeed = Object.values(liveState.needs).find(
-                (n) =>
-                  n.runId === runId &&
-                  n.status === "open" &&
-                  n.kind === "worker_blocked" &&
-                  n.scope.laneId === scope.laneId &&
-                  n.scope.goalId === scope.goalId,
-              );
-              let needId: string;
-              let deduplicated = false;
-              if (existingNeed) {
-                needId = existingNeed.needId;
-                deduplicated = true;
-              } else {
-                needId = `need:${runId}:worker_blocked:${laneId}:${liveState.seq + 1}`;
-                await dispatch({
-                  type: "need.opened",
-                  runId,
                   needId,
-                  kind: "worker_blocked",
-                  scope,
-                  summary,
-                  blocker: {
-                    category,
-                    laneId,
-                    ...(goalId ? { goalId } : {}),
-                    deviceLabel: workerDeviceLabel,
-                    evidence,
-                    judgeJobsWasted: 0,
-                    ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
-                  },
-                });
-              }
-              await releaseActiveIdea(`worker_blocked:${category}`, false);
-              turnAction = { kind: "escalated", needId, deduplicated };
-              return {
-                ok: true,
-                needId,
-                deduplicated,
-                lanePaused: true,
-                judgeJobsUsed: 0,
-                ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
-                nextAction:
-                  "Blocker escalated and lane paused at 0 Judge cost (sibling lanes continue). End your turn now.",
-              };
-            },
-          });
+                  deduplicated,
+                  lanePaused: true,
+                  judgeJobsUsed: 0,
+                  ...(alternateGoalIds !== undefined ? { alternateGoalIds } : {}),
+                  nextAction:
+                    "Blocker escalated and lane paused at 0 Judge cost (sibling lanes continue). End your turn now.",
+                };
+              },
+            });
+          }
         }
 
         const baseSessionTools = [
@@ -5241,6 +5261,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       } else {
         await renewActiveIdea();
       }
+      const worktreeChanged =
+        preTurnTreeHash !== undefined && cpTreeHash !== undefined
+          ? cpTreeHash !== preTurnTreeHash
+          : Boolean(cpCommitRef);
+      const zeroActionTurn = !worktreeChanged && remoteExecCalls === 0;
       await wt.destroy();
       return {
         kind: "wip_checkpointed" as const,
@@ -5253,6 +5278,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         changedFiles: cpChangedFiles,
         noSubmitTurns: postLane?.noSubmitTurns ?? 0,
         laneBlocked,
+        zeroActionTurn,
       };
     } catch (e) {
       if (turn && !usageAccounted) {
@@ -5797,6 +5823,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               contextFull: trial.contextFull,
               laneBlocked: trial.laneBlocked,
               noSubmitTurns: trial.noSubmitTurns,
+              zeroActionTurn: trial.zeroActionTurn,
             }
           : {}),
         ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),
@@ -6311,6 +6338,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               contextFull: trial.contextFull,
               laneBlocked: trial.laneBlocked,
               noSubmitTurns: trial.noSubmitTurns,
+              zeroActionTurn: trial.zeroActionTurn,
             }
           : {}),
         ...(trial.kind === "discarded" ? { shelvedRef: trial.shelvedRef } : {}),

@@ -748,25 +748,30 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
     }
   });
 
-  test("3b. Default escalate_blocker routes blocker report to Teacher without pausing lane or blocking goal", async () => {
+  test("3b. Default autonomous mode hides escalate_blocker and accurately flags zeroActionTurn across clean, edited, and dirty-refusal turns", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-t3b-"));
-    const teacherReasons: string[] = [];
-    let escResult: Record<string, unknown> | undefined;
+    const sawEscalateTool: boolean[] = [];
 
-    const harness = makeScriptedHarness(async (spec) => {
+    const harness = makeScriptedHarness(async (spec, _prompt, idx) => {
+      sawEscalateTool.push(spec.tools.some((t) => t.name === "escalate_blocker"));
       const writeTool = getTool(spec.tools, "write_file");
-      const escTool = getTool(spec.tools, "escalate_blocker");
-      await writeTool.execute({ path: "src/a.txt", content: "wip-progress\n" }, makeToolCtx());
-      escResult = (await escTool.execute(
-        {
-          category: "toolchain_error",
-          summary: "SM70 kernel needs DP4A fallback",
-          evidence: "ptxas error on mma.sync.s8",
-          goalId: "g1",
-        },
-        makeToolCtx(),
-      )) as Record<string, unknown>;
-      return { text: "Reported blocker to Teacher." };
+      const previewTool = getTool(spec.tools, "run_experiment");
+      if (idx === 1) {
+        // Turn 1: text-only chicken-out on clean tree (0 edits, 0 remote calls)
+        return { text: "Looks hard, I think this is blocked." };
+      }
+      if (idx === 2) {
+        // Turn 2: real file edit (no submit) -> NOT zero-action
+        await writeTool.execute({ path: "src/a.txt", content: "wip-progress\n" }, makeToolCtx());
+        return { text: "Wrote partial implementation." };
+      }
+      if (idx === 3) {
+        // Turn 3: text-only chicken-out on ALREADY-DIRTY WIP tree (0 NEW edits, 0 remote calls)
+        return { text: "Still unsure how to proceed." };
+      }
+      // Turn 4: 0 new edits, but executes remote run_experiment -> NOT zero-action
+      await previewTool.execute({ goalId: "g1", check: true }, makeToolCtx());
+      return { text: "Verified behavior remotely." };
     });
 
     const env = await bootEngineHarness({
@@ -774,11 +779,10 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
       mode: "goal",
       files: { "src/a.txt": "init\n" },
       harness,
-      onAdvisor: (ef) => {
-        if (ef.role === "teacher") teacherReasons.push(ef.reason);
-        return { directives: [] };
-      },
-      runJob: async () => ({ outcome: "ok" }),
+      runJob: async () => ({
+        outcome: "invalid",
+        stepResults: [{ id: "g1", kind: "goal", outcome: "invalid", error: "assertion failed" }],
+      }),
     });
     try {
       await env.record.dispatch({
@@ -788,43 +792,241 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
         goalId: "g1",
       });
 
-      const res = await env.engine.runGoalAttempt({
-        runId: env.runId,
-        laneId: "lane-1",
-        attemptId: "att-esc-default",
-        repoId: env.repo.repoId,
-        machineId: env.machineId,
-        deviceIds: ["cuda-0"],
-        editablePaths: ["src/**"],
-        instructions: "Fix g1",
-        prompt: "Fix g1",
-        snapshotDir: env.snapshotDir,
-        enableWorkerPreview: true,
-        goals: [{ id: "g1", run: "./g1" }],
-      });
+      const runTurnOnce = (attemptId: string) =>
+        env.engine.runGoalAttempt({
+          runId: env.runId,
+          laneId: "lane-1",
+          attemptId,
+          repoId: env.repo.repoId,
+          machineId: env.machineId,
+          deviceIds: ["cuda-0"],
+          workerPreviewMachineId: env.machineId,
+          workerPreviewLease: { gpuMilliShare: 1000, deviceIds: ["cuda-1"], exclusive: true },
+          editablePaths: ["src/**"],
+          instructions: "Fix g1",
+          prompt: "Fix g1",
+          snapshotDir: env.snapshotDir,
+          enableWorkerPreview: true,
+          goals: [{ id: "g1", run: "./g1" }],
+        });
 
-      assert.equal(escResult?.ok, true);
-      assert.equal(escResult?.routedToTeacher, true);
-      assert.equal(escResult?.lanePaused, false);
-      assert.equal("turnOutcome" in res ? res.turnOutcome : undefined, "wip_checkpointed");
-      assert.equal("laneBlocked" in res ? res.laneBlocked : undefined, false);
-      assert.ok(
-        teacherReasons.includes("worker_blocker_report"),
-        `expected Teacher trigger with reason=worker_blocker_report, got: ${JSON.stringify(teacherReasons)}`,
+      const r1 = await runTurnOnce("att-za-1");
+      const r2 = await runTurnOnce("att-za-2");
+      const r3 = await runTurnOnce("att-za-3");
+      const r4 = await runTurnOnce("att-za-4");
+
+      assert.deepEqual(
+        sawEscalateTool,
+        [false, false, false, false],
+        "escalate_blocker must NOT be exposed in default autonomous mode",
+      );
+      assert.equal("turnOutcome" in r1 ? r1.turnOutcome : undefined, "wip_checkpointed");
+      assert.equal("zeroActionTurn" in r1 ? r1.zeroActionTurn : undefined, true);
+      assert.equal("zeroActionTurn" in r2 ? r2.zeroActionTurn : undefined, false);
+      assert.equal(
+        "zeroActionTurn" in r3 ? r3.zeroActionTurn : undefined,
+        true,
+        "text-only refusal on already-dirty WIP tree with 0 new edits must still flag zeroActionTurn",
+      );
+      assert.equal(
+        "zeroActionTurn" in r4 ? r4.zeroActionTurn : undefined,
+        false,
+        "running run_experiment counts as real action even with 0 new edits",
       );
       const st = env.record.getState();
-      assert.equal(st.runs[env.runId]?.status, "running");
       assert.equal(st.runs[env.runId]?.lanes["lane-1"]?.status, "active");
-      assert.equal(st.runs[env.runId]?.blockedGoalIds, undefined);
       assert.equal(
         Object.values(st.needs).filter((n) => n.kind === "worker_blocked" && n.status === "open")
           .length,
         0,
-        "default escalate_blocker must not open blocking worker_blocked Need",
       );
-      assert.ok(st.runs[env.runId]?.lanes["lane-1"]?.wipCommitRef, "dirty WIP must still be saved");
     } finally {
       await env.cleanup();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("3c. Live runtime nudges zero-action refusal turns immediately, triggers Teacher on 2nd consecutive refusal, and resets streak on real progress", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-t3c-"));
+    const repo = await initTempRepo(tmp, "repo-za", { "src/a.txt": "init\n" });
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const workerPrompts: string[] = [];
+    const teacherPrompts: string[] = [];
+    let workerTurnCount = 0;
+
+    const harness = makeScriptedHarness(async (spec, promptText) => {
+      if (spec.role === "teacher") {
+        teacherPrompts.push(promptText);
+        const submitAdvisor = spec.tools.find((t) => t.name === "submit_advisor_output");
+        if (submitAdvisor) {
+          await submitAdvisor.execute(
+            {
+              summary: "Push through by editing src/a.txt",
+              directives: [{ kind: "focus", instruction: "Edit src/a.txt and run_experiment." }],
+            },
+            makeToolCtx(),
+          );
+        }
+        return { text: "Steered worker forward." };
+      }
+      if (spec.role !== "worker") return { text: "ok" };
+      workerTurnCount += 1;
+      workerPrompts.push(promptText);
+      if (workerTurnCount <= 2) {
+        // Turns 1 & 2: zero-action text-only chicken-out
+        return { text: "I don't think I can solve this." };
+      }
+      if (workerTurnCount === 3) {
+        // Turn 3: worker makes a real edit -> resets zeroActionStreak to 0
+        const writeTool = getTool(spec.tools, "write_file");
+        await writeTool.execute({ path: "src/a.txt", content: "real-edit\n" }, makeToolCtx());
+        return { text: "Edited src/a.txt." };
+      }
+      // Turn 4+: pause cleanly after observing streak reset
+      return { text: "Continuing work." };
+    });
+
+    const rt = await bootControlRuntime({
+      sql,
+      bus,
+      dataDir: path.join(tmp, "data"),
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      allowLoopbackGit: true,
+      harness,
+      trialPollMs: 20,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_za",
+        kind: "ollama",
+        name: "Mock Local",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "wvs-model", modelIds: ["wvs-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const auth = OWNER_AUTH();
+      const tok = await rt.server.door.execute("machines.token_create", { label: "m-za" }, auth);
+      const kp = createUser();
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: kp.getPublicKey(),
+          name: "m-za",
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU",
+              cpuCores: 4,
+              memoryBytes: 8 * 1024 ** 3,
+              capabilities: ["cpu"],
+            },
+          ],
+        },
+        auth,
+      );
+      const machineId = enrolled.machineId;
+      const port = bus.createRunnerPort(machineId);
+      const origDispatch = bus.dispatchJob.bind(bus);
+      bus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        if (mid === machineId) {
+          if (payload.kind === "self_test") {
+            const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+            setTimeout(() => {
+              void port.publishJobResult({
+                jobId: payload.jobId,
+                machineId: mid,
+                outcome: "ok",
+                artifactsDigest: digest,
+                selfTestNonce: payload.selfTestNonce,
+              });
+            }, 5);
+            return res;
+          }
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              runId: payload.runId,
+              machineId: mid,
+              outcome: "invalid",
+              stepResults: (payload.steps ?? []).map((s) => ({
+                id: s.id,
+                kind: s.kind,
+                outcome: "invalid",
+                error: "not yet implemented",
+              })),
+            });
+          }, 5);
+        }
+        return res;
+      };
+      await port.publishHeartbeat({
+        devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+        activeJobs: [],
+      });
+      await waitFor(
+        () => rt.server.record.getState().machines[machineId]?.wallPassed === true,
+        5_000,
+        "runner wall selfTest",
+      );
+
+      const goalYaml = [
+        "name: zero-action-e2e",
+        "mode: goal",
+        "objective: Finish g1",
+        "editable_paths: ['src/**']",
+        "goals:",
+        "  - id: g1",
+        "    run: './g1'",
+      ].join("\n");
+      const created = (await rt.server.door.execute(
+        "campaigns.create",
+        { name: "Zero Action E2E", repoUrl: repo.bareDir, yaml: goalYaml },
+        auth,
+      )) as { campaignId: string };
+      const started = (await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: created.campaignId,
+          configOverrides: {
+            models: { default: { providerId: prov.id, modelId: "wvs-model" } },
+            parallelism: { workerLanes: 1 },
+          },
+        },
+        auth,
+      )) as { runId: string };
+
+      await waitFor(
+        () => workerPrompts.length >= 4 && teacherPrompts.length >= 1,
+        10_000,
+        "4 worker turns and Teacher zero-action wake",
+      );
+      await rt.server.door.execute("runs.pause", { runId: started.runId, reason: "done" }, auth);
+
+      assert.doesNotMatch(workerPrompts[0] ?? "", /Action Required \(zero-action turn/);
+      assert.match(workerPrompts[1] ?? "", /Action Required \(zero-action turn #1\)/);
+      assert.match(workerPrompts[2] ?? "", /Action Required \(zero-action turn #2\)/);
+      assert.doesNotMatch(
+        workerPrompts[3] ?? "",
+        /Action Required \(zero-action turn/,
+        "real edit on turn 3 must reset zeroActionStreak before turn 4",
+      );
+      assert.ok(teacherPrompts.length >= 1, "2 consecutive zero-action turns must wake Teacher");
+    } finally {
+      await rt.close();
+      await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
@@ -1949,8 +2151,29 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
     assert.match(instructions, /run_experiment/);
     assert.match(instructions, /submit_attempt/);
     assert.match(instructions, /discard_wip/);
-    assert.match(instructions, /escalate_blocker/);
+    assert.doesNotMatch(
+      instructions,
+      /escalate_blocker/,
+      "default autonomous mode must not mention escalate_blocker escape hatch in worker instructions",
+    );
     assert.match(instructions, /run_probe/);
+
+    // Opt-in stall pause limit re-exposes escalate_blocker guidance, and zeroActionStreak injects push-through nudge
+    const strictBuilt = buildWorkerPrompts(
+      parsed.manifest,
+      { ...fakeRun, config: { ...fakeRun.config, goalStallLimit: 8 } },
+      2,
+      undefined,
+      {
+        laneId: "lane-1",
+        activeGoalId: "g2",
+        enableWorkerPreview: true,
+        workerProbeEnabled: true,
+        zeroActionStreak: 2,
+      },
+    );
+    assert.match(strictBuilt.instructions, /escalate_blocker/);
+    assert.match(strictBuilt.prompt, /Action Required \(zero-action turn #2\)/);
 
     // Live runtime test for laneSubmitPolicy: async_continue vs await_verdict
     async function runPolicyScenario(policy: "await_verdict" | "async_continue") {

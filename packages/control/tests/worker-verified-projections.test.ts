@@ -785,7 +785,17 @@ describe("Worker-Verified Submission Control Projections, Teacher Focus & Recove
       assert.match(seenInstructions, /activeGoalIds/i);
       assert.match(seenInstructions, /targetGoalIds.*<= 1/i);
       assert.match(seenInstructions, /full attemptIds/i);
-      assert.match(seenInstructions, /escalate_blocker/i);
+      assert.doesNotMatch(
+        seenInstructions,
+        /escalate_blocker|worker_blocked/i,
+        "Teacher instructions must not tell workers to pause/bail via escalate_blocker",
+      );
+      assert.doesNotMatch(
+        seenPrompt,
+        /escalate_blocker/i,
+        "Teacher prompt must not invite workers to bail via escalate_blocker",
+      );
+      assert.match(seenInstructions, /never.*wait for a human/i);
       assert.match(seenInstructions, /NEVER instruct workers to spam propose_idea/i);
       assert.match(seenPrompt, /activeGoalId=throughput-medium/);
       assert.match(seenPrompt, /noSubmitTurns=4/);
