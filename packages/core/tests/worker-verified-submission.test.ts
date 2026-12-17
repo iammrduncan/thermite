@@ -903,22 +903,22 @@ describe("Worker-Verified Submission Core (M1-M3)", () => {
     assert.deepEqual(replay(createInitialState(), g.log), g.state);
   });
 
-  it("evaluates Sans-I/O stagnation breaker Stage 1 (4/3 -> Teacher) and Stage 2 (8/6 -> lane-only pause + worker_blocked Need)", () => {
-    const h = seedRun("goal");
-    const run0 = h.state.runs["run-1"];
-    assert.ok(run0);
+  it("evaluates Sans-I/O stagnation breaker: non-blocking periodic Teacher by default, opt-in lane-only pause via goalStallLimit/identicalBuildLimit", () => {
+    const hDef = seedRun("goal");
+    const runDef = hDef.state.runs["run-1"];
+    assert.ok(runDef);
 
-    // Pure function checks
+    // Pure function checks under default config (0 hidden pause caps)
     assert.equal(
       evaluateLaneStagnationBreaker(
         { laneId: "lane-1", status: "active", identicalInvalidStreak: 0, noSubmitTurns: 3 },
-        run0,
+        runDef,
       ).stage,
       "none",
     );
     const s1Turns = evaluateLaneStagnationBreaker(
       { laneId: "lane-1", status: "active", identicalInvalidStreak: 0, noSubmitTurns: 4 },
-      run0,
+      runDef,
     );
     assert.equal(s1Turns.stage, "teacher");
     if (s1Turns.stage === "teacher") {
@@ -933,10 +933,36 @@ describe("Worker-Verified Submission Core (M1-M3)", () => {
         identicalInvalidStreak: 0,
         identicalPreviewErrorStreak: 3,
       },
-      run0,
+      runDef,
     );
     assert.equal(s1Err.stage, "teacher");
     if (s1Err.stage === "teacher") assert.equal(s1Err.trigger, "identical_preview_error");
+
+    // Default config at turn 8 and streak 6 triggers periodic Teacher (NEVER pauses lane)
+    assert.equal(
+      evaluateLaneStagnationBreaker(
+        { laneId: "lane-1", status: "active", identicalInvalidStreak: 0, noSubmitTurns: 8 },
+        runDef,
+      ).stage,
+      "teacher",
+    );
+    assert.equal(
+      evaluateLaneStagnationBreaker(
+        {
+          laneId: "lane-1",
+          status: "active",
+          identicalInvalidStreak: 0,
+          identicalPreviewErrorStreak: 6,
+        },
+        runDef,
+      ).stage,
+      "teacher",
+    );
+
+    // Explicit opt-in config (goalStallLimit: 8, identicalBuildLimit: 6) enables Stage 2 lane-only pause
+    const h = seedRun("goal", { goalStallLimit: 8, identicalBuildLimit: 6 });
+    const run0 = h.state.runs["run-1"];
+    assert.ok(run0);
 
     const s2Turns = evaluateLaneStagnationBreaker(
       {

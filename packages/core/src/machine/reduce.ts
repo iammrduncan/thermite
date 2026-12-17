@@ -1819,10 +1819,13 @@ function reducePersisted(
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
 
-      const incremented =
-        (nextNoSubmit ?? 0) > prevNoSubmit || (nextErrStreak ?? 0) > prevErrStreak;
-      if (!replayingPersisted && incremented) {
-        const stag = B.evaluateLaneStagnationBreaker(nextLane, nextRun);
+      const noSubmitIncremented = (nextNoSubmit ?? 0) > prevNoSubmit;
+      const errStreakIncremented = (nextErrStreak ?? 0) > prevErrStreak;
+      if (!replayingPersisted && (noSubmitIncremented || errStreakIncremented)) {
+        const stag = B.evaluateLaneStagnationBreaker(nextLane, nextRun, {
+          noSubmitIncremented,
+          errStreakIncremented,
+        });
         if (stag.stage === "teacher") {
           nextRun = B.pushTeacherTrigger(
             ctx,

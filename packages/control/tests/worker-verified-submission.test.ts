@@ -787,6 +787,7 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
       tmp,
       mode: "goal",
       files: { "src/work.txt": "base\n" },
+      config: { goalStallLimit: 8 },
       harness,
       onAdvisor: (ef) => {
         if (ef.role === "teacher") teacherReasons.push(ef.reason);

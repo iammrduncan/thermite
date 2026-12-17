@@ -887,8 +887,8 @@ describe("P1.3 Periodic Bounded Teacher, Frontier Pinning, Directives & worker_p
     assert.equal(tAfterWork.state.runs["run-1"]?.teacherRun?.reason, "periodic");
   });
 
-  it("includes scrubbed lastPreview.error, failedStepId, and wipSummary in Stage 2 worker_blocked Need evidence", () => {
-    let s = setupRun({ config: { mode: "goal" }, now: 1_000 });
+  it("includes scrubbed lastPreview.error, failedStepId, and wipSummary in Stage 2 worker_blocked Need evidence when goalStallLimit is opted in", () => {
+    let s = setupRun({ config: { mode: "goal", goalStallLimit: 8 }, now: 1_000 });
     s = reduce(
       s,
       { type: "lane.goal_assigned", runId: "run-1", laneId: "lane-1", goalId: "short" },

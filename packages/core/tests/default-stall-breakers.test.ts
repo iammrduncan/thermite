@@ -870,4 +870,141 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
     assert.equal(sAudit.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
     assert.equal(sAudit.runs["run-1"]?.lanes["lane-1"]?.pauseReason, "audit_hold");
   });
+
+  it("never auto-pauses a worker lane on noSubmitTurns or identical preview errors without explicit goalStallLimit/identicalBuildLimit", () => {
+    let s = setupRun({ config: { mode: "goal", advisorCooldownMs: 0 }, now: 1_000 });
+    let t = 2_000;
+    s = reduce(
+      s,
+      { type: "lane.goal_assigned", runId: "run-1", laneId: "lane-1", goalId: "short" },
+      t,
+    ).state;
+    t += 100;
+
+    // 1. Default config across 12 non-submitting turns -> stays active, 0 worker_blocked Needs, Teacher at 4, 8, 12
+    const turnTeachers: number[] = [];
+    for (let turn = 1; turn <= 12; turn += 1) {
+      const res = reduce(
+        s,
+        {
+          type: "lane.wip_updated",
+          runId: "run-1",
+          laneId: "lane-1",
+          workingPhase: "working",
+          incrementNoSubmitTurns: true,
+        },
+        t,
+      );
+      s = res.state;
+      t += 200;
+      if (
+        res.effects.some(
+          (ef) =>
+            ef.kind === "trigger_advisor" &&
+            ef.role === "teacher" &&
+            ef.reason === "lane_stagnation",
+        )
+      ) {
+        turnTeachers.push(turn);
+        const token = s.runs["run-1"]?.teacherRun?.token;
+        s = reduce(
+          s,
+          {
+            type: "advisor.completed",
+            runId: "run-1",
+            role: "teacher",
+            ...(token ? { token } : {}),
+            targetId: "lane-1",
+          },
+          t,
+        ).state;
+        t += 100;
+      }
+    }
+    assert.equal(s.runs["run-1"]?.status, "running");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.workingPhase, "working");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.noSubmitTurns, 12);
+    assert.equal(
+      Object.values(s.needs).filter((n) => n.kind === "worker_blocked").length,
+      0,
+      "default config must never auto-pause lane with worker_blocked on noSubmitTurns",
+    );
+    assert.deepEqual(turnTeachers, [4, 8, 12]);
+
+    // 2. Default config across 9 identical preview errors -> stays active, 0 worker_blocked Needs, Teacher at 3, 6, 9
+    const errTeachers: number[] = [];
+    for (let errN = 1; errN <= 9; errN += 1) {
+      const res = reduce(
+        s,
+        {
+          type: "lane.wip_updated",
+          runId: "run-1",
+          laneId: "lane-1",
+          workingPhase: "working",
+          previewErrorHash: "same-preview-err",
+        },
+        t,
+      );
+      s = res.state;
+      t += 200;
+      if (
+        res.effects.some(
+          (ef) =>
+            ef.kind === "trigger_advisor" &&
+            ef.role === "teacher" &&
+            ef.reason === "lane_stagnation",
+        )
+      ) {
+        errTeachers.push(errN);
+        const token = s.runs["run-1"]?.teacherRun?.token;
+        s = reduce(
+          s,
+          {
+            type: "advisor.completed",
+            runId: "run-1",
+            role: "teacher",
+            ...(token ? { token } : {}),
+            targetId: "lane-1",
+          },
+          t,
+        ).state;
+        t += 100;
+      }
+    }
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    assert.equal(s.runs["run-1"]?.lanes["lane-1"]?.identicalPreviewErrorStreak, 9);
+    assert.equal(
+      Object.values(s.needs).filter((n) => n.kind === "worker_blocked").length,
+      0,
+      "default config must never auto-pause lane with worker_blocked on identical preview errors",
+    );
+    assert.deepEqual(errTeachers, [3, 6, 9]);
+
+    // 3. Explicit goalStallLimit=8 opts into lane-only pause at turn 8
+    let sOpt = setupRun({
+      config: { mode: "goal", goalStallLimit: 8, advisorCooldownMs: 0 },
+      now: 10_000,
+    });
+    for (let turn = 1; turn <= 8; turn += 1) {
+      sOpt = reduce(
+        sOpt,
+        {
+          type: "lane.wip_updated",
+          runId: "run-1",
+          laneId: "lane-1",
+          incrementNoSubmitTurns: true,
+        },
+        11_000 + turn * 100,
+      ).state;
+    }
+    assert.equal(sOpt.runs["run-1"]?.status, "running");
+    assert.equal(sOpt.runs["run-1"]?.lanes["lane-1"]?.status, "paused");
+    assert.equal(sOpt.runs["run-1"]?.lanes["lane-1"]?.pauseReason, "worker_blocked");
+    assert.equal(
+      Object.values(sOpt.needs).filter((n) => n.kind === "worker_blocked" && n.status === "open")
+        .length,
+      1,
+    );
+  });
 });

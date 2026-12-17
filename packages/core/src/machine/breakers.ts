@@ -11,8 +11,6 @@ import {
   DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW,
   STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK,
   STAGE1_NO_SUBMIT_TURNS,
-  STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK,
-  STAGE2_NO_SUBMIT_TURNS,
 } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
@@ -643,14 +641,21 @@ export type LaneStagnationEvaluation =
     }>;
 
 /**
- * Pure Sans-I/O worker-loop stagnation breaker (REQ-111):
- * - Stage 1 (`noSubmitTurns === 4 || identicalPreviewErrorStreak === 3`): trigger Teacher (`lane_stagnation`).
- * - Stage 2 (`noSubmitTurns >= 8 || identicalPreviewErrorStreak >= 6`): pause ONLY this lane and open a
- *   deduplicated `worker_blocked` Need (`scope: { laneId, goalId? }`). Resuming resets counters (0 hidden caps).
+ * Pure Sans-I/O worker-loop stagnation breaker (REQ-111, Tenet #7 — zero default pause caps):
+ * - Default (no explicit `goalStallLimit` / `identicalBuildLimit` opted in, or `0`):
+ *   NEVER auto-pauses the lane or opens a `worker_blocked` Need. Triggers non-blocking Teacher
+ *   rescue (`lane_stagnation`) periodically every `STAGE1_NO_SUBMIT_TURNS` (4) turns without a
+ *   verified submission or every `STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK` (3) identical preview
+ *   failures so long multi-kernel engineering goals keep advancing uninterrupted.
+ * - Explicit opt-in (`run.config.goalStallLimit >= 1` for non-submitting turns or
+ *   `run.config.identicalBuildLimit >= 1` for identical preview failures): pauses ONLY this lane
+ *   and opens a deduplicated `worker_blocked` Need (`scope: { laneId, goalId? }`).
  */
 export function evaluateLaneStagnationBreaker(
   lane: S.LaneState,
-  run: Pick<S.RunState, "runId" | "mode" | "status">,
+  run: Pick<S.RunState, "runId" | "mode" | "status"> &
+    Readonly<{ config?: Pick<T.RunConfig, "goalStallLimit" | "identicalBuildLimit"> }>,
+  opts?: Readonly<{ noSubmitIncremented?: boolean; errStreakIncremented?: boolean }>,
 ): LaneStagnationEvaluation {
   const noSubmitTurns = lane.noSubmitTurns ?? 0;
   const identicalPreviewErrorStreak = lane.identicalPreviewErrorStreak ?? 0;
@@ -661,12 +666,22 @@ export function evaluateLaneStagnationBreaker(
   ) {
     return { stage: "none", noSubmitTurns, identicalPreviewErrorStreak };
   }
-  if (
-    noSubmitTurns >= STAGE2_NO_SUBMIT_TURNS ||
-    identicalPreviewErrorStreak >= STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK
-  ) {
-    const trigger: LaneStagnationTrigger =
-      noSubmitTurns >= STAGE2_NO_SUBMIT_TURNS ? "no_submit_turns" : "identical_preview_error";
+  const parseExplicitLimit = (v: number | undefined): number | undefined =>
+    v !== undefined && Number.isFinite(v) && Math.trunc(v) >= 1 ? Math.trunc(v) : undefined;
+  const explicitNoSubmitLimit = parseExplicitLimit(run.config?.goalStallLimit);
+  const explicitErrLimit = parseExplicitLimit(run.config?.identicalBuildLimit);
+  const checkNoSubmit = opts?.noSubmitIncremented ?? true;
+  const checkErr = opts?.errStreakIncremented ?? true;
+
+  const hitNoSubmitPause =
+    checkNoSubmit && explicitNoSubmitLimit !== undefined && noSubmitTurns >= explicitNoSubmitLimit;
+  const hitErrPause =
+    checkErr && explicitErrLimit !== undefined && identicalPreviewErrorStreak >= explicitErrLimit;
+
+  if (hitNoSubmitPause || hitErrPause) {
+    const trigger: LaneStagnationTrigger = hitNoSubmitPause
+      ? "no_submit_turns"
+      : "identical_preview_error";
     const goalSuffix = lane.activeGoalId ? ` on ${lane.activeGoalId}` : "";
     const detail =
       trigger === "no_submit_turns"
@@ -712,12 +727,16 @@ export function evaluateLaneStagnationBreaker(
       blocker,
     };
   }
-  if (
-    noSubmitTurns === STAGE1_NO_SUBMIT_TURNS ||
-    identicalPreviewErrorStreak === STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK
-  ) {
-    const trigger: LaneStagnationTrigger =
-      noSubmitTurns === STAGE1_NO_SUBMIT_TURNS ? "no_submit_turns" : "identical_preview_error";
+  const hitTeacherTurns =
+    checkNoSubmit && noSubmitTurns > 0 && noSubmitTurns % STAGE1_NO_SUBMIT_TURNS === 0;
+  const hitTeacherErr =
+    checkErr &&
+    identicalPreviewErrorStreak > 0 &&
+    identicalPreviewErrorStreak % STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK === 0;
+  if (hitTeacherTurns || hitTeacherErr) {
+    const trigger: LaneStagnationTrigger = hitTeacherTurns
+      ? "no_submit_turns"
+      : "identical_preview_error";
     return {
       stage: "teacher",
       reason: "lane_stagnation",
