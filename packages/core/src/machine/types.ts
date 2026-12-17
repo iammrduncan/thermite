@@ -166,8 +166,8 @@ export const DEFAULT_IDENTICAL_ERROR_TEACHER_CADENCE = 5;
 export const DEFAULT_RESEARCH_OSCILLATION_TEACHER_WINDOW = 3;
 export const DEFAULT_BREAKER_CONFIG = {
   infraCrashLimit: 3,
-  auditTimeoutMs: 300_000,
-  onAuditTimeout: "need_owner" as AuditTimeoutAction,
+  auditTimeoutMs: 600_000,
+  onAuditTimeout: "proceed" as AuditTimeoutAction,
   advisorCooldownMs: 60_000,
   defaultJobTimeoutMs: 600_000,
   goalWipRepairLimit: DEFAULT_GOAL_WIP_REPAIR_LIMIT,

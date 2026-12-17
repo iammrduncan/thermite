@@ -4845,11 +4845,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             },
           });
 
-          // 6. escalate_blocker (M1)
+          // 6. escalate_blocker (M1 — non-blocking Teacher escalation by default; opt-in pause only)
           extraTools.push({
             name: "escalate_blocker",
             description:
-              "Escalate an external environment, missing-asset, impossible-spec, or toolchain blocker that cannot be solved inside editable_paths. Auto-checkpoints WIP, pauses ONLY this lane with a deduplicated worker_blocked Need (sibling lanes keep running), and ends the turn at 0 Judge cost.",
+              "Report a suspected external environment, missing-asset, impossible-spec, or toolchain blocker that appears unsolvable inside editable_paths. Auto-checkpoints WIP and triggers Teacher immediately to diagnose and steer the next turn at 0 Judge cost (only pauses the lane if the run explicitly opted into stall pause limits).",
             inputSchema: {
               type: "object",
               properties: {
@@ -4920,6 +4920,49 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               const liveRun = liveState.runs[runId];
               const goalId =
                 str(o.goalId).trim() || liveRun?.lanes[laneId]?.activeGoalId || undefined;
+              const explicitStallPause =
+                (liveRun?.config.goalStallLimit !== undefined &&
+                  Number.isFinite(liveRun.config.goalStallLimit) &&
+                  Math.trunc(liveRun.config.goalStallLimit) >= 1) ||
+                (liveRun?.config.identicalBuildLimit !== undefined &&
+                  Number.isFinite(liveRun.config.identicalBuildLimit) &&
+                  Math.trunc(liveRun.config.identicalBuildLimit) >= 1);
+
+              // By default (zero hidden self-pause buttons): route blocker reports to Teacher so the
+              // lane stays active and autonomous runs self-recover instead of halting for a human.
+              if (!explicitStallPause) {
+                const reportNote = `[blocker-report:${category}] ${summary} — ${evidence}`.slice(
+                  0,
+                  300,
+                );
+                await dispatch({
+                  type: "lane.wip_updated",
+                  runId,
+                  laneId,
+                  workingPhase: "working",
+                  wipSummary: reportNote,
+                }).catch(() => undefined);
+                const tLeaseMs = liveRun
+                  ? M.resolveBreakerConfig(liveRun.config).teacherLeaseMs
+                  : M.DEFAULT_TEACHER_LEASE_MS;
+                await dispatch({
+                  type: "teacher.triggered",
+                  runId,
+                  token: `teacher:${runId}:blocker:${now()}:${laneId}`,
+                  leaseUntil: now() + tLeaseMs,
+                  reason: "worker_blocker_report",
+                  targetId: laneId,
+                }).catch(() => undefined);
+                return {
+                  ok: true,
+                  routedToTeacher: true,
+                  lanePaused: false,
+                  judgeJobsUsed: 0,
+                  nextAction:
+                    "Blocker report checkpointed and routed to Teacher for diagnosis and steering (lane remains active; autonomous runs do not self-pause by default). End your turn so Teacher can review and steer the next turn.",
+                };
+              }
+
               const scope: M.NeedScope = {
                 laneId,
                 ...(goalId ? { goalId } : {}),

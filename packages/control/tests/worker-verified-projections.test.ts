@@ -911,15 +911,43 @@ describe("Worker-Verified Submission Control Projections, Teacher Focus & Recove
       assert.equal(tracker.getState().transientStreak, 0);
       assert.equal(tracker.getState().otherStreak, 1);
 
-      // A genuine 2nd unknown error still trips maxTrialErrors = 2 pause
+      // Under default self-healing (pauseOnExhausted = false), a genuine 2nd unknown error
+      // backs off instead of permanently pausing the run.
       const real2 = tracker.onError({
         err: new Error("Worktree patch apply failed again"),
         config: cfg,
         laneId: "lane-1",
       });
-      assert.equal(real2.action, "pause");
-      assert.equal(real2.reason, "trial_err");
+      assert.equal(real2.action, "backoff");
+      assert.ok(real2.delayMs > 0);
       assert.equal(real2.streak, 2);
+
+      // With explicit opt-in pauseOnExhausted: true, WIP noops still don't count, while 2 genuine
+      // unknown errors trip maxTrialErrors = 2 pause.
+      const strictTracker = createTrialRecoveryTracker({
+        maxTrialErrors: 2,
+        pauseOnExhausted: true,
+      });
+      assert.equal(
+        strictTracker.onError({ err: noChanges, config: cfg, laneId: "lane-1" }).action,
+        "retry_now",
+      );
+      assert.equal(
+        strictTracker.onError({
+          err: new Error("Worktree patch apply failed"),
+          config: cfg,
+          laneId: "lane-1",
+        }).action,
+        "retry_now",
+      );
+      const strictReal2 = strictTracker.onError({
+        err: new Error("Worktree patch apply failed again"),
+        config: cfg,
+        laneId: "lane-1",
+      });
+      assert.equal(strictReal2.action, "pause");
+      assert.equal(strictReal2.reason, "trial_err");
+      assert.equal(strictReal2.streak, 2);
     }
   });
 });

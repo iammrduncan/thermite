@@ -460,10 +460,11 @@ describe("Scheduler transient error recovery", () => {
     assert.equal(tracker.activeSpecOverride(cfgUpdated, "lane-1"), undefined);
     assert.equal(tracker.isUsingFallback(), false);
 
-    // Alternating transient + non-transient errors still trip the pause breaker (never spin forever)
+    // Alternating transient + non-transient errors trip the pause breaker when pauseOnExhausted is opted in
     const mixTracker = createTrialRecoveryTracker({
       maxTransientErrors: 3,
       maxTrialErrors: 2,
+      pauseOnExhausted: true,
       baseDelayMs: 10,
       jitterFraction: 0,
     });
@@ -789,6 +790,7 @@ describe("Scheduler transient error recovery", () => {
       maxAttemptsPerRun: 1,
       transientRetry: {
         maxTransientErrors: 2,
+        pauseOnExhausted: true,
         baseDelayMs: 5,
         backoffFactor: 2,
         maxDelayMs: 20,
@@ -1160,5 +1162,76 @@ describe("Scheduler transient error recovery", () => {
       await runner2Port.close();
       await env.cleanup();
     }
+  });
+
+  test("11. Default trial recovery never pauses on transient outages or unknown errors — backs off, cycles primary/fallback, and auto-recovers", () => {
+    const cfgNoFb = baseRunConfig({ default: { providerId: "prov-a", modelId: "model-a" } });
+    const cfgWithFb = baseRunConfig({
+      default: { providerId: "prov-a", modelId: "model-a" },
+      fallback: { providerId: "prov-b", modelId: "model-b" },
+    });
+    const hsf = new Error("HostStreamFailed: Provider HTTP 502 Bad Gateway");
+
+    // 1. Without fallback: 10 consecutive HTTP 502s -> always backoff (capped), NEVER pause
+    const tNoFb = createTrialRecoveryTracker({
+      maxTransientErrors: 3,
+      baseDelayMs: 100,
+      backoffFactor: 3,
+      maxDelayMs: 900,
+      jitterFraction: 0,
+    });
+    for (let i = 1; i <= 10; i += 1) {
+      const dec = tNoFb.onError({ err: hsf, config: cfgNoFb, laneId: "lane-1" });
+      assert.equal(dec.action, "backoff", `attempt ${i} without fallback must backoff, not pause`);
+      assert.ok(dec.delayMs <= 900, `backoff delay must stay capped at maxDelayMs`);
+    }
+
+    // 2. With fallback: fails over on error #3, retries fallback, then rotates back to primary with backoff (NEVER pause)
+    const tFb = createTrialRecoveryTracker({
+      maxTransientErrors: 2,
+      baseDelayMs: 100,
+      backoffFactor: 2,
+      maxDelayMs: 400,
+      jitterFraction: 0,
+    });
+    assert.equal(tFb.onError({ err: hsf, config: cfgWithFb, laneId: "lane-1" }).action, "backoff");
+    assert.equal(tFb.onError({ err: hsf, config: cfgWithFb, laneId: "lane-1" }).action, "failover");
+    assert.equal(tFb.isUsingFallback(), true);
+    assert.equal(tFb.onError({ err: hsf, config: cfgWithFb, laneId: "lane-1" }).action, "backoff");
+    const rotated = tFb.onError({ err: hsf, config: cfgWithFb, laneId: "lane-1" });
+    assert.equal(
+      rotated.action,
+      "backoff",
+      "exhausted fallback must rotate back to primary with backoff instead of pausing",
+    );
+    assert.equal(tFb.isUsingFallback(), false, "must rotate back to primary after fallback fails");
+
+    // 3. Unknown non-hard errors: retries immediately then backs off — NEVER pauses by default
+    const tOther = createTrialRecoveryTracker({
+      maxTrialErrors: 2,
+      baseDelayMs: 50,
+      backoffFactor: 2,
+      maxDelayMs: 200,
+      jitterFraction: 0,
+    });
+    assert.equal(
+      tOther.onError({ err: new Error("Unexpected transient glitch"), config: cfgNoFb }).action,
+      "retry_now",
+    );
+    for (let i = 2; i <= 6; i += 1) {
+      const dec = tOther.onError({
+        err: new Error("Unexpected transient glitch"),
+        config: cfgNoFb,
+      });
+      assert.equal(dec.action, "backoff", `unknown error #${i} must backoff instead of pausing`);
+      assert.ok(dec.delayMs <= 200);
+    }
+
+    // 4. Hard errors (401 auth) STILL block immediately
+    const hard = tNoFb.onError({
+      err: new Error("Provider HTTP 401 unauthorized: token expired"),
+      config: cfgNoFb,
+    });
+    assert.equal(hard.action, "block");
   });
 });

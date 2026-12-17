@@ -1466,4 +1466,280 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("Auto-recovery survives Control restart for no_machine Needs and auto-reverifies/resumes infra_paused runs when runner heals", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-self-heal-"));
+    const dataDir = join(dir, "data");
+    const sql = await createTestPgSql();
+    await migrateControlDb(sql);
+    const auth = ownerAuth();
+
+    let nowMs = 1_796_200_000_000;
+    const makeFakeClock = () => {
+      const sleepers: Array<{ until: number; resolve: () => void }> = [];
+      const clock = {
+        now: () => nowMs,
+        sleep: (ms: number, signal?: AbortSignal) =>
+          new Promise<boolean>((resolve) => {
+            if (signal?.aborted) return resolve(false);
+            const entry = { until: nowMs + Math.max(0, ms), resolve: () => resolve(true) };
+            const onAbort = () => {
+              const i = sleepers.indexOf(entry);
+              if (i >= 0) sleepers.splice(i, 1);
+              resolve(false);
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+            sleepers.push({
+              until: entry.until,
+              resolve: () => {
+                signal?.removeEventListener("abort", onAbort);
+                resolve(true);
+              },
+            });
+          }),
+      };
+      const advance = async (deltaMs: number) => {
+        nowMs += deltaMs;
+        for (const s of [...sleepers]) {
+          if (s.until <= nowMs) {
+            const idx = sleepers.indexOf(s);
+            if (idx >= 0) sleepers.splice(idx, 1);
+            s.resolve();
+          }
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      };
+      return { clock, advance };
+    };
+
+    const makeCountingHarness = (onTurn: () => void): HarnessPlugin => ({
+      id: "self-heal-harness",
+      name: "self-heal-harness",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      openSession: async () => ({
+        sessionId: "sess-heal",
+        runTurn: async function* () {
+          onTurn();
+          yield { type: "text_delta", delta: "ok" };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        },
+        steer: async () => ({ id: "s1", mode: "queued" as const }),
+        cancel: async () => {},
+        close: async () => {},
+      }),
+    });
+
+    let machineId = "";
+    const runId = "run-restart-no-machine";
+
+    // Phase 1: Seed machine + run paused with persisted `_machine_` Need (simulating prior no_machine before Control restart)
+    const bus1 = createTestBus();
+    const clk1 = makeFakeClock();
+    const rt1 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus1,
+      clock: clk1.clock,
+      bootGraceMs: 1_000,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+    });
+    try {
+      assert.ok(rt1.server.providerStore);
+      const pv = await rt1.server.providerStore.connectProvider({
+        kind: "local-openai",
+        name: "Local",
+        baseUrl: "http://127.0.0.1:18455/v1",
+        config: { defaultModel: "test-model" },
+      });
+      await rt1.server.providerStore.setWorkspaceDefaultProviderId(pv.id);
+      const tok = await rt1.server.door.execute(
+        "machines.token_create",
+        { label: "heal-box", ttlSeconds: 300 },
+        auth,
+      );
+      const enrolled = await rt1.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "heal-box",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 4 }],
+        },
+        auth,
+      );
+      machineId = enrolled.machineId;
+      await rt1.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: "8".repeat(64),
+      });
+      await rt1.server.record.dispatch({
+        type: "machine.status_changed",
+        machineId,
+        status: "offline",
+      });
+      const cmp = await rt1.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      await rt1.server.record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        repoId: "matmul-cpu",
+        campaignYaml: MATMUL_CPU_SAMPLE_YAML,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: { machineId },
+        },
+      });
+      await rt1.server.record.dispatch({
+        type: "need.opened",
+        runId,
+        needId: `need_${runId}_machine_persisted`,
+        kind: "custom",
+        scope: {},
+        summary: "No eligible online runner",
+      });
+      await rt1.server.record.dispatch({
+        type: "run.status_changed",
+        runId,
+        status: "paused",
+        reason: "no_machine",
+        actor: { principalId: "control-runtime", principalKind: "system" },
+      });
+    } finally {
+      await rt1.close();
+      await bus1.close();
+    }
+
+    // Phase 2: Fresh Control restart (in-memory runsAutoPausedOfflineMachine is EMPTY!)
+    // -> runner heartbeats online -> MUST auto-resolve persisted `_machine_` Need & resume!
+    // Then trip 3 infra crashes -> infra_paused -> MUST auto-reverify & auto-resume once self_test passes!
+    nowMs += 10_000;
+    const bus2 = createTestBus();
+    const clk2 = makeFakeClock();
+    let turns = 0;
+    const rt2 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus2,
+      clock: clk2.clock,
+      bootGraceMs: 5_000,
+      infraAutoRecoverBaseMs: 500,
+      harness: makeCountingHarness(() => {
+        turns += 1;
+      }),
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: true,
+      trialPollMs: 25,
+    });
+    const port2 = bus2.createRunnerPort(machineId);
+    try {
+      await port2.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      await waitFor(
+        () => rt2.server.record.getState().runs[runId]?.status === "running" && turns >= 1,
+        5_000,
+      );
+      assert.equal(
+        rt2.server.record.getState().needs[`need_${runId}_machine_persisted`]?.status,
+        "resolved",
+        "persisted _machine_ Need must auto-resolve across Control restart when runner reconnects",
+      );
+
+      // Now trip infra_paused via 3 consecutive crash_infra job finishes
+      for (let i = 1; i <= 3; i += 1) {
+        const jid = `job-infra-heal-${i}`;
+        await rt2.server.record.dispatch({
+          type: "job.dispatched",
+          jobId: jid,
+          runId,
+          laneId: "lane-1",
+          machineId,
+          deviceIds: ["cpu-0"],
+          kind: "measure",
+          deadlineAt: nowMs + 60_000,
+        });
+        await rt2.server.record.dispatch({
+          type: "job.finished",
+          jobId: jid,
+          runId,
+          machineId,
+          outcome: "crash_infra",
+          error: "Transient podman hiccup",
+        });
+      }
+      assert.equal(rt2.server.record.getState().runs[runId]?.status, "paused");
+      assert.equal(rt2.server.record.getState().machines[machineId]?.degraded, true);
+
+      // Advance past infraAutoRecoverBaseMs (500ms) -> Control automatically dispatches self_test!
+      await clk2.advance(600);
+      let selfTestPulled: Awaited<ReturnType<typeof port2.pullJob>> = null;
+      for (let k = 0; k < 5; k += 1) {
+        const pulled = await port2.pullJob(1_500);
+        if (!pulled) break;
+        if (pulled.job.kind === "self_test") {
+          selfTestPulled = pulled;
+          break;
+        }
+        await pulled.ack();
+      }
+      assert.ok(
+        selfTestPulled,
+        "Control must auto-dispatch self_test reverify for degraded runner",
+      );
+      await port2.publishJobResult({
+        jobId: selfTestPulled.job.jobId,
+        runId: "system",
+        machineId,
+        outcome: "ok",
+        exitCode: 0,
+        artifactsDigest: "9".repeat(64),
+        selfTestNonce: selfTestPulled.job.selfTestNonce,
+      });
+      await selfTestPulled.ack();
+
+      // Once wall_checked passes, Control MUST automatically clear degraded, resolve infra_paused, and resume run!
+      await waitFor(
+        () =>
+          rt2.server.record.getState().machines[machineId]?.degraded === false &&
+          rt2.server.record.getState().runs[runId]?.status === "running",
+        5_000,
+      );
+      const openInfraNeeds = Object.values(rt2.server.record.getState().needs).filter(
+        (n) => n.runId === runId && n.kind === "infra_paused" && n.status === "open",
+      );
+      assert.equal(openInfraNeeds.length, 0, "infra_paused Need must auto-resolve after self_test");
+    } finally {
+      await port2.close();
+      await rt2.close();
+      await bus2.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

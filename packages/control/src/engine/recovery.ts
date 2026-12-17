@@ -15,10 +15,12 @@ export type TrialErrorClassification =
   | Readonly<{ kind: "other"; reason: "unknown" }>;
 
 export type TransientRetryConfig = Readonly<{
-  /** Consecutive transient stream/transport errors allowed per model before failover or pause. Default: 4 (1 initial + 3 backoff retries). */
+  /** Consecutive transient stream/transport errors before failover (or pause if `pauseOnExhausted: true`). Default: 4. */
   maxTransientErrors?: number;
-  /** Consecutive non-transient, non-hard errors allowed before pausing the trial loop. Default: 3. */
+  /** Consecutive non-transient, non-hard errors before exponential backoff (or pause if `pauseOnExhausted: true`). Default: 3. */
   maxTrialErrors?: number;
+  /** Opt-in: pause the run when retry budgets exhaust instead of continuing capped exponential backoff. Default: false (auto-recover). */
+  pauseOnExhausted?: boolean;
   /** Initial exponential backoff delay in ms after the first transient error. Default: 10_000 (10s). */
   baseDelayMs?: number;
   /** Backoff multiplier per consecutive transient retry. Default: 3 (10s -> 30s -> 90s). */
@@ -36,6 +38,7 @@ export type TransientRetryConfig = Readonly<{
 export const DEFAULT_TRANSIENT_RETRY_CONFIG = {
   maxTransientErrors: 4,
   maxTrialErrors: 3,
+  pauseOnExhausted: false,
   baseDelayMs: 10_000,
   backoffFactor: 3,
   maxDelayMs: 90_000,
@@ -363,6 +366,7 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
     1,
     Math.trunc(cfg?.maxTrialErrors ?? DEFAULT_TRANSIENT_RETRY_CONFIG.maxTrialErrors),
   );
+  const pauseOnExhausted = cfg?.pauseOnExhausted === true;
 
   let transientStreak = 0;
   let otherStreak = 0;
@@ -461,6 +465,23 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
           maxErrors: maxTransient,
         };
       }
+      if (!pauseOnExhausted) {
+        const delayMs = computeBackoffDelayMs(transientStreak - 1, cfg);
+        const streakForReturn = transientStreak;
+        if (usingFallback) {
+          // Both primary and fallback hit transient errors -> rotate back to primary with capped backoff so whichever recovers first resumes automatically.
+          usingFallback = false;
+          failedOverFrom = undefined;
+          transientStreak = 0;
+        }
+        return {
+          action: "backoff",
+          delayMs,
+          streak: streakForReturn,
+          maxErrors: maxTransient,
+          usingFallback,
+        };
+      }
       const activeLabel = formatModelSpecLabel(
         provenance ??
           (usingFallback
@@ -486,6 +507,16 @@ export function createTrialRecoveryTracker(cfg?: TransientRetryConfig) {
     }
     otherStreak += 1;
     if (otherStreak >= maxTrial) {
+      if (!pauseOnExhausted) {
+        const delayMs = computeBackoffDelayMs(otherStreak - maxTrial, cfg);
+        return {
+          action: "backoff",
+          delayMs,
+          streak: otherStreak,
+          maxErrors: maxTrial,
+          usingFallback,
+        };
+      }
       return {
         action: "pause",
         reason: "trial_err",

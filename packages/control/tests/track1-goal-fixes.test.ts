@@ -1584,13 +1584,19 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       const runId = started.runId;
 
       // Pause briefly to seed: (a) preserved WIP on dependency-blocked `short`, (b) ghost `lane-2`,
-      // (c) urgent idea for `short` + high idea for `sm70-build`.
+      // (c) urgent idea for `short` + high idea for `sm70-build`, and opt-in `goalStallLimit: 8` for worker_blocked resume test.
       await rt.server.door.execute("runs.pause", { runId, reason: "seed" }, auth);
       await waitFor(
         () => rt.server.record.getState().runs[runId]?.status === "paused",
         5_000,
         "run paused for seeding",
       );
+      await rt.server.record.dispatch({
+        type: "run.config_updated",
+        runId,
+        patch: { goalStallLimit: 8 },
+        actor: { principalId: auth.principalId, principalKind: "owner_session" },
+      });
 
       await rt.server.record.dispatch({
         type: "lane.goal_assigned",

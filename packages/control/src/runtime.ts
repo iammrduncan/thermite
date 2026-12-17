@@ -332,6 +332,7 @@ export type ControlRuntimeOptions = Readonly<{
   clock?: Clock;
   clockTickMs?: number;
   bootGraceMs?: number;
+  infraAutoRecoverBaseMs?: number;
   onLog?: (msg: string) => void;
 }>;
 
@@ -1590,11 +1591,11 @@ export function buildWorkerPrompts(
     : "";
   const explicitLoopGuide =
     manifest.mode === "goal"
-      ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, discard_wip({ reason }) to shelve a dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence, goalId }) for genuine external missing-asset/env blockers.`
-      : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) for genuine external blockers.`;
+      ? `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ goalId, check: true }) to verify on the worker device, submit_attempt({ goalId, summary }) ONLY when ready for the exclusive Judge, discard_wip({ reason }) to shelve a dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence, goalId }) to ask Teacher to diagnose and steer around a suspected external blocker.`
+      : `Explicit submission loop: edits persist across turns in your lane WIP draft (draft/<laneId>). Every experiment and submission requires a claimed ideaId${focusIdeaId ? ` (currently "${focusIdeaId}")` : " — if none is claimed, call propose_idea({ title, hypothesis, claimForSelf: true }) first"}. Use checkpoint_wip({ summary }) to save intermediate work, run_experiment({ ideaId }) to verify on the worker device against the cached worker baseline (${maxRegressPct}% regression guard), submit_attempt({ ideaId, summary }) ONLY when verified (or pass allowRegressionOverride: true with overrideReason >= 16 chars for justified stepping-stone/cross-GPU cases), discard_wip({ reason, ideaId }) to shelve a regression/dead-end at 0 Judge cost, or escalate_blocker({ category, summary, evidence }) to ask Teacher to diagnose a suspected external blocker.`;
   const toolGuide = `Inspect the workspace with list_files, search_files, and read_file (supports offset/limit), inspect prior attempts with list_attempts and read_attempt_diff/read_attempt_logs (accepts full ID or >= 6-char prefix), enqueue follow-up leads with propose_idea, and apply concrete edits inside editable_paths using edit_file or write_file.${previewNote} ${explicitLoopGuide}`;
   const remoteExecNote =
-    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, and never waste turns emitting zero-edit text-only refusals repeating a known blocker — either make concrete incremental code/verification progress inside editable_paths or (strictly when remote runner evidence proves an unfixable external missing asset or broken container environment outside editable_paths) call escalate_blocker once. Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end.";
+    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). Worker previews (run_experiment / run_probe) and official Judge evaluations run remotely inside the provisioned runner container. Ending a turn without calling submit_attempt auto-checkpoints WIP without dispatching Judge. Never stop or submit blocker documents for missing local tools or GPUs, and never waste turns emitting zero-edit text-only refusals repeating a known blocker — make concrete incremental code/verification progress inside editable_paths (or report confirmed external failures to Teacher via escalate_blocker). Never fabricate fake metrics or synthetic receipts, never bypass capability/qualification guards without implementing their real backing code, AND never submit refusal stubs or refuse to implement missing support inside editable_paths: if the campaign objective requires new target-arch kernels, fallbacks, runtime/CLI/telemetry hooks, or updating build-target/admission guards alongside the real implementation, you own editable_paths and are expected to implement and verify them end-to-end.";
 
   const envParts: string[] = [];
   for (const m of manifest.runtime?.mounts ?? []) {
@@ -2141,6 +2142,10 @@ export async function bootControlRuntime(
     const bootPreexistingMachineIds = new Set<string>();
     const runsAwaitingBootReconnect = new Set<string>();
     const runsAutoPausedOfflineMachine = new Map<string, { needId: string; device: string }>();
+    const noMachineRecoverInFlight = new Set<string>();
+    const infraRecoverTimers = new Map<string, AbortController>();
+    const infraRecoverAttempts = new Map<string, number>();
+    const infraRecoverInFlight = new Set<string>();
     const bootOrphanJobsByMachine = new Map<string, Set<string>>();
     const bootOrphanCancelIds = new Set<string>();
     const cancelledJobMirror = new Map<string, number>();
@@ -2373,16 +2378,20 @@ export async function bootControlRuntime(
       }
     };
 
+    const clearInfraRecoverTimer = (runId: string) => {
+      const existing = infraRecoverTimers.get(runId);
+      if (existing) {
+        infraRecoverTimers.delete(runId);
+        existing.abort();
+      }
+    };
+
     const scheduleAutoRecoverNoMachineRuns = (state: ControlState) => {
-      if (
-        runsAutoPausedOfflineMachine.size === 0 ||
-        closed ||
-        !recordRef ||
-        opts.autoResumeRuns === false
-      ) {
+      if (closed || !recordRef || opts.autoResumeRuns === false) {
         return;
       }
       const rec = recordRef;
+      const candidates = new Map<string, { needId: string; device: string }>();
       for (const [rid, info] of [...runsAutoPausedOfflineMachine.entries()]) {
         const run = state.runs[rid];
         const need = state.needs[info.needId];
@@ -2390,6 +2399,28 @@ export async function bootControlRuntime(
           runsAutoPausedOfflineMachine.delete(rid);
           continue;
         }
+        candidates.set(rid, info);
+      }
+      // Restart-safe scan: recover persisted `_machine_` pauses even after Control restarts
+      // (only when the sole open Need is a Control machine Need; never touches operator pauses).
+      for (const run of Object.values(state.runs)) {
+        if (run.status !== "paused" || candidates.has(run.runId)) continue;
+        const openNeeds = Object.values(state.needs).filter(
+          (n) => n.runId === run.runId && n.status === "open",
+        );
+        if (openNeeds.length !== 1) continue;
+        const onlyNeed = openNeeds[0];
+        if (onlyNeed?.kind !== "custom" || !onlyNeed.needId.includes("_machine_")) {
+          continue;
+        }
+        const device = resolveRunManifestForBootCheck(run)?.device ?? "cpu";
+        candidates.set(run.runId, { needId: onlyNeed.needId, device });
+      }
+      for (const [rid, info] of candidates.entries()) {
+        if (noMachineRecoverInFlight.has(rid)) continue;
+        const run = state.runs[rid];
+        const need = state.needs[info.needId];
+        if (run?.status !== "paused" || need?.status !== "open") continue;
         const otherOpenNeeds = Object.values(state.needs).some(
           (n) => n.runId === rid && n.status === "open" && n.needId !== info.needId,
         );
@@ -2397,24 +2428,29 @@ export async function bootControlRuntime(
         const eligible = selectMachineForDevice(state, info.device, run.config.resources, rid);
         if (!eligible) continue;
         runsAutoPausedOfflineMachine.delete(rid);
+        noMachineRecoverInFlight.add(rid);
         void rootScope.spawn(
           `auto-recover-no-machine:${rid}`,
           async () => {
-            if (closed) return;
-            const liveState = rec.getState();
-            const liveRun = liveState.runs[rid];
-            const liveNeed = liveState.needs[info.needId];
-            if (liveRun?.status !== "paused" || liveNeed?.status !== "open") {
-              return;
+            try {
+              if (closed) return;
+              const liveState = rec.getState();
+              const liveRun = liveState.runs[rid];
+              const liveNeed = liveState.needs[info.needId];
+              if (liveRun?.status !== "paused" || liveNeed?.status !== "open") {
+                return;
+              }
+              await rec.dispatch({
+                type: "need.resolved",
+                runId: rid,
+                needId: info.needId,
+                resolution: "approve",
+                note: "Runner reconnected; auto-resuming run.",
+                actor: CONTROL_ACTOR,
+              });
+            } finally {
+              noMachineRecoverInFlight.delete(rid);
             }
-            await rec.dispatch({
-              type: "need.resolved",
-              runId: rid,
-              needId: info.needId,
-              resolution: "approve",
-              note: "Runner reconnected; auto-resuming run.",
-              actor: CONTROL_ACTOR,
-            });
           },
           {
             onError: (err) => {
@@ -2427,24 +2463,162 @@ export async function bootControlRuntime(
       }
     };
 
+    const scheduleAutoRecoverInfraPausedRuns = (
+      state: ControlState,
+      recoveryOpts?: { immediateResumeIfHealthy?: boolean },
+    ) => {
+      if (closed || !recordRef || opts.autoResumeRuns === false) return;
+      const rec = recordRef;
+      const baseMs = Math.max(50, opts.infraAutoRecoverBaseMs ?? 30_000);
+      for (const run of Object.values(state.runs)) {
+        const rid = run.runId;
+        const openNeeds = Object.values(state.needs).filter(
+          (n) => n.runId === rid && n.status === "open",
+        );
+        if (
+          run.status !== "paused" ||
+          openNeeds.length !== 1 ||
+          openNeeds[0]?.kind !== "infra_paused"
+        ) {
+          clearInfraRecoverTimer(rid);
+          if (run.status !== "paused") infraRecoverAttempts.delete(rid);
+          continue;
+        }
+        const infraNeed = openNeeds[0];
+        const device = resolveRunManifestForBootCheck(run)?.device ?? "cpu";
+        const healthyMachine = selectMachineForDevice(state, device, run.config.resources, rid);
+        if (healthyMachine && recoveryOpts?.immediateResumeIfHealthy) {
+          clearInfraRecoverTimer(rid);
+          if (infraRecoverInFlight.has(rid)) continue;
+          infraRecoverInFlight.add(rid);
+          void rootScope.spawn(
+            `auto-recover-infra:${rid}`,
+            async () => {
+              try {
+                if (closed) return;
+                const liveState = rec.getState();
+                const liveRun = liveState.runs[rid];
+                const liveNeed = liveState.needs[infraNeed.needId];
+                if (liveRun?.status !== "paused" || liveNeed?.status !== "open") return;
+                const otherOpen = Object.values(liveState.needs).some(
+                  (n) => n.runId === rid && n.status === "open" && n.needId !== infraNeed.needId,
+                );
+                if (otherOpen) return;
+                infraRecoverAttempts.delete(rid);
+                await rec.dispatch({
+                  type: "need.resolved",
+                  runId: rid,
+                  needId: infraNeed.needId,
+                  resolution: "resume",
+                  note: "Runner passed wall verification; auto-resuming after infra recovery.",
+                  actor: CONTROL_ACTOR,
+                });
+              } finally {
+                infraRecoverInFlight.delete(rid);
+              }
+            },
+            {
+              onError: (err) => {
+                if (!closed) {
+                  log(`auto-recover infra_paused failed for run ${rid}: ${errMsg(err)}`);
+                }
+              },
+            },
+          );
+          continue;
+        }
+        if (infraRecoverTimers.has(rid)) continue;
+        const pinnedAllocs = getMachineAllocations(run.config.resources);
+        const candidates =
+          pinnedAllocs.length > 0
+            ? pinnedAllocs
+                .map((a) => state.machines[a.machineId])
+                .filter((m): m is MachineState => m !== undefined)
+            : Object.values(state.machines);
+        const onlineDegraded = candidates.filter((m) => m.degraded && m.status === "online");
+        if (!healthyMachine && onlineDegraded.length === 0) continue;
+        const attempt = infraRecoverAttempts.get(rid) ?? 0;
+        const delayMs = Math.min(300_000, baseMs * 2 ** Math.min(attempt, 4));
+        const ac = new AbortController();
+        infraRecoverTimers.set(rid, ac);
+        void rootScope.spawn(
+          `auto-reverify-infra:${rid}`,
+          async (scopeSig) => {
+            const combinedSig = AbortSignal.any([scopeSig, ac.signal]);
+            const waited = await clock.sleep(delayMs, combinedSig);
+            if (infraRecoverTimers.get(rid) === ac) infraRecoverTimers.delete(rid);
+            if (!waited || closed || ac.signal.aborted || scopeSig.aborted) return;
+            const liveState = rec.getState();
+            const liveRun = liveState.runs[rid];
+            const liveOpen = Object.values(liveState.needs).filter(
+              (n) => n.runId === rid && n.status === "open",
+            );
+            if (
+              liveRun?.status !== "paused" ||
+              liveOpen.length !== 1 ||
+              liveOpen[0]?.needId !== infraNeed.needId
+            ) {
+              return;
+            }
+            const liveDevice = resolveRunManifestForBootCheck(liveRun)?.device ?? "cpu";
+            if (selectMachineForDevice(liveState, liveDevice, liveRun.config.resources, rid)) {
+              scheduleAutoRecoverInfraPausedRuns(liveState, { immediateResumeIfHealthy: true });
+              return;
+            }
+            infraRecoverAttempts.set(rid, attempt + 1);
+            const liveAllocs = getMachineAllocations(liveRun.config.resources);
+            const liveCands =
+              liveAllocs.length > 0
+                ? liveAllocs
+                    .map((a) => liveState.machines[a.machineId])
+                    .filter((m): m is MachineState => m !== undefined)
+                : Object.values(liveState.machines);
+            const toReverify = liveCands.filter((m) => m.degraded && m.status === "online");
+            let queuedAny = false;
+            for (const dm of toReverify) {
+              try {
+                await reverifyMachineWall(dm.machineId);
+                queuedAny = true;
+              } catch (err) {
+                log(
+                  `auto-reverify infra_paused failed for machine ${dm.machineId}: ${errMsg(err)}`,
+                );
+              }
+            }
+            if (!queuedAny && !closed) {
+              scheduleAutoRecoverInfraPausedRuns(rec.getState());
+            }
+          },
+          {
+            onError: (err) => {
+              if (infraRecoverTimers.get(rid) === ac) infraRecoverTimers.delete(rid);
+              if (!closed) log(`auto-reverify infra_paused error (${rid}): ${errMsg(err)}`);
+            },
+          },
+        );
+      }
+    };
+
     const waitForMachineDuringBootGrace = async (
       device: string,
       resources: ResourceAllocation | undefined,
       runId: string,
       preferredMid: string | undefined,
       sig: AbortSignal,
+      extraGraceMs = 0,
     ): Promise<MachineState | undefined> => {
       const rec = recordRef;
       if (!rec) return undefined;
       let found = selectMachineForDevice(rec.getState(), device, resources, runId, preferredMid);
       if (found) return found;
+      const deadline = Math.max(bootGraceUntil, extraGraceMs > 0 ? clock.now() + extraGraceMs : 0);
       while (
         !closed &&
         !sig.aborted &&
-        clock.now() < bootGraceUntil &&
+        clock.now() < deadline &&
         hasOfflineReconnectableCandidate(rec.getState(), device, resources)
       ) {
-        const remaining = bootGraceUntil - clock.now();
+        const remaining = deadline - clock.now();
         if (remaining <= 0) break;
         const wakeAc = new AbortController();
         const onAbort = () => wakeAc.abort();
@@ -3074,6 +3248,7 @@ export async function bootControlRuntime(
               const postHbState = recordRef.getState();
               resumeWaitingBootReconnectRuns(postHbState);
               scheduleAutoRecoverNoMachineRuns(postHbState);
+              scheduleAutoRecoverInfraPausedRuns(postHbState);
             }
             const m = recordRef?.getState().machines[hb.machineId];
             if (m && m.status === "online" && !m.wallPassed) {
@@ -6012,12 +6187,17 @@ export async function bootControlRuntime(
               ? (resolvePoolPrecedence(curPools, { role: "judge" }).find((p) => p.machineId)
                   ?.machineId ?? handle.preferredMachineId)
               : handle.preferredMachineId;
+            const midRunReconnectGraceMs = Math.min(
+              Math.max(0, opts.bootGraceMs ?? DEFAULT_BOOT_GRACE_MS),
+              30_000,
+            );
             const curMachine = await waitForMachineDuringBootGrace(
               epochManifest.device,
               curRun.config.resources,
               runId,
               laneJudgePreferredMid,
               laneSignal,
+              midRunReconnectGraceMs,
             );
             if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
             if (!curMachine) {
@@ -7279,10 +7459,16 @@ export async function bootControlRuntime(
           if (ev.status === "running") {
             runsAwaitingBootReconnect.delete(ev.runId);
             runsAutoPausedOfflineMachine.delete(ev.runId);
+            clearInfraRecoverTimer(ev.runId);
+            infraRecoverAttempts.delete(ev.runId);
             ensureAllLanesSpawned(ev.runId);
           } else {
             runsAwaitingReverify.delete(ev.runId);
             runsAwaitingBootReconnect.delete(ev.runId);
+            if (ev.status !== "paused") {
+              clearInfraRecoverTimer(ev.runId);
+              infraRecoverAttempts.delete(ev.runId);
+            }
             if (ev.status !== "paused" || ev.actor?.principalId !== CONTROL_ACTOR.principalId) {
               runsAutoPausedOfflineMachine.delete(ev.runId);
             }
@@ -7545,12 +7731,24 @@ export async function bootControlRuntime(
           }
         } else if (ev.type === "machine.wall_checked") {
           resumeWaitingReverifyRuns(postState);
+          scheduleAutoRecoverNoMachineRuns(postState);
+          scheduleAutoRecoverInfraPausedRuns(postState, {
+            immediateResumeIfHealthy: ev.passed === true,
+          });
+        } else if (ev.type === "need.opened") {
+          if (ev.kind === "infra_paused") {
+            scheduleAutoRecoverInfraPausedRuns(postState);
+          }
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
           const resolvedNeed = postState.needs[ev.needId];
           const runId = resolvedNeed?.runId ?? ev.runId;
           if (runId && runsAutoPausedOfflineMachine.get(runId)?.needId === ev.needId) {
             runsAutoPausedOfflineMachine.delete(runId);
+          }
+          if (runId && resolvedNeed?.kind === "infra_paused") {
+            clearInfraRecoverTimer(runId);
+            infraRecoverAttempts.delete(runId);
           }
           if (!rec || !runId) continue;
           const run = postState.runs[runId];
@@ -8765,6 +8963,7 @@ export async function bootControlRuntime(
           for (const wake of [...hbWaiters]) wake();
           resumeWaitingBootReconnectRuns(st);
           scheduleAutoRecoverNoMachineRuns(st);
+          scheduleAutoRecoverInfraPausedRuns(st);
         }
         return effectRouter.execute(ef, st);
       },
@@ -9313,6 +9512,8 @@ export async function bootControlRuntime(
           startBootstrapLoop(r.runId);
         }
       }
+      scheduleAutoRecoverNoMachineRuns(bootNowState);
+      scheduleAutoRecoverInfraPausedRuns(bootNowState);
       if (runsAwaitingBootReconnect.size > 0) {
         void rootScope.spawn(
           "boot-reconnect-deadline",
@@ -9352,6 +9553,11 @@ export async function bootControlRuntime(
           runsAwaitingReverify.clear();
           runsAwaitingBootReconnect.clear();
           runsAutoPausedOfflineMachine.clear();
+          noMachineRecoverInFlight.clear();
+          for (const ac of infraRecoverTimers.values()) ac.abort();
+          infraRecoverTimers.clear();
+          infraRecoverAttempts.clear();
+          infraRecoverInFlight.clear();
           bootPreexistingMachineIds.clear();
           bootOrphanJobsByMachine.clear();
           bootOrphanCancelIds.clear();

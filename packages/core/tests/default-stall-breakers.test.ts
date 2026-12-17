@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   type ControlState,
   createInitialState,
+  DEFAULT_BREAKER_CONFIG,
   type DomainEvent,
   type JobStepResult,
   type ReplayEntry,
@@ -1005,6 +1006,48 @@ describe("Default stall/loop breakers never pause or open Needs without explicit
       Object.values(sOpt.needs).filter((n) => n.kind === "worker_blocked" && n.status === "open")
         .length,
       1,
+    );
+  });
+
+  it("defaults audit timeout to proceed (600s) so slow Auditors never pause a lane without explicit onAuditTimeout='need_owner'", () => {
+    assert.equal(DEFAULT_BREAKER_CONFIG.onAuditTimeout, "proceed");
+    assert.equal(DEFAULT_BREAKER_CONFIG.auditTimeoutMs, 600_000);
+
+    let s = setupRun({ config: { mode: "hill_climb", auditTimeoutMs: 2_000 }, now: 1_000 });
+    s = reduce(
+      s,
+      {
+        type: "attempt.submitted",
+        runId: "run-1",
+        laneId: "lane-1",
+        attemptId: "att-1",
+        commitRef: "sha-1",
+        summary: "candidate",
+      },
+      2_000,
+    ).state;
+    s = reduce(
+      s,
+      {
+        type: "attempt.judged",
+        runId: "run-1",
+        attemptId: "att-1",
+        verdict: { outcome: "improve", metricDelta: 0.1 },
+        judgePlugin: "judge-stat",
+        judgeVersion: "1.0.0",
+      },
+      2_100,
+    ).state;
+    assert.ok(s.runs["run-1"]?.pendingAudits["att-1"]);
+
+    const tick = reduce(s, { type: "clock.tick", now: 5_000 }, 5_000);
+    assert.equal(tick.state.runs["run-1"]?.status, "running");
+    assert.equal(tick.state.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+    assert.equal(tick.state.runs["run-1"]?.pendingAudits["att-1"], undefined);
+    assert.equal(
+      Object.values(tick.state.needs).filter((n) => n.kind === "audit_timeout").length,
+      0,
+      "default audit timeout must proceed without opening audit_timeout Need",
     );
   });
 });

@@ -639,6 +639,7 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
       tmp,
       mode: "goal",
       files: { "src/a.txt": "init\n" },
+      config: { goalStallLimit: 8 },
       harness,
       runJob: async () => {
         judgeCount += 1;
@@ -741,6 +742,87 @@ describe("Worker-Verified Submission Loop (M1-M3)", () => {
       assert.equal(s3.runs[env.runId]?.lanes["lane-1"]?.status, "active");
       assert.equal(s3.runs[env.runId]?.lanes["lane-1"]?.activeGoalId, undefined);
       assert.deepEqual(s3.runs[env.runId]?.blockedGoalIds, ["g1"]);
+    } finally {
+      await env.cleanup();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("3b. Default escalate_blocker routes blocker report to Teacher without pausing lane or blocking goal", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-t3b-"));
+    const teacherReasons: string[] = [];
+    let escResult: Record<string, unknown> | undefined;
+
+    const harness = makeScriptedHarness(async (spec) => {
+      const writeTool = getTool(spec.tools, "write_file");
+      const escTool = getTool(spec.tools, "escalate_blocker");
+      await writeTool.execute({ path: "src/a.txt", content: "wip-progress\n" }, makeToolCtx());
+      escResult = (await escTool.execute(
+        {
+          category: "toolchain_error",
+          summary: "SM70 kernel needs DP4A fallback",
+          evidence: "ptxas error on mma.sync.s8",
+          goalId: "g1",
+        },
+        makeToolCtx(),
+      )) as Record<string, unknown>;
+      return { text: "Reported blocker to Teacher." };
+    });
+
+    const env = await bootEngineHarness({
+      tmp,
+      mode: "goal",
+      files: { "src/a.txt": "init\n" },
+      harness,
+      onAdvisor: (ef) => {
+        if (ef.role === "teacher") teacherReasons.push(ef.reason);
+        return { directives: [] };
+      },
+      runJob: async () => ({ outcome: "ok" }),
+    });
+    try {
+      await env.record.dispatch({
+        type: "lane.goal_assigned",
+        runId: env.runId,
+        laneId: "lane-1",
+        goalId: "g1",
+      });
+
+      const res = await env.engine.runGoalAttempt({
+        runId: env.runId,
+        laneId: "lane-1",
+        attemptId: "att-esc-default",
+        repoId: env.repo.repoId,
+        machineId: env.machineId,
+        deviceIds: ["cuda-0"],
+        editablePaths: ["src/**"],
+        instructions: "Fix g1",
+        prompt: "Fix g1",
+        snapshotDir: env.snapshotDir,
+        enableWorkerPreview: true,
+        goals: [{ id: "g1", run: "./g1" }],
+      });
+
+      assert.equal(escResult?.ok, true);
+      assert.equal(escResult?.routedToTeacher, true);
+      assert.equal(escResult?.lanePaused, false);
+      assert.equal("turnOutcome" in res ? res.turnOutcome : undefined, "wip_checkpointed");
+      assert.equal("laneBlocked" in res ? res.laneBlocked : undefined, false);
+      assert.ok(
+        teacherReasons.includes("worker_blocker_report"),
+        `expected Teacher trigger with reason=worker_blocker_report, got: ${JSON.stringify(teacherReasons)}`,
+      );
+      const st = env.record.getState();
+      assert.equal(st.runs[env.runId]?.status, "running");
+      assert.equal(st.runs[env.runId]?.lanes["lane-1"]?.status, "active");
+      assert.equal(st.runs[env.runId]?.blockedGoalIds, undefined);
+      assert.equal(
+        Object.values(st.needs).filter((n) => n.kind === "worker_blocked" && n.status === "open")
+          .length,
+        0,
+        "default escalate_blocker must not open blocking worker_blocked Need",
+      );
+      assert.ok(st.runs[env.runId]?.lanes["lane-1"]?.wipCommitRef, "dirty WIP must still be saved");
     } finally {
       await env.cleanup();
       await fs.rm(tmp, { recursive: true, force: true });
