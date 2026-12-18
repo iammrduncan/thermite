@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { isValidSafeVolumeName } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import type {
@@ -415,8 +417,11 @@ async function main() {
   await fsp.rm(STAGING, { recursive: true, force: true });
   const manifest = { ...cfg.manifestBase, verifiedAt: new Date().toISOString(), totalBytes: verifiedFiles.reduce((s, x) => s + x.sizeBytes, 0), files: verifiedFiles };
   const mPath = path.join(STAGE, "manifest.json");
-  await fsp.writeFile(mPath, JSON.stringify(manifest, null, 2) + "\\n", { mode: 0o444 });
-  await fsp.chmod(mPath, 0o444);
+  const mTmp = path.join(STAGE, ".manifest.json.tmp");
+  await fsp.rm(mTmp, { force: true });
+  await fsp.writeFile(mTmp, JSON.stringify(manifest, null, 2) + "\\n", { mode: 0o444 });
+  await fsp.chmod(mTmp, 0o444);
+  await fsp.rename(mTmp, mPath);
 }
 main().catch((e) => {
   process.stderr.write(formatErr(e) + "\\n");
@@ -531,6 +536,10 @@ export function createVolumeInventory(opts?: { maxCacheGb?: number; now?: () => 
     return volumes.get(slug);
   }
 
+  function remove(slug: string): boolean {
+    return volumes.delete(slug);
+  }
+
   function acquireRef(slug: string, volumeName: string): () => Promise<void> {
     activeBySlug.set(slug, (activeBySlug.get(slug) ?? 0) + 1);
     activeByVolume.set(volumeName, (activeByVolume.get(volumeName) ?? 0) + 1);
@@ -629,12 +638,83 @@ export function createVolumeInventory(opts?: { maxCacheGb?: number; now?: () => 
     record,
     hydrate,
     get,
+    remove,
     acquireRef,
     getActiveRefCount,
     listArtifacts,
     getCacheStats,
     prune,
   };
+}
+
+export type PendingVolumeStagingEntry = Readonly<{
+  slug: string;
+  digest?: string;
+  startedAt: string;
+}>;
+
+export async function readVolumeStagingJournal(
+  journalPath: string,
+): Promise<Map<string, PendingVolumeStagingEntry>> {
+  const out = new Map<string, PendingVolumeStagingEntry>();
+  let raw: string;
+  try {
+    raw = await readFile(journalPath, "utf8");
+  } catch {
+    return out;
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      schemaVersion?: unknown;
+      pending?: Record<string, unknown>;
+    };
+    if (parsed?.schemaVersion !== 1 || !parsed.pending || typeof parsed.pending !== "object") {
+      return out;
+    }
+    for (const [volName, val] of Object.entries(parsed.pending)) {
+      if (!isValidSafeVolumeName(volName) || !val || typeof val !== "object") continue;
+      const obj = val as Record<string, unknown>;
+      const rawSlug = typeof obj.slug === "string" ? obj.slug.trim() : "";
+      if (!rawSlug) continue;
+      let slug: string;
+      try {
+        slug = assertValidSlug(rawSlug);
+      } catch {
+        continue;
+      }
+      const digest =
+        typeof obj.digest === "string" && obj.digest.trim() ? obj.digest.trim() : undefined;
+      const startedAt =
+        typeof obj.startedAt === "string" && Number.isFinite(Date.parse(obj.startedAt))
+          ? obj.startedAt
+          : new Date().toISOString();
+      out.set(volName, { slug, ...(digest ? { digest } : {}), startedAt });
+    }
+  } catch {
+    // Ignore malformed journal rather than blocking runner startup.
+  }
+  return out;
+}
+
+export async function writeVolumeStagingJournal(
+  journalPath: string,
+  entries: ReadonlyMap<string, PendingVolumeStagingEntry>,
+): Promise<void> {
+  if (entries.size === 0) {
+    await rm(journalPath, { force: true }).catch(() => undefined);
+    return;
+  }
+  await mkdir(dirname(journalPath), { recursive: true });
+  const pending: Record<string, PendingVolumeStagingEntry> = {};
+  for (const [volName, entry] of entries.entries()) {
+    if (!isValidSafeVolumeName(volName)) continue;
+    pending[volName] = entry;
+  }
+  const tmpPath = `${journalPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(tmpPath, `${JSON.stringify({ schemaVersion: 1, pending }, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  await rename(tmpPath, journalPath);
 }
 
 export type VolumeInventory = ReturnType<typeof createVolumeInventory>;

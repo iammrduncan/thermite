@@ -37,9 +37,12 @@ import {
   createVolumeInventory,
   ML_VOLUME_DISCOVERY_FILTER,
   type OciVolumeInfo,
+  type PendingVolumeStagingEntry,
   parseTrackedVolumeFromOci,
+  readVolumeStagingJournal,
   stageArtifactIntoVolume,
   volumeNameForDigest,
+  writeVolumeStagingJournal,
 } from "./volume-staging.ts";
 
 export const MAX_HEARTBEAT_ARTIFACTS = 200;
@@ -170,6 +173,209 @@ export function createRunnerArtifactProvider(
     now,
   });
   const volumes = createVolumeInventory({ maxCacheGb: maxArtifactCacheGb, now });
+  const journalPath =
+    ctx.artifactCacheDir || ctx.workRoot ? join(cacheDir, "volume-staging-journal.json") : null;
+  const unverifiedVolumes = new Map<string, PendingVolumeStagingEntry>();
+  const activeStagingVolumes = new Set<string>();
+  let journalLoaded = !journalPath;
+  let journalLoadPromise: Promise<void> | null = null;
+  let journalWriteChain: Promise<void> = Promise.resolve();
+
+  async function ensureJournalLoaded(): Promise<void> {
+    if (journalLoaded || !journalPath) return;
+    if (journalLoadPromise) return journalLoadPromise;
+    const task = (async () => {
+      const persisted = await readVolumeStagingJournal(journalPath);
+      for (const [volName, entry] of persisted.entries()) {
+        if (!unverifiedVolumes.has(volName)) {
+          unverifiedVolumes.set(volName, entry);
+        }
+      }
+      journalLoaded = true;
+    })().finally(() => {
+      if (journalLoadPromise === task) journalLoadPromise = null;
+    });
+    journalLoadPromise = task;
+    return task;
+  }
+
+  function persistJournal(): Promise<void> {
+    if (!journalPath) return Promise.resolve();
+    const snapshot = new Map(unverifiedVolumes);
+    const run = journalWriteChain.then(
+      () => writeVolumeStagingJournal(journalPath, snapshot),
+      () => writeVolumeStagingJournal(journalPath, snapshot),
+    );
+    journalWriteChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async function markVolumeStaging(
+    volumeName: string,
+    slug: string,
+    digest: string,
+  ): Promise<void> {
+    await ensureJournalLoaded();
+    activeStagingVolumes.add(volumeName);
+    unverifiedVolumes.set(volumeName, {
+      slug,
+      digest,
+      startedAt: new Date(now()).toISOString(),
+    });
+    if (volumes.get(slug)?.volumeName === volumeName) {
+      volumes.remove(slug);
+    }
+    await persistJournal().catch(() => undefined);
+  }
+
+  async function clearVolumeJournalEntry(volumeName: string): Promise<void> {
+    unverifiedVolumes.delete(volumeName);
+    await persistJournal().catch(() => undefined);
+  }
+
+  function releaseVolumeStagingFailed(volumeName: string): void {
+    activeStagingVolumes.delete(volumeName);
+  }
+
+  type ProgressEvent = Readonly<{
+    stage: "pending" | "downloading" | "verifying" | "cached" | "failed";
+    bytesDone: number;
+    bytesTotal: number;
+    rateBps?: number;
+    digest?: string;
+    detail?: string;
+  }>;
+
+  type FlightResult =
+    | Readonly<{
+        kind: "volume";
+        volumeName: string;
+        digest: string;
+        revision?: string;
+        totalBytes: number;
+      }>
+    | Readonly<{
+        kind: "dir";
+        hostPath: string;
+        digest: string;
+        revision?: string;
+        totalBytes: number;
+      }>;
+
+  const RETRY_WAIT = Symbol("RETRY_WAIT");
+  type WaiterOutcome = PreparedRuntimeArtifact | typeof RETRY_WAIT;
+
+  type FlightWaiter = {
+    readonly signal: AbortSignal;
+    readonly emitProgress: (ev: ProgressEvent) => void;
+    readonly baseEnv: Record<string, string>;
+    readonly requestedDigest?: string;
+    readonly resolve: (outcome: WaiterOutcome) => void;
+    readonly reject: (err: unknown) => void;
+    done: boolean;
+    cleanup: () => void;
+  };
+
+  type InFlightPrepare = {
+    readonly key: string;
+    readonly storageTarget: ArtifactStorageTarget;
+    readonly slug: string;
+    readonly requestedDigest?: string;
+    readonly controller: AbortController;
+    readonly ownerSignal: AbortSignal;
+    readonly waiters: Set<FlightWaiter>;
+    ownerAborted: boolean;
+    readonly settled: Promise<void>;
+  };
+
+  const inFlightPrepares = new Map<string, InFlightPrepare>();
+
+  function makeAbortError(signal: AbortSignal): Error {
+    const reason = signal.reason;
+    if (reason instanceof Error) return reason;
+    if (typeof reason === "string" && reason.trim()) return new Error(reason);
+    return new Error("Artifact prepare aborted.");
+  }
+
+  function makeEmitProgress(
+    slug: string,
+    effectiveStorage: ArtifactStorageTarget,
+    pCtx: RuntimeArtifactPrepareContext,
+  ): (ev: ProgressEvent) => void {
+    return (ev) => {
+      if (pCtx.onProgress) {
+        pCtx.onProgress({
+          artifact: slug,
+          stage: ev.stage,
+          bytesDone: ev.bytesDone,
+          bytesTotal: ev.bytesTotal,
+          ...(ev.rateBps !== undefined ? { rateBps: ev.rateBps } : {}),
+          ...(ev.digest ? { digest: ev.digest } : {}),
+          ...(ev.detail ? { detail: redactSecrets(ev.detail) } : {}),
+        });
+      } else {
+        pCtx.onLine?.(
+          `[prepare_runtime] stage=prepare_artifacts artifact=${slug} provider=machinelearning-models artifactStage=${ev.stage} storageTarget=${effectiveStorage} bytesDone=${ev.bytesDone} bytesTotal=${ev.bytesTotal}${ev.rateBps !== undefined ? ` rateBps=${ev.rateBps}` : ""}${ev.digest ? ` digest=${ev.digest}` : ""}`,
+        );
+      }
+    };
+  }
+
+  function waitForSettled(settled: Promise<void>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(makeAbortError(signal));
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(makeAbortError(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      void settled.finally(() => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(makeAbortError(signal));
+        else resolve();
+      });
+    });
+  }
+
+  function attachFlightWaiter(
+    flight: InFlightPrepare,
+    signal: AbortSignal,
+    emitProgress: (ev: ProgressEvent) => void,
+    baseEnv: Record<string, string>,
+    requestedDigest?: string,
+  ): Promise<WaiterOutcome> {
+    if (signal.aborted) return Promise.reject(makeAbortError(signal));
+    return new Promise<WaiterOutcome>((resolve, reject) => {
+      const waiter: FlightWaiter = {
+        signal,
+        emitProgress,
+        baseEnv,
+        ...(requestedDigest ? { requestedDigest } : {}),
+        resolve,
+        reject,
+        done: false,
+        cleanup: () => {},
+      };
+      const onAbort = () => {
+        if (waiter.done) return;
+        waiter.done = true;
+        waiter.cleanup();
+        flight.waiters.delete(waiter);
+        if (signal === flight.ownerSignal) {
+          flight.ownerAborted = true;
+        }
+        if (flight.waiters.size === 0 && !flight.controller.signal.aborted) {
+          flight.controller.abort(signal.reason);
+        }
+        reject(makeAbortError(signal));
+      };
+      waiter.cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      flight.waiters.add(waiter);
+    });
+  }
 
   let localArtifacts: readonly RuntimeArtifactInfo[] = [];
   let localResolvedPaths: ReadonlyMap<string, ResolvedLocalArtifact> = new Map();
@@ -188,13 +394,32 @@ export function createRunnerArtifactProvider(
     if (!force && volumeDiscoveryInFlight) return volumeDiscoveryInFlight;
     const task = (async () => {
       try {
+        await ensureJournalLoaded();
         const listed = await ctx.listVolumes?.(ML_VOLUME_DISCOVERY_FILTER);
-        if (listed && listed.length > 0) {
-          const ts = now();
-          const parsed = listed
-            .map((v) => parseTrackedVolumeFromOci(v, ts))
-            .filter((rec): rec is NonNullable<typeof rec> => rec !== null);
-          if (parsed.length > 0) volumes.hydrate(parsed);
+        if (listed) {
+          const liveNames = new Set(listed.map((v) => v.name.trim()).filter(Boolean));
+          let journalDirty = false;
+          for (const volName of [...unverifiedVolumes.keys()]) {
+            if (!activeStagingVolumes.has(volName) && !liveNames.has(volName)) {
+              unverifiedVolumes.delete(volName);
+              journalDirty = true;
+            }
+          }
+          if (journalDirty) {
+            await persistJournal().catch(() => undefined);
+          }
+          if (listed.length > 0) {
+            const ts = now();
+            const parsed = listed
+              .map((v) => parseTrackedVolumeFromOci(v, ts))
+              .filter(
+                (rec): rec is NonNullable<typeof rec> =>
+                  rec !== null &&
+                  !activeStagingVolumes.has(rec.volumeName) &&
+                  !unverifiedVolumes.has(rec.volumeName),
+              );
+            if (parsed.length > 0) volumes.hydrate(parsed);
+          }
         }
       } catch {
         // Best-effort discovery: never crash runner startup if OCI engine is momentarily busy.
@@ -447,405 +672,644 @@ export function createRunnerArtifactProvider(
         TRANSFORMERS_OFFLINE: "1",
         ...(req.mount.env ? { [req.mount.env]: req.mount.target } : {}),
       };
+      const emitCallerProgress = makeEmitProgress(slug, effectiveStorage, prepCtx);
+      const flightKey = `${effectiveStorage}:${slug}`;
 
-      const emitProgress = (
-        stage: "pending" | "downloading" | "verifying" | "cached" | "failed",
-        bytesDone: number,
-        bytesTotal: number,
-        extra?: { rateBps?: number; digest?: string; detail?: string },
-      ) => {
-        if (prepCtx.onProgress) {
-          prepCtx.onProgress({
-            artifact: slug,
-            stage,
-            bytesDone,
-            bytesTotal,
-            ...(extra?.rateBps !== undefined ? { rateBps: extra.rateBps } : {}),
-            ...(extra?.digest ? { digest: extra.digest } : {}),
-            ...(extra?.detail ? { detail: redactSecrets(extra.detail) } : {}),
-          });
-        } else {
-          prepCtx.onLine?.(
-            `[prepare_runtime] stage=prepare_artifacts artifact=${slug} provider=machinelearning-models artifactStage=${stage} storageTarget=${effectiveStorage} bytesDone=${bytesDone} bytesTotal=${bytesTotal}${extra?.rateBps !== undefined ? ` rateBps=${extra.rateBps}` : ""}${extra?.digest ? ` digest=${extra.digest}` : ""}`,
-          );
-        }
-      };
-
-      // 1. Check local / cached fast-path first
-      if (effectiveStorage === "runner_host") {
-        const existingSnap = await cas.getSnapshot(slug);
-        if (existingSnap && (!req.mount.digest || existingSnap.entry.digest === req.mount.digest)) {
-          await cas.touchSnapshot(slug);
-          const release = cas.acquireRef(slug, existingSnap.entry.digest);
-          emitProgress("cached", existingSnap.entry.sizeBytes, existingSnap.entry.sizeBytes, {
-            digest: existingSnap.entry.digest,
-          });
-          await rebuildCache(false);
-          return {
-            kind: "dir",
-            hostPath: existingSnap.hostPath,
-            digest: existingSnap.entry.digest,
-            ...(existingSnap.entry.revision ? { revision: existingSnap.entry.revision } : {}),
-            cacheHit: true,
-            env: baseEnv,
-            release: async () => {
-              await release();
-              await rebuildCache(false);
-            },
-          };
-        }
-        const local = localResolvedPaths.get(slug);
-        if (local && !req.mount.source) {
-          emitProgress("cached", 0, 0);
-          return {
-            kind: local.kind,
-            hostPath: local.hostPath,
-            cacheHit: true,
-            env: baseEnv,
-            release: async () => {},
-          };
-        }
-      } else {
-        await ensureVolumesDiscovered(false);
-        const existingVol = volumes.get(slug);
-        if (existingVol && (!req.mount.digest || existingVol.digest === req.mount.digest)) {
-          const release = volumes.acquireRef(slug, existingVol.volumeName);
-          emitProgress("cached", existingVol.sizeBytes, existingVol.sizeBytes, {
-            digest: existingVol.digest,
-          });
-          await rebuildCache(false);
-          return {
-            kind: "volume",
-            volumeName: existingVol.volumeName,
-            digest: existingVol.digest,
-            ...(existingVol.revision ? { revision: existingVol.revision } : {}),
-            cacheHit: true,
-            env: baseEnv,
-            release: async () => {
-              await release();
-              await rebuildCache(false);
-            },
-          };
-        }
-      }
-
-      // 2. Resolve source metadata (HF repo or direct HTTPS URL)
-      const source = req.mount.source?.trim();
-      if (!source) {
-        return null;
-      }
-
-      emitProgress("pending", 0, 0);
-      const hfParsed = parseHfSource(source);
-      const directUrl = source.startsWith("url:")
-        ? source.slice(4).trim()
-        : source.startsWith("https://") && !hfParsed
-          ? source
-          : undefined;
-
-      const hfBase = (ctx.hfApiBase ?? HF_API_BASE).replace(/\/+$/, "");
-      const controlUrlForManifest = pickControlUrl(ctx.controlUrl, req.controlUrl);
-      let resolved: ResolvedModelMetadata;
-      let manifestGatedKnown = true;
-      if (hfParsed && req.prepToken && controlUrlForManifest) {
-        const brokerResolved = await resolveManifestViaBroker(
-          controlUrlForManifest,
-          req.prepToken,
-          {
-            jobId: req.jobId,
-            machineId: ctx.machineId ?? "",
-            slug,
-            repoId: hfParsed.repoId,
-            revision: req.mount.revision ?? hfParsed.revision ?? "main",
-            ...(req.mount.files && req.mount.files.length > 0 ? { files: req.mount.files } : {}),
-          },
-        );
-        resolved = brokerResolved;
-        manifestGatedKnown = brokerResolved.gatedKnown;
-      } else if (hfParsed) {
-        resolved = await resolveHfModel(
-          {
-            repoId: hfParsed.repoId,
-            revision: req.mount.revision ?? hfParsed.revision ?? "main",
-            files: req.mount.files,
-          },
-          {
-            fetch: ctx.fetch,
-            resolveHost: ctx.resolveHost,
-            apiBase: hfBase,
-            allowHttp: ctx.allowHttp,
-          },
-        );
-      } else if (directUrl) {
-        const expectedSha = req.mount.digest?.startsWith("sha256:")
-          ? req.mount.digest.slice(7)
-          : undefined;
-        resolved = await resolveDirectUrlModel(
-          { url: directUrl, ...(expectedSha ? { expectedSha256: expectedSha } : {}) },
-          { fetch: ctx.fetch, resolveHost: ctx.resolveHost, allowHttp: ctx.allowHttp },
-        );
-      } else {
-        throw new ThermiteError(
-          "VALIDATION_ERROR",
-          `Unsupported model source "${redactSecrets(source)}".`,
-        );
-      }
-
-      const targetDigest = req.mount.digest ?? resolved.manifestDigest;
-      const totalBytes = resolved.totalBytes;
-
-      // 3A. container_volume staging path
-      if (effectiveStorage === "container_volume") {
-        const stageFn = prepCtx.stageIntoVolume ?? ctx.stageIntoVolume;
-        const volumeName = volumeNameForDigest(targetDigest);
-        if (!isValidSafeVolumeName(volumeName)) {
-          throw new ThermiteError("VALIDATION_ERROR", `Unsafe volume name "${volumeName}".`);
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (prepCtx.signal.aborted) {
+          throw makeAbortError(prepCtx.signal);
         }
 
-        let stageFiles: Array<{
-          path: string;
-          sizeBytes: number;
-          sha256: string | null;
-          directUrl?: string;
-          inlineBase64?: string;
-        }> = resolved.files.map((f) => {
-          const safePath = assertSafeRelPath(f.path);
-          return {
-            path: safePath,
-            sizeBytes: f.sizeBytes,
-            sha256: f.sha256,
-            ...(resolved.sourceKind === "url" && resolved.sourceUrl
-              ? { directUrl: resolved.sourceUrl }
-              : resolved.repoId && resolved.commitSha
-                ? {
-                    directUrl: `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${encodeRelPath(safePath)}`,
-                  }
-                : {}),
-          };
-        });
-
-        let useBrokerResolve = false;
-        const canUseBroker = Boolean(
-          resolved.sourceKind === "huggingface" &&
-            req.prepToken &&
-            controlUrlForManifest &&
-            resolved.repoId &&
-            resolved.commitSha,
-        );
-        if (canUseBroker) {
-          let isGated = resolved.gated;
-          if (!manifestGatedKnown && stageFiles[0]?.directUrl) {
-            const isPublic = await probePublicHfFile(stageFiles[0].directUrl, prepCtx.signal);
-            if (isPublic) isGated = false;
+        // 1. Synchronously coalesce onto an already-running single-flight prepare before any
+        // async disk/volume lookup so concurrent callers register as waiters on the same tick.
+        const activeFlight = inFlightPrepares.get(flightKey);
+        if (activeFlight) {
+          if (
+            activeFlight.requestedDigest &&
+            req.mount.digest &&
+            activeFlight.requestedDigest !== req.mount.digest
+          ) {
+            await waitForSettled(activeFlight.settled, prepCtx.signal);
+            continue;
           }
-          if (isGated) {
-            if (manifestGatedKnown) {
-              // Pre-resolve gated files on the runner host so the ephemeral helper container
-              // never needs Tailscale MagicDNS / P2P loopback access to Control.
-              const resolvedStageFiles = [...stageFiles];
-              const concurrency = 4;
-              let cursor = 0;
-              const workers = Array.from(
-                { length: Math.min(concurrency, resolvedStageFiles.length) },
-                async () => {
-                  while (cursor < resolvedStageFiles.length) {
-                    const idx = cursor++;
-                    const entry = resolvedStageFiles[idx];
-                    if (!entry) continue;
-                    const src = await resolveViaBroker(
-                      controlUrlForManifest as string,
-                      req.prepToken as string,
-                      {
-                        jobId: req.jobId,
-                        machineId: ctx.machineId ?? "",
-                        slug,
-                        repoId: resolved.repoId as string,
-                        commitSha: resolved.commitSha as string,
-                        path: entry.path,
-                      },
-                    );
-                    if (src.mode === "redirect") {
-                      resolvedStageFiles[idx] = { ...entry, directUrl: src.url };
-                    } else {
-                      resolvedStageFiles[idx] = {
-                        ...entry,
-                        directUrl: undefined,
-                        inlineBase64: Buffer.from(src.content).toString("base64"),
-                        ...(src.sha256 && !entry.sha256 ? { sha256: src.sha256 } : {}),
-                      };
-                    }
-                  }
+          const outcome = await attachFlightWaiter(
+            activeFlight,
+            prepCtx.signal,
+            emitCallerProgress,
+            baseEnv,
+            req.mount.digest,
+          );
+          if (outcome === RETRY_WAIT) continue;
+          return outcome;
+        }
+
+        // 2. Check local / cached fast-path
+        if (effectiveStorage === "runner_host") {
+          const existingSnap = await cas.getSnapshot(slug);
+          if (
+            existingSnap &&
+            (!req.mount.digest || existingSnap.entry.digest === req.mount.digest)
+          ) {
+            await cas.touchSnapshot(slug);
+            const release = cas.acquireRef(slug, existingSnap.entry.digest);
+            emitCallerProgress({
+              stage: "cached",
+              bytesDone: existingSnap.entry.sizeBytes,
+              bytesTotal: existingSnap.entry.sizeBytes,
+              digest: existingSnap.entry.digest,
+            });
+            await rebuildCache(false);
+            return {
+              kind: "dir",
+              hostPath: existingSnap.hostPath,
+              digest: existingSnap.entry.digest,
+              ...(existingSnap.entry.revision ? { revision: existingSnap.entry.revision } : {}),
+              cacheHit: true,
+              env: baseEnv,
+              release: async () => {
+                await release();
+                await rebuildCache(false);
+              },
+            };
+          }
+          const local = localResolvedPaths.get(slug);
+          if (local && !req.mount.source) {
+            emitCallerProgress({ stage: "cached", bytesDone: 0, bytesTotal: 0 });
+            return {
+              kind: local.kind,
+              hostPath: local.hostPath,
+              cacheHit: true,
+              env: baseEnv,
+              release: async () => {},
+            };
+          }
+        } else {
+          await ensureVolumesDiscovered(false);
+          const existingVol = volumes.get(slug);
+          if (
+            existingVol &&
+            !activeStagingVolumes.has(existingVol.volumeName) &&
+            !unverifiedVolumes.has(existingVol.volumeName) &&
+            (!req.mount.digest || existingVol.digest === req.mount.digest)
+          ) {
+            const release = volumes.acquireRef(slug, existingVol.volumeName);
+            emitCallerProgress({
+              stage: "cached",
+              bytesDone: existingVol.sizeBytes,
+              bytesTotal: existingVol.sizeBytes,
+              digest: existingVol.digest,
+            });
+            await rebuildCache(false);
+            return {
+              kind: "volume",
+              volumeName: existingVol.volumeName,
+              digest: existingVol.digest,
+              ...(existingVol.revision ? { revision: existingVol.revision } : {}),
+              cacheHit: true,
+              env: baseEnv,
+              release: async () => {
+                await release();
+                await rebuildCache(false);
+              },
+            };
+          }
+        }
+
+        // Re-check inFlightPrepares in case another caller registered while we awaited cache lookup
+        const existingFlight = inFlightPrepares.get(flightKey);
+        if (existingFlight) {
+          if (
+            existingFlight.requestedDigest &&
+            req.mount.digest &&
+            existingFlight.requestedDigest !== req.mount.digest
+          ) {
+            await waitForSettled(existingFlight.settled, prepCtx.signal);
+            continue;
+          }
+          const outcome = await attachFlightWaiter(
+            existingFlight,
+            prepCtx.signal,
+            emitCallerProgress,
+            baseEnv,
+            req.mount.digest,
+          );
+          if (outcome === RETRY_WAIT) continue;
+          return outcome;
+        }
+
+        // 3. No cache hit and no in-flight download: require a resolvable source
+        const source = req.mount.source?.trim();
+        if (!source) {
+          return null;
+        }
+
+        // 4. Register single-flight prepare before any async network or staging I/O
+        const flightController = new AbortController();
+        let resolveSettled!: () => void;
+        const settled = new Promise<void>((resolve) => {
+          resolveSettled = resolve;
+        });
+        const flight: InFlightPrepare = {
+          key: flightKey,
+          storageTarget: effectiveStorage,
+          slug,
+          ...(req.mount.digest ? { requestedDigest: req.mount.digest } : {}),
+          controller: flightController,
+          ownerSignal: prepCtx.signal,
+          waiters: new Set(),
+          ownerAborted: false,
+          settled,
+        };
+        inFlightPrepares.set(flightKey, flight);
+
+        const waiterPromise = attachFlightWaiter(
+          flight,
+          prepCtx.signal,
+          emitCallerProgress,
+          baseEnv,
+          req.mount.digest,
+        );
+
+        const broadcastProgress = (ev: ProgressEvent) => {
+          for (const w of flight.waiters) {
+            if (!w.done) w.emitProgress(ev);
+          }
+        };
+
+        void (async () => {
+          let stagedVolumeName: string | null = null;
+          let volumeVerified = false;
+          try {
+            broadcastProgress({ stage: "pending", bytesDone: 0, bytesTotal: 0 });
+            const hfParsed = parseHfSource(source);
+            const directUrl = source.startsWith("url:")
+              ? source.slice(4).trim()
+              : source.startsWith("https://") && !hfParsed
+                ? source
+                : undefined;
+
+            const hfBase = (ctx.hfApiBase ?? HF_API_BASE).replace(/\/+$/, "");
+            const controlUrlForManifest = pickControlUrl(ctx.controlUrl, req.controlUrl);
+            let resolved: ResolvedModelMetadata;
+            let manifestGatedKnown = true;
+            if (hfParsed && req.prepToken && controlUrlForManifest) {
+              const brokerResolved = await resolveManifestViaBroker(
+                controlUrlForManifest,
+                req.prepToken,
+                {
+                  jobId: req.jobId,
+                  machineId: ctx.machineId ?? "",
+                  slug,
+                  repoId: hfParsed.repoId,
+                  revision: req.mount.revision ?? hfParsed.revision ?? "main",
+                  ...(req.mount.files && req.mount.files.length > 0
+                    ? { files: req.mount.files }
+                    : {}),
                 },
               );
-              await Promise.all(workers);
-              stageFiles = resolvedStageFiles;
+              resolved = brokerResolved;
+              manifestGatedKnown = brokerResolved.gatedKnown;
+            } else if (hfParsed) {
+              resolved = await resolveHfModel(
+                {
+                  repoId: hfParsed.repoId,
+                  revision: req.mount.revision ?? hfParsed.revision ?? "main",
+                  files: req.mount.files,
+                },
+                {
+                  fetch: ctx.fetch,
+                  resolveHost: ctx.resolveHost,
+                  apiBase: hfBase,
+                  allowHttp: ctx.allowHttp,
+                },
+              );
+            } else if (directUrl) {
+              const expectedSha = req.mount.digest?.startsWith("sha256:")
+                ? req.mount.digest.slice(7)
+                : undefined;
+              resolved = await resolveDirectUrlModel(
+                { url: directUrl, ...(expectedSha ? { expectedSha256: expectedSha } : {}) },
+                { fetch: ctx.fetch, resolveHost: ctx.resolveHost, allowHttp: ctx.allowHttp },
+              );
             } else {
-              // Legacy fallback when broker/manifest omitted gated flag and unauthenticated probe failed
-              useBrokerResolve = true;
+              throw new ThermiteError(
+                "VALIDATION_ERROR",
+                `Unsupported model source "${redactSecrets(source)}".`,
+              );
             }
-          }
-        }
 
-        emitProgress("downloading", 0, totalBytes, { digest: targetDigest });
-        await stageArtifactIntoVolume(
-          req,
-          { ...prepCtx, stageIntoVolume: stageFn },
-          {
-            slug,
-            digest: targetDigest,
-            sourceKind: resolved.sourceKind,
-            repoId: resolved.repoId,
-            sourceUrl: resolved.sourceUrl,
-            revision: resolved.revision,
-            commitSha: resolved.commitSha,
-            format: resolved.format,
-            hasPickleWeights: resolved.hasPickleWeights,
-            requireSha256,
-            helperImage: ctx.helperImage,
-            useBrokerResolve,
-            ...(controlUrlForManifest ? { controlUrl: controlUrlForManifest } : {}),
-            files: stageFiles,
-          },
-          ctx.machineId,
-        );
-        emitProgress("verifying", totalBytes, totalBytes, { digest: targetDigest });
-        volumes.record({
-          slug,
-          volumeName,
-          digest: targetDigest,
-          revision: resolved.commitSha ?? resolved.revision,
-          format: resolved.format,
-          hasPickleWeights: resolved.hasPickleWeights,
-          sizeBytes: totalBytes,
-          pinned: false,
-          verifiedAt: new Date(now()).toISOString(),
-          lastUsedAt: now(),
-        });
-        const release = volumes.acquireRef(slug, volumeName);
-        emitProgress("cached", totalBytes, totalBytes, { digest: targetDigest });
-        await rebuildCache(false);
-        return {
-          kind: "volume",
-          volumeName,
-          digest: targetDigest,
-          ...(resolved.commitSha ? { revision: resolved.commitSha } : {}),
-          cacheHit: false,
-          env: baseEnv,
-          release: async () => {
-            await release();
-            await rebuildCache(false);
-          },
-        };
-      }
+            const targetDigest = req.mount.digest ?? resolved.manifestDigest;
+            const totalBytes = resolved.totalBytes;
+            let result: FlightResult;
 
-      // 3B. runner_host CAS staging path
-      await cas.checkFreeDiskSpace(totalBytes);
-      let completedBytes = 0;
-      const verifiedFiles: ArtifactManifestFile[] = [];
-
-      for (const file of resolved.files) {
-        const safeRel = assertSafeRelPath(file.path);
-        const alreadyCached = file.sha256 ? await cas.hasBlob(file.sha256) : false;
-        if (alreadyCached && file.sha256) {
-          completedBytes += file.sizeBytes;
-          verifiedFiles.push({ path: safeRel, sizeBytes: file.sizeBytes, sha256: file.sha256 });
-          continue;
-        }
-        const partPath = cas.makeStagingPartPath(req.jobId, safeRel);
-        const controlUrl = pickControlUrl(ctx.controlUrl, req.controlUrl);
-        const useBroker = Boolean(
-          req.prepToken &&
-            controlUrl &&
-            resolved.sourceKind === "huggingface" &&
-            resolved.repoId &&
-            resolved.commitSha,
-        );
-        const directFileUrl =
-          resolved.sourceKind === "url"
-            ? resolved.sourceUrl
-            : `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${safeRel}`;
-
-        const dl = await downloadFileWithVerify({
-          ...(useBroker
-            ? {
-                resolveSource: () =>
-                  resolveViaBroker(controlUrl as string, req.prepToken as string, {
-                    jobId: req.jobId,
-                    machineId: ctx.machineId ?? "",
-                    slug,
-                    repoId: resolved.repoId as string,
-                    commitSha: resolved.commitSha as string,
-                    path: safeRel,
-                  }),
+            // 4A. container_volume staging path
+            if (effectiveStorage === "container_volume") {
+              const stageFn = prepCtx.stageIntoVolume ?? ctx.stageIntoVolume;
+              const volumeName = volumeNameForDigest(targetDigest);
+              if (!isValidSafeVolumeName(volumeName)) {
+                throw new ThermiteError("VALIDATION_ERROR", `Unsafe volume name "${volumeName}".`);
               }
-            : { url: directFileUrl }),
-          destPartPath: partPath,
-          expectedSha256: file.sha256 ?? undefined,
-          expectedSize: file.sizeBytes > 0 ? file.sizeBytes : undefined,
-          requireSha256: requireSha256 && Boolean(file.sha256),
-          signal: prepCtx.signal,
-          fetch: ctx.fetch,
-          resolveHost: ctx.resolveHost,
-          allowHttp: ctx.allowHttp,
-          redirectAllowHosts:
-            resolved.sourceKind === "huggingface" ? TRUSTED_HF_CDN_HOSTS : undefined,
-          onProgress: (p) => {
-            emitProgress("downloading", completedBytes + p.bytesDownloaded, totalBytes, {
-              rateBps: p.bytesPerSec,
-            });
-          },
-        });
-        emitProgress("verifying", completedBytes + dl.sizeBytes, totalBytes);
-        await cas.commitBlobFromPart(partPath, dl.sha256);
-        completedBytes += dl.sizeBytes;
-        verifiedFiles.push({ path: safeRel, sizeBytes: dl.sizeBytes, sha256: dl.sha256 });
+
+              let stageFiles: Array<{
+                path: string;
+                sizeBytes: number;
+                sha256: string | null;
+                directUrl?: string;
+                inlineBase64?: string;
+              }> = resolved.files.map((f) => {
+                const safePath = assertSafeRelPath(f.path);
+                return {
+                  path: safePath,
+                  sizeBytes: f.sizeBytes,
+                  sha256: f.sha256,
+                  ...(resolved.sourceKind === "url" && resolved.sourceUrl
+                    ? { directUrl: resolved.sourceUrl }
+                    : resolved.repoId && resolved.commitSha
+                      ? {
+                          directUrl: `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${encodeRelPath(safePath)}`,
+                        }
+                      : {}),
+                };
+              });
+
+              let useBrokerResolve = false;
+              const canUseBroker = Boolean(
+                resolved.sourceKind === "huggingface" &&
+                  req.prepToken &&
+                  controlUrlForManifest &&
+                  resolved.repoId &&
+                  resolved.commitSha,
+              );
+              if (canUseBroker) {
+                let isGated = resolved.gated;
+                if (!manifestGatedKnown && stageFiles[0]?.directUrl) {
+                  const isPublic = await probePublicHfFile(
+                    stageFiles[0].directUrl,
+                    flightController.signal,
+                  );
+                  if (isPublic) isGated = false;
+                }
+                if (isGated) {
+                  if (manifestGatedKnown) {
+                    // Pre-resolve gated files on the runner host so the ephemeral helper container
+                    // never needs Tailscale MagicDNS / P2P loopback access to Control.
+                    const resolvedStageFiles = [...stageFiles];
+                    const concurrency = 4;
+                    let cursor = 0;
+                    const workers = Array.from(
+                      { length: Math.min(concurrency, resolvedStageFiles.length) },
+                      async () => {
+                        while (cursor < resolvedStageFiles.length) {
+                          const idx = cursor++;
+                          const entry = resolvedStageFiles[idx];
+                          if (!entry) continue;
+                          const src = await resolveViaBroker(
+                            controlUrlForManifest as string,
+                            req.prepToken as string,
+                            {
+                              jobId: req.jobId,
+                              machineId: ctx.machineId ?? "",
+                              slug,
+                              repoId: resolved.repoId as string,
+                              commitSha: resolved.commitSha as string,
+                              path: entry.path,
+                            },
+                          );
+                          if (src.mode === "redirect") {
+                            resolvedStageFiles[idx] = { ...entry, directUrl: src.url };
+                          } else {
+                            resolvedStageFiles[idx] = {
+                              ...entry,
+                              directUrl: undefined,
+                              inlineBase64: Buffer.from(src.content).toString("base64"),
+                              ...(src.sha256 && !entry.sha256 ? { sha256: src.sha256 } : {}),
+                            };
+                          }
+                        }
+                      },
+                    );
+                    await Promise.all(workers);
+                    stageFiles = resolvedStageFiles;
+                  } else {
+                    // Legacy fallback when broker/manifest omitted gated flag and unauthenticated probe failed
+                    useBrokerResolve = true;
+                  }
+                }
+              }
+
+              // Record in-flight staging BEFORE creating the OCI volume so concurrent
+              // listVolumes() heartbeats or a mid-download crash never treat it as cached!
+              stagedVolumeName = volumeName;
+              await markVolumeStaging(volumeName, slug, targetDigest);
+
+              broadcastProgress({
+                stage: "downloading",
+                bytesDone: 0,
+                bytesTotal: totalBytes,
+                digest: targetDigest,
+              });
+              await stageArtifactIntoVolume(
+                req,
+                {
+                  ...prepCtx,
+                  signal: flightController.signal,
+                  stageIntoVolume: stageFn,
+                },
+                {
+                  slug,
+                  digest: targetDigest,
+                  sourceKind: resolved.sourceKind,
+                  repoId: resolved.repoId,
+                  sourceUrl: resolved.sourceUrl,
+                  revision: resolved.revision,
+                  commitSha: resolved.commitSha,
+                  format: resolved.format,
+                  hasPickleWeights: resolved.hasPickleWeights,
+                  requireSha256,
+                  helperImage: ctx.helperImage,
+                  useBrokerResolve,
+                  ...(controlUrlForManifest ? { controlUrl: controlUrlForManifest } : {}),
+                  files: stageFiles,
+                },
+                ctx.machineId,
+              );
+              broadcastProgress({
+                stage: "verifying",
+                bytesDone: totalBytes,
+                bytesTotal: totalBytes,
+                digest: targetDigest,
+              });
+              // Persist journal removal BEFORE recording into volumes + clearing
+              // activeStagingVolumes so there is zero await gap before waiters acquire refs.
+              await clearVolumeJournalEntry(volumeName);
+              volumes.record({
+                slug,
+                volumeName,
+                digest: targetDigest,
+                revision: resolved.commitSha ?? resolved.revision,
+                format: resolved.format,
+                hasPickleWeights: resolved.hasPickleWeights,
+                sizeBytes: totalBytes,
+                pinned: false,
+                verifiedAt: new Date(now()).toISOString(),
+                lastUsedAt: now(),
+              });
+              activeStagingVolumes.delete(volumeName);
+              volumeVerified = true;
+              result = {
+                kind: "volume",
+                volumeName,
+                digest: targetDigest,
+                ...(resolved.commitSha ? { revision: resolved.commitSha } : {}),
+                totalBytes,
+              };
+            } else {
+              // 4B. runner_host CAS staging path
+              await cas.checkFreeDiskSpace(totalBytes);
+              let completedBytes = 0;
+              const verifiedFiles: ArtifactManifestFile[] = [];
+
+              for (const file of resolved.files) {
+                const safeRel = assertSafeRelPath(file.path);
+                const alreadyCached = file.sha256 ? await cas.hasBlob(file.sha256) : false;
+                if (alreadyCached && file.sha256) {
+                  completedBytes += file.sizeBytes;
+                  verifiedFiles.push({
+                    path: safeRel,
+                    sizeBytes: file.sizeBytes,
+                    sha256: file.sha256,
+                  });
+                  continue;
+                }
+                const partPath = cas.makeStagingPartPath(req.jobId, safeRel);
+                const controlUrl = pickControlUrl(ctx.controlUrl, req.controlUrl);
+                const useBroker = Boolean(
+                  req.prepToken &&
+                    controlUrl &&
+                    resolved.sourceKind === "huggingface" &&
+                    resolved.repoId &&
+                    resolved.commitSha,
+                );
+                const directFileUrl =
+                  resolved.sourceKind === "url"
+                    ? resolved.sourceUrl
+                    : `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${safeRel}`;
+
+                const dl = await downloadFileWithVerify({
+                  ...(useBroker
+                    ? {
+                        resolveSource: () =>
+                          resolveViaBroker(controlUrl as string, req.prepToken as string, {
+                            jobId: req.jobId,
+                            machineId: ctx.machineId ?? "",
+                            slug,
+                            repoId: resolved.repoId as string,
+                            commitSha: resolved.commitSha as string,
+                            path: safeRel,
+                          }),
+                      }
+                    : { url: directFileUrl }),
+                  destPartPath: partPath,
+                  expectedSha256: file.sha256 ?? undefined,
+                  expectedSize: file.sizeBytes > 0 ? file.sizeBytes : undefined,
+                  requireSha256: requireSha256 && Boolean(file.sha256),
+                  signal: flightController.signal,
+                  fetch: ctx.fetch,
+                  resolveHost: ctx.resolveHost,
+                  allowHttp: ctx.allowHttp,
+                  redirectAllowHosts:
+                    resolved.sourceKind === "huggingface" ? TRUSTED_HF_CDN_HOSTS : undefined,
+                  onProgress: (p) => {
+                    broadcastProgress({
+                      stage: "downloading",
+                      bytesDone: completedBytes + p.bytesDownloaded,
+                      bytesTotal: totalBytes,
+                      rateBps: p.bytesPerSec,
+                    });
+                  },
+                });
+                broadcastProgress({
+                  stage: "verifying",
+                  bytesDone: completedBytes + dl.sizeBytes,
+                  bytesTotal: totalBytes,
+                });
+                await cas.commitBlobFromPart(partPath, dl.sha256);
+                completedBytes += dl.sizeBytes;
+                verifiedFiles.push({ path: safeRel, sizeBytes: dl.sizeBytes, sha256: dl.sha256 });
+              }
+
+              const finalDigest =
+                req.mount.digest ??
+                computeManifestDigest(verifiedFiles, resolved.commitSha ?? resolved.revision) ??
+                `sha256:${createHash("sha256").update(slug).digest("hex")}`;
+
+              const { hostPath } = await cas.materializeSnapshot({
+                slug,
+                digest: finalDigest,
+                sourceKind: resolved.sourceKind,
+                repoId: resolved.repoId,
+                sourceUrl: resolved.sourceUrl,
+                revision: resolved.revision,
+                commitSha: resolved.commitSha,
+                format: resolved.format,
+                hasPickleWeights: resolved.hasPickleWeights,
+                files: verifiedFiles,
+              });
+
+              result = {
+                kind: "dir",
+                hostPath,
+                digest: finalDigest,
+                ...(resolved.commitSha ? { revision: resolved.commitSha } : {}),
+                totalBytes: totalBytes || completedBytes,
+              };
+            }
+
+            // Detach flight before notifying waiters so all surviving waiters acquire
+            // independent refs synchronously and rebuildCache(false) sees the exact activeRuns count.
+            if (inFlightPrepares.get(flightKey) === flight) {
+              inFlightPrepares.delete(flightKey);
+            }
+            const activeWaiters = [...flight.waiters];
+            flight.waiters.clear();
+            const readyToResolve: Array<{
+              waiter: FlightWaiter;
+              artifact: PreparedRuntimeArtifact;
+            }> = [];
+            for (const w of activeWaiters) {
+              if (w.done) continue;
+              w.done = true;
+              w.cleanup();
+              if (w.signal.aborted) {
+                w.reject(makeAbortError(w.signal));
+                continue;
+              }
+              if (w.requestedDigest && w.requestedDigest !== result.digest) {
+                w.resolve(RETRY_WAIT);
+                continue;
+              }
+              const release =
+                result.kind === "volume"
+                  ? volumes.acquireRef(slug, result.volumeName)
+                  : cas.acquireRef(slug, result.digest);
+              w.emitProgress({
+                stage: "cached",
+                bytesDone: result.totalBytes,
+                bytesTotal: result.totalBytes,
+                digest: result.digest,
+              });
+              const artifact: PreparedRuntimeArtifact =
+                result.kind === "volume"
+                  ? {
+                      kind: "volume",
+                      volumeName: result.volumeName,
+                      digest: result.digest,
+                      ...(result.revision ? { revision: result.revision } : {}),
+                      cacheHit: false,
+                      env: w.baseEnv,
+                      release: async () => {
+                        await release();
+                        await rebuildCache(false);
+                      },
+                    }
+                  : {
+                      kind: "dir",
+                      hostPath: result.hostPath,
+                      digest: result.digest,
+                      ...(result.revision ? { revision: result.revision } : {}),
+                      cacheHit: false,
+                      env: w.baseEnv,
+                      release: async () => {
+                        await release();
+                        await rebuildCache(false);
+                      },
+                    };
+              readyToResolve.push({ waiter: w, artifact });
+            }
+            await rebuildCache(false);
+            for (const { waiter, artifact } of readyToResolve) {
+              waiter.resolve(artifact);
+            }
+          } catch (err) {
+            if (stagedVolumeName && !volumeVerified) {
+              releaseVolumeStagingFailed(stagedVolumeName);
+            }
+            if (inFlightPrepares.get(flightKey) === flight) {
+              inFlightPrepares.delete(flightKey);
+            }
+            const activeWaiters = [...flight.waiters];
+            flight.waiters.clear();
+            // If the owner caller aborted (e.g. cancelling a caller-bound prepCtx.stageIntoVolume)
+            // while other non-aborted waiters are still listening, let surviving waiters seamlessly
+            // fail over and resume staging with their own prepCtx!
+            const canFailover = flight.ownerAborted && !flightController.signal.aborted;
+            for (const w of activeWaiters) {
+              if (w.done) continue;
+              w.done = true;
+              w.cleanup();
+              if (w.signal.aborted) {
+                w.reject(makeAbortError(w.signal));
+              } else if (canFailover) {
+                w.resolve(RETRY_WAIT);
+              } else {
+                w.reject(err);
+              }
+            }
+          } finally {
+            resolveSettled();
+          }
+        })();
+
+        const outcome = await waiterPromise;
+        if (outcome === RETRY_WAIT) continue;
+        return outcome;
       }
 
-      const finalDigest =
-        req.mount.digest ??
-        computeManifestDigest(verifiedFiles, resolved.commitSha ?? resolved.revision) ??
-        `sha256:${createHash("sha256").update(slug).digest("hex")}`;
-
-      const { hostPath } = await cas.materializeSnapshot({
-        slug,
-        digest: finalDigest,
-        sourceKind: resolved.sourceKind,
-        repoId: resolved.repoId,
-        sourceUrl: resolved.sourceUrl,
-        revision: resolved.revision,
-        commitSha: resolved.commitSha,
-        format: resolved.format,
-        hasPickleWeights: resolved.hasPickleWeights,
-        files: verifiedFiles,
-      });
-
-      const release = cas.acquireRef(slug, finalDigest);
-      emitProgress("cached", completedBytes, totalBytes || completedBytes, { digest: finalDigest });
-      await rebuildCache(false);
-
-      return {
-        kind: "dir",
-        hostPath,
-        digest: finalDigest,
-        ...(resolved.commitSha ? { revision: resolved.commitSha } : {}),
-        cacheHit: false,
-        env: baseEnv,
-        release: async () => {
-          await release();
-          await rebuildCache(false);
-        },
-      };
+      throw new ThermiteError(
+        "INTERNAL",
+        `Artifact prepare for "${slug}" exceeded coalesced retry attempts.`,
+      );
     },
 
     async pruneCache(pruneOpts?: RuntimeArtifactPruneOptions): Promise<RuntimeArtifactPruneResult> {
       const removeVol = pruneOpts?.removeVolume ?? ctx.removeVolume;
       if (storageTarget === "container_volume") {
+        await ensureJournalLoaded();
         await ensureVolumesDiscovered(false);
+        const base = await volumes.prune(removeVol, pruneOpts);
+        const prunedRefs = [...base.prunedRefs];
+        const skippedActiveRefs = [...(base.skippedActiveRefs ?? [])];
+        let journalDirty = false;
+        for (const [volName, entry] of [...unverifiedVolumes.entries()]) {
+          const matchesTarget = pruneOpts?.slug
+            ? entry.slug === pruneOpts.slug
+            : Boolean(pruneOpts?.all);
+          if (!matchesTarget) continue;
+          if (activeStagingVolumes.has(volName)) {
+            if (!skippedActiveRefs.includes(entry.slug)) {
+              skippedActiveRefs.push(entry.slug);
+            }
+            continue;
+          }
+          if (removeVol) await removeVol(volName);
+          unverifiedVolumes.delete(volName);
+          journalDirty = true;
+          if (!prunedRefs.includes(entry.slug)) {
+            prunedRefs.push(entry.slug);
+          }
+        }
+        if (journalDirty) {
+          await persistJournal().catch(() => undefined);
+        }
+        await rebuildCache(false);
+        return {
+          reclaimedBytes: base.reclaimedBytes,
+          cacheUsedBytes: volumes.getCacheStats().usedBytes,
+          prunedRefs,
+          ...(skippedActiveRefs.length > 0 ? { skippedActiveRefs } : {}),
+        };
       }
-      const result =
-        storageTarget === "container_volume"
-          ? await volumes.prune(removeVol, pruneOpts)
-          : await cas.prune(pruneOpts);
+      const result = await cas.prune(pruneOpts);
       await rebuildCache(false);
       return result;
     },

@@ -812,4 +812,515 @@ describe("machinelearning-models runner fetcher, CAS cache, volume staging & loc
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("container_volume hides in-flight staging volumes from listArtifacts/scan, coalesces concurrent prepareArtifact calls, and tracks independent ref counts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-inflight-vol-"));
+    try {
+      const payload = Buffer.from("concurrent-volume-weights-payload");
+      const fileSha = sha256(payload);
+      const liveOciVolumes = new Map<string, Record<string, string>>();
+      const removedVolumes: string[] = [];
+      let stageCalls = 0;
+      let manifestCalls = 0;
+      let releaseStage!: () => void;
+      let markStageStarted!: () => void;
+      const stageStarted = new Promise<void>((resolve) => {
+        markStageStarted = resolve;
+      });
+      const stageGate = new Promise<void>((resolve) => {
+        releaseStage = resolve;
+      });
+
+      const provider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-inflight-1",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.includes("/api/models/Org/Concurrent/revision/")) {
+            manifestCalls += 1;
+            return new Response(JSON.stringify({ sha: COMMIT_A, gated: false }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes(`/api/models/Org/Concurrent/tree/${COMMIT_A}`)) {
+            return new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: "model.safetensors",
+                  size: payload.byteLength,
+                  lfs: { oid: fileSha, size: payload.byteLength },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        }) as typeof fetch,
+        listVolumes: async () =>
+          [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels })),
+        removeVolume: async (name) => {
+          removedVolumes.push(name);
+          liveOciVolumes.delete(name);
+        },
+        stageIntoVolume: async (spec) => {
+          stageCalls += 1;
+          // OCI engines create the volume with labels BEFORE download finishes!
+          liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+          markStageStarted();
+          await stageGate;
+        },
+      });
+
+      assert.ok(provider.prepareArtifact && provider.pruneCache && provider.scan);
+      const mount = {
+        artifact: "ml/concurrent-vol",
+        target: "/models/concurrent-vol",
+        provider: "machinelearning-models",
+        source: "hf:Org/Concurrent",
+        revision: COMMIT_A,
+      } as const;
+
+      const p1Stages: string[] = [];
+      const p2Stages: string[] = [];
+      const call1 = provider.prepareArtifact(
+        { jobId: "job-prewarm-1", storageTarget: "container_volume", mount },
+        {
+          signal: new AbortController().signal,
+          onProgress: (p) => p1Stages.push(p.stage),
+        },
+      );
+
+      await stageStarted;
+
+      // Heartbeat / TTL scan MUST NOT expose half-downloaded volume as cached!
+      const scannedMidDownload = await provider.scan();
+      assert.deepEqual(scannedMidDownload, []);
+      assert.deepEqual(await provider.listArtifacts(), []);
+
+      // Concurrent prune MUST NOT remove an actively staging volume!
+      const midPrune = await provider.pruneCache({ all: true });
+      assert.equal(removedVolumes.length, 0);
+      assert.deepEqual(midPrune.skippedActiveRefs, ["ml/concurrent-vol"]);
+
+      // Second caller joins the same in-flight download; third caller aborts mid-flight.
+      const call2 = provider.prepareArtifact(
+        { jobId: "job-worker-2", storageTarget: "container_volume", mount },
+        {
+          signal: new AbortController().signal,
+          onProgress: (p) => p2Stages.push(p.stage),
+        },
+      );
+      const ac3 = new AbortController();
+      const call3 = provider.prepareArtifact(
+        { jobId: "job-worker-3", storageTarget: "container_volume", mount },
+        { signal: ac3.signal },
+      );
+      ac3.abort(new Error("caller-3-cancelled"));
+      await assert.rejects(call3, /caller-3-cancelled|abort/i);
+
+      // Only one staging operation & one manifest resolve should be running!
+      assert.equal(stageCalls, 1);
+      assert.equal(manifestCalls, 1);
+
+      releaseStage();
+      const [prep1, prep2] = await Promise.all([call1, call2]);
+      assert.ok(prep1 && prep2);
+      assert.equal(stageCalls, 1);
+      assert.equal(prep1.kind, "volume");
+      assert.equal(prep2.kind, "volume");
+      assert.equal(prep1.volumeName, prep2.volumeName);
+      assert.ok(p1Stages.includes("cached"));
+      assert.ok(p2Stages.includes("cached"));
+
+      // NOW heartbeat lists it with activeRuns === 2.
+      const afterComplete = await provider.listArtifacts();
+      assert.equal(afterComplete.length, 1);
+      assert.equal(afterComplete[0]?.name, "ml/concurrent-vol");
+      assert.equal(afterComplete[0]?.activeRuns, 2);
+
+      // Releasing only call1 must keep call2 protected from prune.
+      await prep1.release();
+      const blockedPrune = await provider.pruneCache({ all: true });
+      assert.deepEqual(blockedPrune.skippedActiveRefs, ["ml/concurrent-vol"]);
+      assert.equal(removedVolumes.length, 0);
+
+      // Releasing call2 allows prune to remove the volume cleanly.
+      await prep2.release();
+      const finalPrune = await provider.pruneCache({ all: true });
+      assert.deepEqual(finalPrune.prunedRefs, ["ml/concurrent-vol"]);
+      assert.equal(removedVolumes.length, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("container_volume keeps failed or crashed partial volumes unverified across restarts, resumes on retry, and prunes orphaned partials", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-crash-vol-"));
+    try {
+      const payload = Buffer.from("partial-crash-recovery-weights");
+      const fileSha = sha256(payload);
+      const liveOciVolumes = new Map<string, Record<string, string>>();
+      const removedVolumes: string[] = [];
+
+      const makeFetch = () =>
+        (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.includes("/api/models/Org/CrashModel/revision/")) {
+            return new Response(JSON.stringify({ sha: COMMIT_A, gated: false }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes(`/api/models/Org/CrashModel/tree/${COMMIT_A}`)) {
+            return new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: "model.safetensors",
+                  size: payload.byteLength,
+                  lfs: { oid: fileSha, size: payload.byteLength },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        }) as typeof fetch;
+
+      const mount = {
+        artifact: "ml/crash-vol",
+        target: "/models/crash-vol",
+        provider: "machinelearning-models",
+        source: "hf:Org/CrashModel",
+        revision: COMMIT_A,
+      } as const;
+
+      // Run 1: volume is created with labels, then staging fails mid-download!
+      const provider1 = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-crash-1",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: makeFetch(),
+        listVolumes: async () =>
+          [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels })),
+        stageIntoVolume: async (spec) => {
+          liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+          throw new Error("Artifact volume staging failed: network timeout");
+        },
+      });
+
+      assert.ok(provider1.prepareArtifact && provider1.scan);
+      const prepare1 = provider1.prepareArtifact;
+      const scan1 = provider1.scan;
+      await assert.rejects(
+        () =>
+          prepare1(
+            { jobId: "job-crash-1", storageTarget: "container_volume", mount },
+            { signal: new AbortController().signal },
+          ),
+        /network timeout/,
+      );
+      assert.equal(liveOciVolumes.size, 1);
+      assert.deepEqual(await scan1(), []);
+      assert.deepEqual(await provider1.listArtifacts(), []);
+
+      // Run 2 (simulated runner restart on same workRoot): MUST NOT hydrate the partial volume!
+      let retryStageCalls = 0;
+      const provider2 = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-crash-1",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: makeFetch(),
+        listVolumes: async () =>
+          [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels })),
+        removeVolume: async (name) => {
+          removedVolumes.push(name);
+          liveOciVolumes.delete(name);
+        },
+        stageIntoVolume: async (spec) => {
+          retryStageCalls += 1;
+          liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+        },
+      });
+
+      assert.deepEqual(await provider2.listArtifacts(), []);
+
+      // Retry MUST run stageIntoVolume (resume & verify) instead of serving a bogus cache hit!
+      assert.ok(provider2.prepareArtifact);
+      const recovered = await provider2.prepareArtifact(
+        { jobId: "job-retry-2", storageTarget: "container_volume", mount },
+        { signal: new AbortController().signal },
+      );
+      assert.ok(recovered);
+      assert.equal(retryStageCalls, 1);
+      assert.equal(recovered.cacheHit, false);
+      assert.equal((await provider2.listArtifacts()).length, 1);
+      await recovered.release();
+
+      // Run 3: Verify pruneCache({ all: true }) reclaims an orphaned partial volume on disk.
+      const provider3 = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-crash-1",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: makeFetch(),
+        listVolumes: async () =>
+          [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels })),
+        removeVolume: async (name) => {
+          removedVolumes.push(name);
+          liveOciVolumes.delete(name);
+        },
+        stageIntoVolume: async (spec) => {
+          liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+          throw new Error("aborted mid-stream");
+        },
+      });
+      assert.ok(provider3.prepareArtifact && provider3.pruneCache);
+      const prepare3 = provider3.prepareArtifact;
+      const prune3 = provider3.pruneCache;
+      await prune3({ all: true });
+      assert.equal(liveOciVolumes.size, 0);
+      await assert.rejects(
+        () =>
+          prepare3(
+            { jobId: "job-orphan-3", storageTarget: "container_volume", mount },
+            { signal: new AbortController().signal },
+          ),
+        /aborted mid-stream/,
+      );
+      assert.equal(liveOciVolumes.size, 1);
+      const orphanPrune = await prune3({ all: true });
+      assert.deepEqual(orphanPrune.prunedRefs, ["ml/crash-vol"]);
+      assert.equal(liveOciVolumes.size, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("container_volume owner-cancel failover lets a coalesced waiter resume staging cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-failover-vol-"));
+    try {
+      const payload = Buffer.from("owner-cancel-failover-weights");
+      const fileSha = sha256(payload);
+      const liveOciVolumes = new Map<string, Record<string, string>>();
+      let markOwnerStarted!: () => void;
+      const ownerStarted = new Promise<void>((resolve) => {
+        markOwnerStarted = resolve;
+      });
+      let ownerStageCalls = 0;
+      let waiterStageCalls = 0;
+
+      const provider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-failover-1",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.includes("/api/models/Org/Failover/revision/")) {
+            return new Response(JSON.stringify({ sha: COMMIT_A, gated: false }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes(`/api/models/Org/Failover/tree/${COMMIT_A}`)) {
+            return new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: "model.safetensors",
+                  size: payload.byteLength,
+                  lfs: { oid: fileSha, size: payload.byteLength },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        }) as typeof fetch,
+        listVolumes: async () =>
+          [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels })),
+      });
+
+      const mount = {
+        artifact: "ml/failover-vol",
+        target: "/models/failover-vol",
+        provider: "machinelearning-models",
+        source: "hf:Org/Failover",
+        revision: COMMIT_A,
+      } as const;
+
+      assert.ok(provider.prepareArtifact);
+      const prepareFailover = provider.prepareArtifact;
+      const ownerAc = new AbortController();
+      const ownerCall = prepareFailover(
+        { jobId: "job-owner-1", storageTarget: "container_volume", mount },
+        {
+          signal: ownerAc.signal,
+          // Mirrors runtime-provisioner.ts: prepCtx.stageIntoVolume binds the caller's signal!
+          stageIntoVolume: (spec) => {
+            ownerStageCalls += 1;
+            liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+            markOwnerStarted();
+            return new Promise<void>((_resolve, reject) => {
+              ownerAc.signal.addEventListener(
+                "abort",
+                () => reject(new Error("Artifact volume staging failed: cancelled")),
+                { once: true },
+              );
+            });
+          },
+        },
+      );
+
+      await ownerStarted;
+
+      const waiterCall = prepareFailover(
+        { jobId: "job-waiter-2", storageTarget: "container_volume", mount },
+        {
+          signal: new AbortController().signal,
+          stageIntoVolume: async (spec) => {
+            waiterStageCalls += 1;
+            liveOciVolumes.set(spec.volumeName, { ...spec.labels });
+          },
+        },
+      );
+
+      // Give microtasks a turn: waiter MUST coalesce on owner instead of starting a second stage!
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(waiterStageCalls, 0);
+
+      ownerAc.abort(new Error("owner-cancelled"));
+      await assert.rejects(ownerCall, /cancelled|abort/i);
+
+      const waiterRes = await waiterCall;
+      assert.ok(waiterRes);
+      assert.equal(ownerStageCalls, 1);
+      assert.equal(waiterStageCalls, 1);
+      assert.equal(waiterRes.kind, "volume");
+      await waiterRes.release();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runner_host mode coalesces concurrent prepareArtifact calls and isolates single-caller aborts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-host-sf-"));
+    try {
+      const payload = Buffer.from("host-single-flight-weights-payload");
+      const fileSha = sha256(payload);
+      let downloadCalls = 0;
+      let releaseDownload!: () => void;
+      let markDownloadStarted!: () => void;
+      const downloadStarted = new Promise<void>((resolve) => {
+        markDownloadStarted = resolve;
+      });
+      const downloadGate = new Promise<void>((resolve) => {
+        releaseDownload = resolve;
+      });
+
+      const provider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-host-sf",
+        storageTarget: "runner_host",
+        minFreeDiskGb: 0,
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const u = String(input);
+          if (u.includes("/api/models/Org/HostSF/revision/")) {
+            return new Response(JSON.stringify({ sha: COMMIT_A, gated: false }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes(`/api/models/Org/HostSF/tree/${COMMIT_A}`)) {
+            return new Response(
+              JSON.stringify([
+                {
+                  type: "file",
+                  path: "model.safetensors",
+                  size: payload.byteLength,
+                  lfs: { oid: fileSha, size: payload.byteLength },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.includes("/Org/HostSF/resolve/")) {
+            downloadCalls += 1;
+            markDownloadStarted();
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => reject(init?.signal?.reason ?? new Error("fetch aborted"));
+              if (init?.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              init?.signal?.addEventListener("abort", onAbort, { once: true });
+              void downloadGate.then(() => {
+                init?.signal?.removeEventListener("abort", onAbort);
+                resolve();
+              });
+            });
+            return new Response(payload, {
+              status: 200,
+              headers: { "content-length": String(payload.byteLength) },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        }) as typeof fetch,
+      });
+
+      const mount = {
+        artifact: "ml/host-sf",
+        target: "/models/host-sf",
+        provider: "machinelearning-models",
+        source: "hf:Org/HostSF",
+        revision: COMMIT_A,
+      } as const;
+
+      assert.ok(provider.prepareArtifact && provider.pruneCache);
+      const prepareHost = provider.prepareArtifact;
+      const pruneHost = provider.pruneCache;
+      const ac1 = new AbortController();
+      const c1 = prepareHost(
+        { jobId: "job-hsf-1", storageTarget: "runner_host", mount },
+        { signal: ac1.signal },
+      );
+      await downloadStarted;
+
+      const c2 = prepareHost(
+        { jobId: "job-hsf-2", storageTarget: "runner_host", mount },
+        { signal: new AbortController().signal },
+      );
+      const c3 = prepareHost(
+        { jobId: "job-hsf-3", storageTarget: "runner_host", mount },
+        { signal: new AbortController().signal },
+      );
+
+      // Even aborting the FIRST caller in runner_host mode must NOT abort the shared download for c2/c3!
+      ac1.abort(new Error("caller-1-aborted"));
+      await assert.rejects(c1, /caller-1-aborted|abort/i);
+
+      releaseDownload();
+      const [r2, r3] = await Promise.all([c2, c3]);
+      assert.ok(r2 && r3);
+      assert.equal(downloadCalls, 1);
+      assert.equal(r2.hostPath, r3.hostPath);
+
+      await r2.release();
+      const blocked = await pruneHost({ all: true });
+      assert.deepEqual(blocked.skippedActiveRefs, ["ml/host-sf"]);
+      await r3.release();
+      const reclaimed = await pruneHost({ all: true });
+      assert.deepEqual(reclaimed.prunedRefs, ["ml/host-sf"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
