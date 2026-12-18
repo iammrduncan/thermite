@@ -25,7 +25,6 @@ services:
       THERMITE_NO_AUTH_LOOPBACK: ${THERMITE_NO_AUTH_LOOPBACK:-0}
       THERMITE_PLUGINS_DIR: /app/plugins
       THERMITE_ENABLE_PLUGINS: ${THERMITE_ENABLE_PLUGINS:-p2p-webrtc,net-wireguard}
-      THERMITE_P2P_UDP_PORT_RANGE: "${THERMITE_P2P_UDP_PORT_RANGE}"
     volumes:
       - /etc/thermite/secret.key:/etc/thermite/secret.key:ro
       - /var/lib/thermite/data:/var/lib/thermite/data

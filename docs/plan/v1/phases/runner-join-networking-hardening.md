@@ -139,7 +139,7 @@ No new `CORE_ACTIONS` or plugin actions are added; existing actions gain purely 
 
 *Built `2026-12-18` (awaiting owner Human Checks before `git mv` to `docs/plan/v1/phases/_completed/runner-join-networking-hardening.md`).*
 - **Plan vs. built deltas:**
-  - `deploy/compose.yaml` passes `THERMITE_P2P_UDP_PORT_RANGE: "${THERMITE_P2P_UDP_PORT_RANGE}"` without empty-default `:-` syntax (matching `podman-compose 1.3.0` compatibility guarded by `deploy.test.ts`), alongside opt-in `deploy/compose.p2p-udp.yaml`.
+  - `deploy/compose.yaml` stays untouched (avoiding unexpanded `${THERMITE_P2P_UDP_PORT_RANGE}` placeholders under `podman-compose 1.3.0` on existing `.env` files), while opt-in `deploy/compose.p2p-udp.yaml` supplies `THERMITE_P2P_UDP_PORT_RANGE: "${THERMITE_P2P_UDP_PORT_RANGE:-49160-49191}"`; `p2p-webrtc` also ignores unexpanded `${...}` env placeholders at startup so plugin load never fails on stale Compose env files.
   - `join.sh` reads the installed CLI bundle version read-only from the wrapper's target `packages/runner/package.json` (never executing an existing CLI before confirmation/dry-run).
   - `plugins/p2p-webrtc/ui/client.mjs` upgraded the target-install toggle to a 3-way `Linux (sudo)` / `macOS` / `CLI installed` selector across both Easy and Advanced tabs, and shortened Tailscale sub-tab labels (`Direct HTTPS/WSS` / `Pair token`) after mobile `390px` Chromium inspection caught clipping.
   - `plugins/net-wireguard/src/tailscale.ts` preserves `backendState: "NotInstalled"` when `inContainer: true` (setting `userspaceRecommended: false` + calm container host-overlay diagnostic) for backward compatibility with existing callers.

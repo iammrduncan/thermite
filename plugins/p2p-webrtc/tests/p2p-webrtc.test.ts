@@ -1640,4 +1640,60 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
       await sql.end();
     }
   });
+
+  test("regression: p2p-webrtc boots cleanly when podman-compose passes literal unexpanded Compose env placeholders", async () => {
+    const prevUdp = process.env.THERMITE_P2P_UDP_PORT_RANGE;
+    const literalUdp = `${"$"}{THERMITE_P2P_UDP_PORT_RANGE}`;
+    const literalPub = `${"$"}{THERMITE_PUBLIC_URL}`;
+    process.env.THERMITE_P2P_UDP_PORT_RANGE = literalUdp;
+    const sql = await createTestPgSql();
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      localUrl: "http://127.0.0.1:8800",
+      callAction: async () => ({}) as never,
+    });
+    const secrets = new Map<string, string>();
+    try {
+      const detPlaceholder = await detectLocalEndpoints("http://127.0.0.1:8800", {
+        disableOverlayProbe: true,
+        inContainer: true,
+        networkInterfacesImpl: () => ({}),
+        env: { THERMITE_PUBLIC_URL: literalPub },
+      });
+      assert.equal(detPlaceholder.publicUrl, undefined);
+
+      const pluginSql = await createPluginSql(sql, "p2p-webrtc");
+      const plug = createP2pWebrtcPlugin({
+        disableOverlayProbe: true,
+        connectSignalingOnStart: false,
+      });
+      await host.load({
+        manifest: plug.manifest,
+        setup: plug.setup,
+        sql: pluginSql,
+        secrets: {
+          get: async (k) => secrets.get(k) ?? null,
+          set: async (k, v) => {
+            if (v === null) secrets.delete(k);
+            else secrets.set(k, v);
+          },
+        },
+        settings: {},
+      });
+      assert.ok(host.actions.get("p2p.status"), "p2p.status must register despite unexpanded env");
+      const fakeCtx = {
+        auth: { principalId: "owner-1", kind: "owner", viaWebPairing: false },
+        grant: { capabilities: ["*"] },
+      } as never;
+      const st = (await host.actions.get("p2p.status")?.handler({}, fakeCtx)) as {
+        udpPortRange?: string;
+      };
+      assert.equal(st.udpPortRange, undefined);
+    } finally {
+      if (prevUdp === undefined) delete process.env.THERMITE_P2P_UDP_PORT_RANGE;
+      else process.env.THERMITE_P2P_UDP_PORT_RANGE = prevUdp;
+      if (host.getPlugin("p2p-webrtc")) await host.unload("p2p-webrtc");
+      await sql.end();
+    }
+  });
 });

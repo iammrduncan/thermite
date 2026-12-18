@@ -143,6 +143,12 @@ function mergeEndpoints(
   return K.ControlEndpointsSchema.parse(next);
 }
 
+const UNEXPANDED_ENV_RE = /^\$\{[^}]+\}$/;
+const cleanEnvVal = (raw?: S): S | undefined => {
+  const trimmed = raw?.trim();
+  return !trimmed || UNEXPANDED_ENV_RE.test(trimmed) ? undefined : trimmed;
+};
+
 const assertUdpRange = (raw: S): S => {
   try {
     return K.parseUdpPortRange(raw).normalized;
@@ -151,6 +157,19 @@ const assertUdpRange = (raw: S): S => {
       "VALIDATION_ERROR",
       err instanceof Error ? err.message : "Invalid UDP port range.",
     );
+  }
+};
+
+const parseOptionalUdpRange = (raw: S | undefined, source: S): S | undefined => {
+  const cleaned = cleanEnvVal(raw);
+  if (!cleaned) return undefined;
+  try {
+    return K.parseUdpPortRange(cleaned).normalized;
+  } catch (err) {
+    console.warn(
+      `[p2p-webrtc] ignoring invalid ${source}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return undefined;
   }
 };
 
@@ -194,7 +213,7 @@ export async function detectLocalEndpoints(
       }
     }
   }
-  const publicUrl = env.THERMITE_PUBLIC_URL?.trim() || undefined;
+  const publicUrl = cleanEnvVal(env.THERMITE_PUBLIC_URL);
   let [tailscaleUrl, wireguardUrl]: [S | undefined, S | undefined] = [undefined, undefined];
   if (!o?.disableOverlayProbe) {
     try {
@@ -274,11 +293,10 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     const defTurn = opts?.turnUrl ?? (t.settings.turnUrl?.trim() || undefined);
     const rawDefUdp =
       opts?.udpPortRange ??
-      (t.settings.udpPortRange?.trim() ||
-        process.env.THERMITE_P2P_UDP_PORT_RANGE?.trim() ||
-        undefined);
-    const defUdpRange = rawDefUdp ? assertUdpRange(rawDefUdp) : undefined;
-    const bindAddress = opts?.bindAddress ?? (t.settings.bindAddress?.trim() || undefined);
+      cleanEnvVal(t.settings.udpPortRange) ??
+      cleanEnvVal(process.env.THERMITE_P2P_UDP_PORT_RANGE);
+    const defUdpRange = parseOptionalUdpRange(rawDefUdp, "udpPortRange");
+    const bindAddress = opts?.bindAddress ?? (cleanEnvVal(t.settings.bindAddress) || undefined);
     const parsedStuns = t.settings.stunServers
       ?.split(",")
       .map((x) => x.trim())
@@ -298,7 +316,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       | undefined;
     const initTurn = savedNet?.turnUrl ?? defTurn;
     const initUdpRange = savedNet?.udpPortRange
-      ? assertUdpRange(savedNet.udpPortRange)
+      ? parseOptionalUdpRange(savedNet.udpPortRange, "saved udpPortRange")
       : defUdpRange;
     let net: K.ControlNetworkConfig = {
       endpoints: savedNet?.endpoints ?? {},

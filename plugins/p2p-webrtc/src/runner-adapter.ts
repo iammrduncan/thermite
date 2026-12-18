@@ -991,8 +991,12 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
   const signalUrl = opts.signalUrl ?? payload.signalUrl;
   const peerKeyPath = join(opts.configDir, "p2p-key.json");
   const identity = await peerIdentity(peerKeyPath);
-  const bindAddress = opts.ctx.io.env.THERMITE_P2P_BIND_ADDRESS?.trim() || undefined;
-  const udpPortRange = opts.ctx.io.env.THERMITE_P2P_UDP_PORT_RANGE?.trim() || undefined;
+  const cleanEnv = (v?: S) => {
+    const t = v?.trim();
+    return !t || /^\$\{[^}]+\}$/.test(t) ? undefined : t;
+  };
+  const bindAddress = cleanEnv(opts.ctx.io.env.THERMITE_P2P_BIND_ADDRESS);
+  const udpPortRange = cleanEnv(opts.ctx.io.env.THERMITE_P2P_UDP_PORT_RANGE);
   const rawTsAuthKeyFile = opts.tailscaleAuthKeyFile;
   const hasTsAuthKeyFile = Boolean(rawTsAuthKeyFile && rawTsAuthKeyFile.trim().length > 0);
   const writeErr = opts.ctx.io.stderr ?? ((s: S) => void process.stderr.write(s));
