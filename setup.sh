@@ -1230,7 +1230,12 @@ start_and_verify() {
     fi
     if [[ "$i" -eq 60 ]]; then
       printf '\nRecent control container logs:\n' >&2
-      "$THERMITE_BIN_LINK" logs --tail 40 control >&2 || true
+      if ! "$THERMITE_BIN_LINK" logs --tail 40 control >&2; then
+        if command -v journalctl >/dev/null 2>&1; then
+          printf '\nRecent thermite.service journal:\n' >&2
+          journalctl -u thermite.service -n 40 --no-pager >&2 || true
+        fi
+      fi
       die "Control did not become healthy within 60s. Check 'thermite logs control'."
     fi
     sleep 1

@@ -305,6 +305,15 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     const rawHostLanIp =
       cleanEnvVal(opts?.hostLanIp) ?? cleanEnvVal(process.env.THERMITE_HOST_LAN_IP);
     const envHostLanIp = K.isRoutableIpv4(rawHostLanIp) ? rawHostLanIp : undefined;
+    const rawHostUdpPort = cleanEnvVal(process.env.THERMITE_P2P_UDP_PUBLIC_PORT);
+    const parsedHostUdpPort = rawHostUdpPort ? Number(rawHostUdpPort) : undefined;
+    const hostUdpPort =
+      parsedHostUdpPort !== undefined &&
+      Number.isInteger(parsedHostUdpPort) &&
+      parsedHostUdpPort >= 1024 &&
+      parsedHostUdpPort <= 65535
+        ? parsedHostUdpPort
+        : undefined;
     const resolveHostLanIp = (): S | undefined => {
       if (envHostLanIp) return envHostLanIp;
       const lanHost = net.endpoints.lanUrl ? URL.parse(net.endpoints.lanUrl)?.hostname : undefined;
@@ -483,7 +492,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
           onLocalCandidate: (candidate, mid) => {
             if (/\btyp\s+host\b/i.test(candidate)) {
               if (mirrorIp && !sentMirroredHost) {
-                const mirrored = K.mirrorContainerHostCandidate(candidate, mirrorIp);
+                const mirrored = K.mirrorContainerHostCandidate(candidate, mirrorIp, hostUdpPort);
                 if (mirrored) {
                   sentMirroredHost = true;
                   sendSig({

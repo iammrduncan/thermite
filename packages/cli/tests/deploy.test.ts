@@ -228,6 +228,58 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
   assert.ok(dbBlock.includes("pg_isready"));
 });
 
+test("deploy/compose.yaml avoids podman-compose 1.3.0 self-referencing environment interpolation bug (#1105)", async () => {
+  const compose = await readFile(repoFile("deploy/compose.yaml"), "utf8");
+  const setupSh = await readFile(repoFile("setup.sh"), "utf8");
+
+  // Extract every VAR written to /opt/thermite/.env by setup.sh write_stack_env_file().
+  const writtenEnvVars = new Set<string>();
+  for (const m of setupSh.matchAll(/printf\s+'([A-Z0-9_]+)=/g)) {
+    if (m[1]) writtenEnvVars.add(m[1]);
+  }
+
+  // podman-compose 1.3.0 rec_subs() copies service environment mappings into subs_dict BEFORE
+  // substituting them. Any self-referencing `KEY: "${KEY:-default}"` where KEY is absent from
+  // .env leaves literal "${KEY:-default}" in BOTH environment AND every other field (e.g. ports)
+  // on the same service — breaking `podman run -p ...` silently under `up -d`.
+  for (const svc of parseComposeServiceNames(compose)) {
+    const block = extractComposeServiceBlock(compose, svc);
+    const lines = block.split(/\r?\n/);
+    const envLines: string[] = [];
+    const nonEnvLines: string[] = [];
+    let inEnv = false;
+    for (const line of lines) {
+      if (/^\s{4}environment:\s*$/.test(line)) {
+        inEnv = true;
+        continue;
+      }
+      if (inEnv && /^\s{4}[a-z0-9_-]+:/i.test(line)) {
+        inEnv = false;
+      }
+      if (inEnv) envLines.push(line);
+      else nonEnvLines.push(line);
+    }
+    const nonEnvText = nonEnvLines.join("\n");
+    for (const envLine of envLines) {
+      const entry = /^\s{6}([A-Z0-9_]+):\s*(.+)$/.exec(envLine);
+      if (!entry?.[1] || !entry[2]) continue;
+      const [, key, rawVal] = entry;
+      const selfRefRe = new RegExp(`\\$\\{${key}(?::[-?][^}]*|[-?][^}]*)?\\}`);
+      if (!selfRefRe.test(rawVal)) continue;
+
+      assert.equal(
+        selfRefRe.test(nonEnvText),
+        false,
+        `service "${svc}" environment key ${key} self-references \${${key}...} AND is referenced outside environment (e.g. ports); podman-compose 1.3.0 poisons subs_dict and breaks container creation`,
+      );
+      assert.ok(
+        writtenEnvVars.has(key),
+        `service "${svc}" environment key ${key} self-references \${${key}...} without being written by setup.sh write_stack_env_file(); podman-compose 1.3.0 passes it literally when unset`,
+      );
+    }
+  }
+});
+
 test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and agent-setup.txt are well-formed", async () => {
   const dockerfile = await readFile(repoFile("deploy/Dockerfile"), "utf8");
   assert.ok(
@@ -3219,9 +3271,10 @@ test("Track A (A3/A7): deploy/compose.yaml default 49160/udp mux, setup.sh THERM
   const compose = await readFile(repoFile("deploy/compose.yaml"), "utf8");
   assert.match(
     compose,
-    /"\$\{THERMITE_P2P_UDP_BIND:-0\.0\.0\.0\}:\$\{THERMITE_P2P_UDP_PORT:-49160\}:\$\{THERMITE_P2P_UDP_PORT:-49160\}\/udp"/,
+    /"\$\{THERMITE_P2P_UDP_BIND:-0\.0\.0\.0\}:\$\{THERMITE_P2P_UDP_PORT:-49160\}:49160\/udp"/,
   );
-  assert.match(compose, /THERMITE_P2P_UDP_PORT:\s*"\$\{THERMITE_P2P_UDP_PORT:-49160\}"/);
+  assert.match(compose, /THERMITE_P2P_UDP_PORT:\s*"49160"/);
+  assert.match(compose, /THERMITE_P2P_UDP_PUBLIC_PORT:\s*"\$\{THERMITE_P2P_UDP_PORT:-49160\}"/);
   assert.match(compose, /THERMITE_HOST_LAN_IP:\s*"\$\{THERMITE_HOST_LAN_IP\}"/);
 
   const setupSh = await readFile(repoFile("setup.sh"), "utf8");
