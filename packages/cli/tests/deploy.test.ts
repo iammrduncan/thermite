@@ -3356,3 +3356,191 @@ test("Track A (A3/A7): deploy/compose.yaml default 49160/udp mux, setup.sh THERM
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("join.sh automatically installs and starts thermite-runner.service on Linux when run as root", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux systemd activation test");
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-systemd-"));
+  const fakeBin = join(dir, "fake-bin");
+  const shimDir = join(dir, "shim");
+  const systemdDir = join(dir, "systemd");
+  const cfgDir = join(dir, "runner-cfg");
+  const actionLog = join(dir, "actions.log");
+  await mkdir(fakeBin, { recursive: true });
+  await mkdir(shimDir, { recursive: true });
+  await mkdir(systemdDir, { recursive: true });
+
+  await writeFile(
+    join(fakeBin, "id"),
+    `#!/bin/sh
+if [ "\${1:-}" = "-u" ]; then
+  printf '%s\\n' "\${FAKE_UID:-0}"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`,
+    { mode: 0o755 },
+  );
+  await writeFile(
+    join(fakeBin, "systemctl"),
+    `#!/bin/sh
+printf 'systemctl %s\\n' "$*" >> "${actionLog}"
+if [ "\${1:-}" = "is-active" ]; then
+  if [ "\${FAKE_SVC_ACTIVE:-0}" = "1" ]; then
+    exit 0
+  fi
+  exit 3
+fi
+if [ "\${1:-}" = "list-unit-files" ]; then
+  if [ -f "${systemdDir}/thermite-runner.service" ]; then
+    printf 'thermite-runner.service enabled\\n'
+  fi
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  const fakeCli = join(dir, "fake-thermite");
+  await writeFile(
+    fakeCli,
+    `#!/bin/sh
+printf 'thermite %s\\n' "$*" >> "${actionLog}"
+mkdir -p -- "\${THERMITE_RUNNER_CONFIG_DIR}/service"
+cat > "\${THERMITE_RUNNER_CONFIG_DIR}/service/thermite-runner.service" <<'UNIT'
+[Unit]
+Description=Thermite Hardware Runner
+[Service]
+ExecStart=/usr/local/bin/thermite runner
+UNIT
+exit 0
+`,
+    { mode: 0o755 },
+  );
+
+  for (const cmd of [
+    "sh",
+    "uname",
+    "cat",
+    "cp",
+    "chmod",
+    "mkdir",
+    "rm",
+    "dirname",
+    "basename",
+    "sed",
+    "awk",
+    "grep",
+    "git",
+    "hostname",
+    "ln",
+  ]) {
+    const found = await runCmd("sh", ["-c", `command -v ${cmd}`]);
+    if (found.status === 0 && found.stdout.trim()) {
+      await runCmd("ln", ["-sf", found.stdout.trim(), join(shimDir, cmd)]);
+    }
+  }
+  await runCmd("ln", ["-sf", process.execPath, join(shimDir, "node")]);
+
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fakeBin}:${shimDir}`,
+    THERMITE_BIN: fakeCli,
+    THERMITE_SYSTEMD_DIR: systemdDir,
+  };
+
+  try {
+    // 1. Dry-run as root advertises automatic unit install & start in Join plan.
+    const dryRoot = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_svc_dry",
+        "--wall",
+        "host",
+        "--config-dir",
+        cfgDir,
+        "--dry-run",
+      ],
+      { env: baseEnv },
+    );
+    assert.equal(dryRoot.status, 0, dryRoot.stderr);
+    assert.ok(
+      dryRoot.stdout.includes(`Service: install & start ${systemdDir}/thermite-runner.service`),
+      dryRoot.stdout,
+    );
+
+    // 2. Fresh root join installs unit, runs daemon-reload + enable --now.
+    const fresh = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_svc_fresh",
+        "--wall",
+        "host",
+        "--config-dir",
+        cfgDir,
+        "--yes",
+      ],
+      { env: baseEnv },
+    );
+    assert.equal(fresh.status, 0, fresh.stderr);
+    const installedUnit = join(systemdDir, "thermite-runner.service");
+    assert.equal(existsSync(installedUnit), true);
+    assert.equal((await stat(installedUnit)).mode & 0o777, 0o644);
+    const freshLog = await readFile(actionLog, "utf8");
+    assert.ok(freshLog.includes("systemctl daemon-reload"), freshLog);
+    assert.ok(freshLog.includes("systemctl enable --now thermite-runner.service"), freshLog);
+
+    // 3. Re-join while active updates unit, runs daemon-reload + restart.
+    await writeFile(actionLog, "", "utf8");
+    const rejoin = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_svc_rejoin",
+        "--wall",
+        "host",
+        "--config-dir",
+        cfgDir,
+        "--yes",
+      ],
+      { env: { ...baseEnv, FAKE_SVC_ACTIVE: "1" } },
+    );
+    assert.equal(rejoin.status, 0, rejoin.stderr);
+    const rejoinLog = await readFile(actionLog, "utf8");
+    assert.ok(rejoinLog.includes("systemctl daemon-reload"), rejoinLog);
+    assert.ok(rejoinLog.includes("systemctl restart thermite-runner.service"), rejoinLog);
+
+    // 4. Non-root does NOT install into systemdDir or call systemctl enable/restart (zero silent sudo).
+    await rm(installedUnit, { force: true });
+    await writeFile(actionLog, "", "utf8");
+    const nonRoot = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_svc_nonroot",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "runner-cfg-user"),
+        "--yes",
+      ],
+      { env: { ...baseEnv, FAKE_UID: "1000" } },
+    );
+    assert.equal(nonRoot.status, 0, nonRoot.stderr);
+    assert.equal(existsSync(installedUnit), false);
+    assert.match(nonRoot.stdout, /activate with: sudo cp/);
+    const nonRootLog = await readFile(actionLog, "utf8");
+    assert.equal(nonRootLog.includes("systemctl enable"), false);
+    assert.equal(nonRootLog.includes("systemctl restart"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

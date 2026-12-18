@@ -21,6 +21,7 @@ THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"
 THERMITE_LAUNCHD_PLIST="${THERMITE_LAUNCHD_PLIST:-/Library/LaunchDaemons/com.usethermite.runner.plist}"
 THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
@@ -501,6 +502,16 @@ print_join_plan() {
   fi
 
   _plan_devices="$(detect_device_summary)"
+  _plan_service_line=""
+  if [ "$SERVICE_KIND" = "systemd" ]; then
+    if [ "$(id -u)" -eq 0 ] && has_systemd_runtime; then
+      _plan_service_line="
+  Service: install & start ${THERMITE_SYSTEMD_DIR}/thermite-runner.service"
+    else
+      _plan_service_line="
+  Service: generate ${CONFIG_DIR}/service/thermite-runner.service (manual sudo activation)"
+    fi
+  fi
 
   cat <<EOF
 
@@ -509,8 +520,14 @@ Join plan (changes to be made on this machine):
   Git: ${_plan_git}${_plan_engine_line}
   Devices / CDI: ${_plan_devices}
   Thermite runner CLI: ${_plan_cli}
-  Enrollment target: ${CONFIG_DIR} (wall: ${WALL_MODE}, service: ${SERVICE_KIND}, control: ${_plan_target})
+  Enrollment target: ${CONFIG_DIR} (wall: ${WALL_MODE}, service: ${SERVICE_KIND}, control: ${_plan_target})${_plan_service_line}
 EOF
+}
+
+has_systemd_runtime() {
+  [ "$SERVICE_KIND" = "systemd" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [ -d /run/systemd/system ] || [ "$THERMITE_SYSTEMD_DIR" != "/etc/systemd/system" ]
 }
 
 has_systemd_runner_service() {
@@ -1306,12 +1323,42 @@ if [ ! -x "$THERMITE_BIN_LINK" ] && [ -x "${THERMITE_RUNNER_APP_DIR}/bin/thermit
   info "before enabling service, link CLI globally: sudo ln -sf '${THERMITE_RUNNER_APP_DIR}/bin/thermite' '${THERMITE_BIN_LINK}'"
 fi
 if [ "$SERVICE_KIND" = "systemd" ]; then
-  if has_systemd_runner_service; then
+  _gen_unit="${CONFIG_DIR}/service/thermite-runner.service"
+  _sys_unit="${THERMITE_SYSTEMD_DIR}/thermite-runner.service"
+  if [ "$(id -u)" -eq 0 ] && [ -f "$_gen_unit" ] && [ ! -L "$_gen_unit" ] && has_systemd_runtime; then
+    [ ! -L "$THERMITE_SYSTEMD_DIR" ] || die "Refusing symlinked systemd directory: ${THERMITE_SYSTEMD_DIR}"
+    [ ! -L "$_sys_unit" ] || die "Refusing symlinked systemd unit: ${_sys_unit}"
+    mkdir -p -- "$THERMITE_SYSTEMD_DIR"
+    cp -- "$_gen_unit" "$_sys_unit"
+    chmod 0644 "$_sys_unit"
+    info "installed systemd unit at ${_sys_unit}"
+    systemctl daemon-reload
+    if systemctl is-active --quiet thermite-runner.service 2>/dev/null; then
+      systemctl enable thermite-runner.service >/dev/null 2>&1 || true
+      if ! systemctl restart thermite-runner.service; then
+        if command -v journalctl >/dev/null 2>&1; then
+          journalctl -u thermite-runner.service -n 20 --no-pager >&2 || true
+        fi
+        die "Updated ${_sys_unit}, but failed to restart thermite-runner.service."
+      fi
+      info "restarted thermite-runner.service"
+    else
+      if ! systemctl enable --now thermite-runner.service; then
+        if command -v journalctl >/dev/null 2>&1; then
+          journalctl -u thermite-runner.service -n 20 --no-pager >&2 || true
+        fi
+        die "Installed ${_sys_unit}, but failed to start thermite-runner.service."
+      fi
+      info "enabled and started thermite-runner.service"
+    fi
+    info "systemd service status:"
+    systemctl --no-pager status thermite-runner.service || true
+  elif has_systemd_runner_service; then
     info "systemd service status:"
     systemctl --no-pager status thermite-runner.service || true
   else
-    info "generated systemd unit at ${CONFIG_DIR}/service/thermite-runner.service"
-    info "activate with: sudo cp ${CONFIG_DIR}/service/thermite-runner.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now thermite-runner.service"
+    info "generated systemd unit at ${_gen_unit}"
+    info "activate with: sudo cp ${_gen_unit} ${_sys_unit} && sudo systemctl daemon-reload && sudo systemctl enable --now thermite-runner.service"
   fi
 else
   if command -v launchctl >/dev/null 2>&1; then
