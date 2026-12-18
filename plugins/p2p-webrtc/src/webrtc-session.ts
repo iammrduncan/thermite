@@ -49,6 +49,7 @@ type O3 = {
   turnUrl?: S;
   bindAddress?: S;
   udpPortRange?: S;
+  enableIceUdpMux?: boolean;
   iceTimeoutMs?: number;
 };
 export type PeerSessionOptions = R<
@@ -184,18 +185,26 @@ function shouldSendCandidate(candidate: S, bindAddress?: S): boolean {
 }
 
 export function buildRtcConfig(
-  opts: R<{ iceServers?: readonly S[]; turnUrl?: S; bindAddress?: S; udpPortRange?: S }>,
+  opts: R<{
+    iceServers?: readonly S[];
+    turnUrl?: S;
+    bindAddress?: S;
+    udpPortRange?: S;
+    enableIceUdpMux?: boolean;
+  }>,
 ): NDC.RtcConfig {
   const iceServers = [
     ...(opts.iceServers ?? (opts.bindAddress ? [] : K.DEFAULT_STUN_SERVERS)),
     ...(opts.turnUrl ? [opts.turnUrl] : []),
   ];
   const range = opts.udpPortRange ? K.parseUdpPortRange(opts.udpPortRange) : undefined;
+  const mux = opts.enableIceUdpMux ?? (range ? range.singlePort : undefined);
   return {
     iceServers,
     disableAutoNegotiation: true,
     ...(opts.bindAddress ? { bindAddress: opts.bindAddress } : {}),
     ...(range ? { portRangeBegin: range.begin, portRangeEnd: range.end } : {}),
+    ...(mux !== undefined ? { enableIceUdpMux: mux } : {}),
   };
 }
 

@@ -312,12 +312,12 @@ function makeSetup(rt) {
         h(
           M.Field,
           {
-            label: "UDP port range (optional)",
-            help: "Optional fixed UDP port range (MIN-MAX, <= 256 ports) for WebRTC ICE behind Docker/Podman NAT — matches deploy/compose.p2p-udp.yaml.",
+            label: "UDP port / range (optional)",
+            help: "Single port (e.g. 49160, enables single-port ICE UDP mux — default in deploy/compose.yaml) or range MIN-MAX (<= 256 ports).",
           },
           h(M.TextInput, {
             value: udpPortRange,
-            placeholder: "49160-49191",
+            placeholder: "49160 or 49160-49191",
             onChange: (e) => setUdpPortRange(e.target.value),
           }),
         ),

@@ -33,7 +33,7 @@
         },
         {
           "name": "udpPortRange",
-          "description": "Optional bounded UDP port range for WebRTC ICE sockets (MIN-MAX, e.g. 49160-49191; matches deploy/compose.p2p-udp.yaml)"
+          "description": "Optional UDP port (e.g. 49160, enables single-port ICE UDP mux — default in deploy/compose.yaml) or range MIN-MAX (<= 256 ports) for WebRTC ICE sockets"
         }
       ]
     }

@@ -633,7 +633,7 @@ export async function connectWebRtcOverSignal(
     const stats = `answer=${answerReceived ? "yes" : "no"}, localIce=${localIce}[${localSrflx} srflx], remoteIce=${remoteIce}[${remoteSrflx} srflx]`;
     const natHint =
       answerReceived && remoteSrflx <= 1 && remoteIce <= 2
-        ? " — if Control runs in Docker/Podman, configure THERMITE_P2P_UDP_PORT_RANGE + deploy/compose.p2p-udp.yaml or use Direct/Tailscale"
+        ? " — verify UDP port 49160 is allowed on Control (default in deploy/compose.yaml), set Control's LAN IP in Setup › P2P Runners for same-LAN runners, or use Tailscale"
         : "";
     throw new Error(`${base} [${stats}]${natHint}`);
   }

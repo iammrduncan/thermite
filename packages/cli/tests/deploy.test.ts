@@ -3215,13 +3215,18 @@ test("deploy/thermite includes templates, system, explorer, analytics, and dashb
   assert.equal(checkGroups.status, 0, checkGroups.stderr);
 });
 
-test("Track A (A3/A7): deploy/compose.p2p-udp.yaml override and join.sh CLI version-drift / --refresh-cli / --device-plugin dry-run", async () => {
-  const udpCompose = await readFile(repoFile("deploy/compose.p2p-udp.yaml"), "utf8");
+test("Track A (A3/A7): deploy/compose.yaml default 49160/udp mux, setup.sh THERMITE_HOST_LAN_IP, and join.sh CLI version-drift / --refresh-cli / --device-plugin dry-run", async () => {
+  const compose = await readFile(repoFile("deploy/compose.yaml"), "utf8");
   assert.match(
-    udpCompose,
-    /THERMITE_P2P_UDP_PORT_RANGE:\s*"\$\{THERMITE_P2P_UDP_PORT_RANGE:-49160-49191\}"/,
+    compose,
+    /"\$\{THERMITE_P2P_UDP_BIND:-0\.0\.0\.0\}:\$\{THERMITE_P2P_UDP_PORT:-49160\}:\$\{THERMITE_P2P_UDP_PORT:-49160\}\/udp"/,
   );
-  assert.match(udpCompose, /49160-49191\}\/udp/);
+  assert.match(compose, /THERMITE_P2P_UDP_PORT:\s*"\$\{THERMITE_P2P_UDP_PORT:-49160\}"/);
+  assert.match(compose, /THERMITE_HOST_LAN_IP:\s*"\$\{THERMITE_HOST_LAN_IP\}"/);
+
+  const setupSh = await readFile(repoFile("setup.sh"), "utf8");
+  assert.match(setupSh, /detect_host_lan_ip\(\)/);
+  assert.match(setupSh, /THERMITE_HOST_LAN_IP=/);
 
   const dir = await mkdtemp(join(tmpdir(), "thermite-track-a-join-"));
   try {

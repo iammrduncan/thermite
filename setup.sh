@@ -890,6 +890,35 @@ read_env_file_value() {
   ' "$env_file"
 }
 
+detect_host_lan_ip() {
+  local cand=""
+  if command -v ip >/dev/null 2>&1; then
+    cand="$(ip -4 route get 192.0.2.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
+    case "$cand" in
+      127.*|169.254.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*|10.88.*|10.89.*|172.17.*)
+        cand=""
+        ;;
+    esac
+  fi
+  if [[ -z "$cand" ]] && command -v hostname >/dev/null 2>&1; then
+    local tok
+    for tok in $(hostname -I 2>/dev/null || true); do
+      case "$tok" in
+        *:*|127.*|169.254.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*|10.88.*|10.89.*|172.17.*)
+          continue
+          ;;
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+          cand="$tok"
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    printf '%s' "$cand"
+  fi
+}
+
 write_stack_env_file() {
   local t_uid="$1"
   local t_gid="$2"
@@ -946,6 +975,16 @@ write_stack_env_file() {
     enable_plugins="p2p-webrtc,net-wireguard"
   fi
 
+  local host_lan_ip=""
+  if [[ -n "${THERMITE_HOST_LAN_IP+x}" ]]; then
+    host_lan_ip="${THERMITE_HOST_LAN_IP}"
+  elif [[ -f "$env_file" ]]; then
+    host_lan_ip="$(read_env_file_value "$env_file" "THERMITE_HOST_LAN_IP")"
+  fi
+  if [[ -z "$host_lan_ip" && -z "${THERMITE_HOST_LAN_IP+x}" ]]; then
+    host_lan_ip="$(detect_host_lan_ip)"
+  fi
+
   local no_auth_loopback=""
   if [[ -n "${THERMITE_NO_AUTH_LOOPBACK+x}" ]]; then
     no_auth_loopback="${THERMITE_NO_AUTH_LOOPBACK}"
@@ -969,6 +1008,7 @@ write_stack_env_file() {
     printf 'THERMITE_INSTALL_URL=%s\n' "$install_url"
     printf 'THERMITE_APP_TARBALL_URL=%s\n' "$app_tarball_url"
     printf 'THERMITE_ENABLE_PLUGINS=%s\n' "$enable_plugins"
+    printf 'THERMITE_HOST_LAN_IP=%s\n' "$host_lan_ip"
     printf 'THERMITE_NO_AUTH_LOOPBACK=%s\n' "$no_auth_loopback"
     if [[ -n "$control_bind" ]]; then
       printf 'THERMITE_CONTROL_BIND=%s\n' "$control_bind"
@@ -987,6 +1027,7 @@ write_stack_env_file() {
           managed["THERMITE_INSTALL_URL"] = 1
           managed["THERMITE_APP_TARBALL_URL"] = 1
           managed["THERMITE_ENABLE_PLUGINS"] = 1
+          managed["THERMITE_HOST_LAN_IP"] = 1
           managed["THERMITE_NO_AUTH_LOOPBACK"] = 1
         }
         { sub(/\r$/, "") }

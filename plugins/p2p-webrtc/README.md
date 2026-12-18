@@ -35,7 +35,8 @@ Runner-only WebRTC DataChannel P2P transport plugin with stateless zero-data-rel
 | `turnUrl` | *(unset)* | Optional strictly user-owned `turn:`/`turns:` URL (Thermite never hosts TURN). |
 | `stunServers` | `stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478` | Comma-separated STUN URLs used only for ICE reflexive address discovery. |
 | `bindAddress` / `THERMITE_P2P_BIND_ADDRESS` | *(unset)* | Optional ICE bind address override (for loopback-only environments). |
-| `udpPortRange` / `THERMITE_P2P_UDP_PORT_RANGE` | *(unset)* | Optional bounded UDP port range (`MIN-MAX`, `1024..65535`, `<= 256` ports; e.g. `49160-49191`) passed to `node-datachannel` (`portRangeBegin`/`portRangeEnd`). Pair with opt-in `deploy/compose.p2p-udp.yaml` on containerized Control. |
+| `udpPortRange` / `THERMITE_P2P_UDP_PORT` / `THERMITE_P2P_UDP_PORT_RANGE` | `49160` *(in Compose)* | Single UDP port (e.g. `49160`, automatically enables `node-datachannel` `enableIceUdpMux: true` — published by default in `deploy/compose.yaml` as `${THERMITE_P2P_UDP_BIND:-0.0.0.0}:49160:49160/udp`) or bounded range `MIN-MAX` (`1024..65535`, `<= 256` ports). Set `THERMITE_P2P_UDP_BIND=127.0.0.1` for loopback-only installs. |
+| `THERMITE_HOST_LAN_IP` | *(auto-detected by `setup.sh`)* | Optional host LAN IPv4 written by `setup.sh` into `.env`. Inside containers with single-port UDP mux, Control mirrors a `typ host` ICE candidate on this IP so same-LAN runners connect directly without NAT hairpinning or exposing port `8800/tcp`. |
 | `THERMITE_IN_CONTAINER` | *(auto-detected)* | Optional container-detection override (`1`/`0`; defaults to `/.dockerenv` or `/run/.containerenv`). When true, `detectLocalEndpoints` separates container-bridge IPs into `containerBridgeUrls`. |
 | `THERMITE_PUBLIC_URL` | *(unset)* | Included in `detectLocalEndpoints` as `publicUrl` on Control. |
 | `THERMITE_PAIR_TOKEN` | *(unset)* | Alternative to passing `--pair <tok>` on the CLI or `join.sh`. |

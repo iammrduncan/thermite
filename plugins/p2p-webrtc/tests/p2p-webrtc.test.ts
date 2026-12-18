@@ -60,7 +60,9 @@ import {
   isAllowedControlRpcRequest,
   isAllowedGitHttpRequest,
   isContainerEnvironment,
+  isRoutableIpv4,
   joinWithPairToken,
+  mirrorContainerHostCandidate,
   negotiateTransportWaterfall,
   normalizeSignalUrl,
   openSignalBox,
@@ -1567,18 +1569,69 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
     assert.deepEqual(detHost.lanUrls, ["http://198.51.100.42:8800"]);
     assert.equal(detHost.containerBridgeUrls, undefined);
 
-    // A3: parseUdpPortRange validation + buildRtcConfig portRangeBegin/portRangeEnd
+    // A3: parseUdpPortRange single-port mux + range validation + buildRtcConfig + mirrored LAN host candidate
+    assert.deepEqual(parseUdpPortRange("49160"), {
+      begin: 49160,
+      end: 49160,
+      normalized: "49160",
+      singlePort: true,
+    });
+    assert.deepEqual(parseUdpPortRange("49160-49160"), {
+      begin: 49160,
+      end: 49160,
+      normalized: "49160",
+      singlePort: true,
+    });
     assert.deepEqual(parseUdpPortRange("49160-49191"), {
       begin: 49160,
       end: 49191,
       normalized: "49160-49191",
+      singlePort: false,
     });
+    const muxCfg = buildRtcConfig({ bindAddress: "127.0.0.1", udpPortRange: "49160" });
+    assert.equal(muxCfg.portRangeBegin, 49160);
+    assert.equal(muxCfg.portRangeEnd, 49160);
+    assert.equal(muxCfg.enableIceUdpMux, true);
     const rtcCfg = buildRtcConfig({ bindAddress: "127.0.0.1", udpPortRange: "49160-49191" });
     assert.equal(rtcCfg.portRangeBegin, 49160);
     assert.equal(rtcCfg.portRangeEnd, 49191);
-    for (const bad of ["80-100", "50000-49999", "49000-49300", "65000-70000", "abc", "49160"]) {
+    assert.equal(rtcCfg.enableIceUdpMux, false);
+    for (const bad of [
+      "80",
+      "80-100",
+      "50000-49999",
+      "49000-49300",
+      "65000-70000",
+      "abc",
+      "49160-",
+    ]) {
       assert.throws(() => parseUdpPortRange(bad), /Invalid UDP port range/);
     }
+    assert.equal(isRoutableIpv4("203.0.113.10"), true);
+    assert.equal(isRoutableIpv4("127.0.0.1"), false);
+    assert.equal(isRoutableIpv4(["169", "254", "1", "5"].join(".")), false);
+    assert.equal(isRoutableIpv4("not-an-ip"), false);
+    assert.equal(
+      mirrorContainerHostCandidate(
+        "a=candidate:1 1 UDP 2114977791 198.51.100.42 49160 typ host",
+        "203.0.113.10",
+      ),
+      "a=candidate:h1 1 UDP 2114977792 203.0.113.10 49160 typ host",
+    );
+    assert.equal(
+      mirrorContainerHostCandidate(
+        "a=candidate:8 1 UDP 1678768383 203.0.113.9 49160 typ srflx raddr 0.0.0.0 rport 0",
+        "203.0.113.10",
+      ),
+      null,
+    );
+    assert.equal(
+      mirrorContainerHostCandidate(
+        "a=candidate:1 1 UDP 2114977791 203.0.113.10 49160 typ host",
+        "203.0.113.10",
+      ),
+      null,
+    );
 
     // A3: p2p.configure_network persists & clears udpPortRange and p2p.status exposes inContainer + udpPortRange
     const sql = await createTestPgSql();

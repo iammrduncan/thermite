@@ -67,20 +67,23 @@ export const PairTokenPayloadSchema = z.object({
   expiresAt: z.number().int().positive(),
 });
 
-export type UdpPortRange = R<{ begin: number; end: number; normalized: S }>;
-const UDP_RANGE_RE = /^(\d{4,5})\s*-\s*(\d{4,5})$/;
+export type UdpPortRange = R<{ begin: number; end: number; normalized: S; singlePort: boolean }>;
+const UDP_RANGE_RE = /^(\d{4,5})(?:\s*-\s*(\d{4,5}))?$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const HOST_UDP_CAND_RE =
+  /^(a=candidate:|candidate:)([^\s]+)\s+(\d+)\s+UDP\s+(\d+)\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s+typ\s+host\b(.*)$/i;
 export const MAX_UDP_PORT_SPAN = 256;
 
 export function parseUdpPortRange(raw: S): UdpPortRange {
   const trimmed = raw.trim();
   const m = UDP_RANGE_RE.exec(trimmed);
-  if (!m?.[1] || !m[2]) {
+  if (!m?.[1]) {
     throw new Error(
-      `Invalid UDP port range "${trimmed}" (expected "MIN-MAX", e.g. "49160-49191").`,
+      `Invalid UDP port range "${trimmed}" (expected "PORT" or "MIN-MAX", e.g. "49160" or "49160-49191").`,
     );
   }
   const begin = Number(m[1]);
-  const end = Number(m[2]);
+  const end = m[2] ? Number(m[2]) : begin;
   if (
     !Number.isInteger(begin) ||
     !Number.isInteger(end) ||
@@ -93,7 +96,37 @@ export function parseUdpPortRange(raw: S): UdpPortRange {
       `Invalid UDP port range "${trimmed}" (expected 1024 <= MIN <= MAX <= 65535 and <= ${MAX_UDP_PORT_SPAN} ports).`,
     );
   }
-  return { begin, end, normalized: `${begin}-${end}` };
+  const singlePort = begin === end;
+  return { begin, end, normalized: singlePort ? String(begin) : `${begin}-${end}`, singlePort };
+}
+
+export function isRoutableIpv4(raw: S | undefined): raw is S {
+  if (!raw) return false;
+  const m = IPV4_RE.exec(raw.trim());
+  if (!m) return false;
+  const octs = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octs.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  if (octs[0] === 0 || octs[0] === 127 || (octs[0] === 169 && octs[1] === 254)) return false;
+  return true;
+}
+
+export function mirrorContainerHostCandidate(
+  candidate: S,
+  hostLanIp: S,
+  mappedPort?: number,
+): S | null {
+  const ip = hostLanIp.trim();
+  if (!isRoutableIpv4(ip)) return null;
+  const m = HOST_UDP_CAND_RE.exec(candidate.trim());
+  if (!m) return null;
+  const [, prefix, foundation, comp, prioStr, candIp, portStr, rest] = m;
+  if (!prefix || !foundation || !comp || !prioStr || !candIp || !portStr) return null;
+  if (candIp === ip) return null;
+  const prio = Number(prioStr);
+  const nextPrio = Number.isFinite(prio) ? prio + 1 : 2114977792;
+  const nextPort = mappedPort ?? Number(portStr);
+  if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) return null;
+  return `${prefix}h${foundation} ${comp} UDP ${nextPrio} ${ip} ${nextPort} typ host${rest ?? ""}`;
 }
 
 export type ControlEndpoints = R<z.infer<typeof ControlEndpointsSchema>>;

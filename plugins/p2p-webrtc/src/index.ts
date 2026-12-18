@@ -27,6 +27,7 @@ const PENDING_OFFER_TTL_MS = 15_000;
 const DetOut = z.object({
   lanUrls: z.array(Z),
   containerBridgeUrls: z.array(Z).optional(),
+  hostLanIp: Z.optional(),
   publicUrl: Z.optional(),
   tailscaleUrl: Z.optional(),
   wireguardUrl: Z.optional(),
@@ -99,6 +100,7 @@ type PO2 = { natsWsUrl?: S; fetchImpl?: typeof fetch; connectSignalingOnStart?: 
 type PO3 = {
   disableOverlayProbe?: boolean;
   inContainer?: boolean;
+  hostLanIp?: S;
   mintJoinToken?: (label: S, ttl: number) => Promise<{ tokenId: S; token: S; expiresAt: S }>;
 };
 export type P2pWebrtcPluginOptions = R<PO1 & PO2 & PO3>;
@@ -214,6 +216,8 @@ export async function detectLocalEndpoints(
     }
   }
   const publicUrl = cleanEnvVal(env.THERMITE_PUBLIC_URL);
+  const rawHostLanIp = cleanEnvVal(env.THERMITE_HOST_LAN_IP);
+  const hostLanIp = K.isRoutableIpv4(rawHostLanIp) ? rawHostLanIp : undefined;
   let [tailscaleUrl, wireguardUrl]: [S | undefined, S | undefined] = [undefined, undefined];
   if (!o?.disableOverlayProbe) {
     try {
@@ -235,6 +239,7 @@ export async function detectLocalEndpoints(
   return {
     lanUrls,
     ...(containerBridgeUrls.length ? { containerBridgeUrls } : {}),
+    ...(hostLanIp ? { hostLanIp } : {}),
     ...(publicUrl ? { publicUrl } : {}),
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
     ...(wireguardUrl ? { wireguardUrl } : {}),
@@ -294,8 +299,17 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     const rawDefUdp =
       opts?.udpPortRange ??
       cleanEnvVal(t.settings.udpPortRange) ??
-      cleanEnvVal(process.env.THERMITE_P2P_UDP_PORT_RANGE);
+      cleanEnvVal(process.env.THERMITE_P2P_UDP_PORT_RANGE) ??
+      cleanEnvVal(process.env.THERMITE_P2P_UDP_PORT);
     const defUdpRange = parseOptionalUdpRange(rawDefUdp, "udpPortRange");
+    const rawHostLanIp =
+      cleanEnvVal(opts?.hostLanIp) ?? cleanEnvVal(process.env.THERMITE_HOST_LAN_IP);
+    const envHostLanIp = K.isRoutableIpv4(rawHostLanIp) ? rawHostLanIp : undefined;
+    const resolveHostLanIp = (): S | undefined => {
+      if (envHostLanIp) return envHostLanIp;
+      const lanHost = net.endpoints.lanUrl ? URL.parse(net.endpoints.lanUrl)?.hostname : undefined;
+      return K.isRoutableIpv4(lanHost) ? lanHost : undefined;
+    };
     const bindAddress = opts?.bindAddress ?? (cleanEnvVal(t.settings.bindAddress) || undefined);
     const parsedStuns = t.settings.stunServers
       ?.split(",")
@@ -403,6 +417,9 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       const offerId = `${from}:${randomBytes(6).toString("hex")}`;
       let verifiedDbPeerId: S | null = null;
       let sentHostCands = 0;
+      let sentMirroredHost = false;
+      const offerInContainer = opts?.inContainer ?? isContainerEnvironment();
+      const mirrorIp = offerInContainer ? resolveHostLanIp() : undefined;
       const session = W.createWebRtcPeerSession({
         role: "answerer",
         peerName: `ctrl-${offerId}`,
@@ -465,6 +482,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
             }),
           onLocalCandidate: (candidate, mid) => {
             if (/\btyp\s+host\b/i.test(candidate)) {
+              if (mirrorIp && !sentMirroredHost) {
+                const mirrored = K.mirrorContainerHostCandidate(candidate, mirrorIp);
+                if (mirrored) {
+                  sentMirroredHost = true;
+                  sendSig({
+                    type: "ice",
+                    roomId,
+                    from: controlId,
+                    to: from,
+                    payload: seal({ candidate: mirrored, mid }),
+                  });
+                }
+              }
               if (sentHostCands >= 10) return;
               sentHostCands += 1;
             }
