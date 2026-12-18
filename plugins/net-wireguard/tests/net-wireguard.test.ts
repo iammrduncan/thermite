@@ -917,4 +917,36 @@ describe("plugins/net-wireguard — PluginHost, DoorExecutor, SQL idempotency, a
       (e) => isThermiteError(e) && e.code === "CONFLICT" && e.message.includes("wg-quick"),
     );
   });
+
+  test("Track A (A5): probeTailscale detects containerized Control and emits calm host-overlay diagnostic", async () => {
+    const res = await probeTailscale({
+      platform: "linux",
+      geteuidImpl: () => 1000,
+      existsSyncImpl: (p) => p === "/run/.containerenv",
+      env: {},
+      execFileImpl: async (bin) => {
+        throw enoent(bin);
+      },
+    });
+    assert.equal(res.installed, false);
+    assert.equal(res.running, false);
+    assert.equal(res.backendState, "NotInstalled");
+    assert.equal(res.inContainer, true);
+    assert.equal(res.userspaceRecommended, false);
+    assert.match(res.diagnostic ?? "", /container/i);
+    assert.match(res.diagnostic ?? "", /Setup › P2P Runners/);
+    assert.doesNotMatch(res.diagnostic ?? "", /tailscaled -tun=userspace-networking/);
+
+    const envForced = await probeTailscale({
+      platform: "linux",
+      geteuidImpl: () => 1000,
+      existsSyncImpl: () => false,
+      env: { THERMITE_IN_CONTAINER: "1" },
+      execFileImpl: async (bin) => {
+        throw enoent(bin);
+      },
+    });
+    assert.equal(envForced.inContainer, true);
+    assert.equal(envForced.userspaceRecommended, false);
+  });
 });

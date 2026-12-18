@@ -30,6 +30,10 @@
         {
           "name": "bindAddress",
           "description": "Optional ICE bind address override (for loopback-only environments)"
+        },
+        {
+          "name": "udpPortRange",
+          "description": "Optional bounded UDP port range for WebRTC ICE sockets (MIN-MAX, e.g. 49160-49191; matches deploy/compose.p2p-udp.yaml)"
         }
       ]
     }

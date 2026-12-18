@@ -48,8 +48,15 @@ function makeSetup(rt) {
     label: "",
     controlEndpoint: "",
   };
-  return function NetWireguardSetup() {
-    const [s, setS] = useState({ ts: null, wg: null, busy: "", err: "", copied: false });
+  return function NetWireguardSetup({ navigate } = {}) {
+    const [s, setS] = useState({
+      ts: null,
+      p2pTsUrl: "",
+      wg: null,
+      busy: "",
+      err: "",
+      copied: false,
+    });
     const [f, setF] = useState(initF);
     const set = useCallback((p) => setS((c) => ({ ...c, ...p })), []);
     const run = useCallback(
@@ -66,7 +73,20 @@ function makeSetup(rt) {
       [set],
     );
     const probe = useCallback(
-      () => run("ts", async () => ({ ts: await api("GET", "/v1/net/tailscale/probe") })),
+      () =>
+        run("ts", async () => {
+          const ts = await api("GET", "/v1/net/tailscale/probe");
+          let p2pTsUrl = "";
+          if (ts?.inContainer && !ts?.installed) {
+            try {
+              const p2p = await api("GET", "/v1/p2p/status");
+              p2pTsUrl = p2p?.endpoints?.tailscaleUrl ?? "";
+            } catch {
+              // p2p-webrtc plugin may be disabled; host Tailscale URL is optional here.
+            }
+          }
+          return { ts, p2pTsUrl };
+        }),
       [run],
     );
     useEffect(() => void probe(), [probe]);
@@ -84,11 +104,22 @@ function makeSetup(rt) {
         setTimeout(() => set({ copied: false }), 2_000);
       });
     };
-    const { ts, wg, busy, err, copied } = s;
-    const tone = ts?.running ? "good" : ts?.installed ? "warn" : "none";
-    const stTxt = ts
-      ? `${ts.backendState}${ts.selfDnsName ? ` · ${ts.selfDnsName}` : ""}`
-      : "Probing…";
+    const { ts, p2pTsUrl, wg, busy, err, copied } = s;
+    const isContainerHostOverlay = Boolean(ts?.inContainer && !ts?.installed);
+    const tone = isContainerHostOverlay
+      ? p2pTsUrl
+        ? "good"
+        : "none"
+      : ts?.running
+        ? "good"
+        : ts?.installed
+          ? "warn"
+          : "none";
+    const stTxt = !ts
+      ? "Probing…"
+      : isContainerHostOverlay
+        ? "Control runs inside a container; Tailscale runs on the host."
+        : `${ts.backendState}${ts.selfDnsName ? ` · ${ts.selfDnsName}` : ""}`;
     const rows = (ts?.peers ?? []).map((p, i) => {
       const path = !p.online ? "Offline" : p.direct === false ? "DERP" : "Direct";
       const c1 = h(M.Named, { key: "n", name: p.hostName || "(unnamed)", sub: p.dnsName ?? "" });
@@ -108,7 +139,7 @@ function makeSetup(rt) {
       { className: ROW },
       h(
         "span",
-        { className: "flex min-w-0 items-center gap-2 break-all" },
+        { className: "flex min-w-0 items-center gap-2 break-words" },
         h(M.Dot, { tone, className: "size-1.5 shrink-0" }),
         stTxt,
       ),
@@ -153,19 +184,45 @@ function makeSetup(rt) {
         wg.privilege &&
           h("p", { className: "break-words text-xs text-soft" }, wg.privilege.message),
       );
-    const diag =
-      ts?.diagnostic &&
-      h(
-        "p",
-        { className: "min-w-0 break-words rounded-md border px-3 py-2 text-xs text-soft" },
-        ts.diagnostic,
-      );
+    const diag = isContainerHostOverlay
+      ? h(
+          "div",
+          { className: `${BAR} ${ROW}` },
+          h(
+            "span",
+            { className: "min-w-0 break-words" },
+            p2pTsUrl
+              ? h(
+                  rt.React.Fragment,
+                  null,
+                  "Configured host Tailscale URL: ",
+                  h("code", { className: "break-all font-mono" }, p2pTsUrl),
+                )
+              : "No host Tailscale URL saved yet — set it in Setup › P2P Runners so runners can join directly over Tailscale.",
+          ),
+          navigate &&
+            h(
+              M.Act,
+              {
+                look: "text",
+                type: "button",
+                onClick: () => navigate("#/setup/p2p-runners"),
+              },
+              "P2P Runners →",
+            ),
+        )
+      : ts?.diagnostic &&
+        h(
+          "p",
+          { className: "min-w-0 break-words rounded-md border px-3 py-2 text-xs text-soft" },
+          ts.diagnostic,
+        );
     const g1 = h(
       M.Group,
       { title: "Tailscale Live Probe", about: "Read-only tailscale status --json." },
       tsHdr,
       diag,
-      tsGrid,
+      !isContainerHostOverlay && tsGrid,
     );
     const g2 = h(
       M.Group,

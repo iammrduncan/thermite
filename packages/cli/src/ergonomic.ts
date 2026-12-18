@@ -601,12 +601,14 @@ type JF2 = {
   configDir: S;
   wallMode?: WallMode;
   allowedDevices?: readonly S[];
+  devicePlugins?: readonly S[];
 };
 export type ParsedJoinFlags = Readonly<JF1 & JF2 & { skipService: boolean }>;
 export type RunnerPairHandler = (
   o: ParsedJoinFlags &
     Readonly<{
       pair: S;
+      devicePluginSlugs?: readonly S[];
       ctx: CliContext;
       loadPluginModule?: typeof loadRunnerPluginModule;
     }>,
@@ -614,8 +616,9 @@ export type RunnerPairHandler = (
 type PJO1 = { isPairAlias?: boolean; env?: Readonly<Record<S, S | undefined>>; cwd?: S };
 type PJO = Readonly<PJO1 & { explicitUrl?: S; cliToken?: S }>;
 const DEV_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const J_FLG =
-  "name configDir wall:container|host devices:a skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
+  "name configDir wall:container|host devices:a devicePlugin:a skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
 const JOIN_FLAGS = spec(J_FLG);
 
 export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<ParsedJoinFlags> {
@@ -649,6 +652,18 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
       allowedDevices.push(id);
     }
   }
+  const rawPlugins = Array.isArray(v.devicePlugin) ? (v.devicePlugin as S[]) : [];
+  const devicePlugins: S[] = [];
+  const seenPlugins = new Set<S>();
+  for (const raw of rawPlugins) {
+    const slug = String(raw).trim();
+    if (!slug) continue;
+    if (!PLUGIN_SLUG_RE.test(slug)) usageErr(`Invalid device plugin "${slug}" in --device-plugin.`);
+    if (!seenPlugins.has(slug)) {
+      seenPlugins.add(slug);
+      devicePlugins.push(slug);
+    }
+  }
   const s = (x: unknown) => (typeof x === "string" ? x : undefined);
   return {
     via: (v.via as JoinViaMode | undefined) ?? "auto",
@@ -663,6 +678,7 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
     ...opt("name", s(v.name)),
     ...opt("wallMode", resolveWallMode(v.wall, env.THERMITE_RUNNER_WALL)),
     ...opt("allowedDevices", allowedDevices.length ? allowedDevices : undefined),
+    ...opt("devicePlugins", devicePlugins.length ? devicePlugins : undefined),
   };
 }
 export async function runJoinCommand(
@@ -707,6 +723,7 @@ export async function runJoinCommand(
       return await (fn as RunnerPairHandler)({
         ...p,
         pair: p.pair,
+        ...opt("devicePluginSlugs", p.devicePlugins),
         ctx,
         loadPluginModule: loadRunnerPluginModule,
       });
@@ -719,6 +736,7 @@ export async function runJoinCommand(
       ...opt("name", p.name),
       ...opt("wallMode", p.wallMode),
       ...opt("allowedDevices", p.allowedDevices),
+      ...opt("devicePluginSlugs", p.devicePlugins),
       fetchImpl: ctx.io.fetch,
     });
     const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };

@@ -52,7 +52,7 @@ export const ControlEndpointsPatchSchema = z.object({
 export const WgHintSchema = z.object({
   kind: z.enum(["wireguard", "tailscale"]),
   endpoint: z.string().min(1).max(256).optional(),
-  allowedIp: z.string().min(1).max(64).optional(),
+  allowedIp: z.string().min(1).max(256).optional(),
   pubKey: z.string().min(1).max(128).optional(),
   tailscaleDns: z.string().min(1).max(256).optional(),
 });
@@ -67,12 +67,42 @@ export const PairTokenPayloadSchema = z.object({
   expiresAt: z.number().int().positive(),
 });
 
+export type UdpPortRange = R<{ begin: number; end: number; normalized: S }>;
+const UDP_RANGE_RE = /^(\d{4,5})\s*-\s*(\d{4,5})$/;
+export const MAX_UDP_PORT_SPAN = 256;
+
+export function parseUdpPortRange(raw: S): UdpPortRange {
+  const trimmed = raw.trim();
+  const m = UDP_RANGE_RE.exec(trimmed);
+  if (!m?.[1] || !m[2]) {
+    throw new Error(
+      `Invalid UDP port range "${trimmed}" (expected "MIN-MAX", e.g. "49160-49191").`,
+    );
+  }
+  const begin = Number(m[1]);
+  const end = Number(m[2]);
+  if (
+    !Number.isInteger(begin) ||
+    !Number.isInteger(end) ||
+    begin < 1024 ||
+    end > 65535 ||
+    begin > end ||
+    end - begin + 1 > MAX_UDP_PORT_SPAN
+  ) {
+    throw new Error(
+      `Invalid UDP port range "${trimmed}" (expected 1024 <= MIN <= MAX <= 65535 and <= ${MAX_UDP_PORT_SPAN} ports).`,
+    );
+  }
+  return { begin, end, normalized: `${begin}-${end}` };
+}
+
 export type ControlEndpoints = R<z.infer<typeof ControlEndpointsSchema>>;
 export type ControlEndpointsPatch = R<z.infer<typeof ControlEndpointsPatchSchema>>;
 export type ControlNetworkConfig = R<{
   endpoints: ControlEndpoints;
   signalingUrl: S;
   turnUrl?: S;
+  udpPortRange?: S;
   iceServers?: readonly S[];
 }>;
 export type WgHint = R<z.infer<typeof WgHintSchema>>;

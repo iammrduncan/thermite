@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { createThermiteClient } from "@thermite/core/client";
 import type { DeviceInfo } from "@thermite/core/machine";
 import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
-import { createWallHostPlugin } from "./runtime.ts";
+import { createWallHostPlugin, loadRunnerDevicePlugin } from "./runtime.ts";
 import type { RunnerRuntimePolicy } from "./runtime-provisioner.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
 import { normalizeRunnerVersion, RUNNER_VERSION } from "./version.ts";
@@ -46,6 +47,13 @@ type J1 = {
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
   devicePluginSlugs?: readonly string[];
+  loadDevicePlugin?: (
+    slug: string,
+    env?: R<Record<string, string | undefined>>,
+  ) => Promise<DevicePlugin | undefined>;
+  autoDetectDevicePlugins?: boolean;
+  existsSyncImpl?: (path: string) => boolean;
+  pluginEnv?: R<Record<string, string | undefined>>;
   artifactPluginSlugs?: readonly string[];
   pluginSettings?: R<Record<string, Record<string, unknown>>>;
   allowedDevices?: readonly string[];
@@ -128,6 +136,78 @@ export function resolveRunnerWsFallbackUrl(
   return trimmedReported;
 }
 
+const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+export async function resolveJoinDevicePlugins(opts: {
+  devicePlugins?: readonly DevicePlugin[];
+  devicePluginSlugs?: readonly string[];
+  loadDevicePlugin?: (
+    slug: string,
+    env?: R<Record<string, string | undefined>>,
+  ) => Promise<DevicePlugin | undefined>;
+  autoDetectDevicePlugins?: boolean;
+  existsSyncImpl?: (path: string) => boolean;
+  platform?: NodeJS.Platform;
+  env?: R<Record<string, string | undefined>>;
+}): Promise<{ plugins: readonly DevicePlugin[]; persistedSlugs: readonly string[] }> {
+  const rawSlugs = opts.devicePluginSlugs
+    ? [...new Set(opts.devicePluginSlugs.map((s) => s.trim()).filter(Boolean))]
+    : [];
+  for (const slug of rawSlugs) {
+    if (!PLUGIN_SLUG_RE.test(slug)) {
+      throw new Error(`Invalid runner device plugin "${slug}".`);
+    }
+  }
+  if (opts.devicePlugins) {
+    return { plugins: opts.devicePlugins, persistedSlugs: rawSlugs };
+  }
+  const loader = opts.loadDevicePlugin ?? loadRunnerDevicePlugin;
+  const env = opts.env ?? process.env;
+  const exists = opts.existsSyncImpl ?? existsSync;
+  const platform = opts.platform ?? process.platform;
+  const loaded: DevicePlugin[] = [...createBuiltinDevicePlugins()];
+  const seenIds = new Set(loaded.map((p) => p.id));
+  const persistedSlugs: string[] = [];
+
+  for (const slug of rawSlugs) {
+    const plugin = await loader(slug, env);
+    if (!plugin) {
+      throw new Error(`Runner device plugin "${slug}" is not installed.`);
+    }
+    if (!seenIds.has(plugin.id)) {
+      seenIds.add(plugin.id);
+      loaded.push(plugin);
+    }
+    if (!persistedSlugs.includes(slug)) persistedSlugs.push(slug);
+  }
+
+  // Auto-enable device-rocm only when /dev/kfd exists AND probe() finds >= 1 GPU (CPU-only fallback).
+  if (
+    opts.autoDetectDevicePlugins !== false &&
+    platform === "linux" &&
+    !persistedSlugs.includes("device-rocm") &&
+    exists("/dev/kfd")
+  ) {
+    try {
+      const rocm = await loader("device-rocm", env);
+      if (rocm) {
+        const found = await rocm.probe().catch(() => []);
+        if (found.length > 0) {
+          if (!seenIds.has(rocm.id)) {
+            seenIds.add(rocm.id);
+            loaded.push(rocm);
+          }
+          persistedSlugs.push("device-rocm");
+        }
+      }
+    } catch {
+      // Missing/unusable device-rocm plugin degrades cleanly to CPU-only enrollment.
+    }
+  }
+
+  return { plugins: loaded, persistedSlugs };
+}
+
 export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const fetchFn = opts.fetchImpl ?? fetch;
   const controlUrl = opts.controlUrl.replace(/\/+$/, "");
@@ -139,7 +219,15 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const allowedDevices = opts.allowedDevices
     ? [...new Set(opts.allowedDevices.map((id) => id.trim()).filter(Boolean))]
     : [];
-  const rawPlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const { plugins: rawPlugins, persistedSlugs } = await resolveJoinDevicePlugins({
+    devicePlugins: opts.devicePlugins,
+    devicePluginSlugs: opts.devicePluginSlugs,
+    loadDevicePlugin: opts.loadDevicePlugin,
+    autoDetectDevicePlugins: opts.autoDetectDevicePlugins,
+    existsSyncImpl: opts.existsSyncImpl,
+    platform: opts.platform,
+    env: opts.pluginEnv,
+  });
   const plugins = allowedDevices.length
     ? filterDevicePlugins(rawPlugins, allowedDevices)
     : rawPlugins;
@@ -216,7 +304,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wallPlugin,
     wallVersion,
     ...(allowedDevices.length ? { allowedDevices } : {}),
-    ...(opts.devicePluginSlugs?.length ? { devicePlugins: [...opts.devicePluginSlugs] } : {}),
+    ...(persistedSlugs.length ? { devicePlugins: [...persistedSlugs] } : {}),
     ...(opts.artifactPluginSlugs?.length ? { artifactPlugins: [...opts.artifactPluginSlugs] } : {}),
     ...(opts.pluginSettings ? { pluginSettings: opts.pluginSettings } : {}),
     ...(opts.runtimePolicy ? { runtimePolicy: opts.runtimePolicy } : {}),

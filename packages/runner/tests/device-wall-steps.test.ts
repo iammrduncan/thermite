@@ -19,6 +19,7 @@ import {
   type RunnerDevicePlugin,
   type RunnerHeartbeat,
   type RunnerLiveChunk,
+  resolveJoinDevicePlugins,
   runActiveWallSelfTest,
   scrubHostEnv,
 } from "../src/index.ts";
@@ -692,4 +693,78 @@ test("join.sh dry-run and Linux CDI/device-group baseline preflight work cleanly
   );
   assert.equal(out.status, 0, out.stderr);
   assert.match(out.stdout, /Devices \/ CDI:/);
+});
+
+test("Track A (A7): resolveJoinDevicePlugins supports explicit --device-plugin and safe ROCm auto-enrollment with CPU-only fallback", async () => {
+  const fakeRocmWithGpu: RunnerDevicePlugin = {
+    id: "device-rocm",
+    version: "1.0.0",
+    probe: async () => [{ id: "rocm-0", kind: "gpu", name: "AMD Radeon Mock" }],
+    allocate: async (ids) => ({ deviceIds: [...ids], env: {}, async release() {} }),
+    checkDrained: async () => ({ drained: true }),
+    measure: async () => ({ ok: true }),
+  };
+  const fakeRocmEmpty: RunnerDevicePlugin = {
+    ...fakeRocmWithGpu,
+    probe: async () => [],
+  };
+
+  // 1. /dev/kfd exists AND probe() finds >= 1 GPU -> auto-enables device-rocm
+  const autoOk = await resolveJoinDevicePlugins({
+    platform: "linux",
+    existsSyncImpl: (p) => p === "/dev/kfd",
+    loadDevicePlugin: async (slug) => (slug === "device-rocm" ? fakeRocmWithGpu : undefined),
+  });
+  assert.deepEqual(autoOk.persistedSlugs, ["device-rocm"]);
+  assert.ok(autoOk.plugins.some((p) => p.id === "device-rocm"));
+
+  // 2. /dev/kfd exists BUT rocm-smi missing (probe() returns []) -> clean CPU-only fallback
+  const fallbackEmpty = await resolveJoinDevicePlugins({
+    platform: "linux",
+    existsSyncImpl: (p) => p === "/dev/kfd",
+    loadDevicePlugin: async (slug) => (slug === "device-rocm" ? fakeRocmEmpty : undefined),
+  });
+  assert.deepEqual(fallbackEmpty.persistedSlugs, []);
+  assert.equal(
+    fallbackEmpty.plugins.some((p) => p.id === "device-rocm"),
+    false,
+  );
+
+  // 3. /dev/kfd missing -> does not load device-rocm
+  let loaderCalled = false;
+  const noKfd = await resolveJoinDevicePlugins({
+    platform: "linux",
+    existsSyncImpl: () => false,
+    loadDevicePlugin: async () => {
+      loaderCalled = true;
+      return fakeRocmWithGpu;
+    },
+  });
+  assert.equal(loaderCalled, false);
+  assert.deepEqual(noKfd.persistedSlugs, []);
+
+  // 4. Explicit devicePluginSlugs loads & persists plugin and rejects missing or invalid slugs
+  const explicitOk = await resolveJoinDevicePlugins({
+    platform: "linux",
+    existsSyncImpl: () => false,
+    devicePluginSlugs: ["device-rocm", "device-rocm"],
+    loadDevicePlugin: async (slug) => (slug === "device-rocm" ? fakeRocmWithGpu : undefined),
+  });
+  assert.deepEqual(explicitOk.persistedSlugs, ["device-rocm"]);
+  assert.ok(explicitOk.plugins.some((p) => p.id === "device-rocm"));
+
+  await assert.rejects(
+    resolveJoinDevicePlugins({
+      devicePluginSlugs: ["device-missing"],
+      loadDevicePlugin: async () => undefined,
+    }),
+    /Runner device plugin "device-missing" is not installed/,
+  );
+  await assert.rejects(
+    resolveJoinDevicePlugins({
+      devicePluginSlugs: ["../bad"],
+      loadDevicePlugin: async () => undefined,
+    }),
+    /Invalid runner device plugin/,
+  );
 });

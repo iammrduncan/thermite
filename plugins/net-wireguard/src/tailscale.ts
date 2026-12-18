@@ -20,8 +20,15 @@ type P1 = { hostName: S; dnsName?: S; ips: readonly S[]; online: B; direct?: B }
 export type TailscalePeer = R<P1>;
 type T1 = { installed: B; running: B; backendState: S; selfDnsName?: S; selfIps: readonly S[] };
 export type TailscaleStatus = R<T1 & { peers: readonly TailscalePeer[]; userspaceRecommended: B }>;
-export type TailscaleProbeResult = TailscaleStatus & R<{ binary?: S; diagnostic?: S }>;
-type O1 = { execFileImpl?: ExecFileImpl; existsSyncImpl?: (p: S) => B; geteuidImpl?: () => number };
+export type TailscaleProbeResult = TailscaleStatus &
+  R<{ binary?: S; diagnostic?: S; inContainer?: B }>;
+type O1 = {
+  execFileImpl?: ExecFileImpl;
+  existsSyncImpl?: (p: S) => B;
+  geteuidImpl?: () => number;
+  inContainer?: B;
+  env?: R<Record<S, S | undefined>>;
+};
 export type TailscaleProbeOptions = R<O1 & { platform?: NodeJS.Platform; timeoutMs?: number }>;
 type A1 = { lstatImpl?: (p: S) => Promise<LStat>; acceptDns?: B };
 export type TailscaleAuthUpOptions = TailscaleProbeOptions & R<A1>;
@@ -112,9 +119,17 @@ export function parseTailscaleStatusJson(raw: S): TailscaleStatus {
   return { ...h, ...(selfDnsName ? { selfDnsName } : {}), ...t };
 }
 
+function detectInContainer(exists: (p: S) => B, env: R<Record<S, S | undefined>> = process.env): B {
+  const flag = env.THERMITE_IN_CONTAINER?.trim().toLowerCase();
+  if (flag === "1" || flag === "true") return true;
+  if (flag === "0" || flag === "false") return false;
+  return exists("/.dockerenv") || exists("/run/.containerenv");
+}
+
 export async function probeTailscale(opts?: TailscaleProbeOptions): Promise<TailscaleProbeResult> {
   const [plat, exists] = [opts?.platform ?? process.platform, opts?.existsSyncImpl ?? existsSync];
   const euid = (opts?.geteuidImpl ?? (() => process.geteuid?.() ?? -1))();
+  const inContainer = opts?.inContainer ?? detectInContainer(exists, opts?.env ?? process.env);
   const noTun = plat === "linux" && euid !== 0 && !exists("/dev/net/tun");
   const fin = (st: TailscaleStatus, binary?: S): TailscaleProbeResult => {
     const us = st.userspaceRecommended || noTun;
@@ -123,7 +138,7 @@ export async function probeTailscale(opts?: TailscaleProbeOptions): Promise<Tail
       : !st.running
         ? `${st.backendState}. ${UP}`
         : "";
-    const ex = { ...(binary ? { binary } : {}), ...(d ? { diagnostic: d } : {}) };
+    const ex = { ...(binary ? { binary } : {}), ...(d ? { diagnostic: d } : {}), inContainer };
     return { ...st, userspaceRecommended: us, ...ex };
   };
   try {
@@ -131,16 +146,24 @@ export async function probeTailscale(opts?: TailscaleProbeOptions): Promise<Tail
     return fin(parseTailscaleStatusJson(res.stdout), binary);
   } catch (err) {
     if (isEnoent(err)) {
+      if (inContainer) {
+        return {
+          ...blank(false, "NotInstalled", false),
+          inContainer: true,
+          diagnostic:
+            "Tailscale CLI not found inside the Control container. Control runs inside a container; run Tailscale on the host and configure your Tailscale URL in Setup › P2P Runners.",
+        };
+      }
       const m = `Tailscale not found${plat === "darwin" ? ` (PATH or ${DARWIN_TAILSCALE_BIN})` : ""}.`;
       const diagnostic = noTun ? usMsg(m) : `${m} Install Tailscale.`;
-      return { ...blank(false, "NotInstalled", noTun), diagnostic };
+      return { ...blank(false, "NotInstalled", noTun), inContainer: false, diagnostic };
     }
     const e = err as { stdout?: S; stderr?: S; message?: S };
     if (str(e.stdout).startsWith("{")) return fin(parseTailscaleStatusJson(str(e.stdout)));
     const det = `${e.stderr ?? ""} ${e.message ?? ""}`.trim();
     const us = noTun || /\/dev\/net\/tun|permission|tailscaled/i.test(det);
     const diagnostic = us ? usMsg("Tailscale unavailable.") : `${det || "Stopped"}. ${UP}`;
-    return { ...blank(true, "Stopped", us), diagnostic };
+    return { ...blank(true, "Stopped", us), inContainer, diagnostic };
   }
 }
 

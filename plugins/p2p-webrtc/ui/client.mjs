@@ -23,6 +23,31 @@ const ADDR_ROWS = [
   ["wireguardUrl", "WireGuard address", "Optional /32 tunnel URL.", "http://198.51.100.1:8800"],
 ];
 
+const isLoopbackUrl = (raw) => {
+  if (!raw) return false;
+  try {
+    const h = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return (
+      h === "127.0.0.1" ||
+      h.startsWith("127.") ||
+      h === "localhost" ||
+      h.endsWith(".localhost") ||
+      h === "::1"
+    );
+  } catch {
+    return false;
+  }
+};
+const buildJoinCmd = (inst, joinUrl, tarEnv, args) => {
+  if (inst === "cli") return `thermite join ${args}`;
+  if (inst === "macos") return `curl -fsSL ${joinUrl} | ${tarEnv}sh -s -- ${args}`;
+  return `curl -fsSL ${joinUrl} | sudo ${tarEnv}sh -s -- ${args}`;
+};
+const INSTALL_OPTS = [
+  { value: "linux", label: "Linux (sudo)" },
+  { value: "macos", label: "macOS" },
+  { value: "cli", label: "CLI installed" },
+];
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));
 const maskTok = (cmd, tok, on) =>
   on && tok ? cmd.replace(tok, `${tok.slice(0, 12)}••••••••`) : cmd;
@@ -78,6 +103,7 @@ function makeSetup(rt) {
     const [sigUrl, setSigUrl] = useState(SIG);
     const [turnOn, setTurnOn] = useState(false);
     const [turnUrl, setTurnUrl] = useState("");
+    const [udpPortRange, setUdpPortRange] = useState("");
     const [err, setErr] = useState("");
     const [note, setNote] = useState("");
     const [busy, setBusy] = useState(false);
@@ -95,6 +121,7 @@ function makeSetup(rt) {
         setSigMode(s.signalingUrl && s.signalingUrl !== SIG ? "self" : "default");
         setTurnOn(Boolean(s.turnUrl));
         setTurnUrl(s.turnUrl ?? "");
+        setUdpPortRange(s.udpPortRange ?? "");
       } catch (e) {
         setErr(errMsg(e));
       }
@@ -109,6 +136,7 @@ function makeSetup(rt) {
         const s = await apiJson("GET", "/v1/p2p/status");
         setSt(s);
         const d = s.detectedEndpoints ?? { lanUrls: [] };
+        const bridges = d.containerBridgeUrls ?? [];
         setEp((c) => ({
           ...c,
           lanUrl: c.lanUrl || d.lanUrls?.[0] || "",
@@ -116,7 +144,13 @@ function makeSetup(rt) {
           tailscaleUrl: c.tailscaleUrl || d.tailscaleUrl || "",
           wireguardUrl: c.wireguardUrl || d.wireguardUrl || "",
         }));
-        setNote(`Detected ${(d.lanUrls ?? []).length} LAN interface(s).`);
+        if (s.inContainer && bridges.length > 0 && (d.lanUrls ?? []).length === 0) {
+          setNote(
+            `Control is running in a container (${bridges[0]} is internal) — enter your host LAN, Tailscale, or Public HTTPS URL.`,
+          );
+        } else {
+          setNote(`Detected ${(d.lanUrls ?? []).length} LAN interface(s).`);
+        }
       } catch (e) {
         setErr(errMsg(e));
       }
@@ -141,10 +175,11 @@ function makeSetup(rt) {
             : {
                 signalingUrl: sigMode === "default" ? SIG : sigUrl.trim(),
                 turnUrl: turnOn ? turnUrl.trim() || null : null,
+                udpPortRange: udpPortRange.trim() || null,
               };
         await apiJson("PATCH", "/v1/p2p/network", patch);
         await load();
-        setNote(kind === "addr" ? "Control addresses saved." : "Signaling settings saved.");
+        setNote(kind === "addr" ? "Control addresses saved." : "Signaling & NAT settings saved.");
       } catch (e) {
         setErr(errMsg(e));
       } finally {
@@ -181,6 +216,16 @@ function makeSetup(rt) {
           null,
           h(M.Act, { type: "button", onClick: () => void detect() }, "Detect local interfaces"),
         ),
+        st?.inContainer &&
+          (st?.detectedEndpoints?.containerBridgeUrls?.length ?? 0) > 0 &&
+          !ep.lanUrl &&
+          !ep.publicUrl &&
+          !ep.tailscaleUrl &&
+          h(
+            "p",
+            { className: "rounded-md border bg-sidebar px-3 py-2 text-xs text-soft" },
+            `Control is running in a container (${st.detectedEndpoints.containerBridgeUrls[0]} is internal) — enter your host LAN, Tailscale, or Public HTTPS URL below.`,
+          ),
         ...ADDR_ROWS.map(([k, l, help, ph]) =>
           h(
             M.Field,
@@ -265,6 +310,18 @@ function makeSetup(rt) {
             }),
           ),
         h(
+          M.Field,
+          {
+            label: "UDP port range (optional)",
+            help: "Optional fixed UDP port range (MIN-MAX, <= 256 ports) for WebRTC ICE behind Docker/Podman NAT — matches deploy/compose.p2p-udp.yaml.",
+          },
+          h(M.TextInput, {
+            value: udpPortRange,
+            placeholder: "49160-49191",
+            onChange: (e) => setUdpPortRange(e.target.value),
+          }),
+        ),
+        h(
           M.Acts,
           null,
           h(
@@ -323,8 +380,10 @@ function makeAddMachine(rt) {
   const M = rt.magnesium.parts;
   return function P2pAddMachineSlot({ client, navigate, onClose, onRefresh }) {
     const [mode, setMode] = useState("easy");
-    const [inst, setInst] = useState("fresh");
+    const [inst, setInst] = useState("linux");
     const [adv, setAdv] = useState("direct");
+    const [directChoice, setDirectChoice] = useState("");
+    const [tsMode, setTsMode] = useState("direct");
     const [st, setSt] = useState(null);
     const [pair, setPair] = useState(null);
     const [directTok, setDirectTok] = useState(null);
@@ -377,9 +436,14 @@ function makeAddMachine(rt) {
       );
     }, [mintPair, client]);
 
+    const hasTailscaleUrl = Boolean(st?.endpoints?.tailscaleUrl);
+    const usesDirectTok =
+      mode === "advanced" &&
+      (adv === "direct" || (adv === "tailscale" && hasTailscaleUrl && tsMode === "direct"));
+
     useEffect(() => {
-      if (mode === "advanced" && adv === "direct" && !directTok) void mintDirect();
-    }, [mode, adv, directTok, mintDirect]);
+      if (usesDirectTok && !directTok) void mintDirect();
+    }, [usesDirectTok, directTok, mintDirect]);
 
     // M7: live 1s expiry countdown for the minted pair token.
     useEffect(() => {
@@ -411,29 +475,52 @@ function makeAddMachine(rt) {
       return () => clearInterval(t);
     }, [client, joined, onRefresh]);
 
-    const easyCmd = pair ? (inst === "fresh" ? pair.freshCommand : pair.cliCommand) : "";
-    const directBase =
-      st?.endpoints?.lanUrl ||
-      st?.endpoints?.publicUrl ||
-      (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8800");
-    const advTok = adv === "direct" ? (directTok?.token ?? "") : (pair?.pairToken ?? "");
+    const browserOrigin =
+      typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8800";
+    const directOptions = [];
+    const seenDirect = new Set();
+    const addDirectOpt = (value, label, url) => {
+      const clean = url?.trim();
+      if (!clean || seenDirect.has(clean)) return;
+      seenDirect.add(clean);
+      directOptions.push({ value, label, url: clean });
+    };
+    addDirectOpt("tailscale", "Tailscale", st?.endpoints?.tailscaleUrl);
+    addDirectOpt("public", "Public", st?.endpoints?.publicUrl);
+    addDirectOpt("lan", "LAN", st?.endpoints?.lanUrl);
+    addDirectOpt("wireguard", "WireGuard", st?.endpoints?.wireguardUrl);
+    if (!directOptions.length || !isLoopbackUrl(browserOrigin)) {
+      addDirectOpt("origin", "Browser URL", browserOrigin);
+    }
+    const activeDirectOpt = directOptions.find((o) => o.value === directChoice) ??
+      directOptions[0] ?? { value: "origin", label: "Browser URL", url: browserOrigin };
+    const directBase = activeDirectOpt.url;
+
+    const pairJoinUrl = pair?.joinScriptUrl || "https://usethermite.com/join.sh";
+    const pairTarEnv = pair?.appTarballUrl ? `THERMITE_APP_TARBALL_URL=${pair.appTarballUrl} ` : "";
+    const easyCmd = pair
+      ? buildJoinCmd(inst, pairJoinUrl, pairTarEnv, `--pair ${pair.pairToken}`)
+      : "";
+
+    const advDirectUrl =
+      adv === "tailscale" && hasTailscaleUrl && tsMode === "direct"
+        ? st.endpoints.tailscaleUrl
+        : directBase;
+    const advUsesDirect =
+      adv === "direct" || (adv === "tailscale" && hasTailscaleUrl && tsMode === "direct");
+    const advTok = advUsesDirect ? (directTok?.token ?? "") : (pair?.pairToken ?? "");
     const advJoinUrl =
-      (adv === "direct" ? directTok?.joinScriptUrl : pair?.joinScriptUrl) ||
+      (advUsesDirect ? directTok?.joinScriptUrl : pair?.joinScriptUrl) ||
       "https://usethermite.com/join.sh";
-    const advTarball = adv === "direct" ? directTok?.appTarballUrl : pair?.appTarballUrl;
+    const advTarball = advUsesDirect ? directTok?.appTarballUrl : pair?.appTarballUrl;
     const advTarEnv = advTarball ? `THERMITE_APP_TARBALL_URL=${advTarball} ` : "";
-    const advCmd =
-      adv === "direct"
-        ? directTok
-          ? inst === "fresh"
-            ? `curl -fsSL ${advJoinUrl} | sudo ${advTarEnv}sh -s -- ${directBase} --token ${directTok.token}`
-            : `thermite join ${directBase} --token ${directTok.token}`
-          : ""
-        : pair
-          ? inst === "fresh"
-            ? `curl -fsSL ${advJoinUrl} | ${advTarEnv}sh -s -- --via ${adv} --pair ${pair.pairToken}`
-            : `thermite join --via ${adv} --pair ${pair.pairToken}`
-          : "";
+    const advCmd = advUsesDirect
+      ? directTok
+        ? buildJoinCmd(inst, advJoinUrl, advTarEnv, `${advDirectUrl} --token ${directTok.token}`)
+        : ""
+      : pair
+        ? buildJoinCmd(inst, advJoinUrl, advTarEnv, `--via ${adv} --pair ${pair.pairToken}`)
+        : "";
     const copy = (txt) => {
       if (!txt) return;
       void M.copyText(txt).then((ok) => {
@@ -491,10 +578,7 @@ function makeAddMachine(rt) {
                 small: true,
                 chosen: inst,
                 onChoose: setInst,
-                options: [
-                  { value: "fresh", label: "Fresh machine (curl | bash)" },
-                  { value: "cli", label: "CLI installed" },
-                ],
+                options: INSTALL_OPTS,
               }),
               secsLeft !== null &&
                 h(
@@ -535,17 +619,65 @@ function makeAddMachine(rt) {
         : h(
             rt.React.Fragment,
             null,
-            h(M.Segmented, {
-              label: "Advanced transport",
-              small: true,
-              chosen: adv,
-              onChoose: setAdv,
-              options: [
-                { value: "direct", label: "Direct Network" },
-                { value: "tailscale", label: "Tailscale" },
-                { value: "wireguard", label: "WireGuard" },
-              ],
-            }),
+            h(
+              "div",
+              { className: "flex min-w-0 flex-wrap items-center justify-between gap-2" },
+              h(M.Segmented, {
+                label: "Advanced transport",
+                small: true,
+                chosen: adv,
+                onChoose: setAdv,
+                options: [
+                  { value: "direct", label: "Direct Network" },
+                  { value: "tailscale", label: "Tailscale" },
+                  { value: "wireguard", label: "WireGuard" },
+                ],
+              }),
+              h(M.Segmented, {
+                label: "Target machine install mode",
+                small: true,
+                chosen: inst,
+                onChoose: setInst,
+                options: INSTALL_OPTS,
+              }),
+            ),
+            adv === "direct" &&
+              directOptions.length > 1 &&
+              h(M.Segmented, {
+                label: "Control URL",
+                small: true,
+                chosen: activeDirectOpt.value,
+                onChoose: setDirectChoice,
+                options: directOptions.map((o) => ({ value: o.value, label: o.label })),
+              }),
+            adv === "direct" &&
+              isLoopbackUrl(directBase) &&
+              h(
+                "p",
+                {
+                  className:
+                    "flex items-center gap-2 rounded-md border border-needs-edge bg-needs-card px-3 py-2 text-xs text-soft",
+                },
+                h(M.Dot, { tone: "warn", className: "size-1.5 shrink-0" }),
+                "This URL points to localhost and only works on the Control host. Save a LAN, Tailscale, or Public HTTPS URL in Setup › P2P Runners.",
+              ),
+            adv === "tailscale" &&
+              (hasTailscaleUrl
+                ? h(M.Segmented, {
+                    label: "Tailscale join mode",
+                    small: true,
+                    chosen: tsMode,
+                    onChoose: setTsMode,
+                    options: [
+                      { value: "direct", label: "Direct HTTPS/WSS" },
+                      { value: "pair", label: "Pair token" },
+                    ],
+                  })
+                : h(
+                    "p",
+                    { className: "rounded-md border bg-sidebar px-3 py-2 text-xs text-soft" },
+                    "Save your Control Tailscale URL in Setup › P2P Runners to enable 1-step direct HTTPS/WSS join over Tailscale.",
+                  )),
             h(
               "code",
               { className: BOX },
@@ -564,7 +696,7 @@ function makeAddMachine(rt) {
                 M.Act,
                 {
                   type: "button",
-                  onClick: () => void (adv === "direct" ? mintDirect() : mintPair()),
+                  onClick: () => void (advUsesDirect ? mintDirect() : mintPair()),
                 },
                 "New token",
               ),

@@ -44,7 +44,13 @@ type O2 = {
   expectedControlPubKey?: S;
   onVerifyPeer?: (info: PeerVerifyInfo) => void | Promise<void>;
 };
-type O3 = { iceServers?: readonly S[]; turnUrl?: S; bindAddress?: S; iceTimeoutMs?: number };
+type O3 = {
+  iceServers?: readonly S[];
+  turnUrl?: S;
+  bindAddress?: S;
+  udpPortRange?: S;
+  iceTimeoutMs?: number;
+};
 export type PeerSessionOptions = R<
   O1 & O2 & O3 & { signals: PeerSignalHooks; onClose?: () => void }
 >;
@@ -177,17 +183,25 @@ function shouldSendCandidate(candidate: S, bindAddress?: S): boolean {
   return !NON_ROUTABLE_HOST_CAND_RE.test(candidate);
 }
 
-export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSession {
-  ensureInit();
+export function buildRtcConfig(
+  opts: R<{ iceServers?: readonly S[]; turnUrl?: S; bindAddress?: S; udpPortRange?: S }>,
+): NDC.RtcConfig {
   const iceServers = [
     ...(opts.iceServers ?? (opts.bindAddress ? [] : K.DEFAULT_STUN_SERVERS)),
     ...(opts.turnUrl ? [opts.turnUrl] : []),
   ];
-  const cfg: NDC.RtcConfig = {
+  const range = opts.udpPortRange ? K.parseUdpPortRange(opts.udpPortRange) : undefined;
+  return {
     iceServers,
     disableAutoNegotiation: true,
     ...(opts.bindAddress ? { bindAddress: opts.bindAddress } : {}),
+    ...(range ? { portRangeBegin: range.begin, portRangeEnd: range.end } : {}),
   };
+}
+
+export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSession {
+  ensureInit();
+  const cfg = buildRtcConfig(opts);
   const pc = new NDC.PeerConnection(opts.peerName, cfg);
   activePeers += 1;
 

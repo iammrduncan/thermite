@@ -15,7 +15,13 @@ const [s, b, o, arr] = [z.string(), z.boolean(), z.object, z.array];
 const [os, ob, ss, lim] = [s.optional(), b.optional(), arr(s), (n: number) => s.min(1).max(n)];
 const TsPeer = o({ hostName: s, dnsName: os, ips: ss, online: b, direct: ob });
 const ts1 = { installed: b, running: b, backendState: s, selfDnsName: os, selfIps: ss };
-const ts2 = { peers: arr(TsPeer), userspaceRecommended: b, binary: os, diagnostic: os };
+const ts2 = {
+  peers: arr(TsPeer),
+  userspaceRecommended: b,
+  binary: os,
+  diagnostic: os,
+  inContainer: ob,
+};
 const TsOut = o({ ...ts1, ...ts2 });
 const pv1 = { privileged: b, isRoot: b, hasCapNetAdmin: b, wgInstalled: b, wgQuickInstalled: b };
 const alts = z.tuple([z.literal("tailscale userspace"), z.literal("Phase A WebRTC P2P")]);

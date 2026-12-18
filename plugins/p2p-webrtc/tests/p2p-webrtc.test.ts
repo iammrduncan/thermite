@@ -31,6 +31,7 @@ import { createTestPgSql } from "../../../packages/control/tests/helpers/pg-test
 import {
   attachControlBridges,
   autoNegotiateAndJoin,
+  buildRtcConfig,
   completeNoiseHandshake,
   connectWebRtcOverSignal,
   createChannelCipher,
@@ -39,20 +40,26 @@ import {
   createNoiseInit,
   createP2pWebrtcPlugin,
   createRunnerTransport,
+  DEFAULT_DIRECT_TIMEOUT_MS,
+  DEFAULT_OVERLAY_TIMEOUT_MS,
   decodePairToken,
   deriveControlSecret,
   deriveRoomId,
+  detectLocalEndpoints,
+  directAndHint,
   encodeHttpFrame,
   encodePairToken,
   extractSdpFingerprint,
   formatEd25519Fingerprint,
   formatMissingTailscalePluginDiagnostic,
+  formatProbeDiagnostics,
   formatSymmetricNatDiagnostic,
   generateEd25519Identity,
   getActivePeerCount,
   HTTP_FRAME,
   isAllowedControlRpcRequest,
   isAllowedGitHttpRequest,
+  isContainerEnvironment,
   joinWithPairToken,
   negotiateTransportWaterfall,
   normalizeSignalUrl,
@@ -62,6 +69,8 @@ import {
   type PairTokenPayloadV1,
   pairRunner,
   parseReqHead,
+  parseUdpPortRange,
+  probeHealthInfo,
   respondNoiseHandshake,
   sealSignalBox,
   startLoopbackHttpProxy,
@@ -1369,6 +1378,266 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
       );
     } finally {
       await relay.close();
+    }
+  });
+
+  test("Track A (A1/A2/A3/A6): probe timeouts & real error hints, dual tailscale+wireguard hints, single-probe natsUrl reuse, container IP split, and UDP port range", async () => {
+    // A1: default timeouts are 3s direct / 6s overlay
+    assert.equal(DEFAULT_DIRECT_TIMEOUT_MS, 3_000);
+    assert.equal(DEFAULT_OVERLAY_TIMEOUT_MS, 6_000);
+
+    const id = generateEd25519Identity();
+    const basePayload: PairTokenPayloadV1 = {
+      v: 1,
+      controlId: "ctrl_track_a",
+      controlPubKey: id.publicKey,
+      directUrls: ["https://control.example:8800"],
+      wgHint: {
+        kind: "tailscale",
+        tailscaleDns: "https://control-ts.example",
+        allowedIp: "http://198.51.100.1:8800",
+      },
+      signalUrl: "wss://signal.example",
+      enrollToken: "thm_join_track_a",
+      expiresAt: Math.floor(Date.now() / 1000) + 600,
+    };
+
+    const seenTimeouts: Array<{ url: string; timeoutMs: number }> = [];
+    await assert.rejects(
+      negotiateTransportWaterfall({
+        payload: basePayload,
+        via: "auto",
+        probeHealth: async (url, timeoutMs) => {
+          seenTimeouts.push({ url, timeoutMs });
+          if (url.includes("control-ts")) {
+            return {
+              ok: false,
+              elapsedMs: 12,
+              code: "ENOTFOUND",
+              reason: "getaddrinfo ENOTFOUND control-ts.example",
+            };
+          }
+          if (url.includes("198.51.100.1")) {
+            return { ok: false, elapsedMs: 6_000, code: "TIMEOUT", reason: "aborted" };
+          }
+          return { ok: false, elapsedMs: 8, code: "ECONNREFUSED", reason: "connect ECONNREFUSED" };
+        },
+        connectWebRtc: async () => {
+          throw new Error("ICE failed");
+        },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Prior direct\/overlay attempts:/);
+        assert.match(err.message, /ECONNREFUSED/);
+        assert.match(err.message, /ENOTFOUND/);
+        assert.match(err.message, /MagicDNS and ACL tags/);
+        assert.match(err.message, /TIMEOUT/);
+        return true;
+      },
+    );
+    assert.deepEqual(seenTimeouts, [
+      { url: "https://control.example:8800", timeoutMs: 3_000 },
+      { url: "https://control-ts.example", timeoutMs: 6_000 },
+      { url: "http://198.51.100.1:8800", timeoutMs: 6_000 },
+    ]);
+
+    // A1: probeHealthInfo classifies HTTP 502, TLS cert errors, and nested cause ENOTFOUND
+    const res502 = await probeHealthInfo(
+      "https://proxy.example",
+      2_000,
+      (async () =>
+        new Response("bad gateway", { status: 502, statusText: "Bad Gateway" })) as typeof fetch,
+    );
+    assert.equal(res502.ok, false);
+    assert.equal(res502.status, 502);
+    assert.match(
+      formatProbeDiagnostics([{ transport: "direct", url: "https://proxy.example", ...res502 }]),
+      /HTTP 502[\s\S]*reverse proxy/,
+    );
+
+    const resTls = await probeHealthInfo("https://tls.example", 2_000, (async () => {
+      throw Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("certificate has expired"), { code: "CERT_HAS_EXPIRED" }),
+      });
+    }) as typeof fetch);
+    assert.equal(resTls.ok, false);
+    assert.equal(resTls.code, "CERT_HAS_EXPIRED");
+    assert.match(
+      formatProbeDiagnostics([{ transport: "direct", url: "https://tls.example", ...resTls }]),
+      /TLS verification failed/,
+    );
+
+    // A1: --via tailscale with missing tailscaleDns gives explicit actionable guidance
+    await assert.rejects(
+      negotiateTransportWaterfall({
+        payload: { ...basePayload, wgHint: undefined },
+        via: "tailscale",
+      }),
+      /no tailscale Control address was included in the pair token/i,
+    );
+
+    // A1: createRunnerTransport reuses winning probe's natsUrl without a second /v1/health request
+    let healthHits = 0;
+    const srv = createServer((req, res) => {
+      if (req.url === "/v1/health") {
+        healthHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, natsUrl: "nats://127.0.0.1:4222" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((ok) => srv.listen(0, "127.0.0.1", ok));
+    try {
+      const addr = srv.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      const active = await createRunnerTransport({
+        controlUrl: baseUrl,
+        config: {
+          mode: "direct",
+          controlId: "ctrl_single_probe",
+          controlPubKey: id.publicKey,
+          signalUrl: "wss://signal.example",
+          directUrls: [baseUrl],
+        },
+      });
+      assert.equal(active.transportLabel, "Direct NATS");
+      assert.equal(active.loopbackControlUrl, baseUrl);
+      assert.equal(active.natsUrlOverride, "nats://127.0.0.1:4222");
+      assert.equal(healthHits, 1, "must reuse winning probe natsUrl without duplicate re-probe");
+      await active.close();
+    } finally {
+      await new Promise<void>((ok) => srv.close(() => ok()));
+    }
+
+    // A2: directAndHint preserves BOTH tailscaleUrl and wireguardUrl simultaneously
+    const both = directAndHint(
+      {
+        lanUrl: "http://203.0.113.10:8800",
+        tailscaleUrl: "https://control-ts.example",
+        wireguardUrl: "http://198.51.100.1:8800",
+      },
+      "http://127.0.0.1:8800",
+    );
+    assert.deepEqual(both.wgHint, {
+      kind: "tailscale",
+      tailscaleDns: "https://control-ts.example",
+      allowedIp: "http://198.51.100.1:8800",
+    });
+
+    // A6: detectLocalEndpoints separates containerBridgeUrls from lanUrls when inContainer=true
+    const fakeIfaces = () =>
+      ({
+        eth0: [
+          {
+            address: "198.51.100.42",
+            family: "IPv4" as const,
+            internal: false,
+          },
+        ],
+      }) as unknown as ReturnType<typeof import("node:os").networkInterfaces>;
+    assert.equal(
+      isContainerEnvironment({ existsSyncImpl: (p) => p === "/run/.containerenv", env: {} }),
+      true,
+    );
+    assert.equal(isContainerEnvironment({ existsSyncImpl: () => false, env: {} }), false);
+    assert.equal(
+      isContainerEnvironment({
+        existsSyncImpl: () => false,
+        env: { THERMITE_IN_CONTAINER: "1" },
+      }),
+      true,
+    );
+    const detContainer = await detectLocalEndpoints("http://127.0.0.1:8800", {
+      disableOverlayProbe: true,
+      inContainer: true,
+      networkInterfacesImpl: fakeIfaces,
+      env: {},
+    });
+    assert.deepEqual(detContainer.lanUrls, []);
+    assert.deepEqual(detContainer.containerBridgeUrls, ["http://198.51.100.42:8800"]);
+    const detHost = await detectLocalEndpoints("http://127.0.0.1:8800", {
+      disableOverlayProbe: true,
+      inContainer: false,
+      networkInterfacesImpl: fakeIfaces,
+      env: {},
+    });
+    assert.deepEqual(detHost.lanUrls, ["http://198.51.100.42:8800"]);
+    assert.equal(detHost.containerBridgeUrls, undefined);
+
+    // A3: parseUdpPortRange validation + buildRtcConfig portRangeBegin/portRangeEnd
+    assert.deepEqual(parseUdpPortRange("49160-49191"), {
+      begin: 49160,
+      end: 49191,
+      normalized: "49160-49191",
+    });
+    const rtcCfg = buildRtcConfig({ bindAddress: "127.0.0.1", udpPortRange: "49160-49191" });
+    assert.equal(rtcCfg.portRangeBegin, 49160);
+    assert.equal(rtcCfg.portRangeEnd, 49191);
+    for (const bad of ["80-100", "50000-49999", "49000-49300", "65000-70000", "abc", "49160"]) {
+      assert.throws(() => parseUdpPortRange(bad), /Invalid UDP port range/);
+    }
+
+    // A3: p2p.configure_network persists & clears udpPortRange and p2p.status exposes inContainer + udpPortRange
+    const sql = await createTestPgSql();
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      localUrl: "http://127.0.0.1:8800",
+      callAction: async () => ({}) as never,
+    });
+    const secrets = new Map<string, string>();
+    try {
+      const pluginSql = await createPluginSql(sql, "p2p-webrtc");
+      const plug = createP2pWebrtcPlugin({
+        disableOverlayProbe: true,
+        connectSignalingOnStart: false,
+        inContainer: true,
+        udpPortRange: "49160-49191",
+      });
+      await host.load({
+        manifest: plug.manifest,
+        setup: plug.setup,
+        sql: pluginSql,
+        secrets: {
+          get: async (k) => secrets.get(k) ?? null,
+          set: async (k, v) => {
+            if (v === null) secrets.delete(k);
+            else secrets.set(k, v);
+          },
+        },
+        settings: {},
+      });
+      const statusAct = host.actions.get("p2p.status");
+      const cfgAct = host.actions.get("p2p.configure_network");
+      assert.ok(statusAct && cfgAct);
+      const fakeCtx = {
+        auth: { principalId: "owner-1", kind: "owner", viaWebPairing: false },
+        grant: { capabilities: ["*"] },
+      } as never;
+      const st1 = (await statusAct.handler({}, fakeCtx)) as {
+        inContainer?: boolean;
+        udpPortRange?: string;
+      };
+      assert.equal(st1.inContainer, true);
+      assert.equal(st1.udpPortRange, "49160-49191");
+
+      const upd = (await cfgAct.handler({ udpPortRange: "50100-50131" }, fakeCtx)) as {
+        udpPortRange?: string;
+      };
+      assert.equal(upd.udpPortRange, "50100-50131");
+      await assert.rejects(
+        async () => cfgAct.handler({ udpPortRange: "100-200" }, fakeCtx),
+        /Invalid UDP port range/,
+      );
+      const cleared = (await cfgAct.handler({ udpPortRange: null }, fakeCtx)) as {
+        udpPortRange?: string;
+      };
+      assert.equal(cleared.udpPortRange, undefined);
+    } finally {
+      if (host.getPlugin("p2p-webrtc")) await host.unload("p2p-webrtc");
+      await sql.end();
     }
   });
 });

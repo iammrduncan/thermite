@@ -24,6 +24,7 @@ import {
 } from "../../control/src/index.ts";
 import { createTestBus } from "../../control/tests/helpers/bus-test.ts";
 import { createTestPgSql } from "../../control/tests/helpers/pg-test.ts";
+import { parseJoinFlags } from "../src/ergonomic.ts";
 import {
   buildGeneratedCommands,
   type CliIo,
@@ -3714,4 +3715,72 @@ test("CLI Wave D: thermite explorer export (streaming stdout JSONL, --out CSV + 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Track A (A7): thermite join parses repeatable --device-plugin, rejects invalid slugs, and forwards devicePluginSlugs", async () => {
+  const parsed = await parseJoinFlags([
+    "join",
+    "https://control.example",
+    "--device-plugin",
+    "device-rocm",
+    "--device-plugin",
+    "device-vulkan",
+    "--device-plugin",
+    "device-rocm",
+  ]);
+  assert.deepEqual(parsed.devicePlugins, ["device-rocm", "device-vulkan"]);
+
+  await assert.rejects(
+    parseJoinFlags(["join", "https://control.example", "--device-plugin", "../escape"]),
+    /Invalid device plugin/,
+  );
+
+  let receivedSlugs: readonly string[] | undefined;
+  const res = await invokeCli(
+    [
+      "join",
+      "https://control.example",
+      "--token",
+      "thm_join_devplug",
+      "--device-plugin",
+      "device-rocm",
+      "--skip-service",
+      "--json",
+    ],
+    {
+      env: {},
+      joinMachine: async (opts: JoinOptions): Promise<JoinResult> => {
+        receivedSlugs = opts.devicePluginSlugs;
+        return {
+          machineId: "m_devplug",
+          publicKey: "UD_MOCK",
+          nkeyPath: "/tmp/runner.nk",
+          configPath: "/tmp/runner.json",
+          config: {
+            machineId: "m_devplug",
+            controlUrl: opts.controlUrl,
+            natsUrl: "nats://127.0.0.1:4222",
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            ...(opts.devicePluginSlugs ? { devicePlugins: opts.devicePluginSlugs } : {}),
+          },
+          devices: [],
+          wallProof: {
+            passed: true,
+            proofDigest: "sha256:test",
+            detail: "ok",
+            report: {
+              ok: true,
+              wallId: "wall-host",
+              boundary: "app",
+              probes: {},
+              skipped: [],
+            },
+          },
+        };
+      },
+    },
+  );
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(receivedSlugs, ["device-rocm"]);
 });

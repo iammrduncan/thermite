@@ -1,0 +1,13 @@
+# Opt-in Docker/Podman Compose override for containerized Control hosts that
+# accept direct WebRTC P2P runner connections across NAT without a VPN overlay.
+#
+# Keeps the default deploy/compose.yaml closed-port (8800/tcp + 4222/tcp only).
+# Usage:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.p2p-udp.yaml up -d
+#   podman compose -f deploy/compose.yaml -f deploy/compose.p2p-udp.yaml up -d
+services:
+  control:
+    environment:
+      THERMITE_P2P_UDP_PORT_RANGE: "${THERMITE_P2P_UDP_PORT_RANGE:-49160-49191}"
+    ports:
+      - "${THERMITE_P2P_UDP_BIND:-0.0.0.0}:${THERMITE_P2P_UDP_PORT_RANGE:-49160-49191}:${THERMITE_P2P_UDP_PORT_RANGE:-49160-49191}/udp"

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
 import { definePluginAction, resolveInstallUrls } from "@thermite/core/api";
@@ -26,6 +26,7 @@ const PENDING_OFFER_TTL_MS = 15_000;
 
 const DetOut = z.object({
   lanUrls: z.array(Z),
+  containerBridgeUrls: z.array(Z).optional(),
   publicUrl: Z.optional(),
   tailscaleUrl: Z.optional(),
   wireguardUrl: Z.optional(),
@@ -39,6 +40,8 @@ const StatusOut = z.object({
   endpoints: K.ControlEndpointsSchema,
   signalingUrl: Z,
   turnUrl: Z.optional(),
+  udpPortRange: Z.optional(),
+  inContainer: z.boolean().optional(),
   signalingConnected: z.boolean(),
   activePeers: NN,
   pairedPeers: NN,
@@ -73,20 +76,29 @@ const NetIn = z.object({
   endpoints: K.ControlEndpointsPatchSchema.optional(),
   signalingUrl: Z.max(512).optional(),
   turnUrl: Z.max(512).nullable().optional(),
+  udpPortRange: Z.max(32).nullable().optional(),
 });
 const NetOut = z.object({
   endpoints: K.ControlEndpointsSchema,
   signalingUrl: Z,
   turnUrl: Z.optional(),
+  udpPortRange: Z.optional(),
 });
 
 export type DetectedEndpoints = R<z.infer<typeof DetOut>>;
 export type P2pStatus = R<z.infer<typeof StatusOut>>;
 export type P2pPeerSummary = R<z.infer<typeof PeerOut>>;
-type PO1 = { signalingUrl?: S; turnUrl?: S; iceServers?: readonly S[]; bindAddress?: S };
+type PO1 = {
+  signalingUrl?: S;
+  turnUrl?: S;
+  udpPortRange?: S;
+  iceServers?: readonly S[];
+  bindAddress?: S;
+};
 type PO2 = { natsWsUrl?: S; fetchImpl?: typeof fetch; connectSignalingOnStart?: boolean };
 type PO3 = {
   disableOverlayProbe?: boolean;
+  inContainer?: boolean;
   mintJoinToken?: (label: S, ttl: number) => Promise<{ tokenId: S; token: S; expiresAt: S }>;
 };
 export type P2pWebrtcPluginOptions = R<PO1 & PO2 & PO3>;
@@ -131,22 +143,58 @@ function mergeEndpoints(
   return K.ControlEndpointsSchema.parse(next);
 }
 
+const assertUdpRange = (raw: S): S => {
+  try {
+    return K.parseUdpPortRange(raw).normalized;
+  } catch (err) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      err instanceof Error ? err.message : "Invalid UDP port range.",
+    );
+  }
+};
+
+export function isContainerEnvironment(
+  o?: R<{ existsSyncImpl?: (p: S) => boolean; env?: R<Record<S, S | undefined>> }>,
+): boolean {
+  const env = o?.env ?? process.env;
+  const flag = env.THERMITE_IN_CONTAINER?.trim().toLowerCase();
+  if (flag === "1" || flag === "true") return true;
+  if (flag === "0" || flag === "false") return false;
+  const exists = o?.existsSyncImpl ?? existsSync;
+  return exists("/.dockerenv") || exists("/run/.containerenv");
+}
+
 export async function detectLocalEndpoints(
   localUrl: S,
-  o?: R<{ disableOverlayProbe?: boolean }>,
+  o?: R<{
+    disableOverlayProbe?: boolean;
+    inContainer?: boolean;
+    networkInterfacesImpl?: typeof networkInterfaces;
+    existsSyncImpl?: (p: S) => boolean;
+    env?: R<Record<S, S | undefined>>;
+  }>,
 ): Promise<DetectedEndpoints> {
   const base = URL.parse(localUrl) ?? new URL("http://127.0.0.1:8800");
   const port = base.port || (base.protocol === "https:" ? "443" : "80");
+  const env = o?.env ?? process.env;
+  const inContainer =
+    o?.inContainer ?? isContainerEnvironment({ existsSyncImpl: o?.existsSyncImpl, env });
   const lanUrls: S[] = [];
-  const ifaces = networkInterfaces();
+  const containerBridgeUrls: S[] = [];
+  const ifaces = (o?.networkInterfacesImpl ?? networkInterfaces)();
   for (const list of Object.values(ifaces)) {
     for (const a of list ?? []) {
       if (a.family !== "IPv4" || a.internal || a.address.startsWith("169.254.")) continue;
       const u = `http://${a.address}:${port}`;
-      if (!lanUrls.includes(u)) lanUrls.push(u);
+      if (inContainer) {
+        if (!containerBridgeUrls.includes(u)) containerBridgeUrls.push(u);
+      } else if (!lanUrls.includes(u)) {
+        lanUrls.push(u);
+      }
     }
   }
-  const publicUrl = process.env.THERMITE_PUBLIC_URL?.trim() || undefined;
+  const publicUrl = env.THERMITE_PUBLIC_URL?.trim() || undefined;
   let [tailscaleUrl, wireguardUrl]: [S | undefined, S | undefined] = [undefined, undefined];
   if (!o?.disableOverlayProbe) {
     try {
@@ -167,6 +215,7 @@ export async function detectLocalEndpoints(
   }
   return {
     lanUrls,
+    ...(containerBridgeUrls.length ? { containerBridgeUrls } : {}),
     ...(publicUrl ? { publicUrl } : {}),
     ...(tailscaleUrl ? { tailscaleUrl } : {}),
     ...(wireguardUrl ? { wireguardUrl } : {}),
@@ -174,7 +223,7 @@ export async function detectLocalEndpoints(
   };
 }
 
-function directAndHint(
+export function directAndHint(
   ep: K.ControlEndpoints,
   localUrl: S,
 ): { directUrls: S[]; wgHint?: K.WgHint } {
@@ -183,10 +232,13 @@ function directAndHint(
     ep.publicUrl,
     ep.includeLocalhost ? localUrl.replace(/\/+$/, "") : undefined,
   ].filter((x): x is S => Boolean(x));
-  const wgHint: K.WgHint | undefined = ep.tailscaleUrl
-    ? { kind: "tailscale", tailscaleDns: ep.tailscaleUrl }
-    : ep.wireguardUrl
-      ? { kind: "wireguard", allowedIp: ep.wireguardUrl }
+  const wgHint: K.WgHint | undefined =
+    ep.tailscaleUrl || ep.wireguardUrl
+      ? {
+          kind: ep.tailscaleUrl ? "tailscale" : "wireguard",
+          ...(ep.tailscaleUrl ? { tailscaleDns: ep.tailscaleUrl } : {}),
+          ...(ep.wireguardUrl ? { allowedIp: ep.wireguardUrl } : {}),
+        }
       : undefined;
   return wgHint ? { directUrls, wgHint } : { directUrls };
 }
@@ -220,6 +272,12 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     const defSig =
       opts?.signalingUrl ?? (t.settings.signalingUrl?.trim() || K.DEFAULT_SIGNALING_URL);
     const defTurn = opts?.turnUrl ?? (t.settings.turnUrl?.trim() || undefined);
+    const rawDefUdp =
+      opts?.udpPortRange ??
+      (t.settings.udpPortRange?.trim() ||
+        process.env.THERMITE_P2P_UDP_PORT_RANGE?.trim() ||
+        undefined);
+    const defUdpRange = rawDefUdp ? assertUdpRange(rawDefUdp) : undefined;
     const bindAddress = opts?.bindAddress ?? (t.settings.bindAddress?.trim() || undefined);
     const parsedStuns = t.settings.stunServers
       ?.split(",")
@@ -239,10 +297,14 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       | Partial<K.ControlNetworkConfig>
       | undefined;
     const initTurn = savedNet?.turnUrl ?? defTurn;
+    const initUdpRange = savedNet?.udpPortRange
+      ? assertUdpRange(savedNet.udpPortRange)
+      : defUdpRange;
     let net: K.ControlNetworkConfig = {
       endpoints: savedNet?.endpoints ?? {},
       signalingUrl: savedNet?.signalingUrl ?? defSig,
       ...(initTurn ? { turnUrl: initTurn } : {}),
+      ...(initUdpRange ? { udpPortRange: initUdpRange } : {}),
     };
 
     // C3: serve browser-executable zero-bare-import ESM module at /v1/plugins/p2p-webrtc/ui.js.
@@ -331,6 +393,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
         iceServers: bindAddress ? [] : stuns,
         turnUrl: net.turnUrl,
         bindAddress,
+        ...(net.udpPortRange ? { udpPortRange: net.udpPortRange } : {}),
         // C2: enforce authenticated peer admission & atomic single-use pair_tokens consumption.
         onVerifyPeer: async (v) => {
           const existing = await qSql<{ peer_id: S; revoked_at: unknown }>(
@@ -619,7 +682,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
             expiresAt: j.expiresAt,
             joinScriptUrl,
             ...(appTarballUrl ? { appTarballUrl } : {}),
-            freshCommand: `curl -fsSL ${joinScriptUrl} | ${tarEnv}sh -s -- --pair ${pairToken}`,
+            freshCommand: `curl -fsSL ${joinScriptUrl} | sudo ${tarEnv}sh -s -- --pair ${pairToken}`,
             cliCommand: `thermite join --pair ${pairToken}`,
           };
         },
@@ -636,21 +699,27 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
           input: z.object({}),
           output: StatusOut,
         },
-        async () => ({
-          controlId,
-          controlPubKey: identity.publicKey,
-          fingerprint: identity.fingerprint,
-          roomId,
-          endpoints: net.endpoints,
-          signalingUrl: net.signalingUrl,
-          ...(net.turnUrl ? { turnUrl: net.turnUrl } : {}),
-          signalingConnected: sigReady && sigWs?.readyState === WebSocket.OPEN,
-          activePeers: active.size,
-          pairedPeers: await peerCount(),
-          detectedEndpoints: await detectLocalEndpoints(t.localUrl, {
-            disableOverlayProbe: opts?.disableOverlayProbe,
-          }),
-        }),
+        async () => {
+          const inContainer = opts?.inContainer ?? isContainerEnvironment();
+          return {
+            controlId,
+            controlPubKey: identity.publicKey,
+            fingerprint: identity.fingerprint,
+            roomId,
+            endpoints: net.endpoints,
+            signalingUrl: net.signalingUrl,
+            ...(net.turnUrl ? { turnUrl: net.turnUrl } : {}),
+            ...(net.udpPortRange ? { udpPortRange: net.udpPortRange } : {}),
+            inContainer,
+            signalingConnected: sigReady && sigWs?.readyState === WebSocket.OPEN,
+            activePeers: active.size,
+            pairedPeers: await peerCount(),
+            detectedEndpoints: await detectLocalEndpoints(t.localUrl, {
+              disableOverlayProbe: opts?.disableOverlayProbe,
+              inContainer,
+            }),
+          };
+        },
       ),
       definePluginAction(
         {
@@ -737,8 +806,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
               : inp.turnUrl !== undefined
                 ? assertUrl(inp.turnUrl, TURN_SCH, "TURN")
                 : net.turnUrl;
+          const udpPortRange =
+            inp.udpPortRange === null || inp.udpPortRange === ""
+              ? undefined
+              : inp.udpPortRange !== undefined
+                ? assertUdpRange(inp.udpPortRange)
+                : net.udpPortRange;
           const changed = signalingUrl !== net.signalingUrl;
-          net = { endpoints, signalingUrl, ...(turnUrl ? { turnUrl } : {}) };
+          net = {
+            endpoints,
+            signalingUrl,
+            ...(turnUrl ? { turnUrl } : {}),
+            ...(udpPortRange ? { udpPortRange } : {}),
+          };
           await qSql(t.sql, Q_CFG_UPSERT, ["network", JSON.stringify(net)]);
           if (changed && sigWs) {
             stopPing();
@@ -747,7 +827,12 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
             [sigWs, sigReady, reconnectAttempt] = [null, false, 0];
             if (!unloaded && sigWanted) connectSig();
           }
-          return { endpoints, signalingUrl, ...(turnUrl ? { turnUrl } : {}) };
+          return {
+            endpoints,
+            signalingUrl,
+            ...(turnUrl ? { turnUrl } : {}),
+            ...(udpPortRange ? { udpPortRange } : {}),
+          };
         },
       ),
     ]);

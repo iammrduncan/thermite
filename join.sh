@@ -11,6 +11,8 @@ PAIR_TOKEN="" VIA_MODE="" SIGNAL_URL="" TURN_URL="" TS_KEY_FILE=""
 RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
+DEVICE_PLUGINS=""
+REFRESH_CLI=0
 UPGRADE_MODE=0
 DRY_RUN=0
 ASSUME_YES="${THERMITE_YES:-0}"
@@ -43,6 +45,8 @@ Options:
   --name <label>        Friendly machine label in Compute (default: hostname)
   --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
   --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
+  --device-plugin <id>  Enable a runner device plugin (repeatable, e.g. device-rocm, device-vulkan)
+  --refresh-cli         Re-install/refresh the runner CLI bundle instead of reusing an existing CLI
   --dry-run             Print preflight and join/upgrade plan without mutating disk or burning tokens
   -y, --yes             Auto-approve the join/upgrade plan without prompting (or THERMITE_YES=1)
   -h, --help            Show this help message
@@ -134,6 +138,26 @@ while [ $# -gt 0 ]; do
       ;;
     --config-dir=*)
       CONFIG_DIR="${1#*=}"
+      shift
+      ;;
+    --device-plugin)
+      [ $# -ge 2 ] || die "--device-plugin requires a plugin slug."
+      case "$2" in
+        ''|[!a-z0-9]*|*[!a-z0-9-]*) die "Invalid --device-plugin '${2}'." ;;
+      esac
+      DEVICE_PLUGINS="${DEVICE_PLUGINS:+${DEVICE_PLUGINS} }$2"
+      shift 2
+      ;;
+    --device-plugin=*)
+      _dp="${1#*=}"
+      case "$_dp" in
+        ''|[!a-z0-9]*|*[!a-z0-9-]*) die "Invalid --device-plugin '${_dp}'." ;;
+      esac
+      DEVICE_PLUGINS="${DEVICE_PLUGINS:+${DEVICE_PLUGINS} }${_dp}"
+      shift
+      ;;
+    --refresh-cli)
+      REFRESH_CLI=1
       shift
       ;;
     --)
@@ -271,7 +295,9 @@ elif command -v node >/dev/null 2>&1; then
 fi
 
 THERMITE_BIN="${THERMITE_BIN:-}"
-if [ -n "$THERMITE_BIN" ] && [ -x "$THERMITE_BIN" ]; then
+if [ "$REFRESH_CLI" -eq 1 ]; then
+  THERMITE_BIN=""
+elif [ -n "$THERMITE_BIN" ] && [ -x "$THERMITE_BIN" ]; then
   :
 elif [ -n "$THERMITE_SOURCE_DIR" ]; then
   THERMITE_BIN=""
@@ -282,6 +308,32 @@ elif [ -x "$THERMITE_BIN_LINK" ]; then
 else
   THERMITE_BIN=""
 fi
+
+read_json_version_field() {
+  [ -f "$1" ] || return 0
+  sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1 || true
+}
+
+read_existing_cli_version() {
+  _ver_cand=""
+  if [ -n "$THERMITE_BIN" ] && [ -r "$THERMITE_BIN" ]; then
+    _wrap_app="$(sed -n "s|.*'\([^']*\)/packages/cli/src/bin\.ts'.*|\1|p" "$THERMITE_BIN" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$_wrap_app" ]; then
+      _ver_cand="$(read_json_version_field "${_wrap_app}/packages/runner/package.json")"
+      [ -n "$_ver_cand" ] || _ver_cand="$(read_json_version_field "${_wrap_app}/package.json")"
+    fi
+  fi
+  if [ -z "$_ver_cand" ]; then
+    _ver_cand="$(read_json_version_field "${THERMITE_RUNNER_APP_DIR}/packages/runner/package.json")"
+  fi
+  if [ -z "$_ver_cand" ]; then
+    _ver_cand="$(read_json_version_field "${THERMITE_RUNNER_APP_DIR}/package.json")"
+  fi
+  case "$_ver_cand" in
+    ''|*[!A-Za-z0-9._+-]*) ;;
+    *) printf '%s' "${_ver_cand#v}" ;;
+  esac
+}
 
 detect_pkg_mgr() {
   if command -v apt-get >/dev/null 2>&1; then
@@ -337,7 +389,11 @@ detect_device_summary() {
     _ds="${_ds:+${_ds}, }NVIDIA CUDA (${_cdi_st})"
   fi
   if [ -e /dev/kfd ]; then
-    _ds="${_ds:+${_ds}, }AMD ROCm (/dev/kfd)"
+    if command -v rocm-smi >/dev/null 2>&1; then
+      _ds="${_ds:+${_ds}, }AMD ROCm (/dev/kfd, rocm-smi ready — auto-enables device-rocm)"
+    else
+      _ds="${_ds:+${_ds}, }AMD ROCm (/dev/kfd, rocm-smi missing — CPU-only fallback)"
+    fi
   elif [ -d /dev/dri ]; then
     _ds="${_ds:+${_ds}, }DRI/Vulkan (/dev/dri)"
   fi
@@ -368,8 +424,23 @@ print_join_plan() {
     _plan_node="download ${_plan_node_url} (SHA-256 verified) -> ${_plan_node_dest}"
   fi
 
-  if [ -n "$THERMITE_BIN" ]; then
-    _plan_cli="reusing existing CLI: ${THERMITE_BIN}"
+  if [ "$REFRESH_CLI" -eq 1 ]; then
+    if [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
+      _plan_cli="refresh bundle from ${THERMITE_SOURCE_DIR} (--refresh-cli) -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    else
+      _plan_tar_url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+      _plan_cli="refresh bundle from ${_plan_tar_url} (--refresh-cli) -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    fi
+  elif [ -n "$THERMITE_BIN" ]; then
+    _existing_ver="$(read_existing_cli_version)"
+    _want_ver="${VERSION#v}"
+    if [ -n "$_existing_ver" ] && [ "$_existing_ver" != "$_want_ver" ]; then
+      _plan_cli="reusing existing CLI: ${THERMITE_BIN} (installed v${_existing_ver}, requested ${VERSION} — pass --refresh-cli or --upgrade to update)"
+    elif [ -n "$_existing_ver" ]; then
+      _plan_cli="reusing existing CLI: ${THERMITE_BIN} (v${_existing_ver})"
+    else
+      _plan_cli="reusing existing CLI: ${THERMITE_BIN}"
+    fi
   elif [ -f "${THERMITE_RUNNER_APP_DIR}/packages/cli/src/bin.ts" ]; then
     _plan_cli="reusing bundle at ${THERMITE_RUNNER_APP_DIR}; write wrapper -> ${THERMITE_RUNNER_APP_DIR}/bin/thermite + ${THERMITE_BIN_LINK}"
   elif [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
@@ -984,6 +1055,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   [ -z "$SIGNAL_URL" ] || EXTRA="${EXTRA} --signal-url ${SIGNAL_URL}"
   [ -z "$TURN_URL" ] || EXTRA="${EXTRA} --turn <redacted>"
   [ -z "$TS_KEY_FILE" ] || EXTRA="${EXTRA} --tailscale-auth-key-file ${TS_KEY_FILE}"
+  for _dp in $DEVICE_PLUGINS; do
+    EXTRA="${EXTRA} --device-plugin ${_dp}"
+  done
   DRY_CTL="${CONTROL_URL}"
   DRY_PRE="GET ${CONTROL_URL}/v1/health
                  POST ${CONTROL_URL}/v1/machines/preflight"
@@ -1186,8 +1260,16 @@ info "device preflight: $(detect_device_summary)"
 # Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 ensure_node22
 
-if [ -n "$THERMITE_BIN" ]; then
-  :
+if [ "$REFRESH_CLI" -eq 1 ]; then
+  info "refreshing thin runner bundle in ${THERMITE_RUNNER_APP_DIR} (--refresh-cli)"
+  install_thin_runner_bundle
+  install_runner_wrapper
+elif [ -n "$THERMITE_BIN" ]; then
+  _existing_ver="$(read_existing_cli_version)"
+  _want_ver="${VERSION#v}"
+  if [ -n "$_existing_ver" ] && [ "$_existing_ver" != "$_want_ver" ]; then
+    info "warning: existing CLI ${THERMITE_BIN} reports v${_existing_ver} (requested ${VERSION}); pass --refresh-cli or run join.sh --upgrade to update"
+  fi
 elif [ -f "${THERMITE_RUNNER_APP_DIR}/packages/cli/src/bin.ts" ]; then
   install_runner_wrapper
 else
@@ -1212,6 +1294,9 @@ fi
 if [ -n "$RUNNER_NAME" ]; then
   set -- "$@" --name "$RUNNER_NAME"
 fi
+for _dp in $DEVICE_PLUGINS; do
+  set -- "$@" --device-plugin "$_dp"
+done
 
 info "enrolling runner via ${THERMITE_BIN} join"
 "$THERMITE_BIN" "$@"

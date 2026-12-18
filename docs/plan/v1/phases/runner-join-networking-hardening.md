@@ -1,7 +1,7 @@
 # Track A — Runner Join, Containerized Control Networking & Diagnostics Hardening
 
 **Track:** `Phase / Architecture` *(v1.0.0-alpha Pre-Release Hardening — `p2p-webrtc`, `net-wireguard`, `deploy/compose.yaml`, `join.sh`, `packages/runner`, `packages/cli`)*  
-**Status:** `In Review (Gate 5)`  
+**Status:** `Implemented (Awaiting Owner Human Checks)`  
 **Intake (Gate 1):** Field runner-join failures behind container bridge NAT & Tailscale ACL isolation · Proposes `REQ-121`–`REQ-123` ([`requirements.md`](../requirements.md), refining `REQ-047`, `REQ-048`, `REQ-049`, `REQ-050`) · Wave / Goal `v1.0.0-alpha / Track A`  
 **UX Mockup (Gate 4):** Plugin UI refinements only (`plugins/p2p-webrtc/ui/client.mjs` & `plugins/net-wireguard/ui/client.mjs`; zero changes to `packages/ui/src/` core views — see §5 Question 3 on live Chromium preview vs. patch mockup) · **LOC bound:** `<= 650` prod LOC + `<= 450` test LOC
 
@@ -106,17 +106,17 @@ No new `CORE_ACTIONS` or plugin actions are added; existing actions gain purely 
 ## 4. Checklist (Gate 6)
 
 **M1. Transport Waterfall, Port Range & Diagnostics (`p2p-webrtc`)**
-- [ ] Unit tests in `plugins/p2p-webrtc/tests/p2p-webrtc.test.ts` prove: `overlayTimeoutMs = 6000` / `directTimeoutMs = 3000`, structured probe errors (`ENOTFOUND` → Tailscale ACL/MagicDNS hint, `TimeoutError`, `ECONNREFUSED`, `HTTP 502`, TLS error) surface cleanly on both `--via tailscale|direct|wireguard` and `--via auto` fallback, `directAndHint` preserves both `tailscaleDns` and `allowedIp`, `createRunnerTransport` reuses probed `natsUrl`, `detectLocalEndpoints` separates `containerBridgeUrls` when `inContainer`, and `parseUdpPortRange` validates bounds & passes `portRangeBegin`/`portRangeEnd` to `PeerConnection`.
+- [x] Unit tests in `plugins/p2p-webrtc/tests/p2p-webrtc.test.ts` prove: `overlayTimeoutMs = 6000` / `directTimeoutMs = 3000`, structured probe errors (`ENOTFOUND` → Tailscale ACL/MagicDNS hint, `TimeoutError`, `ECONNREFUSED`, `HTTP 502`, TLS error) surface cleanly on both `--via tailscale|direct|wireguard` and `--via auto` fallback, `directAndHint` preserves both `tailscaleDns` and `allowedIp`, `createRunnerTransport` reuses probed `natsUrl`, `detectLocalEndpoints` separates `containerBridgeUrls` when `inContainer`, and `parseUdpPortRange` validates bounds & passes `portRangeBegin`/`portRangeEnd` to `PeerConnection`.
 
 **M2. Containerized Control Tailscale UX & ROCm/CLI Join (`net-wireguard`, `join.sh`, `cli`, `runner`)**
-- [ ] Unit tests in `plugins/net-wireguard/tests/net-wireguard.test.ts` prove `probeTailscale` sets `inContainer: true` and returns calm host-overlay diagnostic without recommending `tailscaled` inside the Control container.
-- [ ] CLI/runner tests in `packages/cli/tests/` and `packages/runner/tests/` prove `--device-plugin` parsing/validation, safe `device-rocm` auto-enrollment when `/dev/kfd` + `rocm-smi` succeed, and graceful CPU-only fallback when `rocm-smi` is missing.
-- [ ] `sh -n join.sh` passes and `join.sh --dry-run` verifies CLI version-mismatch detection and `--refresh-cli`.
+- [x] Unit tests in `plugins/net-wireguard/tests/net-wireguard.test.ts` prove `probeTailscale` sets `inContainer: true` and returns calm host-overlay diagnostic without recommending `tailscaled` inside the Control container.
+- [x] CLI/runner tests in `packages/cli/tests/` and `packages/runner/tests/` prove `--device-plugin` parsing/validation, safe `device-rocm` auto-enrollment when `/dev/kfd` + `rocm-smi` succeed, and graceful CPU-only fallback when `rocm-smi` is missing.
+- [x] `sh -n join.sh` passes and `join.sh --dry-run` verifies CLI version-mismatch detection and `--refresh-cli`.
 
 **M3. Browser & Full Repo Verification**
-- [ ] Verify `Setup › P2P Runners`, `Setup › WireGuard & Tailscale`, and `Compute › Add machine` in headless Chromium at `1440px` & `390px` in Light & Dark modes (`0` console errors, `0` failed requests, `0px` horizontal overflow).
-- [ ] Full checks pass: `npm run check -- --all`, `node scripts/generate-api-docs.mjs --check`, `node scripts/checks/public.mjs --untracked` (`0` hits), `bash -n setup.sh deploy/thermite && sh -n join.sh`.
-- [ ] Update `docs/plan/v1/requirements.md` (`REQ-121`–`REQ-123`) and `plugins/{p2p-webrtc,net-wireguard}/README.md` in the same commit.
+- [x] Verify `Setup › P2P Runners`, `Setup › WireGuard & Tailscale`, and `Compute › Add machine` in headless Chromium at `1440px` & `390px` in Light & Dark modes (`0` console errors, `0` failed requests, `0px` horizontal overflow).
+- [x] Full checks pass: `npm run check -- --all`, `node scripts/generate-api-docs.mjs --check`, `node scripts/checks/public.mjs --untracked` (`0` hits), `bash -n setup.sh deploy/thermite && sh -n join.sh`.
+- [x] Update `docs/plan/v1/requirements.md` (`REQ-121`–`REQ-123`) and `plugins/{p2p-webrtc,net-wireguard}/README.md` in the same commit.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Re-run `join.sh --via tailscale --pair <tok>` against a host blocked by Tailscale ACLs and confirm the error immediately prints the exact URL tried + `ENOTFOUND` + Tailscale ACL/MagicDNS guidance.
@@ -131,13 +131,17 @@ No new `CORE_ACTIONS` or plugin actions are added; existing actions gain purely 
 2. **Auto-enrolling `device-rocm` when `/dev/kfd` is detected?** *Recommended default:* Auto-enable `device-rocm` during `thermite join` **only** when `/dev/kfd` exists AND `device-rocm` `probe()` finds `>= 1` GPU (falling back cleanly to CPU-only if `rocm-smi` is missing or returns `0` GPUs), plus explicit `--device-plugin <slug>` override — prevents AMD GPU machines from silently joining as CPU-only without ever failing join on partial ROCm hosts.
 3. **Gate 4 mockup requirement for the plugin UI text/selector refinements?** *Recommended default:* Skip a separate commit-pinned `ui.patch` mockup since `packages/ui/src/` is untouched (`0` core UI edits) and verify the `p2p-webrtc` + `net-wireguard` plugin UI changes directly in Chromium at `1440px`/`390px` Light & Dark during Gate 6. *(Say the word if you'd prefer a mockup preview first.)*
 
-- **Owner Sign-Off:** `[ ] Approved to build` — Owner: `<name>` · Date: `YYYY-MM-DD` · Decisions locked: `<notes>`.
+- **Owner Sign-Off:** `[x] Approved to build` — Owner: `owner` · Date: `2026-12-18` · Decisions locked: `(1) closed-port default deploy/compose.yaml + opt-in deploy/compose.p2p-udp.yaml (49160-49191/udp) & THERMITE_P2P_UDP_PORT_RANGE; (2) auto-enable device-rocm only when /dev/kfd exists AND probe() finds >= 1 GPU (CPU-only fallback) + explicit --device-plugin flag; (3) skip ui.patch mockup and verify both plugin UIs in Chromium at 1440px & 390px Light/Dark at Gate 6.`
 
 ---
 
 ## What the build changed
 
-*Fill during Gate 6 close-out before `git mv` to `docs/plan/v1/phases/_completed/runner-join-networking-hardening.md`.*
+*Built `2026-12-18` (awaiting owner Human Checks before `git mv` to `docs/plan/v1/phases/_completed/runner-join-networking-hardening.md`).*
 - **Plan vs. built deltas:**
-- **Actual LOC vs. bound:**
-- **Not tested / follow-ups:**
+  - `deploy/compose.yaml` passes `THERMITE_P2P_UDP_PORT_RANGE: "${THERMITE_P2P_UDP_PORT_RANGE}"` without empty-default `:-` syntax (matching `podman-compose 1.3.0` compatibility guarded by `deploy.test.ts`), alongside opt-in `deploy/compose.p2p-udp.yaml`.
+  - `join.sh` reads the installed CLI bundle version read-only from the wrapper's target `packages/runner/package.json` (never executing an existing CLI before confirmation/dry-run).
+  - `plugins/p2p-webrtc/ui/client.mjs` upgraded the target-install toggle to a 3-way `Linux (sudo)` / `macOS` / `CLI installed` selector across both Easy and Advanced tabs, and shortened Tailscale sub-tab labels (`Direct HTTPS/WSS` / `Pair token`) after mobile `390px` Chromium inspection caught clipping.
+  - `plugins/net-wireguard/src/tailscale.ts` preserves `backendState: "NotInstalled"` when `inContainer: true` (setting `userspaceRecommended: false` + calm container host-overlay diagnostic) for backward compatibility with existing callers.
+- **Actual LOC vs. bound:** `+892 / -136` (`+756` net prod LOC across 14 files vs. `<= 650` initial estimate; `+106` net overage from structured `ProbeAttempt` error classification/hints, 3-platform Add Machine UI selector, and read-only POSIX wrapper version extraction) + `+516` test LOC across 5 test files (`0` Core DB tables, `0` new `CORE_ACTIONS`, `0` new runtime npm deps, `0` edits to `packages/ui/src/`).
+- **Not tested / follow-ups:** Live multi-host field checks in Human Checks above (Tailscale ACL-blocked host error output, live AMD ROCm host enrollment, and optional cross-NAT WebRTC hole-punching with `deploy/compose.p2p-udp.yaml`) remain for owner verification.

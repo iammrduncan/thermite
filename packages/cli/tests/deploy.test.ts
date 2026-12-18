@@ -3214,3 +3214,87 @@ test("deploy/thermite includes templates, system, explorer, analytics, and dashb
   ]);
   assert.equal(checkGroups.status, 0, checkGroups.stderr);
 });
+
+test("Track A (A3/A7): deploy/compose.p2p-udp.yaml override and join.sh CLI version-drift / --refresh-cli / --device-plugin dry-run", async () => {
+  const udpCompose = await readFile(repoFile("deploy/compose.p2p-udp.yaml"), "utf8");
+  assert.match(
+    udpCompose,
+    /THERMITE_P2P_UDP_PORT_RANGE:\s*"\$\{THERMITE_P2P_UDP_PORT_RANGE:-49160-49191\}"/,
+  );
+  assert.match(udpCompose, /49160-49191\}\/udp/);
+
+  const dir = await mkdtemp(join(tmpdir(), "thermite-track-a-join-"));
+  try {
+    const appDir = join(dir, "app");
+    const binDir = join(dir, "bin");
+    await mkdir(join(appDir, "packages", "runner"), { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await writeFile(
+      join(appDir, "packages", "runner", "package.json"),
+      JSON.stringify({ name: "@thermite/runner", version: "1.0.0-alpha.0" }),
+      "utf8",
+    );
+    const fakeBin = join(binDir, "thermite");
+    await writeFile(fakeBin, `#!/bin/sh\nexec node '${appDir}/packages/cli/src/bin.ts' "$@"\n`, {
+      mode: 0o755,
+    });
+
+    // Version mismatch detected in --dry-run without executing the CLI
+    const drift = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "https://control.example",
+        "--token",
+        "thm_join_drift",
+        "--version",
+        "v1.0.0-alpha.1",
+        "--device-plugin",
+        "device-rocm",
+        "--dry-run",
+      ],
+      { env: { ...process.env, THERMITE_BIN: fakeBin, THERMITE_RUNNER_APP_DIR: appDir } },
+    );
+    assert.equal(drift.status, 0, drift.stderr);
+    assert.match(drift.stdout, /installed v1\.0\.0-alpha\.0, requested v1\.0\.0-alpha\.1/);
+    assert.match(drift.stdout, /--refresh-cli/);
+    assert.match(drift.stdout, /--device-plugin device-rocm/);
+
+    // --refresh-cli overrides reusing existing CLI
+    const refresh = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "https://control.example",
+        "--token",
+        "thm_join_refresh",
+        "--version",
+        "v1.0.0-alpha.1",
+        "--refresh-cli",
+        "--dry-run",
+      ],
+      { env: { ...process.env, THERMITE_BIN: fakeBin, THERMITE_RUNNER_APP_DIR: appDir } },
+    );
+    assert.equal(refresh.status, 0, refresh.stderr);
+    assert.match(refresh.stdout, /refresh bundle from.*--refresh-cli/);
+
+    // Invalid --device-plugin slug rejected cleanly
+    const badSlug = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "https://control.example",
+        "--token",
+        "thm_join_bad",
+        "--device-plugin",
+        "../bad",
+        "--dry-run",
+      ],
+      { env: { ...process.env, THERMITE_BIN: fakeBin } },
+    );
+    assert.notEqual(badSlug.status, 0);
+    assert.match(badSlug.stderr, /Invalid --device-plugin/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -78,21 +78,62 @@ type CS1 = {
   peerId?: S;
   pairToken?: S;
 };
-type CS2 = { turnUrl?: S; iceServers?: readonly S[]; bindAddress?: S; iceTimeoutMs?: number };
+export const DEFAULT_DIRECT_TIMEOUT_MS = 3_000;
+export const DEFAULT_OVERLAY_TIMEOUT_MS = 6_000;
+
+export type ProbeHealthResult = R<{
+  ok: boolean;
+  elapsedMs: number;
+  status?: number;
+  code?: S;
+  reason?: S;
+  natsUrl?: S;
+}>;
+export type ProbeAttempt = R<{
+  transport: "direct" | "tailscale" | "wireguard";
+  url: S;
+  ok: boolean;
+  elapsedMs: number;
+  status?: number;
+  code?: S;
+  reason?: S;
+}>;
+
+type CS2 = {
+  turnUrl?: S;
+  iceServers?: readonly S[];
+  bindAddress?: S;
+  udpPortRange?: S;
+  iceTimeoutMs?: number;
+};
 export type ConnectSignalOptions = R<CS1 & CS2>;
 export type NegotiatedTransport =
-  | R<{ kind: "direct" | "tailscale" | "wireguard"; transportLabel: S; controlUrl: S }>
+  | R<{
+      kind: "direct" | "tailscale" | "wireguard";
+      transportLabel: S;
+      controlUrl: S;
+      natsUrl?: S;
+    }>
   | R<{ kind: "webrtc"; transportLabel: "WebRTC P2P"; session: W.WebRtcPeerSession }>;
 type WF1 = { payload: K.PairTokenPayloadV1; via: JoinViaMode; signalUrl?: S; turnUrl?: S };
 type WF2 = { directTimeoutMs?: number; overlayTimeoutMs?: number; iceTimeoutMs?: number };
 type WF3 = {
   probeHttp?: (url: S, timeoutMs: number) => Promise<boolean>;
+  probeHealth?: (url: S, timeoutMs: number) => Promise<ProbeHealthResult>;
+  fetchImpl?: typeof fetch;
   connectWebRtc?: () => Promise<W.WebRtcPeerSession>;
   prepareTailscale?: () => Promise<void>;
 };
 export type WaterfallOptions = R<WF1 & WF2 & WF3>;
 type PR1 = { pair: S; via: JoinViaMode; signalUrl?: S; turn?: S; tailscaleAuthKeyFile?: S };
-type PR2 = { name?: S; configDir: S; wallMode?: "container" | "host"; skipService: boolean };
+type PR2 = {
+  name?: S;
+  configDir: S;
+  wallMode?: "container" | "host";
+  allowedDevices?: readonly S[];
+  devicePluginSlugs?: readonly S[];
+  skipService: boolean;
+};
 type PR3 = {
   tailscaleBringUp?: (authKeyFile: S) => Promise<unknown>;
   loadPluginModule?: (
@@ -135,10 +176,88 @@ export function formatMissingTailscalePluginDiagnostic(authKeyFile: S): S {
   ].join(" ");
 }
 
-export function formatSymmetricNatDiagnostic(cause?: S): S {
+const sanitizeProbeUrl = (raw: S): S => {
+  const u = URL.parse(raw);
+  return u ? `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}` : raw;
+};
+
+function classifyFetchError(err: unknown): { code?: S; reason: S } {
+  const rec = (v: unknown) => (v && typeof v === "object" ? (v as Record<S, unknown>) : undefined);
+  const e0 = rec(err);
+  const e1 = rec(e0?.cause);
+  const e2 = rec(e1?.cause);
+  const name = typeof e0?.name === "string" ? e0.name : "";
+  const rawCode =
+    (typeof e2?.code === "string" && e2.code) ||
+    (typeof e1?.code === "string" && e1.code) ||
+    (typeof e0?.code === "string" && e0.code) ||
+    (name === "TimeoutError" || name === "AbortError" ? "TIMEOUT" : undefined);
+  const rawMsg =
+    (typeof e2?.message === "string" && e2.message) ||
+    (typeof e1?.message === "string" && e1.message) ||
+    (typeof e0?.message === "string" && e0.message) ||
+    String(err);
+  const reason = rawMsg.replace(/\s+/g, " ").trim().slice(0, 200) || "request failed";
+  return rawCode ? { code: rawCode, reason } : { reason };
+}
+
+export function formatProbeDiagnostics(attempts: readonly ProbeAttempt[]): S {
+  const failed = attempts.filter((a) => !a.ok);
+  if (!failed.length) return "";
+  const lines = failed.map((a) => {
+    const tag = a.code ?? (a.status !== undefined ? `HTTP ${a.status}` : "unreachable");
+    const detail = a.reason ? `: ${a.reason}` : "";
+    return `  - ${a.transport} ${sanitizeProbeUrl(a.url)} — ${tag} (${a.elapsedMs}ms)${detail}`;
+  });
+  const hints = new Set<S>();
+  for (const a of failed) {
+    const c = (a.code ?? "").toUpperCase();
+    const r = a.reason ?? "";
+    if (c === "ENOTFOUND" || c === "EAI_AGAIN" || /\bENOTFOUND\b/i.test(r)) {
+      hints.add(
+        a.transport === "tailscale"
+          ? 'DNS lookup failed — check Tailscale MagicDNS and ACL tags on this host ("tailscale status").'
+          : "DNS lookup failed — verify the Control hostname is resolvable from this machine.",
+      );
+    } else if (
+      c === "TIMEOUT" ||
+      c === "ETIMEDOUT" ||
+      c.includes("TIMEOUT") ||
+      /timed?\s*out/i.test(r)
+    ) {
+      hints.add(
+        "Health probe timed out — verify firewall rules, host reachability, and overlay tunnel status.",
+      );
+    } else if (c === "ECONNREFUSED" || /\bECONNREFUSED\b/i.test(r)) {
+      hints.add(
+        "Connection refused — verify Control is listening on the configured host and port.",
+      );
+    } else if (
+      c.startsWith("CERT_") ||
+      c.startsWith("ERR_TLS_") ||
+      c.includes("SELF_SIGNED") ||
+      c.includes("UNABLE_TO_VERIFY") ||
+      /certificate|tls|ssl/i.test(r)
+    ) {
+      hints.add(
+        "TLS verification failed — verify the Control HTTPS certificate chain or CA trust.",
+      );
+    } else if (a.status !== undefined && a.status >= 400) {
+      hints.add(
+        `Received HTTP ${a.status} from /v1/health — verify reverse proxy routing and Control health.`,
+      );
+    }
+  }
+  const hintLines = [...hints].map((h) => `  Hint: ${h}`);
+  return [...lines, ...hintLines].join("\n");
+}
+
+export function formatSymmetricNatDiagnostic(cause?: S, attempts: readonly ProbeAttempt[] = []): S {
   const d = cause ? ` (${cause})` : "";
+  const prior = formatProbeDiagnostics(attempts);
   return [
     `Direct UDP blocked or symmetric NAT${d} — Thermite never relays your code or traffic through our servers.`,
+    ...(prior ? ["Prior direct/overlay attempts:", prior] : []),
     "Choose a private fallback under your control:",
     "  (a) Tailscale:       thermite join --via tailscale --pair <pair-token>",
     "  (b) WireGuard:       thermite join --via wireguard --pair <pair-token>",
@@ -162,42 +281,110 @@ const overlayUrl = (hint: K.WgHint | undefined, want: "tailscale" | "wireguard")
   const host = want === "wireguard" ? raw.replace(/\/\d+$/, "") : raw;
   return host ? `http://${host}:8800` : null;
 };
-async function probeHealthInfo(
+export async function probeHealthInfo(
   baseUrl: S,
   timeoutMs: number,
   fetchFn = fetch,
-): Promise<{ ok: boolean; natsUrl?: S }> {
+): Promise<ProbeHealthResult> {
+  const started = Date.now();
   try {
     const r = await fetchFn(`${baseUrl.replace(/\/+$/, "")}/v1/health`, {
       method: "GET",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!r.ok) return { ok: false };
+    const elapsedMs = Math.max(0, Date.now() - started);
+    if (!r.ok) {
+      return {
+        ok: false,
+        status: r.status,
+        reason: `HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ""}`,
+        elapsedMs,
+      };
+    }
     const b = (await r.json()) as { ok?: boolean; natsUrl?: S };
-    return { ok: b.ok === true, ...(typeof b.natsUrl === "string" ? { natsUrl: b.natsUrl } : {}) };
-  } catch {
-    return { ok: false };
+    if (b.ok !== true) {
+      return {
+        ok: false,
+        status: r.status,
+        reason: "Control /v1/health reported ok=false",
+        elapsedMs,
+      };
+    }
+    return {
+      ok: true,
+      status: r.status,
+      elapsedMs,
+      ...(typeof b.natsUrl === "string" ? { natsUrl: b.natsUrl } : {}),
+    };
+  } catch (err) {
+    const elapsedMs = Math.max(0, Date.now() - started);
+    const { code, reason } = classifyFetchError(err);
+    return { ok: false, ...(code ? { code } : {}), reason, elapsedMs };
   }
 }
-const defaultProbeHttp = async (baseUrl: S, timeoutMs: number, fetchFn = fetch) =>
-  (await probeHealthInfo(baseUrl, timeoutMs, fetchFn)).ok;
 
 export async function negotiateTransportWaterfall(
   opts: WaterfallOptions,
 ): Promise<NegotiatedTransport> {
-  const probe = opts.probeHttp ?? ((u, ms) => defaultProbeHttp(u, ms));
-  const [dMs, oMs] = [opts.directTimeoutMs ?? 1_500, opts.overlayTimeoutMs ?? 1_500];
+  const probeHttp = opts.probeHttp;
+  const probe: (u: S, ms: number) => Promise<ProbeHealthResult> = opts.probeHealth
+    ? opts.probeHealth
+    : probeHttp
+      ? async (u, ms) => {
+          const started = Date.now();
+          const ok = await probeHttp(u, ms);
+          const elapsedMs = Math.max(0, Date.now() - started);
+          return ok
+            ? { ok: true, elapsedMs }
+            : { ok: false, elapsedMs, reason: "health probe failed" };
+        }
+      : (u, ms) => probeHealthInfo(u, ms, opts.fetchImpl ?? fetch);
+  const [dMs, oMs] = [
+    opts.directTimeoutMs ?? DEFAULT_DIRECT_TIMEOUT_MS,
+    opts.overlayTimeoutMs ?? DEFAULT_OVERLAY_TIMEOUT_MS,
+  ];
+  const attempts: ProbeAttempt[] = [];
+  const runProbe = async (
+    transport: ProbeAttempt["transport"],
+    base: S,
+    ms: number,
+  ): Promise<ProbeHealthResult> => {
+    const res = await probe(base, ms);
+    attempts.push({
+      transport,
+      url: base,
+      ok: res.ok,
+      elapsedMs: res.elapsedMs,
+      ...(res.status !== undefined ? { status: res.status } : {}),
+      ...(res.code ? { code: res.code } : {}),
+      ...(res.reason ? { reason: res.reason } : {}),
+    });
+    return res;
+  };
   if (opts.via === "auto" || opts.via === "direct") {
     const seen = new Set<S>();
     for (const raw of opts.payload.directUrls) {
       const base = toHealthUrl(raw);
       if (!base || seen.has(base)) continue;
       seen.add(base);
-      if (await probe(base, dMs))
-        return { kind: "direct", transportLabel: "Direct NATS", controlUrl: base };
+      const res = await runProbe("direct", base, dMs);
+      if (res.ok) {
+        return {
+          kind: "direct",
+          transportLabel: "Direct NATS",
+          controlUrl: base,
+          ...(res.natsUrl ? { natsUrl: res.natsUrl } : {}),
+        };
+      }
     }
-    if (opts.via === "direct")
-      throw new Error("Control unreachable over Direct NATS URLs (--via direct).");
+    if (opts.via === "direct") {
+      const diag = formatProbeDiagnostics(attempts);
+      throw new Error(
+        diag
+          ? `Control unreachable over Direct NATS URLs (--via direct):\n${diag}`
+          : "Control unreachable over Direct NATS URLs (--via direct): no direct Control URLs were included in the pair token. Save LAN or Public URL in Setup › P2P Runners and mint a new token.",
+      );
+    }
   }
   if (opts.via === "auto" || opts.via === "tailscale" || opts.via === "wireguard") {
     const ord: readonly ("tailscale" | "wireguard")[] =
@@ -211,22 +398,37 @@ export async function negotiateTransportWaterfall(
     for (const k of ord) {
       if (k === "tailscale" && opts.prepareTailscale) await opts.prepareTailscale();
       const base = overlayUrl(opts.payload.wgHint, k);
-      if (base && (await probe(base, oMs))) {
+      if (!base) continue;
+      const res = await runProbe(k, base, oMs);
+      if (res.ok) {
         const transportLabel = k === "tailscale" ? "Tailscale" : "WireGuard";
-        return { kind: k, transportLabel, controlUrl: base };
+        return {
+          kind: k,
+          transportLabel,
+          controlUrl: base,
+          ...(res.natsUrl ? { natsUrl: res.natsUrl } : {}),
+        };
       }
     }
     if (opts.via === "tailscale" || opts.via === "wireguard") {
       const cmd = opts.via === "tailscale" ? "tailscale status" : "wg-quick up thermite0";
-      throw new Error(`Control unreachable over ${opts.via}. Verify "${cmd}" or use --via auto.`);
+      const diag = formatProbeDiagnostics(attempts);
+      throw new Error(
+        diag
+          ? `Control unreachable over ${opts.via}:\n${diag}\nVerify "${cmd}" or use --via auto.`
+          : `Control unreachable over ${opts.via}: no ${opts.via} Control address was included in the pair token. Save it in Setup › P2P Runners, mint a new token, or verify "${cmd}".`,
+      );
     }
   }
-  if (!opts.connectWebRtc) throw new Error(formatSymmetricNatDiagnostic("no WebRTC connector"));
+  if (!opts.connectWebRtc)
+    throw new Error(formatSymmetricNatDiagnostic("no WebRTC connector", attempts));
   try {
     return { kind: "webrtc", transportLabel: "WebRTC P2P", session: await opts.connectWebRtc() };
   } catch (e) {
     if (e instanceof SignalHandshakeError) throw e;
-    throw new Error(formatSymmetricNatDiagnostic(e instanceof Error ? e.message : String(e)));
+    throw new Error(
+      formatSymmetricNatDiagnostic(e instanceof Error ? e.message : String(e), attempts),
+    );
   }
 }
 
@@ -390,6 +592,7 @@ export async function connectWebRtcOverSignal(
       iceServers: opts.iceServers,
       turnUrl: opts.turnUrl,
       bindAddress: opts.bindAddress,
+      ...(opts.udpPortRange ? { udpPortRange: opts.udpPortRange } : {}),
       iceTimeoutMs: timeoutMs,
       signals: {
         onLocalDescription: (sdp, type) => {
@@ -428,7 +631,11 @@ export async function connectWebRtcOverSignal(
     if (e instanceof SignalHandshakeError) throw e;
     const base = e instanceof Error ? e.message : String(e);
     const stats = `answer=${answerReceived ? "yes" : "no"}, localIce=${localIce}[${localSrflx} srflx], remoteIce=${remoteIce}[${remoteSrflx} srflx]`;
-    throw new Error(`${base} [${stats}]`);
+    const natHint =
+      answerReceived && remoteSrflx <= 1 && remoteIce <= 2
+        ? " — if Control runs in Docker/Podman, configure THERMITE_P2P_UDP_PORT_RANGE + deploy/compose.p2p-udp.yaml or use Direct/Tailscale"
+        : "";
+    throw new Error(`${base} [${stats}]${natHint}`);
   }
 }
 
@@ -708,9 +915,10 @@ export const createRunnerTransport: RunnerTransportFactory = async (opts) => {
     ? c.directUrls.filter((x): x is S => typeof x === "string")
     : [];
   const wgHint = c.wgHint && typeof c.wgHint === "object" ? (c.wgHint as K.WgHint) : undefined;
-  const [turnUrl, bindAddress, pPath, pairToken] = [
+  const [turnUrl, bindAddress, udpPortRange, pPath, pairToken] = [
     str("turnUrl"),
     str("bindAddress"),
+    str("udpPortRange"),
     str("peerKeyPath"),
     str("pairToken"),
   ];
@@ -735,6 +943,7 @@ export const createRunnerTransport: RunnerTransportFactory = async (opts) => {
       ...(pairToken ? { pairToken } : {}),
       turnUrl,
       bindAddress,
+      ...(udpPortRange ? { udpPortRange } : {}),
       iceTimeoutMs,
     });
   const chosen = await negotiateTransportWaterfall({
@@ -745,14 +954,13 @@ export const createRunnerTransport: RunnerTransportFactory = async (opts) => {
     iceTimeoutMs,
     connectWebRtc: dialWebRtc,
   });
-  // H3: preserve chosen.controlUrl (and discovered natsUrl) so daemon never dials stale 127.0.0.1:<oldPort>.
+  // H3: preserve chosen.controlUrl (and discovered natsUrl from the winning probe without re-probing).
   if (chosen.kind !== "webrtc") {
-    const info = await probeHealthInfo(chosen.controlUrl, 1_500);
     return {
       transportLabel: chosen.transportLabel,
       loopbackControlUrl: chosen.controlUrl,
       forceControlGitProxy: true,
-      ...(info.natsUrl ? { natsUrlOverride: info.natsUrl } : {}),
+      ...(chosen.natsUrl ? { natsUrlOverride: chosen.natsUrl } : {}),
       close: async () => {},
     } satisfies ActiveRunnerTransport;
   }
@@ -784,6 +992,7 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
   const peerKeyPath = join(opts.configDir, "p2p-key.json");
   const identity = await peerIdentity(peerKeyPath);
   const bindAddress = opts.ctx.io.env.THERMITE_P2P_BIND_ADDRESS?.trim() || undefined;
+  const udpPortRange = opts.ctx.io.env.THERMITE_P2P_UDP_PORT_RANGE?.trim() || undefined;
   const rawTsAuthKeyFile = opts.tailscaleAuthKeyFile;
   const hasTsAuthKeyFile = Boolean(rawTsAuthKeyFile && rawTsAuthKeyFile.trim().length > 0);
   const writeErr = opts.ctx.io.stderr ?? ((s: S) => void process.stderr.write(s));
@@ -810,7 +1019,7 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
     via: opts.via,
     signalUrl,
     turnUrl: opts.turn,
-    probeHttp: (u, ms) => defaultProbeHttp(u, ms, opts.ctx.io.fetch),
+    fetchImpl: opts.ctx.io.fetch,
     ...(prepareTailscale ? { prepareTailscale } : {}),
     connectWebRtc: () =>
       connectWebRtcOverSignal({
@@ -820,6 +1029,7 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
         pairToken: opts.pair,
         turnUrl: opts.turn,
         bindAddress,
+        ...(udpPortRange ? { udpPortRange } : {}),
       }),
   });
   const transport = {
@@ -834,6 +1044,7 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
       ...(payload.wgHint ? { wgHint: payload.wgHint } : {}),
       ...(opts.turn ? { turnUrl: opts.turn } : {}),
       ...(bindAddress ? { bindAddress } : {}),
+      ...(udpPortRange ? { udpPortRange } : {}),
       peerKeyPath,
     },
   };
@@ -843,6 +1054,8 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
     skipService: opts.skipService,
     ...(opts.name ? { name: opts.name } : {}),
     ...(opts.wallMode ? { wallMode: opts.wallMode } : {}),
+    ...(opts.allowedDevices?.length ? { allowedDevices: opts.allowedDevices } : {}),
+    ...(opts.devicePluginSlugs?.length ? { devicePluginSlugs: opts.devicePluginSlugs } : {}),
     fetchImpl: opts.ctx.io.fetch,
   };
   if (chosen.kind === "webrtc") {
