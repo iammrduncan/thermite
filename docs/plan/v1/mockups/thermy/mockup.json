@@ -1,0 +1,243 @@
+{
+  "id": "thermy",
+  "title": "Full fxbot Thermy Plugin, Email-Style Inbox & Morning Home Models",
+  "summary": "Compares 4 Home ↔ Thermy integration models (Morning Desk -> Lift into Thermy, Unified Morphing Canvas with zero duplicate Thermy tab, Chief-of-Staff Desk with real overnight suggested moves, and v3 Live Chat Split) alongside full fxbot bot plugins/library/memories and email-style Inbox.",
+  "phaseDoc": "docs/plan/v1/phases/thermy.md",
+  "baseCommit": "c95803e72bc4062c27f8ad64f84c2ba7b7702ca6",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "home",
+      "label": "1. Home",
+      "hash": "#/"
+    },
+    {
+      "id": "inbox",
+      "label": "2. Inbox",
+      "hash": "#/plugins/inbox"
+    },
+    {
+      "id": "thermy",
+      "label": "3. Thermy",
+      "hash": "#/plugins/thermy"
+    },
+    {
+      "id": "corner",
+      "label": "4. Corner (⌘J)",
+      "hash": "#/runs/run_goal_cuda?thermyCorner=1"
+    },
+    {
+      "id": "setup",
+      "label": "5. Setup › Thermy",
+      "hash": "#/setup/thermy"
+    },
+    {
+      "id": "plugins",
+      "label": "6. Plugins",
+      "hash": "#/setup/plugins"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "homeLayout",
+      "label": "Home",
+      "options": [
+        {
+          "value": "morning-desk",
+          "label": "1. Morning Desk"
+        },
+        {
+          "value": "unified-morph",
+          "label": "2. Unified Canvas"
+        },
+        {
+          "value": "chief-of-staff",
+          "label": "3. Chief of Staff"
+        },
+        {
+          "value": "split-live-chat",
+          "label": "4. Live Chat Split"
+        }
+      ],
+      "defaultValue": "morning-desk"
+    },
+    {
+      "id": "thermyState",
+      "label": "State",
+      "options": [
+        {
+          "value": "active-ask",
+          "label": "Active + Ask"
+        },
+        {
+          "value": "auto-mode",
+          "label": "Auto Mode"
+        },
+        {
+          "value": "fresh-empty",
+          "label": "Fresh"
+        },
+        {
+          "value": "no-model",
+          "label": "No Model"
+        }
+      ],
+      "defaultValue": "active-ask"
+    }
+  ],
+  "notes": [
+    {
+      "paths": [
+        "#/",
+        "#/home"
+      ],
+      "when": {
+        "homeLayout": "morning-desk"
+      },
+      "title": "Model 1 — Morning Desk → Seamless Lift into Thermy (Lovable × Lab Chief-of-Staff)",
+      "surface": "packages/ui/src/app/HomeView.tsx (home.main) → #/plugins/thermy",
+      "slots": [
+        "home.main"
+      ],
+      "whatChanges": "Home is always fresh and calm — never yesterday's 40-message chat scroll. Left 2/3 shows Thermy's 2-sentence overnight briefing with clickable run/Inbox links, one ignition composer, and 3 quiet recent threads. Sending a prompt or clicking a thread lifts smoothly into the full Thermy screen (#/plugins/thermy). Right 1/3 puts Active runs on top and compact Inbox subjects below.",
+      "why": "Gives Home (start your day & dispatch), Inbox (async decisions), and Thermy (deep multi-turn work + Library/Memories) three crystal-clear, non-overlapping jobs.",
+      "checks": [
+        "Type a prompt in the Home ignition composer and hit Enter — watch it lift cleanly into Thermy (#/plugins/thermy).",
+        "Click any recent thread to resume it in Thermy, or click an Inbox row to open that message directly in Inbox."
+      ],
+      "openQuestion": "Compare Model 1 (Home -> lifts into Thermy) vs Model 2 (Home IS Thermy, zero duplicate nav item) vs Model 3 (Chief of Staff)."
+    },
+    {
+      "paths": [
+        "#/",
+        "#/home"
+      ],
+      "when": {
+        "homeLayout": "unified-morph"
+      },
+      "title": "Model 2 — Unified Morphing Canvas (Home IS Thermy · Zero Duplicate Sidebar Tab)",
+      "surface": "packages/ui/src/app/HomeView.tsx (home.main) · hides duplicate Thermy nav item",
+      "slots": [
+        "home.main"
+      ],
+      "whatChanges": "Removes Thermy as a separate sidebar page so there is zero split between 'Home Thermy' and 'Thermy page'. Home starts on the calm Morning Desk; typing a prompt or clicking a thread morphs the left pane in-place into your live fxbot conversation (with a quiet '← Morning desk' return). The right rail switches cleanly between Lab (Active runs + Inbox) and Details / Library / Memories — or collapses completely for full-width focus.",
+      "why": "Eliminates route duplication completely: one canvas handles your 8 AM briefing, live lab status, and deep fxbot sessions without leaving Home.",
+      "checks": [
+        "Notice the sidebar automatically hides the duplicate 'Thermy' tab when Model 2 is selected.",
+        "Type a prompt or click a recent thread — Home morphs in-place into live chat; click '← Morning desk' to return.",
+        "Switch the right panel tabs between Lab (Active runs + Inbox), Details, Library, and Memories, or collapse the panel with the top-right toggle."
+      ]
+    },
+    {
+      "paths": [
+        "#/",
+        "#/home"
+      ],
+      "when": {
+        "homeLayout": "chief-of-staff"
+      },
+      "title": "Model 3 — Chief-of-Staff Desk (Proactive Overnight Agenda + Ignition)",
+      "surface": "packages/ui/src/app/HomeView.tsx (home.main)",
+      "slots": [
+        "home.main"
+      ],
+      "whatChanges": "Single centered editorial column designed for your 8 AM coffee check-in: Thermy's overnight synthesis ('since 11:40 PM') + Ignition Composer, followed by 3 flat, real state-derived Suggested next moves ('Review in Inbox', 'Ask Thermy why', 'Draft campaign'), then full Active runs on top and Inbox below.",
+      "why": "Moves beyond a passive empty prompt box — Thermy meets you with concrete next moves grounded strictly in real overnight lab state.",
+      "checks": [
+        "Click 'Review in Inbox', 'Ask Thermy why', or 'Draft campaign' under Suggested next moves to watch each flow straight into Inbox or a pre-seeded Thermy session."
+      ]
+    },
+    {
+      "paths": [
+        "#/",
+        "#/home"
+      ],
+      "when": {
+        "homeLayout": "split-live-chat"
+      },
+      "title": "Model 4 (v3 Baseline) — 2/3 Live Chat + 1/3 Active Runs & Inbox",
+      "surface": "packages/ui/src/app/HomeView.tsx (home.main)",
+      "slots": [
+        "home.main"
+      ],
+      "whatChanges": "Keeps the v3 live conversation directly inside Home's left 2/3 paired with Active runs (top) and Inbox summary (below) for direct A/B comparison against Models 1–3.",
+      "why": "Lets you compare live-chat-on-Home directly against Morning Desk, Unified Morphing Canvas, and Chief of Staff in one click.",
+      "checks": [
+        "Toggle between 1. Morning Desk, 2. Unified Canvas, 3. Chief of Staff, and 4. Live Chat Split in the top bar."
+      ]
+    },
+    {
+      "paths": [
+        "#/plugins/inbox"
+      ],
+      "title": "Email-Style Inbox from Thermy (#/plugins/inbox)",
+      "surface": "packages/ui/src/App.tsx (nav.item + live unread badge) · thermy plugin UI",
+      "slots": [
+        "nav.item (#/plugins/inbox)"
+      ],
+      "whatChanges": "Full two-pane email-style Inbox for all Thermite Needs you items sent from Thermy: Open / Unread / Resolved / All filters, subject + body + evidence excerpt, Mark read / unread / all read, direct 1-click actions, AND a direct Reply composer that turns any Inbox item into a live fxbot Thermy session over that blocker.",
+      "why": "Gives async holds and proposals proper subject/body triage and turns any follow-up question into a real Thermy session.",
+      "checks": [
+        "Reply inside any message to spawn a live Thermy session right inside Inbox, then click Open in Thermy."
+      ]
+    },
+    {
+      "paths": [
+        "#/plugins/thermy"
+      ],
+      "title": "Full fxbot Thermy Workbench (#/plugins/thermy)",
+      "surface": "packages/ui/src/App.tsx (nav.item) · thermy plugin UI",
+      "slots": [
+        "nav.item (#/plugins/thermy)"
+      ],
+      "whatChanges": "Full fxbot bot workspace: attachments, inline $skill picker, Shield permissions dialog, neutral docked permission card, and collapsible right panel with Details, Library, and Memories.",
+      "why": "Dedicated deep workspace for multi-turn research work (used by Models 1, 3, and 4; merged into Home in Model 2).",
+      "checks": [
+        "Test Details / Library / Memories tabs and type '$' for the inline skill picker."
+      ]
+    },
+    {
+      "pathPrefix": "#/runs/",
+      "title": "Page-Aware Corner Popover (shell.corner · ⌘J / Ctrl+J)",
+      "surface": "packages/ui/src/App.tsx (shell.corner mount + ⌘J + auto-close on chat/inbox routes)",
+      "slots": [
+        "shell.corner"
+      ],
+      "whatChanges": "Single slim header popover on non-chat pages; automatically closes and stays unmounted on Home, Inbox, and Thermy.",
+      "why": "Zero duplicate overlapping chats while keeping ⌘J instant on Runs, Compute, Knowledge, and Explorer.",
+      "checks": [
+        "Press ⌘J / Ctrl+J on a Run page, then return to Home or Inbox to confirm auto-close."
+      ]
+    },
+    {
+      "paths": [
+        "#/setup/thermy"
+      ],
+      "title": "Setup › Thermy — General, Full fxbot Bot Plugins & Memories",
+      "surface": "packages/ui/src/app/SetupView.tsx (setup.section slot)",
+      "slots": [
+        "setup.section"
+      ],
+      "whatChanges": "Three clean Magnesium tabs: General (model, effort, instructions, Ask/Auto/Yolo permissions + allow rules), Bot plugins (Installed switches + Browse fxbot registry / MCP / skills.sh + Add from repository), and Memories.",
+      "why": "True full fxbot bot configuration inside Thermite.",
+      "checks": [
+        "Open Bot plugins, toggle plugins, and install discord or a custom GitHub repo from Browse."
+      ]
+    },
+    {
+      "paths": [
+        "#/setup/plugins"
+      ],
+      "title": "Core Thermy Plugin in Setup › Plugins",
+      "surface": "packages/ui/src/app/SetupView.tsx",
+      "slots": [
+        "Core IA: Setup › Plugins"
+      ],
+      "whatChanges": "Lists thermy with a Core badge (core: true, defaultEnabled: true) and zero Disable/Uninstall buttons.",
+      "why": "Matches bundled core plugins dashboards and notebooks.",
+      "checks": [
+        "Verify thermy displays the Core badge with no Disable or Uninstall button."
+      ]
+    }
+  ]
+}

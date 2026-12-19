@@ -1,0 +1,465 @@
+diff --git a/packages/ui/src/App.tsx b/packages/ui/src/App.tsx
+index 85a84ef..9a94f20 100644
+--- a/packages/ui/src/App.tsx
++++ b/packages/ui/src/App.tsx
+@@ -28,8 +28,10 @@ import {
+   isPluginTabVisibleInNav,
+   loadModule,
+   PluginErrorBoundary,
++  type PluginRouteContext,
+   type PluginTabSpec,
+   unregisterPlugin,
++  usePluginSlots,
+   usePluginTabs,
+ } from "./app/plugin-bridge.ts";
+ import { RunView } from "./app/RunView.tsx";
+@@ -99,9 +101,22 @@ function clearPluginThemeDom() {
+ 
+ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
+   const href = `#/plugins/${encodeURIComponent(tab.id)}`;
++  const End = tab.endComponent;
++  const end = End ? <End /> : undefined;
++  if (tab.iconNode) {
++    return (
++      <M.NavLine href={href} iconNode={tab.iconNode} label={tab.label} chosen={chosen} end={end} />
++    );
++  }
+   if (tab.icon) {
+     return (
+-      <M.NavLine href={href} icon={tab.icon as LucideIcon} label={tab.label} chosen={chosen} />
++      <M.NavLine
++        href={href}
++        icon={tab.icon as LucideIcon}
++        label={tab.label}
++        chosen={chosen}
++        end={end}
++      />
+     );
+   }
+   return (
+@@ -110,6 +125,7 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
+       iconNode={<M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />}
+       label={tab.label}
+       chosen={chosen}
++      end={end}
+     />
+   );
+ }
+@@ -327,6 +343,8 @@ export function PluginTabHost({
+ export function App() {
+   const client = useMemo(() => Api.createAppClient(), []);
+   const pluginTabs = usePluginTabs();
++  const cornerSlots = usePluginSlots("shell.corner");
++  const [cornerOpen, setCornerOpen] = useState(false);
+   const [theme, setTheme] = useState(readTheme);
+   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
+   const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
+@@ -651,6 +669,33 @@ export function App() {
+     return () => window.removeEventListener("hashchange", sync);
+   }, []);
+ 
++  const isInlineChatRoute =
++    route.kind === "home" ||
++    (route.kind === "plugin" && (route.pluginId === "thermy" || route.pluginId === "inbox"));
++
++  useEffect(() => {
++    if (isInlineChatRoute && cornerOpen) setCornerOpen(false);
++  }, [isInlineChatRoute, cornerOpen]);
++
++  useEffect(() => {
++    if (cornerSlots.length === 0) return;
++    const onKeyDown = (ev: KeyboardEvent) => {
++      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "j") {
++        ev.preventDefault();
++        if (isInlineChatRoute) {
++          const box = document.querySelector<HTMLTextAreaElement>(
++            '[data-thermy-composer="inline"]',
++          );
++          box?.focus();
++          return;
++        }
++        setCornerOpen((prev) => !prev);
++      }
++    };
++    window.addEventListener("keydown", onKeyDown);
++    return () => window.removeEventListener("keydown", onKeyDown);
++  }, [cornerSlots.length, isInlineChatRoute]);
++
+   const navigate = useCallback((hash: string) => {
+     window.location.hash = hash;
+     setRoute(parseHash(hash));
+@@ -730,6 +775,41 @@ export function App() {
+     });
+   }, []);
+ 
++  const routeContext: PluginRouteContext = useMemo(() => {
++    const hash = window.location.hash || "#/";
++    if (route.kind === "run") {
++      const matched = recentRuns.find((r) => r.runId === route.runId);
++      const label = matched?.campaignName
++        ? `${matched.campaignName} · ${route.runId}`
++        : route.runId;
++      return { kind: "run", hash, label, runId: route.runId };
++    }
++    if (route.kind === "machine") {
++      return { kind: "machine", hash, label: route.machineId, machineId: route.machineId };
++    }
++    if (route.kind === "plugin") {
++      const tab = pluginTabs.find((t) => t.id === route.pluginId);
++      return { kind: "plugin", hash, label: tab?.label ?? route.pluginId, pluginId: route.pluginId };
++    }
++    if (route.kind === "setup") {
++      return {
++        kind: "setup",
++        hash,
++        label: route.section ? `Setup › ${route.section}` : "Setup",
++        ...(route.section ? { setupSection: route.section } : {}),
++      };
++    }
++    const labels: Record<string, string> = {
++      home: "Home",
++      compute: "Compute",
++      knowledge: "Knowledge",
++      explorer: "Explorer",
++      campaigns: route.kind === "campaigns" && route.isNew ? "New campaign" : "Campaigns",
++      profile: "Profile",
++    };
++    return { kind: route.kind, hash, label: labels[route.kind] ?? route.kind };
++  }, [pluginTabs, recentRuns, route]);
++
+   if (bootErr)
+     return (
+       <M.Alone>
+@@ -756,6 +836,9 @@ export function App() {
+   }
+ 
+   const visiblePluginTabs = pluginTabs.filter(isPluginTabVisibleInNav);
++  const primaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection === "primary");
++  const secondaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection !== "primary");
++  const hasInboxTab = visiblePluginTabs.some((t) => t.id === "inbox");
+ 
+   return (
+     <M.Frame
+@@ -769,8 +852,15 @@ export function App() {
+             icon={HomeIcon}
+             label="Home"
+             chosen={route.kind === "home"}
+-            end={openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
++            end={!hasInboxTab && openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
+           />
++          {primaryPluginTabs.map((t) => (
++            <PluginNavLine
++              key={`p-${t.id}`}
++              tab={t}
++              chosen={route.kind === "plugin" && route.pluginId === t.id}
++            />
++          ))}
+           <M.NavLine
+             href="#/compute"
+             icon={CpuIcon}
+@@ -838,10 +928,10 @@ export function App() {
+               })}
+             </M.NavList>
+           )}
+-          {visiblePluginTabs.length > 0 && (
++          {secondaryPluginTabs.length > 0 && (
+             <>
+               <M.NavDivider />
+-              {visiblePluginTabs.map((t) => (
++              {secondaryPluginTabs.map((t) => (
+                 <PluginNavLine
+                   key={`p-${t.id}`}
+                   tab={t}
+@@ -875,6 +965,8 @@ export function App() {
+       {route.kind === "home" && (
+         <HomeView
+           client={client}
++          grant={authMe?.grant ?? null}
++          onNavigate={navigate}
+           onNeedsCount={setOpenNeeds}
+           onSidebarSync={applySidebarSnapshot}
+         />
+@@ -938,6 +1030,20 @@ export function App() {
+           grant={authMe?.grant ?? null}
+         />
+       )}
++      {cornerSlots.length > 0 &&
++        cornerSlots.map((spec) => (
++          <PluginErrorBoundary key={spec.id} pluginName={spec.pluginName}>
++            {spec.render({
++              client,
++              pluginId: spec.id,
++              navigate,
++              grant: authMe?.grant ?? null,
++              routeContext,
++              cornerOpen,
++              onCornerOpenChange: setCornerOpen,
++            })}
++          </PluginErrorBoundary>
++        ))}
+     </M.Frame>
+   );
+ }
+diff --git a/packages/ui/src/app/HomeView.tsx b/packages/ui/src/app/HomeView.tsx
+index b25fe90..167e9b6 100644
+--- a/packages/ui/src/app/HomeView.tsx
++++ b/packages/ui/src/app/HomeView.tsx
+@@ -4,6 +4,11 @@ import { addUsage, type UsageTotals } from "@thermite/core/machine";
+ import { MessageSquareIcon, PlusIcon } from "lucide-react";
+ import { Fragment, useMemo, useState } from "react";
+ import * as Api from "./api.ts";
++import {
++  PluginErrorBoundary,
++  type PluginHomeSlotContext,
++  usePluginSlots,
++} from "./plugin-bridge.ts";
+ import { computeBlockedRunIds } from "./run-breakers.ts";
+ import {
+   eventTone,
+@@ -27,13 +32,18 @@ export interface SidebarSnapshot {
+ 
+ export function HomeView({
+   client,
++  grant,
++  onNavigate,
+   onNeedsCount,
+   onSidebarSync,
+ }: {
+   client: ThermiteClient;
++  grant?: Api.CorePolicyGrant | null;
++  onNavigate?: (hash: string) => void;
+   onNeedsCount?: (n: number) => void;
+   onSidebarSync?: (snap: SidebarSnapshot) => void;
+ }) {
++  const homeSlots = usePluginSlots("home.main");
+   const [notes, setNotes] = useState<Record<string, string>>({});
+   const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({});
+   const [readinessDismissed, setReadinessDismissed] = useState(false);
+@@ -154,7 +164,7 @@ export function HomeView({
+     "Loading overview"
+   );
+ 
+-  return (
++  const defaultHome = (
+     <M.Workbench>
+       <M.WorkbenchBar
+         title="Home"
+@@ -449,4 +459,59 @@ export function HomeView({
+       </main>
+     </M.Workbench>
+   );
++
++  const primaryHomeSlot = homeSlots[0];
++  if (!primaryHomeSlot) return defaultHome;
++
++  const homeContext: PluginHomeSlotContext = {
++    loading: view.loading,
++    error: view.error,
++    actionError: actErr,
++    needs: d?.needs ?? [],
++    runs: d?.runs ?? [],
++    activeRuns,
++    shownRuns,
++    machines: d?.machines ?? [],
++    providers: d?.providers ?? [],
++    events: d?.events ?? [],
++    runNames,
++    waitingRunIds,
++    blockedRunIds,
++    onlineCount,
++    drainingCount,
++    offlineCount,
++    enabledProviders,
++    runningCount,
++    pausedCount,
++    totalAttempts,
++    totalUsage,
++    readinessMissing: missing,
++    readinessDismissed,
++    onDismissReadiness: () => setReadinessDismissed(true),
++    busyNeedId: busyId,
++    notes,
++    openNotes,
++    onNoteChange: (needId, value) => setNotes((p) => ({ ...p, [needId]: value })),
++    onToggleNote: (needId) => setOpenNotes((p) => ({ ...p, [needId]: !p[needId] })),
++    onResolveNeed: (need, resolution) => resolve(need, resolution)(),
++    onReload: () => void view.reload(),
++    onRefresh: () => void view.refresh(),
++  };
++
++  return (
++    <PluginErrorBoundary
++      key={primaryHomeSlot.id}
++      pluginName={primaryHomeSlot.pluginName}
++      fallback={defaultHome}
++    >
++      {primaryHomeSlot.render({
++        client,
++        pluginId: primaryHomeSlot.id,
++        navigate: onNavigate,
++        grant: grant ?? null,
++        homeContext,
++        renderDefault: () => defaultHome,
++      })}
++    </PluginErrorBoundary>
++  );
+ }
+diff --git a/packages/ui/src/app/plugin-bridge.ts b/packages/ui/src/app/plugin-bridge.ts
+index cd0a7b7..333ec31 100644
+--- a/packages/ui/src/app/plugin-bridge.ts
++++ b/packages/ui/src/app/plugin-bridge.ts
+@@ -10,6 +10,8 @@ import {
+ } from "@thermite/core/plugin";
+ import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
+ import ReactDOM from "react-dom";
++import type { UsageTotals } from "@thermite/core/machine";
++import { Thermy } from "../brand/thermy.tsx";
+ import type * as Api from "./api.ts";
+ 
+ export type PluginTabLayout = "screen" | "workbench";
+@@ -21,18 +23,23 @@ export type PluginTabContext = {
+   grant?: Api.CorePolicyGrant | null;
+ };
+ export type MagnesiumChartsModule = typeof import("@iammrduncan/magnesium/charts");
++export type MagnesiumChatModule = typeof import("@iammrduncan/magnesium/chat");
+ export type PluginTabSpec = {
+   id: string;
+   label: string;
+   pluginName: string;
+   icon?: ComponentType<{ className?: string }>;
++  iconNode?: ReactNode;
++  endComponent?: ComponentType;
++  navSection?: "primary" | "plugins";
+   layout?: PluginTabLayout;
+   showInNav?: boolean;
+   visible?: () => boolean;
+   render: (ctx: PluginTabContext) => ReactNode;
+ };
+ export { type CampaignExtensionOverride, type CampaignExtensions, PLUGIN_UI_SLOTS };
+-export type PluginSlotName = PluginUiSlot;
++export type PluginSlotName = PluginUiSlot | "home.main";
++const ALL_PLUGIN_SLOTS: readonly PluginSlotName[] = [...PLUGIN_UI_SLOTS, "home.main"];
+ export type CampaignExtensionsChangeHandler = (next: CampaignExtensions | null | undefined) => void;
+ export type PluginRunSlotContext = Readonly<{
+   run: Api.RunDetail;
+@@ -42,13 +49,60 @@ export type PluginRunSlotContext = Readonly<{
+   onSelectAttempt: (attemptId: string) => void;
+   onRefresh: () => void;
+ }>;
++export type PluginRouteContext = Readonly<{
++  kind: string;
++  hash: string;
++  label: string;
++  runId?: string;
++  machineId?: string;
++  pluginId?: string;
++  setupSection?: string;
++}>;
++export type PluginHomeSlotContext = Readonly<{
++  loading: boolean;
++  error: string;
++  actionError: string;
++  needs: readonly Api.NeedSummary[];
++  runs: readonly Api.RunSummary[];
++  activeRuns: readonly Api.RunSummary[];
++  shownRuns: readonly Api.RunSummary[];
++  machines: readonly Api.MachineSummary[];
++  providers: readonly Api.ProviderRecord[];
++  events: readonly Api.EventListItem[];
++  runNames: ReadonlyMap<string, string>;
++  waitingRunIds: ReadonlySet<string>;
++  blockedRunIds: ReadonlySet<string>;
++  onlineCount: number;
++  drainingCount: number;
++  offlineCount: number;
++  enabledProviders: number;
++  runningCount: number;
++  pausedCount: number;
++  totalAttempts: number;
++  totalUsage: UsageTotals | undefined;
++  readinessMissing: readonly (readonly [string, string])[];
++  readinessDismissed: boolean;
++  onDismissReadiness: () => void;
++  busyNeedId: string;
++  notes: Readonly<Record<string, string>>;
++  openNotes: Readonly<Record<string, boolean>>;
++  onNoteChange: (needId: string, value: string) => void;
++  onToggleNote: (needId: string) => void;
++  onResolveNeed: (need: Api.NeedSummary, resolution: Api.NeedResolution) => void;
++  onReload: () => void;
++  onRefresh: () => void;
++}>;
+ export type RuntimeArtifactsSurface = "create" | "bootstrap" | "config";
+ type SlotCbs = {
+   navigate?: (hash: string) => void;
+   onClose?: () => void;
+   onRefresh?: () => void;
+   runContext?: PluginRunSlotContext;
+-  /** Renders the built-in core fallback view inside a matching `run.summary.main` plugin slot. */
++  homeContext?: PluginHomeSlotContext;
++  routeContext?: PluginRouteContext;
++  cornerOpen?: boolean;
++  onCornerOpenChange?: (open: boolean) => void;
++  /** Renders the built-in core fallback view inside a matching `run.summary.main` or `home.main` plugin slot. */
+   renderDefault?: () => ReactNode;
+   surface?: RuntimeArtifactsSurface;
+   mode?: string;
+@@ -168,6 +222,10 @@ export interface ThermitePluginRuntime {
+     readonly parts: typeof parts;
+     readonly primitives: typeof primitives;
+     readonly loadCharts: () => Promise<MagnesiumChartsModule>;
++    readonly loadChat: () => Promise<MagnesiumChatModule>;
++  }>;
++  readonly brand: Readonly<{
++    readonly Thermy: typeof Thermy;
+   }>;
+   readonly client: ThermiteClient;
+   readonly navigate: (hash: string) => void;
+@@ -204,7 +262,7 @@ const emit = () => {
+     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
+   );
+   slotSnaps = { "": all };
+-  for (const k of PLUGIN_UI_SLOTS) {
++  for (const k of ALL_PLUGIN_SLOTS) {
+     slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
+   }
+   for (const fn of listeners) fn();
+@@ -404,6 +462,7 @@ export const goPluginHash = (h: string, onSetup?: (id: string) => void) => {
+ };
+ 
+ let chartsModulePromise: Promise<MagnesiumChartsModule> | null = null;
++let chatModulePromise: Promise<MagnesiumChatModule> | null = null;
+ 
+ /**
+  * Lazily loads `@iammrduncan/magnesium/charts` (and its `chart.js` dependency) in a dedicated
+@@ -419,6 +478,20 @@ export function loadCharts(): Promise<MagnesiumChartsModule> {
+   return chartsModulePromise;
+ }
+ 
++/**
++ * Lazily loads `@iammrduncan/magnesium/chat` (`Markdown`, `TraceSteps`, `Message`, `Bubble`)
++ * for conversational plugins without inflating routes that do not render chat threads.
++ */
++export function loadChat(): Promise<MagnesiumChatModule> {
++  if (!chatModulePromise) {
++    chatModulePromise = import("@iammrduncan/magnesium/chat").catch((err) => {
++      chatModulePromise = null;
++      throw err;
++    });
++  }
++  return chatModulePromise;
++}
++
+ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePluginRuntime {
+   const existing = Object.getOwnPropertyDescriptor(window, "__THERMITE_PLUGIN_RUNTIME__");
+   if (existing?.value) return existing.value as ThermitePluginRuntime;
+@@ -426,7 +499,8 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
+     version: THERMITE_VERSION,
+     React,
+     ReactDOM,
+-    magnesium: Object.freeze({ parts, primitives, loadCharts }),
++    magnesium: Object.freeze({ parts, primitives, loadCharts, loadChat }),
++    brand: Object.freeze({ Thermy }),
+     client,
+     navigate: (hash: string) => goPluginHash(hash),
+     registerTab,
