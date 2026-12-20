@@ -58,6 +58,7 @@ function makeHarness(
     spec: HarnessSessionSpec,
     sig: AbortSignal | undefined,
     turnIndex: number,
+    input: string,
   ) => AsyncIterable<HarnessEvent>,
 ): HarnessPlugin {
   let turnIndex = 0;
@@ -77,7 +78,7 @@ function makeHarness(
     async openSession(spec) {
       return {
         sessionId: spec.sessionId,
-        runTurn(_input, opts) {
+        runTurn(input, opts) {
           if (
             spec.role === "teacher" ||
             spec.role === "reviewer" ||
@@ -96,7 +97,7 @@ function makeHarness(
             })();
           }
           turnIndex += 1;
-          return onTurn(spec, opts?.signal, turnIndex);
+          return onTurn(spec, opts?.signal, turnIndex, input);
         },
         steer: async (_t, id) => ({ id: id ?? "s1", mode: "queued" }),
         cancel: async () => {},
@@ -931,12 +932,14 @@ describe("Scheduler transient error recovery", () => {
     }
   });
 
-  test("9. apply_now model switch wakes a lane immediately out of a long transient backoff", async () => {
+  test("9. apply_now model switch wakes a lane immediately out of a long transient backoff and rolls its session", async () => {
     const backoffEntered = deferred();
     const seenModels: string[] = [];
+    const seenSessionIds: string[] = [];
 
     const harness = makeHarness(async function* (spec, _sig, idx) {
       seenModels.push(spec.model.id);
+      seenSessionIds.push(spec.sessionId);
       if (spec.model.id === "flaky-model") {
         yield { type: "turn_end", stopReason: "error", error: "HostStreamFailed" };
         return;
@@ -997,6 +1000,14 @@ describe("Scheduler transient error recovery", () => {
       await waitFor(() => env.rt.server.record.getState().runs[runId]?.status === "completed");
       assert.ok(Date.now() - t0 < 5_000, "apply_now must wake backoff immediately");
       assert.deepEqual(seenModels, ["flaky-model", "healthy-model"]);
+      assert.equal(seenSessionIds.length, 2);
+      assert.notEqual(
+        seenSessionIds[0],
+        seenSessionIds[1],
+        "apply_now switch waking backoff must roll lane session generation",
+      );
+      assert.match(seenSessionIds[0] ?? "", /-g0$/);
+      assert.match(seenSessionIds[1] ?? "", /-g1$/);
     } finally {
       await env.cleanup();
     }
@@ -1233,5 +1244,79 @@ describe("Scheduler transient error recovery", () => {
       config: cfgNoFb,
     });
     assert.equal(hard.action, "block");
+  });
+
+  test("12. context_full turn rolls lane session generation with WIP handoff and does not trigger zero-action streak", async () => {
+    const seenSessionIds: string[] = [];
+    const seenPrompts: string[] = [];
+
+    const harness = makeHarness(async function* (spec, _sig, idx, input) {
+      seenSessionIds.push(spec.sessionId);
+      seenPrompts.push(input);
+      if (idx === 1) {
+        // Turn 1 hits context capacity before executing any tools (0-action context overflow).
+        yield {
+          type: "turn_end",
+          stopReason: "context_full",
+          error: "ContextCapacityExceeded",
+        };
+        return;
+      }
+      await writeKernelEdit(spec, `rolled-session-${idx}`);
+      yield { type: "text_delta", delta: "Submitted on rolled session." };
+      yield { type: "turn_end", stopReason: "end_turn" };
+    });
+
+    const env = await bootRecoveryEnv({
+      harness,
+      maxAttemptsPerRun: 1,
+      transientRetry: {
+        baseDelayMs: 60_000,
+        maxDelayMs: 60_000,
+        jitterFraction: 0,
+      },
+    });
+    try {
+      const prov = await env.store.connectProvider({
+        kind: "openai",
+        name: "OpenAI",
+        apiKey: "sk-ctx-full",
+        config: { defaultModel: "worker-model" },
+      });
+      const cmp = await env.rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        env.auth,
+      );
+      const { runId } = await env.rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: cmp.campaignId,
+          models: { default: { providerId: prov.id, modelId: "worker-model" } },
+        },
+        env.auth,
+      );
+
+      await waitFor(() => env.rt.server.record.getState().runs[runId]?.status === "completed");
+      assert.equal(seenSessionIds.length, 2);
+      assert.notEqual(
+        seenSessionIds[0],
+        seenSessionIds[1],
+        "context_full must roll lane session generation instead of reusing the full session",
+      );
+      assert.match(seenSessionIds[0] ?? "", /-g0$/);
+      assert.match(seenSessionIds[1] ?? "", /-g1$/);
+      assert.ok(
+        seenPrompts[1]?.includes("WIP Handoff (session rolled after context_full"),
+        `expected WIP Handoff header in turn 2 prompt, got:\n${seenPrompts[1]}`,
+      );
+      assert.equal(
+        seenPrompts[1]?.includes("Action Required (zero-action turn"),
+        false,
+        "context_full rollover must not accuse the rolled session of a zero-action refusal",
+      );
+    } finally {
+      await env.cleanup();
+    }
   });
 });

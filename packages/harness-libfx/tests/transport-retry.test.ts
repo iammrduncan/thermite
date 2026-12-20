@@ -9,6 +9,7 @@ import {
   createLibfxHarnessPlugin,
   createRetryFetch,
   formatTransportError,
+  isContextCapacityError,
   isTransientTransportError,
   type TransportRetryInfo,
 } from "../src/index.ts";
@@ -244,6 +245,99 @@ describe("transport error diagnostics, classification, and backoff", () => {
       ),
       false,
     );
+  });
+
+  it("classifies context capacity errors distinctly from rate limits, auth, and transient errors", () => {
+    // Positives: local libfx ContextCapacityExceeded + major provider context-window errors
+    assert.equal(isContextCapacityError(new Error("ContextCapacityExceeded")), true);
+    assert.equal(isContextCapacityError("ContextCapacityExceeded"), true);
+    assert.equal(
+      isContextCapacityError(new Error("HostStreamFailed"), new Error("ContextCapacityExceeded")),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(
+        Object.assign(new Error("Request exceeds limit"), {
+          status: 400,
+          code: "context_length_exceeded",
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(
+        new Error(
+          "Provider HTTP 400: This model's maximum context length is 128000 tokens. However, your messages resulted in 131000 tokens.",
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(
+        new Error("Provider HTTP 400: Your input exceeds the context window of this model."),
+      ),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(
+        new Error("Provider HTTP 400: prompt is too long: 210000 tokens > 200000 maximum"),
+      ),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(new Error("Provider HTTP 400: Input is too long for requested model")),
+      true,
+    );
+    assert.equal(
+      isContextCapacityError(
+        new Error(
+          "Provider HTTP 400: The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).",
+        ),
+      ),
+      true,
+    );
+    assert.equal(isContextCapacityError(new Error("Request contains too many input tokens")), true);
+    // Context capacity errors are never transient transport errors, even under HostStreamFailed.
+    assert.equal(isTransientTransportError(new Error("ContextCapacityExceeded")), false);
+    assert.equal(
+      isTransientTransportError(
+        new Error("HostStreamFailed"),
+        new Error("Your input exceeds the context window of this model."),
+      ),
+      false,
+    );
+
+    // Negatives: rate limits, generic capacity/overload, bad parameters, auth, transport drops
+    assert.equal(
+      isContextCapacityError(
+        Object.assign(new Error("Rate limit reached: too many tokens per minute (TPM)"), {
+          status: 429,
+        }),
+      ),
+      false,
+    );
+    assert.equal(
+      isContextCapacityError(
+        new Error("rate_limit_exceeded: Request too large on tokens per minute (TPM)"),
+      ),
+      false,
+    );
+    assert.equal(isContextCapacityError(new Error("PermissionCapacityExceeded")), false);
+    assert.equal(isContextCapacityError(new Error("ServerCapacityExceeded")), false);
+    assert.equal(
+      isContextCapacityError(
+        new Error("Provider HTTP 400: Invalid parameter: max_tokens must be <= 4096"),
+      ),
+      false,
+    );
+    assert.equal(isContextCapacityError(new Error("Provider HTTP 404: model_not_found")), false);
+    assert.equal(
+      isContextCapacityError(Object.assign(new Error("Unauthorized"), { status: 401 })),
+      false,
+    );
+    assert.equal(isContextCapacityError(new Error("HostStreamFailed")), false);
+    assert.equal(isContextCapacityError(new DOMException("Aborted", "AbortError")), false);
+    assert.equal(isContextCapacityError(new FxFencedError("fenced")), false);
   });
 
   it("computes exponential backoff with bounded jitter", () => {
@@ -724,6 +818,186 @@ describe("harness-libfx transient transport & mid-stream retry", () => {
         assert.equal(calls, 1);
       } finally {
         clearTimeout(timer);
+      }
+    }
+  });
+
+  it("maps libfx ContextCapacityExceeded and upstream context-window errors to stopReason context_full without retrying", async () => {
+    // 1. Real libfx WASM local ContextCapacityExceeded (session exceeds model contextWindow)
+    {
+      let calls = 0;
+      const retries: TransportRetryInfo[] = [];
+      const plugin = createLibfxHarnessPlugin({
+        maxRetries: 3,
+        streamMaxRetries: 3,
+        retryBaseDelayMs: 5,
+        streamRetryBaseDelayMs: 5,
+        onRetry: (info) => retries.push(info),
+        async fetch() {
+          calls++;
+          return sseResponse(textChunks("should never be called"));
+        },
+      });
+      const session = await plugin.openSession(
+        baseSpec({
+          model: { id: "tiny-context-model", contextWindow: 100, maxOutputTokens: 20 },
+          instructions: `sys ${"word ".repeat(300)}`,
+          persistence: createInMemoryPersistence(),
+        }),
+      );
+      try {
+        const evs = await collectEvents(session.runTurn(`user ${"tok ".repeat(300)}`));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls, 0, "local ContextCapacityExceeded must not hit network");
+        assert.equal(retries.length, 0, "ContextCapacityExceeded must not retry");
+        assert.equal(evs.filter((e) => e.type === "provider_wait").length, 0);
+        assert.ok(end && end.type === "turn_end");
+        assert.equal(
+          end.stopReason,
+          "context_full",
+          `expected stopReason=context_full, got ${JSON.stringify(end)}`,
+        );
+        assert.ok(end.error?.includes("ContextCapacityExceeded"));
+      } finally {
+        await session.close();
+      }
+    }
+
+    // 2. Provider HTTP 400 OpenAI error with code=context_length_exceeded (even with terse message)
+    {
+      let calls = 0;
+      const plugin = createLibfxHarnessPlugin({
+        maxRetries: 3,
+        streamMaxRetries: 3,
+        retryBaseDelayMs: 5,
+        async fetch() {
+          calls++;
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "context_length_exceeded",
+                message: "Request exceeds model limit",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const session = await plugin.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(session.runTurn("too long openai"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls, 1, "HTTP 400 context_length_exceeded must not retry");
+        assert.equal(evs.filter((e) => e.type === "provider_wait").length, 0);
+        assert.ok(end && end.type === "turn_end");
+        assert.equal(
+          end.stopReason,
+          "context_full",
+          `expected stopReason=context_full, got ${JSON.stringify(end)}`,
+        );
+        assert.ok(end.error?.includes("context_length_exceeded"));
+      } finally {
+        await session.close();
+      }
+    }
+
+    // 3. Provider HTTP 400 Anthropic "prompt is too long"
+    {
+      let calls = 0;
+      const plugin = createLibfxHarnessPlugin({
+        maxRetries: 3,
+        streamMaxRetries: 3,
+        retryBaseDelayMs: 5,
+        async fetch() {
+          calls++;
+          return new Response(
+            JSON.stringify({
+              type: "error",
+              error: {
+                type: "invalid_request_error",
+                message: "prompt is too long: 210000 tokens > 200000 maximum",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const session = await plugin.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(session.runTurn("too long anthropic"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls, 1);
+        assert.ok(end && end.type === "turn_end");
+        assert.equal(
+          end.stopReason,
+          "context_full",
+          `expected stopReason=context_full, got ${JSON.stringify(end)}`,
+        );
+        assert.ok(end.error?.includes("prompt is too long"));
+      } finally {
+        await session.close();
+      }
+    }
+
+    // 4. Mid-stream error carrying context_length_exceeded fails fast as context_full (0 stream retries)
+    {
+      let calls = 0;
+      const plugin = createLibfxHarnessPlugin({
+        streamMaxRetries: 3,
+        streamRetryBaseDelayMs: 5,
+        async fetch() {
+          calls++;
+          return sseResponse(textChunks("partial"), {
+            failAfterChunk: 1,
+            error: new Error("Your input exceeds the context window of this model."),
+          });
+        },
+      });
+      const session = await plugin.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(session.runTurn("mid-stream context overflow"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls, 1, "mid-stream context overflow must not stream-retry");
+        assert.equal(evs.filter((e) => e.type === "provider_wait").length, 0);
+        assert.ok(end && end.type === "turn_end");
+        assert.equal(
+          end.stopReason,
+          "context_full",
+          `expected stopReason=context_full, got ${JSON.stringify(end)}`,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+
+    // 5. Ordinary non-context HTTP 400 (e.g. invalid max_tokens) MUST still emit stopReason=error
+    {
+      let calls = 0;
+      const plugin = createLibfxHarnessPlugin({
+        maxRetries: 2,
+        async fetch() {
+          calls++;
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "invalid_request_error",
+                message: "max_tokens must be <= 4096",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const session = await plugin.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(session.runTurn("bad max_tokens"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls, 1);
+        assert.ok(end && end.type === "turn_end");
+        assert.equal(end.stopReason, "error");
+        assert.ok(end.error?.includes("max_tokens must be <= 4096"));
+      } finally {
+        await session.close();
       }
     }
   });

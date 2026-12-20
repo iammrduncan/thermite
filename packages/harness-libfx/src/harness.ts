@@ -375,7 +375,8 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     const onTransportError = (err: unknown) => {
       st.lastTransportError = err;
     };
-    const onFatalTransportError = (_err: unknown, detail: string) => g?.trigger("error", detail);
+    const onFatalTransportError = (err: unknown, detail: string) =>
+      g?.trigger(T.isContextCapacityError(err) ? "context_full" : "error", detail);
     const onTransportExhausted = (_err: unknown, n: number, detail: string) =>
       g?.trigger("error", `Transport error after ${n} attempts: ${detail}`);
     tr = G.createRetryFetch(tr, {
@@ -594,7 +595,11 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                   }
                   const r = (await t.result).stopReason;
                   const err = g.refused ?? (r === "refused" ? "Provider refused request" : null);
-                  const stop: Stop = err ? "error" : (STOP_MAP[r] ?? "cancelled");
+                  const stop: Stop = err
+                    ? T.isContextCapacityError(err)
+                      ? "context_full"
+                      : "error"
+                    : (STOP_MAP[r] ?? "cancelled");
                   if (
                     resumedOpenTurn &&
                     pendingFollowUpPrompt !== null &&
@@ -630,7 +635,10 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                     return;
                   }
                   if (g.refused) {
-                    emit({ type: "turn_end", stopReason: "error", error: g.refused });
+                    const stop: Stop = T.isContextCapacityError(g.refused, err)
+                      ? "context_full"
+                      : "error";
+                    emit({ type: "turn_end", stopReason: stop, error: g.refused });
                     return;
                   }
                   if (g.signal.aborted || !open) {
@@ -640,6 +648,10 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                   const capturedCause = st.lastTransportError;
                   st.lastTransportError = null;
                   const diagnostic = T.formatTransportError(err, capturedCause);
+                  if (T.isContextCapacityError(err, capturedCause)) {
+                    emit({ type: "turn_end", stopReason: "context_full", error: diagnostic });
+                    return;
+                  }
                   const retryable = T.isTransientTransportError(err, capturedCause);
                   if (!retryable || consecutiveStreamRetries >= streamMaxRetries) {
                     const error =

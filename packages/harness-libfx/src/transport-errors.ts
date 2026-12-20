@@ -75,6 +75,24 @@ const TRANSIENT_MSG_RE = new RegExp(
 
 const NON_RETRYABLE_MSG_RE = /\b(?:invalid url|failed to parse url|unauthorized|forbidden)\b/i;
 
+const CONTEXT_CAPACITY_RE = new RegExp(
+  [
+    "\\bcontextcapacityexceeded\\b",
+    "\\bcontext_length_exceeded\\b",
+    "\\bmaximum\\s+context\\s+length\\b",
+    "\\bcontext\\s+(?:window|length|limit)\\s+(?:exceeded|reached|overflow|full)\\b",
+    "\\bexceeds?\\s+(?:the\\s+)?(?:model'?s?\\s+)?(?:maximum\\s+)?context\\s+(?:window|length|limit)\\b",
+    "\\b(?:prompt|input)\\s+is\\s+too\\s+long\\b",
+    "\\binput\\s+token\\s+count\\b[^\\n]{0,80}\\bexceeds?\\b",
+    "\\bexceeds?\\s+the\\s+maximum\\s+(?:number\\s+of\\s+)?(?:input\\s+)?tokens?\\b",
+    "\\btoo\\s+many\\s+(?:input\\s+)?tokens\\b",
+  ].join("|"),
+  "i",
+);
+
+const CONTEXT_CAPACITY_EXCLUDE_RE =
+  /\b(?:rate[_ ]limit(?:ed|exceeded)?|tokens?\s+per\s+(?:min(?:ute)?|sec(?:ond)?|day)|tpm|rpm|quota\s+exceeded)\b/i;
+
 type ErrorRecord = {
   name?: unknown;
   message?: unknown;
@@ -226,9 +244,44 @@ export function formatTransportError(
   return sanitizeErrorDetail(combined, maxLen) ?? "Unknown transport error";
 }
 
+function matchesContextCapacityText(text: string): boolean {
+  return (
+    text.length > 0 && CONTEXT_CAPACITY_RE.test(text) && !CONTEXT_CAPACITY_EXCLUDE_RE.test(text)
+  );
+}
+
+function matchesContextCapacityNode(node: unknown): boolean {
+  if (typeof node === "string") return matchesContextCapacityText(node);
+  const rec = asErrorRecord(node);
+  if (!rec) return false;
+  const status = readHttpStatus(rec);
+  if (status === 429) return false;
+  const parts: string[] = [];
+  const code = readCode(rec);
+  if (code) parts.push(code);
+  if (typeof rec.name === "string" && rec.name.trim()) parts.push(rec.name.trim());
+  if (typeof rec.message === "string" && rec.message.trim()) parts.push(rec.message.trim());
+  if (parts.length === 0) return false;
+  const joined = parts.join(" ");
+  if (CONTEXT_CAPACITY_EXCLUDE_RE.test(joined)) return false;
+  return CONTEXT_CAPACITY_RE.test(joined);
+}
+
+export function isContextCapacityError(err: unknown, capturedCause?: unknown): boolean {
+  const visited = new Set<unknown>();
+  const primaryNodes = collectErrorChain(err, visited);
+  if (primaryNodes.some(matchesContextCapacityNode)) return true;
+  if (capturedCause !== undefined && capturedCause !== null) {
+    const causeNodes = collectErrorChain(capturedCause, visited);
+    if (causeNodes.some(matchesContextCapacityNode)) return true;
+  }
+  return false;
+}
+
 function classifyChain(nodes: readonly unknown[]): "transient" | "non_retryable" | "unknown" {
   let sawTransient = false;
   for (const node of nodes) {
+    if (matchesContextCapacityNode(node)) return "non_retryable";
     if (typeof node === "string") {
       if (NON_RETRYABLE_MSG_RE.test(node)) return "non_retryable";
       if (TRANSIENT_MSG_RE.test(node)) sawTransient = true;

@@ -20,7 +20,12 @@ export const TOOL_OUTPUT_BUFFER_SCHEME = "buffer://tool-output/" as const;
 export const DEFAULT_TOOL_OUTPUT_BUFFER_MAX_ENTRIES = 32;
 export const DEFAULT_TOOL_OUTPUT_BUFFER_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_TOOL_OUTPUT_READ_LIMIT = 200;
-export type GuardStopReason = "turns_limit" | "token_limit" | "wall_limit" | "error";
+export type GuardStopReason =
+  | "turns_limit"
+  | "token_limit"
+  | "wall_limit"
+  | "context_full"
+  | "error";
 export type ProviderWaitInfo = Readonly<{ untilIso: string; reason: string }>;
 export type ToolOutputBufferMeta = Readonly<{
   bufferId: string;
@@ -386,8 +391,18 @@ function pickJsonErrorMessage(v: unknown): S | undefined {
   if (typeof err === "string" && err.trim()) return err;
   if (err && typeof err === "object" && !Array.isArray(err)) {
     const eo = err as Record<S, unknown>;
-    if (typeof eo.message === "string" && eo.message.trim()) return eo.message;
-    if (typeof eo.detail === "string" && eo.detail.trim()) return eo.detail;
+    const code = typeof eo.code === "string" && eo.code.trim() ? eo.code.trim() : undefined;
+    const msg =
+      typeof eo.message === "string" && eo.message.trim()
+        ? eo.message.trim()
+        : typeof eo.detail === "string" && eo.detail.trim()
+          ? eo.detail.trim()
+          : undefined;
+    if (code && msg && !msg.toLowerCase().includes(code.toLowerCase())) {
+      return `${code}: ${msg}`;
+    }
+    if (msg) return msg;
+    if (code) return code;
   }
   if (typeof o.detail === "string" && o.detail.trim()) return o.detail;
   if (o.detail && typeof o.detail === "object" && !Array.isArray(o.detail)) {

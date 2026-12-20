@@ -6868,7 +6868,12 @@ export async function bootControlRuntime(
               if ("turnOutcome" in res && res.turnOutcome !== undefined) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
                 recovery.recordWipTurn();
+                const isContextFull =
+                  res.turnOutcome === "wip_checkpointed" &&
+                  "contextFull" in res &&
+                  res.contextFull === true;
                 const isZeroAction =
+                  !isContextFull &&
                   res.turnOutcome === "wip_checkpointed" &&
                   "zeroActionTurn" in res &&
                   res.zeroActionTurn === true;
@@ -6893,10 +6898,6 @@ export async function bootControlRuntime(
                 } else {
                   zeroActionStreak = 0;
                 }
-                const isContextFull =
-                  res.turnOutcome === "wip_checkpointed" &&
-                  "contextFull" in res &&
-                  res.contextFull === true;
                 if (isContextFull) {
                   bumpLaneSessionGen(runId, laneId);
                   wipHandoffNextTurn = true;
@@ -6990,6 +6991,7 @@ export async function bootControlRuntime(
                 }
                 if (laneSignal.aborted || signal.aborted || closed) break;
                 if (!completedWait) {
+                  bumpLaneSessionGen(runId, laneId);
                   recovery.recordSwitch();
                   publishLive(runId, { type: "control.attempt_switched", attemptId });
                 }
