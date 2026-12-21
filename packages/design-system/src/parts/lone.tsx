@@ -24,9 +24,13 @@ export function Lone({
   children: ReactNode;
 }) {
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-sidebar px-6 py-10">
+    <main
+      data-mg-surface="canvas"
+      className="flex min-h-dvh items-center justify-center bg-sidebar px-6 py-10"
+    >
       <div
         data-screen={kind}
+        data-mg-surface="card"
         className={cn(
           "flex w-full flex-col gap-6 rounded-xl border bg-card p-6 shadow-page sm:p-10",
           kind === "detail" ? "max-w-[600px]" : "max-w-[400px]",

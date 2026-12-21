@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 // @ts-check
-// Verifies design-system package boundaries, left-border rule, and light/dark CSS token parity:
+// Verifies design-system package boundaries, left-border rule, backdrop-filter order, and light/dark CSS token parity:
 // 1. packages/design-system/src/ imports nothing from other Thermite packages or outside itself,
 //    and uses zero colored left-border classes (left borders are reserved for selected items).
 // 2. Every var(--*) mapped in base.css @theme inline has both light and dark definitions in
 //    base.css, and each preset defines matching light + dark pairs for its overridden custom vars.
 // 3. Every light/dark token in thermite.css exists with the same value in
 //    :root:where(.light) and :root:where(.dark) of packages/ui/src/portal/theme.css.
+// 4. Every CSS rule declaring `backdrop-filter` places a matching `-webkit-backdrop-filter` BEFORE
+//    standard `backdrop-filter` (LightningCSS drops unprefixed `backdrop-filter` otherwise).
+// 5. Every CSS-only theme plugin (`plugins/theme-*/theme.css`) maintains matching Light and Dark
+//    custom property sets (and synced `@media (prefers-color-scheme: dark)` vs `:root.dark` values).
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -88,6 +92,152 @@ function splitLightDarkRoots(css) {
     dark,
     lightValues: customPropValues(lightRoots),
     darkValues: customPropValues(darkRoots),
+  };
+}
+
+/**
+ * Checks every CSS rule block in `rawCss` so any standard `backdrop-filter:` declaration is
+ * preceded by a matching `-webkit-backdrop-filter:` declaration in the same block.
+ * @param {string} relPath
+ * @param {string} rawCss
+ */
+function checkBackdropFilterOrdering(relPath, rawCss) {
+  const clean = rawCss.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+  /** @type {Array<{ start: number; end: number }>} */
+  const stack = [];
+  /** @type {Array<{ start: number; end: number }>} */
+  const blocks = [];
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (ch === "{") {
+      stack.push({ start: i + 1, end: -1 });
+    } else if (ch === "}" && stack.length > 0) {
+      const top = stack.pop();
+      if (top) {
+        top.end = i;
+        blocks.push(top);
+      }
+    }
+  }
+  for (const block of blocks) {
+    const slice = clean.slice(block.start, block.end);
+    let depth = 0;
+    let direct = "";
+    for (let i = 0; i < slice.length; i += 1) {
+      const ch = slice[i] ?? "";
+      if (ch === "{") {
+        depth += 1;
+        direct += " ";
+      } else if (ch === "}") {
+        depth = Math.max(0, depth - 1);
+        direct += " ";
+      } else if (depth === 0) {
+        direct += ch;
+      } else {
+        direct += ch === "\n" ? "\n" : " ";
+      }
+    }
+    /** @type {Array<{ prop: string; value: string; offset: number }>} */
+    const decls = [];
+    for (const m of direct.matchAll(
+      /(?:^|[;\s])(-webkit-backdrop-filter|backdrop-filter)\s*:\s*([^;]+)/gi,
+    )) {
+      const prop = (m[1] ?? "").toLowerCase();
+      const value = (m[2] ?? "").trim().replace(/\s+/g, " ");
+      const propOffset = (m.index ?? 0) + (m[0]?.toLowerCase().indexOf(prop) ?? 0);
+      decls.push({ prop, value, offset: block.start + propOffset });
+    }
+    if (decls.length === 0) continue;
+    const standard = decls.filter((d) => d.prop === "backdrop-filter");
+    const webkit = decls.filter((d) => d.prop === "-webkit-backdrop-filter");
+    if (standard.length > 0 && webkit.length === 0) {
+      const line = rawCss.slice(0, standard[0]?.offset ?? 0).split("\n").length;
+      errors.push(
+        `${relPath}:${line}: backdrop-filter must be paired with a preceding -webkit-backdrop-filter declaration`,
+      );
+      continue;
+    }
+    if (standard.length === 0 && webkit.length > 0) {
+      const line = rawCss.slice(0, webkit[0]?.offset ?? 0).split("\n").length;
+      errors.push(
+        `${relPath}:${line}: -webkit-backdrop-filter must be followed by a matching standard backdrop-filter declaration`,
+      );
+      continue;
+    }
+    const firstStd = standard[0];
+    const lastWebkit = webkit[webkit.length - 1];
+    if (firstStd && lastWebkit) {
+      if (lastWebkit.offset > firstStd.offset) {
+        const line = rawCss.slice(0, lastWebkit.offset).split("\n").length;
+        errors.push(
+          `${relPath}:${line}: -webkit-backdrop-filter must appear BEFORE standard backdrop-filter (LightningCSS drops unprefixed backdrop-filter otherwise)`,
+        );
+      }
+      if (lastWebkit.value !== firstStd.value) {
+        const line = rawCss.slice(0, firstStd.offset).split("\n").length;
+        errors.push(
+          `${relPath}:${line}: -webkit-backdrop-filter ("${lastWebkit.value}") and backdrop-filter ("${firstStd.value}") values drifted`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Parses Light (`:root` / `:root.light`), Dark OS (`@media (prefers-color-scheme: dark)`),
+ * and Dark manual (`:root.dark`) custom property blocks from a `plugins/theme-*` stylesheet.
+ * @param {string} css
+ */
+function splitThemePluginLightDark(css) {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const darkMediaBlocks = extractBlocks(
+    clean,
+    /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{/g,
+  );
+  let withoutDarkMedia = clean;
+  for (const body of darkMediaBlocks) withoutDarkMedia = withoutDarkMedia.replace(body, "");
+  const darkMediaRoots = darkMediaBlocks.flatMap((block) =>
+    extractBlocks(block, /(?:^|[}\s])(?::root|html)(?:\[[^\]]+\])?\s*\{/g),
+  );
+  /** @type {string[]} */
+  const lightRoots = [];
+  /** @type {string[]} */
+  const darkClassRoots = [];
+
+  let pos = 0;
+  while (pos < withoutDarkMedia.length) {
+    const open = withoutDarkMedia.indexOf("{", pos);
+    if (open === -1) break;
+    const header = withoutDarkMedia.slice(pos, open).trim();
+    let depth = 1;
+    let i = open + 1;
+    while (i < withoutDarkMedia.length && depth > 0) {
+      if (withoutDarkMedia[i] === "{") depth += 1;
+      else if (withoutDarkMedia[i] === "}") depth -= 1;
+      i += 1;
+    }
+    const body = depth === 0 ? withoutDarkMedia.slice(open + 1, i - 1) : "";
+    pos = i;
+    if (!header || header.startsWith("@")) continue;
+    const selectors = header
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isDarkClass = selectors.some((s) => /^(?::root|html)(?:\[[^\]]+\])?\.dark$/.test(s));
+    const isLightRoot = selectors.some((s) =>
+      /^(?::root|html)(?:\[[^\]]+\])?(?:\.light)?$/.test(s),
+    );
+    if (isDarkClass) darkClassRoots.push(body);
+    else if (isLightRoot) lightRoots.push(body);
+  }
+
+  return {
+    hasLight: lightRoots.length > 0,
+    hasDarkMedia: darkMediaRoots.length > 0,
+    hasDarkClass: darkClassRoots.length > 0,
+    lightValues: customPropValues(lightRoots),
+    darkMediaValues: customPropValues(darkMediaRoots),
+    darkClassValues: customPropValues(darkClassRoots),
   };
 }
 
@@ -214,8 +364,80 @@ if (existsSync(thermitePath)) {
   }
 }
 
+// 5. Backdrop-filter ordering: `-webkit-backdrop-filter` MUST precede standard `backdrop-filter`.
+for (const cssRoot of [DS_SRC, resolve("packages/ui/src")]) {
+  if (!existsSync(cssRoot)) continue;
+  for (const entry of readdirSync(cssRoot, { recursive: true })) {
+    const rel = String(entry).split("\\").join("/");
+    if (!rel.endsWith(".css")) continue;
+    const file = join(cssRoot, rel);
+    checkBackdropFilterOrdering(relative(process.cwd(), file), readFileSync(file, "utf8"));
+  }
+}
+
+// 6. Theme plugin Light/Dark token parity across `plugins/theme-*/theme.css`.
+const pluginsRoot = resolve("plugins");
+if (existsSync(pluginsRoot)) {
+  for (const entry of readdirSync(pluginsRoot, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  )) {
+    if (!entry.isDirectory() || !entry.name.startsWith("theme-")) continue;
+    const themePath = join(pluginsRoot, entry.name, "theme.css");
+    if (!existsSync(themePath)) continue;
+    const relPath = relative(process.cwd(), themePath);
+    const parsed = splitThemePluginLightDark(readFileSync(themePath, "utf8"));
+    if (!parsed.hasLight) errors.push(`${relPath}: missing light :root / :root.light block`);
+    if (!parsed.hasDarkMedia) {
+      errors.push(`${relPath}: missing @media (prefers-color-scheme: dark) :root block`);
+    }
+    if (!parsed.hasDarkClass) errors.push(`${relPath}: missing :root.dark block`);
+    if (!parsed.hasLight || !parsed.hasDarkMedia || !parsed.hasDarkClass) continue;
+
+    for (const token of [...parsed.lightValues.keys()].sort()) {
+      if (!parsed.darkMediaValues.has(token)) {
+        errors.push(
+          `${relPath}: ${token} defined in light :root but missing in @media (prefers-color-scheme: dark)`,
+        );
+      }
+      if (!parsed.darkClassValues.has(token)) {
+        errors.push(`${relPath}: ${token} defined in light :root but missing in :root.dark`);
+      }
+    }
+    for (const token of [...parsed.darkMediaValues.keys()].sort()) {
+      if (!parsed.lightValues.has(token)) {
+        errors.push(
+          `${relPath}: ${token} defined in @media (prefers-color-scheme: dark) but missing in light :root`,
+        );
+      }
+      const classVal = parsed.darkClassValues.get(token);
+      const mediaVal = parsed.darkMediaValues.get(token);
+      if (classVal === undefined) {
+        errors.push(
+          `${relPath}: ${token} defined in @media (prefers-color-scheme: dark) but missing in :root.dark`,
+        );
+      } else if (classVal !== mediaVal) {
+        errors.push(
+          `${relPath}: ${token} drifted between @media (prefers-color-scheme: dark) ("${mediaVal}") and :root.dark ("${classVal}")`,
+        );
+      }
+    }
+    for (const token of [...parsed.darkClassValues.keys()].sort()) {
+      if (!parsed.lightValues.has(token)) {
+        errors.push(`${relPath}: ${token} defined in :root.dark but missing in light :root`);
+      }
+      if (!parsed.darkMediaValues.has(token)) {
+        errors.push(
+          `${relPath}: ${token} defined in :root.dark but missing in @media (prefers-color-scheme: dark)`,
+        );
+      }
+    }
+  }
+}
+
 if (errors.length > 0) {
   for (const err of errors) console.error(`check-design: ${err}`);
   process.exit(1);
 }
-console.log("check-design: ok (boundaries + light/dark token parity + portal theme sync)");
+console.log(
+  "check-design: ok (boundaries + backdrop-filter order + light/dark token parity + portal theme sync + theme plugins)",
+);

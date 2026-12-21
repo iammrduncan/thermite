@@ -1,9 +1,25 @@
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useIsMobile } from "../hooks/use-mobile.ts";
 import { cn } from "../lib/utils.ts";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../primitives/sheet.tsx";
 import { PaneGutter, usePaneWidth } from "./resize.tsx";
 import { BesideFrame } from "./screen-header.tsx";
+
+const OVERLAY_BREAKPOINT = 1080;
+
+function useOverlayBeside(): boolean {
+  const [overlay, setOverlay] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < OVERLAY_BREAKPOINT,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(`(max-width: ${OVERLAY_BREAKPOINT - 1}px)`);
+    const sync = () => setOverlay(window.innerWidth < OVERLAY_BREAKPOINT);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return overlay;
+}
 
 const LITERAL_WIDTH_RE = /^\s*(\d+(?:\.\d+)?)\s*(px|rem)\s*$/i;
 
@@ -55,6 +71,7 @@ export function BesidePanel({
   children: ReactNode;
 }) {
   const mobile = useIsMobile();
+  const overlay = useOverlayBeside();
   const aside = useRef<HTMLElement>(null);
   const [width, setWidth] = usePaneWidth(storageKey, storagePrefix);
 
@@ -68,13 +85,17 @@ export function BesidePanel({
     </BesideFrame.Provider>
   );
 
-  if (mobile) {
+  if (mobile || overlay) {
     return (
       <Sheet open onOpenChange={(next) => !next && onClose()}>
         <SheetContent
           side="right"
           showCloseButton={false}
-          className="w-full gap-0 p-0 sm:max-w-none"
+          data-mg-surface="popover"
+          className={cn(
+            "gap-0 p-0",
+            mobile ? "w-full sm:max-w-none" : "w-[min(420px,92vw)] sm:max-w-[420px]",
+          )}
         >
           <SheetTitle className="sr-only">{label}</SheetTitle>
           <SheetDescription className="sr-only">{description}</SheetDescription>
@@ -88,8 +109,9 @@ export function BesidePanel({
     <aside
       ref={aside}
       aria-label={label}
+      data-mg-surface="sidebar"
       className={cn(
-        "relative flex min-h-0 max-w-[calc(100%-20rem)] shrink-0 flex-col border-l bg-background print:w-full! print:max-w-none print:border-0",
+        "relative flex min-h-0 max-w-[calc(100%-24rem)] shrink-0 flex-col border-l bg-background print:w-full! print:max-w-none print:border-0",
         className,
       )}
       style={{ width: width ?? defaultWidth }}
@@ -123,7 +145,7 @@ export function BesideHost({
 }) {
   return (
     <div className={cn("flex min-h-0 flex-1", className)}>
-      <div data-chat className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div data-chat className="@container flex min-h-0 min-w-0 flex-1 flex-col">
         {children}
       </div>
       {panel}

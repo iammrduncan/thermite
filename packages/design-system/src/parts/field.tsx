@@ -15,9 +15,14 @@ export function Info({ children }: { children: string }) {
           type="button"
           title={children}
           aria-label={children}
-          className="inline-flex size-4 flex-none cursor-pointer select-none items-center justify-center rounded-sm border border-edge text-xs text-quiet transition-colors outline-none hover:border-foreground/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="group -m-1 inline-flex size-6 flex-none cursor-pointer select-none items-center justify-center rounded-sm text-quiet transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
-          i
+          <span
+            aria-hidden="true"
+            className="inline-flex size-4 items-center justify-center rounded-sm border border-edge text-xs transition-colors group-hover:border-foreground/40"
+          >
+            i
+          </span>
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-64 p-2.5 text-xs leading-relaxed text-soft">
@@ -106,7 +111,7 @@ export function Segmented<T extends string>({
     <span
       role="radiogroup"
       aria-label={label}
-      className="inline-flex max-w-full self-start overflow-x-auto overflow-y-hidden rounded-md border border-edge"
+      className="no-scrollbar inline-flex max-w-full self-start overflow-x-auto overflow-y-hidden rounded-md border border-edge"
     >
       {options.map((o, i) => (
         // biome-ignore lint/a11y/useSemanticElements: one control in the look of a segmented switch

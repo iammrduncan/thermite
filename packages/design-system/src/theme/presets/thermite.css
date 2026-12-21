@@ -87,6 +87,22 @@
   --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.12);
   --elev-lg: 0 16px 48px rgb(0 0 0 / 0.14);
   --elev-page: 0 16px 48px rgb(0 0 0 / 0.06);
+
+  --glass-canvas-bg:
+    radial-gradient(38rem 30rem at 8% 16%, oklch(0.87 0.088 52 / 0.76), transparent 64%),
+    radial-gradient(32rem 28rem at 16% 84%, oklch(0.89 0.082 36 / 0.68), transparent 64%),
+    radial-gradient(42rem 32rem at 56% 10%, oklch(0.9 0.075 64 / 0.66), transparent 62%),
+    radial-gradient(40rem 34rem at 90% 24%, oklch(0.88 0.068 238 / 0.56), transparent 62%),
+    radial-gradient(44rem 32rem at 76% 88%, oklch(0.89 0.082 44 / 0.66), transparent 64%),
+    linear-gradient(
+      135deg,
+      oklch(0.925 0.042 54) 0%,
+      oklch(0.955 0.032 68) 50%,
+      oklch(0.92 0.038 40) 100%
+    );
+  --scrollbar-thumb: rgb(15 23 42 / 0.16);
+  --scrollbar-thumb-hover: rgb(15 23 42 / 0.3);
+  --scrollbar-thumb-active: rgb(15 23 42 / 0.44);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -171,6 +187,22 @@
     --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
     --elev-lg: 0 16px 48px rgb(0 0 0 / 0.48);
     --elev-page: 0 16px 48px rgb(0 0 0 / 0.36);
+
+    --glass-canvas-bg:
+      radial-gradient(36rem 30rem at 8% 16%, oklch(0.47 0.14 44 / 0.76), transparent 64%),
+      radial-gradient(32rem 28rem at 16% 84%, oklch(0.46 0.13 34 / 0.68), transparent 64%),
+      radial-gradient(42rem 30rem at 56% 8%, oklch(0.44 0.115 58 / 0.62), transparent 62%),
+      radial-gradient(38rem 32rem at 90% 24%, oklch(0.44 0.11 238 / 0.56), transparent 62%),
+      radial-gradient(42rem 30rem at 76% 88%, oklch(0.46 0.135 42 / 0.66), transparent 64%),
+      linear-gradient(
+        135deg,
+        oklch(0.245 0.04 42) 0%,
+        oklch(0.295 0.058 48) 52%,
+        oklch(0.25 0.038 250) 100%
+      );
+    --scrollbar-thumb: rgb(255 255 255 / 0.18);
+    --scrollbar-thumb-hover: rgb(255 255 255 / 0.32);
+    --scrollbar-thumb-active: rgb(255 255 255 / 0.48);
   }
 }
 

@@ -4,15 +4,15 @@ import { type Tone, toneText } from "./tone.ts";
 
 const STRIP_COLUMNS = {
   4: [
-    "grid-cols-2 lg:grid-cols-4",
+    "grid-cols-2 @[640px]:grid-cols-4",
     "[&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t",
-    "lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0",
+    "@[640px]:[&>*:nth-child(n+2)]:border-l @[640px]:[&>*:nth-child(n+3)]:border-t-0",
   ],
   5: [
-    "grid-cols-2 md:grid-cols-3 xl:grid-cols-5",
-    "max-md:[&>*:nth-child(even)]:border-l max-md:[&>*:nth-child(n+3)]:border-t",
-    "md:max-xl:[&>*:not(:nth-child(3n+1))]:border-l md:max-xl:[&>*:nth-child(n+4)]:border-t",
-    "xl:[&>*:nth-child(n+2)]:border-l",
+    "grid-cols-2 @[540px]:grid-cols-3 @[860px]:grid-cols-5",
+    "@max-[540px]:[&>*:nth-child(even)]:border-l @max-[540px]:[&>*:nth-child(n+3)]:border-t",
+    "@[540px]:@max-[860px]:[&>*:not(:nth-child(3n+1))]:border-l @[540px]:@max-[860px]:[&>*:nth-child(n+4)]:border-t",
+    "@[860px]:[&>*:nth-child(n+2)]:border-l",
   ],
 } as const;
 
@@ -37,9 +37,10 @@ export function KpiStrip({
   return (
     <section
       aria-label={label}
-      className={cn("grid flex-none border-b bg-background", STRIP_COLUMNS[columns], className)}
+      data-mg-surface="kpi"
+      className={cn("@container flex-none border-b bg-background", className)}
     >
-      {children}
+      <div className={cn("grid", STRIP_COLUMNS[columns])}>{children}</div>
     </section>
   );
 }

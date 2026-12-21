@@ -15,12 +15,16 @@ export function HairlineList({
   const looks = cn("divide-y border-y bg-background", className);
   if (label) {
     return (
-      <section aria-label={label} className={looks}>
+      <section aria-label={label} data-mg-surface="list" className={looks}>
         {children}
       </section>
     );
   }
-  return <div className={looks}>{children}</div>;
+  return (
+    <div data-mg-surface="list" className={looks}>
+      {children}
+    </div>
+  );
 }
 
 /** Clickable or static row inside a `HairlineList`. */

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type {
   ComponentType,
@@ -26,8 +30,19 @@ export async function load(url, context, nextLoad) {
 `;
 register(`data:text/javascript,${encodeURIComponent(tsxLoader)}`, import.meta.url);
 
-const { BesidePanel, resolveHomeWidth } = await import("../src/parts/beside.tsx");
+const { BesideHost, BesidePanel, resolveHomeWidth } = await import("../src/parts/beside.tsx");
+const { Info, Segmented } = await import("../src/parts/field.tsx");
+const { Frame } = await import("../src/parts/frame.tsx");
+const { HairlineList } = await import("../src/parts/hairline.tsx");
+const { KpiCell, KpiStrip } = await import("../src/parts/kpi-strip.tsx");
+const { Lone } = await import("../src/parts/lone.tsx");
+const { ResponsiveDialog } = await import("../src/parts/responsive-dialog.tsx");
 const { createResizeGutterHandlers } = await import("../src/parts/resize.tsx");
+const { SettingsShell } = await import("../src/parts/settings-shell.tsx");
+const { StepFlow } = await import("../src/parts/step-flow.tsx");
+const { Workbench, WorkbenchBar, WorkbenchSubbar } = await import("../src/parts/workbench.tsx");
+const { Dialog, DialogContent, DialogOverlay } = await import("../src/primitives/dialog.tsx");
+const { PopoverContent } = await import("../src/primitives/popover.tsx");
 
 type StyleOp = { kind: "set"; prop: string; value: string } | { kind: "remove"; prop: string };
 
@@ -414,5 +429,277 @@ describe("createResizeGutterHandlers drag commit, flicker prevention, and reset"
     assert.equal(shutKeyRun.keyDown("Enter"), true);
     assert.deepEqual(shutToggles, [true]);
     assert.deepEqual(shutKeyRun.kept, []);
+  });
+});
+
+function el<P extends object>(
+  comp: (props: P) => unknown,
+  props: Omit<P, "children"> | null,
+  ...children: Parameters<typeof createElement>[2][]
+) {
+  return createElement(
+    comp as ComponentType<Omit<P, "children">>,
+    (props ?? {}) as Omit<P, "children">,
+    ...children,
+  );
+}
+
+describe("Magnesium materiality surfaces, @container parts, and a11y contracts", () => {
+  it("renders @container and data-mg-surface attributes across Beside, KpiStrip, StepFlow, Workbench, Hairline, Lone, Frame, and SettingsShell", () => {
+    installDomEnv(1440);
+
+    const besideHtml = renderToStaticMarkup(
+      el(
+        BesideHost,
+        {
+          panel: el(
+            BesidePanel,
+            { onClose: () => {}, defaultWidth: "390px" },
+            createElement("div", null, "Inspector body"),
+          ),
+        },
+        createElement("div", null, "Main body"),
+      ),
+    );
+    assert.match(besideHtml, /data-chat="true" class="@container /);
+    assert.match(besideHtml, /data-mg-surface="sidebar"/);
+    assert.match(besideHtml, /max-w-\[calc\(100%-24rem\)\]/);
+
+    const kpi4Html = renderToStaticMarkup(
+      el(
+        KpiStrip,
+        { columns: 4, label: "Four metrics" },
+        createElement(KpiCell, { label: "Runs", value: "3" }),
+      ),
+    );
+    assert.match(kpi4Html, /data-mg-surface="kpi"/);
+    assert.match(kpi4Html, /@container/);
+    assert.match(kpi4Html, /@\[640px\]:grid-cols-4/);
+
+    const kpi5Html = renderToStaticMarkup(
+      el(
+        KpiStrip,
+        { columns: 5, label: "Five metrics" },
+        createElement(KpiCell, { label: "Runs", value: "5" }),
+      ),
+    );
+    assert.match(kpi5Html, /@\[540px\]:grid-cols-3 @\[860px\]:grid-cols-5/);
+
+    const stepHtml = renderToStaticMarkup(
+      createElement(StepFlow, {
+        steps: [
+          { id: "mirror", label: "Mirror repository", status: "done" },
+          { id: "prep", label: "Prepare runtime", status: "active" },
+        ],
+      }),
+    );
+    assert.match(stepHtml, /@container flex w-full flex-col/);
+    assert.match(stepHtml, /class="mg-step-flow /);
+
+    const wbHtml = renderToStaticMarkup(
+      el(
+        Workbench,
+        null,
+        createElement(WorkbenchBar, { title: "Campaign" }),
+        createElement(WorkbenchSubbar, { tabs: createElement("div", null, "Tabs") }),
+        createElement(WorkbenchSubbar, {
+          wrap: true,
+          actions: createElement("button", { type: "button" }, "Filter"),
+        }),
+      ),
+    );
+    assert.match(wbHtml, /data-mg-surface="canvas"/);
+    assert.match(wbHtml, /data-mg-surface="bar"/);
+    assert.match(wbHtml, /no-scrollbar h-\[42px\] flex-nowrap overflow-x-auto overflow-y-hidden/);
+    assert.match(wbHtml, /flex-wrap py-1/);
+
+    const listHtml = renderToStaticMarkup(
+      el(HairlineList, { label: "Items" }, createElement("div", null, "Row")),
+    );
+    assert.match(listHtml, /data-mg-surface="list"/);
+
+    const loneHtml = renderToStaticMarkup(
+      el(Lone, { name: "Thermite", sentence: "Sign in" }, createElement("div", null)),
+    );
+    assert.match(loneHtml, /data-mg-surface="canvas"/);
+    assert.match(loneHtml, /data-mg-surface="card"/);
+
+    const frameHtml = renderToStaticMarkup(
+      el(
+        Frame,
+        {
+          name: "Thermite",
+          home: "#/home",
+          brand: createElement("span", null, "Logo"),
+          nav: createElement("div", null, "Nav"),
+        },
+        createElement("div", null, "Content"),
+      ),
+    );
+    assert.match(frameHtml, /data-mg-surface="canvas"/);
+    assert.match(frameHtml, /data-mg-surface="sidebar"/);
+    assert.match(frameHtml, /data-mg-surface="bar"[^>]*h-13/);
+    assert.match(
+      frameHtml,
+      /<a href="#\/home"[^>]*><span>Logo<\/span><span[^>]*>Thermite<\/span><\/a>/,
+    );
+
+    const settingsHtml = renderToStaticMarkup(
+      el(
+        SettingsShell,
+        {
+          items: [{ id: "appearance", label: "Appearance" }],
+          activeId: "appearance",
+          error: "Save failed",
+        },
+        createElement("div", null, "Body"),
+      ),
+    );
+    assert.match(settingsHtml, /data-mg-surface="sidebar"/);
+    assert.match(
+      settingsHtml,
+      /lg:border-r lg:border-b-0 lg:border-sidebar-border lg:bg-sidebar\/40/,
+    );
+    assert.match(settingsHtml, /role="alert"[^>]*border-wrong-edge bg-wrong-tint/);
+    assert.match(settingsHtml, /Save failed/);
+
+    const fieldHtml = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        el(Info, null, "Helpful context"),
+        createElement(Segmented, {
+          label: "Mode",
+          options: [
+            { value: "cozy", label: "Cozy" },
+            { value: "glass", label: "Glass" },
+          ],
+          chosen: "cozy",
+          onChoose: () => {},
+        }),
+      ),
+    );
+    assert.match(fieldHtml, /<button[^>]*size-6[^>]*>/);
+    assert.match(fieldHtml, /class="no-scrollbar inline-flex/);
+  });
+
+  it("applies stronger DialogOverlay scrim, popover materiality, and safe-area insets on dialogs", () => {
+    const overlayHtml = renderToStaticMarkup(
+      createElement(Dialog, { open: true }, createElement(DialogOverlay, null)),
+    );
+    assert.match(overlayHtml, /bg-black\/35 dark:bg-black\/60/);
+
+    const respTree = ResponsiveDialog({
+      open: true,
+      onOpenChange: () => {},
+      title: "Config",
+      children: createElement("div", null, "Fields"),
+    }) as { props: { children: { props: { className: string } } } };
+    assert.match(
+      respTree.props.children.props.className,
+      /max-sm:pt-\[max\(1rem,env\(safe-area-inset-top\)\)\]/,
+    );
+    assert.match(
+      respTree.props.children.props.className,
+      /max-sm:pb-\[max\(1rem,env\(safe-area-inset-bottom\)\)\]/,
+    );
+
+    const dialogTree = DialogContent({
+      children: createElement("div", null, "Body"),
+    }) as {
+      props: {
+        children: [
+          unknown,
+          {
+            props: {
+              "data-mg-surface": string;
+              children: [unknown, { props: { children: { props: { className: string } } } }];
+            };
+          },
+        ];
+      };
+    };
+    const dialogContentEl = dialogTree.props.children[1];
+    assert.equal(dialogContentEl.props["data-mg-surface"], "popover");
+    assert.match(
+      dialogContentEl.props.children[1].props.children.props.className,
+      /max-sm:top-\[max\(0\.5rem,env\(safe-area-inset-top\)\)\]/,
+    );
+
+    const popTree = PopoverContent({
+      children: "Tip",
+    }) as { props: { children: { props: { "data-mg-surface": string } } } };
+    assert.equal(popTree.props.children.props["data-mg-surface"], "popover");
+  });
+
+  it("enforces -webkit-backdrop-filter ordering and plugins/theme-* Light/Dark parity in scripts/checks/design-system.mjs", () => {
+    const checkScript = resolve("scripts/checks/design-system.mjs");
+    const tmp = mkdtempSync(join(tmpdir(), "mg-design-check-"));
+    try {
+      const dsThemeDir = join(tmp, "packages/design-system/src/theme");
+      const dsPresetsDir = join(dsThemeDir, "presets");
+      const portalDir = join(tmp, "packages/ui/src/portal");
+      const pluginDir = join(tmp, "plugins/theme-demo");
+      mkdirSync(dsPresetsDir, { recursive: true });
+      mkdirSync(portalDir, { recursive: true });
+      mkdirSync(pluginDir, { recursive: true });
+
+      const baseValid = `@theme inline { --color-bg: var(--background); }
+:root { --background: #fff; --surface-blur: 28px; }
+@media (prefers-color-scheme: dark) { :root { --background: #000; --surface-blur: 28px; } }
+@supports not (backdrop-filter: blur(1px)) { :root { --surface-blur: 0px; } }
+.glass { -webkit-backdrop-filter: blur(var(--surface-blur)); backdrop-filter: blur(var(--surface-blur)); }
+`;
+      const presetCss = `:root { --background: #fff; }
+@media (prefers-color-scheme: dark) { :root { --background: #000; } }
+`;
+      const portalCss = `:root:where(.light) { --background: #fff; }
+:root:where(.dark) { --background: #000; }
+`;
+      const pluginValid = `:root, :root.light { --background: #fff; --glass-blur: 28px; }
+@media (prefers-color-scheme: dark) { :root { --background: #000; --glass-blur: 28px; } }
+:root.dark { --background: #000; --glass-blur: 28px; }
+`;
+
+      writeFileSync(join(dsThemeDir, "base.css"), baseValid);
+      writeFileSync(join(dsPresetsDir, "thermite.css"), presetCss);
+      writeFileSync(join(dsPresetsDir, "fxbot.css"), presetCss);
+      writeFileSync(join(portalDir, "theme.css"), portalCss);
+      writeFileSync(join(pluginDir, "theme.css"), pluginValid);
+
+      const okRun = spawnSync(process.execPath, [checkScript], { cwd: tmp, encoding: "utf8" });
+      assert.equal(okRun.status, 0, okRun.stderr);
+
+      // Reversed backdrop-filter order MUST fail.
+      writeFileSync(
+        join(dsThemeDir, "base.css"),
+        baseValid.replace(
+          "-webkit-backdrop-filter: blur(var(--surface-blur)); backdrop-filter: blur(var(--surface-blur));",
+          "backdrop-filter: blur(var(--surface-blur)); -webkit-backdrop-filter: blur(var(--surface-blur));",
+        ),
+      );
+      const badOrder = spawnSync(process.execPath, [checkScript], { cwd: tmp, encoding: "utf8" });
+      assert.notEqual(badOrder.status, 0);
+      assert.match(
+        badOrder.stderr,
+        /-webkit-backdrop-filter must appear BEFORE standard backdrop-filter/,
+      );
+
+      // Restore valid base.css, then introduce theme plugin Light/Dark drift -> MUST fail.
+      writeFileSync(join(dsThemeDir, "base.css"), baseValid);
+      writeFileSync(
+        join(pluginDir, "theme.css"),
+        `:root, :root.light { --background: #fff; --glass-blur: 28px; --cozy-card: #fff; }
+@media (prefers-color-scheme: dark) { :root { --background: #000; --glass-blur: 28px; } }
+:root.dark { --background: #111; --glass-blur: 28px; }
+`,
+      );
+      const badPlugin = spawnSync(process.execPath, [checkScript], { cwd: tmp, encoding: "utf8" });
+      assert.notEqual(badPlugin.status, 0);
+      assert.match(badPlugin.stderr, /--cozy-card defined in light :root but missing in @media/);
+      assert.match(badPlugin.stderr, /--background drifted between @media/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -2,6 +2,7 @@ import { type ComponentType, type MouseEvent, type ReactNode, useEffect, useRef 
 import { cn } from "../lib/utils.ts";
 import { buttonVariants } from "../primitives/button.tsx";
 import { PluginIcon } from "./plugin-icon.tsx";
+import { Wrong } from "./states.tsx";
 
 export interface SettingsNavItem {
   id: string;
@@ -54,7 +55,8 @@ export function SettingsShell({
         <nav
           ref={nav}
           aria-label={label}
-          className="flex shrink-0 gap-1 overflow-x-auto border-b px-3 py-2 [scrollbar-width:none] lg:w-48 lg:flex-col lg:overflow-visible lg:border-b-0 lg:py-6"
+          data-mg-surface="sidebar"
+          className="no-scrollbar flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden border-b px-3 py-2 lg:w-52 lg:flex-col lg:overflow-visible lg:border-r lg:border-b-0 lg:border-sidebar-border lg:bg-sidebar/40 lg:py-6"
         >
           {items.map((item) => {
             const Icon = item.icon;
@@ -107,14 +109,7 @@ export function SettingsShell({
               size === "wide" ? "max-w-4xl" : "max-w-xl",
             )}
           >
-            {error && (
-              <p
-                role="alert"
-                className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
-              >
-                {error}
-              </p>
-            )}
+            {error && <Wrong said={error} />}
             {children}
           </div>
         </div>

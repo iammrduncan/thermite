@@ -50,12 +50,12 @@ export function Frame({
     <TooltipProvider>
       <SidebarProvider>
         <Sidebar>
-          <SidebarHeader className="border-b border-sidebar-border px-3 py-3">
+          <SidebarHeader className="border-b border-sidebar-border px-3 py-2.5">
             <Closing>
               <a
                 href={home}
                 onClick={onHome}
-                className="flex items-center gap-2 rounded-sm px-1 py-0.5 text-[15px] font-semibold tracking-[-0.015em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex items-center gap-2.5 rounded-sm px-1 py-0.5 text-[15.5px] font-semibold tracking-[-0.015em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {brand}
                 {name}
@@ -73,8 +73,11 @@ export function Frame({
             </SidebarFooter>
           )}
         </Sidebar>
-        <SidebarInset className="h-dvh overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:peer-data-[state=expanded]:pl-0">
-          <PhoneBar brand={brand} name={name} />
+        <SidebarInset
+          data-mg-surface="canvas"
+          className="h-dvh min-w-0 overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:peer-data-[state=expanded]:pl-0"
+        >
+          <PhoneBar brand={brand} name={name} home={home} onHome={onHome} />
           {notice && (
             <p role="status" className="bg-needs-tint px-4 py-2 text-xs font-semibold text-needs">
               {notice}
@@ -100,10 +103,23 @@ function Closing({ children }: { children: ReactNode }) {
 }
 
 /** On mobile the sidebar collapses into a menu drawer under a top bar. */
-function PhoneBar({ brand, name }: { brand?: ReactNode; name: string }) {
+function PhoneBar({
+  brand,
+  name,
+  home,
+  onHome,
+}: {
+  brand?: ReactNode;
+  name: string;
+  home: string;
+  onHome?: (event: MouseEvent<HTMLAnchorElement>) => void;
+}) {
   const { toggleSidebar } = useSidebar();
   return (
-    <div className="box-content flex h-12 flex-none items-center gap-2 border-b bg-sidebar px-3 pt-[env(safe-area-inset-top)] md:hidden">
+    <div
+      data-mg-surface="bar"
+      className="box-content flex h-13 flex-none items-center gap-2 border-b bg-sidebar px-3 pt-[env(safe-area-inset-top)] md:hidden"
+    >
       <button
         type="button"
         data-sidebar="trigger"
@@ -113,8 +129,14 @@ function PhoneBar({ brand, name }: { brand?: ReactNode; name: string }) {
       >
         <MenuIcon className="size-4" />
       </button>
-      {brand}
-      <span className="truncate text-[15px] font-semibold tracking-[-0.015em]">{name}</span>
+      <a
+        href={home}
+        onClick={onHome}
+        className="flex min-w-0 items-center gap-2 rounded-sm px-1 py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {brand}
+        <span className="truncate text-[15px] font-semibold tracking-[-0.015em]">{name}</span>
+      </a>
     </div>
   );
 }

@@ -53,7 +53,8 @@ function formatStepIndex(idx: number, total: number): string {
 /**
  * Magnesium Instrument Track (`StepFlow`): tight 5 px squircle step nodes connected by a 3 px
  * directional rail with tabular timing readouts, an animated SVG perimeter trace on the active
- * node, determinate or indeterminate rail progress, and responsive vertical stacking on mobile.
+ * node, determinate or indeterminate rail progress, and container-responsive vertical stacking
+ * below 520 px.
  */
 export function StepFlow({
   steps,
@@ -73,7 +74,7 @@ export function StepFlow({
     <div
       data-testid={dataTestId}
       data-compact={compact ? "true" : undefined}
-      className={cn("flex flex-col gap-2.5", className)}
+      className={cn("@container flex w-full flex-col gap-2.5", className)}
     >
       {trailing && <div className="flex items-center justify-end gap-2">{trailing}</div>}
       <ol aria-label={label} style={listStyle} className="mg-step-flow m-0 list-none p-0">

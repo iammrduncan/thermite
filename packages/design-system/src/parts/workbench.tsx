@@ -12,7 +12,10 @@ export interface WorkbenchCrumb {
 /** Full-viewport flex column container for dense operational workbenches (runs, explorer). */
 export function Workbench({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className={cn("flex min-h-0 flex-1 flex-col overflow-hidden bg-background", className)}>
+    <div
+      data-mg-surface="canvas"
+      className={cn("flex min-h-0 flex-1 flex-col overflow-hidden bg-background", className)}
+    >
       {children}
     </div>
   );
@@ -40,6 +43,7 @@ export function WorkbenchBar({
   const hasChildren = Children.toArray(children).length > 0;
   return (
     <header
+      data-mg-surface="bar"
       className={cn(
         "flex min-h-[52px] flex-none flex-col justify-center gap-2 border-b bg-background px-4 py-2 md:px-5",
         className,
@@ -99,6 +103,7 @@ export function WorkbenchSubbar({
   children,
   end,
   actions,
+  wrap = false,
   className,
 }: {
   /** Underline `Tabs` placed on the left, rendered with `border-b-0` so it sits flush on the subbar hairline. */
@@ -109,22 +114,40 @@ export function WorkbenchSubbar({
   end?: ReactNode;
   /** Alias for `end` for parity with `WorkbenchBar`. */
   actions?: ReactNode;
+  /** Allow the subbar items and trailing controls to wrap onto a second line on narrow panes. */
+  wrap?: boolean;
   className?: string;
 }) {
   const right = end ?? actions;
   return (
     <div
+      data-mg-surface="bar"
       className={cn(
-        "no-scrollbar flex h-[42px] min-h-[42px] flex-none flex-nowrap items-center justify-between gap-3 overflow-x-auto border-b bg-background px-4 md:px-5",
+        "flex min-h-[42px] flex-none items-center justify-between gap-x-3 gap-y-1.5 border-b bg-background px-4 md:px-5",
+        wrap
+          ? "flex-wrap py-1"
+          : "no-scrollbar h-[42px] flex-nowrap overflow-x-auto overflow-y-hidden",
         className,
       )}
     >
-      <div className="flex shrink-0 items-stretch self-stretch [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:shrink-0 [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:border-b-0">
+      <div
+        className={cn(
+          "flex min-w-0 max-w-full items-stretch self-stretch [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:shrink-0 [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:border-b-0",
+          wrap ? "flex-wrap items-center gap-2" : "no-scrollbar overflow-x-auto overflow-y-hidden",
+        )}
+      >
         {tabs}
         {children}
       </div>
       {right !== undefined && right !== null && (
-        <div className="flex shrink-0 flex-nowrap items-center gap-2 py-1.5">{right}</div>
+        <div
+          className={cn(
+            "flex shrink-0 items-center gap-2 py-1.5",
+            wrap ? "max-w-full flex-wrap" : "flex-nowrap",
+          )}
+        >
+          {right}
+        </div>
       )}
     </div>
   );
