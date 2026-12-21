@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -701,5 +701,32 @@ describe("Magnesium materiality surfaces, @container parts, and a11y contracts",
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("keeps Cozy free of backdrop-filter layers, resets Glass blur under prefers-reduced-transparency, and never assigns gradient --cozy-canvas-bg to --background", () => {
+    const baseCss = readFileSync(resolve("packages/design-system/src/theme/base.css"), "utf8");
+
+    // --background is used as background-color: var(--background); gradients are invalid there.
+    assert.doesNotMatch(baseCss, /--background\s*:\s*var\(--cozy-canvas-bg/);
+
+    // No selector targeting Cozy may declare backdrop-filter or -webkit-backdrop-filter.
+    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+    for (const match of baseCss.matchAll(ruleRe)) {
+      const selector = match[1] ?? "";
+      const body = match[2] ?? "";
+      if (selector.includes('data-ui-style="cozy"')) {
+        assert.doesNotMatch(
+          body,
+          /(?:-webkit-)?backdrop-filter\s*:/,
+          `Cozy selector must not emit backdrop-filter: ${selector.trim()}`,
+        );
+      }
+    }
+
+    // Reduced transparency must explicitly reset backdrop-filter to none on Glass surfaces.
+    assert.match(
+      baseCss,
+      /@media\s*\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)\s*\{[\s\S]*?-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/,
+    );
   });
 });

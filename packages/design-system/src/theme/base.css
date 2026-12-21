@@ -1140,7 +1140,7 @@ html[data-resizing] iframe {
   :root[data-ui-style="glass"]:not(.dark) {
     --surface-blur: 0px;
     --surface-saturate: 100%;
-    --background: var(--cozy-card, oklch(0.985 0.002 250));
+    --background: var(--glass-background, var(--cozy-card, oklch(0.985 0.002 250)));
     --card: var(--cozy-card, oklch(1 0 0));
     --surface-card: var(--cozy-card, oklch(1 0 0));
     --popover: var(--cozy-popover, var(--cozy-card, oklch(1 0 0)));
@@ -1154,7 +1154,7 @@ html[data-resizing] iframe {
     :root[data-ui-style="glass"]:not(.light) {
       --surface-blur: 0px;
       --surface-saturate: 100%;
-      --background: var(--cozy-canvas-bg, oklch(0.24 0.008 250));
+      --background: var(--glass-background, var(--cozy-sidebar, oklch(0.24 0.008 250)));
       --card: var(--cozy-card, oklch(0.285 0.01 250));
       --surface-card: var(--cozy-card, oklch(0.285 0.01 250));
       --popover: var(--cozy-popover, var(--cozy-card, oklch(0.305 0.01 250)));
@@ -1168,7 +1168,7 @@ html[data-resizing] iframe {
   :root.dark[data-ui-style="glass"] {
     --surface-blur: 0px;
     --surface-saturate: 100%;
-    --background: var(--cozy-canvas-bg, oklch(0.24 0.008 250));
+    --background: var(--glass-background, var(--cozy-sidebar, oklch(0.24 0.008 250)));
     --card: var(--cozy-card, oklch(0.285 0.01 250));
     --surface-card: var(--cozy-card, oklch(0.285 0.01 250));
     --popover: var(--cozy-popover, var(--cozy-card, oklch(0.305 0.01 250)));
@@ -1184,7 +1184,7 @@ html[data-resizing] iframe {
   :root[data-ui-style="glass"]:not(.dark) {
     --surface-blur: 0px;
     --surface-saturate: 100%;
-    --background: var(--cozy-card, oklch(0.985 0.002 250));
+    --background: var(--glass-background, var(--cozy-card, oklch(0.985 0.002 250)));
     --card: var(--cozy-card, oklch(1 0 0));
     --surface-card: var(--cozy-card, oklch(1 0 0));
     --popover: var(--cozy-popover, var(--cozy-card, oklch(1 0 0)));
@@ -1198,7 +1198,7 @@ html[data-resizing] iframe {
     :root[data-ui-style="glass"]:not(.light) {
       --surface-blur: 0px;
       --surface-saturate: 100%;
-      --background: var(--cozy-canvas-bg, oklch(0.24 0.008 250));
+      --background: var(--glass-background, var(--cozy-sidebar, oklch(0.24 0.008 250)));
       --card: var(--cozy-card, oklch(0.285 0.01 250));
       --surface-card: var(--cozy-card, oklch(0.285 0.01 250));
       --popover: var(--cozy-popover, var(--cozy-card, oklch(0.305 0.01 250)));
@@ -1212,7 +1212,7 @@ html[data-resizing] iframe {
   :root.dark[data-ui-style="glass"] {
     --surface-blur: 0px;
     --surface-saturate: 100%;
-    --background: var(--cozy-canvas-bg, oklch(0.24 0.008 250));
+    --background: var(--glass-background, var(--cozy-sidebar, oklch(0.24 0.008 250)));
     --card: var(--cozy-card, oklch(0.285 0.01 250));
     --surface-card: var(--cozy-card, oklch(0.285 0.01 250));
     --popover: var(--cozy-popover, var(--cozy-card, oklch(0.305 0.01 250)));
@@ -1239,8 +1239,6 @@ html[data-resizing] iframe {
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="sidebar"] {
   background: var(--surface-sidebar);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="bar"] {
@@ -1248,14 +1246,10 @@ html[data-resizing] iframe {
   box-shadow: var(--elev-bar);
   position: relative;
   z-index: 10;
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="popover"] {
   background: var(--surface-popover);
-  -webkit-backdrop-filter: blur(calc(var(--surface-blur) * 1.15)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(calc(var(--surface-blur) * 1.15)) saturate(var(--surface-saturate));
 }
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"])
@@ -1270,8 +1264,6 @@ html[data-resizing] iframe {
   background: var(--surface-card);
   border-radius: var(--r-lg);
   box-shadow: var(--elev-card);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="list"] {
@@ -1306,8 +1298,6 @@ html[data-resizing] iframe {
   border-radius: var(--r-md);
   background: var(--surface-card);
   box-shadow: var(--elev-card);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-testid="explorer-histogram-bar"] {
@@ -1326,8 +1316,6 @@ html[data-resizing] iframe {
   border-radius: var(--r-lg);
   background: var(--surface-sidebar);
   box-shadow: var(--elev-card);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 
 /* Prevent nested bg-background / bg-sidebar slabs inside elevated/frosted panes & right inspectors. */
@@ -1561,8 +1549,6 @@ html[data-resizing] iframe {
   background: var(--surface-card);
   box-shadow: var(--elev-card);
   overflow: hidden;
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
 }
 @media (min-width: 768px) {
   :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="kpi"] {
@@ -1573,4 +1559,63 @@ html[data-resizing] iframe {
 /* Cozy & Glass breathing room for hairline list rows. */
 :root:is([data-ui-style="cozy"], [data-ui-style="glass"]) [data-mg-surface="list"] > * {
   padding-block: 0.75rem;
+}
+
+/* Glass-only GPU backdrop blur (zero backdrop-filter compositor layers in Crisp or Cozy). */
+:root[data-ui-style="glass"]
+  :is(
+    [data-mg-surface="sidebar"],
+    [data-mg-surface="bar"],
+    [data-mg-surface="card"],
+    [data-mg-surface="list"],
+    [data-mg-surface="pane"],
+    [data-mg-surface="kpi"],
+    .rounded-md.border.bg-card,
+    .rounded-lg.border.bg-card,
+    .rounded-xl.border.bg-card,
+    [data-testid="pool-allocation-strip"],
+    [data-testid="local-runner-attach-strip"],
+    [data-testid="explorer-query-bar"],
+    [data-testid="explorer-histogram-bar"],
+    [data-testid="kb-toolbar"],
+    [data-testid="explorer-facets-pane"],
+    [data-testid="kb-tree-pane"]
+  ) {
+  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
+  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate));
+}
+
+:root[data-ui-style="glass"] [data-mg-surface="popover"] {
+  -webkit-backdrop-filter: blur(calc(var(--surface-blur) * 1.15)) saturate(var(--surface-saturate));
+  backdrop-filter: blur(calc(var(--surface-blur) * 1.15)) saturate(var(--surface-saturate));
+}
+
+/* Explicitly disable GPU backdrop-filter layers when reduced transparency is requested. */
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-ui-style="glass"]
+    :is(
+      [data-mg-surface="sidebar"],
+      [data-mg-surface="bar"],
+      [data-mg-surface="popover"],
+      [data-mg-surface="card"],
+      [data-mg-surface="list"],
+      [data-mg-surface="pane"],
+      [data-mg-surface="kpi"],
+      .rounded-md.border.bg-card,
+      .rounded-lg.border.bg-card,
+      .rounded-xl.border.bg-card,
+      [data-testid="pool-allocation-strip"],
+      [data-testid="local-runner-attach-strip"],
+      [data-testid="explorer-query-bar"],
+      [data-testid="explorer-histogram-bar"],
+      [data-testid="kb-toolbar"],
+      [data-testid="explorer-facets-pane"],
+      [data-testid="kb-tree-pane"],
+      [data-testid="run-ops-rail"],
+      [data-slot="dropdown-menu-content"],
+      .bg-needs-card
+    ) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
