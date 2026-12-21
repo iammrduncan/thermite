@@ -760,12 +760,47 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       assert.equal(p2?.cacheHit, true);
       assert.equal(p2?.imageDigest, `sha256:${"e".repeat(64)}`);
 
+      const digest = `sha256:${"d".repeat(64)}`;
       await env.ctl.record.dispatch({
         type: "run.created",
         runId: "run-steps",
         campaignId: "cmp-steps",
         mode: "goal",
         config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      // Startup epoch-baseline live [prepare_runtime] lines populate run.runtimePrepare
+      await env.ctl.record.dispatch({
+        type: "job.dispatched",
+        jobId: "job:run-steps:eb_1",
+        runId: "run-steps",
+        laneId: "epoch-baseline",
+        machineId: "m-1",
+        deviceIds: ["cpu-0"],
+        kind: "experiment",
+        executionRole: "baseline",
+        deadlineAt: Date.now() + 60_000,
+      });
+      await env.bus.publishLive("t.machine.m-1.job.job:run-steps:eb_1.live", {
+        jobId: "job:run-steps:eb_1",
+        machineId: "m-1",
+        stream: "stderr",
+        data: `[prepare_runtime] stage=building image=localhost/thermite-rt:demo\n[prepare_runtime] stage=ready digest=${digest} cached=false\n`,
+        atMs: Date.now(),
+        seq: 1,
+      });
+      await env.ctl.record.dispatch({
+        type: "job.finished",
+        jobId: "job:run-steps:eb_1",
+        machineId: "m-1",
+        outcome: "ok",
+        runtimeImageDigest: digest,
+        runtimeCacheHit: false,
+      });
+      await env.ctl.record.dispatch({
+        type: "run.startup_updated",
+        runId: "run-steps",
+        stage: "ready",
+        epoch: 1,
       });
 
       let editCounter = 0;
@@ -808,7 +843,6 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       const seenSteps: Array<readonly string[]> = [];
       let modeScenario: "pass" | "build_fail" | "crash_infra" = "pass";
       let reviewerCalls = 0;
-      const digest = `sha256:${"d".repeat(64)}`;
 
       const engine = createCampaignEngine({
         record: env.ctl.record,
@@ -824,14 +858,14 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
         },
         runJob: async (job, ctx) => {
           seenSteps.push((ctx.steps ?? []).map((s) => `${s.kind}:${s.id}`));
-          // Emit [prepare_runtime] live chunks through bus to verify live parser -> run.runtime_prepare_updated!
+          // Mid-run Judge [prepare_runtime] lines must NOT hijack runtimePrepare back to "preparing"
           await env.bus.publishLive(
             `t.machine.${job.deviceIds[0] ? "m-1" : "m-1"}.job.${job.jobId}.live`,
             {
               jobId: job.jobId,
               machineId: "m-1",
               stream: "stderr",
-              data: `[prepare_runtime] stage=building image=localhost/thermite-rt:demo\n[prepare_runtime] stage=ready digest=${digest} cached=false\n`,
+              data: `[prepare_runtime] stage=preparing image=localhost/thermite-rt:demo\n`,
               atMs: Date.now(),
               seq: 1,
             },

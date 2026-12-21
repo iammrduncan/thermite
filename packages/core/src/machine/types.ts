@@ -33,6 +33,13 @@ export type JobOutcome = "ok" | "invalid" | "crash_infra" | "timeout" | "cancell
 export type JobStepKind = "build" | "check" | "goal";
 export type JobStepOutcome = JobOutcome | "skipped";
 export type RuntimeImagePolicyMode = "any" | "allowlist";
+export type RunStartupStage =
+  | "queued"
+  | "waiting_machine"
+  | "mirroring_repo"
+  | "preparing_runtime"
+  | "running_baseline"
+  | "ready";
 export type RuntimePrepareStatus = "preparing" | "ready" | "failed";
 export type RuntimePrepareStage =
   | "prepare_artifacts"
@@ -158,6 +165,7 @@ export const CERTAINTY_RANK: RankMap = { low: 0, medium: 1, high: 2, verified: 3
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 export const DEFAULT_CANCEL_GRACE_MS = 30_000;
 export const DEFAULT_PREWARM_TIMEOUT_MS = 3_600_000;
+export const MIN_UPFRONT_PREPARE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_ARTIFACT_OP_TIMEOUT_MS = 60_000;
 export const PREP_TOKEN_GRACE_MS = 60_000;
 export const DEFAULT_TEACHER_INTERVAL_MS = 3_600_000;
@@ -403,6 +411,13 @@ export type RuntimePrepareArtifactProgress = R<{
   digest?: string;
   detail?: string;
 }>;
+export type RunStartupState = R<{
+  stage: RunStartupStage;
+  epoch: number;
+  detail?: string;
+  startedAt: number;
+  updatedAt: number;
+}>;
 export type RunRuntimePrepareState = R<{
   status: RuntimePrepareStatus;
   stage?: RuntimePrepareStage;
@@ -413,6 +428,7 @@ export type RunRuntimePrepareState = R<{
   detail?: string;
   artifacts?: readonly RuntimePrepareArtifactProgress[];
   storageTarget?: ArtifactStorageTarget;
+  judgeEpoch?: number;
   startedAt: number;
   updatedAt: number;
 }>;

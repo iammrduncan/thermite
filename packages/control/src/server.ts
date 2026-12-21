@@ -47,6 +47,7 @@ import {
   createRestHandler,
   flatHeaders,
   type GetActiveCampaignRevision,
+  type GetActiveWorkerLaneIds,
   type GetBootstrapLog,
   type OnPluginInstall,
   type OnPluginSetEnabled,
@@ -160,6 +161,7 @@ type O5 = {
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
+  getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
   liveBuffer?: RunLiveBuffer;
   installUrl?: S;
   appTarballUrl?: S;
@@ -851,7 +853,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         ...m
       } = normalized;
       const finishedJob = record.getState().jobs[m.jobId];
-      const isPrepJob = m.jobId.includes(":prep_") || finishedJob?.laneId === "prepare-runtime";
+      const isPrepJob =
+        m.jobId.includes(":prep_") ||
+        finishedJob?.laneId === "prepare-runtime" ||
+        finishedJob?.executionRole === "prepare";
       if (isPrepJob && m.outcome === "ok") {
         const finishedRunId = finishedJob?.runId ?? /^job:([^:]+):/.exec(m.jobId)?.[1];
         if (finishedRunId) {
@@ -995,7 +1000,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         typeof recObj.atMs === "number" && Number.isFinite(recObj.atMs)
           ? Math.trunc(recObj.atMs)
           : liveMsg.at;
-      const isPrepareRuntimeJob = jobId.includes(":prep_") || job?.laneId === "prepare-runtime";
+      const isPrepareRuntimeJob =
+        jobId.includes(":prep_") ||
+        job?.laneId === "prepare-runtime" ||
+        executionRole === "prepare";
+      const isBaselineJob =
+        job?.laneId === "epoch-baseline" || executionRole === "baseline" || /:eb_\d+/.test(jobId);
       const source: LogSource = isSystemJob
         ? "system_log"
         : isPrepareRuntimeJob
@@ -1038,6 +1048,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           at: liveMsg.at,
         })
         .catch(() => {});
+      const curRunForPrep = curStateNow.runs[runId];
+      const isRunStartupPending =
+        curRunForPrep?.startup !== undefined && curRunForPrep.startup.stage !== "ready";
+      const hasPendingArtifactSync = curRunForPrep?.pendingArtifactSync !== undefined;
+      const allowRuntimePrepareParsing =
+        isPrepareRuntimeJob || (isBaselineJob && (isRunStartupPending || hasPendingArtifactSync));
+      if (!allowRuntimePrepareParsing) return;
       const prepEpochMatch = /:prep_(\d+)_/.exec(jobId);
       const jobAttemptEpoch = job?.attemptId
         ? curStateNow.attempts[job.attemptId]?.judgeEpoch
@@ -1074,6 +1091,22 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       for (const line of parts) {
         const parsed = parsePrepareRuntimeLine(line, { isPrepareRuntimeJob });
         if (!parsed) continue;
+        const latestRunForPrep = record.getState().runs[runId];
+        const latestPrep = latestRunForPrep?.runtimePrepare;
+        const prepAlreadyReady =
+          latestPrep?.status === "ready" &&
+          (latestPrep.judgeEpoch === undefined ||
+            prepJudgeEpoch === undefined ||
+            latestPrep.judgeEpoch === prepJudgeEpoch);
+        if (
+          prepAlreadyReady &&
+          parsed.status === "preparing" &&
+          ((!isPrepareRuntimeJob && latestRunForPrep?.pendingArtifactSync === undefined) ||
+            (latestRunForPrep?.pendingArtifactSync === undefined &&
+              (parsed.artifact?.stage === "cached" || parsed.cacheHit === true)))
+        ) {
+          continue;
+        }
         if (
           parsed.status === "preparing" &&
           (entry.lastStatus === "ready" || entry.lastStatus === "failed")
@@ -1216,6 +1249,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onTerminalInput: opts.onTerminalInput,
     getBootstrapLog: opts.getBootstrapLog,
     getActiveCampaignRevision: opts.getActiveCampaignRevision,
+    getActiveWorkerLaneIds: opts.getActiveWorkerLaneIds,
     now,
     installUrl: opts.installUrl,
     appTarballUrl: opts.appTarballUrl,

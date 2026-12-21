@@ -95,8 +95,8 @@ function seedRun(mode: "goal" | "hill_climb" = "goal", configOverrides: Partial<
 }
 
 describe("Worker-Verified Submission Core (M1-M3)", () => {
-  it("registers the 4 additive domain events (50 -> 54) while keeping CORE_ACTIONS at 86", () => {
-    assert.equal(DOMAIN_EVENT_TYPES.length, 54);
+  it("registers the 4 additive domain events while keeping CORE_ACTIONS at 88", () => {
+    assert.equal(DOMAIN_EVENT_TYPES.length, 55);
     for (const evType of [
       "lane.goal_assigned",
       "lane.wip_updated",

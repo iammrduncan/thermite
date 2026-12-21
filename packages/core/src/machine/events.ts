@@ -17,6 +17,7 @@ export const DOMAIN_EVENT_TYPES = [
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
   "run.bootstrap_retry",
+  "run.startup_updated",
   "run.runtime_prepare_updated",
   "run.worker_baseline_recorded",
   "lane.goal_assigned",
@@ -238,6 +239,14 @@ export type DomainEvent =
       }
     >
   | REv<"run.bootstrap_retry", { feedback?: string; actor: ActorRef }>
+  | REv<
+      "run.startup_updated",
+      {
+        stage: T.RunStartupStage;
+        epoch: number;
+        detail?: string;
+      }
+    >
   | REv<
       "run.runtime_prepare_updated",
       {

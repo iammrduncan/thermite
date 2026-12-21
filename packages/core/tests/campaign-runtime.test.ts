@@ -463,7 +463,8 @@ goals:
     assert.equal(CampaignRuntimeSchema.safeParse({ maxProcs: 32 }).success, false);
     assert.equal(CampaignRuntimeSchema.safeParse({ maxProcs: 10_000 }).success, false);
     assert.equal(CampaignRuntimeSchema.safeParse({ prepareTimeoutMs: 5_000 }).success, false);
-    assert.equal(CampaignRuntimeSchema.safeParse({ prepareTimeoutMs: 2_000_000 }).success, false);
+    assert.equal(CampaignRuntimeSchema.safeParse({ prepareTimeoutMs: 2_400_000 }).success, true);
+    assert.equal(CampaignRuntimeSchema.safeParse({ prepareTimeoutMs: 4_000_000 }).success, false);
 
     // 7. Mount prefix confinement, traversal, and duplicate targets
     for (const badTarget of [

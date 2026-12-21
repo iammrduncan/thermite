@@ -575,11 +575,13 @@ describe("Core Artifact Staging System (Control M1)", () => {
       });
       await env.ctl.record.dispatch({
         type: "job.dispatched",
-        jobId: "job:run-throt:1",
+        jobId: "job:run-throt:eb_1",
         runId: "run-throt",
+        laneId: "epoch-baseline",
         machineId: "m-throt",
         deviceIds: ["cpu:0"],
         kind: "experiment",
+        executionRole: "baseline",
         deadlineAt: clockMs + 60_000,
       });
 
@@ -592,8 +594,8 @@ describe("Core Artifact Staging System (Control M1)", () => {
         // Burst 15 downloading lines within 500ms (< 2000ms throttle window)
         for (let i = 1; i <= 15; i += 1) {
           clockMs += 30;
-          await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:1.live", {
-            jobId: "job:run-throt:1",
+          await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:eb_1.live", {
+            jobId: "job:run-throt:eb_1",
             machineId: "m-throt",
             stream: "stderr",
             data: `[prepare_runtime] stage=prepare_artifacts artifact=ml/qwen-7b artifactStage=downloading storageTarget=container_volume bytesDone=${i * 100_000_000} bytesTotal=5000000000 rateBps=100000000\n`,
@@ -601,16 +603,16 @@ describe("Core Artifact Staging System (Control M1)", () => {
         }
         // Advance >= 2000ms -> should emit throttled progress event with latest bytesDone
         clockMs += PREPARE_EVENT_THROTTLE_MS;
-        await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:1.live", {
-          jobId: "job:run-throt:1",
+        await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:eb_1.live", {
+          jobId: "job:run-throt:eb_1",
           machineId: "m-throt",
           stream: "stderr",
           data: `[prepare_runtime] stage=prepare_artifacts artifact=ml/qwen-7b artifactStage=verifying bytesDone=5000000000 bytesTotal=5000000000 digest=${DIGEST_A}\n`,
         });
         // Immediate stage transition (50ms later) -> MUST NOT be throttled!
         clockMs += 50;
-        await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:1.live", {
-          jobId: "job:run-throt:1",
+        await env.bus.publishLive("t.machine.m-throt.job.job:run-throt:eb_1.live", {
+          jobId: "job:run-throt:eb_1",
           machineId: "m-throt",
           stream: "stderr",
           data: "[prepare_runtime] stage=ready cached=true\n",

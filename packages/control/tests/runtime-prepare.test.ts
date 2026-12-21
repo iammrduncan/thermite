@@ -424,13 +424,15 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
 
       const prepEventsA = await sql<{ payload: Record<string, unknown> }>`
         SELECT payload FROM thermite_events
-        WHERE run_id = ${run.runId} AND type = 'run.runtime_prepare_updated'
+        WHERE run_id = ${run.runId}
+          AND type = 'run.runtime_prepare_updated'
+          AND (payload->>'judgeEpoch')::int = 2
         ORDER BY seq ASC
       `;
       assert.equal(
         prepEventsA.some((r) => r.payload.status === "ready"),
         false,
-        "Zero premature ready events may be emitted before prepare_runtime succeeds",
+        "Zero premature ready events may be emitted for Epoch 2 before prepare_runtime succeeds",
       );
 
       // Resolve blocking need before Scenario B
@@ -496,17 +498,16 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
     }
   });
 
-  test("bootControlRuntime: cold-start runJob handles invalid/timeout/crash_infra prepare failures and preserves prepNow.stage", async () => {
+  test("bootControlRuntime: startup epoch-baseline preserves timeout/crash_infra prepare stages while routine mid-run invalid build failures never hijack runtimePrepare", async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-cold-prep-"));
     const sql = await createTestPgSql();
     const rawBus = createTestBus();
 
-    const outcomes: Array<{
-      stage: "prepare_artifacts" | "allocate_device" | "verify_wall";
-      outcome: "invalid" | "timeout" | "crash_infra";
+    const baselineScenarios: Array<{
+      stage: "allocate_device" | "verify_wall";
+      outcome: "timeout" | "crash_infra";
       error: string;
     }> = [
-      { stage: "prepare_artifacts", outcome: "invalid", error: "artifact mount invalid" },
       { stage: "allocate_device", outcome: "timeout", error: "device probe timed out" },
       { stage: "verify_wall", outcome: "crash_infra", error: "container wall crashed" },
     ];
@@ -529,30 +530,40 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
             });
             return;
           }
-          const sc = outcomes[scenarioIdx++];
-          if (!sc) {
-            await port.publishJobResult({
-              jobId: job.jobId,
-              runId: job.runId,
-              machineId,
-              outcome: "ok",
-              metrics: { primary: 1.0, values: [1.0] },
-            });
-            return;
+          if (job.laneId === "epoch-baseline") {
+            const sc = baselineScenarios[scenarioIdx++];
+            if (sc) {
+              await rawBus.publishLive(`t.machine.${machineId}.job.${job.jobId}.live`, {
+                jobId: job.jobId,
+                machineId,
+                stream: "stderr",
+                data: `[prepare_runtime] stage=${sc.stage} detail=cold-start\n`,
+              });
+              await new Promise((r) => setTimeout(r, 30));
+              await port.publishJobResult({
+                jobId: job.jobId,
+                runId: job.runId,
+                machineId,
+                outcome: sc.outcome,
+                error: sc.error,
+              });
+              return;
+            }
           }
+          // Mid-run worker/judge job emits [prepare_runtime] and fails with routine outcome="invalid"
           await rawBus.publishLive(`t.machine.${machineId}.job.${job.jobId}.live`, {
             jobId: job.jobId,
             machineId,
             stream: "stderr",
-            data: `[prepare_runtime] stage=${sc.stage} detail=cold-start\n`,
+            data: "[prepare_runtime] stage=prepare_artifacts detail=mid-run-preview\n",
           });
           await new Promise((r) => setTimeout(r, 30));
           await port.publishJobResult({
             jobId: job.jobId,
             runId: job.runId,
             machineId,
-            outcome: sc.outcome,
-            error: sc.error,
+            outcome: "invalid",
+            error: "candidate compile error",
           });
         });
         return out;
@@ -643,15 +654,21 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
         Boolean(rt.server.record.getState().machines[enrolled.machineId]?.wallPassed),
       );
 
-      const cmp = await client.call("campaigns.create", {
-        name: "matmul-cpu",
-        yaml: MATMUL_CPU_SAMPLE_YAML,
+      // 1. Deterministic hill_climb runs startup epoch-baseline -> timeout & crash_infra preserve stage
+      const detYaml = [
+        "name: matmul-cpu",
+        "mode: hill_climb",
+        "device: cpu",
+        "run: node bench.mjs",
+        "score: { metric: time_s, direction: min, deterministic: true }",
+      ].join("\n");
+      const cmpDet = await client.call("campaigns.create", {
+        name: "matmul-cpu-det",
+        yaml: detYaml,
       });
-
-      // Run 3 separate runs so each cold-start attempt exercises one of (invalid, timeout, crash_infra)
-      for (const expected of outcomes) {
+      for (const expected of baselineScenarios) {
         const run = await client.call("runs.start", {
-          campaignId: cmp.campaignId,
+          campaignId: cmpDet.campaignId,
           configOverrides: { parallelism: { submissionGate: "explicit_only" } },
         });
         await waitFor(
@@ -662,11 +679,35 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
         assert.equal(
           prep?.stage,
           expected.stage,
-          `cold-start ${expected.outcome} must preserve stage=${expected.stage}`,
+          `startup baseline ${expected.outcome} must preserve stage=${expected.stage}`,
         );
         assert.equal(prep?.detail, expected.error);
         await client.call("runs.pause", { runId: run.runId, reason: "done_checking" });
       }
+
+      // 2. Non-deterministic hill_climb with no runtime contract reaches startup=ready;
+      //    routine worker/judge outcome="invalid" MUST NOT hijack runtimePrepare to failed/preparing!
+      const cmpMid = await client.call("campaigns.create", {
+        name: "matmul-cpu",
+        yaml: MATMUL_CPU_SAMPLE_YAML,
+      });
+      const runMid = await client.call("runs.start", {
+        campaignId: cmpMid.campaignId,
+        configOverrides: { parallelism: { submissionGate: "explicit_only" } },
+      });
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().jobs).some(
+          (j) => j.runId === runMid.runId && j.status === "finished" && j.outcome === "invalid",
+        ),
+      );
+      const midRunState = rt.server.record.getState().runs[runMid.runId];
+      assert.equal(midRunState?.startup?.stage, "ready");
+      assert.equal(
+        midRunState?.runtimePrepare,
+        undefined,
+        "Mid-run routine outcome='invalid' must NOT set runtimePrepare to preparing or failed",
+      );
+      await client.call("runs.pause", { runId: runMid.runId, reason: "done_checking" });
     } finally {
       await rt.close();
       await sql.end();

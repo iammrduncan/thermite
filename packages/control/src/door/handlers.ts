@@ -204,6 +204,7 @@ export type OnRunCampaignUpdated = (info: {
 export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 export type GetActiveCampaignRevision = (runId: S) => number | undefined;
+export type GetActiveWorkerLaneIds = (runId: S) => readonly S[] | undefined;
 export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
 export type OnPluginInstall = (input: {
   source: S;
@@ -265,6 +266,7 @@ type D3 = {
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   getActiveCampaignRevision?: GetActiveCampaignRevision;
+  getActiveWorkerLaneIds?: GetActiveWorkerLaneIds;
   now?: () => number;
   installUrl?: S;
   appTarballUrl?: S;
@@ -1620,6 +1622,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       campaignRevision: r.campaignRevision ?? 0,
       judgeEpoch: currentEpoch,
       ...(r.judgeContractDigest ? { judgeContractDigest: r.judgeContractDigest } : {}),
+      ...(r.startup ? { startup: { ...r.startup } } : {}),
       ...(r.runtimePrepare
         ? (() => {
             const { artifacts, ...rest } = r.runtimePrepare;
@@ -2067,7 +2070,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (!themeRow) return;
     const val = jp<Record<S, unknown> | null>(themeRow.value);
     if (val && typeof val === "object" && !Array.isArray(val) && val.plugin === pluginName) {
-      await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify({ plugin: null })}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+      const nextTheme = { ...val, plugin: null };
+      await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify(nextTheme)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
     }
   };
   const pluginUiEntryOf = (name: S, version?: S): S | undefined => {
@@ -2610,10 +2614,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ),
     );
     const configuredLanes = laneList.filter((l) => M.isConfiguredWorkerLaneId(run, l.laneId));
-    const activeWorkerLanes =
-      run.status === "running"
-        ? Math.min(workerLanes, configuredLanes.filter((l) => l.status === "active").length)
-        : 0;
+    const liveLaneIds = deps.getActiveWorkerLaneIds?.(run.runId);
+    let activeWorkerLanes = 0;
+    if (run.status === "running") {
+      const activeIds = new Set<S>();
+      for (const l of configuredLanes) {
+        if (l.status === "active") activeIds.add(l.laneId);
+      }
+      if (liveLaneIds) {
+        for (const lid of liveLaneIds) {
+          if (M.isConfiguredWorkerLaneId(run, lid) && run.lanes[lid]?.status !== "paused") {
+            activeIds.add(lid);
+          }
+        }
+      } else if (
+        configuredLanes.length === 0 &&
+        run.startup?.stage === "ready" &&
+        M.hasRunnableWorkerLane(run)
+      ) {
+        activeWorkerLanes = workerLanes;
+      }
+      if (activeWorkerLanes === 0) {
+        activeWorkerLanes = Math.min(workerLanes, activeIds.size);
+      }
+    }
     const judgeConcurrency = Math.max(1, parallelism?.judgeConcurrency ?? 1);
 
     let workerSlotsTotal = 0;
@@ -6721,6 +6745,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           next: nextRegistries,
         };
       }
+      let nextTheme: Record<S, unknown> | null = null;
       if (Object.hasOwn(patch, "theme")) {
         const rawTheme = patch.theme;
         check(
@@ -6752,6 +6777,76 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             }
           }
         }
+        if (Object.hasOwn(themeObj, "surface") && themeObj.surface !== undefined) {
+          const surface = themeObj.surface;
+          check(
+            surface === "cozy" || surface === "glass" || surface === "crisp",
+            "VALIDATION_ERROR",
+            'Setting "theme.surface" must be one of "cozy", "glass", or "crisp".',
+          );
+        }
+        let normalizedAvatar: Record<S, S> | null | undefined;
+        if (Object.hasOwn(themeObj, "avatar") && themeObj.avatar !== undefined) {
+          const rawAvatar = themeObj.avatar;
+          if (rawAvatar === null) {
+            normalizedAvatar = null;
+          } else {
+            check(
+              typeof rawAvatar === "object" && !Array.isArray(rawAvatar),
+              "VALIDATION_ERROR",
+              'Setting "theme.avatar" must be null or an object.',
+            );
+            const avatarObj = rawAvatar as Record<S, unknown>;
+            const allowedAvatarKeys = new Set<S>([
+              "shape",
+              "color",
+              "mood",
+              "head",
+              "face",
+              "outfit",
+              "tint",
+            ]);
+            const tokenRe = /^[a-z][a-z0-9_-]{0,31}$/;
+            const cleanAvatar: Record<S, S> = {};
+            for (const [ak, av] of Object.entries(avatarObj)) {
+              check(
+                allowedAvatarKeys.has(ak),
+                "VALIDATION_ERROR",
+                `Unknown "theme.avatar" field "${ak}".`,
+              );
+              if (av === undefined) continue;
+              check(
+                typeof av === "string" && tokenRe.test(av),
+                "VALIDATION_ERROR",
+                `Setting "theme.avatar.${ak}" must be a lowercase identifier token (1-32 chars).`,
+              );
+              cleanAvatar[ak] = av as S;
+            }
+            normalizedAvatar = cleanAvatar;
+          }
+        }
+        const [existingThemeRow] = await q<{ value: unknown }>`
+          SELECT value FROM thermite_settings WHERE section = 'theme'
+        `;
+        const prevThemeRaw = existingThemeRow ? jp<unknown>(existingThemeRow.value) : null;
+        const prevTheme =
+          prevThemeRaw && typeof prevThemeRaw === "object" && !Array.isArray(prevThemeRaw)
+            ? (prevThemeRaw as Record<S, unknown>)
+            : {};
+        const mergedTheme: Record<S, unknown> = { ...prevTheme };
+        for (const [tk, tv] of Object.entries(themeObj)) {
+          if (tv === undefined) continue;
+          if (tk === "avatar") {
+            if (normalizedAvatar === null) {
+              delete mergedTheme.avatar;
+            } else if (normalizedAvatar !== undefined) {
+              mergedTheme.avatar = normalizedAvatar;
+            }
+          } else {
+            mergedTheme[tk] = tv;
+          }
+        }
+        nextTheme = mergedTheme;
       }
       for (const [k, v] of Object.entries(patch)) {
         if (v === undefined) continue;
@@ -6762,7 +6857,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               ? nextRegistries
               : k === AGENT_EXTENSION_APPROVALS_SETTING_KEY && nextApprovals !== null
                 ? nextApprovals
-                : v;
+                : k === "theme" && nextTheme !== null
+                  ? nextTheme
+                  : v;
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(valueToStore)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       }
       if (nextObs) {

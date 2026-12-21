@@ -727,7 +727,7 @@ const rtMountsS = arr(CampaignRuntimeMountSchema)
   });
 const rtTmpfsMbS = z.number().int().min(64).max(16_384);
 const rtMaxProcsS = z.number().int().min(64).max(8_192);
-const rtPrepToS = z.number().int().min(10_000).max(1_800_000);
+const rtPrepToS = z.number().int().min(10_000).max(3_600_000);
 const rtHostAllowS = arr(rtEnvKeyS).max(16);
 const rtGuidanceS = s.max(MAX_RUNTIME_GUIDANCE_CHARS);
 
@@ -1102,6 +1102,21 @@ export const RuntimePrepareArtifactProgressSchema = o({
   digest: opt,
   detail: opt,
 });
+export const RunStartupStageSchema = e([
+  "queued",
+  "waiting_machine",
+  "mirroring_repo",
+  "preparing_runtime",
+  "running_baseline",
+  "ready",
+]);
+export const RunStartupStateSchema = o({
+  stage: RunStartupStageSchema,
+  epoch: z.number().int().positive(),
+  detail: opt,
+  startedAt: nnInt,
+  updatedAt: nnInt,
+});
 export const RunRuntimePrepareStateSchema = o({
   status: RuntimePrepareStatusSchema,
   stage: RuntimePrepareStageSchema.optional(),
@@ -1112,6 +1127,7 @@ export const RunRuntimePrepareStateSchema = o({
   detail: opt,
   artifacts: arr(RuntimePrepareArtifactProgressSchema).optional(),
   storageTarget: ArtifactStorageTargetSchema.optional(),
+  judgeEpoch: pInt,
   startedAt: nnInt,
   updatedAt: nnInt,
 });
@@ -1405,9 +1421,11 @@ const Run = o({
   progressSummary: s.max(160).optional(),
   hasRepository: ob,
   goalSummary: GoalSummarySchema.optional(),
+  startup: RunStartupStateSchema.optional(),
   runtimePrepare: RunRuntimePrepareStateSchema.optional(),
   runtimeImageDigest: opt,
 });
+export const RunSummarySchema = Run;
 export const LaneWorkingPhaseSchema = e([
   "idle",
   "working",
@@ -1791,6 +1809,7 @@ const rO = Run.extend({
   researchQuestions: arr(ResearchQuestionSpecSchema).max(64).optional(),
   consecutiveFailedAttempts: uInt,
 });
+export const RunDetailSchema = rO;
 const stI = o({
   campaignId: id,
   live: ob,

@@ -85,6 +85,7 @@ export type RunState = R<
       epochChampions?: MapOf<string>;
       epochBaseline?: T.EpochBaselineState;
       campaignRevisions?: readonly T.CampaignRevisionEntry[];
+      startup?: T.RunStartupState;
       runtimePrepare?: T.RunRuntimePrepareState;
       latestRuntimeImageDigest?: string;
       pendingArtifactSync?: T.PendingArtifactSyncState;
@@ -309,6 +310,9 @@ export const isTerminalRunStatus = (status: T.RunStatus): boolean =>
   status === "closed" || status === "completed";
 export const isTerminalRun = (run: RunState | undefined): boolean =>
   run !== undefined && isTerminalRunStatus(run.status);
+export const effectiveRunStartupStage = (
+  run: Pick<RunState, "startup"> | undefined,
+): T.RunStartupStage => run?.startup?.stage ?? "ready";
 export const isTerminalAttemptStatus = (status: AttemptStatus): boolean =>
   status === "promoted" ||
   status === "invalidated" ||

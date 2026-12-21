@@ -2445,6 +2445,12 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
 
       // Always release acquired artifact refs even on skipImage / default-image runs!
       if (input.skipImage || (!rt?.image && !rt?.dockerfile && !rt?.dockerfileBytes)) {
+        if (rt !== undefined && (requestedMounts.length > 0 || input.skipImage)) {
+          emit(
+            "stdout",
+            `[prepare_runtime] stage=ready cacheHit=${allArtifactsCacheHit ? "true" : "false"}`,
+          );
+        }
         return { ...baseOut, cacheHit: allArtifactsCacheHit, release: releaseMounts };
       }
 
@@ -2486,7 +2492,6 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
             `Runtime image '${image}' must be pinned with @sha256:... by ${machineLabel} policy.`,
           );
         }
-        emit("stdout", `[prepare_runtime] stage=preparing image=${image}`);
         const cached = await inspectImage(engine, image, input.signal);
         if (cached.exists) {
           const digest = cached.digest ?? `sha256:${sha256(image)}`;
@@ -2506,6 +2511,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
             release,
           };
         }
+        emit("stdout", `[prepare_runtime] stage=preparing image=${image}`);
         emit("stdout", `[prepare_runtime] stage=pulling image=${image}`);
         const pullRes = await exec([engine, "pull", image], {
           timeoutMs,
@@ -2584,8 +2590,6 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         JSON.stringify({ dockerfileBytes, contextTreeHash, buildArgs: sortedArgs, arch }),
       );
       const tag = `localhost/thermite-rt:${cacheKey.slice(0, 16)}`;
-      emit("stdout", `[prepare_runtime] stage=preparing dockerfile=${label} tag=${tag}`);
-
       const cached = await inspectImage(engine, tag, input.signal);
       if (cached.exists) {
         const digest = cached.digest ?? `sha256:${cacheKey}`;
@@ -2602,6 +2606,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         };
       }
 
+      emit("stdout", `[prepare_runtime] stage=preparing dockerfile=${label} tag=${tag}`);
       emit("stdout", `[prepare_runtime] stage=building dockerfile=${label} tag=${tag}`);
       await fs.mkdir(opts.workRoot, { recursive: true });
       const tmpDir = await fs.mkdtemp(path.join(opts.workRoot, ".rt-build-"));

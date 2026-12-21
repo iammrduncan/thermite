@@ -161,7 +161,10 @@ export async function resolvePluginProgressMap(
 const isIgnoredGoalJob = (j: M.JobState): boolean =>
   j.kind === "worker_preview" ||
   j.executionRole === "worker_preview" ||
+  j.executionRole === "baseline" ||
+  j.executionRole === "prepare" ||
   j.laneId === "prepare-runtime" ||
+  j.laneId === "epoch-baseline" ||
   j.jobId.includes(":prep_");
 
 export function buildGoalFrontierSummary(run: M.RunState): Api.GoalFrontierSummary {

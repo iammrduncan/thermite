@@ -56,6 +56,7 @@ import {
   type MachineResourceAllocation,
   type MachineState,
   type MetricSamples,
+  MIN_UPFRONT_PREPARE_TIMEOUT_MS,
   type ModelApplyMode,
   type ModelRole,
   type ModelSpec,
@@ -65,6 +66,7 @@ import {
   type ResourceLease,
   type ResourcePoolEntry,
   type RunGitMode,
+  type RunStartupStage,
   type RunState,
   type RuntimePrepareStage,
   resolveBreakerConfig,
@@ -4045,6 +4047,18 @@ export async function bootControlRuntime(
       syncActiveCampaignRevision();
       const coordinatorEpoch = initialRun.judgeEpoch ?? 1;
       const coordinatorDigest = initialRun.judgeContractDigest;
+      const emitStartupStage = async (stage: RunStartupStage, detail?: string): Promise<void> => {
+        if (signal.aborted || closed) return;
+        await rec
+          .dispatch({
+            type: "run.startup_updated",
+            runId,
+            stage,
+            epoch: coordinatorEpoch,
+            ...(detail ? { detail } : {}),
+          })
+          .catch(() => {});
+      };
       const refreshManifest = (curRun: RunState): CampaignManifest | null => {
         const curRev = curRun.campaignRevision ?? 0;
         if (curRev !== activeRevision && curRun.campaignYaml !== undefined) {
@@ -4306,6 +4320,12 @@ export async function bootControlRuntime(
         );
         let epochSeeds = researchEpochCache.get(cacheKey);
         if (!epochSeeds) {
+          if ((activeManifest.seeds?.length ?? 0) > 0 || needsResBase) {
+            await emitStartupStage(
+              "running_baseline",
+              `Archiving ${activeManifest.seeds?.length ?? 0} research seed source(s).`,
+            );
+          }
           try {
             const fetched = await fetchAndArchiveSeeds(activeManifest.seeds ?? [], {
               ...(opts.fetch ? { fetch: opts.fetch } : {}),
@@ -4407,6 +4427,12 @@ export async function bootControlRuntime(
           return null;
         };
 
+        if (activeManifest.repo?.trim() || campaign?.repo_url?.trim()) {
+          await emitStartupStage(
+            "mirroring_repo",
+            "Preparing optional research repository mirror.",
+          );
+        }
         const researchRepo = await resolveRepo(
           campaign,
           activeManifest,
@@ -4650,6 +4676,8 @@ export async function bootControlRuntime(
           notifyResearch();
         };
 
+        await emitStartupStage("ready");
+        if (signal.aborted || closed) return;
         const curResSlot = runSlots.get(runId);
         const pendingResReconcile =
           curResSlot && curResSlot.state === "preparing" && curResSlot.runScope === runScope
@@ -4845,6 +4873,10 @@ export async function bootControlRuntime(
       const judgePreferredMid = initialPools.length
         ? resolvePoolPrecedence(initialPools, { role: "judge" }).find((p) => p.machineId)?.machineId
         : undefined;
+      await emitStartupStage(
+        "waiting_machine",
+        `Waiting for an eligible ${epochManifest.device} machine.`,
+      );
       const machine = await waitForMachineDuringBootGrace(
         epochManifest.device,
         initialRun.config.resources,
@@ -4870,6 +4902,10 @@ export async function bootControlRuntime(
         await blockRunNoMachine(runId, epochManifest.device, initialRun.config.resources, summary);
         return;
       }
+      await emitStartupStage(
+        "mirroring_repo",
+        "Mirroring repository and sealing read-only Judge snapshot.",
+      );
       const repo = await resolveRepo(campaign, epochManifest, initialRun.repoId, initialRun);
       if (!repo) {
         const summary = `No repository configured or mirrored for campaign "${epochManifest.name}".`;
@@ -5245,8 +5281,21 @@ export async function bootControlRuntime(
             const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
             const error = sanitizeJobError(r.error);
             const stepResults = sanitizeJobStepResults(r.stepResults);
-            const prepNow = rec.getState().runs[runId]?.runtimePrepare;
-            if (isActiveRuntimePrepareStatus(prepNow?.status)) {
+            const runNowForPrep = rec.getState().runs[runId];
+            const prepNow = runNowForPrep?.runtimePrepare;
+            const isStartupPrepOrBaselineJob =
+              job.laneId === "prepare-runtime" ||
+              job.laneId === "epoch-baseline" ||
+              effExecRole === "prepare" ||
+              effExecRole === "baseline";
+            const isRunInitializingForPrep =
+              (runNowForPrep?.startup !== undefined && runNowForPrep.startup.stage !== "ready") ||
+              runNowForPrep?.pendingArtifactSync !== undefined;
+            if (
+              isActiveRuntimePrepareStatus(prepNow?.status) &&
+              isStartupPrepOrBaselineJob &&
+              isRunInitializingForPrep
+            ) {
               if (
                 r.outcome === "ok" ||
                 (r.runtimeImageDigest && r.outcome !== "crash_infra" && r.outcome !== "timeout")
@@ -5263,11 +5312,7 @@ export async function bootControlRuntime(
                     ...(r.runtimeCacheHit !== undefined ? { cacheHit: r.runtimeCacheHit } : {}),
                   })
                   .catch(() => {});
-              } else if (
-                r.outcome === "crash_infra" ||
-                r.outcome === "invalid" ||
-                r.outcome === "timeout"
-              ) {
+              } else if (r.outcome === "crash_infra" || r.outcome === "timeout") {
                 const failedStage: RuntimePrepareStage =
                   prepNow?.stage && prepNow.stage !== "ready"
                     ? prepNow.stage
@@ -5348,11 +5393,36 @@ export async function bootControlRuntime(
           campaignRevision: activeRevision,
         });
 
-        // Pre-baseline runtime/artifact resync when Edit Run Config changed runtime.mounts
-        const pendingSync = rec.getState().runs[runId]?.pendingArtifactSync;
-        if (pendingSync && pendingSync.judgeEpoch === coordinatorEpoch) {
-          const nextMounts = epochManifest.runtime?.mounts ?? [];
-          if (nextMounts.length === 0) {
+        // Upfront runtime/artifact staging across ALL fresh starts, bootstrap confirms,
+        // Edit Run Config mount resyncs, and ALL campaign modes (including non-deterministic hill_climb).
+        const curPrepRun = rec.getState().runs[runId];
+        const pendingSync = curPrepRun?.pendingArtifactSync;
+        const hasPendingSync = Boolean(pendingSync && pendingSync.judgeEpoch === coordinatorEpoch);
+        const rtSpec = epochManifest.runtime;
+        const nextMounts = rtSpec?.mounts ?? [];
+        const hasMounts = nextMounts.length > 0;
+        const hasImage = Boolean(rtSpec?.image?.trim());
+        const hasDockerfile = Boolean(
+          rtSpec?.dockerfile?.trim() || rtSpec?.dockerfileInline?.trim(),
+        );
+        const hasRuntimeContract = hasMounts || hasImage || hasDockerfile;
+        const hasPriorEpochAttempts = Object.values(rec.getState().attempts).some(
+          (a) => a.runId === runId && (a.judgeEpoch ?? 1) === coordinatorEpoch,
+        );
+        const prepAlreadyReadyForEpoch =
+          curPrepRun?.runtimePrepare?.status === "ready" &&
+          (curPrepRun.runtimePrepare.judgeEpoch === undefined ||
+            curPrepRun.runtimePrepare.judgeEpoch === coordinatorEpoch);
+        const isInStartup =
+          curPrepRun?.startup !== undefined && curPrepRun.startup.stage !== "ready";
+        const needsUpfrontPrepare =
+          hasPendingSync ||
+          (hasRuntimeContract &&
+            !prepAlreadyReadyForEpoch &&
+            (isInStartup || !hasPriorEpochAttempts));
+
+        if (needsUpfrontPrepare) {
+          if (hasPendingSync && pendingSync && !hasMounts) {
             await rec
               .dispatch({
                 type: "run.runtime_prepare_updated",
@@ -5365,8 +5435,10 @@ export async function bootControlRuntime(
                 detail: "Removed runtime mounts cleared before epoch baseline.",
               })
               .catch(() => {});
-          } else {
-            const syncResources = rec.getState().runs[runId]?.config.resources;
+          }
+          if (hasMounts || ((hasImage || hasDockerfile) && !prepAlreadyReadyForEpoch)) {
+            const syncResources =
+              rec.getState().runs[runId]?.config.resources ?? epochManifest.resources;
             const pinnedAllocs = getMachineAllocations(syncResources);
             const stNow = rec.getState();
             const targetMachines: MachineState[] = [];
@@ -5379,12 +5451,24 @@ export async function bootControlRuntime(
                 targetMachines.push(tm);
               }
             };
-            if (pendingSync.requiredMachineIds?.length) {
+            if (hasPendingSync && pendingSync?.requiredMachineIds?.length) {
               for (const mid of pendingSync.requiredMachineIds) addTarget(mid);
             } else if (pinnedAllocs.length > 0) {
               for (const alloc of pinnedAllocs) addTarget(alloc.machineId);
             }
             if (targetMachines.length === 0) targetMachines.push(machine);
+
+            const prepStageDetail = hasPendingSync
+              ? `Resyncing ${nextMounts.length} runtime mount(s) before Epoch ${coordinatorEpoch} baseline.`
+              : hasMounts && (hasDockerfile || hasImage)
+                ? `Staging ${nextMounts.length} runtime mount(s) and container runtime for Epoch ${coordinatorEpoch}.`
+                : hasMounts
+                  ? `Staging ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch}.`
+                  : hasDockerfile
+                    ? `Building container runtime from Dockerfile for Epoch ${coordinatorEpoch}.`
+                    : `Preparing container image ${rtSpec?.image?.trim() ?? ""} for Epoch ${coordinatorEpoch}.`;
+
+            await emitStartupStage("preparing_runtime", prepStageDetail);
 
             const initialArtProgress = nextMounts.map((m) => ({
               artifact: m.artifact,
@@ -5397,15 +5481,18 @@ export async function bootControlRuntime(
                 type: "run.runtime_prepare_updated",
                 runId,
                 status: "preparing",
-                stage: "prepare_artifacts",
+                stage: hasMounts ? "prepare_artifacts" : "prepare_image",
                 machineId: targetMachines[0]?.machineId ?? machine.machineId,
                 judgeEpoch: coordinatorEpoch,
-                mountsDigest: pendingSync.mountsDigest,
-                ...(targetMachines[0]?.runtimeCapabilities?.artifactStorage
+                ...(hasPendingSync && pendingSync?.mountsDigest
+                  ? { mountsDigest: pendingSync.mountsDigest }
+                  : {}),
+                ...(rtSpec?.image ? { image: rtSpec.image } : {}),
+                ...(hasMounts && targetMachines[0]?.runtimeCapabilities?.artifactStorage
                   ? { storageTarget: targetMachines[0].runtimeCapabilities.artifactStorage }
                   : {}),
-                artifacts: initialArtProgress,
-                detail: `Resyncing ${nextMounts.length} runtime mount(s) before Epoch ${coordinatorEpoch} baseline.`,
+                ...(hasMounts ? { artifacts: initialArtProgress } : {}),
+                detail: prepStageDetail,
               })
               .catch(() => {});
 
@@ -5413,11 +5500,17 @@ export async function bootControlRuntime(
               rec.getState().runs[runId]?.epochBaseline?.baseCommitRef ||
               initialRun.epochBaseCommitRef ||
               "HEAD";
-            const syncTimeoutMs =
-              opts.jobTimeoutMs ??
+            const basePrepareTimeoutMs =
               epochManifest.runtime?.prepareTimeoutMs ??
               rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
               DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+            const needsExtendedPrepareFloor = hasMounts || hasDockerfile;
+            const syncTimeoutMs =
+              opts.jobTimeoutMs !== undefined
+                ? opts.jobTimeoutMs
+                : needsExtendedPrepareFloor
+                  ? Math.max(MIN_UPFRONT_PREPARE_TIMEOUT_MS, basePrepareTimeoutMs)
+                  : basePrepareTimeoutMs;
             const readyArtifacts = nextMounts.map((m) => ({
               artifact: m.artifact,
               ...(m.provider ? { provider: m.provider } : {}),
@@ -5437,21 +5530,26 @@ export async function bootControlRuntime(
                   jobId: prepJobId,
                   machineId: tm.machineId,
                   repoId: repo.repoId,
+                  executionRole: "prepare",
                   ttlMs: Math.max(30_000, syncTimeoutMs + 15_000),
                 });
                 const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
-                const prepRuntime = await attachArtifactPrepToken(
+                const prepRuntimeBase = await attachArtifactPrepToken(
                   dispatchRuntime,
                   prepJobId,
                   tm.machineId,
                   syncTimeoutMs,
                 );
+                const prepRuntime = prepRuntimeBase
+                  ? { ...prepRuntimeBase, prepareTimeoutMs: syncTimeoutMs }
+                  : undefined;
                 const prepPayload: JobDispatchPayload = {
                   jobId: prepJobId,
                   runId,
                   laneId: "prepare-runtime",
                   deviceIds: tmDeviceIds,
                   kind: "experiment",
+                  executionRole: "prepare",
                   commitRef: syncCommitRef,
                   deadlineAt: clock.now() + syncTimeoutMs,
                   repoUrl,
@@ -5470,6 +5568,7 @@ export async function bootControlRuntime(
                     machineId: tm.machineId,
                     deviceIds: tmDeviceIds,
                     kind: "experiment",
+                    executionRole: "prepare",
                     deadlineAt: prepPayload.deadlineAt,
                   })
                   .catch(() => {});
@@ -5497,8 +5596,7 @@ export async function bootControlRuntime(
                     Boolean(prepRes.runtimeImageDigest);
                   const failedStage: RuntimePrepareStage = stagingCompleted
                     ? "verify_wall"
-                    : (prevPrep?.stage ??
-                      (nextMounts.length > 0 ? "prepare_artifacts" : "prepare_image"));
+                    : (prevPrep?.stage ?? (hasMounts ? "prepare_artifacts" : "prepare_image"));
                   const resolvedStorage =
                     tm.runtimeCapabilities?.artifactStorage ?? prevPrep?.storageTarget;
                   const resolvedDigest = prepRes.runtimeImageDigest ?? prevPrep?.imageDigest;
@@ -5511,7 +5609,9 @@ export async function bootControlRuntime(
                       stage: failedStage,
                       machineId: tm.machineId,
                       judgeEpoch: coordinatorEpoch,
-                      mountsDigest: pendingSync.mountsDigest,
+                      ...(hasPendingSync && pendingSync?.mountsDigest
+                        ? { mountsDigest: pendingSync.mountsDigest }
+                        : {}),
                       ...(prevPrep?.image ? { image: prevPrep.image } : {}),
                       ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
                       ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
@@ -5522,9 +5622,11 @@ export async function bootControlRuntime(
                     .catch(() => {});
                   await blockRun(
                     runId,
-                    `Artifact resync failed before Epoch ${coordinatorEpoch} baseline on "${tm.machineId}": ${errText}.`,
-                    "artifact_sync",
-                    "artifact_sync_failed",
+                    hasPendingSync
+                      ? `Artifact resync failed before Epoch ${coordinatorEpoch} baseline on "${tm.machineId}": ${errText}.`
+                      : `Runtime preparation failed before Epoch ${coordinatorEpoch} on "${tm.machineId}": ${errText}.`,
+                    hasPendingSync ? "artifact_sync" : "runtime_prepare",
+                    hasPendingSync ? "artifact_sync_failed" : "runtime_prepare_failed",
                   );
                   return;
                 }
@@ -5536,18 +5638,23 @@ export async function bootControlRuntime(
                     stage: "ready",
                     machineId: tm.machineId,
                     judgeEpoch: coordinatorEpoch,
-                    mountsDigest: pendingSync.mountsDigest,
-                    ...(tm.runtimeCapabilities?.artifactStorage
+                    ...(hasPendingSync && pendingSync?.mountsDigest
+                      ? { mountsDigest: pendingSync.mountsDigest }
+                      : {}),
+                    ...(hasMounts && tm.runtimeCapabilities?.artifactStorage
                       ? { storageTarget: tm.runtimeCapabilities.artifactStorage }
                       : {}),
+                    ...(rtSpec?.image ? { image: rtSpec.image } : {}),
                     ...(prepRes.runtimeImageDigest
                       ? { imageDigest: prepRes.runtimeImageDigest }
                       : {}),
                     ...(prepRes.runtimeCacheHit !== undefined
                       ? { cacheHit: prepRes.runtimeCacheHit }
                       : {}),
-                    artifacts: readyArtifacts,
-                    detail: `Staged ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch} on ${tm.machineId}.`,
+                    ...(hasMounts ? { artifacts: readyArtifacts } : {}),
+                    detail: hasMounts
+                      ? `Staged ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch} on ${tm.machineId}.`
+                      : `Prepared runtime for Epoch ${coordinatorEpoch} on ${tm.machineId}.`,
                   })
                   .catch(() => {});
               } finally {
@@ -5576,6 +5683,10 @@ export async function bootControlRuntime(
             pendingBaseline.judgeEpoch === coordinatorEpoch) ||
           needsInitialBaseline;
         if (shouldRunBaseline) {
+          await emitStartupStage(
+            "running_baseline",
+            `Running Epoch ${coordinatorEpoch} baseline on ${machine.machineId}.`,
+          );
           const resolvedHeadSha =
             pendingBaseline?.baseCommitRef ||
             initialRun.epochBaseCommitRef ||
@@ -7163,6 +7274,8 @@ export async function bootControlRuntime(
           }
         };
 
+        await emitStartupStage("ready");
+        if (signal.aborted || closed) return;
         const curSlot = runSlots.get(runId);
         const pendingCodeReconcile =
           curSlot && curSlot.state === "preparing" && curSlot.runScope === runScope
@@ -9028,6 +9141,15 @@ export async function bootControlRuntime(
       onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
       getActiveCampaignRevision: (runId: string) => activeRunRevisions.get(runId),
+      getActiveWorkerLaneIds: (runId: string) => {
+        const slot = runSlots.get(runId);
+        if (slot?.state !== "running") return undefined;
+        const ids: string[] = [];
+        for (const [laneId, handle] of slot.lanes) {
+          if (!handle.draining) ids.push(laneId);
+        }
+        return ids;
+      },
       liveBuffer: runLiveBuffer,
     });
     doorRef = server.door;

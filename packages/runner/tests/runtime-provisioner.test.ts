@@ -249,7 +249,13 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
       onLine: (_s, line) => lines2.push(line),
     });
     assert.equal(p2.cacheHit, true);
+    assert.equal(
+      lines2.some((l) => l.startsWith("[prepare_runtime] stage=preparing")),
+      false,
+      "image cache hit must check local cache BEFORE emitting spurious stage=preparing",
+    );
     assert.ok(lines2.some((l) => l.startsWith("[prepare_runtime] stage=cached")));
+    assert.ok(lines2.some((l) => l.startsWith("[prepare_runtime] stage=ready")));
     assert.equal(
       eng.calls.filter((c) => c.argv[1] === "pull").length,
       1,
@@ -287,6 +293,7 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
 
     // Editing unrelated source file (not referenced by COPY/ADD) stays a cache hit with identical tag
     await fs.writeFile(path.join(ws, "main.c"), "int main() { return 1; }\n", "utf8");
+    const buildHitLines: string[] = [];
     const b2 = await prov.prepare({
       jobId: "j-df-2",
       workspaceDir: ws,
@@ -295,9 +302,17 @@ test("RuntimeProvisioner pulls on miss, reuses on hit, builds Dockerfile in zero
         dockerfileBytes: df,
         buildArgs: { ZIG_VER: "0.14" },
       },
+      onLine: (_s, line) => buildHitLines.push(line),
     });
     assert.equal(b2.cacheHit, true);
     assert.equal(b2.image, b1.image);
+    assert.equal(
+      buildHitLines.some((l) => l.startsWith("[prepare_runtime] stage=preparing")),
+      false,
+      "Dockerfile cache hit must check local cache BEFORE emitting spurious stage=preparing",
+    );
+    assert.ok(buildHitLines.some((l) => l.startsWith("[prepare_runtime] stage=cached")));
+    assert.ok(buildHitLines.some((l) => l.startsWith("[prepare_runtime] stage=ready")));
     await b2.release();
 
     // Mutating COPY-referenced context file invalidates content-addressed tag and triggers rebuild
@@ -598,6 +613,56 @@ test("MED-08 & HIGH-07: RuntimeProvisioner deduplicates consecutive identical [p
     assert.equal(vols.length, 1);
     assert.equal(vols[0]?.name, "thermite-art-ml-1111222233334444");
     assert.equal(vols[0]?.labels["com.usethermite.artifact.slug"], "ml/demo-vol");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeProvisioner emits [prepare_runtime] stage=ready on skipImage and mount-only prepares", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-rt-skipimg-"));
+  const modelDir = path.join(dir, "model");
+  await fs.mkdir(modelDir, { recursive: true });
+  try {
+    const prov = createRuntimeProvisioner({
+      workRoot: path.join(dir, "work"),
+      machineId: "host-node-01",
+      wallBoundary: "app",
+      policy: {
+        artifacts: { "models/local": modelDir },
+      },
+    });
+
+    // 1. skipImage: true with image + mounts (e.g. --wall host) must still emit stage=ready
+    const skipLines: string[] = [];
+    const pSkip = await prov.prepare({
+      jobId: "j-skip-1",
+      skipImage: true,
+      runtime: {
+        image: "ghcr.io/acme/ignored-on-host:1",
+        mounts: [{ artifact: "models/local", target: "/models/local", env: "MODEL_DIR" }],
+      },
+      onLine: (_s, line) => skipLines.push(line),
+    });
+    assert.ok(
+      skipLines.some((l) => l.startsWith("[prepare_runtime] stage=ready")),
+      `skipImage prepare must emit [prepare_runtime] stage=ready, got ${JSON.stringify(skipLines)}`,
+    );
+    await pSkip.release();
+
+    // 2. Mount-only prepare (no image/dockerfile) must also emit stage=ready
+    const mountOnlyLines: string[] = [];
+    const pMount = await prov.prepare({
+      jobId: "j-mount-only-1",
+      runtime: {
+        mounts: [{ artifact: "models/local", target: "/models/local" }],
+      },
+      onLine: (_s, line) => mountOnlyLines.push(line),
+    });
+    assert.ok(
+      mountOnlyLines.some((l) => l.startsWith("[prepare_runtime] stage=ready")),
+      `mount-only prepare must emit [prepare_runtime] stage=ready, got ${JSON.stringify(mountOnlyLines)}`,
+    );
+    await pMount.release();
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

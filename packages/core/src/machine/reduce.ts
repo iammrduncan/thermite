@@ -1069,11 +1069,16 @@ function reducePersisted(
                 : {}),
             }
           : undefined;
+      const startup: T.RunStartupState | undefined =
+        status === "running"
+          ? { stage: "queued", epoch: 1, startedAt: now, updatedAt: now }
+          : undefined;
       const d = {
         pendingRejudges: [],
         lanes: {},
         hypotheses: {},
         ...(status === "running" ? { startedAt: now } : {}),
+        ...(startup ? { startup } : {}),
         ...(bootstrap ? { bootstrap } : {}),
         ...(e.campaignYaml !== undefined
           ? { campaignYaml: e.campaignYaml, campaignRevision: 0, judgeEpoch: 1 }
@@ -1342,10 +1347,18 @@ function reducePersisted(
         championAttemptId: _oldChamp,
         pendingArtifactSync: _oldSync,
         pendingAACalibrationEpoch: _oldPendingAA,
+        runtimePrepare: prevRuntimePrepare,
         workerBaselines: prevWorkerBaselines,
         blockedGoalIds: prevBlockedGoalIds,
         ...withoutCarry
       } = patched;
+      const runtimeChanged = e.changedFields.some(
+        (f) => f === "runtime" || f.startsWith("runtime."),
+      );
+      const keepRuntimePrepare = !epochBumped && !runtimeChanged ? prevRuntimePrepare : undefined;
+      const nextStartup: T.RunStartupState | undefined = epochBumped
+        ? { stage: "queued", epoch: nextEpoch, startedAt: now, updatedAt: now }
+        : patched.startup;
       const keepWorkerBaselines =
         !epochBumped && e.tier !== "judge" ? prevWorkerBaselines : undefined;
       const keepBlockedGoalIds = !epochBumped ? prevBlockedGoalIds : undefined;
@@ -1382,6 +1395,8 @@ function reducePersisted(
         judgeEpoch: nextEpoch,
         judgeContractDigest: e.judgeContractDigest,
         campaignRevisions,
+        ...(nextStartup !== undefined ? { startup: nextStartup } : {}),
+        ...(keepRuntimePrepare !== undefined ? { runtimePrepare: keepRuntimePrepare } : {}),
         ...(epochChampions ? { epochChampions } : {}),
         ...(epochBaseAttemptId !== undefined ? { epochBaseAttemptId } : {}),
         ...(epochBaseCommitRef !== undefined ? { epochBaseCommitRef } : {}),
@@ -1566,6 +1581,12 @@ function reducePersisted(
         patched.mode === "research" && patched.researchProgressClock
           ? B.resumeResearchClock(patched.researchProgressClock, now)
           : patched.researchProgressClock;
+      const confirmedStartup: T.RunStartupState = {
+        stage: "queued",
+        epoch: nextEpoch,
+        startedAt: now,
+        updatedAt: now,
+      };
       return fin("status", {
         p: {
           r: {
@@ -1575,6 +1596,7 @@ function reducePersisted(
             advisorsPaused: false,
             infraCrashStreak: 0,
             bootstrap,
+            startup: confirmedStartup,
             campaignYaml: e.yaml,
             campaignRevision: nextRev,
             judgeEpoch: nextEpoch,
@@ -1606,6 +1628,35 @@ function reducePersisted(
         p: { r: { ...run, status: "bootstrapping", bootstrap } },
       });
     }
+    case "run.startup_updated": {
+      if (!run || S.isTerminalRun(run)) return noop(s);
+      const curEpoch = run.judgeEpoch ?? 1;
+      const evEpoch = Number.isFinite(e.epoch) ? Math.max(1, Math.trunc(e.epoch)) : curEpoch;
+      if (evEpoch < curEpoch) return noop(s);
+      const prev = run.startup;
+      // Legacy runs (startup === undefined) behave as "ready" for their current epoch and never revert.
+      if (prev === undefined && evEpoch <= curEpoch && e.stage !== "ready") {
+        return noop(s);
+      }
+      // Once startup.stage === "ready" for this epoch, mid-run events NEVER revert it unless judgeEpoch advances.
+      if (prev && prev.stage === "ready" && evEpoch <= prev.epoch) {
+        return noop(s);
+      }
+      const detail = S.sanitizeJobError(e.detail, 240);
+      if (prev && prev.stage === e.stage && prev.epoch === evEpoch && prev.detail === detail) {
+        return noop(s);
+      }
+      const startedAt =
+        prev && prev.epoch === evEpoch && prev.stage !== "ready" ? prev.startedAt : now;
+      const startup: T.RunStartupState = {
+        stage: e.stage,
+        epoch: evEpoch,
+        ...(detail !== undefined ? { detail } : {}),
+        startedAt,
+        updatedAt: now,
+      };
+      return fin("startup", { p: { r: { ...run, startup } } });
+    }
     case "run.runtime_prepare_updated": {
       if (!run || S.isTerminalRun(run)) return noop(s);
       const prevPrep = run.runtimePrepare;
@@ -1625,6 +1676,7 @@ function reducePersisted(
         ...(e.detail !== undefined ? { detail: e.detail } : {}),
         ...(e.artifacts !== undefined ? { artifacts: e.artifacts } : {}),
         ...(e.storageTarget !== undefined ? { storageTarget: e.storageTarget } : {}),
+        ...(e.judgeEpoch !== undefined ? { judgeEpoch: e.judgeEpoch } : {}),
         startedAt,
         updatedAt: now,
       };
@@ -1814,7 +1866,20 @@ function reducePersisted(
         ...(nextErrStreak !== undefined ? { identicalPreviewErrorStreak: nextErrStreak } : {}),
       };
 
-      let nextRun: S.RunState = { ...run, lanes: S.put(run.lanes, e.laneId, nextLane) };
+      const wipStartup: T.RunStartupState | undefined =
+        !S.isNonWorkerLaneId(e.laneId) && run.startup && run.startup.stage !== "ready"
+          ? {
+              stage: "ready",
+              epoch: Math.max(run.startup.epoch, run.judgeEpoch ?? 1),
+              startedAt: run.startup.startedAt,
+              updatedAt: now,
+            }
+          : run.startup;
+      let nextRun: S.RunState = {
+        ...run,
+        ...(wipStartup !== undefined ? { startup: wipStartup } : {}),
+        lanes: S.put(run.lanes, e.laneId, nextLane),
+      };
       const extra: Effect[] = [];
       const synNeeds: B.SyntheticNeed[] = [];
       const synEvents: B.SyntheticEvent[] = [];
@@ -2143,8 +2208,19 @@ function reducePersisted(
         identicalPreviewErrorStreak: 0,
       };
       const runUsage = aUsage ? S.addUsage(run.usage, aUsage) : run.usage;
+      const attEpoch = judgeEpoch ?? run.judgeEpoch ?? 1;
+      const attStartup: T.RunStartupState | undefined =
+        run.startup && run.startup.stage !== "ready" && attEpoch >= run.startup.epoch
+          ? {
+              stage: "ready",
+              epoch: Math.max(run.startup.epoch, attEpoch),
+              startedAt: run.startup.startedAt,
+              updatedAt: now,
+            }
+          : run.startup;
       const r: S.RunState = {
         ...run,
+        ...(attStartup !== undefined ? { startup: attStartup } : {}),
         lanes: S.put(run.lanes, laneId, lane),
         ...(runUsage ? { usage: runUsage } : {}),
       };
