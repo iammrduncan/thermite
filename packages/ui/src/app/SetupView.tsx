@@ -1,3 +1,4 @@
+import { type AvatarLook, LookEditor, normalizeAvatarLook } from "@iammrduncan/magnesium/avatars";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import { ProviderMark } from "@iammrduncan/magnesium/providers";
@@ -19,7 +20,12 @@ import {
   WifiOffIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { Mark } from "../brand/index.ts";
+import {
+  DEFAULT_THERMY_LOOK,
+  Mark,
+  setThermyAvatarLook,
+  useThermyAvatarLook,
+} from "../brand/index.ts";
 import * as Api from "./api.ts";
 import * as MP from "./ModelPicker.tsx";
 import { ProviderPanel, ProviderSignInFlow } from "./ProviderPanel.tsx";
@@ -36,6 +42,10 @@ const TABS = [
 ] as const;
 
 type ColorMode = "system" | "light" | "dark";
+export type UiSurfaceStyle = "cozy" | "glass" | "crisp";
+const THEME_SURFACE_STORAGE_KEY = "thermite-theme-surface";
+const LEGACY_UI_STYLE_STORAGE_KEY = "thermite-ui-style";
+
 const COLOR_MODE_OPTIONS = [
   { value: "system", label: "System" },
   { value: "light", label: "Light" },
@@ -43,6 +53,82 @@ const COLOR_MODE_OPTIONS = [
 ] as const;
 
 type SwatchSpec = { hex: string; label: string };
+
+export const SURFACE_STYLE_OPTIONS: ReadonlyArray<{
+  readonly id: UiSurfaceStyle;
+  readonly label: string;
+  readonly tag: string;
+  readonly about: string;
+  readonly lightSwatches: readonly SwatchSpec[];
+  readonly darkSwatches: readonly SwatchSpec[];
+}> = [
+  {
+    id: "cozy",
+    label: "Cozy",
+    tag: "Default",
+    about:
+      "Airy alabaster canvas (charcoal-slate in dark), pure elevated cards with subtle depth, softer corners, and generous whitespace.",
+    lightSwatches: [
+      { hex: "#f2f4f7", label: "Canvas" },
+      { hex: "#ffffff", label: "Card" },
+      { hex: "#f6f8fa", label: "Header" },
+      { hex: "#b83c0a", label: "Accent" },
+    ],
+    darkSwatches: [
+      { hex: "#1c2028", label: "Canvas" },
+      { hex: "#282e38", label: "Card" },
+      { hex: "#333a47", label: "Header" },
+      { hex: "#f0712a", label: "Accent" },
+    ],
+  },
+  {
+    id: "glass",
+    label: "Glass",
+    tag: "Frosted",
+    about:
+      "Neutral translucent panes with specular rims over an atmospheric mist backdrop. Disables blur under reduced transparency and High Contrast.",
+    lightSwatches: [
+      { hex: "#e2edf8", label: "Backdrop" },
+      { hex: "#f8fafc", label: "Frosted card" },
+      { hex: "#e8eef5", label: "Frosted bar" },
+      { hex: "#b83c0a", label: "Accent" },
+    ],
+    darkSwatches: [
+      { hex: "#141a26", label: "Backdrop" },
+      { hex: "#212938", label: "Frosted card" },
+      { hex: "#2d3748", label: "Frosted bar" },
+      { hex: "#f0712a", label: "Accent" },
+    ],
+  },
+  {
+    id: "crisp",
+    label: "Crisp",
+    tag: "Classic",
+    about:
+      "Flat 1 px hairline precision with pure neutral surfaces and tight 4 / 6 / 8 px corner geometry.",
+    lightSwatches: [
+      { hex: "#ffffff", label: "Background" },
+      { hex: "#f6f6f6", label: "Sidebar" },
+      { hex: "#f2f2f2", label: "Header" },
+      { hex: "#b83c0a", label: "Accent" },
+    ],
+    darkSwatches: [
+      { hex: "#0a0a0a", label: "Background" },
+      { hex: "#171717", label: "Card" },
+      { hex: "#202020", label: "Header" },
+      { hex: "#f0712a", label: "Accent" },
+    ],
+  },
+];
+
+const AVATAR_MOTION_OPTIONS = [
+  { value: "follow", label: "Follow cursor" },
+  { value: "busy", label: "Working" },
+  { value: "waiting", label: "Waiting" },
+  { value: "asleep", label: "Asleep" },
+] as const;
+
+type AvatarMotionMode = (typeof AVATAR_MOTION_OPTIONS)[number]["value"];
 
 const DEFAULT_LIGHT_SWATCHES: readonly SwatchSpec[] = [
   { hex: "#ffffff", label: "Background" },
@@ -58,11 +144,73 @@ const DEFAULT_DARK_SWATCHES: readonly SwatchSpec[] = [
   { hex: "#f0712a", label: "Accent" },
 ];
 
-function readActiveThemePlugin(settings: Record<string, unknown>): string | null {
+function readThemeObject(settings: Record<string, unknown>): Record<string, unknown> {
   const theme = settings.theme;
-  if (!theme || typeof theme !== "object") return null;
-  const plugin = (theme as { plugin?: unknown }).plugin;
+  if (!theme || typeof theme !== "object" || Array.isArray(theme)) return {};
+  return theme as Record<string, unknown>;
+}
+
+function readActiveThemePlugin(settings: Record<string, unknown>): string | null {
+  const plugin = readThemeObject(settings).plugin;
   return typeof plugin === "string" && plugin ? plugin : null;
+}
+
+export function readActiveThemeSurface(settings: Record<string, unknown>): UiSurfaceStyle {
+  const surface = readThemeObject(settings).surface;
+  return surface === "crisp" || surface === "glass" || surface === "cozy" ? surface : "cozy";
+}
+
+export function readActiveThemeAvatar(settings: Record<string, unknown>): AvatarLook | null {
+  const raw = readThemeObject(settings).avatar;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return normalizeAvatarLook(
+    raw as Partial<Record<keyof AvatarLook, unknown>>,
+    DEFAULT_THERMY_LOOK,
+  );
+}
+
+function readCachedThemeSurface(): UiSurfaceStyle {
+  if (typeof window === "undefined") return "cozy";
+  try {
+    const raw =
+      window.localStorage.getItem(THEME_SURFACE_STORAGE_KEY) ||
+      window.localStorage.getItem(LEGACY_UI_STYLE_STORAGE_KEY);
+    return raw === "crisp" || raw === "glass" || raw === "cozy" ? raw : "cozy";
+  } catch {
+    return "cozy";
+  }
+}
+
+function applyThemeSurfaceDom(surface: UiSurfaceStyle) {
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    if (root.dataset.uiStyle !== surface) {
+      root.setAttribute("data-theme-switching", "");
+      root.dataset.uiStyle = surface;
+      void root.offsetHeight;
+      root.removeAttribute("data-theme-switching");
+    }
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(THEME_SURFACE_STORAGE_KEY, surface);
+      window.localStorage.removeItem(LEGACY_UI_STYLE_STORAGE_KEY);
+    } catch {
+      // Storage unavailable; DOM attribute still applies for current session.
+    }
+  }
+}
+
+function isDefaultThermyLook(look: AvatarLook): boolean {
+  return (
+    look.shape === DEFAULT_THERMY_LOOK.shape &&
+    look.color === DEFAULT_THERMY_LOOK.color &&
+    look.mood === DEFAULT_THERMY_LOOK.mood &&
+    look.head === DEFAULT_THERMY_LOOK.head &&
+    look.face === DEFAULT_THERMY_LOOK.face &&
+    look.outfit === DEFAULT_THERMY_LOOK.outfit &&
+    look.tint === DEFAULT_THERMY_LOOK.tint
+  );
 }
 
 function formatThemeModes(modes?: readonly ("light" | "dark")[]): string {
@@ -3633,7 +3781,7 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
   );
 }
 
-function AppearanceTab({
+export function AppearanceTab({
   client,
   colorMode,
   onColorModeChange,
@@ -3646,8 +3794,16 @@ function AppearanceTab({
   onColorModeChange: (mode: ColorMode) => void;
   onOpenPlugins: () => void;
 } & Feedback) {
+  const liveAvatarLook = useThermyAvatarLook();
   const [applyingSlug, setApplyingSlug] = useState<string | null>(null);
   const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+  const [applyingSurface, setApplyingSurface] = useState<UiSurfaceStyle | null>(null);
+  const [surfaceOverride, setSurfaceOverride] = useState<UiSurfaceStyle | null>(null);
+  const [avatarSaving, setAvatarSaving] = useState(false);
+  const [motionMode, setMotionMode] = useState<AvatarMotionMode>("follow");
+  const [pokeSeq, setPokeSeq] = useState(0);
+  const avatarSaveSeqRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
 
   const view = useAsync(async () => {
     const [settingsRes, pluginsRes] = await Promise.all([
@@ -3656,15 +3812,29 @@ function AppearanceTab({
         .catch(() => ({ settings: {} as Record<string, unknown> })),
       client.call("plugins.list", {}),
     ]);
+    const rawTheme = readThemeObject(settingsRes.settings);
+    const activeSurface = readActiveThemeSurface(settingsRes.settings);
+    const activeAvatar = readActiveThemeAvatar(settingsRes.settings);
+    if (inFlightMutationsRef.current === 0) {
+      applyThemeSurfaceDom(activeSurface);
+      setThermyAvatarLook(activeAvatar);
+    }
     return {
+      rawTheme,
       activePlugin: readActiveThemePlugin(settingsRes.settings),
+      activeSurface,
+      activeAvatar,
       plugins: pluginsRes.plugins,
       available: pluginsRes.available ?? [],
     };
   });
 
   useEffect(() => {
-    const onRefresh = () => void view.refresh();
+    const onRefresh = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ fromAppearanceTab?: boolean }>).detail;
+      if (detail?.fromAppearanceTab) return;
+      void view.refresh();
+    };
     window.addEventListener("thermite:plugins-changed", onRefresh);
     window.addEventListener("thermite:theme-changed", onRefresh);
     return () => {
@@ -3682,8 +3852,17 @@ function AppearanceTab({
   const rawActive = view.data?.activePlugin ?? null;
   const activeThemePlugin = enabledThemePlugins.find((p) => p.name === rawActive) ?? null;
   const activePlugin = activeThemePlugin?.name ?? null;
+  const activeSurface = surfaceOverride ?? view.data?.activeSurface ?? readCachedThemeSurface();
   const singleThemeMode =
     activeThemePlugin?.theme?.modes?.length === 1 ? activeThemePlugin.theme.modes[0] : null;
+  const existingTheme = view.data?.rawTheme ?? {};
+  const isCustomAvatar = !isDefaultThermyLook(liveAvatarLook);
+  const latestThemeBase: Record<string, unknown> = {
+    ...existingTheme,
+    plugin: activePlugin,
+    surface: activeSurface,
+    ...(isCustomAvatar ? { avatar: liveAvatarLook } : {}),
+  };
 
   const prefersDark =
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -3691,23 +3870,68 @@ function AppearanceTab({
   const defaultSwatches = isDarkPreview ? DEFAULT_DARK_SWATCHES : DEFAULT_LIGHT_SWATCHES;
   const busy = applyingSlug !== null || installingSlug !== null;
 
+  const applySurface = (nextSurface: UiSurfaceStyle, label: string) => {
+    if (applyingSurface === nextSurface) return;
+    const prevSurface = activeSurface;
+    setErr("");
+    setNote("");
+    setApplyingSurface(nextSurface);
+    setSurfaceOverride(nextSurface);
+    applyThemeSurfaceDom(nextSurface);
+    window.dispatchEvent(
+      new CustomEvent("thermite:theme-changed", {
+        detail: { surface: nextSurface, fromAppearanceTab: true },
+      }),
+    );
+    inFlightMutationsRef.current += 1;
+    void client
+      .call("settings.update", {
+        patch: { theme: { ...latestThemeBase, surface: nextSurface } },
+      })
+      .then(
+        async () => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+          await view.refresh();
+          setSurfaceOverride(null);
+          setNote(`Switched surface style to ${label}.`);
+        },
+        (e) => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+          applyThemeSurfaceDom(prevSurface);
+          setSurfaceOverride(null);
+          window.dispatchEvent(
+            new CustomEvent("thermite:theme-changed", {
+              detail: { surface: prevSurface, fromAppearanceTab: true },
+            }),
+          );
+          setErr(Api.errMsg(e));
+        },
+      )
+      .finally(() => setApplyingSurface(null));
+  };
+
   const applyTheme = (plugin: string | null, cssEntry?: string, label?: string) => {
     setErr("");
     setNote("");
     setApplyingSlug(plugin ?? "__default__");
+    inFlightMutationsRef.current += 1;
     void client
-      .call("settings.update", { patch: { theme: { plugin } } })
+      .call("settings.update", { patch: { theme: { ...latestThemeBase, plugin } } })
       .then(
         async () => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
           window.dispatchEvent(
             new CustomEvent("thermite:theme-changed", {
-              detail: { plugin, cssEntry: cssEntry ?? null },
+              detail: { plugin, cssEntry: cssEntry ?? null, fromAppearanceTab: true },
             }),
           );
           await view.refresh();
           setNote(plugin ? `Applied ${label ?? plugin} theme.` : "Switched to Thermite (Default).");
         },
-        (e) => setErr(Api.errMsg(e)),
+        (e) => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+          setErr(Api.errMsg(e));
+        },
       )
       .finally(() => setApplyingSlug(null));
   };
@@ -3717,29 +3941,75 @@ function AppearanceTab({
     setNote("");
     setInstallingSlug(item.name);
     const source = item.source || item.name;
+    inFlightMutationsRef.current += 1;
     void (async () => {
       try {
         await client.call("plugins.install", { source });
         try {
-          await client.call("settings.update", { patch: { theme: { plugin: item.name } } });
+          await client.call("settings.update", {
+            patch: { theme: { ...latestThemeBase, plugin: item.name } },
+          });
         } catch (err) {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
           window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
           await view.reload();
           setErr(Api.errMsg(err));
           return;
         }
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
         await view.reload();
         window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
         window.dispatchEvent(
-          new CustomEvent("thermite:theme-changed", { detail: { plugin: item.name } }),
+          new CustomEvent("thermite:theme-changed", {
+            detail: { plugin: item.name, fromAppearanceTab: true },
+          }),
         );
         setNote(`Installed and applied ${item.theme?.label ?? item.name} theme.`);
       } catch (err) {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
         setErr(Api.errMsg(err));
       } finally {
         setInstallingSlug(null);
       }
     })();
+  };
+
+  const saveAvatar = (nextLook: AvatarLook | null) => {
+    const seq = ++avatarSaveSeqRef.current;
+    setErr("");
+    if (nextLook === null) setNote("");
+    setAvatarSaving(true);
+    setThermyAvatarLook(nextLook);
+    window.dispatchEvent(
+      new CustomEvent("thermite:theme-changed", {
+        detail: { avatar: nextLook, fromAppearanceTab: true },
+      }),
+    );
+    inFlightMutationsRef.current += 1;
+    void client
+      .call("settings.update", {
+        patch: { theme: { ...latestThemeBase, avatar: nextLook } },
+      })
+      .then(
+        async () => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+          if (seq !== avatarSaveSeqRef.current) return;
+          await view.refresh();
+          if (nextLook === null) {
+            setNote("Reset Thermy to Blue Flame default.");
+          }
+        },
+        (e) => {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+          if (seq !== avatarSaveSeqRef.current) return;
+          setErr(Api.errMsg(e));
+        },
+      )
+      .finally(() => {
+        if (seq === avatarSaveSeqRef.current) {
+          setAvatarSaving(false);
+        }
+      });
   };
 
   return (
@@ -3768,8 +4038,55 @@ function AppearanceTab({
       </M.Group>
       <P.Separator />
       <M.Group
-        title="Theme"
-        about="Workspace theme applied across all browsers and Docs & API. Theme plugins are pure CSS tokens with zero JavaScript."
+        title="Surface style"
+        about="Choose Magnesium's surface materiality across every view and Docs & API. Composes orthogonally with any color theme."
+      >
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3" data-testid="surface-style-picker">
+          {SURFACE_STYLE_OPTIONS.map((item) => {
+            const active = activeSurface === item.id;
+            const swatches = isDarkPreview ? item.darkSwatches : item.lightSwatches;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`surface-option-${item.id}`}
+                aria-pressed={active}
+                disabled={applyingSurface !== null}
+                onClick={() => applySurface(item.id, item.label)}
+                className={
+                  active
+                    ? "flex cursor-pointer flex-col justify-between gap-3 rounded-md border border-brand-accent bg-card p-3.5 text-left ring-1 ring-brand-accent/40 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    : "flex cursor-pointer flex-col justify-between gap-3 rounded-md border bg-card p-3.5 text-left outline-none transition-colors hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                }
+              >
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13.5px] font-semibold text-foreground">
+                      {item.label}
+                    </span>
+                    <P.Badge
+                      variant="outline"
+                      className={
+                        active
+                          ? "shrink-0 border-brand-accent/40 text-[11px] text-brand-accent"
+                          : "shrink-0 text-[11px] text-quiet"
+                      }
+                    >
+                      {applyingSurface === item.id ? "Applying..." : active ? "Active" : item.tag}
+                    </P.Badge>
+                  </div>
+                  <p className="text-xs leading-relaxed text-soft">{item.about}</p>
+                </div>
+                <ThemeSwatches swatches={swatches} />
+              </button>
+            );
+          })}
+        </div>
+      </M.Group>
+      <P.Separator />
+      <M.Group
+        title="Color theme"
+        about="Workspace color palette applied across all browsers and Docs & API. Theme plugins are pure CSS tokens with zero JavaScript."
       >
         {view.loading ? (
           <M.Loading what="Loading themes" />
@@ -3791,12 +4108,12 @@ function AppearanceTab({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <Mark className="size-7 shrink-0" />
+                    <Mark size={28} still className="size-7 shrink-0" />
                     <div className="min-w-0">
                       <div className="truncate text-[13.5px] font-semibold text-foreground">
                         Thermite (Default)
                       </div>
-                      <div className="text-[11px] text-quiet">Built-in</div>
+                      <div className="text-[11px] text-quiet">Warm Orange · Built-in</div>
                     </div>
                   </div>
                   {activePlugin === null && (
@@ -3932,6 +4249,69 @@ function AppearanceTab({
             </p>
           </div>
         )}
+      </M.Group>
+      <P.Separator />
+      <M.Group
+        title="Thermy avatar"
+        about="Customize Thermy with Magnesium's shared SVG avatar studio. Updates the live sidebar mark and sign-in mascot immediately."
+      >
+        <div
+          data-mg-surface="card"
+          data-testid="magnesium-avatar-studio"
+          className="@container flex flex-col gap-4 rounded-md border bg-card p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-quiet">Preview:</span>
+              <M.Segmented
+                small
+                label="Avatar animation preview"
+                options={AVATAR_MOTION_OPTIONS}
+                chosen={motionMode}
+                onChoose={setMotionMode}
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              {avatarSaving && (
+                <span className="text-xs text-quiet" role="status">
+                  Saving...
+                </span>
+              )}
+              <P.Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setMotionMode("follow");
+                  setPokeSeq((n) => n + 1);
+                }}
+                className="h-8 px-2.5 text-xs"
+              >
+                Poke Thermy
+              </P.Button>
+            </div>
+          </div>
+          <LookEditor
+            look={liveAvatarLook}
+            onChange={(next) => saveAvatar(next)}
+            name="Thermy"
+            busy={motionMode === "busy"}
+            waiting={motionMode === "waiting"}
+            asleep={motionMode === "asleep"}
+            pokeSignal={pokeSeq}
+          >
+            <P.Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="thermy-avatar-reset"
+              disabled={!isCustomAvatar || avatarSaving}
+              onClick={() => saveAvatar(null)}
+            >
+              Reset to Blue Flame
+            </P.Button>
+          </LookEditor>
+        </div>
       </M.Group>
     </>
   );
@@ -4557,7 +4937,7 @@ export function SetupView({
       activeId={tab}
       onSelect={onSelect}
       error={error}
-      size={tab === "plugins" ? "wide" : (activeSlot?.width ?? "default")}
+      size={tab === "plugins" || tab === "appearance" ? "wide" : (activeSlot?.width ?? "default")}
       header={
         <M.WorkbenchBar
           title="Setup"

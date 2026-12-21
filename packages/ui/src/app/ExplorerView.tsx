@@ -1616,7 +1616,7 @@ export function FacetRailContent({
                           aria-label={`Exclude ${item.key}:${item.value}`}
                           title={`Exclude -${item.key}:${item.value}`}
                           onClick={() => onToggleChip(item.key, item.value, true)}
-                          className={`inline-flex size-5 shrink-0 items-center justify-center rounded-xs font-mono text-xs transition-opacity outline-none focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring ${
+                          className={`inline-flex size-6 shrink-0 items-center justify-center rounded-xs font-mono text-xs transition-opacity outline-none focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring ${
                             excluded
                               ? "bg-wrong-tint text-wrong opacity-100"
                               : "text-quiet opacity-0 group-hover:opacity-100 hover:bg-wrong-tint hover:text-wrong"
@@ -1634,6 +1634,15 @@ export function FacetRailContent({
       })}
     </div>
   );
+}
+
+export const EXPLORER_WIDE_BREAKPOINT_PX = 1440;
+
+export function shouldAutoCollapseExplorerFacets(
+  viewportWidth: number,
+  inspectorOpen: boolean,
+): boolean {
+  return inspectorOpen && viewportWidth < EXPLORER_WIDE_BREAKPOINT_PX;
 }
 
 function buildEntryFields(entry: Api.LogEntry): readonly { key: string; value: string }[] {
@@ -1683,8 +1692,8 @@ export function ExplorerStreamTable({
 }) {
   return (
     <>
-      {/* Desktop flat hairline table */}
-      <div className="hidden md:block">
+      {/* Wide pane flat hairline table (>= 580px container) */}
+      <div className="hidden @[580px]:block">
         <table
           data-testid="explorer-stream-table"
           aria-label="Unified log, trace, and event stream"
@@ -1818,8 +1827,8 @@ export function ExplorerStreamTable({
         </table>
       </div>
 
-      {/* Mobile stacked rows (< md, 0px horizontal overflow) */}
-      <div className="divide-y md:hidden">
+      {/* Compact stacked rows (< 580px container, 0px horizontal overflow) */}
+      <div className="divide-y @[580px]:hidden">
         {entries.map((entry, idx) => {
           const isSelected = selectedId === entry.id;
           const tone = entryTone(entry);
@@ -2473,19 +2482,22 @@ export function ExplorerView({
   const [error, setError] = useState("");
 
   const [histogramOpen, setHistogramOpen] = useState<boolean>(readHistogramOpen);
-  const [facetsOpen, setFacetsOpen] = useState(true);
+  const initialInspectorOpen = initialHydrated.selectedRequestId
+    ? true
+    : typeof window === "undefined"
+      ? true
+      : window.innerWidth >= 768;
+  const [facetsOpen, setFacetsOpen] = useState<boolean>(() =>
+    typeof window === "undefined"
+      ? true
+      : !shouldAutoCollapseExplorerFacets(window.innerWidth, initialInspectorOpen),
+  );
   const [mobileFacetsOpen, setMobileFacetsOpen] = useState(false);
   const [isDesktopLg, setIsDesktopLg] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.matchMedia("(min-width: 1024px)").matches,
   );
   const [facetCollapsed, setFacetCollapsed] = useState<Record<string, boolean>>({});
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
-    initialHydrated.selectedRequestId
-      ? true
-      : typeof window === "undefined"
-        ? true
-        : window.innerWidth >= 768,
-  );
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(initialInspectorOpen);
   const [selectedId, setSelectedId] = useState<string | null>(
     initialHydrated.selectedRequestId ? `llm:${initialHydrated.selectedRequestId}` : null,
   );
@@ -2519,6 +2531,20 @@ export function ExplorerView({
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
+
+  // Auto-collapse Facets below 1440px whenever Inspector is open so the center log stream stays readable.
+  useEffect(() => {
+    if (typeof window === "undefined" || !inspectorOpen) return;
+    if (shouldAutoCollapseExplorerFacets(window.innerWidth, true)) {
+      setFacetsOpen(false);
+    }
+    const wideMq = window.matchMedia(`(min-width: ${EXPLORER_WIDE_BREAKPOINT_PX}px)`);
+    const onWideChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) setFacetsOpen(false);
+    };
+    wideMq.addEventListener("change", onWideChange);
+    return () => wideMq.removeEventListener("change", onWideChange);
+  }, [inspectorOpen]);
 
   // Debounce typed free-text query slightly so rapid keystrokes coalesce cleanly.
   useEffect(() => {
@@ -3015,8 +3041,21 @@ export function ExplorerView({
 
   const facetsButtonPressed = isDesktopLg ? facetsOpen : mobileFacetsOpen;
   const handleToggleFacets = () => {
-    if (isDesktopLg) setFacetsOpen((open) => !open);
-    else setMobileFacetsOpen((open) => !open);
+    if (isDesktopLg) {
+      setFacetsOpen((open) => {
+        const next = !open;
+        if (
+          next &&
+          typeof window !== "undefined" &&
+          shouldAutoCollapseExplorerFacets(window.innerWidth, true)
+        ) {
+          setInspectorOpen(false);
+        }
+        return next;
+      });
+    } else {
+      setMobileFacetsOpen((open) => !open);
+    }
   };
 
   const visibleSourceTabs = useMemo(
@@ -3252,7 +3291,10 @@ export function ExplorerView({
           </div>
 
           {/* Inspector Tabs */}
-          <div className="no-scrollbar min-w-0 flex-none overflow-x-auto border-b bg-background px-3.5">
+          <div
+            data-testid="explorer-inspector-tabs"
+            className="no-scrollbar min-w-0 flex-none overflow-x-auto overflow-y-hidden border-b bg-background px-3.5"
+          >
             <M.Tabs
               bare
               label="Inspector sections"
@@ -3375,14 +3417,14 @@ export function ExplorerView({
                         <td className="py-1.5 pr-2 align-middle font-mono text-[11px] break-all text-foreground">
                           {field.value}
                         </td>
-                        <td className="w-14 py-1.5 text-right align-middle whitespace-nowrap">
+                        <td className="w-16 py-1.5 text-right align-middle whitespace-nowrap">
                           <span className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => toggleChip(field.key, field.value, false)}
                               title={`Include ${field.key}:${field.value}`}
                               aria-label={`Include ${field.key} ${field.value}`}
-                              className="inline-flex size-5 items-center justify-center rounded-sm border bg-background font-mono text-xs font-semibold text-soft transition-colors hover:border-brand-accent hover:bg-muted hover:text-brand-accent"
+                              className="inline-flex size-6 items-center justify-center rounded-sm border bg-background font-mono text-xs font-semibold text-soft transition-colors hover:border-brand-accent hover:bg-muted hover:text-brand-accent"
                             >
                               +
                             </button>
@@ -3391,7 +3433,7 @@ export function ExplorerView({
                               onClick={() => toggleChip(field.key, field.value, true)}
                               title={`Exclude -${field.key}:${field.value}`}
                               aria-label={`Exclude ${field.key} ${field.value}`}
-                              className="inline-flex size-5 items-center justify-center rounded-sm border bg-background font-mono text-xs font-semibold text-soft transition-colors hover:border-wrong hover:bg-wrong-tint hover:text-wrong"
+                              className="inline-flex size-6 items-center justify-center rounded-sm border bg-background font-mono text-xs font-semibold text-soft transition-colors hover:border-wrong hover:bg-wrong-tint hover:text-wrong"
                             >
                               -
                             </button>
@@ -3575,7 +3617,7 @@ export function ExplorerView({
 
       {/* 7 Unified Source Tabs Subbar */}
       <M.WorkbenchSubbar
-        className="max-lg:h-auto max-lg:min-h-0 max-lg:flex-col max-lg:items-stretch max-lg:gap-0 max-lg:overflow-x-visible max-lg:px-0 max-lg:[&>*:first-child]:w-full max-lg:[&>*:first-child]:min-w-0 max-lg:[&>*:first-child]:overflow-x-auto max-lg:[&>*:first-child]:border-b max-lg:[&>*:first-child]:px-4 max-lg:[&>*:last-child]:w-full max-lg:[&>*:last-child]:flex-wrap max-lg:[&>*:last-child]:px-4 max-lg:[&>*:last-child]:py-2"
+        className="max-lg:h-auto max-lg:min-h-0 max-lg:flex-col max-lg:items-stretch max-lg:gap-0 max-lg:overflow-x-visible max-lg:px-0 max-lg:[&>*:first-child]:no-scrollbar max-lg:[&>*:first-child]:w-full max-lg:[&>*:first-child]:min-w-0 max-lg:[&>*:first-child]:overflow-x-auto max-lg:[&>*:first-child]:overflow-y-hidden max-lg:[&>*:first-child]:border-b max-lg:[&>*:first-child]:px-4 max-lg:[&>*:last-child]:w-full max-lg:[&>*:last-child]:flex-wrap max-lg:[&>*:last-child]:px-4 max-lg:[&>*:last-child]:py-2"
         tabs={
           <M.Tabs
             bare
@@ -3626,20 +3668,23 @@ export function ExplorerView({
       />
 
       {/* Structured Query Bar & Stream/Level Strip */}
-      <div className="flex-none border-b bg-surface-header px-4 py-2">
+      <div
+        data-testid="explorer-query-bar"
+        className="flex-none border-b bg-surface-header px-4 py-2"
+      >
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex min-h-[36px] flex-1 flex-wrap items-center gap-1.5 rounded-md border border-input bg-background px-2.5 py-1 focus-within:ring-2 focus-within:ring-ring">
               <SearchIcon className="size-3.5 flex-none text-quiet" aria-hidden="true" />
 
               {activeSlice && (
-                <span className="inline-flex h-[22px] max-w-full items-center gap-0.5 rounded-sm border border-brand-accent bg-brand-accent-tint/60 pr-0.5 pl-1.5 font-mono text-[11px] text-brand-accent">
+                <span className="inline-flex min-h-6 max-w-full items-center gap-0.5 rounded-sm border border-brand-accent bg-brand-accent-tint/60 pr-0.5 pl-1.5 font-mono text-[11px] text-brand-accent">
                   <span className="truncate">time:{activeSlice.label}</span>
                   <button
                     type="button"
                     onClick={() => setSelectedBucketRange(null)}
                     aria-label="Remove time slice filter"
-                    className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs hover:bg-brand-accent/15"
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs hover:bg-brand-accent/15"
                   >
                     <XIcon className="size-3" aria-hidden="true" />
                   </button>
@@ -3649,7 +3694,7 @@ export function ExplorerView({
               {chips.map((chip, idx) => (
                 <span
                   key={`${chip.exclude ? "-" : "+"}${chip.key}:${chip.value}`}
-                  className={`inline-flex h-[22px] max-w-full items-center gap-0.5 rounded-sm border pr-0.5 pl-1.5 font-mono text-[11px] ${
+                  className={`inline-flex min-h-6 max-w-full items-center gap-0.5 rounded-sm border pr-0.5 pl-1.5 font-mono text-[11px] ${
                     chip.exclude
                       ? "border-wrong-edge bg-wrong-tint/60 text-wrong"
                       : "border-border bg-sidebar text-foreground"
@@ -3668,7 +3713,7 @@ export function ExplorerView({
                     type="button"
                     onClick={() => removeChip(idx)}
                     aria-label={`Remove ${chip.key} filter`}
-                    className="inline-flex size-4 items-center justify-center rounded-xs text-quiet hover:bg-muted hover:text-foreground"
+                    className="inline-flex size-6 items-center justify-center rounded-xs text-quiet hover:bg-muted hover:text-foreground"
                   >
                     ×
                   </button>
@@ -3805,7 +3850,7 @@ export function ExplorerView({
 
       {/* 24-Bucket Interactive Histogram */}
       {histogramOpen && (
-        <div className="flex-none border-b">
+        <div data-testid="explorer-histogram-bar" className="flex-none border-b">
           <M.Histogram
             buckets={mgHistogramBuckets}
             selectedRange={selectedBucketRange}
@@ -3823,6 +3868,7 @@ export function ExplorerView({
           {facetsOpen && (
             <aside
               aria-label="Facet filters"
+              data-testid="explorer-facets-pane"
               className="hidden w-56 flex-none overflow-y-auto border-r bg-sidebar/30 p-3 lg:block"
             >
               <FacetRailContent
@@ -3839,7 +3885,9 @@ export function ExplorerView({
           {/* Center Stream Table */}
           <section
             aria-label="Unified log stream"
-            className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background"
+            data-testid="explorer-stream-pane"
+            data-mg-surface="pane"
+            className="@container flex min-w-0 flex-1 flex-col overflow-hidden bg-background"
           >
             <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-xs">
               <div className="flex flex-wrap items-center gap-2 text-quiet">

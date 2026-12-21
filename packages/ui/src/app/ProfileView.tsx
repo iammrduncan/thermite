@@ -284,7 +284,8 @@ export function ProfileView({
   const appearanceSection = (
     <M.Section title="Appearance">
       <p className="text-sm text-soft">
-        Color mode and workspace themes are configured in Setup › Appearance.
+        Color mode, surface style, color themes, and Thermy avatar are configured in Setup ›
+        Appearance.
       </p>
       <M.Acts>
         <M.Act href="#/setup/appearance" icon={PaletteIcon}>
@@ -426,7 +427,6 @@ export function ProfileView({
                     if (profileNote) setProfileNote("");
                   }}
                 />
-                <p className="text-xs text-quiet">Used when signing in.</p>
               </M.Field>
 
               {profileErr && <M.FormError>{profileErr}</M.FormError>}
@@ -495,7 +495,6 @@ export function ProfileView({
                     if (pwNote) setPwNote("");
                   }}
                 />
-                <p className="text-xs text-quiet">At least 8 characters.</p>
               </M.Field>
 
               <M.Field
@@ -527,7 +526,7 @@ export function ProfileView({
               )}
 
               <M.Acts>
-                <M.Act look="main" type="submit" disabled={pwBusy}>
+                <M.Act type="submit" disabled={pwBusy}>
                   {pwBusy ? "Updating password..." : "Update password"}
                 </M.Act>
               </M.Acts>

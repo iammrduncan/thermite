@@ -14,12 +14,12 @@ import type { ThermiteClient } from "@thermite/core/client";
 import {
   CheckIcon,
   ChevronDownIcon,
+  CompassIcon,
   CopyIcon,
   LayoutGridIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
-  SparklesIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -82,6 +82,7 @@ import {
   defaultMultiMachineAllocation,
   ResourceAllocationPicker,
 } from "./ResourceAllocationPicker.tsx";
+import { computeBlockedRunIds } from "./run-breakers.ts";
 import {
   CLONE_DRAFT_STORAGE_KEY,
   canGrantEditRun,
@@ -741,12 +742,12 @@ export function ResearchQuestionsEditor({
         </P.Button>
       </div>
       {items.length > 0 && (
-        <div className="flex flex-col gap-2">
+        <div className="@container flex flex-col gap-2">
           {items.map((q, idx) => (
             <div
               key={q.key}
               data-testid={`${idPrefix}-row-${idx}`}
-              className="grid grid-cols-1 items-center gap-2 rounded-md border border-border bg-background p-2 sm:grid-cols-[84px_minmax(0,1fr)_116px_124px_28px]"
+              className="grid grid-cols-1 items-center gap-2 rounded-md border border-border bg-background p-2 @[540px]:grid-cols-[84px_minmax(0,1fr)_116px_124px_28px]"
             >
               <M.TextInput
                 aria-label={`Question id ${idx + 1}`}
@@ -754,7 +755,7 @@ export function ResearchQuestionsEditor({
                 value={q.id}
                 disabled={disabled}
                 onChange={(e) => update(idx, { id: e.target.value })}
-                className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                className="h-8 max-w-none font-mono text-base sm:text-xs"
               />
               <M.TextInput
                 aria-label={`Question text ${idx + 1}`}
@@ -762,14 +763,14 @@ export function ResearchQuestionsEditor({
                 value={q.text}
                 disabled={disabled}
                 onChange={(e) => update(idx, { text: e.target.value })}
-                className="h-8 max-w-none text-base sm:h-7.5 sm:text-xs"
+                className="h-8 max-w-none text-base sm:text-xs"
               />
               <M.Select
                 aria-label={`Question kind ${idx + 1}`}
                 value={q.kind ?? "question"}
                 disabled={disabled}
                 onChange={(e) => update(idx, { kind: e.target.value as Api.ResearchQuestionKind })}
-                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
               >
                 {RESEARCH_QUESTION_KINDS.map((k) => (
                   <P.NativeSelectOption key={k.value} value={k.value}>
@@ -786,7 +787,7 @@ export function ResearchQuestionsEditor({
                     targetGrade: (e.target.value || undefined) as Api.AnswerGrade | undefined,
                   })
                 }
-                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
               >
                 <P.NativeSelectOption value="">Default grade</P.NativeSelectOption>
                 {ANSWER_GRADE_OPTIONS.filter((o) => o.value !== "unanswered").map((o) => (
@@ -847,8 +848,8 @@ export function ResearchPacingEditor({
   };
 
   return (
-    <div data-testid={`${idPrefix}-panel`} className="flex flex-col gap-3">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+    <div data-testid={`${idPrefix}-panel`} className="@container flex flex-col gap-3">
+      <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2">
         <div className="flex flex-col gap-1.5">
           <label htmlFor={`${idPrefix}-min`} className="text-xs font-semibold text-foreground">
             Minimum runtime{" "}
@@ -927,7 +928,7 @@ export function ResearchPacingEditor({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
+      <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2 @[540px]:items-end">
         <div className="flex flex-col gap-1.5">
           <label htmlFor={`${idPrefix}-grade`} className="text-xs font-semibold text-foreground">
             Default target grade{" "}
@@ -1172,7 +1173,13 @@ function CampaignsIndexView({
   const [query, setQuery] = useState("");
   const [archivingRunId, setArchivingRunId] = useState("");
   const [archiveErr, setArchiveErr] = useState("");
-  const runs = useAsync(async () => (await Api.listRuns(client)).runs);
+  const runs = useAsync(async () => {
+    const [runsRes, needsRes] = await Promise.all([
+      Api.listRuns(client),
+      Api.listNeeds(client, { status: "open" }).catch(() => ({ needs: [] as Api.NeedSummary[] })),
+    ]);
+    return { runs: runsRes.runs, needs: needsRes.needs };
+  });
 
   useEffect(() => {
     const onChanged = () => void runs.refresh();
@@ -1195,7 +1202,11 @@ function CampaignsIndexView({
   const canArchiveRun = (run: Api.RunSummary) =>
     !grant || canGrantEditRun(grant, run.runId, run.campaignId);
 
-  const allRuns = runs.data ?? [];
+  const allRuns = runs.data?.runs ?? [];
+  const blockedRunIds = useMemo(
+    () => computeBlockedRunIds(runs.data?.needs ?? [], allRuns),
+    [runs.data?.needs, allRuns],
+  );
   const filteredRuns = useMemo(
     () => filterCampaignIndexRuns(allRuns, { mode: modeFilter, query }),
     [allRuns, modeFilter, query],
@@ -1315,6 +1326,7 @@ function CampaignsIndexView({
               <M.Section title="Matching runs" count={filteredRuns.length}>
                 <RunList
                   runs={filteredRuns}
+                  blockedRunIds={blockedRunIds}
                   emptyText="No matching runs."
                   onToggleArchive={handleToggleArchive}
                   canToggleArchive={canArchiveRun}
@@ -1327,6 +1339,7 @@ function CampaignsIndexView({
                   <M.Section title="Active runs" count={activeRuns.length}>
                     <RunList
                       runs={activeRuns}
+                      blockedRunIds={blockedRunIds}
                       emptyText="No active runs."
                       onToggleArchive={handleToggleArchive}
                       canToggleArchive={canArchiveRun}
@@ -1341,6 +1354,7 @@ function CampaignsIndexView({
                   >
                     <RunList
                       runs={pastRuns}
+                      blockedRunIds={blockedRunIds}
                       emptyText="No completed runs."
                       onToggleArchive={handleToggleArchive}
                       canToggleArchive={canArchiveRun}
@@ -1352,6 +1366,7 @@ function CampaignsIndexView({
                   <M.Section title="Archived" count={archivedRuns.length}>
                     <RunList
                       runs={archivedRuns}
+                      blockedRunIds={blockedRunIds}
                       emptyText="No archived runs."
                       onToggleArchive={handleToggleArchive}
                       canToggleArchive={canArchiveRun}
@@ -2120,13 +2135,13 @@ function NewCampaignWorkbench({
           )}
           <form
             onSubmit={onSubmit}
-            className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_360px]"
+            className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_360px]"
           >
             {/* Left main form card */}
-            <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
+            <div className="@container flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
               {!rawYamlMode ? (
                 <>
-                  <div className={needsDevice ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : ""}>
+                  <div className={needsDevice ? "grid grid-cols-1 gap-4 @[540px]:grid-cols-2" : ""}>
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={`${id}-name`}
@@ -2235,7 +2250,7 @@ function NewCampaignWorkbench({
 
                       {draft.mode === "goal" && (
                         <>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2">
                             <div className="flex flex-col gap-1.5">
                               <label
                                 htmlFor={`${id}-goal-build`}
@@ -2280,8 +2295,8 @@ function NewCampaignWorkbench({
 
                       {draft.mode === "hill_climb" && (
                         <>
-                          <div className="flex flex-col gap-3 rounded-md border border-border bg-sidebar/30 p-3.5">
-                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_140px]">
+                          <div className="flex flex-col gap-3 border-t border-border pt-4">
+                            <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-[minmax(0,1fr)_140px]">
                               <div className="flex flex-col gap-1.5">
                                 <label
                                   htmlFor={`${id}-hc-metric`}
@@ -2324,7 +2339,7 @@ function NewCampaignWorkbench({
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_92px_116px]">
+                            <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-[minmax(0,1fr)_92px_116px]">
                               <div className="flex flex-col gap-1.5">
                                 <label
                                   htmlFor={`${id}-hc-run`}
@@ -2546,7 +2561,7 @@ function NewCampaignWorkbench({
                 </>
               ) : (
                 <>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-4 @[540px]:grid-cols-2">
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={`${id}-raw-name`}
@@ -3070,7 +3085,7 @@ function NewCampaignWorkbench({
             </div>
 
             {/* Right sticky preview & preflight aside */}
-            <aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-4">
+            <aside className="flex min-w-0 flex-col gap-4 xl:sticky xl:top-4">
               <div className="overflow-hidden rounded-md border bg-card">
                 <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
                   <strong className="font-mono text-xs font-semibold text-foreground">
@@ -3285,7 +3300,7 @@ function NewCampaignWorkbench({
                   <M.Act
                     look="main"
                     type="submit"
-                    icon={isTeacherBootstrap ? SparklesIcon : PlayIcon}
+                    icon={isTeacherBootstrap ? CompassIcon : PlayIcon}
                     disabled={!canCreate}
                     className="flex-1"
                   >

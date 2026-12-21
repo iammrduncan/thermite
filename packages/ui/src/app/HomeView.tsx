@@ -19,6 +19,30 @@ import {
   useAsync,
 } from "./ui.tsx";
 
+export const HOME_READINESS_DISMISSED_KEY = "thermite-home-readiness-dismissed";
+
+export function readHomeReadinessDismissed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(HOME_READINESS_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeHomeReadinessDismissed(dismissed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (dismissed) {
+      window.localStorage.setItem(HOME_READINESS_DISMISSED_KEY, "1");
+    } else {
+      window.localStorage.removeItem(HOME_READINESS_DISMISSED_KEY);
+    }
+  } catch {
+    // Storage unavailable; keep dismissal in memory only.
+  }
+}
+
 export interface SidebarSnapshot {
   openNeeds: number;
   onlineMachines: number;
@@ -36,7 +60,7 @@ export function HomeView({
 }) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({});
-  const [readinessDismissed, setReadinessDismissed] = useState(false);
+  const [readinessDismissed, setReadinessDismissed] = useState<boolean>(readHomeReadinessDismissed);
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
 
@@ -136,23 +160,7 @@ export function HomeView({
   const enabledProviders = d?.providers.filter((p) => p.enabled).length ?? 0;
   const active = activeRuns.length;
   const open = d?.needs.length ?? 0;
-  const barMeta = d ? (
-    <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-      <span className="whitespace-nowrap">{active} active</span>
-      <span aria-hidden="true">·</span>
-      <span className="whitespace-nowrap">
-        {onlineCount} {onlineCount === 1 ? "machine" : "machines"}
-      </span>
-      {open > 0 && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span className="whitespace-nowrap">{open} waiting</span>
-        </>
-      )}
-    </span>
-  ) : (
-    "Loading overview"
-  );
+  const barMeta = d ? undefined : "Loading overview";
 
   return (
     <M.Workbench>
@@ -251,7 +259,10 @@ export function HomeView({
                       <M.Act
                         type="button"
                         look="text"
-                        onClick={() => setReadinessDismissed(true)}
+                        onClick={() => {
+                          writeHomeReadinessDismissed(true);
+                          setReadinessDismissed(true);
+                        }}
                         className="h-auto text-xs"
                       >
                         Dismiss
@@ -335,14 +346,14 @@ export function HomeView({
                             onClick={() =>
                               setOpenNotes((p) => ({ ...p, [need.needId]: !p[need.needId] }))
                             }
-                            className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <MessageSquareIcon className="size-3.5" aria-hidden="true" />
                             <span>{hasNote ? "Note*" : "Note"}</span>
                           </button>
                           <M.Act
                             href={`#/runs/${encodeURIComponent(need.runId)}`}
-                            className="h-7.5 px-2.5 text-xs"
+                            className="h-8 px-2.5 text-xs"
                           >
                             Inspect
                           </M.Act>
@@ -355,7 +366,7 @@ export function HomeView({
                               disabled={busy}
                               data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
                               onClick={resolve(need, actSpec.resolution)}
-                              className="h-7.5 px-2.5 text-xs"
+                              className="h-8 px-2.5 text-xs"
                             >
                               {actSpec.label}
                             </M.Act>

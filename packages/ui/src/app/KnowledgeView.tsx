@@ -545,7 +545,7 @@ export function KbTreeRail({
                     aria-expanded={isOpen}
                     aria-label={`Toggle folder ${entry.name}`}
                     onClick={() => onToggleFolder(colId, entry.path)}
-                    className="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-xs text-quiet outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex size-6 flex-none cursor-pointer items-center justify-center rounded-xs text-quiet outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {isOpen ? (
                       <ChevronDownIcon className="size-3" aria-hidden="true" />
@@ -648,7 +648,7 @@ export function KbTreeRail({
                   aria-expanded={isOpen}
                   aria-label={`Toggle collection ${col.name}`}
                   onClick={() => onToggleCol(col.collectionId)}
-                  className="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-xs text-quiet outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex size-6 flex-none cursor-pointer items-center justify-center rounded-xs text-quiet outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {isOpen ? (
                     <ChevronDownIcon className="size-3" aria-hidden="true" />
@@ -1409,7 +1409,7 @@ export function KbDocumentPane({
               type="button"
               disabled={saving}
               onClick={onCancelEdit}
-              className="h-7.5 px-3 text-xs"
+              className="h-8 px-3 text-xs"
             >
               Cancel
             </M.Act>
@@ -1418,7 +1418,7 @@ export function KbDocumentPane({
               look="main"
               data-testid="kb-btn-save-edit"
               disabled={saving || !editDraft.title.trim()}
-              className="h-7.5 px-3 text-xs"
+              className="h-8 px-3 text-xs"
             >
               {saving ? "Saving..." : `Save v${detail.version + 1}`}
             </M.Act>
@@ -2697,7 +2697,7 @@ export function KnowledgeView({
               size="sm"
               data-testid="kb-mobile-tree-btn"
               onClick={() => setMobileTreeOpen(true)}
-              className="md:hidden"
+              className="lg:hidden"
             >
               <PanelLeftOpenIcon className="size-3.5" aria-hidden="true" />
               Tree
@@ -2709,7 +2709,7 @@ export function KnowledgeView({
               aria-label={treeCollapsed ? "Expand knowledge tree" : "Collapse knowledge tree"}
               title={treeCollapsed ? "Show tree" : "Hide tree"}
               onClick={() => setTreeCollapsed((v) => !v)}
-              className="hidden md:inline-flex"
+              className="hidden lg:inline-flex"
             >
               {treeCollapsed ? (
                 <PanelLeftOpenIcon className="size-4" aria-hidden="true" />
@@ -2760,7 +2760,7 @@ export function KnowledgeView({
               type="button"
               aria-label="Clear scope filter"
               onClick={onClearScopeChip}
-              className="ml-0.5 cursor-pointer text-quiet hover:text-foreground"
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-quiet hover:bg-muted hover:text-foreground"
             >
               <XIcon className="size-3" aria-hidden="true" />
             </button>
@@ -2868,7 +2868,7 @@ export function KnowledgeView({
         )}
       </form>
 
-      {/* Mobile Tree Drawer (< md) */}
+      {/* Mobile Tree Drawer (< lg) */}
       <P.Sheet open={mobileTreeOpen} onOpenChange={setMobileTreeOpen}>
         <P.SheetContent side="left" className="w-[290px] max-w-[85vw] gap-0 p-0">
           <P.SheetHeader className="border-b px-3.5 py-3">
@@ -2886,7 +2886,8 @@ export function KnowledgeView({
         {!treeCollapsed && (
           <aside
             aria-label="Knowledge Base collections and folder tree"
-            className="hidden w-[280px] flex-none overflow-y-auto border-r bg-sidebar/40 p-3 md:block"
+            data-testid="kb-tree-pane"
+            className="hidden w-[280px] flex-none overflow-y-auto border-r bg-sidebar/40 p-3 lg:block"
           >
             {treeRailNode}
           </aside>

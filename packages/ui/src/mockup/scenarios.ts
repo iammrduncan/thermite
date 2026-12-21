@@ -165,7 +165,11 @@ export interface MockControlState {
   settings: {
     onboarding: Record<string, unknown>;
     git: { mode: "push" | "pr" | "tag" | "none"; remote: string };
-    theme: { plugin: string | null };
+    theme: {
+      plugin: string | null;
+      surface?: "cozy" | "glass" | "crisp";
+      avatar?: Record<string, string> | null;
+    };
     registries: SystemRegistriesSettings;
     observability: {
       retentionDays: number;
@@ -271,18 +275,58 @@ function defaultPlugins(): { plugins: MockPlugin[]; available: MockPluginCatalog
     ],
     available: [
       {
+        name: "theme-cobalt",
+        version: "1.0.0",
+        description:
+          "Cool Blue Flame oxy-cobalt palette with indigo working status and subtle cool slate surfaces for Light and Dark modes.",
+        source: "theme-cobalt",
+        installed: false,
+        theme: {
+          label: "Cobalt",
+          modes: ["light", "dark"],
+          swatches: { bg: "#0b0f17", card: "#121926", fg: "#f1f5f9", accent: "#38b2f6" },
+          author: "Thermite",
+        },
+      },
+      {
         name: "theme-dracula",
         version: "1.0.0",
-        description: "Dracula dark palette preset for Magnesium.",
+        description: "Dracula dark and Alucard light theme built on the official Dracula palette.",
         source: "theme-dracula",
         installed: false,
+        theme: {
+          label: "Dracula",
+          modes: ["dark", "light"],
+          swatches: { bg: "#282a36", card: "#2f3241", fg: "#f8f8f2", accent: "#bd93f9" },
+          author: "Thermite (Dracula palette)",
+        },
       },
       {
         name: "theme-slate",
         version: "1.0.0",
-        description: "Cool slate neutral palette preset.",
+        description: "Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes.",
         source: "theme-slate",
         installed: false,
+        theme: {
+          label: "Slate",
+          modes: ["light", "dark"],
+          swatches: { bg: "#0f172a", card: "#162033", fg: "#f1f5f9", accent: "#6366f1" },
+          author: "Thermite",
+        },
+      },
+      {
+        name: "theme-high-contrast",
+        version: "1.0.0",
+        description:
+          "WCAG AAA high-contrast surfaces, crisp borders, and high-visibility semantic colors for Light and Dark modes.",
+        source: "theme-high-contrast",
+        installed: false,
+        theme: {
+          label: "High Contrast",
+          modes: ["light", "dark"],
+          swatches: { bg: "#000000", card: "#0f0f0f", fg: "#ffffff", accent: "#ff9d2e" },
+          author: "Thermite",
+        },
       },
       {
         name: "compute-ssh",
@@ -299,7 +343,7 @@ function defaultSettings(): MockControlState["settings"] {
   return {
     onboarding: { completed: true, step: 3 },
     git: { mode: "push", remote: "origin" },
-    theme: { plugin: null },
+    theme: { plugin: null, surface: "cozy" },
     registries: {
       offlineMode: false,
       templates: { enabled: true, url: DEFAULT_SYSTEM_REGISTRIES.templates },

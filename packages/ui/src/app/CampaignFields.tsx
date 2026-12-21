@@ -54,7 +54,7 @@ export function MetricSpecListEditor({
     ]);
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="@container flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <div>
           <span className="text-xs font-semibold text-foreground">{title}</span>
@@ -77,7 +77,7 @@ export function MetricSpecListEditor({
           {items.map((item, idx) => (
             <div
               key={item.key}
-              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_110px_80px_minmax(0,1fr)_28px]"
+              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 @[540px]:grid-cols-[minmax(0,1.2fr)_110px_80px_minmax(0,1fr)_28px]"
             >
               <M.TextInput
                 aria-label={`${title} metric key ${idx + 1}`}
@@ -85,14 +85,14 @@ export function MetricSpecListEditor({
                 value={item.metric}
                 disabled={disabled}
                 onChange={(e) => update(idx, { metric: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                className="h-8 max-w-none font-mono text-base sm:text-xs"
               />
               <M.Select
                 aria-label={`${title} direction ${idx + 1}`}
                 value={item.direction}
                 disabled={disabled}
                 onChange={(e) => update(idx, { direction: e.target.value as GoalDirection })}
-                className="max-w-none [&_select]:h-7.5 [&_select]:text-base sm:[&_select]:text-xs"
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
               >
                 <P.NativeSelectOption value="min">Minimize</P.NativeSelectOption>
                 <P.NativeSelectOption value="max">Maximize</P.NativeSelectOption>
@@ -103,7 +103,7 @@ export function MetricSpecListEditor({
                 value={item.unit}
                 disabled={disabled}
                 onChange={(e) => update(idx, { unit: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                className="h-8 max-w-none font-mono text-base sm:text-xs"
               />
               <M.TextInput
                 aria-label={`${title} label ${idx + 1}`}
@@ -111,7 +111,7 @@ export function MetricSpecListEditor({
                 value={item.label}
                 disabled={disabled}
                 onChange={(e) => update(idx, { label: e.target.value })}
-                className="h-7.5 max-w-none text-base sm:text-xs"
+                className="h-8 max-w-none text-base sm:text-xs"
               />
               <button
                 type="button"
@@ -148,7 +148,7 @@ export function GuardMetricListEditor({
     onChange([...items, { key: nextRowKey("guard"), metric: "", op: "<=", value: "", label: "" }]);
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="@container flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <div>
           <span className="text-xs font-semibold text-foreground">Guard metrics</span>
@@ -171,7 +171,7 @@ export function GuardMetricListEditor({
           {items.map((item, idx) => (
             <div
               key={item.key}
-              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_72px_96px_minmax(0,1fr)_28px]"
+              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 @[540px]:grid-cols-[minmax(0,1.2fr)_72px_96px_minmax(0,1fr)_28px]"
             >
               <M.TextInput
                 aria-label={`Guard metric key ${idx + 1}`}
@@ -179,14 +179,14 @@ export function GuardMetricListEditor({
                 value={item.metric}
                 disabled={disabled}
                 onChange={(e) => update(idx, { metric: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                className="h-8 max-w-none font-mono text-base sm:text-xs"
               />
               <M.Select
                 aria-label={`Guard operator ${idx + 1}`}
                 value={item.op}
                 disabled={disabled}
                 onChange={(e) => update(idx, { op: e.target.value as Api.GuardOp })}
-                className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
+                className="max-w-none [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
               >
                 {GUARD_OPS.map((op) => (
                   <P.NativeSelectOption key={op} value={op}>
@@ -201,7 +201,7 @@ export function GuardMetricListEditor({
                 value={item.value}
                 disabled={disabled}
                 onChange={(e) => update(idx, { value: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                className="h-8 max-w-none font-mono text-base sm:text-xs"
               />
               <M.TextInput
                 aria-label={`Guard label ${idx + 1}`}
@@ -209,7 +209,7 @@ export function GuardMetricListEditor({
                 value={item.label}
                 disabled={disabled}
                 onChange={(e) => update(idx, { label: e.target.value })}
-                className="h-7.5 max-w-none text-base sm:text-xs"
+                className="h-8 max-w-none text-base sm:text-xs"
               />
               <button
                 type="button"
@@ -289,7 +289,7 @@ export function GoalListEditor({
   const toggleOptions = (key: string) => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
 
   return (
-    <div className="flex flex-col gap-2" data-testid={`${idPrefix}-list-editor`}>
+    <div className="@container flex flex-col gap-2" data-testid={`${idPrefix}-list-editor`}>
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <span className="text-xs font-semibold text-foreground">Goals ({items.length})</span>
@@ -339,23 +339,23 @@ export function GoalListEditor({
                 data-testid={`${idPrefix}-row-${idx}`}
                 className="flex flex-col rounded-md border border-border bg-background"
               >
-                <div className="grid grid-cols-1 items-center gap-2 p-2 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
+                <div className="grid grid-cols-1 items-center gap-2 p-2 @[540px]:grid-cols-[150px_minmax(0,1fr)_auto]">
                   <M.TextInput
                     aria-label={`Goal id ${idx + 1}`}
                     placeholder="goal-id"
                     value={g.id}
                     disabled={disabled}
                     onChange={(e) => update(idx, { id: e.target.value })}
-                    className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                    className="h-8 max-w-none font-mono text-base sm:text-xs"
                   />
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 @[540px]:flex-nowrap">
                     <M.TextInput
                       aria-label={`Goal run command ${idx + 1}`}
                       placeholder="ctest --output-on-failure"
                       value={g.run}
                       disabled={disabled}
                       onChange={(e) => update(idx, { run: e.target.value })}
-                      className="h-8 min-w-[140px] max-w-none flex-1 font-mono text-base sm:h-7.5 sm:text-xs"
+                      className="h-8 min-w-[140px] max-w-none flex-1 font-mono text-base sm:text-xs"
                     />
                     {g.hidden && (
                       <P.Badge
@@ -429,7 +429,7 @@ export function GoalListEditor({
                     data-testid={`${idPrefix}-options-panel-${idx}`}
                     className="flex flex-col gap-3 border-t border-border bg-sidebar/40 px-2.5 py-2.5"
                   >
-                    <div className="grid grid-cols-1 items-end gap-2.5 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
+                    <div className="grid grid-cols-1 items-end gap-2.5 @[540px]:grid-cols-[150px_minmax(0,1fr)_auto]">
                       <div className="flex flex-col gap-1">
                         <label
                           htmlFor={`${idPrefix}-kind-${idx}`}
@@ -458,7 +458,7 @@ export function GoalListEditor({
                               });
                             }
                           }}
-                          className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                          className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
                         >
                           {GOAL_KIND_OPTIONS.map((opt) => (
                             <P.NativeSelectOption key={opt.value} value={opt.value}>
@@ -483,11 +483,11 @@ export function GoalListEditor({
                           value={g.watchPaths ?? ""}
                           disabled={disabled}
                           onChange={(e) => update(idx, { watchPaths: e.target.value })}
-                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                       </div>
 
-                      <div className="inline-flex h-8 items-center gap-1.5 px-1 text-xs text-soft sm:h-7.5">
+                      <div className="inline-flex h-8 items-center gap-1.5 px-1 text-xs text-soft">
                         <P.Checkbox
                           id={`${idPrefix}-hidden-${idx}`}
                           checked={Boolean(g.hidden)}
@@ -521,7 +521,7 @@ export function GoalListEditor({
                           value={g.judgeId ?? ""}
                           disabled={disabled}
                           onChange={(e) => update(idx, { judgeId: e.target.value })}
-                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                       </div>
                     )}
@@ -544,7 +544,7 @@ export function GoalListEditor({
                           value={g.rubric ?? ""}
                           disabled={disabled}
                           onChange={(e) => update(idx, { rubric: e.target.value })}
-                          className="h-8 max-w-none text-base sm:h-7.5 sm:text-xs"
+                          className="h-8 max-w-none text-base sm:text-xs"
                         />
                       </div>
                     )}
@@ -556,21 +556,21 @@ export function GoalListEditor({
                           (optional — complete all 3 fields, or leave blank for exit 0)
                         </span>
                       </span>
-                      <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_110px]">
+                      <div className="grid grid-cols-1 items-center gap-2 @[540px]:grid-cols-[minmax(0,1fr)_96px_110px]">
                         <M.TextInput
                           aria-label={`Goal metric ${idx + 1}`}
                           placeholder="metric (e.g. tok_s)"
                           value={g.metric}
                           disabled={disabled}
                           onChange={(e) => update(idx, { metric: e.target.value })}
-                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                         <M.Select
                           aria-label={`Goal op ${idx + 1}`}
                           value={g.op}
                           disabled={disabled}
                           onChange={(e) => update(idx, { op: e.target.value as "" | Api.GuardOp })}
-                          className="max-w-none [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+                          className="max-w-none [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
                         >
                           <P.NativeSelectOption value="">exit 0</P.NativeSelectOption>
                           {GUARD_OPS.map((op) => (
@@ -586,7 +586,7 @@ export function GoalListEditor({
                           value={g.value}
                           disabled={disabled}
                           onChange={(e) => update(idx, { value: e.target.value })}
-                          className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                       </div>
                       {partialThreshold && (
@@ -634,7 +634,7 @@ export function ReadableCollectionsPicker({
   return (
     <div
       data-testid={`${idPrefix}-readable-kb-picker`}
-      className="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
+      className="grid grid-cols-1 gap-1.5 @[540px]:grid-cols-2"
     >
       {visible.map((col) => {
         const checked = selectedIds.includes(col.collectionId);
@@ -770,13 +770,13 @@ export function GitSyncFields({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex flex-col gap-3">
+    <div className="@container flex flex-col gap-3">
       <div className="flex flex-col gap-2">
         <span className="text-xs font-semibold text-foreground">
           Git auto-sync on promoted champion (
           <span className="font-mono font-normal text-quiet">git.onChampion</span>)
         </span>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 @[540px]:grid-cols-4">
           {GIT_SYNC_OPTIONS.map((opt) => {
             const selected = mode === opt.id;
             return (
@@ -808,7 +808,7 @@ export function GitSyncFields({
         </div>
       </div>
       {mode !== "none" && (
-        <div className={`grid grid-cols-1 gap-3 ${showBase ? "sm:grid-cols-2" : ""}`}>
+        <div className={`grid grid-cols-1 gap-3 ${showBase ? "@[540px]:grid-cols-2" : ""}`}>
           <div className="flex flex-col gap-1.5">
             <label
               htmlFor={`${idPrefix}-git-branch`}
@@ -884,7 +884,7 @@ export function CommandsAndScoreFields({
   }) => void;
 }) {
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="@container flex flex-col gap-3.5">
       <div className="flex flex-col gap-1.5">
         <label htmlFor={`${idPrefix}-build`} className="text-xs font-semibold text-foreground">
           Build command (optional)
@@ -932,7 +932,7 @@ export function CommandsAndScoreFields({
       </div>
 
       {showMetric && (
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 @[540px]:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <label htmlFor={`${idPrefix}-metric`} className="text-xs font-semibold text-foreground">
               Primary metric key
@@ -1083,7 +1083,7 @@ export function RuntimeFields({
   const datalistId = `${idPrefix}-artifacts-list`;
 
   return (
-    <div className="flex flex-col gap-3" data-testid={`${testIdPrefix}-runtime-section`}>
+    <div className="@container flex flex-col gap-3" data-testid={`${testIdPrefix}-runtime-section`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-semibold text-foreground">Runtime Environment</span>
         {chosenByBootstrapMode ? (
@@ -1252,7 +1252,7 @@ export function RuntimeFields({
           )}
 
           {value.mode === "dockerfile" && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor={`${idPrefix}-rt-df`}
@@ -1334,7 +1334,7 @@ export function RuntimeFields({
 
           {value.mode !== "default" && (
             <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label
@@ -1458,7 +1458,7 @@ export function RuntimeFields({
                           key={m.key}
                           className="flex flex-col gap-2 rounded-md border bg-background p-2"
                         >
-                          <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.85fr)_auto_auto_28px]">
+                          <div className="grid grid-cols-1 items-center gap-2 @[540px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.85fr)_auto_auto_28px]">
                             <M.TextInput
                               aria-label={`Artifact name ${idx + 1}`}
                               list={dedupedArtifacts.length > 0 ? datalistId : undefined}
@@ -1466,7 +1466,7 @@ export function RuntimeFields({
                               value={m.artifact}
                               disabled={disabled}
                               onChange={(e) => updateMount(idx, { artifact: e.target.value })}
-                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              className="h-8 max-w-none font-mono text-base sm:text-xs"
                             />
                             <M.TextInput
                               aria-label={`Mount target ${idx + 1}`}
@@ -1474,7 +1474,7 @@ export function RuntimeFields({
                               value={m.target}
                               disabled={disabled}
                               onChange={(e) => updateMount(idx, { target: e.target.value })}
-                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              className="h-8 max-w-none font-mono text-base sm:text-xs"
                             />
                             <M.TextInput
                               aria-label={`Mount env var ${idx + 1}`}
@@ -1482,7 +1482,7 @@ export function RuntimeFields({
                               value={m.env}
                               disabled={disabled}
                               onChange={(e) => updateMount(idx, { env: e.target.value })}
-                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              className="h-8 max-w-none font-mono text-base sm:text-xs"
                             />
                             <span
                               title="Read-only mount"
@@ -1521,14 +1521,14 @@ export function RuntimeFields({
                           </div>
 
                           {showMeta && (
-                            <div className="grid grid-cols-1 gap-2 border-t border-border pt-2 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 gap-2 border-t border-border pt-2 @[540px]:grid-cols-2">
                               <M.TextInput
                                 aria-label={`Mount provider ${idx + 1}`}
                                 placeholder="Provider ID (e.g. artifact-s3)"
                                 value={m.provider ?? ""}
                                 disabled={disabled}
                                 onChange={(e) => updateMount(idx, { provider: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                className="h-8 max-w-none font-mono text-base sm:text-xs"
                               />
                               <M.TextInput
                                 aria-label={`Mount source ${idx + 1}`}
@@ -1536,7 +1536,7 @@ export function RuntimeFields({
                                 value={m.source ?? ""}
                                 disabled={disabled}
                                 onChange={(e) => updateMount(idx, { source: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                className="h-8 max-w-none font-mono text-base sm:text-xs"
                               />
                               <M.TextInput
                                 aria-label={`Mount revision ${idx + 1}`}
@@ -1544,7 +1544,7 @@ export function RuntimeFields({
                                 value={m.revision ?? ""}
                                 disabled={disabled}
                                 onChange={(e) => updateMount(idx, { revision: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                className="h-8 max-w-none font-mono text-base sm:text-xs"
                               />
                               <M.TextInput
                                 aria-label={`Mount files ${idx + 1}`}
@@ -1558,16 +1558,16 @@ export function RuntimeFields({
                                     .filter(Boolean);
                                   updateMount(idx, { files: nextFiles });
                                 }}
-                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                className="h-8 max-w-none font-mono text-base sm:text-xs"
                               />
-                              <div className="sm:col-span-2">
+                              <div className="@[540px]:col-span-2">
                                 <M.TextInput
                                   aria-label={`Mount digest ${idx + 1}`}
                                   placeholder="Pinned digest sha256:... (opt)"
                                   value={m.digest ?? ""}
                                   disabled={disabled}
                                   onChange={(e) => updateMount(idx, { digest: e.target.value })}
-                                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                  className="h-8 max-w-none font-mono text-base sm:text-xs"
                                 />
                               </div>
                             </div>
@@ -1603,7 +1603,7 @@ export function RuntimeFields({
                     {value.env.map((item, idx) => (
                       <div
                         key={item.key}
-                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,1.2fr)_28px]"
+                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 @[540px]:grid-cols-[minmax(0,0.85fr)_minmax(0,1.2fr)_28px]"
                       >
                         <M.TextInput
                           aria-label={`Runtime env key ${idx + 1}`}
@@ -1611,7 +1611,7 @@ export function RuntimeFields({
                           value={item.name}
                           disabled={disabled}
                           onChange={(e) => updateEnv(idx, { name: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                         <M.TextInput
                           aria-label={`Runtime env value ${idx + 1}`}
@@ -1619,7 +1619,7 @@ export function RuntimeFields({
                           value={item.value}
                           disabled={disabled}
                           onChange={(e) => updateEnv(idx, { value: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                          className="h-8 max-w-none font-mono text-base sm:text-xs"
                         />
                         <button
                           type="button"

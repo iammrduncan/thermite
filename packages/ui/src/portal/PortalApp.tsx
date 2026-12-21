@@ -31,9 +31,34 @@ import {
 const THEME_STORAGE_KEY = "thermite-theme";
 const LEGACY_PORTAL_THEME_KEY = "thermite-portal-theme";
 const THEME_PLUGIN_CACHE_KEY = "thermite-theme-plugin";
+const THEME_SURFACE_CACHE_KEY = "thermite-theme-surface";
+const LEGACY_UI_STYLE_KEY = "thermite-ui-style";
 const THEME_LINK_ID = "thermite-theme-css";
 
+type UiSurfaceStyle = "cozy" | "glass" | "crisp";
 type ActiveThemePlugin = { plugin: string; cssEntry: string };
+
+function readCachedUiSurface(): UiSurfaceStyle {
+  if (typeof window === "undefined") return "cozy";
+  try {
+    const raw =
+      window.localStorage.getItem(THEME_SURFACE_CACHE_KEY) ||
+      window.localStorage.getItem(LEGACY_UI_STYLE_KEY);
+    return raw === "crisp" || raw === "glass" || raw === "cozy" ? raw : "cozy";
+  } catch {
+    return "cozy";
+  }
+}
+
+function applyUiSurfaceDom(surface: UiSurfaceStyle) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (root.dataset.uiStyle === surface) return;
+  root.setAttribute("data-theme-switching", "");
+  root.dataset.uiStyle = surface;
+  void root.offsetHeight;
+  root.removeAttribute("data-theme-switching");
+}
 
 function isSafePluginCssHref(href: unknown): href is string {
   return (
@@ -281,8 +306,9 @@ export function PortalApp() {
     return () => observer.disconnect();
   }, []);
 
-  // Sync server-injected theme plugin attribute and keep cross-tab theme updates live.
+  // Sync server-injected theme plugin attribute, surface style, and live cross-tab theme updates.
   useEffect(() => {
+    applyUiSurfaceDom(readCachedUiSurface());
     const existing = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
     const plugin = existing?.dataset.themePlugin;
     if (plugin) {
@@ -291,7 +317,15 @@ export function PortalApp() {
     const onStorage = (event: StorageEvent) => {
       if (event.key === THEME_STORAGE_KEY || event.key === null) {
         setTheme(readInitialTheme());
-      } else if (event.key === THEME_PLUGIN_CACHE_KEY) {
+      }
+      if (
+        event.key === THEME_SURFACE_CACHE_KEY ||
+        event.key === LEGACY_UI_STYLE_KEY ||
+        event.key === null
+      ) {
+        applyUiSurfaceDom(readCachedUiSurface());
+      }
+      if (event.key === THEME_PLUGIN_CACHE_KEY) {
         applyPluginTheme(readThemePluginCache(event.newValue));
       }
     };
@@ -812,7 +846,7 @@ export function PortalApp() {
   const showMobileDrawerButton = view === "docs" || view === "api";
 
   return (
-    <div ref={rootRef} className="min-h-dvh bg-background text-foreground">
+    <div ref={rootRef} data-mg-surface="canvas" className="min-h-dvh bg-background text-foreground">
       {/* Unified desktop sticky top chrome; on mobile only the compact header stays sticky */}
       <div ref={chromeRef} className="bg-background lg:sticky lg:top-0 lg:z-40">
         <header className="sticky top-0 z-40 border-b border-border bg-background lg:static">

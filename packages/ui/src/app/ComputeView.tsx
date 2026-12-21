@@ -936,7 +936,7 @@ export function WallStatusPopover({
               : "Wall verification status and diagnostics"
           }
           onClick={(e) => e.stopPropagation()}
-          className="size-5 rounded-xs text-quiet hover:text-foreground"
+          className="size-6 rounded-xs text-quiet hover:text-foreground"
         >
           {iconVariant === "shield" ? (
             degraded ? (
@@ -1081,7 +1081,10 @@ export function RunnerUpdatesBanner({
       : `${drifted.length} ${drifted.length === 1 ? "runner" : "runners"} outdated`;
 
   return (
-    <div className="border-b bg-background px-4 py-3 md:px-5">
+    <div
+      data-testid="compute-runner-updates-wrap"
+      className="border-b bg-background px-4 py-3 md:px-5"
+    >
       <M.Callout
         tone={hasIncompatible ? "wrong" : "needs"}
         data-testid="compute-runner-updates-banner"
@@ -1423,7 +1426,7 @@ export function ComputeView({
                 variant="ghost"
                 data-testid="local-limits-trigger"
                 onClick={() => setLocalLimitsOpen(true)}
-                className="h-7.5 shrink-0 px-2.5 text-xs font-medium text-soft hover:text-foreground"
+                className="h-8 shrink-0 px-2.5 text-xs font-medium text-soft hover:text-foreground"
               >
                 Local limits
               </P.Button>
@@ -1439,7 +1442,7 @@ export function ComputeView({
                 placeholder="Filter machines or devices…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="h-7.5 w-full bg-background pl-8 text-base md:text-xs"
+                className="h-8 w-full bg-background pl-8 text-base md:text-xs"
               />
             </div>
           </>
@@ -1536,374 +1539,384 @@ export function ComputeView({
                     upgradeCommand={systemUpdates.upgradeCommand}
                   />
                 )}
-                <div
-                  aria-hidden="true"
-                  className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
-                >
-                  <span>Machine &amp; hardware</span>
-                  <span>Capacity</span>
-                  <span>Wall &amp; runtime</span>
-                  <span>Storage</span>
-                  <span className="text-right">Activity</span>
-                </div>
+                <div data-testid="compute-machine-table" data-mg-surface="pane">
+                  <div
+                    aria-hidden="true"
+                    className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
+                  >
+                    <span>Machine &amp; hardware</span>
+                    <span>Capacity</span>
+                    <span>Wall &amp; runtime</span>
+                    <span>Storage</span>
+                    <span className="text-right">Activity</span>
+                  </div>
 
-                <div className="divide-y border-b bg-background">
-                  {filtered.map((m) => {
-                    const busy = busyId === m.machineId;
-                    const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
-                    const machineSummary = Api.summarizeMachineResources(m.devices);
-                    const capacity = formatMachineCapacityLines(machineSummary);
-                    const sliceLedger = summarizeMachineSliceLedger(m);
-                    const activeCount = m.activeJobs?.length ?? 0;
-                    const machineTone = Api.machineTone(m.status);
-                    const cpuDeviceCount = m.devices.filter(
-                      (d) => d.kind.toLowerCase() === "cpu",
-                    ).length;
-                    const deviceProbes = m.deviceProbes ?? [];
-                    const failingProbes = deviceProbes.filter((p) => !p.ok);
-                    const degraded = isMachineDegraded(m);
-                    const abnormalStatus = getMachineAbnormalStatus(m, degraded);
-                    const dotTone: M.Tone = degraded
-                      ? "wrong"
-                      : m.status === "online" && !m.wallPassed
-                        ? "needs"
-                        : machineTone;
-                    const hardwareSummary = formatHardwareSummary(
-                      m.devices,
-                      cpuDeviceCount,
-                      machineSummary.cpuCores,
-                    );
-                    const runtimeSubline = formatRuntimeSubline(m);
-                    const runnerInfo = runnerById.get(m.machineId) ?? null;
-                    const runnerVersion = runnerInfo?.runnerVersion ?? m.runnerVersion ?? null;
-                    const runnerStatus = runnerInfo?.status ?? null;
-                    const isRunnerDrifted =
-                      runnerStatus === "outdated" || runnerStatus === "incompatible";
-                    const availableArtifacts = (m.artifacts ?? []).filter((a) => a.available);
-                    const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
-                    const hasContainerEngine = Boolean(
-                      m.runtimeCapabilities?.containerEngine &&
-                        m.runtimeCapabilities.containerEngine !== "none",
-                    );
-                    const detailHash = `#/compute/${encodeURIComponent(m.machineId)}`;
-                    const noticeText = machineNotice[m.machineId];
+                  <div className="divide-y border-b bg-background">
+                    {filtered.map((m) => {
+                      const busy = busyId === m.machineId;
+                      const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
+                      const machineSummary = Api.summarizeMachineResources(m.devices);
+                      const capacity = formatMachineCapacityLines(machineSummary);
+                      const sliceLedger = summarizeMachineSliceLedger(m);
+                      const activeCount = m.activeJobs?.length ?? 0;
+                      const machineTone = Api.machineTone(m.status);
+                      const cpuDeviceCount = m.devices.filter(
+                        (d) => d.kind.toLowerCase() === "cpu",
+                      ).length;
+                      const deviceProbes = m.deviceProbes ?? [];
+                      const failingProbes = deviceProbes.filter((p) => !p.ok);
+                      const degraded = isMachineDegraded(m);
+                      const abnormalStatus = getMachineAbnormalStatus(m, degraded);
+                      const dotTone: M.Tone = degraded
+                        ? "wrong"
+                        : m.status === "online" && !m.wallPassed
+                          ? "needs"
+                          : machineTone;
+                      const hardwareSummary = formatHardwareSummary(
+                        m.devices,
+                        cpuDeviceCount,
+                        machineSummary.cpuCores,
+                      );
+                      const runtimeSubline = formatRuntimeSubline(m);
+                      const runnerInfo = runnerById.get(m.machineId) ?? null;
+                      const runnerVersion = runnerInfo?.runnerVersion ?? m.runnerVersion ?? null;
+                      const runnerStatus = runnerInfo?.status ?? null;
+                      const isRunnerDrifted =
+                        runnerStatus === "outdated" || runnerStatus === "incompatible";
+                      const availableArtifacts = (m.artifacts ?? []).filter((a) => a.available);
+                      const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
+                      const hasContainerEngine = Boolean(
+                        m.runtimeCapabilities?.containerEngine &&
+                          m.runtimeCapabilities.containerEngine !== "none",
+                      );
+                      const detailHash = `#/compute/${encodeURIComponent(m.machineId)}`;
+                      const noticeText = machineNotice[m.machineId];
 
-                    const menuLines: M.MenuLine[] = [
-                      {
-                        label: "View details",
-                        icon: EyeIcon,
-                        onChoose: () => navigate(detailHash),
-                      },
-                    ];
-                    if (m.status !== "retired") {
-                      menuLines.push({
-                        label: reverifyBusyId === m.machineId ? "Reverifying…" : "Reverify wall",
-                        icon: RefreshCwIcon,
-                        onChoose: () => handleReverifyRecover(m.machineId),
-                      });
-                    }
-                    if (hasContainerEngine && m.status !== "offline" && m.status !== "retired") {
-                      menuLines.push({
-                        label: pruneBusyId === m.machineId ? "Pruning…" : "Prune OCI cache",
-                        icon: Trash2Icon,
-                        onChoose: () => handlePruneCache(m.machineId),
-                      });
-                    }
-                    const drainToggle = getMachineDrainToggleAction(m);
-                    if (!busy && drainToggle === "machines.undrain") {
-                      menuLines.push({
-                        label: "Undrain",
-                        icon: PlayCircleIcon,
-                        onChoose: () => executeAction(m.machineId, "machines.undrain", degraded),
-                      });
-                    } else if (!busy && drainToggle === "machines.drain") {
-                      menuLines.push({
-                        label: "Drain",
-                        icon: PauseCircleIcon,
-                        onChoose: () => setPendingAction({ machine: m, action: "machines.drain" }),
-                      });
-                    }
-                    if (!busy && m.status !== "retired") {
-                      menuLines.push({
-                        label: "Retire",
-                        icon: PowerOffIcon,
-                        red: true,
-                        onChoose: () => setPendingAction({ machine: m, action: "machines.retire" }),
-                      });
-                    }
+                      const menuLines: M.MenuLine[] = [
+                        {
+                          label: "View details",
+                          icon: EyeIcon,
+                          onChoose: () => navigate(detailHash),
+                        },
+                      ];
+                      if (m.status !== "retired") {
+                        menuLines.push({
+                          label: reverifyBusyId === m.machineId ? "Reverifying…" : "Reverify wall",
+                          icon: RefreshCwIcon,
+                          onChoose: () => handleReverifyRecover(m.machineId),
+                        });
+                      }
+                      if (hasContainerEngine && m.status !== "offline" && m.status !== "retired") {
+                        menuLines.push({
+                          label: pruneBusyId === m.machineId ? "Pruning…" : "Prune OCI cache",
+                          icon: Trash2Icon,
+                          onChoose: () => handlePruneCache(m.machineId),
+                        });
+                      }
+                      const drainToggle = getMachineDrainToggleAction(m);
+                      if (!busy && drainToggle === "machines.undrain") {
+                        menuLines.push({
+                          label: "Undrain",
+                          icon: PlayCircleIcon,
+                          onChoose: () => executeAction(m.machineId, "machines.undrain", degraded),
+                        });
+                      } else if (!busy && drainToggle === "machines.drain") {
+                        menuLines.push({
+                          label: "Drain",
+                          icon: PauseCircleIcon,
+                          onChoose: () =>
+                            setPendingAction({ machine: m, action: "machines.drain" }),
+                        });
+                      }
+                      if (!busy && m.status !== "retired") {
+                        menuLines.push({
+                          label: "Retire",
+                          icon: PowerOffIcon,
+                          red: true,
+                          onChoose: () =>
+                            setPendingAction({ machine: m, action: "machines.retire" }),
+                        });
+                      }
 
-                    return (
-                      <div
-                        key={m.machineId}
-                        data-testid={`machine-row-${m.machineId}`}
-                        className="bg-background"
-                      >
-                        <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-4 py-3 transition-colors hover:bg-muted/60 focus-within:bg-muted/40 md:px-5 lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4">
-                          {/* Col 1: Machine & hardware */}
-                          <div className="min-w-0">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <M.Dot
-                                tone={dotTone}
-                                label={abnormalStatus ? undefined : "Online"}
-                                className="size-1.5"
-                              />
-                              <a
-                                href={detailHash}
-                                data-testid={`machine-link-${m.machineId}`}
-                                onClick={(e) => {
-                                  if (
-                                    onNavigate &&
-                                    !e.metaKey &&
-                                    !e.ctrlKey &&
-                                    !e.shiftKey &&
-                                    !e.altKey &&
-                                    e.button === 0
-                                  ) {
-                                    e.preventDefault();
-                                    navigate(detailHash);
-                                  }
-                                }}
-                                className="inline-flex min-w-0 max-w-full font-mono text-[14px] font-semibold text-foreground outline-none after:absolute after:inset-0 after:content-[''] hover:text-brand-accent focus-visible:underline"
-                              >
-                                <span className="truncate">{m.name}</span>
-                              </a>
-                              {abnormalStatus && (
-                                <span
-                                  className={`shrink-0 text-xs font-medium whitespace-nowrap ${M.toneText[abnormalStatus.tone]}`}
+                      return (
+                        <div
+                          key={m.machineId}
+                          data-testid={`machine-row-${m.machineId}`}
+                          className="bg-background"
+                        >
+                          <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-4 py-3 transition-colors hover:bg-muted/60 focus-within:bg-muted/40 md:px-5 lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4">
+                            {/* Col 1: Machine & hardware */}
+                            <div className="min-w-0">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <M.Dot
+                                  tone={dotTone}
+                                  label={abnormalStatus ? undefined : "Online"}
+                                  className="size-1.5"
+                                />
+                                <a
+                                  href={detailHash}
+                                  data-testid={`machine-link-${m.machineId}`}
+                                  onClick={(e) => {
+                                    if (
+                                      onNavigate &&
+                                      !e.metaKey &&
+                                      !e.ctrlKey &&
+                                      !e.shiftKey &&
+                                      !e.altKey &&
+                                      e.button === 0
+                                    ) {
+                                      e.preventDefault();
+                                      navigate(detailHash);
+                                    }
+                                  }}
+                                  className="inline-flex min-w-0 max-w-full font-mono text-[14px] font-semibold text-foreground outline-none after:absolute after:inset-0 after:content-[''] hover:text-brand-accent focus-visible:underline"
                                 >
-                                  {abnormalStatus.label}
-                                </span>
-                              )}
-                            </div>
-                            <div className="truncate pl-3.5 text-xs text-quiet">
-                              {hardwareSummary || "No hardware devices reported yet"}
-                            </div>
-                          </div>
-
-                          {/* Col 2: Capacity */}
-                          <div className="col-span-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
-                            <span
-                              className={
-                                capacity.primary ? "text-foreground lg:text-xs" : "text-quiet"
-                              }
-                            >
-                              {capacity.primary || "Awaiting report"}
-                            </span>
-                            {capacity.secondary && (
-                              <>
-                                <span aria-hidden="true" className="lg:hidden">
-                                  ·
-                                </span>
-                                <span className="text-[11px] text-quiet">{capacity.secondary}</span>
-                              </>
-                            )}
-                            {sliceLedger.hasSliceInfo && (
-                              <div
-                                data-testid={`machine-slice-ledger-${m.machineId}`}
-                                className="flex min-w-0 flex-wrap items-center gap-1 pt-0.5 text-[10.5px]"
-                              >
-                                {sliceLedger.badges.map((badge) => (
-                                  <P.Badge
-                                    key={badge.label}
-                                    variant="outline"
-                                    title={badge.title}
-                                    className={`h-4 px-1.5 font-mono text-[10px] ${sliceBadgeToneClass(badge.tone)}`}
+                                  <span className="truncate">{m.name}</span>
+                                </a>
+                                {abnormalStatus && (
+                                  <span
+                                    className={`shrink-0 text-xs font-medium whitespace-nowrap ${M.toneText[abnormalStatus.tone]}`}
                                   >
-                                    {badge.label}
-                                  </P.Badge>
-                                ))}
-                                {(sliceLedger.allocatedMilli > 0 ||
-                                  sliceLedger.activeSlots > 0 ||
-                                  sliceLedger.totalMilli > 0) && (
-                                  <span className="font-mono text-soft tabular-nums">
-                                    {sliceLedger.allocatedMilli}/{sliceLedger.totalMilli || 1000}m
-                                    {sliceLedger.activeSlots > 0
-                                      ? ` · ${sliceLedger.activeSlots} ${sliceLedger.activeSlots === 1 ? "slot" : "slots"}`
-                                      : ""}
-                                  </span>
-                                )}
-                                {sliceLedger.freeBytes > 0 && (
-                                  <span className="font-mono text-quiet tabular-nums">
-                                    · {Api.formatBytes(sliceLedger.freeBytes)} free
+                                    {abnormalStatus.label}
                                   </span>
                                 )}
                               </div>
-                            )}
-                          </div>
-
-                          {/* Col 3: Wall & runtime */}
-                          <div className="col-span-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
-                            <div className="flex min-w-0 items-center gap-1 text-foreground lg:text-xs">
-                              <span className="relative z-10 inline-flex shrink-0">
-                                <WallStatusPopover
-                                  machine={m}
-                                  onRefresh={view.reload}
-                                  iconVariant="shield"
-                                />
-                              </span>
-                              <span className="truncate">{m.wallPlugin}</span>
+                              <div className="truncate pl-3.5 text-xs text-quiet">
+                                {hardwareSummary || "No hardware devices reported yet"}
+                              </div>
                             </div>
-                            {runtimeSubline && (
-                              <>
-                                <span aria-hidden="true" className="lg:hidden">
-                                  ·
-                                </span>
-                                <span className="truncate text-[11px] text-quiet lg:pl-6">
-                                  {runtimeSubline}
-                                </span>
-                              </>
-                            )}
-                            {(runnerVersion || isRunnerDrifted) && (
-                              <>
-                                <span aria-hidden="true" className="lg:hidden">
-                                  ·
-                                </span>
-                                <span
-                                  data-testid={`machine-runner-version-${m.machineId}`}
-                                  className="inline-flex flex-wrap items-center gap-1.5 text-[11px] lg:pl-6"
+
+                            {/* Col 2: Capacity */}
+                            <div className="col-span-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                              <span
+                                className={
+                                  capacity.primary ? "text-foreground lg:text-xs" : "text-quiet"
+                                }
+                              >
+                                {capacity.primary || "Awaiting report"}
+                              </span>
+                              {capacity.secondary && (
+                                <>
+                                  <span aria-hidden="true" className="lg:hidden">
+                                    ·
+                                  </span>
+                                  <span className="text-[11px] text-quiet">
+                                    {capacity.secondary}
+                                  </span>
+                                </>
+                              )}
+                              {sliceLedger.hasSliceInfo && (
+                                <div
+                                  data-testid={`machine-slice-ledger-${m.machineId}`}
+                                  className="flex min-w-0 flex-wrap items-center gap-1 pt-0.5 text-[10.5px]"
                                 >
-                                  {runnerVersion && (
-                                    <span className={isRunnerDrifted ? "text-soft" : "text-quiet"}>
-                                      runner v{runnerVersion}
+                                  {sliceLedger.badges.map((badge) => (
+                                    <P.Badge
+                                      key={badge.label}
+                                      variant="outline"
+                                      title={badge.title}
+                                      className={`h-4 px-1.5 font-mono text-[10px] ${sliceBadgeToneClass(badge.tone)}`}
+                                    >
+                                      {badge.label}
+                                    </P.Badge>
+                                  ))}
+                                  {(sliceLedger.allocatedMilli > 0 ||
+                                    sliceLedger.activeSlots > 0 ||
+                                    sliceLedger.totalMilli > 0) && (
+                                    <span className="font-mono text-soft tabular-nums">
+                                      {sliceLedger.allocatedMilli}/{sliceLedger.totalMilli || 1000}m
+                                      {sliceLedger.activeSlots > 0
+                                        ? ` · ${sliceLedger.activeSlots} ${sliceLedger.activeSlots === 1 ? "slot" : "slots"}`
+                                        : ""}
                                     </span>
                                   )}
-                                  {isRunnerDrifted && (
-                                    <M.Status
-                                      tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
-                                      className="font-sans text-[11px]"
-                                    >
-                                      {runnerStatus === "incompatible"
-                                        ? "Incompatible"
-                                        : "Outdated"}
-                                    </M.Status>
+                                  {sliceLedger.freeBytes > 0 && (
+                                    <span className="font-mono text-quiet tabular-nums">
+                                      · {Api.formatBytes(sliceLedger.freeBytes)} free
+                                    </span>
                                   )}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Col 3: Wall & runtime */}
+                            <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                              <div className="flex min-w-0 max-w-full items-center gap-1 text-foreground lg:text-xs">
+                                <span className="relative z-10 inline-flex shrink-0">
+                                  <WallStatusPopover
+                                    machine={m}
+                                    onRefresh={view.reload}
+                                    iconVariant="shield"
+                                  />
                                 </span>
-                              </>
-                            )}
-                          </div>
-
-                          {/* Col 4: Storage + inline compute.machine.summary */}
-                          {(() => {
-                            const storageLabel = cacheSummary
-                              ? `OCI ${cacheSummary}`
-                              : m.runtimeCapabilities?.artifactStorage === "runner_host"
-                                ? "Host cache"
-                                : m.runtimeCapabilities?.artifactStorage === "container_volume"
-                                  ? "Container volumes"
-                                  : "";
-                            return (
-                              <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
-                                {storageLabel ? (
-                                  <div className="truncate text-foreground">{storageLabel}</div>
-                                ) : (
-                                  <div className="hidden truncate text-foreground lg:block">—</div>
-                                )}
-                                {summarySlots.length > 0 ? (
-                                  <>
-                                    {storageLabel && (
-                                      <span aria-hidden="true" className="text-quiet lg:hidden">
-                                        ·
-                                      </span>
-                                    )}
-                                    <div
-                                      data-testid={`machine-plugin-summary-${m.machineId}`}
-                                      className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
-                                    >
-                                      {summarySlots.map((slot) => (
-                                        <div key={slot.id} className="min-w-0 truncate">
-                                          <PluginErrorBoundary pluginName={slot.pluginName}>
-                                            {slot.render({
-                                              client,
-                                              pluginId: slot.id,
-                                              machine: m,
-                                              navigate,
-                                              onRefresh,
-                                            })}
-                                          </PluginErrorBoundary>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  </>
-                                ) : (
-                                  <>
-                                    {storageLabel && (
-                                      <span aria-hidden="true" className="text-quiet lg:hidden">
-                                        ·
-                                      </span>
-                                    )}
-                                    <div
-                                      className="truncate text-quiet"
-                                      title={
-                                        availableArtifacts.length > 0
-                                          ? availableArtifacts.map((a) => a.name).join(", ")
-                                          : undefined
-                                      }
-                                    >
-                                      {availableArtifacts.length > 0
-                                        ? `Artifacts (${availableArtifacts.length})`
-                                        : "No artifacts"}
-                                    </div>
-                                  </>
-                                )}
+                                <span className="truncate">{m.wallPlugin}</span>
                               </div>
-                            );
-                          })()}
+                              {runtimeSubline && (
+                                <>
+                                  <span aria-hidden="true" className="lg:hidden">
+                                    ·
+                                  </span>
+                                  <span className="max-w-full truncate text-[11px] text-quiet lg:pl-7">
+                                    {runtimeSubline}
+                                  </span>
+                                </>
+                              )}
+                              {(runnerVersion || isRunnerDrifted) && (
+                                <>
+                                  <span aria-hidden="true" className="lg:hidden">
+                                    ·
+                                  </span>
+                                  <span
+                                    data-testid={`machine-runner-version-${m.machineId}`}
+                                    className="inline-flex flex-wrap items-center gap-1.5 text-[11px] lg:pl-6"
+                                  >
+                                    {runnerVersion && (
+                                      <span
+                                        className={isRunnerDrifted ? "text-soft" : "text-quiet"}
+                                      >
+                                        runner v{runnerVersion}
+                                      </span>
+                                    )}
+                                    {isRunnerDrifted && (
+                                      <M.Status
+                                        tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
+                                        className="font-sans text-[11px]"
+                                      >
+                                        {runnerStatus === "incompatible"
+                                          ? "Incompatible"
+                                          : "Outdated"}
+                                      </M.Status>
+                                    )}
+                                  </span>
+                                </>
+                              )}
+                            </div>
 
-                          {/* Col 5: Activity + single overflow M.Menu */}
-                          <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-2 lg:col-start-auto lg:row-start-auto">
-                            {activeCount > 0 ? (
-                              <span className="font-mono text-[11.5px] font-medium whitespace-nowrap text-working tabular-nums">
-                                {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                            {/* Col 4: Storage + inline compute.machine.summary */}
+                            {(() => {
+                              const storageLabel = cacheSummary
+                                ? `OCI ${cacheSummary}`
+                                : m.runtimeCapabilities?.artifactStorage === "runner_host"
+                                  ? "Host cache"
+                                  : m.runtimeCapabilities?.artifactStorage === "container_volume"
+                                    ? "Container volumes"
+                                    : "";
+                              return (
+                                <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                                  {storageLabel ? (
+                                    <div className="truncate text-foreground">{storageLabel}</div>
+                                  ) : (
+                                    <div className="hidden truncate text-foreground lg:block">
+                                      —
+                                    </div>
+                                  )}
+                                  {summarySlots.length > 0 ? (
+                                    <>
+                                      {storageLabel && (
+                                        <span aria-hidden="true" className="text-quiet lg:hidden">
+                                          ·
+                                        </span>
+                                      )}
+                                      <div
+                                        data-testid={`machine-plugin-summary-${m.machineId}`}
+                                        className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
+                                      >
+                                        {summarySlots.map((slot) => (
+                                          <div key={slot.id} className="min-w-0 truncate">
+                                            <PluginErrorBoundary pluginName={slot.pluginName}>
+                                              {slot.render({
+                                                client,
+                                                pluginId: slot.id,
+                                                machine: m,
+                                                navigate,
+                                                onRefresh,
+                                              })}
+                                            </PluginErrorBoundary>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      {storageLabel && (
+                                        <span aria-hidden="true" className="text-quiet lg:hidden">
+                                          ·
+                                        </span>
+                                      )}
+                                      <div
+                                        className="truncate text-quiet"
+                                        title={
+                                          availableArtifacts.length > 0
+                                            ? availableArtifacts.map((a) => a.name).join(", ")
+                                            : undefined
+                                        }
+                                      >
+                                        {availableArtifacts.length > 0
+                                          ? `Artifacts (${availableArtifacts.length})`
+                                          : "No artifacts"}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })()}
+
+                            {/* Col 5: Activity + single overflow M.Menu */}
+                            <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-2 lg:col-start-auto lg:row-start-auto">
+                              {activeCount > 0 ? (
+                                <span className="font-mono text-[11.5px] font-medium whitespace-nowrap text-working tabular-nums">
+                                  {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[11.5px] whitespace-nowrap text-quiet tabular-nums">
+                                  {heartbeatAge || "Pending"}
+                                </span>
+                              )}
+                              <span className="relative z-10 inline-flex shrink-0">
+                                <M.Menu lines={menuLines}>
+                                  <P.Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    data-testid={`machine-menu-${m.machineId}`}
+                                    aria-label={`Actions for ${m.name}`}
+                                    className="size-7 rounded-sm text-quiet hover:text-foreground"
+                                  >
+                                    <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
+                                  </P.Button>
+                                </M.Menu>
                               </span>
-                            ) : (
-                              <span className="font-mono text-[11.5px] whitespace-nowrap text-quiet tabular-nums">
-                                {heartbeatAge || "Pending"}
-                              </span>
-                            )}
-                            <span className="relative z-10 inline-flex shrink-0">
-                              <M.Menu lines={menuLines}>
-                                <P.Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  data-testid={`machine-menu-${m.machineId}`}
-                                  aria-label={`Actions for ${m.name}`}
-                                  className="size-7 rounded-sm text-quiet hover:text-foreground"
-                                >
-                                  <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
-                                </P.Button>
-                              </M.Menu>
-                            </span>
+                            </div>
                           </div>
+
+                          {noticeText && (
+                            <div
+                              role="status"
+                              className="px-4 pb-2.5 pl-7 text-xs font-medium text-good md:px-5 md:pl-9"
+                            >
+                              {noticeText}
+                            </div>
+                          )}
+
+                          {degraded && (
+                            <div className="px-4 pb-3 pl-7 md:px-5 md:pl-9">
+                              <MachineDegradedCallout
+                                machine={m}
+                                failingProbes={failingProbes}
+                                busy={reverifyBusyId === m.machineId}
+                                copied={copiedFixId === m.machineId}
+                                onCopyFix={(cmd) => handleCopyFixCmd(m.machineId, cmd)}
+                                onReverify={() => handleReverifyRecover(m.machineId)}
+                                reverifyLabel="Reverify"
+                                testId={`machine-degraded-alert-${m.machineId}`}
+                                reverifyTestId={`reverify-recover-${m.machineId}`}
+                              />
+                            </div>
+                          )}
                         </div>
-
-                        {noticeText && (
-                          <div
-                            role="status"
-                            className="px-4 pb-2.5 pl-7 text-xs font-medium text-good md:px-5 md:pl-9"
-                          >
-                            {noticeText}
-                          </div>
-                        )}
-
-                        {degraded && (
-                          <div className="px-4 pb-3 pl-7 md:px-5 md:pl-9">
-                            <MachineDegradedCallout
-                              machine={m}
-                              failingProbes={failingProbes}
-                              busy={reverifyBusyId === m.machineId}
-                              copied={copiedFixId === m.machineId}
-                              onCopyFix={(cmd) => handleCopyFixCmd(m.machineId, cmd)}
-                              onReverify={() => handleReverifyRecover(m.machineId)}
-                              reverifyLabel="Reverify"
-                              testId={`machine-degraded-alert-${m.machineId}`}
-                              reverifyTestId={`reverify-recover-${m.machineId}`}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}
@@ -1974,7 +1987,7 @@ export function ComputeView({
                         variant="ghost"
                         size="icon-xs"
                         aria-label="About target host platform options"
-                        className="size-5 rounded-xs text-quiet hover:text-foreground"
+                        className="size-6 rounded-xs text-quiet hover:text-foreground"
                       >
                         <HelpCircleIcon className="size-3.5" aria-hidden="true" />
                       </P.Button>
@@ -2062,7 +2075,7 @@ export function ComputeView({
                       container (rootless Podman / Docker)
                     </P.NativeSelectOption>
                     <P.NativeSelectOption value="host">
-                      host (OS-level isolation)
+                      host (unsandboxed — app-level only)
                     </P.NativeSelectOption>
                   </M.Select>
                 </div>

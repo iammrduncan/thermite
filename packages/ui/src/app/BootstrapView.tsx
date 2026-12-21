@@ -10,7 +10,6 @@ import {
   PencilIcon,
   PlayIcon,
   RefreshCwIcon,
-  SparklesIcon,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
@@ -276,7 +275,7 @@ function BootstrapThinkingLog({
             {streaming ? (
               <LoaderCircleIcon className="size-3.5 animate-spin text-brand-accent" />
             ) : (
-              <SparklesIcon className="size-3.5 text-brand-accent" />
+              <FileCode2Icon className="size-3.5 text-brand-accent" />
             )}
             Teacher thinking
           </span>
@@ -618,7 +617,7 @@ export function BootstrapView({
                   type="button"
                   disabled={Boolean(busyAction || submitting)}
                   onClick={onOpenModelPicker}
-                  className="h-7.5 px-2.5 text-xs"
+                  className="h-8 px-2.5 text-xs"
                 >
                   Switch model
                 </M.Act>
@@ -627,7 +626,7 @@ export function BootstrapView({
                   look="red"
                   disabled={Boolean(busyAction || submitting)}
                   onClick={onCancelRun}
-                  className="h-7.5 px-2.5 text-xs"
+                  className="h-8 px-2.5 text-xs"
                 >
                   Cancel
                 </M.Act>
@@ -715,7 +714,7 @@ export function BootstrapView({
                   icon={RefreshCwIcon}
                   disabled={submitting === "retry"}
                   onClick={handleRetry}
-                  className="h-7.5 px-3 text-xs"
+                  className="h-8 px-3 text-xs"
                 >
                   {submitting === "retry" ? "Retrying…" : "Retry bootstrap"}
                 </M.Act>
@@ -815,9 +814,9 @@ export function BootstrapView({
 
         {err && <M.Wrong said={err} />}
 
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
           {/* Left editable configuration form */}
-          <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
+          <div className="@container flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
             <div className="flex items-center justify-between gap-2">
               <strong className="text-sm font-semibold text-foreground">
                 {modeReqs.supportsRuntimeConfig
@@ -960,7 +959,7 @@ export function BootstrapView({
           </div>
 
           {/* Right sticky live thermite.yaml preview & confirmation actions */}
-          <aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-4">
+          <aside className="flex min-w-0 flex-col gap-4 xl:sticky xl:top-4">
             <div className="overflow-hidden rounded-md border bg-card">
               <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
                 <strong className="font-mono text-xs font-semibold text-foreground">

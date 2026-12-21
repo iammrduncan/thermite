@@ -1,3 +1,4 @@
+import type { AvatarLook } from "@iammrduncan/magnesium/avatars";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
@@ -36,17 +37,88 @@ import { RunView } from "./app/RunView.tsx";
 import { canGrantEditRun } from "./app/run-config-errors.ts";
 import { SetupView } from "./app/SetupView.tsx";
 import { formatRunSidebarWord, notifyRunsChanged, sortRunsActiveFirst } from "./app/ui.tsx";
-import { Mark } from "./brand/index.ts";
+import { Mark, setThermyAvatarLook } from "./brand/index.ts";
 import "./portal/theme.css";
 
 const THEME_KEY = "thermite-theme";
 const LEGACY_PORTAL_THEME_KEY = "thermite-portal-theme";
 const THEME_PLUGIN_CACHE_KEY = "thermite-theme-plugin";
+export const THEME_SURFACE_CACHE_KEY = "thermite-theme-surface";
+const LEGACY_UI_STYLE_KEY = "thermite-ui-style";
 const THEME_LINK_ID = "thermite-theme-css";
 const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup", "profile"]);
 
 type ColorMode = "system" | "light" | "dark";
+export type UiSurfaceStyle = "cozy" | "glass" | "crisp";
+export const DEFAULT_UI_SURFACE: UiSurfaceStyle = "cozy";
 type ActiveThemePlugin = { plugin: string; cssEntry: string };
+
+export function normalizeUiSurface(raw: unknown): UiSurfaceStyle {
+  return raw === "crisp" || raw === "glass" || raw === "cozy" ? raw : DEFAULT_UI_SURFACE;
+}
+
+export function readCachedUiSurface(): UiSurfaceStyle {
+  if (typeof window === "undefined") return DEFAULT_UI_SURFACE;
+  try {
+    const raw =
+      window.localStorage.getItem(THEME_SURFACE_CACHE_KEY) ||
+      window.localStorage.getItem(LEGACY_UI_STYLE_KEY);
+    return normalizeUiSurface(raw);
+  } catch {
+    return DEFAULT_UI_SURFACE;
+  }
+}
+
+export function applyUiSurfaceDom(surface: UiSurfaceStyle, mirrorCache = true): void {
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    if (root.dataset.uiStyle !== surface) {
+      root.setAttribute("data-theme-switching", "");
+      root.dataset.uiStyle = surface;
+      void root.offsetHeight;
+      root.removeAttribute("data-theme-switching");
+    }
+  }
+  if (mirrorCache && typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(THEME_SURFACE_CACHE_KEY, surface);
+      window.localStorage.removeItem(LEGACY_UI_STYLE_KEY);
+    } catch {
+      // Storage unavailable; apply in-memory DOM attribute only.
+    }
+  }
+}
+
+export function resolvePostAuthRoute(params: {
+  auth: Pick<Api.AuthStatus, "hasOwner" | "authenticated" | "noAuthLoopback">;
+  onboarding: Api.OnboardingState;
+  runsCount: number;
+  providersCount: number;
+  fromAuth: boolean;
+  currentHash: string;
+}): "#/home" | "#/onboarding" | null {
+  const hasExistingWorkspace = params.runsCount > 0 || params.providersCount > 0;
+  const isReturningOwner = Boolean(
+    params.auth.hasOwner &&
+      params.auth.authenticated &&
+      params.onboarding.completed === undefined &&
+      hasExistingWorkspace,
+  );
+  const onboardingDone = params.onboarding.completed === true || isReturningOwner;
+  if (params.fromAuth) {
+    return onboardingDone ? "#/home" : "#/onboarding";
+  }
+  if (
+    params.onboarding.completed === false ||
+    (params.onboarding.completed === undefined &&
+      !isReturningOwner &&
+      !params.auth.noAuthLoopback &&
+      (!params.currentHash || params.currentHash === "#/"))
+  ) {
+    return "#/onboarding";
+  }
+  return null;
+}
 
 function isSafePluginCssHref(href: unknown): href is string {
   return (
@@ -527,6 +599,7 @@ export function App() {
   }, [client, auth?.authenticated]);
 
   useEffect(() => {
+    applyUiSurfaceDom(readCachedUiSurface(), false);
     const existing = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
     const plugin = existing?.dataset.themePlugin;
     if (plugin) {
@@ -551,7 +624,21 @@ export function App() {
       ])
         .then(([settingsRes, pluginsRes]) => {
           if (cancelled || seq !== syncSeq) return;
-          const themeSetting = (settingsRes.settings.theme ?? {}) as { plugin?: unknown };
+          const themeSetting = (settingsRes.settings.theme ?? {}) as {
+            plugin?: unknown;
+            surface?: unknown;
+            avatar?: unknown;
+          };
+          applyUiSurfaceDom(normalizeUiSurface(themeSetting.surface), true);
+          if (
+            themeSetting.avatar &&
+            typeof themeSetting.avatar === "object" &&
+            !Array.isArray(themeSetting.avatar)
+          ) {
+            setThermyAvatarLook(themeSetting.avatar as Partial<AvatarLook>);
+          } else {
+            setThermyAvatarLook(null);
+          }
           const activeName =
             typeof themeSetting.plugin === "string" && themeSetting.plugin
               ? themeSetting.plugin
@@ -575,17 +662,42 @@ export function App() {
     };
 
     const onThemeChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ plugin?: string | null; cssEntry?: string | null }>)
-        .detail;
-      if (detail && detail.plugin === null) {
-        applyPluginTheme(null);
+      const detail = (
+        ev as CustomEvent<{
+          plugin?: string | null;
+          cssEntry?: string | null;
+          surface?: UiSurfaceStyle;
+          avatar?: Partial<AvatarLook> | null;
+        }>
+      ).detail;
+      if (!detail) {
+        syncPluginTheme();
         return;
       }
-      if (detail && typeof detail.plugin === "string" && isSafePluginCssHref(detail.cssEntry)) {
-        applyPluginTheme({ plugin: detail.plugin, cssEntry: detail.cssEntry });
-        return;
+      let handled = false;
+      if (detail.surface !== undefined) {
+        applyUiSurfaceDom(normalizeUiSurface(detail.surface), true);
+        handled = true;
       }
-      syncPluginTheme();
+      if (Object.hasOwn(detail, "avatar")) {
+        setThermyAvatarLook(detail.avatar ?? null);
+        handled = true;
+      }
+      if (Object.hasOwn(detail, "plugin")) {
+        if (detail.plugin === null) {
+          applyPluginTheme(null);
+          handled = true;
+        } else if (typeof detail.plugin === "string" && isSafePluginCssHref(detail.cssEntry)) {
+          applyPluginTheme({ plugin: detail.plugin, cssEntry: detail.cssEntry });
+          handled = true;
+        } else {
+          syncPluginTheme();
+          return;
+        }
+      }
+      if (!handled) {
+        syncPluginTheme();
+      }
     };
 
     const onPluginsChanged = () => syncPluginTheme();
@@ -633,7 +745,11 @@ export function App() {
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === THEME_KEY || ev.key === null) {
         setTheme(readTheme());
-      } else if (ev.key === THEME_PLUGIN_CACHE_KEY) {
+      }
+      if (ev.key === THEME_SURFACE_CACHE_KEY || ev.key === LEGACY_UI_STYLE_KEY || ev.key === null) {
+        applyUiSurfaceDom(readCachedUiSurface(), false);
+      }
+      if (ev.key === THEME_PLUGIN_CACHE_KEY) {
         applyPluginTheme(readThemePluginCache(ev.newValue), false);
       }
     };
@@ -667,7 +783,7 @@ export function App() {
           setOnboarding({});
           return;
         }
-        const [meRes, setRes, needsRes, runsRes, machinesRes] = await Promise.all([
+        const [meRes, setRes, needsRes, runsRes, machinesRes, providersRes] = await Promise.all([
           Api.getAuthMe().catch(() => null),
           client
             .call("settings.get", { section: "onboarding" })
@@ -675,6 +791,7 @@ export function App() {
           client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
           client.call("runs.list", {}).catch(() => ({ runs: [] })),
           client.call("machines.list", {}).catch(() => ({ machines: [] })),
+          client.call("providers.list", {}).catch(() => ({ providers: [] })),
         ]);
         setAuthMe(meRes);
         const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
@@ -682,15 +799,15 @@ export function App() {
         setOpenNeeds(needsRes.needs.length);
         setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
         setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
-        if (fromAuth) navigate(ob.completed ? "#/home" : "#/onboarding");
-        else if (
-          ob.completed === false ||
-          (ob.completed === undefined &&
-            !status.noAuthLoopback &&
-            (!window.location.hash || window.location.hash === "#/"))
-        ) {
-          navigate("#/onboarding");
-        }
+        const nextRoute = resolvePostAuthRoute({
+          auth: status,
+          onboarding: ob,
+          runsCount: runsRes.runs.length,
+          providersCount: providersRes.providers.length,
+          fromAuth,
+          currentHash: window.location.hash,
+        });
+        if (nextRoute) navigate(nextRoute);
       } catch (e) {
         setBootErr(Api.errMsg(e));
       }
