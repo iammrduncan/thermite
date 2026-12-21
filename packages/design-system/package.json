@@ -16,6 +16,7 @@
     "./primitives": "./src/primitives/index.ts",
     "./primitives/*": "./src/primitives/*.tsx",
     "./parts": "./src/parts/index.ts",
+    "./avatars": "./src/avatars/index.ts",
     "./charts": "./src/charts/index.ts",
     "./chat": "./src/chat/index.ts",
     "./providers": "./src/providers/index.ts",

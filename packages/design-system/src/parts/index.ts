@@ -1,3 +1,4 @@
+export * from "../avatars/index.ts";
 export * from "./act.tsx";
 export * from "./beside.tsx";
 export * from "./change.tsx";
