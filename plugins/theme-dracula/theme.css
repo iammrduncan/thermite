@@ -67,6 +67,28 @@
   --diff-del-ink: #cb3a2a;
   --toast: #1f1f1f;
   --toast-foreground: #fffbeb;
+
+  --cozy-canvas-bg:
+    radial-gradient(64rem 36rem at 14% -10%, oklch(0.93 0.032 292 / 0.48), transparent 62%), #f5f1e0;
+  --cozy-card: #ffffff;
+  --cozy-sidebar: #f2eee0;
+  --cozy-surface-header: #ebe6d5;
+  --glass-canvas-bg:
+    radial-gradient(38rem 30rem at 8% 16%, oklch(0.84 0.095 294 / 0.78), transparent 64%),
+    radial-gradient(34rem 28rem at 16% 84%, oklch(0.88 0.075 272 / 0.68), transparent 64%),
+    radial-gradient(42rem 32rem at 54% 8%, oklch(0.87 0.088 334 / 0.66), transparent 62%),
+    radial-gradient(40rem 34rem at 90% 24%, oklch(0.86 0.085 286 / 0.68), transparent 62%),
+    radial-gradient(44rem 32rem at 76% 88%, oklch(0.89 0.078 320 / 0.62), transparent 64%),
+    radial-gradient(30rem 24rem at 44% 56%, oklch(0.965 0.02 310 / 0.66), transparent 64%),
+    linear-gradient(
+      135deg,
+      oklch(0.905 0.048 290) 0%,
+      oklch(0.945 0.036 330) 48%,
+      oklch(0.92 0.042 280) 100%
+    );
+  --scrollbar-thumb: rgb(89 85 117 / 0.22);
+  --scrollbar-thumb-hover: rgb(100 74 201 / 0.38);
+  --scrollbar-thumb-active: rgb(100 74 201 / 0.54);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -134,6 +156,28 @@
     --diff-del-ink: #ff5555;
     --toast: #f8f8f2;
     --toast-foreground: #282a36;
+
+    --cozy-canvas-bg:
+      radial-gradient(58rem 36rem at 14% -8%, oklch(0.36 0.065 294 / 0.34), transparent 64%),
+      #282a36;
+    --cozy-card: #323546;
+    --cozy-sidebar: #21222c;
+    --cozy-surface-header: #393c50;
+    --glass-canvas-bg:
+      radial-gradient(36rem 30rem at 8% 16%, oklch(0.49 0.155 294 / 0.8), transparent 64%),
+      radial-gradient(32rem 28rem at 16% 84%, oklch(0.44 0.125 272 / 0.68), transparent 64%),
+      radial-gradient(42rem 30rem at 54% 8%, oklch(0.48 0.15 338 / 0.7), transparent 62%),
+      radial-gradient(38rem 32rem at 90% 24%, oklch(0.46 0.14 284 / 0.72), transparent 62%),
+      radial-gradient(42rem 30rem at 76% 88%, oklch(0.44 0.135 316 / 0.64), transparent 64%),
+      linear-gradient(
+        135deg,
+        oklch(0.245 0.045 286) 0%,
+        oklch(0.295 0.065 318) 50%,
+        oklch(0.255 0.048 274) 100%
+      );
+    --scrollbar-thumb: rgb(189 147 249 / 0.24);
+    --scrollbar-thumb-hover: rgb(189 147 249 / 0.42);
+    --scrollbar-thumb-active: rgb(255 121 198 / 0.56);
   }
 }
 
@@ -201,4 +245,25 @@
   --diff-del-ink: #ff5555;
   --toast: #f8f8f2;
   --toast-foreground: #282a36;
+
+  --cozy-canvas-bg:
+    radial-gradient(58rem 36rem at 14% -8%, oklch(0.36 0.065 294 / 0.34), transparent 64%), #282a36;
+  --cozy-card: #323546;
+  --cozy-sidebar: #21222c;
+  --cozy-surface-header: #393c50;
+  --glass-canvas-bg:
+    radial-gradient(36rem 30rem at 8% 16%, oklch(0.49 0.155 294 / 0.8), transparent 64%),
+    radial-gradient(32rem 28rem at 16% 84%, oklch(0.44 0.125 272 / 0.68), transparent 64%),
+    radial-gradient(42rem 30rem at 54% 8%, oklch(0.48 0.15 338 / 0.7), transparent 62%),
+    radial-gradient(38rem 32rem at 90% 24%, oklch(0.46 0.14 284 / 0.72), transparent 62%),
+    radial-gradient(42rem 30rem at 76% 88%, oklch(0.44 0.135 316 / 0.64), transparent 64%),
+    linear-gradient(
+      135deg,
+      oklch(0.245 0.045 286) 0%,
+      oklch(0.295 0.065 318) 50%,
+      oklch(0.255 0.048 274) 100%
+    );
+  --scrollbar-thumb: rgb(189 147 249 / 0.24);
+  --scrollbar-thumb-hover: rgb(189 147 249 / 0.42);
+  --scrollbar-thumb-active: rgb(255 121 198 / 0.56);
 }

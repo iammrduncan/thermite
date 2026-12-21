@@ -1,6 +1,7 @@
 /*
  * High Contrast Theme for Thermite: WCAG AAA surfaces, ultra-crisp borders,
- * and high-visibility semantic status colors in both Light and Dark modes.
+ * high-visibility semantic status colors, and opaque AAA rendering locked across
+ * Crisp, Cozy, and Glass in both Light and Dark modes.
  */
 :root,
 :root.light {
@@ -67,6 +68,30 @@
   --diff-del-ink: #a30000;
   --toast: #000000;
   --toast-foreground: #ffffff;
+
+  --cozy-canvas-bg: #f4f4f4;
+  --cozy-card: #ffffff;
+  --cozy-sidebar: #f0f0f0;
+  --cozy-surface-header: #e4e4e4;
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
+  --glass-sheen: none;
+  --glass-canvas-bg: var(--background);
+  --glass-edge: var(--border);
+  --glass-background: #ffffff;
+  --glass-card: #ffffff;
+  --glass-sidebar: #f0f0f0;
+  --glass-bar: #ffffff;
+  --glass-popover: #ffffff;
+  --glass-surface-header: #e4e4e4;
+  --glass-border: #595959;
+  --glass-input: #333333;
+  --glass-secondary: #e0e0e0;
+  --glass-muted: #e0e0e0;
+  --glass-accent: #e0e0e0;
+  --scrollbar-thumb: #404040;
+  --scrollbar-thumb-hover: #1a1a1a;
+  --scrollbar-thumb-active: #000000;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -134,6 +159,30 @@
     --diff-del-ink: #ff8a8a;
     --toast: #ffffff;
     --toast-foreground: #000000;
+
+    --cozy-canvas-bg: #000000;
+    --cozy-card: #0f0f0f;
+    --cozy-sidebar: #080808;
+    --cozy-surface-header: #1c1c1c;
+    --glass-blur: 0px;
+    --glass-saturate: 100%;
+    --glass-sheen: none;
+    --glass-canvas-bg: var(--background);
+    --glass-edge: var(--border);
+    --glass-background: #000000;
+    --glass-card: #0f0f0f;
+    --glass-sidebar: #080808;
+    --glass-bar: #000000;
+    --glass-popover: #0f0f0f;
+    --glass-surface-header: #1c1c1c;
+    --glass-border: #8a8a8a;
+    --glass-input: #b3b3b3;
+    --glass-secondary: #242424;
+    --glass-muted: #242424;
+    --glass-accent: #242424;
+    --scrollbar-thumb: #a3a3a3;
+    --scrollbar-thumb-hover: #d4d4d4;
+    --scrollbar-thumb-active: #ffffff;
   }
 }
 
@@ -201,6 +250,30 @@
   --diff-del-ink: #ff8a8a;
   --toast: #ffffff;
   --toast-foreground: #000000;
+
+  --cozy-canvas-bg: #000000;
+  --cozy-card: #0f0f0f;
+  --cozy-sidebar: #080808;
+  --cozy-surface-header: #1c1c1c;
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
+  --glass-sheen: none;
+  --glass-canvas-bg: var(--background);
+  --glass-edge: var(--border);
+  --glass-background: #000000;
+  --glass-card: #0f0f0f;
+  --glass-sidebar: #080808;
+  --glass-bar: #000000;
+  --glass-popover: #0f0f0f;
+  --glass-surface-header: #1c1c1c;
+  --glass-border: #8a8a8a;
+  --glass-input: #b3b3b3;
+  --glass-secondary: #242424;
+  --glass-muted: #242424;
+  --glass-accent: #242424;
+  --scrollbar-thumb: #a3a3a3;
+  --scrollbar-thumb-hover: #d4d4d4;
+  --scrollbar-thumb-active: #ffffff;
 }
 
 .lucide {

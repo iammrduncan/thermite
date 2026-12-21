@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   isThermiteError,
   MAX_THEME_CSS_BYTES,
@@ -8,6 +11,47 @@ import {
   ThemeMetaSchema,
   validateAndSanitizeThemeCss,
 } from "../src/index.ts";
+
+const PLUGINS_DIR = fileURLToPath(new URL("../../../plugins", import.meta.url));
+
+function extractRuleDecls(css: string, headerPrefix: string): Map<string, string> {
+  const idx = css.indexOf(headerPrefix);
+  assert.ok(idx >= 0, `Missing expected CSS rule starting with "${headerPrefix}"`);
+  const open = css.indexOf("{", idx + headerPrefix.length - 1);
+  assert.ok(open >= 0, `Missing opening brace for "${headerPrefix}"`);
+  let depth = 1;
+  let i = open + 1;
+  while (i < css.length && depth > 0) {
+    if (css[i] === "{") depth += 1;
+    else if (css[i] === "}") depth -= 1;
+    i += 1;
+  }
+  assert.equal(depth, 0, `Unclosed CSS rule for "${headerPrefix}"`);
+  let body = css.slice(open + 1, i - 1);
+  if (headerPrefix.startsWith("@media")) {
+    const innerOpen = body.indexOf("{");
+    const innerClose = body.lastIndexOf("}");
+    assert.ok(
+      innerOpen >= 0 && innerClose > innerOpen,
+      "Expected inner :root rule in @media block",
+    );
+    body = body.slice(innerOpen + 1, innerClose);
+  }
+  const map = new Map<string, string>();
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("--")) continue;
+    const colon = trimmed.indexOf(":");
+    assert.ok(colon > 0, `Expected declaration in "${trimmed}"`);
+    const prop = trimmed.slice(0, colon).trim();
+    const val = trimmed
+      .slice(colon + 1)
+      .replace(/;$/, "")
+      .trim();
+    map.set(prop, val);
+  }
+  return map;
+}
 
 function assertValidationError(fn: () => unknown, pattern?: RegExp): void {
   assert.throws(fn, (err: unknown) => {
@@ -256,4 +300,152 @@ test("validateAndSanitizeThemeCss rejects disallowed selectors, properties, at-r
 
   // Invalid plugin slug rejected
   assertValidationError(() => validateAndSanitizeThemeCss(":root { --a: 1; }", "Bad_Slug"));
+});
+
+test("validateAndSanitizeThemeCss accepts Cozy/Glass gradient tokens and still rejects url() inside gradients", () => {
+  const safe = `
+    :root,
+    :root.light {
+      --cozy-canvas-bg: radial-gradient(64rem 36rem at 14% -10%, oklch(0.945 0.024 242 / 0.62), transparent 62%), oklch(0.962 0.006 248);
+      --glass-canvas-bg: radial-gradient(38rem 30rem at 8% 14%, oklch(0.84 0.098 240 / 0.76), transparent 64%), linear-gradient(135deg, oklch(0.905 0.048 242) 0%, oklch(0.95 0.024 244) 100%);
+      --glass-blur: 0px;
+      --scrollbar-thumb: rgb(12 52 108 / 0.18);
+    }
+  `;
+  const res = validateAndSanitizeThemeCss(safe, "theme-cobalt");
+  assert.ok(res.css.includes("--cozy-canvas-bg: radial-gradient("));
+  assert.ok(res.css.includes("--glass-canvas-bg: radial-gradient("));
+  assert.ok(res.css.includes("--glass-blur: 0px;"));
+  assert.ok(res.css.includes("--scrollbar-thumb: rgb(12 52 108 / 0.18);"));
+
+  // Disallowed url() embedded inside a layered gradient MUST still be rejected
+  assertValidationError(() =>
+    validateAndSanitizeThemeCss(
+      `:root { --glass-canvas-bg: radial-gradient(circle, red, transparent), url(https://evil.example/bg.png); }`,
+      "theme-cobalt",
+    ),
+  );
+});
+
+test("all 4 bundled theme plugins pass strict token validation with Light/Dark parity and Cozy/Glass/scrollbar harmony", async () => {
+  const bundled = [
+    { slug: "theme-cobalt", label: "Cobalt" },
+    { slug: "theme-dracula", label: "Dracula" },
+    { slug: "theme-slate", label: "Slate" },
+    { slug: "theme-high-contrast", label: "High Contrast" },
+  ] as const;
+
+  const requiredHarmonyTokens = [
+    "--cozy-canvas-bg",
+    "--cozy-card",
+    "--cozy-sidebar",
+    "--cozy-surface-header",
+    "--glass-canvas-bg",
+    "--scrollbar-thumb",
+    "--scrollbar-thumb-hover",
+    "--scrollbar-thumb-active",
+  ] as const;
+
+  for (const { slug, label } of bundled) {
+    const manifestRaw = JSON.parse(await readFile(join(PLUGINS_DIR, slug, "plugin.json"), "utf8"));
+    const manifest = parsePluginManifest(manifestRaw);
+    assert.equal(manifest.name, slug);
+    assert.equal(manifest.extensions["com.usethermite"].css, "./theme.css");
+    assert.equal(manifest.extensions["com.usethermite"].control, undefined);
+    assert.equal(manifest.extensions["com.usethermite"].theme?.label, label);
+    assert.deepEqual([...(manifest.extensions["com.usethermite"].theme?.modes ?? [])].sort(), [
+      "dark",
+      "light",
+    ]);
+
+    const rawCss = await readFile(join(PLUGINS_DIR, slug, "theme.css"), "utf8");
+    const sanitized = validateAndSanitizeThemeCss(rawCss, slug);
+    assert.match(sanitized.hash, /^[0-9a-f]{12}$/);
+
+    const lightDecls = extractRuleDecls(sanitized.css, ":root, :root.light {");
+    const mediaDarkDecls = extractRuleDecls(sanitized.css, "@media (prefers-color-scheme: dark) {");
+    const classDarkDecls = extractRuleDecls(sanitized.css, ":root.dark {");
+
+    const lightKeys = [...lightDecls.keys()].sort();
+    const mediaDarkKeys = [...mediaDarkDecls.keys()].sort();
+    const classDarkKeys = [...classDarkDecls.keys()].sort();
+
+    assert.deepEqual(
+      mediaDarkKeys,
+      lightKeys,
+      `${slug}: @media (prefers-color-scheme: dark) token set must match Light token set`,
+    );
+    assert.deepEqual(
+      classDarkKeys,
+      lightKeys,
+      `${slug}: :root.dark token set must match Light token set`,
+    );
+    for (const key of mediaDarkKeys) {
+      assert.equal(
+        classDarkDecls.get(key),
+        mediaDarkDecls.get(key),
+        `${slug}: :root.dark value for ${key} must match @media (prefers-color-scheme: dark)`,
+      );
+    }
+
+    for (const token of requiredHarmonyTokens) {
+      assert.ok(lightDecls.has(token), `${slug}: missing Light token ${token}`);
+      assert.ok(mediaDarkDecls.has(token), `${slug}: missing @media dark token ${token}`);
+      assert.ok(classDarkDecls.has(token), `${slug}: missing :root.dark token ${token}`);
+    }
+
+    if (slug === "theme-cobalt") {
+      assert.equal(lightDecls.get("--primary"), "#0c5db9");
+      assert.equal(lightDecls.get("--primary-foreground"), "#ffffff");
+      assert.equal(lightDecls.get("--sidebar-primary"), "#0c5db9");
+      assert.equal(lightDecls.get("--brand-accent"), "#0c5db9");
+      assert.equal(lightDecls.get("--ring"), "#0c5db9");
+      assert.equal(lightDecls.get("--sidebar-ring"), "#0c5db9");
+      assert.equal(lightDecls.get("--brand-accent-tint"), "#e8f3ff");
+      assert.equal(lightDecls.get("--brand-mark"), "#2589f5");
+      assert.equal(lightDecls.get("--working"), "#4f46e5");
+      assert.equal(lightDecls.get("--working-tint"), "#eef0ff");
+
+      assert.equal(classDarkDecls.get("--primary"), "#38b2f6");
+      assert.equal(classDarkDecls.get("--primary-foreground"), "#08101c");
+      assert.equal(classDarkDecls.get("--sidebar-primary"), "#38b2f6");
+      assert.equal(classDarkDecls.get("--brand-accent"), "#5cb8ff");
+      assert.equal(classDarkDecls.get("--ring"), "#5cb8ff");
+      assert.equal(classDarkDecls.get("--sidebar-ring"), "#5cb8ff");
+      assert.equal(classDarkDecls.get("--brand-accent-tint"), "#112744");
+      assert.equal(classDarkDecls.get("--brand-mark"), "#38bdf8");
+      assert.equal(classDarkDecls.get("--working"), "#818cf8");
+      assert.equal(classDarkDecls.get("--working-tint"), "#1c1e42");
+    }
+
+    if (slug === "theme-high-contrast") {
+      for (const [modeName, decls] of [
+        ["light", lightDecls],
+        ["@media dark", mediaDarkDecls],
+        [":root.dark", classDarkDecls],
+      ] as const) {
+        assert.equal(decls.get("--glass-blur"), "0px", `theme-high-contrast (${modeName})`);
+        assert.equal(decls.get("--glass-saturate"), "100%", `theme-high-contrast (${modeName})`);
+        assert.equal(decls.get("--glass-sheen"), "none", `theme-high-contrast (${modeName})`);
+        assert.equal(
+          decls.get("--glass-canvas-bg"),
+          "var(--background)",
+          `theme-high-contrast (${modeName})`,
+        );
+        assert.equal(
+          decls.get("--glass-edge"),
+          "var(--border)",
+          `theme-high-contrast (${modeName})`,
+        );
+        assert.ok(
+          decls.get("--glass-background")?.startsWith("#"),
+          `theme-high-contrast (${modeName}) must set concrete opaque --glass-background`,
+        );
+        assert.ok(
+          decls.get("--glass-border")?.startsWith("#"),
+          `theme-high-contrast (${modeName}) must set concrete opaque --glass-border`,
+        );
+      }
+    }
+  }
 });

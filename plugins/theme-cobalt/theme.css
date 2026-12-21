@@ -1,0 +1,277 @@
+/*
+ * Cobalt (Cool Blue Flame) Theme for Thermite: WCAG-verified oxy-cobalt accents,
+ * separated indigo working status, and subtle cool slate/obsidian surfaces
+ * harmonized across Crisp, Cozy, and Glass in both Light and Dark modes.
+ */
+:root,
+:root.light {
+  color-scheme: light;
+  --splash-bg: #f7f9fc;
+  --splash-fg: #0b1220;
+  --splash-muted: #4b5a72;
+
+  --background: oklch(0.982 0.004 248);
+  --foreground: oklch(0.145 0.014 252);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0.014 252);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0.014 252);
+  --primary: #0c5db9;
+  --primary-foreground: #ffffff;
+  --secondary: oklch(0.942 0.008 248);
+  --secondary-foreground: oklch(0.185 0.014 252);
+  --muted: oklch(0.942 0.008 248);
+  --muted-foreground: oklch(0.46 0.016 250);
+  --accent: oklch(0.935 0.012 248);
+  --accent-foreground: oklch(0.185 0.014 252);
+  --destructive: #b91c1c;
+  --border: oklch(0.882 0.01 248);
+  --input: oklch(0.825 0.012 248);
+  --ring: #0c5db9;
+  --sidebar: oklch(0.962 0.006 248);
+  --surface-header: oklch(0.952 0.007 248);
+  --sidebar-foreground: oklch(0.145 0.014 252);
+  --sidebar-primary: #0c5db9;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: oklch(0.935 0.012 248);
+  --sidebar-accent-foreground: oklch(0.185 0.014 252);
+  --sidebar-border: oklch(0.882 0.01 248);
+  --sidebar-ring: #0c5db9;
+
+  --soft: oklch(0.35 0.015 250);
+  --brand-accent: #0c5db9;
+  --brand-accent-tint: #e8f3ff;
+  --brand-mark: #2589f5;
+
+  --good: #147538;
+  --good-tint: #e8f7ee;
+  --good-edge: #9ed7b4;
+  --working: #4f46e5;
+  --working-tint: #eef0ff;
+  --working-edge: #c2c8ff;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #ebb2b2;
+  --idle: #4c5a70;
+  --idle-tint: #eff3f8;
+  --idle-dot: #4c5a70;
+  --idle-mark: #64748b;
+  --idle-bar: #94a3b8;
+  --grid: #dce4ef;
+  --diff-add-bg: #e8f7ee;
+  --diff-add-ink: #147538;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #b91c1c;
+  --toast: oklch(0.145 0.014 252);
+  --toast-foreground: oklch(0.985 0.004 248);
+
+  --cozy-canvas-bg:
+    radial-gradient(64rem 36rem at 14% -10%, oklch(0.945 0.024 242 / 0.62), transparent 62%),
+    oklch(0.962 0.006 248);
+  --cozy-card: oklch(1 0 0);
+  --cozy-sidebar: oklch(0.98 0.005 248);
+  --cozy-surface-header: oklch(0.968 0.007 248);
+  --glass-canvas-bg:
+    radial-gradient(38rem 30rem at 8% 14%, oklch(0.84 0.098 240 / 0.76), transparent 64%),
+    radial-gradient(32rem 28rem at 16% 84%, oklch(0.87 0.08 226 / 0.64), transparent 64%),
+    radial-gradient(42rem 32rem at 54% 8%, oklch(0.89 0.072 266 / 0.62), transparent 62%),
+    radial-gradient(40rem 34rem at 90% 24%, oklch(0.86 0.084 246 / 0.64), transparent 62%),
+    radial-gradient(44rem 32rem at 76% 88%, oklch(0.9 0.068 258 / 0.58), transparent 64%),
+    radial-gradient(30rem 24rem at 42% 54%, oklch(0.97 0.016 240 / 0.64), transparent 64%),
+    linear-gradient(
+      135deg,
+      oklch(0.905 0.048 242) 0%,
+      oklch(0.945 0.028 232) 44%,
+      oklch(0.92 0.042 262) 76%,
+      oklch(0.95 0.024 244) 100%
+    );
+  --scrollbar-thumb: rgb(12 52 108 / 0.18);
+  --scrollbar-thumb-hover: rgb(12 93 185 / 0.34);
+  --scrollbar-thumb-active: rgb(12 93 185 / 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --splash-bg: #070a0f;
+    --splash-fg: #f4f7fb;
+    --splash-muted: #9aaac2;
+
+    --background: oklch(0.145 0.012 255);
+    --foreground: oklch(0.98 0.005 248);
+    --card: oklch(0.205 0.014 255);
+    --card-foreground: oklch(0.98 0.005 248);
+    --popover: oklch(0.205 0.014 255);
+    --popover-foreground: oklch(0.98 0.005 248);
+    --primary: #38b2f6;
+    --primary-foreground: #08101c;
+    --secondary: oklch(0.275 0.016 254);
+    --secondary-foreground: oklch(0.98 0.005 248);
+    --muted: oklch(0.275 0.016 254);
+    --muted-foreground: oklch(0.75 0.014 248);
+    --accent: oklch(0.295 0.018 254);
+    --accent-foreground: oklch(0.98 0.005 248);
+    --destructive: #f87171;
+    --border: oklch(0.88 0.018 248 / 16%);
+    --input: oklch(0.9 0.018 248 / 22%);
+    --ring: #5cb8ff;
+    --sidebar: oklch(0.172 0.013 255);
+    --surface-header: oklch(0.245 0.016 255);
+    --sidebar-foreground: oklch(0.98 0.005 248);
+    --sidebar-primary: #38b2f6;
+    --sidebar-primary-foreground: #08101c;
+    --sidebar-accent: oklch(0.275 0.016 254);
+    --sidebar-accent-foreground: oklch(0.98 0.005 248);
+    --sidebar-border: oklch(0.88 0.018 248 / 16%);
+    --sidebar-ring: #5cb8ff;
+
+    --soft: oklch(0.86 0.01 248);
+    --brand-accent: #5cb8ff;
+    --brand-accent-tint: #112744;
+    --brand-mark: #38bdf8;
+
+    --good: #4ade80;
+    --good-tint: #132e1d;
+    --good-edge: #245c39;
+    --working: #818cf8;
+    --working-tint: #1c1e42;
+    --working-edge: #434894;
+    --needs: #fbbf24;
+    --needs-tint: #332410;
+    --needs-card: #2c200e;
+    --needs-edge: #6b5220;
+    --wrong: #f87171;
+    --wrong-tint: #381919;
+    --wrong-edge: #6e2d2d;
+    --idle: #94a3b8;
+    --idle-tint: #1d2636;
+    --idle-dot: #94a3b8;
+    --idle-mark: #64748b;
+    --idle-bar: #4d5d75;
+    --grid: #243044;
+    --diff-add-bg: #132e1d;
+    --diff-add-ink: #4ade80;
+    --diff-del-bg: #381919;
+    --diff-del-ink: #f87171;
+    --toast: oklch(0.98 0.005 248);
+    --toast-foreground: oklch(0.145 0.012 255);
+
+    --cozy-canvas-bg:
+      radial-gradient(58rem 36rem at 14% -8%, oklch(0.32 0.048 246 / 0.34), transparent 64%),
+      oklch(0.218 0.015 254);
+    --cozy-card: oklch(0.264 0.016 252);
+    --cozy-sidebar: oklch(0.192 0.014 254);
+    --cozy-surface-header: oklch(0.296 0.017 252);
+    --glass-canvas-bg:
+      radial-gradient(36rem 30rem at 8% 16%, oklch(0.49 0.145 244 / 0.78), transparent 64%),
+      radial-gradient(32rem 28rem at 14% 84%, oklch(0.47 0.12 230 / 0.66), transparent 64%),
+      radial-gradient(42rem 30rem at 54% 6%, oklch(0.44 0.13 272 / 0.68), transparent 62%),
+      radial-gradient(38rem 32rem at 90% 24%, oklch(0.46 0.13 246 / 0.66), transparent 62%),
+      radial-gradient(42rem 30rem at 76% 88%, oklch(0.43 0.125 268 / 0.62), transparent 64%),
+      radial-gradient(30rem 24rem at 44% 56%, oklch(0.4 0.095 248 / 0.48), transparent 64%),
+      linear-gradient(
+        135deg,
+        oklch(0.24 0.042 254) 0%,
+        oklch(0.295 0.06 242) 42%,
+        oklch(0.265 0.055 272) 76%,
+        oklch(0.23 0.038 250) 100%
+      );
+    --scrollbar-thumb: rgb(148 205 255 / 0.22);
+    --scrollbar-thumb-hover: rgb(148 205 255 / 0.38);
+    --scrollbar-thumb-active: rgb(92 184 255 / 0.56);
+  }
+}
+
+:root.dark {
+  color-scheme: dark;
+  --splash-bg: #070a0f;
+  --splash-fg: #f4f7fb;
+  --splash-muted: #9aaac2;
+
+  --background: oklch(0.145 0.012 255);
+  --foreground: oklch(0.98 0.005 248);
+  --card: oklch(0.205 0.014 255);
+  --card-foreground: oklch(0.98 0.005 248);
+  --popover: oklch(0.205 0.014 255);
+  --popover-foreground: oklch(0.98 0.005 248);
+  --primary: #38b2f6;
+  --primary-foreground: #08101c;
+  --secondary: oklch(0.275 0.016 254);
+  --secondary-foreground: oklch(0.98 0.005 248);
+  --muted: oklch(0.275 0.016 254);
+  --muted-foreground: oklch(0.75 0.014 248);
+  --accent: oklch(0.295 0.018 254);
+  --accent-foreground: oklch(0.98 0.005 248);
+  --destructive: #f87171;
+  --border: oklch(0.88 0.018 248 / 16%);
+  --input: oklch(0.9 0.018 248 / 22%);
+  --ring: #5cb8ff;
+  --sidebar: oklch(0.172 0.013 255);
+  --surface-header: oklch(0.245 0.016 255);
+  --sidebar-foreground: oklch(0.98 0.005 248);
+  --sidebar-primary: #38b2f6;
+  --sidebar-primary-foreground: #08101c;
+  --sidebar-accent: oklch(0.275 0.016 254);
+  --sidebar-accent-foreground: oklch(0.98 0.005 248);
+  --sidebar-border: oklch(0.88 0.018 248 / 16%);
+  --sidebar-ring: #5cb8ff;
+
+  --soft: oklch(0.86 0.01 248);
+  --brand-accent: #5cb8ff;
+  --brand-accent-tint: #112744;
+  --brand-mark: #38bdf8;
+
+  --good: #4ade80;
+  --good-tint: #132e1d;
+  --good-edge: #245c39;
+  --working: #818cf8;
+  --working-tint: #1c1e42;
+  --working-edge: #434894;
+  --needs: #fbbf24;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
+  --wrong: #f87171;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
+  --idle: #94a3b8;
+  --idle-tint: #1d2636;
+  --idle-dot: #94a3b8;
+  --idle-mark: #64748b;
+  --idle-bar: #4d5d75;
+  --grid: #243044;
+  --diff-add-bg: #132e1d;
+  --diff-add-ink: #4ade80;
+  --diff-del-bg: #381919;
+  --diff-del-ink: #f87171;
+  --toast: oklch(0.98 0.005 248);
+  --toast-foreground: oklch(0.145 0.012 255);
+
+  --cozy-canvas-bg:
+    radial-gradient(58rem 36rem at 14% -8%, oklch(0.32 0.048 246 / 0.34), transparent 64%),
+    oklch(0.218 0.015 254);
+  --cozy-card: oklch(0.264 0.016 252);
+  --cozy-sidebar: oklch(0.192 0.014 254);
+  --cozy-surface-header: oklch(0.296 0.017 252);
+  --glass-canvas-bg:
+    radial-gradient(36rem 30rem at 8% 16%, oklch(0.49 0.145 244 / 0.78), transparent 64%),
+    radial-gradient(32rem 28rem at 14% 84%, oklch(0.47 0.12 230 / 0.66), transparent 64%),
+    radial-gradient(42rem 30rem at 54% 6%, oklch(0.44 0.13 272 / 0.68), transparent 62%),
+    radial-gradient(38rem 32rem at 90% 24%, oklch(0.46 0.13 246 / 0.66), transparent 62%),
+    radial-gradient(42rem 30rem at 76% 88%, oklch(0.43 0.125 268 / 0.62), transparent 64%),
+    radial-gradient(30rem 24rem at 44% 56%, oklch(0.4 0.095 248 / 0.48), transparent 64%),
+    linear-gradient(
+      135deg,
+      oklch(0.24 0.042 254) 0%,
+      oklch(0.295 0.06 242) 42%,
+      oklch(0.265 0.055 272) 76%,
+      oklch(0.23 0.038 250) 100%
+    );
+  --scrollbar-thumb: rgb(148 205 255 / 0.22);
+  --scrollbar-thumb-hover: rgb(148 205 255 / 0.38);
+  --scrollbar-thumb-active: rgb(92 184 255 / 0.56);
+}

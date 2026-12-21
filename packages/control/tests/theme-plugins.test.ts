@@ -39,14 +39,42 @@ async function createMinimalPortalDist(dir: string): Promise<void> {
 }
 
 describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings validation & zero-FOUC HTML)", () => {
-  test("all 3 bundled theme plugins parse cleanly and pass validateAndSanitizeThemeCss", async () => {
+  test("all 4 bundled theme plugins parse cleanly, pass validateAndSanitizeThemeCss, and expose Cozy/Glass/scrollbar harmony", async () => {
     const pluginsDir = resolvePluginsDir(undefined, {});
     assert.ok(pluginsDir, "repo plugins directory must resolve");
 
     const expected = [
-      { slug: "theme-dracula", label: "Dracula", tokenSnippet: "#282a36" },
-      { slug: "theme-slate", label: "Slate", tokenSnippet: "#4338ca" },
-      { slug: "theme-high-contrast", label: "High Contrast", tokenSnippet: "#ff9d2e" },
+      {
+        slug: "theme-cobalt",
+        label: "Cobalt",
+        tokenSnippets: [
+          "--primary: #0c5db9;",
+          "--brand-accent-tint: #e8f3ff;",
+          "--brand-mark: #2589f5;",
+          "--working: #4f46e5;",
+          "--working-tint: #eef0ff;",
+          "--primary: #38b2f6;",
+          "--primary-foreground: #08101c;",
+          "--brand-accent: #5cb8ff;",
+          "--brand-accent-tint: #112744;",
+          "--brand-mark: #38bdf8;",
+          "--working: #818cf8;",
+          "--working-tint: #1c1e42;",
+        ],
+      },
+      { slug: "theme-dracula", label: "Dracula", tokenSnippets: ["#282a36", "#bd93f9"] },
+      { slug: "theme-slate", label: "Slate", tokenSnippets: ["#4338ca", "#818cf8"] },
+      {
+        slug: "theme-high-contrast",
+        label: "High Contrast",
+        tokenSnippets: [
+          "#ff9d2e",
+          "--glass-blur: 0px;",
+          "--glass-canvas-bg: var(--background);",
+          "--glass-edge: var(--border);",
+          "--glass-sheen: none;",
+        ],
+      },
     ] as const;
 
     for (const item of expected) {
@@ -81,6 +109,14 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
         "--wrong",
         "--wrong-tint",
         "--wrong-edge",
+        "--cozy-canvas-bg",
+        "--cozy-card",
+        "--cozy-sidebar",
+        "--cozy-surface-header",
+        "--glass-canvas-bg",
+        "--scrollbar-thumb",
+        "--scrollbar-thumb-hover",
+        "--scrollbar-thumb-active",
       ]) {
         const occurrences = sanitized.css.match(new RegExp(`${token}:`, "g"))?.length ?? 0;
         assert.ok(
@@ -88,10 +124,28 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
           `${item.slug} must define ${token} in light, @media dark, and :root.dark (found ${occurrences})`,
         );
       }
-      assert.ok(
-        sanitized.css.includes(item.tokenSnippet),
-        `${item.slug} must preserve expected palette token ${item.tokenSnippet}`,
-      );
+      if (item.slug === "theme-high-contrast") {
+        for (const hcToken of [
+          "--glass-blur: 0px;",
+          "--glass-saturate: 100%;",
+          "--glass-sheen: none;",
+          "--glass-canvas-bg: var(--background);",
+          "--glass-edge: var(--border);",
+        ]) {
+          const count = sanitized.css.split(hcToken).length - 1;
+          assert.equal(
+            count,
+            3,
+            `theme-high-contrast must lock "${hcToken}" in light, @media dark, and :root.dark (found ${count})`,
+          );
+        }
+      }
+      for (const snippet of item.tokenSnippets) {
+        assert.ok(
+          sanitized.css.includes(snippet),
+          `${item.slug} must preserve expected palette token ${snippet}`,
+        );
+      }
     }
   });
 
@@ -119,7 +173,7 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
       });
 
       try {
-        // 1. All 3 bundled themes appear in `available` with theme metadata and are OFF by default
+        // 1. All 4 bundled themes appear in `available` with theme metadata and are OFF by default
         const listed0 = await rt1.server.door.execute("plugins.list", {}, auth);
         assert.deepEqual(
           listed0.plugins.filter(
@@ -128,6 +182,7 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
           [],
         );
         const availByName = new Map((listed0.available ?? []).map((p) => [p.name, p]));
+        assert.equal(availByName.get("theme-cobalt")?.theme?.label, "Cobalt");
         assert.equal(availByName.get("theme-dracula")?.theme?.label, "Dracula");
         assert.equal(availByName.get("theme-slate")?.theme?.label, "Slate");
         assert.equal(availByName.get("theme-high-contrast")?.theme?.label, "High Contrast");
@@ -289,7 +344,36 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
           false,
         );
 
-        // 7. Install & activate theme-slate, then reboot to verify startup boot loop loads CSS-only themes
+        // 7. Install & verify theme-cobalt (Cool Blue Flame) live with zero PG schema, then install & activate theme-slate across reboot
+        const cobaltInst = await rt1.server.door.execute(
+          "plugins.install",
+          { source: "theme-cobalt" },
+          auth,
+        );
+        assert.deepEqual(cobaltInst, { name: "theme-cobalt", version: "1.0.0", installed: true });
+        const cobaltSchemas = await sql<{ nspname: string }>`
+          SELECT nspname FROM pg_namespace WHERE nspname = 'plugin_theme_cobalt'
+        `;
+        assert.equal(cobaltSchemas.length, 0, "theme-cobalt must not create a Postgres schema");
+        const cobaltCssRes = await fetch(`${rt1.url}/v1/plugins/theme-cobalt/theme.css`);
+        assert.equal(cobaltCssRes.status, 200);
+        const cobaltCssBody = await cobaltCssRes.text();
+        assert.ok(
+          cobaltCssBody.includes("#0c5db9") &&
+            cobaltCssBody.includes("#38b2f6") &&
+            cobaltCssBody.includes("--cozy-canvas-bg:") &&
+            cobaltCssBody.includes("--glass-canvas-bg:") &&
+            cobaltCssBody.includes("--scrollbar-thumb:"),
+          "theme-cobalt served CSS must include Cobalt palette and Cozy/Glass/scrollbar tokens",
+        );
+        await rt1.server.door.execute(
+          "settings.update",
+          { patch: { theme: { plugin: "theme-cobalt" } } },
+          auth,
+        );
+        const cobaltHomeHtml = await (await fetch(`${rt1.url}/`)).text();
+        assert.ok(cobaltHomeHtml.includes('data-theme-plugin="theme-cobalt"'));
+
         await rt1.server.door.execute("plugins.install", { source: "theme-slate" }, auth);
         await rt1.server.door.execute(
           "settings.update",

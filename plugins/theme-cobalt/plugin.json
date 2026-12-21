@@ -1,0 +1,23 @@
+{
+  "name": "theme-cobalt",
+  "version": "1.0.0",
+  "description": "Cool Blue Flame oxy-cobalt palette with indigo working status and subtle cool slate surfaces for Light and Dark modes.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "css": "./theme.css",
+      "theme": {
+        "label": "Cobalt",
+        "modes": ["light", "dark"],
+        "swatches": {
+          "bg": "#0b0f17",
+          "card": "#121926",
+          "fg": "#f1f5f9",
+          "accent": "#38b2f6"
+        },
+        "author": "Thermite"
+      }
+    }
+  }
+}
