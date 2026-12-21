@@ -15,20 +15,21 @@ Read [CONVENTIONS.md](CONVENTIONS.md) before changing this repository. `CLAUDE.m
 - **Active branch:** `v1` (`thermite@1.0.0-alpha.0`, cleanroom monorepo on Node.js `>= 22.19`, ESM TypeScript executed with `--experimental-strip-types`). `main` holds released `v0.2.x` until owner-approved `v1.0.0` cutover ([cutover runbook](docs/plan/v1/cutover-runbook.md)).
 - **`rig` is deleted.** A **run** owns its agents, models, and compute share; **machines & devices** (`machine › device`) are a shared hardware pool connected over NATS JetStream. Never reintroduce `rig` screens, concepts, or terms.
 - **Workspaces (`packages/*`, 7 packages):**
-  - `packages/core` (`@thermite/core`) — Sans-I/O state machine & breakers, NATS subject/NKey contract, `CORE_ACTIONS` registry (`59` actions), `ThermiteClient`, `PolicyGrant` evaluator, campaign YAML/diff/patch primitives (`@thermite/core/campaign`), KB primitives, Git remote parser, and `PluginHost`.
+  - `packages/core` (`@thermite/core`) — Sans-I/O state machine & breakers, NATS subject/NKey contract, `CORE_ACTIONS` registry (`88` actions), `ThermiteClient`, `PolicyGrant` evaluator, campaign YAML/diff/patch primitives (`@thermite/core/campaign`), KB primitives, Git remote parser, and `PluginHost`.
   - `packages/control` (`@thermite/control`) — Central `thermite-control` service: Door (REST `/v1/*`, MCP `/mcp`, SSE, `/docs` Portal), single-writer Record on PostgreSQL 18 (`postgres.js`) + NATS JetStream, WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, control walls, campaign modes & statistical judge, PG 18 FTS KB, and bundled `git-sync`.
   - `packages/runner` (`@thermite/runner`) — Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `join`/`pair`, Ed25519 NKey auth, `cpu`/`cuda`/`metal` device probes, execution walls with honest `selfTest()`, `-pgid` process-group kills, and `systemd`/`launchd` units.
   - `packages/harness-libfx` (`@thermite/harness-libfx`) — Built-in agent runtime on `libfx` behind `HarnessPlugin` (fenced PG checkpoints, LAN loopback routing, Anthropic caching translator, SSE usage telemetry, stall/budget guards, 60 KiB tool caps).
   - `packages/cli` (`@thermite/cli`) — Unified `thermite` CLI auto-generated from `CORE_ACTIONS`, dynamic `/v1/catalog.json` plugin action dispatch (`thermite plugin`), and `20` ergonomic workflows (`--json` everywhere).
   - `packages/ui` (`@thermite/ui`) — Thin React 19 / Vite / Tailwind 4 web app (`/`) and interactive API & MCP Portal (`/docs`) built on `@iammrduncan/magnesium`.
   - `packages/design-system` (`@iammrduncan/magnesium`) — Shared Magnesium tokens, primitives, operator parts, brand presets (`thermite.css`, `fxbot.css`), and lazy provider logos.
-- **Plugins (`plugins/*`, 13 directories — outside npm `workspaces`):**
+- **Plugins (`plugins/*`, 15 directories — outside npm `workspaces`):**
   - Networking: `p2p-webrtc`, `net-wireguard`
   - Knowledge: `knowledge-semantic`, `knowledge-ingest-pdf`
   - Compute providers: `compute-ssh`, `compute-k8s`, `compute-runpod`
   - Hardware devices: `device-rocm`, `device-vulkan`
   - Artifacts & ML models: `machinelearning-models`
-  - Themes (CSS-only): `theme-dracula`, `theme-high-contrast`, `theme-slate`
+  - Agent extensions: `skills-mcp`
+  - Themes (CSS-only): `theme-cobalt`, `theme-dracula`, `theme-high-contrast`, `theme-slate`
 - **Planning & Governance (`docs/plan/v1/`):** [Direction](docs/plan/v1/README.md) · [Decisions](docs/plan/v1/decisions.md) · [Roadmap](docs/plan/v1/roadmap.md) · [Requirements (`REQ-NNN`)](docs/plan/v1/requirements.md) · [Process & 12 Red Lines](docs/plan/v1/process.md) · [Design Plan](docs/plan/v1/design-plan.md).
 
 ## Core v1 Tenets (Non-Negotiable)

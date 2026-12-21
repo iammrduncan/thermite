@@ -35,10 +35,13 @@ Optional plugins that extend Thermite Control and thin hardware runners without 
 
 ### Themes (CSS-Only Packs)
 
+All CSS-only theme plugins harmonize orthogonally with Magnesium's three built-in surface styles (`Crisp`, default `Cozy`, and opt-in `Glass`) via pure `--cozy-*`, `--glass-*`, and `--scrollbar-*` custom properties (zero JavaScript, zero CSS-validator relaxations).
+
 | Plugin | Surfaces | Postgres schema | Summary |
 | --- | --- | --- | --- |
+| [`theme-cobalt`](./theme-cobalt/plugin.json) | Control + UI (`theme.css`) | *(none)* | Cool Blue Flame oxy-cobalt palette (`#0c5db9` / `#38b2f6`) with separated indigo working status and cool slate/obsidian surfaces for Light and Dark modes. |
 | [`theme-dracula`](./theme-dracula/plugin.json) | Control + UI (`theme.css`) | *(none)* | Dracula dark and Alucard light theme pack (`plugin.json` + `theme.css`). |
-| [`theme-high-contrast`](./theme-high-contrast/plugin.json) | Control + UI (`theme.css`) | *(none)* | WCAG AAA high-contrast surfaces, borders, and semantic colors for Light and Dark modes. |
+| [`theme-high-contrast`](./theme-high-contrast/plugin.json) | Control + UI (`theme.css`) | *(none)* | WCAG AAA high-contrast surfaces, borders, and semantic colors for Light and Dark modes (explicitly locks opaque AAA rendering even when `Glass` is active). |
 | [`theme-slate`](./theme-slate/plugin.json) | Control + UI (`theme.css`) | *(none)* | Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes. |
 
 ## How plugins integrate with Core
