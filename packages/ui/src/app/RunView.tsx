@@ -11,7 +11,6 @@ import {
   ArrowUpIcon,
   BookOpenIcon,
   CheckIcon,
-  ChevronDownIcon,
   CircleAlertIcon,
   CopyIcon,
   FlagIcon,
@@ -46,7 +45,12 @@ import {
 import { formatAgentRoleLabel, shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
-import { runtimePrepareFailureKey, shouldShowRuntimePrepareScreen } from "./bootstrap-helpers.ts";
+import {
+  isActiveRuntimePrepareStatus,
+  runStartupKey,
+  runtimePrepareFailureKey,
+  shouldShowRunInitializingScreen,
+} from "./bootstrap-helpers.ts";
 import { LiveTracePanel, type SteeringDraftProps } from "./LiveTracePanel.tsx";
 import * as MP from "./ModelPicker.tsx";
 import {
@@ -55,7 +59,7 @@ import {
   type PluginSlotSpec,
   usePluginSlots,
 } from "./plugin-bridge.ts";
-import { RunConfigSheet } from "./RunConfigSheet.tsx";
+import { type RunConfigFocusSection, RunConfigSheet } from "./RunConfigSheet.tsx";
 import {
   formatGoalFrontierStage,
   GenericRunSummaryFallback,
@@ -65,7 +69,6 @@ import {
 import { evaluateNoiseBreakers, NON_BLOCKING_NEED_KINDS } from "./run-breakers.ts";
 import {
   buildCloneCampaignPayload,
-  type ConfigFocusSection,
   canGrantEditRun,
   detectConfigError,
   detectPendingCampaignRevision,
@@ -193,8 +196,6 @@ const APPLY_OPTS: readonly { value: Api.ModelApplyMode; label: string }[] = [
 ];
 const MODEL_ERR_RE =
   /^(?:model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort)$/;
-const MODEL_BTN_CLS =
-  "inline-flex h-7.5 max-w-[160px] cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring sm:max-w-[185px]";
 
 function findModelErrorNeed(needs: readonly Api.NeedSummary[]): Api.NeedSummary | undefined {
   return needs.find(
@@ -537,6 +538,8 @@ export function AttemptsGridCard({
   metricDirection,
   totalGoals,
   maxEpoch = 1,
+  maxVisible,
+  onViewAll,
   onSelect,
   title = "Champion lineage & recent attempts",
   hint = "Select row to inspect diff & verdict",
@@ -551,6 +554,8 @@ export function AttemptsGridCard({
   metricDirection?: "min" | "max";
   totalGoals?: number;
   maxEpoch?: number;
+  maxVisible?: number;
+  onViewAll?: () => void;
   onSelect: (attemptId: string) => void;
   title?: string;
   hint?: string;
@@ -564,7 +569,7 @@ export function AttemptsGridCard({
   const isGoal = mode === "goal";
   const isHill = !mode || mode === "hill_climb";
   const filterOptions = isGoal ? GOAL_ATTEMPT_FILTERS : HILL_ATTEMPT_FILTERS;
-  const visibleAttempts = useMemo(
+  const filteredAttempts = useMemo(
     () =>
       filterAttemptsByStatus(attempts, statusFilter, {
         championAttemptId,
@@ -573,27 +578,40 @@ export function AttemptsGridCard({
       }),
     [attempts, statusFilter, championAttemptId, frontierAttemptId, metricDirection],
   );
+  const visibleAttempts =
+    maxVisible && maxVisible > 0 ? filteredAttempts.slice(0, maxVisible) : filteredAttempts;
+  const hasMoreAttempts = Boolean(maxVisible && filteredAttempts.length > maxVisible);
   const distinctModels = new Set(visibleAttempts.map((a) => a.model?.modelId).filter(Boolean));
   return (
     <section
       aria-label={title}
-      className={`overflow-hidden rounded-md border bg-card ${scrollable ? "flex min-h-0 flex-col" : ""}`}
+      className={`@container overflow-hidden rounded-md border bg-card ${scrollable ? "flex min-h-0 flex-col" : ""}`}
     >
-      <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
+      <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-card px-3.5 py-2.5">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <strong className="text-[13.5px] font-semibold text-foreground">{title}</strong>
           <span className="text-xs text-quiet">{hint}</span>
         </div>
-        {attempts.length > 0 && (
-          <div data-testid="attempts-filter-bar" className="max-w-full">
-            <M.Segmented
-              small
-              label="Filter attempts by status"
-              options={filterOptions}
-              chosen={statusFilter}
-              onChoose={setStatusFilter}
-            />
-          </div>
+        {maxVisible && onViewAll ? (
+          <button
+            type="button"
+            onClick={onViewAll}
+            className="cursor-pointer text-xs font-medium text-brand-accent hover:underline"
+          >
+            View all {attempts.length} →
+          </button>
+        ) : (
+          attempts.length > 0 && (
+            <div data-testid="attempts-filter-bar" className="max-w-full">
+              <M.Segmented
+                small
+                label="Filter attempts by status"
+                options={filterOptions}
+                chosen={statusFilter}
+                onChoose={setStatusFilter}
+              />
+            </div>
+          )
         )}
       </div>
 
@@ -625,17 +643,17 @@ export function AttemptsGridCard({
           }
         >
           <div
-            className={`grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2 border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_160px_76px_72px] ${
+            className={`grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2 border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet @[620px]:grid-cols-[44px_minmax(0,1fr)_140px_72px_68px] ${
               scrollable ? "sticky top-0 z-10" : ""
             }`}
           >
             <span>#</span>
             <span>Change summary</span>
-            <span className="text-right sm:text-left">Status</span>
-            <span className="hidden text-right sm:block">
+            <span className="text-right @[620px]:text-left">Status</span>
+            <span className="hidden text-right @[620px]:block">
               {isGoal ? "Goals met" : isHill ? "Delta" : "Result"}
             </span>
-            <span className="hidden text-right sm:block">Lane</span>
+            <span className="hidden text-right @[620px]:block">Lane</span>
           </div>
 
           <div className="divide-y">
@@ -703,10 +721,10 @@ export function AttemptsGridCard({
                     type="button"
                     aria-pressed={selected}
                     onClick={() => onSelect(a.attemptId)}
-                    className={`grid w-full cursor-pointer grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_160px_76px_72px] sm:items-center ${
+                    className={`grid w-full cursor-pointer grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @[620px]:grid-cols-[44px_minmax(0,1fr)_140px_72px_68px] @[620px]:items-center ${
                       selected
                         ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
-                        : "bg-background"
+                        : "bg-transparent"
                     }`}
                   >
                     <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
@@ -736,12 +754,12 @@ export function AttemptsGridCard({
                         </span>
                       )}
                     </span>
-                    <span className="flex min-w-0 flex-col items-end gap-0.5 sm:items-start">
+                    <span className="flex min-w-0 flex-col items-end gap-0.5 @[620px]:items-start">
                       <M.Status tone={vis.tone}>{vis.label}</M.Status>
-                      <span className="sm:hidden">{resultNode}</span>
+                      <span className="@[620px]:hidden">{resultNode}</span>
                     </span>
-                    <span className="hidden text-right sm:block">{resultNode}</span>
-                    <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
+                    <span className="hidden text-right @[620px]:block">{resultNode}</span>
+                    <span className="hidden truncate text-right font-mono text-xs text-quiet @[620px]:block">
                       {a.laneId}
                     </span>
                   </button>
@@ -755,7 +773,7 @@ export function AttemptsGridCard({
                     </div>
                   )}
                   {showDivider && a.model?.modelId && (
-                    <div className="flex h-6 items-center justify-center bg-surface-header px-3 font-mono text-[11px] text-quiet">
+                    <div className="flex h-6 items-center justify-center bg-surface-header/60 px-3 font-mono text-[11px] text-quiet">
                       — Switched to {MP.formatModelShort(a.model.modelId, a.model.effort)} —
                     </div>
                   )}
@@ -763,6 +781,17 @@ export function AttemptsGridCard({
               );
             })}
           </div>
+          {hasMoreAttempts && onViewAll && (
+            <div className="border-t bg-surface-header/60 px-3.5 py-2 text-center">
+              <button
+                type="button"
+                onClick={onViewAll}
+                className="cursor-pointer text-xs font-medium text-brand-accent hover:underline"
+              >
+                Show all {filteredAttempts.length} attempts in Attempts tab →
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>
@@ -775,18 +804,30 @@ function shortDigest(digest?: string): string {
   return `${digest.slice(0, 12)}…${digest.slice(-4)}`;
 }
 
-const RUNTIME_PREPARE_STAGES = [
-  { id: "prepare_image", label: "Prepare image online" },
-  { id: "allocate_device", label: "Allocate device" },
-  { id: "verify_wall", label: "Offline wall ready" },
+const RUN_STARTUP_STAGES = [
+  { id: "compute", label: "Wait for compute" },
+  { id: "mirror", label: "Mirror repository" },
+  { id: "runtime", label: "Prepare runtime & artifacts" },
+  { id: "baseline", label: "Run epoch baseline" },
+  { id: "workers", label: "Launch workers" },
 ] as const;
 
-const RUNTIME_PREPARE_STAGES_WITH_ARTIFACTS = [
-  { id: "prepare_artifacts", label: "Stage & verify artifacts" },
-  { id: "prepare_image", label: "Prepare image online" },
-  { id: "allocate_device", label: "Allocate device" },
-  { id: "verify_wall", label: "Offline wall ready" },
-] as const;
+function startupStageHeading(
+  stage: NonNullable<Api.RunDetail["startup"]>["stage"] | undefined,
+): string {
+  switch (stage) {
+    case "mirroring_repo":
+      return "Initializing run · Mirroring repository";
+    case "preparing_runtime":
+      return "Initializing run · Preparing runtime & artifacts";
+    case "running_baseline":
+      return "Initializing run · Running epoch baseline";
+    case "ready":
+      return "Run ready";
+    default:
+      return "Initializing run · Waiting for compute";
+  }
+}
 
 function formatArtifactBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -1086,14 +1127,7 @@ export function getSetFrontierEligibility(
   return { eligible: true, isCurrentFrontier: false };
 }
 
-const PREPARE_STAGE_FAIL_LABEL: Readonly<Record<string, string>> = {
-  prepare_artifacts: "Artifact sync failed",
-  prepare_image: "Image prepare failed",
-  allocate_device: "Device allocation failed",
-  verify_wall: "Wall verification failed",
-};
-
-function RuntimePreparingView({
+export function RunInitializingView({
   run,
   openNeeds,
   canWriteRun,
@@ -1113,6 +1147,7 @@ function RuntimePreparingView({
   onOpenRun: () => void;
 }) {
   const prep = run.runtimePrepare;
+  const startup = run.startup;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [logLines, setLogLines] = useState<PrepareLogLine[]>([]);
@@ -1127,7 +1162,7 @@ function RuntimePreparingView({
   const prepArtifacts = prep?.artifacts ?? [];
   const stage = prep?.stage ?? (prepArtifacts.length > 0 ? "prepare_artifacts" : "prepare_image");
   const isPrepFailed = prep?.status === "failed";
-  const allReady = stage === "ready" && !isPrepFailed;
+  const allReady = startup?.stage === "ready" && !isPrepFailed;
 
   useEffect(() => {
     if (isPrepFailed || allReady) return;
@@ -1202,9 +1237,10 @@ function RuntimePreparingView({
       setLogLines((prev) => [...prev, ...parts].slice(-200));
     };
 
-    const isPrepareLogPayload = (subject: string, obj: Record<string, unknown> | null): boolean => {
+    const isStartupLogPayload = (subject: string, obj: Record<string, unknown> | null): boolean => {
       const t = typeof obj?.type === "string" ? obj.type : "";
       if (subject.includes(".job") || t.includes("prepare_runtime")) return true;
+      if (t === "run.startup_updated") return true;
       if (t === "run.runtime_prepare_updated" && obj?.status === "failed") return true;
       return false;
     };
@@ -1222,10 +1258,11 @@ function RuntimePreparingView({
             : typeof obj?.liveSeq === "number"
               ? obj.liveSeq
               : undefined;
-        if (isPrepareLogPayload(m.subject, obj)) {
+        if (isStartupLogPayload(m.subject, obj)) {
           appendChunk(m.data, liveSeq);
         }
         if (
+          t === "run.startup_updated" ||
           t === "run.runtime_prepare_updated" ||
           t === "run.status_changed" ||
           t === "need.opened" ||
@@ -1243,7 +1280,7 @@ function RuntimePreparingView({
             entry.data && typeof entry.data === "object"
               ? (entry.data as Record<string, unknown>)
               : null;
-          if (isPrepareLogPayload(entry.subject, obj)) {
+          if (isStartupLogPayload(entry.subject, obj)) {
             appendChunk(entry.data, entry.seq);
           }
         }
@@ -1279,25 +1316,9 @@ function RuntimePreparingView({
     }
   }, [logCount]);
 
-  const startedAtMs = prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
+  const startedAtMs = startup?.startedAt ?? prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
   const showArtifactStage =
     stage === "prepare_artifacts" || prepArtifacts.length > 0 || mounts.length > 0;
-  const activeStages = showArtifactStage
-    ? RUNTIME_PREPARE_STAGES_WITH_ARTIFACTS
-    : RUNTIME_PREPARE_STAGES;
-  const stageIdx = showArtifactStage
-    ? stage === "ready" || stage === "verify_wall"
-      ? 3
-      : stage === "allocate_device"
-        ? 2
-        : stage === "prepare_image"
-          ? 1
-          : 0
-    : stage === "ready" || stage === "verify_wall"
-      ? 2
-      : stage === "allocate_device"
-        ? 1
-        : 0;
   const artifactRows: readonly Api.RuntimePrepareArtifactProgress[] =
     prepArtifacts.length > 0
       ? prepArtifacts
@@ -1338,7 +1359,8 @@ function RuntimePreparingView({
   const activeArtRate = formatTransferRate(
     artifactRows.find((a) => a.stage === "downloading" && (a.rateBps ?? 0) > 0)?.rateBps,
   );
-  const elapsedEndMs = isPrepFailed || allReady ? (prep?.updatedAt ?? nowMs) : nowMs;
+  const elapsedEndMs =
+    isPrepFailed || allReady ? (prep?.updatedAt ?? startup?.updatedAt ?? nowMs) : nowMs;
   const elapsedLabel = formatElapsedMmSs(startedAtMs, elapsedEndMs);
   const prepareBlockingNeed = openNeeds.find(
     (n) => (!n.status || n.status === "open") && isPrepareBlockingNeed(n),
@@ -1355,12 +1377,23 @@ function RuntimePreparingView({
       ? prepareBlockingNeed.summary.trim()
       : "";
 
-  const stepFlowItems: M.StepFlowItem[] = activeStages.map((st, idx) => {
+  const startupStageIdx =
+    startup?.stage === "ready"
+      ? 5
+      : startup?.stage === "running_baseline"
+        ? 3
+        : startup?.stage === "preparing_runtime"
+          ? 2
+          : startup?.stage === "mirroring_repo"
+            ? 1
+            : 0;
+
+  const stepFlowItems: M.StepFlowItem[] = RUN_STARTUP_STAGES.map((st, idx) => {
     const status: M.StepFlowStatus = allReady
       ? "done"
-      : idx < stageIdx
+      : idx < startupStageIdx
         ? "done"
-        : idx === stageIdx
+        : idx === startupStageIdx
           ? isPrepFailed
             ? "failed"
             : "active"
@@ -1368,43 +1401,45 @@ function RuntimePreparingView({
     let detail: string = status === "done" ? "Complete" : status === "failed" ? "Failed" : "Queued";
     let progressPct: number | undefined;
     if (status === "failed") {
-      detail = prep?.detail
-        ? prep.detail.slice(0, 64)
-        : (PREPARE_STAGE_FAIL_LABEL[st.id] ?? "Failed");
-    } else if (st.id === "prepare_artifacts") {
-      if (status === "done") {
-        detail =
-          totalArtBytes > 0
-            ? `${formatArtifactBytes(totalArtBytes)} · verified`
-            : `${artifactRows.length} verified`;
-      } else if (status === "active") {
+      detail = prep?.detail ? prep.detail.slice(0, 64) : "Prepare failed";
+    } else if (status === "active") {
+      if (st.id === "runtime") {
         const verifying = artifactRows.some((a) => a.stage === "verifying");
         if (verifying) {
           detail = "Verifying SHA-256";
           progressPct = 100;
         } else if (artPct !== undefined) {
-          detail = activeArtRate ? `${artPct}% · ${activeArtRate}` : `${artPct}%`;
+          detail = activeArtRate ? `${artPct}% · ${activeArtRate}` : `${artPct}% staged`;
           progressPct = artPct;
         } else {
-          detail = "Resolving manifest";
+          detail = startup?.detail || prep?.detail || "Verifying OCI & mounts";
         }
+      } else {
+        detail =
+          startup?.detail ||
+          (st.id === "compute"
+            ? "Reserving runner & devices"
+            : st.id === "mirror"
+              ? "Cloning mirror & judge snapshot"
+              : st.id === "baseline"
+                ? "Measuring epoch baseline"
+                : "Launching worker lanes");
       }
-    } else if (status === "active") {
-      detail =
-        st.id === "prepare_image"
-          ? "Pulling / building image"
-          : st.id === "allocate_device"
-            ? "Binding runner devices"
-            : "Checking egress block";
     } else if (status === "done") {
       detail =
-        st.id === "prepare_image"
-          ? prep?.imageDigest
-            ? shortDigest(prep.imageDigest)
-            : "Image ready"
-          : st.id === "allocate_device"
-            ? "Devices reserved"
-            : "Wall verified";
+        st.id === "compute"
+          ? run.assignedMachineName || "Machine leased"
+          : st.id === "mirror"
+            ? "Mirror synced"
+            : st.id === "runtime"
+              ? prep?.imageDigest
+                ? shortDigest(prep.imageDigest)
+                : totalArtBytes > 0
+                  ? `${formatArtifactBytes(totalArtBytes)} · verified`
+                  : "Verified"
+              : st.id === "baseline"
+                ? "Baseline pinned"
+                : "Workers active";
     }
     return {
       id: st.id,
@@ -1420,7 +1455,7 @@ function RuntimePreparingView({
               ? "OK"
               : "—",
       ...(progressPct !== undefined ? { progressPct } : {}),
-      testId: `prepare-stage-${st.id}`,
+      testId: `startup-stage-${st.id}`,
     };
   });
 
@@ -1437,7 +1472,7 @@ function RuntimePreparingView({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div
-        data-testid="runtime-preparing-screen"
+        data-testid="run-initializing-screen"
         className="mx-auto flex max-w-[960px] flex-col gap-5 px-5 py-6"
       >
         <section className="flex flex-col gap-4 rounded-md border bg-card p-5">
@@ -1463,15 +1498,14 @@ function RuntimePreparingView({
                     ? stage === "prepare_artifacts"
                       ? "Artifact staging failed"
                       : "Runtime prepare failed"
-                    : allReady
-                      ? "Runtime ready"
-                      : stage === "prepare_artifacts"
-                        ? "Staging & verifying artifacts"
-                        : "Preparing runtime image"}
-                  {prep?.machineId ? (
+                    : startupStageHeading(startup?.stage)}
+                  {prep?.machineId || run.assignedMachineName ? (
                     <>
                       {" "}
-                      on <span className="font-mono">{prep.machineId}</span>
+                      on{" "}
+                      <span className="font-mono">
+                        {prep?.machineId || run.assignedMachineName}
+                      </span>
                     </>
                   ) : null}
                 </h2>
@@ -1495,34 +1529,42 @@ function RuntimePreparingView({
               <p className="text-xs text-quiet">
                 {isPrepFailed
                   ? "Preparation stopped before execution. You remain on this screen with the live runner log preserved so you can inspect the failure and retry in place."
-                  : showArtifactStage
-                    ? "Stages and verifies read-only artifacts and the runtime image before attempts start (or after a Tier 3 runtime edit). Offline execution stays blocked until digests are verified."
-                    : "Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then caches locally on the runner. Attempts stay blocked until the digest is pinned and the offline wall is verified."}
+                  : "Holding the run workspace while compute lease, repository mirror, runtime & read-only artifacts, and epoch baseline complete so workers are moving when the workspace opens."}
               </p>
             </div>
-            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-quiet">
-              <M.Dot
-                tone={liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"}
-                className="size-1.5"
-              />
-              {liveStatus === "open"
-                ? "LIVE"
-                : liveStatus === "error"
-                  ? "RECONNECTING"
-                  : "CONNECTING"}
-            </span>
+            <div className="flex shrink-0 items-center gap-3">
+              {!isPrepFailed && (
+                <M.Act
+                  look="text"
+                  data-testid="startup-open-workspace-btn"
+                  onClick={onOpenRun}
+                  className="h-auto text-xs"
+                >
+                  Open workspace
+                </M.Act>
+              )}
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-quiet">
+                <M.Dot
+                  tone={liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"}
+                  className="size-1.5"
+                />
+                {liveStatus === "open"
+                  ? "LIVE"
+                  : liveStatus === "error"
+                    ? "RECONNECTING"
+                    : "CONNECTING"}
+              </span>
+            </div>
           </div>
 
-          {/* Connected Magnesium Instrument Track (3 stages normally, 4 when artifact mounts exist) */}
           <div className="border-t pt-3.5">
             <M.StepFlow
-              label="Runtime preparation stages"
-              data-testid="runtime-prepare-step-flow"
+              label="Run initialization stages"
+              data-testid="run-initializing-step-flow"
               steps={stepFlowItems}
             />
           </div>
 
-          {/* Inline failure diagnostics & single set of recovery actions */}
           {isPrepFailed && (
             <M.Callout
               tone="wrong"
@@ -1553,7 +1595,7 @@ function RuntimePreparingView({
                       onClick={onEditRuntimeConfig}
                       className="h-7.5 px-2.5 text-xs"
                     >
-                      Edit runtime config
+                      Edit config
                     </M.Act>
                   )}
                   <M.Act
@@ -1562,7 +1604,7 @@ function RuntimePreparingView({
                     onClick={onOpenRun}
                     className="h-7.5 px-2 text-xs"
                   >
-                    Open run
+                    Open workspace
                   </M.Act>
                 </div>
               }
@@ -1574,7 +1616,6 @@ function RuntimePreparingView({
             </M.Callout>
           )}
 
-          {/* Per-artifact staging & SHA-256 verification progress */}
           {showArtifactStage && artifactRows.length > 0 && (
             <div className="flex flex-col gap-2" data-testid="runtime-prepare-artifacts">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1669,7 +1710,6 @@ function RuntimePreparingView({
             </div>
           )}
 
-          {/* Compact runtime summary */}
           <div className="flex flex-col gap-1 rounded-md border bg-sidebar px-3.5 py-2.5 text-xs text-soft">
             <div>
               <strong className="font-semibold text-foreground">Runtime:</strong>{" "}
@@ -1698,15 +1738,16 @@ function RuntimePreparingView({
                 {rt?.maxProcs ?? Api.DEFAULT_RUNTIME_MAX_PROCS} pids · --network=none
               </span>
             </div>
-            {!isPrepFailed && prep?.detail && <div className="text-quiet">{prep.detail}</div>}
+            {!isPrepFailed && (startup?.detail || prep?.detail) && (
+              <div className="text-quiet">{startup?.detail || prep?.detail}</div>
+            )}
           </div>
         </section>
 
-        {/* Live prepare_runtime log tail */}
         <section className="overflow-hidden rounded-md border bg-card">
           <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2">
             <span className="text-xs font-semibold text-foreground">
-              Runner <span className="font-mono">prepare_runtime</span> log
+              Initialization &amp; <span className="font-mono">prepare_runtime</span> log
             </span>
             <div className="flex items-center gap-2.5">
               <span
@@ -1753,8 +1794,9 @@ function RuntimePreparingView({
                     {i < logLines.length - 1 ? "\n" : ""}
                   </span>
                 ))
-              : prep?.detail ||
-                "Waiting for runner prepare_runtime output (pulling or building image digest)…"}
+              : startup?.detail ||
+                prep?.detail ||
+                "Waiting for runner initialization and prepare_runtime output…"}
           </pre>
         </section>
       </div>
@@ -3202,7 +3244,7 @@ function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClien
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-[1160px] flex-col gap-4 px-5 py-5">
+      <div className="@container mx-auto flex max-w-[1160px] flex-col gap-4 px-5 py-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {JOURNAL_FILTERS.map((f) => {
@@ -3264,7 +3306,7 @@ function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClien
         )}
 
         {!journal.loading && !journal.error && filtered.length > 0 && (
-          <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[360px_minmax(0,1fr)]">
+          <div className="grid grid-cols-1 items-start gap-4 @[780px]:grid-cols-[320px_minmax(0,1fr)]">
             <div className="divide-y overflow-hidden rounded-md border bg-card">
               {filtered.map((hit) => {
                 const selected = hit.itemId === selectedId;
@@ -3277,7 +3319,7 @@ function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClien
                     className={`flex w-full cursor-pointer flex-col gap-1 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                       selected
                         ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
-                        : "bg-background"
+                        : "bg-transparent"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -3431,7 +3473,7 @@ export function RunGitSyncPopoverPanel({
   copiedKey?: string;
   hideHeading?: boolean;
   onCopy: (key: string, text: string) => void;
-  onEditSyncMode: () => void;
+  onEditSyncMode?: () => void;
   onPushed?: () => void;
   origin?: string;
 }) {
@@ -3667,9 +3709,11 @@ export function RunGitSyncPopoverPanel({
         >
           {copiedKey === "git-pull" ? "Copied pull cmd" : "Copy pull cmd"}
         </M.Act>
-        <M.Act type="button" onClick={onEditSyncMode} className="h-7 px-2.5 text-xs">
-          Edit sync mode
-        </M.Act>
+        {onEditSyncMode && (
+          <M.Act type="button" onClick={onEditSyncMode} className="h-7 px-2.5 text-xs">
+            Edit sync mode
+          </M.Act>
+        )}
         <M.Act href="#/setup/git" className="h-7 px-2.5 text-xs">
           Configure Git
         </M.Act>
@@ -3820,7 +3864,7 @@ export function RunNeedCard({
       {Api.getNeedResolutionActions(need.kind, { goalId: blockerGoalId }).map((actSpec) => (
         <M.Act
           key={actSpec.resolution}
-          look={actSpec.look === "red" ? "red" : "plain"}
+          look={actSpec.look}
           disabled={busy}
           data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
           onClick={() => onResolve(actSpec.resolution)}
@@ -3997,21 +4041,19 @@ export function RunView({
   const summarySlots = usePluginSlots("run.summary.main");
   const [tab, setTab] = useState<RunTab>(() => parseRunTabParam(initialTab) ?? "summary");
   const [modelOpen, setModelOpen] = useState(false);
-  const [gitDialogOpen, setGitDialogOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<Api.RunModelConfig>({});
   const [applyMode, setApplyMode] = useState<Api.ModelApplyMode>("next_attempt");
   const [modelRefreshSeq, setModelRefreshSeq] = useState(0);
   const prevModelsRef = useRef<Api.RunModelConfig | undefined>(undefined);
   const [configOpen, setConfigOpen] = useState(false);
-  const [configFocusSection, setConfigFocusSection] = useState<
-    ConfigFocusSection | "compute" | null
-  >(null);
+  const [configFocusSection, setConfigFocusSection] = useState<RunConfigFocusSection | null>(null);
   const [localPendingRev, setLocalPendingRev] = useState<PendingCampaignRevisionInfo | null>(null);
   const [dismissedFailedPrepKey, setDismissedFailedPrepKey] = useState("");
+  const [dismissedStartupKey, setDismissedStartupKey] = useState("");
   const deepLinkAppliedRef = useRef("");
   const attemptDeepLinkRef = useRef("");
   const [inspectorOpen, setInspectorOpen] = useState(
-    () => typeof window === "undefined" || window.innerWidth >= 768,
+    () => typeof window === "undefined" || window.innerWidth >= 1280,
   );
   useEffect(() => {
     void runId;
@@ -4077,17 +4119,16 @@ export function RunView({
   }, runId);
 
   const run = view.data?.run ?? null;
+  const runStartup = run?.startup;
   const isBootstrapMode =
     run?.status === "bootstrapping" || run?.status === "awaiting_confirmation";
-  const rawAttempts = view.data?.attempts ?? [];
-  const latestAttemptEpoch = rawAttempts.reduce((m, a) => Math.max(m, a.judgeEpoch ?? 1), 0);
-  const isRuntimePreparing =
+  const isRunInitializing =
     !isBootstrapMode &&
-    shouldShowRuntimePrepareScreen(run, rawAttempts.length, {
-      ...(rawAttempts.length > 0 ? { latestAttemptEpoch } : {}),
+    shouldShowRunInitializingScreen(run, {
       ...(dismissedFailedPrepKey ? { dismissedFailedPrepKey } : {}),
+      ...(dismissedStartupKey ? { dismissedStartupKey } : {}),
     });
-  const isPrepFailed = isRuntimePreparing && run?.runtimePrepare?.status === "failed";
+  const isPrepFailed = isRunInitializing && run?.runtimePrepare?.status === "failed";
 
   const openNeeds = view.data?.openNeeds ?? [];
   const persistedEvents = view.data?.events ?? [];
@@ -4134,7 +4175,7 @@ export function RunView({
 
   const liveStore = useRunLiveStore({
     runId,
-    enabled: Boolean(run) && !isBootstrapMode && !isRuntimePreparing,
+    enabled: Boolean(run) && !isBootstrapMode && !isRunInitializing,
     persistedEvents,
     persistedRunId: view.data?.run.runId,
     onControlBlocked: handleControlBlocked,
@@ -4192,11 +4233,11 @@ export function RunView({
     setRulesPopoverOpen(false);
     setActErr("");
     setConfirmClose(false);
-    setGitDialogOpen(false);
     setConfigOpen(false);
     setConfigFocusSection(null);
     setLocalPendingRev(null);
     setDismissedFailedPrepKey("");
+    setDismissedStartupKey("");
     deepLinkAppliedRef.current = "";
     attemptDeepLinkRef.current = "";
     diffRequestedRef.current.clear();
@@ -4211,7 +4252,7 @@ export function RunView({
     }
   }, [runId, initialTab]);
 
-  const openConfigSheet = useCallback((section?: ConfigFocusSection | "compute") => {
+  const openConfigSheet = useCallback((section?: RunConfigFocusSection) => {
     setConfigFocusSection(section ?? null);
     setConfigOpen(true);
   }, []);
@@ -4498,18 +4539,6 @@ export function RunView({
     [diffCompareTo, loadDiff],
   );
 
-  const openSteerInspector = useCallback(() => {
-    if (tab === "live") {
-      setRulesPopoverOpen(true);
-      return;
-    }
-    setInspectorTab("steer");
-    setInspectorOpen(true);
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => steerInputRef.current?.focus(), 30);
-    });
-  }, [tab]);
-
   const flashSteerBadge = useCallback((badge: M.SteeringStatusBadge) => {
     setSteerStatusBadge(badge);
     if (steerBadgeTimerRef.current !== null) {
@@ -4707,15 +4736,6 @@ export function RunView({
   const repoGitMode = run?.gitMode;
   const showGitControls =
     hasRepository || repoGitMode === "internal_mirror" || repoGitMode === "internal_managed";
-  const gitTone: M.Tone = run?.gitSync
-    ? run.gitSync.ok
-      ? "good"
-      : "wrong"
-    : repoGitMode
-      ? runGitModeTone(repoGitMode)
-      : gitMode !== "none"
-        ? "good"
-        : "none";
   const breakerStatus = useMemo(
     () =>
       evaluateNoiseBreakers({
@@ -4727,7 +4747,7 @@ export function RunView({
       }),
     [run, openNeeds, persistedEvents, blockedLiveMsgs, invalidCount],
   );
-  const laneCount = Math.max(1, run?.lanes?.length ?? 1);
+  const laneCount = run?.lanes ? run.lanes.length : 0;
   const activeLaneJob = run?.lanes?.find((l) => l.activeJobId);
   const activeLanesVal = !run
     ? "—"
@@ -4739,7 +4759,9 @@ export function RunView({
           ? "Closed"
           : run.status === "completed"
             ? "Completed"
-            : `${laneCount} ${laneCount === 1 ? "worker" : "workers"}`;
+            : laneCount === 0
+              ? "Starting workers…"
+              : `${laneCount} ${laneCount === 1 ? "worker" : "workers"}`;
   const activeLanesSub = activeLaneJob
     ? `${activeLaneJob.laneId} running ${shortId(activeLaneJob.activeJobId ?? "")}`
     : allocated || "Auto host limits";
@@ -4804,8 +4826,11 @@ export function RunView({
       minWidth={320}
       maxWidth={800}
     >
-      <div className="flex min-h-[42px] flex-none items-center justify-between gap-1.5 border-b bg-background px-3">
-        <div className="min-w-0 flex-1 overflow-x-auto [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:text-xs [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:gap-x-3 [&_[role=tablist]]:border-b-0">
+      <div
+        data-testid="run-inspector-header"
+        className="flex min-h-[42px] flex-none items-center justify-between gap-1.5 border-b bg-background px-3"
+      >
+        <div className="no-scrollbar min-w-0 flex-1 overflow-x-auto overflow-y-hidden [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:text-xs [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:gap-x-3 [&_[role=tablist]]:border-b-0">
           <M.Tabs
             bare
             label="Inspector views"
@@ -5055,10 +5080,7 @@ export function RunView({
     enabledProviders.find((p) => p.kind === (cfgDef?.providerKind ?? activeMod?.providerKind)) ??
     MP.defaultProviderFor(enabledProviders);
   const topModelId = cfgDef?.modelId || activeMod?.modelId || MP.defaultModelFor(topProv, catalog);
-  const [topEffort, topRolesN] = [
-    MP.formatEffort(cfgDef?.effort ?? activeMod?.effort),
-    MP.countRoleOverrides(run?.models),
-  ];
+  const topRolesN = MP.countRoleOverrides(run?.models);
   const pendingSwitch = Boolean(
     run?.status === "running" &&
       workerTarget?.modelId &&
@@ -5133,34 +5155,6 @@ export function RunView({
     applyModelUpdate(prevModelsRef.current ?? fallback, "next_attempt");
   };
   const actSm = "h-7.5 px-3 text-xs";
-  const modelTriggerBtn = (
-    <button
-      type="button"
-      onClick={isMobile ? () => openModelEditor(Boolean(modelError)) : undefined}
-      title={topModelId ? `${topProv?.name ?? "Provider"} / ${topModelId}` : "Select model"}
-      className={`${MODEL_BTN_CLS} ${modelError ? "border-wrong-edge text-wrong" : "border-edge"}`}
-    >
-      {view.data && !enabledProviders.length ? (
-        <>
-          <M.Dot tone="wrong" className="size-1.5 shrink-0" />
-          <span className="truncate">No provider</span>
-        </>
-      ) : (
-        <>
-          {topProv && <ProviderMark entry={MP.providerMarkEntry(topProv, catalog)} size={14} />}
-          <span className="truncate font-mono">
-            {topModelId || "Model"}
-            {topEffort ? ` · ${topEffort}` : ""}
-            {topRolesN > 0 ? ` +${topRolesN}` : ""}
-          </span>
-          {(modelError || pendingSwitch) && (
-            <M.Dot tone={modelError ? "wrong" : "working"} className="size-1.5 shrink-0" />
-          )}
-        </>
-      )}
-      <ChevronDownIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
-    </button>
-  );
   const ctaLabel = modelError
     ? "Save & resume"
     : applyMode === "apply_now"
@@ -5370,8 +5364,81 @@ export function RunView({
       </P.DropdownMenuTrigger>
       <P.DropdownMenuContent
         align="end"
-        className="min-w-[216px] rounded-md border border-edge px-0 py-1.5 ring-0"
+        className="min-w-[244px] rounded-md border border-edge px-0 py-1.5 ring-0"
       >
+        <P.DropdownMenuItem
+          data-testid="menu-item-model"
+          onSelect={() => openModelEditor(Boolean(modelError))}
+          className="h-9 gap-2 rounded-none px-3.5 text-xs font-medium [&_svg]:size-3.5 [&_svg]:text-quiet"
+        >
+          {topProv ? (
+            <ProviderMark entry={MP.providerMarkEntry(topProv, catalog)} size={14} />
+          ) : (
+            <SlidersHorizontalIcon aria-hidden="true" />
+          )}
+          <span>Model</span>
+          <span className="ml-auto max-w-[132px] truncate font-mono text-[11px] font-normal text-quiet">
+            {topModelId || "default"}
+          </span>
+        </P.DropdownMenuItem>
+        {canWriteRun && (
+          <P.DropdownMenuItem
+            data-testid="menu-item-live-switch"
+            disabled={Boolean(busy)}
+            onSelect={(e) => {
+              e.preventDefault();
+              toggleLive(!run.live);
+            }}
+            className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+          >
+            <RadioIcon aria-hidden="true" />
+            <span>Live stream</span>
+            <span className="ml-auto inline-flex items-center gap-1.5">
+              {run.live && (
+                <button
+                  type="button"
+                  title={
+                    copiedKey === "live-url" ? "Copied live stream URL" : "Copy live stream URL"
+                  }
+                  aria-label="Copy live stream URL"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    copyWithFeedback(
+                      "live-url",
+                      `${window.location.origin}/v1/runs/${encodeURIComponent(runId)}/live`,
+                    );
+                  }}
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-good transition-colors hover:bg-chosen"
+                >
+                  {copiedKey === "live-url" ? (
+                    <CheckIcon className="size-3" aria-hidden="true" />
+                  ) : (
+                    <CopyIcon className="size-3" aria-hidden="true" />
+                  )}
+                </button>
+              )}
+              <P.Switch
+                size="sm"
+                checked={run.live}
+                disabled={Boolean(busy)}
+                onCheckedChange={toggleLive}
+                onClick={(e) => e.stopPropagation()}
+                aria-label="Toggle live broadcast stream"
+              />
+            </span>
+          </P.DropdownMenuItem>
+        )}
+        <P.DropdownMenuItem
+          data-testid="menu-item-explorer"
+          onSelect={() => {
+            window.location.hash = `#/explorer?run=${encodeURIComponent(runId)}`;
+          }}
+          className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+        >
+          <ActivityIcon aria-hidden="true" />
+          <span>Open in Explorer</span>
+        </P.DropdownMenuItem>
+        <P.DropdownMenuSeparator />
         <P.DropdownMenuItem
           data-testid="menu-item-config"
           title={configMenuTitle}
@@ -5382,6 +5449,19 @@ export function RunView({
           <span>Config</span>
           {queuedConfigTag}
         </P.DropdownMenuItem>
+        {showGitControls && (
+          <P.DropdownMenuItem
+            data-testid="menu-item-git-sync"
+            onSelect={() => openConfigSheet("git")}
+            className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
+          >
+            <GitBranchIcon aria-hidden="true" />
+            <span>
+              Git &amp; Mirror
+              {repoGitMode ? ` · ${formatRunGitModeLabel(repoGitMode)}` : ""}
+            </span>
+          </P.DropdownMenuItem>
+        )}
         <P.DropdownMenuItem
           data-testid="menu-item-history"
           onSelect={() => openConfigSheet("history")}
@@ -5402,43 +5482,6 @@ export function RunView({
           </P.DropdownMenuItem>
         )}
         {headerActionMenuItems}
-        {isMobile && (
-          <>
-            <P.DropdownMenuSeparator />
-            {showGitControls && (
-              <P.DropdownMenuItem
-                data-testid="menu-item-git-sync"
-                onSelect={() => setGitDialogOpen(true)}
-                className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
-              >
-                <GitBranchIcon aria-hidden="true" />
-                <span>
-                  Git &amp; Mirror
-                  {repoGitMode ? ` · ${formatRunGitModeLabel(repoGitMode)}` : ""}
-                </span>
-              </P.DropdownMenuItem>
-            )}
-            {canWriteRun && (
-              <P.DropdownMenuItem
-                disabled={Boolean(busy)}
-                onSelect={() => toggleLive(!run.live)}
-                className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
-              >
-                <RadioIcon aria-hidden="true" />
-                <span>{run.live ? "Stop live broadcast" : "Start live broadcast"}</span>
-              </P.DropdownMenuItem>
-            )}
-            <P.DropdownMenuItem
-              onSelect={() => {
-                window.location.hash = `#/explorer?run=${encodeURIComponent(runId)}`;
-              }}
-              className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
-            >
-              <ActivityIcon aria-hidden="true" />
-              <span>Open in Explorer</span>
-            </P.DropdownMenuItem>
-          </>
-        )}
         {canWriteRun && (
           <>
             <P.DropdownMenuSeparator />
@@ -5464,117 +5507,6 @@ export function RunView({
               >
                 <XIcon aria-hidden="true" />
                 <span>Close run</span>
-              </P.DropdownMenuItem>
-            )}
-          </>
-        )}
-      </P.DropdownMenuContent>
-    </P.DropdownMenu>
-  ) : null;
-
-  const mobileLiveOverflowMenu = run ? (
-    <P.DropdownMenu>
-      <P.DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          data-testid="run-more-menu"
-          aria-label="Run actions"
-          title="Config and run actions"
-          className="relative inline-flex size-7.5 cursor-pointer items-center justify-center rounded-md border border-edge bg-background text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <MoreHorizontalIcon className="size-4" aria-hidden="true" />
-        </button>
-      </P.DropdownMenuTrigger>
-      <P.DropdownMenuContent align="end" className="min-w-[200px]">
-        <P.DropdownMenuItem
-          data-testid="menu-item-config"
-          title={configMenuTitle}
-          onSelect={() => openConfigSheet("paths")}
-        >
-          <SlidersHorizontalIcon className="size-3.5 text-quiet" aria-hidden="true" />
-          <span>Config</span>
-          {queuedConfigTag}
-        </P.DropdownMenuItem>
-        <P.DropdownMenuItem onSelect={() => openConfigSheet("history")}>
-          <HistoryIcon className="size-3.5 text-quiet" aria-hidden="true" />
-          <span>Revision history</span>
-        </P.DropdownMenuItem>
-        {canWriteRun && (
-          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={handleCloneRun}>
-            <GitForkIcon className="size-3.5 text-quiet" aria-hidden="true" />
-            <span>Clone as new run</span>
-          </P.DropdownMenuItem>
-        )}
-        <P.DropdownMenuSeparator />
-        {showGitControls && (
-          <P.DropdownMenuItem
-            data-testid="menu-item-git-sync"
-            onSelect={() => setGitDialogOpen(true)}
-          >
-            <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
-            <span>
-              Git &amp; Mirror
-              {repoGitMode ? ` · ${formatRunGitModeLabel(repoGitMode)}` : ""}
-            </span>
-          </P.DropdownMenuItem>
-        )}
-        <P.DropdownMenuItem onSelect={() => openModelEditor(Boolean(modelError))}>
-          Model ({topModelId || "default"})
-        </P.DropdownMenuItem>
-        {run.status === "running" && canWriteRun && (
-          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={life("runs.pause")}>
-            Pause run
-          </P.DropdownMenuItem>
-        )}
-        {run.status === "paused" && canWriteRun && (
-          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={life("runs.resume")}>
-            Resume run
-          </P.DropdownMenuItem>
-        )}
-        {canWriteRun && (
-          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={() => toggleLive(!run.live)}>
-            {run.live ? "Stop live broadcast" : "Start live broadcast"}
-          </P.DropdownMenuItem>
-        )}
-        <P.DropdownMenuItem
-          onSelect={() => {
-            setInspectorTab("diff");
-            setInspectorOpen(true);
-            if (selectedAttempt) loadDiff(selectedAttempt.attemptId, diffCompareTo);
-          }}
-        >
-          Inspect diff
-        </P.DropdownMenuItem>
-        <P.DropdownMenuItem
-          onSelect={() => {
-            window.location.hash = `#/explorer?run=${encodeURIComponent(runId)}`;
-          }}
-        >
-          Open in Explorer
-        </P.DropdownMenuItem>
-        {headerActionMenuItems}
-        {canWriteRun && (
-          <>
-            <P.DropdownMenuSeparator />
-            <P.DropdownMenuItem
-              data-testid={run.archivedAt ? "menu-item-unarchive-run" : "menu-item-archive-run"}
-              disabled={Boolean(busy)}
-              onSelect={handleToggleArchive}
-            >
-              {run.archivedAt ? (
-                <ArchiveRestoreIcon className="size-3.5 text-quiet" aria-hidden="true" />
-              ) : (
-                <ArchiveIcon className="size-3.5 text-quiet" aria-hidden="true" />
-              )}
-              <span>{run.archivedAt ? "Unarchive" : "Archive"}</span>
-            </P.DropdownMenuItem>
-            {run.status !== "closed" && (
-              <P.DropdownMenuItem
-                disabled={Boolean(busy)}
-                onSelect={() => setConfirmClose(true)}
-                className="text-wrong focus:bg-wrong-tint focus:text-wrong"
-              >
-                Close run
               </P.DropdownMenuItem>
             )}
           </>
@@ -5617,6 +5549,7 @@ export function RunView({
 
   const handleRetryPrepare = act("retry-prepare", async () => {
     setDismissedFailedPrepKey("");
+    setDismissedStartupKey("");
     const blockingNeeds = openNeeds.filter(
       (n) => (!n.status || n.status === "open") && isPrepareBlockingNeed(n),
     );
@@ -5704,64 +5637,83 @@ export function RunView({
     : breakerStatus.deltaTone !== "none"
       ? breakerStatus.deltaTone
       : "good";
-  const isFocusedSetupScreen = isBootstrapMode || isRuntimePreparing;
+  const isFocusedSetupScreen = isBootstrapMode || isRunInitializing;
   const activeRuntimeDigest =
     run?.runtimeImageDigest ?? run?.runtimePrepare?.imageDigest ?? undefined;
-  const activeRuntimeCacheHit = run?.runtimePrepare?.cacheHit;
+  const showSingleTopBar = Boolean(run && !isFocusedSetupScreen);
+  const showMidRunPrepareNotice = Boolean(
+    run &&
+      !isFocusedSetupScreen &&
+      (!runStartup || runStartup.stage === "ready") &&
+      run.status === "running" &&
+      isActiveRuntimePrepareStatus(run.runtimePrepare?.status),
+  );
+  const showStartupPeekBanner = Boolean(
+    run && !isFocusedSetupScreen && runStartup && runStartup.stage !== "ready",
+  );
 
   return (
     <M.Workbench>
-      <M.WorkbenchBar
-        crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
-        title={
-          <span title={`${run?.campaignName || runId} (${runId})`}>
-            {run?.campaignName || runId}
-          </span>
-        }
-        state={
-          run ? (
-            <span
-              className="inline-flex shrink-0 items-center gap-2"
-              title={`${runId} · ${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
-            >
-              <span className="hidden font-mono text-xs text-quiet 2xl:inline" title={runId}>
-                {shortId(runId, 14)}
-              </span>
-              {isRuntimePreparing ? (
-                isPrepFailed ? (
-                  <M.Status tone="wrong" data-testid="runtime-prepare-status">
-                    Prepare failed
-                  </M.Status>
-                ) : (
-                  <M.Status tone="working" data-testid="runtime-prepare-status">
-                    Preparing runtime
-                  </M.Status>
-                )
-              ) : (
-                <M.Status tone={needStatus.tone} data-testid="run-header-status">
-                  {needStatus.label}
-                </M.Status>
-              )}
-              {run.archivedAt && (
-                <span data-testid="run-archived-chip" className="inline-flex">
-                  <M.Chip tone="none">Archived</M.Chip>
-                </span>
-              )}
-              <span
-                className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"
-                title={`${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
-              >
-                · {run.assignedMachineName ?? "auto"}
-                {run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}
-              </span>
-            </span>
-          ) : undefined
-        }
-        actions={
-          run ? (
-            isRuntimePreparing ? (
-              isPrepFailed ? undefined : (
-                <>
+      {showSingleTopBar && run ? (
+        <>
+          <div data-testid="run-single-topbar" className="flex-none">
+            <M.WorkbenchSubbar
+              className="h-auto min-h-[48px] flex-wrap py-1 lg:h-[48px] lg:flex-nowrap lg:py-0"
+              tabs={
+                <M.Tabs
+                  bare
+                  label="Run views"
+                  tabs={visibleRunTabs.map((t) =>
+                    t.id === "attempts" && chronologicalAttempts.length > 0
+                      ? { ...t, count: chronologicalAttempts.length }
+                      : t,
+                  )}
+                  chosen={effectiveTab}
+                  onChoose={(id) => setTab(id as RunTab)}
+                />
+              }
+              end={
+                <div className="flex items-center gap-1.5" data-testid="run-single-topbar-actions">
+                  <button
+                    type="button"
+                    aria-pressed={inspectorOpen && activeInspectorTab === "queue"}
+                    data-testid="subbar-queue-btn"
+                    onClick={() => {
+                      if (inspectorOpen && activeInspectorTab === "queue") {
+                        setInspectorOpen(false);
+                      } else {
+                        setInspectorTab("queue");
+                        setInspectorOpen(true);
+                      }
+                    }}
+                    title="Open Priority Idea Queue in side inspector"
+                    className={`inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                      inspectorOpen && activeInspectorTab === "queue"
+                        ? "border-border bg-muted text-foreground"
+                        : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+                    }`}
+                  >
+                    <ListOrderedIcon className="size-3.5" aria-hidden="true" />
+                    <span>Queue</span>
+                    <span className="font-mono text-[11px] text-quiet tabular-nums">
+                      ({activeIdeasCount})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={inspectorOpen}
+                    data-testid="inspector-toggle"
+                    onClick={() => setInspectorOpen((v) => !v)}
+                    className={`inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                      inspectorOpen
+                        ? "border-border bg-muted text-foreground"
+                        : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+                    }`}
+                  >
+                    <PanelRightIcon className="size-3.5" aria-hidden="true" />
+                    <span>Inspector</span>
+                  </button>
+                  {effectiveTab === "live" && rulesPopover}
                   {run.status === "running" && canWriteRun && (
                     <M.Act
                       icon={PauseIcon}
@@ -5772,337 +5724,194 @@ export function RunView({
                       Pause
                     </M.Act>
                   )}
-                  {canWriteRun && (
+                  {run.status === "paused" && canWriteRun && (
                     <M.Act
-                      look="red"
+                      icon={PlayIcon}
                       disabled={Boolean(busy)}
-                      onClick={() => setConfirmClose(true)}
+                      onClick={life("runs.resume")}
                       className="h-7.5 px-2.5 text-xs"
                     >
-                      Cancel
+                      Resume
                     </M.Act>
                   )}
-                </>
-              )
-            ) : isMobile && tab === "live" ? (
-              <>
-                {rulesPopover}
-                {mobileLiveOverflowMenu}
-              </>
-            ) : (
-              <>
-                {isMobile ? (
-                  modelTriggerBtn
+                  {runOverflowMenu}
+                </div>
+              }
+            />
+          </div>
+          {(pendingConfigRev || (pendingSwitch && workerTarget?.modelId && activeMod?.modelId)) && (
+            <div className="flex flex-col gap-2 px-4 pt-2 md:px-5">
+              {pendingConfigRev && (
+                <M.Callout
+                  tone="neutral"
+                  data-testid="pending-config-banner"
+                  className="px-3 py-1.5"
+                  action={
+                    <M.Act
+                      look="text"
+                      onClick={() => openConfigSheet("history")}
+                      className="h-auto text-xs"
+                    >
+                      View config
+                    </M.Act>
+                  }
+                >
+                  <span className="text-xs text-foreground">
+                    Next attempt →{" "}
+                    <strong className="font-mono">
+                      Config rev {pendingConfigRev.revision}
+                      {pendingConfigRev.judgeEpoch > 1
+                        ? ` · Epoch ${pendingConfigRev.judgeEpoch}`
+                        : ""}
+                    </strong>
+                    {pendingConfigRev.changedFields.length > 0 && (
+                      <span className="font-mono text-quiet">
+                        {" "}
+                        ({pendingConfigRev.changedFields.slice(0, 3).join(", ")}
+                        {pendingConfigRev.changedFields.length > 3
+                          ? ` +${pendingConfigRev.changedFields.length - 3}`
+                          : ""}
+                        )
+                      </span>
+                    )}{" "}
+                    <span className="text-quiet">
+                      · finishing current attempt on rev {pendingConfigRev.activeRevision}
+                    </span>
+                  </span>
+                </M.Callout>
+              )}
+              {pendingSwitch && workerTarget?.modelId && activeMod?.modelId && (
+                <M.Callout
+                  tone="neutral"
+                  className="px-3 py-1.5"
+                  action={
+                    <M.Act
+                      look="text"
+                      disabled={busy === "model"}
+                      onClick={undoPendingSwitch}
+                      className="h-auto text-xs"
+                    >
+                      Undo
+                    </M.Act>
+                  }
+                >
+                  <span className="text-xs text-foreground">
+                    Next attempt →{" "}
+                    <strong className="font-mono">
+                      {enabledProviders.find((p) => p.id === workerTarget.providerId)?.name ??
+                        topProv?.name ??
+                        workerTarget.providerKind ??
+                        "Provider"}{" "}
+                      / {MP.formatModelShort(workerTarget.modelId, workerTarget.effort)}
+                    </strong>{" "}
+                    <span className="text-quiet">
+                      · finishing current attempt on{" "}
+                      <span className="font-mono">{activeMod.modelId}</span>
+                    </span>
+                  </span>
+                </M.Callout>
+              )}
+            </div>
+          )}
+        </>
+      ) : (
+        <M.WorkbenchBar
+          crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
+          title={
+            <span title={`${run?.campaignName || runId} (${runId})`}>
+              {run?.campaignName || runId}
+            </span>
+          }
+          state={
+            run ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-2"
+                title={`${runId} · ${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
+              >
+                <span className="hidden font-mono text-xs text-quiet 2xl:inline" title={runId}>
+                  {shortId(runId, 14)}
+                </span>
+                {isRunInitializing ? (
+                  isPrepFailed ? (
+                    <M.Status tone="wrong" data-testid="runtime-prepare-status">
+                      Prepare failed
+                    </M.Status>
+                  ) : (
+                    <M.Status tone="working" data-testid="runtime-prepare-status">
+                      Initializing run
+                    </M.Status>
+                  )
                 ) : (
-                  <P.Popover
-                    open={modelOpen}
-                    onOpenChange={(open) =>
-                      open ? openModelEditor(Boolean(modelError)) : setModelOpen(false)
-                    }
-                  >
-                    <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
-                    <P.PopoverContent
-                      align="end"
-                      className="max-h-[75vh] w-[380px] max-w-[calc(100vw-24px)] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[440px]"
-                    >
-                      <strong className="text-[13px] font-semibold text-foreground">
-                        Run model
-                      </strong>
-                      {modelEditorBody}
-                    </P.PopoverContent>
-                  </P.Popover>
+                  <M.Status tone={needStatus.tone} data-testid="run-header-status">
+                    {needStatus.label}
+                  </M.Status>
                 )}
-
-                {!isMobile && showGitControls && (
-                  <P.Popover>
-                    <P.PopoverTrigger asChild>
-                      <button
-                        type="button"
-                        data-testid="git-sync-trigger"
-                        className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
-                        <span>
-                          {repoGitMode
-                            ? `git: ${formatRunGitModeLabel(repoGitMode)}`
-                            : `git-sync: ${gitMode}`}
-                        </span>
-                        <M.Dot tone={gitTone} className="size-1.5" />
-                      </button>
-                    </P.PopoverTrigger>
-                    <P.PopoverContent
-                      align="end"
-                      className="max-h-[80vh] w-88 overflow-y-auto p-3.5 text-xs"
-                    >
-                      <RunGitSyncPopoverPanel
-                        runId={runId}
-                        run={run}
-                        client={client}
-                        gitCredentials={gitCredentials}
-                        canWriteRun={canWriteRun}
-                        copiedKey={copiedKey}
-                        onCopy={copyWithFeedback}
-                        onEditSyncMode={() => openConfigSheet("limits")}
-                        onPushed={() => void view.refresh()}
-                      />
-                    </P.PopoverContent>
-                  </P.Popover>
+                {run.archivedAt && (
+                  <span data-testid="run-archived-chip" className="inline-flex">
+                    <M.Chip tone="none">Archived</M.Chip>
+                  </span>
                 )}
-
-                {!isMobile && (
-                  <div className="inline-flex h-7.5 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground">
-                    <P.Switch
-                      size="sm"
-                      checked={run.live}
-                      disabled={Boolean(busy) || !canWriteRun}
-                      onCheckedChange={toggleLive}
-                      aria-label="Toggle live broadcast stream"
-                    />
-                    <span aria-hidden="true">Live</span>
-                  </div>
-                )}
-
+              </span>
+            ) : undefined
+          }
+          actions={
+            run && isRunInitializing && !isPrepFailed ? (
+              <>
                 {run.status === "running" && canWriteRun && (
                   <M.Act
                     icon={PauseIcon}
                     disabled={Boolean(busy)}
                     onClick={life("runs.pause")}
-                    className="h-7.5 px-2 text-xs"
+                    className="h-7.5 px-2.5 text-xs"
                   >
                     Pause
                   </M.Act>
                 )}
-                {run.status === "paused" && canWriteRun && (
+                {canWriteRun && (
                   <M.Act
-                    icon={PlayIcon}
+                    look="red"
                     disabled={Boolean(busy)}
-                    onClick={life("runs.resume")}
-                    className="h-7.5 px-2 text-xs"
-                  >
-                    Resume
-                  </M.Act>
-                )}
-
-                {!isMobile && (
-                  <M.Act
-                    icon={ActivityIcon}
-                    href={`#/explorer?run=${encodeURIComponent(runId)}`}
-                    title="Open run in Explorer"
-                    aria-label="Open run in Explorer"
-                    className="h-7.5 px-2 text-xs"
-                  >
-                    <span className="hidden xl:inline">Explorer</span>
-                  </M.Act>
-                )}
-
-                {tab === "live" ? (
-                  rulesPopover
-                ) : (
-                  <M.Act
-                    look={
-                      (inspectorOpen && activeInspectorTab === "steer") ||
-                      modelOpen ||
-                      modelError ||
-                      (configError && !isBootstrapMode)
-                        ? "plain"
-                        : "main"
-                    }
-                    onClick={openSteerInspector}
+                    onClick={() => setConfirmClose(true)}
                     className="h-7.5 px-2.5 text-xs"
                   >
-                    Steer
+                    Cancel
                   </M.Act>
                 )}
-
-                {runOverflowMenu}
               </>
-            )
-          ) : undefined
-        }
-      >
-        {pendingConfigRev && !isRuntimePreparing && (
-          <M.Callout
-            tone="neutral"
-            data-testid="pending-config-banner"
-            className="px-3 py-1.5"
-            action={
-              <M.Act
-                look="text"
-                onClick={() => openConfigSheet("history")}
-                className="h-auto text-xs"
-              >
-                View config
-              </M.Act>
-            }
-          >
-            <span className="text-xs text-foreground">
-              Next attempt →{" "}
-              <strong className="font-mono">
-                Config rev {pendingConfigRev.revision}
-                {pendingConfigRev.judgeEpoch > 1 ? ` · Epoch ${pendingConfigRev.judgeEpoch}` : ""}
-              </strong>
-              {pendingConfigRev.changedFields.length > 0 && (
-                <span className="font-mono text-quiet">
-                  {" "}
-                  ({pendingConfigRev.changedFields.slice(0, 3).join(", ")}
-                  {pendingConfigRev.changedFields.length > 3
-                    ? ` +${pendingConfigRev.changedFields.length - 3}`
-                    : ""}
-                  )
-                </span>
-              )}{" "}
-              <span className="text-quiet">
-                · finishing current attempt on rev {pendingConfigRev.activeRevision}
-              </span>
-            </span>
-          </M.Callout>
-        )}
-        {pendingSwitch && workerTarget?.modelId && activeMod?.modelId && (
-          <M.Callout
-            tone="neutral"
-            className="px-3 py-1.5"
-            action={
-              <M.Act
-                look="text"
-                disabled={busy === "model"}
-                onClick={undoPendingSwitch}
-                className="h-auto text-xs"
-              >
-                Undo
-              </M.Act>
-            }
-          >
-            <span className="text-xs text-foreground">
-              Next attempt →{" "}
-              <strong className="font-mono">
-                {enabledProviders.find((p) => p.id === workerTarget.providerId)?.name ??
-                  topProv?.name ??
-                  workerTarget.providerKind ??
-                  "Provider"}{" "}
-                / {MP.formatModelShort(workerTarget.modelId, workerTarget.effort)}
-              </strong>{" "}
-              <span className="text-quiet">
-                · finishing current attempt on{" "}
-                <span className="font-mono">{activeMod.modelId}</span>
-              </span>
-            </span>
-          </M.Callout>
-        )}
-        {run?.live && (
-          <M.Callout
-            tone="good"
-            className={`${tab === "live" ? "hidden md:flex" : "flex"} flex-nowrap items-center px-2.5 py-1 sm:px-3 sm:py-1.5`}
-            action={
-              <M.Act
-                icon={copiedKey === "live-url" ? CheckIcon : CopyIcon}
-                onClick={() =>
-                  copyWithFeedback(
-                    "live-url",
-                    `${window.location.origin}/v1/runs/${encodeURIComponent(runId)}/live`,
-                  )
-                }
-                className="h-6 shrink-0 px-2 text-[11px] sm:h-6.5 sm:text-[11.5px]"
-              >
-                {copiedKey === "live-url" ? (
-                  "Copied"
-                ) : (
-                  <>
-                    <span className="sm:hidden">Copy URL</span>
-                    <span className="hidden sm:inline">Copy live URL</span>
-                  </>
-                )}
-              </M.Act>
-            }
-          >
-            <span className="block min-w-0 truncate text-xs font-semibold text-good">
-              <span className="sm:hidden">Live </span>
-              <span className="hidden sm:inline">Broadcasting sanitized stream on </span>
-              <span className="font-mono text-foreground">t.live.{runId}.&gt;</span>
-            </span>
-          </M.Callout>
-        )}
-      </M.WorkbenchBar>
-
-      {!isFocusedSetupScreen && (
-        <M.WorkbenchSubbar
-          className="h-auto min-h-[42px] flex-wrap sm:h-[42px] sm:flex-nowrap"
-          tabs={
-            <M.Tabs
-              bare
-              label="Run views"
-              tabs={visibleRunTabs.map((t) =>
-                t.id === "attempts" && chronologicalAttempts.length > 0
-                  ? { ...t, count: chronologicalAttempts.length }
-                  : t,
-              )}
-              chosen={effectiveTab}
-              onChoose={(id) => setTab(id as RunTab)}
-            />
-          }
-          end={
-            run ? (
-              <div className="flex items-center gap-2">
-                {effectiveTab !== "summary" && effectiveTab !== "attempts" && (
-                  <span className="hidden font-mono text-xs text-quiet sm:inline">
-                    {(hasRepository && run.gitBranch) || formatRunMode(run.mode)}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  aria-pressed={inspectorOpen && activeInspectorTab === "queue"}
-                  data-testid="subbar-queue-btn"
-                  onClick={() => {
-                    if (inspectorOpen && activeInspectorTab === "queue") {
-                      setInspectorOpen(false);
-                    } else {
-                      setInspectorTab("queue");
-                      setInspectorOpen(true);
-                    }
-                  }}
-                  title="Open Priority Idea Queue in side inspector"
-                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
-                    inspectorOpen && activeInspectorTab === "queue"
-                      ? "border-border bg-muted text-foreground"
-                      : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
-                  }`}
-                >
-                  <ListOrderedIcon className="size-3.5" aria-hidden="true" />
-                  <span>Queue</span>
-                  <span className="font-mono text-[11px] text-quiet tabular-nums">
-                    ({activeIdeasCount})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={inspectorOpen}
-                  data-testid="inspector-toggle"
-                  onClick={() => setInspectorOpen((v) => !v)}
-                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
-                    inspectorOpen
-                      ? "border-border bg-muted text-foreground"
-                      : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
-                  }`}
-                >
-                  <PanelRightIcon className="size-3.5" aria-hidden="true" />
-                  <span>Inspector</span>
-                </button>
-              </div>
             ) : undefined
           }
         />
       )}
 
-      {run && !isFocusedSetupScreen && effectiveTab !== "live" && (
+      {showSingleTopBar && run && (
         <section
           aria-label="Run summary metrics"
           data-testid="run-ops-rail"
           className="flex min-h-[36px] flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b bg-sidebar px-4 py-1.5 text-xs text-soft md:px-5"
         >
+          <span
+            data-testid="ops-rail-identity"
+            className="inline-flex min-w-0 items-center gap-2"
+            title={`${run.campaignName || runId} (${runId}) · ${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
+          >
+            <strong className="truncate font-semibold text-foreground">
+              {run.campaignName || runId}
+            </strong>
+            <M.Status tone={needStatus.tone} data-testid="run-header-status">
+              {needStatus.label}
+            </M.Status>
+            {run.archivedAt && (
+              <span data-testid="run-archived-chip" className="inline-flex">
+                <M.Chip tone="none">Archived</M.Chip>
+              </span>
+            )}
+          </span>
+          <span aria-hidden="true" className="hidden h-3.5 w-px bg-border sm:inline-block" />
           <button
             type="button"
             data-testid="ops-rail-scale-chip"
             onClick={() => openConfigSheet("compute")}
-            title="Live lane and pool scaling (Section 4: Models & Compute)"
+            title="Live lane and pool scaling (Section 5: Models & Compute)"
             className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm border border-transparent px-1.5 py-0.5 font-mono text-foreground tabular-nums transition-colors hover:border-border hover:bg-background focus-visible:ring-2 focus-visible:ring-ring"
           >
             <SlidersHorizontalIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
@@ -6144,6 +5953,24 @@ export function RunView({
                 }`
               : "No usage yet"}
           </span>
+          {(activeRuntimeDigest || run.runtime) && (
+            <>
+              <span aria-hidden="true" className="hidden h-3.5 w-px bg-border 2xl:inline-block" />
+              <span
+                data-testid="ops-rail-runtime-chip"
+                className="hidden items-center gap-1.5 font-mono text-[11px] text-quiet 2xl:inline-flex"
+                title={activeRuntimeDigest || run.runtime?.image || "Container runtime"}
+              >
+                <M.Dot tone="good" className="size-1.5" />
+                <span>
+                  {activeRuntimeDigest
+                    ? shortDigest(activeRuntimeDigest)
+                    : run.runtime?.image || "container"}
+                </span>
+                <span>· --network=none</span>
+              </span>
+            </>
+          )}
           {winningSummarySlot && winningSummarySlot.pluginName !== "thermite-core" && (
             <span className="ml-auto hidden font-mono text-[11px] text-quiet sm:inline">
               slot: {winningSummarySlot.pluginName}
@@ -6184,10 +6011,10 @@ export function RunView({
         </>
       )}
 
-      {!view.loading && !view.error && run && isRuntimePreparing && (
+      {!view.loading && !view.error && run && isRunInitializing && (
         <>
           {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
-          <RuntimePreparingView
+          <RunInitializingView
             run={run}
             openNeeds={openNeeds}
             canWriteRun={canWriteRun}
@@ -6199,9 +6026,13 @@ export function RunView({
             }}
             onRetryPrepare={handleRetryPrepare}
             onEditRuntimeConfig={() => openConfigSheet("runtime")}
-            onOpenRun={() =>
-              setDismissedFailedPrepKey(runtimePrepareFailureKey(runId, run.runtimePrepare))
-            }
+            onOpenRun={() => {
+              if (isPrepFailed) {
+                setDismissedFailedPrepKey(runtimePrepareFailureKey(runId, run.runtimePrepare));
+              } else {
+                setDismissedStartupKey(runStartupKey(runId, runStartup, run.judgeEpoch));
+              }
+            }}
           />
         </>
       )}
@@ -6216,50 +6047,50 @@ export function RunView({
             <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
               <div className="flex flex-col gap-4">
                 {alertBanners}
-                {(activeRuntimeDigest || run.runtime) && (
-                  <div
-                    data-testid="runtime-provenance-strip"
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-sidebar px-3.5 py-2 text-xs text-soft"
+                {showStartupPeekBanner && runStartup && (
+                  <M.Callout
+                    tone="neutral"
+                    data-testid="startup-peek-banner"
+                    className="px-3.5 py-2"
+                    action={
+                      <M.Act
+                        look="text"
+                        onClick={() => setDismissedStartupKey("")}
+                        className="h-auto text-xs"
+                      >
+                        View init progress
+                      </M.Act>
+                    }
                   >
-                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <M.Dot tone="good" className="size-1.5" />
-                      <span className="font-semibold text-foreground">
-                        {activeRuntimeCacheHit ? "Runtime cached" : "Runtime"}
-                      </span>
-                      {activeRuntimeDigest ? (
-                        <span className="font-mono text-soft" title={activeRuntimeDigest}>
-                          {shortDigest(activeRuntimeDigest)}
-                          {activeRuntimeCacheHit ? " (cached)" : ""}
+                    <span className="inline-flex flex-wrap items-center gap-2 text-xs text-soft">
+                      <M.Dot tone="working" className="size-1.5 shrink-0" />
+                      <strong className="font-semibold text-foreground">
+                        {startupStageHeading(runStartup.stage)}
+                      </strong>
+                      {runStartup.detail && (
+                        <span className="font-mono text-[11.5px] text-quiet">
+                          · {runStartup.detail}
                         </span>
-                      ) : run.runtime?.image ? (
-                        <span className="truncate font-mono text-soft">{run.runtime.image}</span>
-                      ) : run.runtime?.dockerfile ? (
-                        <span className="font-mono text-soft">{run.runtime.dockerfile}</span>
-                      ) : run.runtime?.dockerfileInline ? (
-                        <span className="font-mono text-soft">inline Dockerfile</span>
-                      ) : null}
-                      {(run.assignedMachineName || run.assignedDeviceLabel) && (
-                        <>
-                          <span aria-hidden="true" className="text-quiet">
-                            ·
-                          </span>
-                          <span className="font-mono text-soft">
-                            {run.assignedMachineName ?? "auto"}
-                            {run.assignedDeviceLabel ? ` › ${run.assignedDeviceLabel}` : ""}
-                          </span>
-                        </>
                       )}
-                      <span aria-hidden="true" className="text-quiet">
-                        ·
+                    </span>
+                  </M.Callout>
+                )}
+                {showMidRunPrepareNotice && run.runtimePrepare && (
+                  <M.Callout
+                    tone="neutral"
+                    data-testid="midrun-prepare-notice"
+                    className="px-3.5 py-2"
+                  >
+                    <span className="inline-flex flex-wrap items-center gap-2 text-xs text-soft">
+                      <M.Dot tone="working" className="size-1.5 shrink-0" />
+                      <strong className="font-semibold text-foreground">
+                        Background runtime check in progress
+                      </strong>
+                      <span className="font-mono text-[11.5px] text-quiet">
+                        · {run.runtimePrepare.detail || run.runtimePrepare.stage || "preparing"}
                       </span>
-                      <span className="font-mono text-quiet">
-                        --network=none
-                        {run.runtime?.mounts?.length
-                          ? ` · ${run.runtime.mounts.length} :ro mount${run.runtime.mounts.length === 1 ? "" : "s"}`
-                          : ""}
-                      </span>
-                    </div>
-                  </div>
+                    </span>
+                  </M.Callout>
                 )}
                 {visibleNeeds.length > 0 && (
                   <section aria-label="Needs you" className="flex flex-col gap-2.5">
@@ -6302,7 +6133,9 @@ export function RunView({
                     title={
                       run.mode === "hill_climb"
                         ? "Champion lineage & recent attempts"
-                        : "Recent attempts"
+                        : run.mode === "goal"
+                          ? "Latest attempts"
+                          : "Recent attempts"
                     }
                     hint={
                       run.mode === "goal"
@@ -6318,6 +6151,8 @@ export function RunView({
                     metricDirection={run.metricDirection}
                     totalGoals={run.goals?.length ?? run.goalSummary?.total}
                     maxEpoch={maxEpoch}
+                    maxVisible={run.mode === "goal" ? 5 : undefined}
+                    onViewAll={run.mode === "goal" ? () => setTab("attempts") : undefined}
                     onSelect={selectAttemptForDiff}
                   />
                 )}
@@ -6326,17 +6161,23 @@ export function RunView({
           )}
 
           {effectiveTab === "live" && (
-            <LiveTracePanel
-              runId={runId}
-              runStatus={run.status}
-              isBlocked={isBlocked}
-              knownLanes={knownLanes}
-              activeRulesCount={activeDirectives.length}
-              liveStore={liveStore}
-              steering={steeringDraft}
-              onOpenDiff={selectAttemptForDiff}
-              onOpenRules={() => setRulesPopoverOpen(true)}
-            />
+            <div
+              data-testid="live-trace-pane"
+              data-mg-surface="pane"
+              className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            >
+              <LiveTracePanel
+                runId={runId}
+                runStatus={run.status}
+                isBlocked={isBlocked}
+                knownLanes={knownLanes}
+                activeRulesCount={activeDirectives.length}
+                liveStore={liveStore}
+                steering={steeringDraft}
+                onOpenDiff={selectAttemptForDiff}
+                onOpenRules={() => setRulesPopoverOpen(true)}
+              />
+            </div>
           )}
 
           {effectiveTab === "attempts" && (
@@ -6612,36 +6453,9 @@ export function RunView({
         </M.BesideHost>
       )}
 
-      {isMobile && (
-        <M.ResponsiveDialog open={modelOpen} onOpenChange={setModelOpen} title="Run model">
-          {modelEditorBody}
-        </M.ResponsiveDialog>
-      )}
-
-      {isMobile && run && showGitControls && (
-        <M.ResponsiveDialog
-          open={gitDialogOpen}
-          onOpenChange={setGitDialogOpen}
-          title="Git & Mirror"
-          description="Inspect repository mode, copy the authenticated Control clone URL, or push internal commits to a remote."
-        >
-          <RunGitSyncPopoverPanel
-            runId={runId}
-            run={run}
-            client={client}
-            gitCredentials={gitCredentials}
-            canWriteRun={canWriteRun}
-            copiedKey={copiedKey}
-            hideHeading
-            onCopy={copyWithFeedback}
-            onEditSyncMode={() => {
-              setGitDialogOpen(false);
-              openConfigSheet("limits");
-            }}
-            onPushed={() => void view.refresh()}
-          />
-        </M.ResponsiveDialog>
-      )}
+      <M.ResponsiveDialog open={modelOpen} onOpenChange={setModelOpen} title="Run model">
+        {modelEditorBody}
+      </M.ResponsiveDialog>
 
       {run && !isBootstrapMode && (
         <RunConfigSheet
@@ -6657,6 +6471,21 @@ export function RunView({
           configError={configError}
           pendingConfigRev={pendingConfigRev}
           initialFocusSection={configFocusSection}
+          gitPanel={
+            showGitControls ? (
+              <RunGitSyncPopoverPanel
+                runId={runId}
+                run={run}
+                client={client}
+                gitCredentials={gitCredentials}
+                canWriteRun={canWriteRun}
+                copiedKey={copiedKey}
+                hideHeading
+                onCopy={copyWithFeedback}
+                onPushed={() => void view.refresh()}
+              />
+            ) : undefined
+          }
           onSaved={handleConfigSaved}
           onNavigate={onNavigate}
         />

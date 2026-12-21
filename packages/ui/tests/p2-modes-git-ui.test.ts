@@ -836,19 +836,17 @@ describe("Wave 4B P2 UI: campaign-draft YAML parity, 3-state Git preflight, mode
     assert.match(campSrc, /requireRemotePush: true/);
     assert.match(campSrc, /dryRun\.poolCheck/);
 
-    // RunView wires 1-click run-ops-rail chip directly to RunConfigSheet §4 ("compute") and mobile Git & Mirror ResponsiveDialog
+    // RunView wires 1-click run-ops-rail chip directly to RunConfigSheet §5 ("compute") and Git & Mirror inside RunConfigSheet ("git")
     assert.match(runSrc, /data-testid="ops-rail-scale-chip"/);
     assert.match(runSrc, /openConfigSheet\("compute"\)/);
     assert.match(runSrc, /Api\.pushRunToRemote/);
     assert.equal(
       (runSrc.match(/data-testid="menu-item-git-sync"/g) ?? []).length,
-      2,
-      "Both runOverflowMenu and mobileLiveOverflowMenu must expose menu-item-git-sync",
+      1,
+      "Unified runOverflowMenu must expose menu-item-git-sync",
     );
-    assert.match(
-      runSrc,
-      /<M\.ResponsiveDialog[\s\S]*open=\{gitDialogOpen\}[\s\S]*title="Git & Mirror"/,
-    );
+    assert.match(runSrc, /openConfigSheet\("git"\)/);
+    assert.match(runSrc, /gitPanel=\{[\s\S]*<RunGitSyncPopoverPanel/);
 
     // Strict Magnesium guardrails across all 6 owned UI files
     for (const rel of ownedFiles) {

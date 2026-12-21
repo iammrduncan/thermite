@@ -177,13 +177,13 @@ describe("Core notebooks plugin Stage 1 UI seams (run.header.action + PluginTabC
 
     assert.equal(pluginBridgeMod.getSlots("run.header.action").length, 0);
 
-    // Verify both desktop runOverflowMenu and mobileLiveOverflowMenu mount headerActionMenuItems
+    // Verify unified single-top-bar runOverflowMenu mounts headerActionMenuItems cleanly across viewports
     const runViewSrc = readFileSync(resolve(UI_ROOT, "src/app/RunView.tsx"), "utf8");
     const overflowMounts = runViewSrc.match(/\{headerActionMenuItems\}/g) ?? [];
     assert.equal(
       overflowMounts.length,
-      2,
-      "RunView must mount headerActionMenuItems in both desktop and mobile overflow menus",
+      1,
+      "RunView must mount headerActionMenuItems in its unified overflow menu",
     );
   });
 

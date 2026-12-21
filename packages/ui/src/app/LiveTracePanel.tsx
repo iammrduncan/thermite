@@ -201,7 +201,7 @@ function EventsStreamView({
   return (
     <div
       data-testid="events-stream-view"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent"
     >
       <MessageScrollerProvider
         key={scrollKey}
@@ -494,7 +494,7 @@ export function LiveTracePanel({
         role="tablist"
         aria-label="Agent lanes"
         data-testid="agent-lane-tabs"
-        className="no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto"
+        className="no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto overflow-y-hidden"
       >
         {agentLanes.map((lane) => {
           const active = lane.id === activeAgentLane.id;
@@ -523,7 +523,7 @@ export function LiveTracePanel({
         key="event-categories"
         aria-label="Event category filters"
         data-testid="event-category-chips"
-        className="no-scrollbar m-0 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto border-0 p-0"
+        className="no-scrollbar m-0 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto overflow-y-hidden border-0 p-0"
       >
         {EVENT_CATEGORY_CHIPS.map((chip) => {
           const active = eventCategory === chip.id;
@@ -598,7 +598,7 @@ export function LiveTracePanel({
               type="button"
               aria-label="Clear event filter"
               onClick={() => setEventSearch("")}
-              className="absolute right-1.5 inline-flex size-4 cursor-pointer items-center justify-center rounded-sm text-quiet hover:text-foreground"
+              className="absolute right-0.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-quiet hover:text-foreground"
             >
               <XIcon className="size-3" aria-hidden="true" />
             </button>

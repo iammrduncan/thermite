@@ -436,7 +436,7 @@ describe("Wave E Stage 5a Part 1 — Home, Campaigns, RunView, RunSummaryViews, 
     });
     assert.doesNotMatch(jsonDumpSummary, /\{"raw"/);
 
-    // RunNeedCard never emits a competing bg-primary CTA, deduplicates redundant proposal summary,
+    // RunNeedCard sets look="main" on its primary action, deduplicates redundant proposal summary,
     // and classifyRunNeedStatus classifies research_question_proposal as Running · Needs review
     const dupProposalHtml = renderToStaticMarkup(
       createElement(runViewMod.RunNeedCard, {
@@ -462,7 +462,11 @@ describe("Wave E Stage 5a Part 1 — Home, Campaigns, RunView, RunSummaryViews, 
         onResolve: () => {},
       }),
     );
-    assert.equal(countPrimaryCtas(dupProposalHtml), 0, "RunNeedCard must not emit bg-primary CTAs");
+    assert.equal(
+      countPrimaryCtas(dupProposalHtml),
+      1,
+      "RunNeedCard must set look='main' on its primary resolution CTA",
+    );
     assert.doesNotMatch(dupProposalHtml, /Propose research hypothesis q4:/);
 
     const needClassification = runViewMod.classifyRunNeedStatus("running", [
@@ -515,12 +519,8 @@ describe("Wave E Stage 5a Part 1 — Home, Campaigns, RunView, RunSummaryViews, 
         },
       }),
     );
-    assert.match(goalHtml, /data-testid="goal-pipeline-fold"/);
-    assert.doesNotMatch(goalHtml, /data-testid="goal-pipeline-fold"[^>]*\bopen\b/);
-    assert.match(goalHtml, /data-testid="goal-pipeline-step-patch"/);
-    assert.match(goalHtml, /data-testid="goal-pipeline-step-building"/);
-    assert.match(goalHtml, /data-testid="goal-pipeline-step-verifying"/);
-    assert.match(goalHtml, /data-testid="goal-pipeline-step-judging"/);
+    assert.doesNotMatch(goalHtml, /data-testid="goal-pipeline-fold"/);
+    assert.match(goalHtml, /data-testid="goal-frontier-bar"/);
     assert.match(goalHtml, /data-testid="btn-inspect-frontier"/);
     assert.match(goalHtml, /data-testid="btn-revert-frontier"/);
     assert.match(goalHtml, /Revert/);

@@ -379,21 +379,35 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
       updatedAt: 1_700_000_001_000,
     };
 
-    // Cold prepare before Attempt 1 -> focused blocking screen
+    const startup1: NonNullable<Api.RunDetail["startup"]> = {
+      stage: "preparing_runtime",
+      epoch: 1,
+      startedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_001_000,
+    };
+    const startup2: NonNullable<Api.RunDetail["startup"]> = {
+      stage: "preparing_runtime",
+      epoch: 2,
+      startedAt: 1_700_000_010_000,
+      updatedAt: 1_700_000_011_000,
+    };
+
+    // Cold startup before ready -> focused initialization screen
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { status: "running", judgeEpoch: 1, runtimePrepare: basePrep },
+        { status: "running", judgeEpoch: 1, startup: startup1, runtimePrepare: basePrep },
         0,
       ),
       true,
     );
 
-    // Defensive support for pulling/building status strings
+    // Defensive support for pulling/building status strings while startup is not yet ready
     assert.equal(
       shouldShowRuntimePrepareScreen(
         {
           status: "running",
           judgeEpoch: 1,
+          startup: startup1,
           runtimePrepare: { ...basePrep, status: "pulling" as Api.RuntimePrepareStatus },
         },
         0,
@@ -405,6 +419,7 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
         {
           status: "running",
           judgeEpoch: 1,
+          startup: startup1,
           runtimePrepare: { ...basePrep, status: "building" as Api.RuntimePrepareStatus },
         },
         0,
@@ -412,7 +427,19 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
       true,
     );
 
-    // Warm cache / active attempts in same epoch -> normal RunView
+    // Ready run or legacy run (startup undefined) -> normal RunView even during mid-run preview
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        {
+          status: "running",
+          judgeEpoch: 1,
+          startup: { ...startup1, stage: "ready" },
+          runtimePrepare: basePrep,
+        },
+        0,
+      ),
+      false,
+    );
     assert.equal(
       shouldShowRuntimePrepareScreen(
         { status: "running", judgeEpoch: 1, runtimePrepare: basePrep },
@@ -422,10 +449,10 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
       false,
     );
 
-    // Tier 3 runtime edit bumped judgeEpoch to 2 before any Epoch 2 attempt -> focused re-prepare
+    // Tier 3 runtime edit bumped judgeEpoch to 2 and reset startup.stage -> focused re-init
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { status: "running", judgeEpoch: 2, runtimePrepare: basePrep },
+        { status: "running", judgeEpoch: 2, startup: startup2, runtimePrepare: basePrep },
         3,
         { latestAttemptEpoch: 1 },
       ),
@@ -435,14 +462,19 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
     // Ready or non-running -> normal RunView
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { status: "running", judgeEpoch: 1, runtimePrepare: { ...basePrep, status: "ready" } },
+        {
+          status: "running",
+          judgeEpoch: 1,
+          startup: { ...startup1, stage: "ready" },
+          runtimePrepare: { ...basePrep, status: "ready" },
+        },
         0,
       ),
       false,
     );
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { status: "paused", judgeEpoch: 1, runtimePrepare: basePrep },
+        { status: "paused", judgeEpoch: 1, startup: startup1, runtimePrepare: basePrep },
         0,
       ),
       false,

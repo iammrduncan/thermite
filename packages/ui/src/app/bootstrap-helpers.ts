@@ -295,35 +295,77 @@ export function runtimePrepareFailureKey(
   return `${runId ?? ""}:${prep?.updatedAt ?? ""}`;
 }
 
-export function shouldShowRuntimePrepareScreen(
+export function runStartupKey(
+  runId: string | undefined,
+  startup: Pick<NonNullable<Api.RunDetail["startup"]>, "epoch"> | null | undefined,
+  judgeEpoch?: number,
+): string {
+  return `${runId ?? ""}:${startup?.epoch ?? judgeEpoch ?? 1}`;
+}
+
+export function shouldShowRunInitializingScreen(
   run:
     | Readonly<{
         runId?: string;
         status?: Api.RunDetail["status"];
+        startup?: Api.RunDetail["startup"] | null;
         runtimePrepare?: Api.RunRuntimePrepareState | Api.RunDetail["runtimePrepare"] | null;
         judgeEpoch?: number;
       }>
     | null
     | undefined,
-  attemptsCount: number,
-  opts?: Readonly<{ latestAttemptEpoch?: number; dismissedFailedPrepKey?: string }>,
+  opts?: Readonly<{
+    dismissedFailedPrepKey?: string;
+    dismissedStartupKey?: string;
+  }>,
 ): boolean {
   if (!run) return false;
+  if (run.status !== "running" && run.status !== "paused") return false;
+  const startup = run.startup ?? undefined;
+  // Legacy runs (startup === undefined) treat startup.stage as "ready" and never flip mid-run.
+  if (!startup || startup.stage === "ready") return false;
+
   const prep = run.runtimePrepare;
-  const isActive = run.status === "running" && isActiveRuntimePrepareStatus(prep?.status);
-  const isFailed =
-    (run.status === "running" || run.status === "paused") && prep?.status === "failed";
-  if (!isActive && !isFailed) return false;
+  const isPrepFailed = prep?.status === "failed";
+  if (isPrepFailed) {
+    if (
+      opts?.dismissedFailedPrepKey &&
+      opts.dismissedFailedPrepKey === runtimePrepareFailureKey(run.runId, prep)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (run.status !== "running") return false;
   if (
-    isFailed &&
-    opts?.dismissedFailedPrepKey &&
-    opts.dismissedFailedPrepKey === runtimePrepareFailureKey(run.runId, prep)
+    opts?.dismissedStartupKey &&
+    opts.dismissedStartupKey === runStartupKey(run.runId, startup, run.judgeEpoch)
   ) {
     return false;
   }
-  if (attemptsCount === 0) return true;
-  const curEpoch = run.judgeEpoch ?? 1;
-  return opts?.latestAttemptEpoch !== undefined && opts.latestAttemptEpoch < curEpoch;
+  return true;
+}
+
+export function shouldShowRuntimePrepareScreen(
+  run:
+    | Readonly<{
+        runId?: string;
+        status?: Api.RunDetail["status"];
+        startup?: Api.RunDetail["startup"] | null;
+        runtimePrepare?: Api.RunRuntimePrepareState | Api.RunDetail["runtimePrepare"] | null;
+        judgeEpoch?: number;
+      }>
+    | null
+    | undefined,
+  _attemptsCount: number,
+  opts?: Readonly<{
+    latestAttemptEpoch?: number;
+    dismissedFailedPrepKey?: string;
+    dismissedStartupKey?: string;
+  }>,
+): boolean {
+  return shouldShowRunInitializingScreen(run, opts);
 }
 
 /**

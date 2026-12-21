@@ -165,7 +165,7 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
       }),
     );
     assert.doesNotMatch(legacyHtml, /data-testid="goal-lanes-lab-strip"/);
-    assert.match(legacyHtml, /Patch → Building → Verifying → Judging/);
+    assert.doesNotMatch(legacyHtml, /data-testid="goal-pipeline-fold"/);
 
     const wvsRun: ApiMod.RunDetail = {
       runId: "run_goal_wvs",
@@ -235,11 +235,13 @@ describe("Worker-Verified Submission Loop UI contracts (M4 / REQ-115)", () => {
       }),
     );
     assert.match(wvsHtml, /data-testid="goal-lanes-lab-strip"/);
-    assert.match(wvsHtml, /focus:.*smoke-short/);
+    assert.match(wvsHtml, /smoke-short/);
+    assert.match(wvsHtml, /build ✓/);
+    assert.match(wvsHtml, /check ✓/);
     assert.match(wvsHtml, /2 WIP checkpoints · 1 shelved/);
     assert.match(wvsHtml, /after: build-sm90 ✓/);
     assert.match(wvsHtml, /waiting on: smoke-short/);
-    assert.match(wvsHtml, /Lab Bench \(WIP\) → Worker Preview → Tree-Hash Gate → Judge/);
+    assert.doesNotMatch(wvsHtml, /data-testid="goal-pipeline-fold"/);
   });
 
   it("renders HillClimbSummaryMain Lab Bench delta and shelved discard_wip row", () => {

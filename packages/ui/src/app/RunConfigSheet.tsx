@@ -27,7 +27,7 @@ import {
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import {
   CommandsAndScoreFields,
@@ -122,7 +122,7 @@ const RESEARCH_OUTPUT_OPTS: readonly {
   { value: "notes", label: "Notes" },
 ];
 
-export type RunConfigFocusSection = ConfigFocusSection | "compute";
+export type RunConfigFocusSection = ConfigFocusSection | "compute" | "git";
 
 export interface ResearchQuestionRowDraft {
   readonly key: string;
@@ -771,6 +771,7 @@ export function RunConfigSheet({
   configError,
   pendingConfigRev,
   initialFocusSection,
+  gitPanel,
   onSaved,
   onNavigate,
 }: {
@@ -786,6 +787,7 @@ export function RunConfigSheet({
   configError?: DetectedConfigError | null;
   pendingConfigRev?: PendingCampaignRevisionInfo | null;
   initialFocusSection?: RunConfigFocusSection | null;
+  gitPanel?: ReactNode;
   onSaved: (result: Api.UpdateRunCampaignResult, applyMode: Api.ModelApplyMode) => void;
   onNavigate?: (hash: string) => void;
 }) {
@@ -855,6 +857,7 @@ export function RunConfigSheet({
   const commandsSectionRef = useRef<HTMLElement>(null);
   const runtimeSectionRef = useRef<HTMLDivElement>(null);
   const limitsSectionRef = useRef<HTMLDivElement>(null);
+  const gitSectionRef = useRef<HTMLDivElement>(null);
   const computeSectionRef = useRef<HTMLDivElement>(null);
 
   const hydrateFromManifest = useCallback((yaml: string, m: CampaignManifest) => {
@@ -972,6 +975,10 @@ export function RunConfigSheet({
     } else if (focus === "limits") {
       window.requestAnimationFrame(() =>
         limitsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
+    } else if (focus === "git") {
+      window.requestAnimationFrame(() =>
+        gitSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
       );
     } else if (focus === "compute") {
       window.requestAnimationFrame(() =>
@@ -1598,7 +1605,7 @@ export function RunConfigSheet({
 
           {/* Subbar Tabs */}
           {!loading && !loadErr && campaign && !reviewStep && (
-            <div className="flex flex-none flex-wrap items-center justify-between gap-2 overflow-x-auto border-b bg-background px-4 sm:px-5 [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[38px] [&_[role=tab]]:text-xs [&_[role=tablist]]:border-b-0">
+            <div className="no-scrollbar flex flex-none flex-wrap items-center justify-between gap-2 overflow-x-auto overflow-y-hidden border-b bg-background px-4 sm:px-5 [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[38px] [&_[role=tab]]:text-xs [&_[role=tablist]]:border-b-0">
               {isReadOnly ? (
                 <M.Tabs
                   bare
@@ -1806,6 +1813,19 @@ export function RunConfigSheet({
                         ]}
                       />
                     </section>
+
+                    {gitPanel && (
+                      <section
+                        ref={gitSectionRef}
+                        data-testid="config-git-section"
+                        className="rounded-md border bg-card p-4"
+                      >
+                        <h3 className="mb-3 text-xs font-semibold text-foreground">
+                          Git &amp; Mirror
+                        </h3>
+                        {gitPanel}
+                      </section>
+                    )}
 
                     {campaign.epochBaseline && (
                       <section className="rounded-md border bg-card p-4">
@@ -2968,14 +2988,14 @@ export function RunConfigSheet({
                       )}
                     </section>
 
-                    {/* 3. Limits, Budgets & Sync */}
+                    {/* 3. Limits & Budgets */}
                     <div ref={limitsSectionRef}>
                       <details
                         open={hasAnyLimits || initialFocusSection === "limits"}
                         className="group rounded-md border bg-card"
                       >
                         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-foreground select-none hover:bg-muted/40">
-                          <span>3. Limits, Budgets &amp; Git Sync</span>
+                          <span>3. Limits &amp; Budgets</span>
                           <ChevronDownIcon
                             className="size-3.5 text-quiet transition-transform group-open:rotate-180"
                             aria-hidden="true"
@@ -3115,8 +3135,45 @@ export function RunConfigSheet({
                             </div>
                           </div>
 
-                          <P.Separator />
+                          <div className="flex items-center justify-between gap-3 border-t pt-3">
+                            <label
+                              htmlFor={`${id}-live`}
+                              className="cursor-pointer text-xs font-semibold text-foreground"
+                            >
+                              Live public stream (
+                              <span className="font-mono font-normal">live</span>)
+                            </label>
+                            <P.Switch
+                              id={`${id}-live`}
+                              checked={activeManifest.live}
+                              disabled={saving}
+                              onCheckedChange={(live) => applyStructuredPatch({ live }, ["live"])}
+                            />
+                          </div>
+                        </div>
+                      </details>
+                    </div>
 
+                    {/* 4. Git & Mirror (repository mirror, clone/push & champion sync) */}
+                    <div ref={gitSectionRef} data-testid="config-git-section">
+                      <details
+                        open={initialFocusSection === "git" || undefined}
+                        className="group rounded-md border bg-card"
+                      >
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-foreground select-none hover:bg-muted/40">
+                          <span>4. Git &amp; Mirror</span>
+                          <ChevronDownIcon
+                            className="size-3.5 text-quiet transition-transform group-open:rotate-180"
+                            aria-hidden="true"
+                          />
+                        </summary>
+                        <div className="flex flex-col gap-4 border-t p-4">
+                          {gitPanel && (
+                            <>
+                              {gitPanel}
+                              <P.Separator />
+                            </>
+                          )}
                           <GitSyncFields
                             idPrefix={`${id}-git`}
                             mode={activeManifest.git.onChampion as GitSyncMode}
@@ -3139,34 +3196,18 @@ export function RunConfigSheet({
                               ])
                             }
                           />
-
-                          <div className="flex items-center justify-between gap-3 border-t pt-3">
-                            <label
-                              htmlFor={`${id}-live`}
-                              className="cursor-pointer text-xs font-semibold text-foreground"
-                            >
-                              Live public stream (
-                              <span className="font-mono font-normal">live</span>)
-                            </label>
-                            <P.Switch
-                              id={`${id}-live`}
-                              checked={activeManifest.live}
-                              disabled={saving}
-                              onCheckedChange={(live) => applyStructuredPatch({ live }, ["live"])}
-                            />
-                          </div>
                         </div>
                       </details>
                     </div>
 
-                    {/* 4. Models & Compute (Tier 1 live-editable) */}
+                    {/* 5. Models & Compute (Tier 1 live-editable) */}
                     <div ref={computeSectionRef} data-testid="config-models-compute-section">
                       <details
                         open={initialFocusSection === "compute" || isLaneScaleDown || undefined}
                         className="group rounded-md border bg-card"
                       >
                         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-foreground select-none hover:bg-muted/40">
-                          <span>4. Models &amp; Compute</span>
+                          <span>5. Models &amp; Compute</span>
                           <ChevronDownIcon
                             className="size-3.5 text-quiet transition-transform group-open:rotate-180"
                             aria-hidden="true"

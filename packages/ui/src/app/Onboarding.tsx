@@ -1,7 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { Mark } from "../brand/index.ts";
+import { Mark, Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
@@ -170,22 +170,32 @@ export function Onboarding({
       onComplete("#/home");
     });
 
+  const isReturningLogin = step === 1 && auth.hasOwner;
+
   return (
-    <M.Lone kind={step === 1 ? "form" : "detail"} brand={<Mark />} name="Thermite" sentence={title}>
-      <M.StepFlow
-        compact
-        label="Onboarding steps"
-        data-testid="onboarding-step-flow"
-        steps={[
-          { id: "account", label: "Account", status: step > 1 ? "done" : "active" },
-          {
-            id: "provider",
-            label: "Provider",
-            status: step > 2 ? "done" : step === 2 ? "active" : "pending",
-          },
-          { id: "campaign", label: "Campaign", status: step === 3 ? "active" : "pending" },
-        ]}
-      />
+    <M.Lone
+      kind={step === 1 ? "form" : "detail"}
+      art={step === 1 ? <Thermy size="large" follow /> : undefined}
+      brand={step === 1 ? undefined : <Mark />}
+      name="Thermite"
+      sentence={title}
+    >
+      {!isReturningLogin && (
+        <M.StepFlow
+          compact
+          label="Onboarding steps"
+          data-testid="onboarding-step-flow"
+          steps={[
+            { id: "account", label: "Account", status: step > 1 ? "done" : "active" },
+            {
+              id: "provider",
+              label: "Provider",
+              status: step > 2 ? "done" : step === 2 ? "active" : "pending",
+            },
+            { id: "campaign", label: "Campaign", status: step === 3 ? "active" : "pending" },
+          ]}
+        />
+      )}
       {step === 1 && (
         <M.Form onSubmit={onAuth}>
           <FieldInput
@@ -226,17 +236,12 @@ export function Onboarding({
       {step === 2 && (
         <div className="flex flex-col gap-4">
           {provList.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {provList.map((p) => (
-                  <M.Chip key={p.id} tone="good">
-                    {p.name}
-                  </M.Chip>
-                ))}
-              </div>
-              <M.Act look="main" type="button" disabled={busy} onClick={toStep(3, false)}>
-                Continue
-              </M.Act>
+            <div className="flex flex-wrap items-center gap-2">
+              {provList.map((p) => (
+                <M.Chip key={p.id} tone="good">
+                  {p.name}
+                </M.Chip>
+              ))}
             </div>
           )}
           <ProviderPanel

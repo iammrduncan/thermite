@@ -7,7 +7,7 @@ import {
   shouldShowRuntimePrepareScreen,
 } from "../src/app/bootstrap-helpers.ts";
 
-describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failure lifecycle", () => {
+describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine & unified startup lifecycle", () => {
   const failedPrep: Api.RunRuntimePrepareState = {
     status: "failed",
     stage: "prepare_artifacts",
@@ -17,18 +17,42 @@ describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failur
     startedAt: 1_700_000_000_000,
     updatedAt: 1_700_000_074_000,
   };
+  const startupEpoch1: NonNullable<Api.RunDetail["startup"]> = {
+    stage: "preparing_runtime",
+    epoch: 1,
+    startedAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_074_000,
+  };
+  const startupEpoch2: NonNullable<Api.RunDetail["startup"]> = {
+    stage: "preparing_runtime",
+    epoch: 2,
+    startedAt: 1_700_000_100_000,
+    updatedAt: 1_700_000_110_000,
+  };
 
-  it("stays true for status='paused' or 'running' with runtimePrepare.status='failed' on initial prepare", () => {
+  it("stays true for status='paused' or 'running' with runtimePrepare.status='failed' while startup.stage !== 'ready'", () => {
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "paused", judgeEpoch: 1, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "paused",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: failedPrep,
+        },
         0,
       ),
       true,
     );
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "running", judgeEpoch: 1, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "running",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: failedPrep,
+        },
         0,
       ),
       true,
@@ -36,24 +60,42 @@ describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failur
     // Closed or completed runs never remain on Preparing Machine
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "closed", judgeEpoch: 1, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "closed",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: failedPrep,
+        },
         0,
       ),
       false,
     );
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "completed", judgeEpoch: 1, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "completed",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: failedPrep,
+        },
         0,
       ),
       false,
     );
   });
 
-  it("stays true for Epoch E+1 failures when latestAttemptEpoch < judgeEpoch, and hides once Epoch E+1 has attempts", () => {
+  it("stays true for Epoch E+1 startup failures while startup.stage !== 'ready', and hides once startup reaches 'ready' or for legacy runs", () => {
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "paused", judgeEpoch: 2, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "paused",
+          judgeEpoch: 2,
+          startup: startupEpoch2,
+          runtimePrepare: failedPrep,
+        },
         4,
         { latestAttemptEpoch: 1 },
       ),
@@ -61,9 +103,24 @@ describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failur
     );
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "paused", judgeEpoch: 2, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "paused",
+          judgeEpoch: 2,
+          startup: { ...startupEpoch2, stage: "ready" },
+          runtimePrepare: failedPrep,
+        },
         5,
         { latestAttemptEpoch: 2 },
+      ),
+      false,
+    );
+    // Legacy runs without startup treat startup.stage as "ready" and never flip mid-run
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { runId: "r1", status: "paused", judgeEpoch: 2, runtimePrepare: failedPrep },
+        4,
+        { latestAttemptEpoch: 1 },
       ),
       false,
     );
@@ -73,37 +130,50 @@ describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failur
     const key1 = runtimePrepareFailureKey("r1", failedPrep);
     assert.equal(key1, "r1:1700000074000");
 
-    // Dismissing current failure via Open run reveals Run Workspace
+    // Dismissing current failure via Open workspace reveals Run Workspace
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "paused", judgeEpoch: 1, runtimePrepare: failedPrep },
+        {
+          runId: "r1",
+          status: "paused",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: failedPrep,
+        },
         0,
         { dismissedFailedPrepKey: key1 },
       ),
       false,
     );
 
-    // Fresh failure with a new updatedAt automatically re-opens Preparing Machine
+    // Fresh failure with a new updatedAt automatically re-opens initialization screen
     const newerFailure: Api.RunRuntimePrepareState = {
       ...failedPrep,
       updatedAt: 1_700_000_120_000,
     };
     assert.equal(
       shouldShowRuntimePrepareScreen(
-        { runId: "r1", status: "paused", judgeEpoch: 1, runtimePrepare: newerFailure },
+        {
+          runId: "r1",
+          status: "paused",
+          judgeEpoch: 1,
+          startup: startupEpoch1,
+          runtimePrepare: newerFailure,
+        },
         0,
         { dismissedFailedPrepKey: key1 },
       ),
       true,
     );
 
-    // Retrying prepare (active status) always shows Preparing Machine even with old dismissed key
+    // Retrying prepare (active status) always shows initialization screen even with old dismissed key
     assert.equal(
       shouldShowRuntimePrepareScreen(
         {
           runId: "r1",
           status: "running",
           judgeEpoch: 1,
+          startup: startupEpoch1,
           runtimePrepare: { ...failedPrep, status: "preparing" },
         },
         0,
