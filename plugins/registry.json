@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-09T08:44:25Z",
+  "generatedAt": "2026-12-21T23:39:38Z",
   "plugins": [
     {
       "name": "compute-k8s",
@@ -219,6 +219,20 @@
       "defaultEnabled": false,
       "uiSlots": ["setup.section", "campaign.advanced.section"],
       "repoPath": "plugins/skills-mcp"
+    },
+    {
+      "name": "theme-cobalt",
+      "version": "1.0.0",
+      "description": "Cool Blue Flame oxy-cobalt palette with indigo working status and subtle cool slate surfaces for Light and Dark modes.",
+      "license": "Apache-2.0",
+      "bundled": false,
+      "category": "theme",
+      "provides": [],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": [],
+      "repoPath": "plugins/theme-cobalt"
     },
     {
       "name": "theme-dracula",

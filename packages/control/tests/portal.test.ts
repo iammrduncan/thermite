@@ -366,7 +366,10 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
         const html = await res.text();
         assert.ok(html.includes('id="root"'));
         assert.ok(html.includes("./favicon.svg"));
-        assert.ok(html.includes("#f0712a"), "Portal splash must use authentic Thermy SVG");
+        assert.ok(
+          html.includes("#c2ecfe") && html.includes("#4ca0f1"),
+          "Portal splash must use authentic Blue Flame Thermy SVG",
+        );
         assert.equal(
           html.includes("M12 3q1 4 4 6.5"),
           false,
@@ -405,7 +408,10 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
         assert.equal(favRes.status, 200);
         assert.ok(favRes.headers.get("content-type")?.includes("image/svg+xml"));
         const svg = await favRes.text();
-        assert.ok(svg.includes("#f0712a"));
+        assert.ok(
+          svg.includes("#c2ecfe") && svg.includes("#4ca0f1"),
+          "Favicon must use authentic Blue Flame Thermy SVG",
+        );
       }
     } else {
       const res = await fetch(`${ctl.url}/docs`);
