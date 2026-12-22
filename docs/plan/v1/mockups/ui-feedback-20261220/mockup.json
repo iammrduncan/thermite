@@ -1,0 +1,182 @@
+{
+  "id": "ui-feedback-20261220",
+  "title": "Cozy & Glass Themes, Magnesium Avatars & UX Fixes",
+  "summary": "Interactive real-app A/B mockup covering Magnesium Cozy and Glass surface styles, shared fxbot-style Magnesium Avatars (Blob + LookEditor + blue flame Thermy), Cool Blue Flame palettes, returning Login without onboarding stepper, unified Run Initialization without mid-run prep flips, and decluttered @container-responsive Goal campaigns.",
+  "phaseDoc": "docs/plan/v1/phases/ui-feedback-20261220.md",
+  "baseCommit": "c4a6651a789e1d23614355068e8942f5602e0181",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "goal-run",
+      "label": "1. Goal",
+      "hash": "#/runs/run_goal_cuda"
+    },
+    {
+      "id": "run-init",
+      "label": "2. Init (4+5)",
+      "hash": "#/runs/run_gpu_init"
+    },
+    {
+      "id": "login",
+      "label": "3. Login",
+      "hash": "#/onboarding?mode=login"
+    },
+    {
+      "id": "home",
+      "label": "4. Home",
+      "hash": "#/"
+    },
+    {
+      "id": "appearance",
+      "label": "5. Brand & Style",
+      "hash": "#/setup/appearance"
+    },
+    {
+      "id": "compute",
+      "label": "6. Compute",
+      "hash": "#/compute"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "style",
+      "label": "Style",
+      "options": [
+        { "value": "cozy", "label": "Cozy" },
+        { "value": "glass", "label": "Glass" },
+        { "value": "crisp", "label": "Crisp" }
+      ],
+      "defaultValue": "cozy"
+    },
+    {
+      "id": "brand",
+      "label": "Brand",
+      "options": [
+        { "value": "fx-flame", "label": "Blue Flame" },
+        { "value": "dracula", "label": "Dracula" },
+        { "value": "ice-sleek", "label": "Ice Sleek" },
+        { "value": "orange", "label": "Orange" }
+      ],
+      "defaultValue": "fx-flame"
+    },
+    {
+      "id": "goalLayout",
+      "label": "Goal",
+      "options": [
+        { "value": "calm-latest5", "label": "Calm+5" },
+        { "value": "calm-goals-only", "label": "Goals only" },
+        { "value": "before-busy", "label": "Before" }
+      ],
+      "defaultValue": "calm-latest5"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "goal-run",
+      "paths": ["#/runs/run_goal_cuda"],
+      "when": { "goalLayout": "calm-latest5" },
+      "title": "Item (6) — Calm Goal Summary + Latest 5 Attempts + @container Responsive",
+      "surface": "packages/ui/src/app/RunView.tsx · RunSummaryViews.tsx · parts/beside.tsx",
+      "slots": ["run.summary.main", "BesideHost (@container)"],
+      "whatChanges": "Removes the permanent green Live broadcast callout (copy icon lives inside the Live toggle), absorbs Runtime provenance into the slim ops rail, hides the duplicate Queue button when the Inspector is open, merges Frontier info/actions into the Goal Hero header, drops the redundant Pipeline fold, compresses Active Lanes to 1 line, clamps verbose Goal errors to 2 lines, converts Goal and Attempts grids to @container queries, overlays Inspector below 1080px, and caps Goal Summary attempts to Latest 5 with a 'View all 8' link.",
+      "why": "Fixes medium-width column crushing when the right Inspector is open and dramatically lowers Goal Summary visual noise without hiding any operational control.",
+      "checks": [
+        "Toggle Goal between 'Calm+5', 'Goals only', and 'Before' to compare vertical height and visual clutter.",
+        "Resize the browser window between 1440px, 1140px, 1024px, and 390px with the Inspector open — verify Goal rows stack cleanly instead of stretching vertically."
+      ],
+      "openQuestion": "Prefer 'Calm+5' (Goals + compact Latest 5 attempts) or 'Goals only' (zero attempts table on Summary, 1-line link to Attempts tab)?"
+    },
+    {
+      "tabId": "goal-run",
+      "paths": ["#/runs/run_goal_cuda"],
+      "when": { "goalLayout": "calm-goals-only" },
+      "title": "Item (6) — Ultra-Calm Goal Summary (Goals Only)",
+      "surface": "packages/ui/src/app/RunView.tsx · RunSummaryViews.tsx",
+      "slots": ["run.summary.main"],
+      "whatChanges": "Summary focuses exclusively on Goal acceptance progress and active lanes, replacing the full Attempts table with a quiet single-line link to the Attempts (8) tab.",
+      "why": "Gives operators maximum breathing room when scanning multi-goal campaigns with the right Inspector docked.",
+      "checks": [
+        "Compare against 'Calm+5' and click 'Open Attempts tab (8)' to confirm full attempt history remains one click away."
+      ]
+    },
+    {
+      "tabId": "goal-run",
+      "paths": ["#/runs/run_goal_cuda"],
+      "when": { "goalLayout": "before-busy" },
+      "title": "Item (6) — Before (Current v1 Goal Summary Baseline)",
+      "surface": "packages/ui/src/app/RunView.tsx · RunSummaryViews.tsx",
+      "slots": ["run.summary.main"],
+      "whatChanges": "Shows the current v1 Goal layout with permanent Live broadcast callout, standalone Runtime provenance card, duplicate Queue button, separate Goal Frontier bar, Pipeline fold, viewport sm:grid, unclamped error details, and full Attempts table.",
+      "why": "Provides an honest 1-click baseline so you can visually judge the before/after improvement.",
+      "checks": [
+        "Shrink the window to ~1140px with Inspector open, then switch Goal to 'Calm+5' to see the layout crush disappear."
+      ]
+    },
+    {
+      "tabId": "run-init",
+      "paths": ["#/runs/run_gpu_init"],
+      "title": "Items (4 + 5) — Unified Run Initialization & Zero Mid-Run Prep Flips",
+      "surface": "packages/ui/src/app/RunView.tsx · bootstrap-helpers.ts",
+      "slots": ["RunInitializingView", "midrun-sync-notice"],
+      "whatChanges": "Holds newly launched GPU campaigns on a 5-stage initialization screen (Acquire compute -> Mirror repo -> Runtime & artifacts -> Run baseline -> Start workers) with live logs and a quiet 'Peek workspace ->' link until workers actually start. Once startup.stage reaches 'ready', mid-run previews and trial submissions NEVER flip the page back to the prep screen even with 0 completed attempts.",
+      "why": "Fixes both newly launched GPU runs landing prematurely on a fake-ready screen and mid-run trials hijacking the page back to Artifact Prep.",
+      "checks": [
+        "Use the inline 'Preview startup lifecycle stage' buttons right at the top of the card: 1. Mirror repo -> 2. Runtime & artifacts -> 3. Baseline -> 4. Mid-run preview (No Flip).",
+        "Click '4. Mid-run preview (No Flip)' to verify that 0 completed attempts + an active worker preview stay calmly inside the workspace with a 1-line inline notice."
+      ]
+    },
+    {
+      "tabId": "login",
+      "paths": ["#/onboarding"],
+      "title": "Item (3) — Clean Returning Sign-In (Zero Onboarding Progress Bar)",
+      "surface": "packages/ui/src/app/Onboarding.tsx · App.tsx",
+      "slots": ["M.Lone"],
+      "whatChanges": "Hides the 3-step 'Account -> Provider -> Campaign' StepFlow whenever auth.hasOwner is true (normal returning sign-in), centers the interactive pointer-following Magnesium Blue Flame Thermy avatar above the form, and removes the duplicate Step 2 Continue button.",
+      "why": "Returning owners signing in should see a calm login card, not a first-run setup progress stepper.",
+      "checks": [
+        "Confirm zero onboarding progress bar on returning sign-in.",
+        "Click 'Preview first-run setup ->' at the bottom of the card to verify the 3-step onboarding stepper still appears cleanly when creating the initial owner account."
+      ]
+    },
+    {
+      "tabId": "home",
+      "paths": ["#/", "#/home"],
+      "title": "Items (1 + 2) — Cozy & Glass Surface Hierarchy + Cool Blue Flame on Home",
+      "surface": "packages/design-system/src/theme/base.css · parts/{frame,workbench,kpi-strip,hairline}.tsx",
+      "slots": ["HomeView"],
+      "whatChanges": "Breaks up flat edge-to-edge walls of text by giving Magnesium opt-in materiality tokens: Cozy lifts crisp white/obsidian cards and grouped KPI strips off a subtle cool porcelain/slate canvas with breathing room; Glass layers frosted translucent structural panels over a soft cool atmospheric mist with automatic opaque fallback for prefers-reduced-transparency.",
+      "why": "Makes Thermite feel cozy, airy, and legible across both Light and Dark modes while keeping Crisp available as a flat hairline option.",
+      "checks": [
+        "Toggle Style (Cozy / Glass / Crisp), Brand (Blue Flame / Dracula / Ice Sleek / Orange — all keeping Blue Flame Thermy), and Light / Dark mode in the top bar."
+      ],
+      "openQuestion": "Which surface style should be the new default (Cozy or Glass), and should both ship built-in?"
+    },
+    {
+      "tabId": "appearance",
+      "paths": ["#/setup/appearance"],
+      "title": "Items (1 + 2) — Surface Styles, Cool Blue Palettes & Shared Magnesium Avatar Studio",
+      "surface": "packages/design-system/src/avatars/* · packages/ui/src/app/SetupView.tsx · brand/{thermy,mark}.tsx",
+      "slots": ["Setup › Appearance", "@iammrduncan/magnesium/avatars"],
+      "whatChanges": "Adds fxbot's pure-SVG avatar renderer (Blob) and interactive 6-tab customizer (LookEditor) directly into @iammrduncan/magnesium with smooth SDF flame silhouettes and 34 total shapes x 12 colors x 8 moods x 15 accessories. Replaces Thermy and Mark with Magnesium's Blob, paired with Cozy/Glass surface cards and Oxy-Cobalt / Ice-Cyan palettes.",
+      "why": "Gives both fxbot and Thermite one shared, zero-raster, blinking & pointer-following character engine inside Magnesium while letting you test every Thermy preset and custom look live.",
+      "checks": [
+        "Click any Thermy preset card (Blue Flame, Oxy-Cobalt Flame, Sleek Blue Flame, Blue Flame + Headphones, or Legacy Orange) and watch the sidebar mark update live.",
+        "Scroll to the Magnesium Avatar Studio below to test all 34 shapes, 12 colors, 8 moods, and outline-cut headwear/face/body accessories — click Thermy directly to poke it!",
+        "Switch between Light and Dark mode and Cozy / Glass / Crisp in the top Mockup Bar."
+      ],
+      "openQuestion": "Pick your preferred Surface default (Cozy vs Glass), Accent palette (Oxy-Cobalt vs Ice-Cyan), and default Thermy preset (Blue Flame vs Oxy-Cobalt Flame vs Sleek Blue Flame)."
+    },
+    {
+      "tabId": "compute",
+      "paths": ["#/compute"],
+      "title": "Bonus P0/P1 Craft Fixes — Honest Host Wall Copy & Cozy Compute Cards",
+      "surface": "packages/ui/src/app/ComputeView.tsx · parts/kpi-strip.tsx",
+      "slots": ["ComputeView"],
+      "whatChanges": "Fixes the Linux Add Machine dialog wall dropdown from inaccurate 'host (OS-level isolation)' to honest 'host (unsandboxed — app-level only)' per AGENTS.md Tenet #5, and showcases Cozy/Glass surface elevation on Compute KPIs and machine rows.",
+      "why": "Prevents misleading security claims in the enrollment modal while verifying Cozy/Glass on dense operational tables.",
+      "checks": [
+        "Click 'Add machine' -> Linux -> inspect the 'Runner isolation wall' dropdown options."
+      ]
+    }
+  ]
+}
