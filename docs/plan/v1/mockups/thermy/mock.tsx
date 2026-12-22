@@ -2,21 +2,27 @@ import * as Chat from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import {
+  ArchiveIcon,
   ArrowLeftIcon,
   ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  Columns2Icon,
   CopyIcon,
   ExternalLinkIcon,
   FileTextIcon,
   FlameIcon,
   HistoryIcon,
   InboxIcon,
+  ListIcon,
   MailIcon,
   MailOpenIcon,
   Maximize2Icon,
+  MessageSquareIcon,
   PanelRightIcon,
   PaperclipIcon,
   PlusIcon,
@@ -24,6 +30,8 @@ import {
   ServerIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
+  StarIcon,
+  TagIcon,
   TerminalIcon,
   XIcon,
 } from "lucide-react";
@@ -57,7 +65,7 @@ import type { MockupPhaseMockModule, MockupPhaseRuntimeContext } from "./phase-t
 type HomeLayoutMode = "morning-desk" | "unified-morph" | "chief-of-staff" | "split-live-chat";
 type ThermyToggleState = "active-ask" | "auto-mode" | "fresh-empty" | "no-model";
 type PermissionMode = "ask" | "auto" | "yolo";
-type InboxFilter = "open" | "unread" | "resolved" | "all";
+type InboxFilter = "inbox" | "starred" | "replied" | "done" | "all";
 
 interface PermissionAsk {
   readonly id: string;
@@ -112,6 +120,8 @@ interface InboxItem {
   readonly footnote: string;
   readonly timeLabel: string;
   readonly unread: boolean;
+  readonly starred?: boolean;
+  readonly archived?: boolean;
   readonly status: "open" | "resolved";
   readonly resolvedLabel?: string;
   readonly actions: readonly InboxActionSpec[];
@@ -726,6 +736,15 @@ function syncStoreFromToggles(toggles: Readonly<Record<string, string>>, scenari
   storeState = buildSeedState(toggleState, homeLayout);
   emitStore();
   syncThermyNavVisibility(homeLayout);
+
+  const rawSurface = toggles.surfaceStyle;
+  const surface =
+    rawSurface === "glass" || rawSurface === "crisp" || rawSurface === "cozy"
+      ? rawSurface
+      : "cozy";
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.uiStyle = surface;
+  }
 }
 
 /**
@@ -1105,14 +1124,41 @@ function markAllInboxRead() {
   }));
 }
 
+function toggleInboxStar(itemId: string) {
+  setStore((prev) => ({
+    ...prev,
+    inbox: prev.inbox.map((item) =>
+      item.id === itemId ? { ...item, starred: !item.starred } : item,
+    ),
+  }));
+}
+
+function setInboxUnreadBatch(ids: ReadonlySet<string>, unread: boolean) {
+  if (ids.size === 0) return;
+  setStore((prev) => ({
+    ...prev,
+    inbox: prev.inbox.map((item) => (ids.has(item.id) ? { ...item, unread } : item)),
+  }));
+}
+
+function archiveInboxItems(ids: ReadonlySet<string>, archived = true) {
+  if (ids.size === 0) return;
+  setStore((prev) => ({
+    ...prev,
+    inbox: prev.inbox.map((item) =>
+      ids.has(item.id) ? { ...item, archived, unread: archived ? false : item.unread } : item,
+    ),
+  }));
+}
+
 // =============================================================================
 // Shared Calm Chat Components (fxbot + Magnesium)
 // =============================================================================
 
 function ThermyNavGlyph() {
   return (
-    <span className="inline-flex size-4 items-center justify-center [&>svg]:size-4">
-      <Thermy size="small" />
+    <span className="inline-flex size-4.5 items-center justify-center">
+      <Thermy px={18} still />
     </span>
   );
 }
@@ -1776,7 +1822,7 @@ function ThermyChatPane({
             inlineFlow ? "py-14" : "min-h-0 flex-1 pb-[10dvh]"
           }`}
         >
-          <Thermy size={compact ? "small" : "medium"} />
+          <Thermy size={compact ? "small" : "medium"} asleep />
           <div className="flex max-w-sm flex-col gap-1">
             <h2 className="text-base font-semibold tracking-tight text-foreground">
               Thermy has no provider
@@ -2073,30 +2119,48 @@ function HomeSummaryBody({
 }
 
 // =============================================================================
-// Full Email-Style Inbox Screen (`nav.item` · `#/plugins/inbox`)
+// Gmail-Style Inbox Screen (`nav.item` · `#/plugins/inbox`)
 // =============================================================================
 
 function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) {
   const state = useThermyStore();
-  const [filter, setFilter] = useState<InboxFilter>("open");
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  const autoReadIdRef = useRef<string | null>(null);
+  const [folder, setFolder] = useState<InboxFilter>("inbox");
+  const [labelFilter, setLabelFilter] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [layoutMode, setLayoutMode] = useState<"list" | "split">("list");
+  const [openThreadId, setOpenThreadId] = useState<string | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
 
-  const openCount = state.inbox.filter((i) => i.status === "open").length;
-  const unreadCount = state.inbox.filter((i) => i.unread).length;
+  const inboxItems = state.inbox.filter((i) => !i.archived && i.status === "open");
+  const unreadInboxCount = inboxItems.filter((i) => i.unread).length;
+  const starredCount = state.inbox.filter((i) => i.starred).length;
+  const repliedCount = state.inbox.filter((i) => Boolean(i.sessionId)).length;
+  const doneCount = state.inbox.filter((i) => i.status === "resolved" || i.archived).length;
 
+  const uniqueLabels = Array.from(new Set(state.inbox.map((i) => i.kindLabel)));
+
+  const q = searchQuery.trim().toLowerCase();
   const filtered = state.inbox.filter((item) => {
-    if (filter === "open") return item.status === "open";
-    if (filter === "unread") return item.unread;
-    if (filter === "resolved") return item.status === "resolved";
+    if (folder === "inbox" && (item.archived || item.status !== "open")) return false;
+    if (folder === "starred" && !item.starred) return false;
+    if (folder === "replied" && !item.sessionId) return false;
+    if (folder === "done" && item.status !== "resolved" && !item.archived) return false;
+    if (labelFilter && item.kindLabel !== labelFilter) return false;
+    if (q) {
+      const hay = `${item.subject} ${item.preview} ${item.body} ${item.campaignName} ${item.kindLabel}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
 
-  const selected =
-    filtered.find((i) => i.id === state.selectedInboxId) ??
-    state.inbox.find((i) => i.id === state.selectedInboxId) ??
-    filtered[0] ??
-    null;
+  const activeThreadId =
+    layoutMode === "split"
+      ? (openThreadId ?? state.selectedInboxId ?? filtered[0]?.id ?? null)
+      : openThreadId;
+  const selected = activeThreadId
+    ? (state.inbox.find((i) => i.id === activeThreadId) ?? null)
+    : null;
+  const selectedIdx = selected ? filtered.findIndex((i) => i.id === selected.id) : -1;
 
   const linkedSession = selected?.sessionId
     ? state.sessions.find((s) => s.id === selected.sessionId)
@@ -2105,23 +2169,43 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
     ? state.asks.filter((a) => a.state === "open" && a.sessionId === linkedSession.id)
     : [];
 
-  useEffect(() => {
-    if (typeof window === "undefined" || window.innerWidth < 768 || !selected) return;
-    if (autoReadIdRef.current === selected.id) return;
-    autoReadIdRef.current = selected.id;
-    if (selected.unread) {
-      setInboxUnread(selected.id, false);
-    }
-  }, [selected?.id]);
+  const visibleIds = filtered.map((i) => i.id);
+  const allVisibleChecked =
+    visibleIds.length > 0 && visibleIds.every((id) => checkedIds.has(id));
+  const someVisibleChecked = visibleIds.some((id) => checkedIds.has(id));
 
-  const selectItem = (item: InboxItem) => {
-    autoReadIdRef.current = item.id;
+  const openThread = (item: InboxItem) => {
     setStore((prev) => ({
       ...prev,
       selectedInboxId: item.id,
       inbox: prev.inbox.map((x) => (x.id === item.id ? { ...x, unread: false } : x)),
     }));
-    setMobileDetailOpen(true);
+    setOpenThreadId(item.id);
+  };
+
+  const toggleCheck = (id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    setCheckedIds((prev) => {
+      if (allVisibleChecked) {
+        const next = new Set(prev);
+        for (const id of visibleIds) next.delete(id);
+        return next;
+      }
+      return new Set([...prev, ...visibleIds]);
+    });
+  };
+
+  const runBulk = (fn: (ids: ReadonlySet<string>) => void) => {
+    fn(checkedIds);
+    setCheckedIds(new Set());
   };
 
   const openLinkedInThermy = (sessionId: string) => {
@@ -2130,313 +2214,703 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
     else window.location.hash = "#/plugins/thermy";
   };
 
+  const showThreadFull = layoutMode === "list" && selected !== null;
+  const showListPane = layoutMode === "split" || !showThreadFull;
+  const showDetailPane = layoutMode === "split" || showThreadFull;
+
+  const folderItems: ReadonlyArray<{
+    id: InboxFilter;
+    label: string;
+    count?: number;
+    icon: typeof InboxIcon;
+  }> = [
+    { id: "inbox", label: "Inbox", count: unreadInboxCount || inboxItems.length, icon: InboxIcon },
+    { id: "starred", label: "Starred", count: starredCount || undefined, icon: StarIcon },
+    { id: "replied", label: "Replied", count: repliedCount || undefined, icon: MessageSquareIcon },
+    { id: "done", label: "Done", count: doneCount || undefined, icon: CircleCheckIcon },
+    { id: "all", label: "All mail", count: state.inbox.length || undefined, icon: MailIcon },
+  ];
+
   return (
     <M.Workbench>
       <M.WorkbenchBar
         title="Inbox"
         meta={
           <span className="flex items-center gap-1.5">
-            <span>{unreadCount} unread</span>
+            <span>{unreadInboxCount} unread</span>
             <span aria-hidden="true">·</span>
-            <span>{openCount} open</span>
+            <span>{inboxItems.length} in inbox</span>
           </span>
         }
         actions={
-          unreadCount > 0 ? (
-            <P.Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={markAllInboxRead}
-              className="h-8 rounded-md px-2.5 text-xs text-soft hover:text-foreground"
-            >
-              Mark all read
-            </P.Button>
-          ) : undefined
+          <div className="flex items-center gap-1.5">
+            <div className="hidden items-center rounded-md border border-border bg-surface-header/60 p-0.5 md:flex">
+              <button
+                type="button"
+                onClick={() => {
+                  setLayoutMode("list");
+                  setOpenThreadId(null);
+                }}
+                aria-label="Gmail list view"
+                aria-pressed={layoutMode === "list"}
+                className={`inline-flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors ${
+                  layoutMode === "list"
+                    ? "bg-card font-medium text-foreground shadow-xs"
+                    : "text-soft hover:text-foreground"
+                }`}
+              >
+                <ListIcon className="size-3.5" aria-hidden="true" />
+                <span>List</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayoutMode("split")}
+                aria-label="Split reading pane"
+                aria-pressed={layoutMode === "split"}
+                className={`inline-flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors ${
+                  layoutMode === "split"
+                    ? "bg-card font-medium text-foreground shadow-xs"
+                    : "text-soft hover:text-foreground"
+                }`}
+              >
+                <Columns2Icon className="size-3.5" aria-hidden="true" />
+                <span>Split</span>
+              </button>
+            </div>
+            {unreadInboxCount > 0 && (
+              <P.Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={markAllInboxRead}
+                className="h-7.5 rounded-md px-2.5 text-xs text-soft hover:text-foreground"
+              >
+                Mark all read
+              </P.Button>
+            )}
+          </div>
         }
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left message list pane */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        {/* Gmail-style Left Folder & Label Rail */}
         <aside
-          aria-label="Inbox messages"
-          className={`flex min-h-0 flex-col border-r bg-background md:w-[340px] md:flex-none lg:w-[368px] ${
-            mobileDetailOpen ? "hidden md:flex" : "flex w-full"
-          }`}
+          aria-label="Inbox folders"
+          className="flex flex-none flex-row items-center gap-1 overflow-x-auto border-b bg-sidebar/30 px-2.5 py-2 md:w-[196px] md:flex-col md:items-stretch md:gap-0.5 md:overflow-y-auto md:border-r md:border-b-0 md:px-2.5 md:py-3"
         >
-          <div className="flex flex-none items-center border-b px-4">
-            <M.Tabs
-              label="Filter inbox"
-              bare
-              chosen={filter}
-              onChoose={(id) => setFilter(id as InboxFilter)}
-              tabs={[
-                { id: "open", label: "Open", count: openCount },
-                { id: "unread", label: "Unread", count: unreadCount },
-                { id: "resolved", label: "Resolved" },
-                { id: "all", label: "All" },
-              ]}
-            />
-          </div>
+          <P.Button
+            type="button"
+            variant="default"
+            size="sm"
+            onClick={() => {
+              if (navigate) navigate("#/plugins/thermy");
+              else window.location.hash = "#/plugins/thermy";
+            }}
+            className="mb-0 mr-1.5 h-8 shrink-0 gap-1.5 rounded-md px-3 text-xs md:mb-2.5 md:mr-0 md:w-full md:justify-start"
+          >
+            <PlusIcon className="size-3.5" aria-hidden="true" />
+            <span>Ask Thermy</span>
+          </P.Button>
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            {filtered.length === 0 ? (
-              <p className="px-4 py-8 text-center text-xs text-soft">
-                No messages in this view.
-              </p>
-            ) : (
-              <M.HairlineList className="border-t-0">
-                {filtered.map((item) => {
-                  const isSelected = selected?.id === item.id;
-                  const thread = item.sessionId
-                    ? state.sessions.find((s) => s.id === item.sessionId)
-                    : undefined;
-                  const replyCount = thread?.turns.length ?? 0;
-                  return (
-                    <M.HairlineRow
-                      key={item.id}
-                      selected={isSelected}
-                      onClick={() => selectItem(item)}
-                      className="flex-col items-stretch gap-1 px-4 py-3"
-                    >
-                      <div className="flex min-w-0 items-center justify-between gap-2">
-                        <span className="flex min-w-0 items-center gap-1.5 text-xs text-soft">
-                          {item.unread && <M.Dot tone="needs" className="size-1.5" />}
-                          <span className="truncate font-mono text-[11.5px]">
-                            {item.campaignName}
-                          </span>
-                          <span aria-hidden="true" className="text-quiet">
-                            ·
-                          </span>
-                          <span className="truncate text-quiet">{item.kindLabel}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[11px] text-quiet tabular-nums">
-                          {item.timeLabel}
-                        </span>
-                      </div>
+          {folderItems.map((f) => {
+            const Icon = f.icon;
+            const active = folder === f.id && !labelFilter;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  setFolder(f.id);
+                  setLabelFilter(null);
+                  setOpenThreadId(null);
+                  setCheckedIds(new Set());
+                }}
+                className={`flex shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+                  active
+                    ? "bg-chosen font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
+                    : "text-soft hover:bg-chosen/50 hover:text-foreground"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{f.label}</span>
+                </span>
+                {f.count !== undefined && f.count > 0 && (
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      active ? "font-semibold text-foreground" : "text-quiet"
+                    }`}
+                  >
+                    {f.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
-                      <div
-                        className={`truncate text-[13.5px] ${
-                          item.unread ? "font-semibold text-foreground" : "font-medium text-foreground/85"
-                        }`}
-                      >
-                        {item.subject}
-                      </div>
-
-                      <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-quiet">
-                        <span className="truncate">{item.preview}</span>
-                        {item.status === "resolved" && item.resolvedLabel ? (
-                          <span className="shrink-0 font-mono text-[11px] text-good">
-                            {item.resolvedLabel}
-                          </span>
-                        ) : replyCount > 0 ? (
-                          <span className="shrink-0 font-mono text-[11px] text-soft">
-                            {replyCount} {replyCount === 1 ? "reply" : "replies"}
-                          </span>
-                        ) : null}
-                      </div>
-                    </M.HairlineRow>
-                  );
-                })}
-              </M.HairlineList>
-            )}
-          </div>
+          {uniqueLabels.length > 0 && (
+            <div className="hidden pt-3 md:flex md:flex-col md:gap-0.5">
+              <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-quiet uppercase">
+                Labels
+              </div>
+              {uniqueLabels.map((lbl) => {
+                const active = labelFilter === lbl;
+                return (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => {
+                      setLabelFilter(active ? null : lbl);
+                      setFolder("all");
+                      setOpenThreadId(null);
+                    }}
+                    className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      active
+                        ? "bg-chosen font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
+                        : "text-soft hover:bg-chosen/50 hover:text-foreground"
+                    }`}
+                  >
+                    <TagIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
+                    <span className="truncate">{lbl}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </aside>
 
-        {/* Right email reading + direct action + live Thermy reply session */}
-        <section
-          aria-label="Message detail"
-          className={`min-h-0 min-w-0 flex-1 flex-col bg-background ${
-            mobileDetailOpen ? "flex" : "hidden md:flex"
-          }`}
-        >
-          {!selected ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-              <MailOpenIcon className="size-6 text-quiet" aria-hidden="true" />
-              <p className="text-sm text-soft">Select a message from Thermy to read or reply.</p>
+        {/* Main Gmail Mail List Pane */}
+        {showListPane && (
+          <div
+            aria-label="Inbox messages"
+            className={`flex min-h-0 min-w-0 flex-col bg-background ${
+              layoutMode === "split"
+                ? "border-r md:w-[380px] md:flex-none lg:w-[420px]"
+                : "flex-1"
+            }`}
+          >
+            {/* Gmail Search Bar */}
+            <div className="flex flex-none items-center gap-2 border-b px-3 py-2 sm:px-4">
+              <div className="relative flex flex-1 items-center">
+                <SearchIcon
+                  className="pointer-events-none absolute left-2.5 size-3.5 text-quiet"
+                  aria-hidden="true"
+                />
+                <P.Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search mail by campaign, subject, or body…"
+                  aria-label="Search inbox"
+                  className="h-8 bg-surface-header/60 pl-8 pr-8 text-xs"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 text-quiet hover:text-foreground"
+                  >
+                    <XIcon className="size-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             </div>
-          ) : (
-            <>
-              {/* Message Header */}
-              <header className="flex flex-none flex-wrap items-start justify-between gap-3 border-b px-4 py-3.5 sm:px-6">
-                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  <div className="flex items-center gap-2">
+
+            {/* Gmail Bulk Selection & Action Toolbar */}
+            <div className="flex flex-none items-center justify-between gap-2 border-b bg-surface-header/30 px-3 py-1.5 sm:px-4">
+              <div className="flex items-center gap-2">
+                <P.Checkbox
+                  checked={allVisibleChecked}
+                  onCheckedChange={() => toggleSelectAll()}
+                  aria-label="Select all messages"
+                />
+                {someVisibleChecked ? (
+                  <div className="flex items-center gap-1">
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => runBulk((ids) => archiveInboxItems(ids, true))}
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                    >
+                      <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                      <span>Done</span>
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => runBulk((ids) => setInboxUnreadBatch(ids, false))}
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                    >
+                      <MailOpenIcon className="size-3.5" aria-hidden="true" />
+                      <span>Read</span>
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => runBulk((ids) => setInboxUnreadBatch(ids, true))}
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                    >
+                      <MailIcon className="size-3.5" aria-hidden="true" />
+                      <span>Unread</span>
+                    </P.Button>
+                  </div>
+                ) : (
+                  <span className="text-xs text-quiet">
+                    {labelFilter
+                      ? `Label: ${labelFilter}`
+                      : folderItems.find((f) => f.id === folder)?.label}
+                  </span>
+                )}
+              </div>
+              <span className="font-mono text-[11px] text-quiet tabular-nums">
+                {filtered.length === 0 ? "0" : `1–${filtered.length}`} of {filtered.length}
+              </span>
+            </div>
+
+            {/* Gmail Message Rows */}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {filtered.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center">
+                  <InboxIcon className="size-6 text-quiet" aria-hidden="true" />
+                  <p className="text-sm font-medium text-foreground">All caught up</p>
+                  <p className="text-xs text-soft">
+                    No messages match this folder{searchQuery ? ` for “${searchQuery}”` : ""}.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-border">
+                  {filtered.map((item) => {
+                    const isChecked = checkedIds.has(item.id);
+                    const isSelected = layoutMode === "split" && selected?.id === item.id;
+                    const thread = item.sessionId
+                      ? state.sessions.find((s) => s.id === item.sessionId)
+                      : undefined;
+                    const replyCount = thread?.turns.length ?? 0;
+
+                    return (
+                      <div
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openThread(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            openThread(item);
+                          }
+                        }}
+                        className={`group flex cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left transition-colors sm:px-4 ${
+                          isSelected
+                            ? "bg-chosen shadow-[inset_2px_0_0_var(--brand-accent)]"
+                            : isChecked
+                              ? "bg-chosen/60"
+                              : item.unread
+                                ? "bg-card hover:bg-chosen/40"
+                                : "bg-surface-header/25 hover:bg-chosen/40"
+                        }`}
+                      >
+                        {/* Checkbox + Star */}
+                        <div
+                          className="flex shrink-0 items-center gap-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <P.Checkbox
+                            checked={isChecked}
+                            onCheckedChange={() => toggleCheck(item.id)}
+                            aria-label={`Select ${item.subject}`}
+                          />
+                          <button
+                            type="button"
+                            aria-label={item.starred ? "Unstar message" : "Star message"}
+                            onClick={() => toggleInboxStar(item.id)}
+                            className={`rounded p-0.5 transition-colors ${
+                              item.starred
+                                ? "text-needs"
+                                : "text-quiet/60 hover:text-foreground"
+                            }`}
+                          >
+                            <StarIcon
+                              className={`size-3.5 ${item.starred ? "fill-current" : ""}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+
+                        {/* Gmail Row Body: 1-line horizontal on wide list, compact 2-line in split/mobile */}
+                        <div
+                          className={`flex min-w-0 flex-1 ${
+                            layoutMode === "list"
+                              ? "flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-3"
+                              : "flex-col gap-0.5"
+                          }`}
+                        >
+                          {/* Sender + campaign */}
+                          <div
+                            className={`flex min-w-0 items-center gap-1.5 ${
+                              layoutMode === "list" ? "sm:w-48 sm:shrink-0" : ""
+                            }`}
+                          >
+                            {item.unread && <M.Dot tone="needs" className="size-1.5 shrink-0" />}
+                            <span
+                              className={`truncate text-[13px] ${
+                                item.unread
+                                  ? "font-semibold text-foreground"
+                                  : "font-normal text-soft"
+                              }`}
+                            >
+                              Thermy
+                            </span>
+                            {replyCount > 0 && (
+                              <span className="shrink-0 font-mono text-[11px] text-quiet">
+                                ({replyCount + 1})
+                              </span>
+                            )}
+                            <span className="truncate font-mono text-[11px] text-quiet">
+                              · {item.campaignName}
+                            </span>
+                          </div>
+
+                          {/* Label + Subject — Snippet */}
+                          <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+                            <P.Badge
+                              variant="outline"
+                              className="hidden h-4.5 shrink-0 px-1.5 text-[10px] font-medium text-soft sm:inline-flex"
+                            >
+                              {item.kindLabel}
+                            </P.Badge>
+                            <span
+                              className={`truncate text-[13px] ${
+                                item.unread
+                                  ? "font-semibold text-foreground"
+                                  : "font-normal text-foreground/85"
+                              }`}
+                            >
+                              {item.subject}
+                            </span>
+                            <span className="hidden min-w-0 flex-1 truncate text-xs text-quiet sm:inline">
+                              — {item.preview}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Right status / timestamp / Gmail hover quick actions */}
+                        <div
+                          className="flex shrink-0 items-center gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {item.status === "resolved" && item.resolvedLabel && (
+                            <span className="hidden font-mono text-[11px] text-good lg:inline">
+                              {item.resolvedLabel}
+                            </span>
+                          )}
+                          <div className="hidden items-center gap-0.5 group-hover:flex">
+                            <button
+                              type="button"
+                              title={item.archived ? "Move to Inbox" : "Mark done"}
+                              aria-label={item.archived ? "Move to Inbox" : "Mark done"}
+                              onClick={() =>
+                                archiveInboxItems(new Set([item.id]), !item.archived)
+                              }
+                              className="rounded p-1 text-soft hover:bg-chosen hover:text-foreground"
+                            >
+                              <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              title={item.unread ? "Mark read" : "Mark unread"}
+                              aria-label={item.unread ? "Mark read" : "Mark unread"}
+                              onClick={() => setInboxUnread(item.id, !item.unread)}
+                              className="rounded p-1 text-soft hover:bg-chosen hover:text-foreground"
+                            >
+                              {item.unread ? (
+                                <MailOpenIcon className="size-3.5" aria-hidden="true" />
+                              ) : (
+                                <MailIcon className="size-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                          <span
+                            className={`font-mono text-[11px] tabular-nums group-hover:hidden ${
+                              item.unread ? "font-semibold text-foreground" : "text-quiet"
+                            }`}
+                          >
+                            {item.timeLabel}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Gmail-Style Thread Reading + Direct Action + Reply View */}
+        {showDetailPane && (
+          <section
+            aria-label="Message thread"
+            className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+          >
+            {!selected ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+                <MailOpenIcon className="size-6 text-quiet" aria-hidden="true" />
+                <p className="text-sm text-soft">Select a message from Thermy to read or reply.</p>
+              </div>
+            ) : (
+              <>
+                {/* Gmail Thread Action Toolbar */}
+                <div className="flex flex-none items-center justify-between gap-2 border-b bg-surface-header/30 px-3 py-1.5 sm:px-4">
+                  <div className="flex items-center gap-1">
+                    {layoutMode === "list" && (
+                      <P.Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => setOpenThreadId(null)}
+                        className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                      >
+                        <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
+                        <span>Inbox</span>
+                      </P.Button>
+                    )}
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        archiveInboxItems(new Set([selected.id]), !selected.archived);
+                        if (layoutMode === "list") setOpenThreadId(null);
+                      }}
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                    >
+                      <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                      <span>{selected.archived ? "Move to Inbox" : "Done"}</span>
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setInboxUnread(selected.id, !selected.unread)}
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
+                    >
+                      {selected.unread ? (
+                        <MailOpenIcon className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <MailIcon className="size-3.5" aria-hidden="true" />
+                      )}
+                      <span>{selected.unread ? "Mark read" : "Mark unread"}</span>
+                    </P.Button>
                     <P.Button
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      aria-label="Back to inbox"
-                      onClick={() => setMobileDetailOpen(false)}
-                      className="md:hidden"
+                      aria-label={selected.starred ? "Unstar thread" : "Star thread"}
+                      onClick={() => toggleInboxStar(selected.id)}
+                      className={selected.starred ? "text-needs" : "text-soft hover:text-foreground"}
                     >
-                      <ArrowLeftIcon className="size-4" aria-hidden="true" />
+                      <StarIcon
+                        className={`size-3.5 ${selected.starred ? "fill-current" : ""}`}
+                        aria-hidden="true"
+                      />
                     </P.Button>
-                    <h2 className="min-w-0 text-[16px] font-semibold tracking-tight text-foreground">
-                      {selected.subject}
-                    </h2>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-soft">
-                    <span className="font-medium text-foreground">From Thermy</span>
-                    <span aria-hidden="true" className="text-quiet">
-                      ·
-                    </span>
-                    <a
-                      href={`#/runs/${encodeURIComponent(selected.runId)}`}
-                      className="font-mono text-xs text-foreground underline decoration-input underline-offset-2 hover:text-brand-accent"
+                  <div className="flex items-center gap-1">
+                    <P.Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      asChild
+                      className="h-7 gap-1 px-2 text-xs text-soft hover:text-foreground"
                     >
-                      {selected.campaignName}
-                    </a>
-                    <span aria-hidden="true" className="text-quiet">
-                      ·
-                    </span>
-                    <span>{selected.kindLabel}</span>
-                    <span aria-hidden="true" className="text-quiet">
-                      ·
-                    </span>
-                    <span className="font-mono text-[11px] text-quiet">{selected.timeLabel}</span>
-                  </div>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1">
-                  <P.Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setInboxUnread(selected.id, !selected.unread)}
-                    className="h-7.5 gap-1.5 rounded-md px-2 text-xs text-soft hover:text-foreground"
-                  >
-                    {selected.unread ? (
-                      <>
-                        <MailOpenIcon className="size-3.5" aria-hidden="true" />
-                        <span>Mark read</span>
-                      </>
-                    ) : (
-                      <>
-                        <MailIcon className="size-3.5" aria-hidden="true" />
-                        <span>Mark unread</span>
-                      </>
-                    )}
-                  </P.Button>
-                  <P.Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    asChild
-                    className="h-7.5 gap-1 rounded-md px-2 text-xs text-soft hover:text-foreground"
-                  >
-                    <a href={`#/runs/${encodeURIComponent(selected.runId)}`}>
-                      <span>Open run</span>
-                      <ExternalLinkIcon className="size-3" aria-hidden="true" />
-                    </a>
-                  </P.Button>
-                </div>
-              </header>
-
-              {/* Scrollable Message Body + Direct Buttons + Reply Thread */}
-              <div className="min-h-0 flex-1 overflow-y-auto">
-                <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-5 sm:px-6">
-                  {/* Email Body */}
-                  <article className="flex flex-col gap-3.5 text-sm leading-relaxed text-foreground">
-                    <Chat.Markdown mode="static">{selected.body}</Chat.Markdown>
-
-                    {selected.evidenceCode && (
-                      <div className="grid gap-1.5">
-                        {selected.evidenceLabel && (
-                          <span className="font-mono text-[11.5px] text-quiet">
-                            {selected.evidenceLabel}
-                          </span>
-                        )}
-                        <pre className="m-0 overflow-x-auto rounded-md border border-border bg-muted/60 px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground">
-                          {selected.evidenceCode}
-                        </pre>
-                      </div>
-                    )}
-
-                    <p className="text-xs text-quiet">{selected.footnote}</p>
-                  </article>
-
-                  {/* 1-Click Resolution Action Bar */}
-                  {selected.status === "open" && selected.actions.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-2 border-y py-3">
-                      {selected.actions.map((act) => (
-                        <P.Button
-                          key={act.resolution}
-                          type="button"
-                          size="sm"
-                          variant={act.primary ? "default" : "outline"}
-                          onClick={() =>
-                            resolveInboxDirectly(selected.id, act.resolution, act.label)
-                          }
-                        >
-                          {act.label}
-                        </P.Button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 border-y py-2.5 text-xs text-soft">
-                      <M.Dot tone="good" className="size-1.5" />
-                      <span>
-                        Resolved ·{" "}
-                        <strong className="font-medium text-foreground">
-                          {selected.resolvedLabel ?? "Done"}
-                        </strong>
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Linked Thermy Session (created/continued directly on reply!) */}
-                  {linkedSession && linkedSession.turns.length > 0 ? (
-                    <div className="flex flex-col gap-5 pt-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-foreground">
-                          Thermy session
+                      <a href={`#/runs/${encodeURIComponent(selected.runId)}`}>
+                        <span>Open run</span>
+                        <ExternalLinkIcon className="size-3" aria-hidden="true" />
+                      </a>
+                    </P.Button>
+                    {selectedIdx >= 0 && (
+                      <div className="hidden items-center gap-0.5 pl-1 sm:flex">
+                        <span className="mr-1 font-mono text-[11px] text-quiet tabular-nums">
+                          {selectedIdx + 1}/{filtered.length}
                         </span>
                         <P.Button
                           type="button"
                           variant="ghost"
-                          size="xs"
-                          onClick={() => openLinkedInThermy(linkedSession.id)}
-                          className="text-xs text-soft hover:text-foreground"
+                          size="icon-xs"
+                          disabled={selectedIdx <= 0}
+                          aria-label="Previous message"
+                          onClick={() => {
+                            const prev = filtered[selectedIdx - 1];
+                            if (prev) openThread(prev);
+                          }}
                         >
-                          Open in Thermy
+                          <ChevronLeftIcon className="size-3.5" aria-hidden="true" />
+                        </P.Button>
+                        <P.Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={selectedIdx >= filtered.length - 1}
+                          aria-label="Next message"
+                          onClick={() => {
+                            const next = filtered[selectedIdx + 1];
+                            if (next) openThread(next);
+                          }}
+                        >
+                          <ChevronRightIcon className="size-3.5" aria-hidden="true" />
                         </P.Button>
                       </div>
-                      <TurnsStream turns={linkedSession.turns} />
+                    )}
+                  </div>
+                </div>
+
+                {/* Scrollable Gmail Thread Body */}
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                  <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-5 sm:px-6">
+                    {/* Subject + Labels */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[18px] font-semibold tracking-tight text-foreground">
+                        {selected.subject}
+                      </h2>
+                      <P.Badge variant="outline" className="text-[11px] text-soft">
+                        {selected.kindLabel}
+                      </P.Badge>
+                      <a
+                        href={`#/runs/${encodeURIComponent(selected.runId)}`}
+                        className="rounded-md border border-border bg-surface-header/60 px-2 py-0.5 font-mono text-[11px] text-soft hover:text-foreground"
+                      >
+                        {selected.campaignName}
+                      </a>
                     </div>
-                  ) : (
-                    <p className="text-xs text-quiet">
-                      Reply below to open a Thermy session about this item, or use the buttons above.
-                    </p>
-                  )}
-                </div>
-              </div>
 
-              {/* Docked Permission Card if Thermy proposes a resolution in reply */}
-              {openAsks.length > 0 && (
-                <div className="mx-auto grid w-full max-w-3xl gap-2 px-4 pb-2.5 sm:px-6">
-                  {openAsks.map((ask) => (
-                    <PermissionCallCard
-                      key={ask.id}
-                      ask={ask}
-                      onResolve={(dec, note) => resolvePermissionAsk(ask.id, dec, note)}
-                    />
-                  ))}
-                </div>
-              )}
+                    {/* Original Message Card (Gmail-style sender header + body) */}
+                    <article className="flex flex-col gap-4 rounded-lg border border-border bg-card p-4 sm:p-5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <Thermy px={32} still />
+                          <div className="flex flex-col">
+                            <div className="flex items-baseline gap-1.5">
+                              <span className="text-[13px] font-semibold text-foreground">
+                                Thermy
+                              </span>
+                              <span className="font-mono text-[11px] text-quiet">
+                                &lt;thermy@thermite.local&gt;
+                              </span>
+                            </div>
+                            <span className="text-[11.5px] text-quiet">to you</span>
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-[11px] text-quiet">
+                          {selected.timeLabel}
+                        </span>
+                      </div>
 
-              {/* Direct Reply Composer — turns this Inbox item into a live fxbot session */}
-              <div className="mx-auto w-full max-w-3xl flex-none px-4 pb-4 sm:px-6">
-                <FxbotComposer
-                  state={state}
-                  composerKind="inbox"
-                  placeholder={`Reply to Thermy about ${selected.campaignName}…`}
-                  onSend={(text) => replyToInboxItem(selected.id, text)}
-                />
-              </div>
-            </>
-          )}
-        </section>
+                      <div className="flex flex-col gap-3.5 text-sm leading-relaxed text-foreground">
+                        <Chat.Markdown mode="static">{selected.body}</Chat.Markdown>
+
+                        {selected.evidenceCode && (
+                          <div className="grid gap-1.5">
+                            {selected.evidenceLabel && (
+                              <span className="font-mono text-[11.5px] text-quiet">
+                                {selected.evidenceLabel}
+                              </span>
+                            )}
+                            <pre className="m-0 overflow-x-auto rounded-md border border-border bg-muted/60 px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground">
+                              {selected.evidenceCode}
+                            </pre>
+                          </div>
+                        )}
+
+                        <p className="text-xs text-quiet">{selected.footnote}</p>
+                      </div>
+
+                      {/* 1-Click Resolution Action Bar */}
+                      {selected.status === "open" && selected.actions.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-2 border-t pt-3.5">
+                          {selected.actions.map((act) => (
+                            <P.Button
+                              key={act.resolution}
+                              type="button"
+                              size="sm"
+                              variant={act.primary ? "default" : "outline"}
+                              onClick={() =>
+                                resolveInboxDirectly(selected.id, act.resolution, act.label)
+                              }
+                            >
+                              {act.label}
+                            </P.Button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 border-t pt-3 text-xs text-soft">
+                          <M.Dot tone="good" className="size-1.5" />
+                          <span>
+                            Resolved ·{" "}
+                            <strong className="font-medium text-foreground">
+                              {selected.resolvedLabel ?? "Done"}
+                            </strong>
+                          </span>
+                        </div>
+                      )}
+                    </article>
+
+                    {/* Linked Thermy Session (email thread replies) */}
+                    {linkedSession && linkedSession.turns.length > 0 ? (
+                      <div className="flex flex-col gap-4 rounded-lg border border-border bg-card p-4 sm:p-5">
+                        <div className="flex items-center justify-between gap-2 border-b pb-2.5">
+                          <span className="text-xs font-semibold text-foreground">
+                            Thread replies ({linkedSession.turns.length})
+                          </span>
+                          <P.Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => openLinkedInThermy(linkedSession.id)}
+                            className="text-xs text-soft hover:text-foreground"
+                          >
+                            Open in Thermy
+                          </P.Button>
+                        </div>
+                        <TurnsStream turns={linkedSession.turns} />
+                      </div>
+                    ) : (
+                      <p className="px-1 text-xs text-quiet">
+                        Reply below to continue this thread with Thermy, or use the quick actions above.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Docked Permission Card if Thermy proposes a resolution in reply */}
+                {openAsks.length > 0 && (
+                  <div className="mx-auto grid w-full max-w-3xl gap-2 px-4 pb-2.5 sm:px-6">
+                    {openAsks.map((ask) => (
+                      <PermissionCallCard
+                        key={ask.id}
+                        ask={ask}
+                        onResolve={(dec, note) => resolvePermissionAsk(ask.id, dec, note)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* Direct Reply Composer — turns this Inbox item into a live fxbot session */}
+                <div className="mx-auto w-full max-w-3xl flex-none px-4 pb-4 sm:px-6">
+                  <FxbotComposer
+                    state={state}
+                    composerKind="inbox"
+                    placeholder={`Reply to Thermy about ${selected.campaignName}…`}
+                    onSend={(text) => replyToInboxItem(selected.id, text)}
+                  />
+                </div>
+              </>
+            )}
+          </section>
+        )}
       </div>
     </M.Workbench>
   );

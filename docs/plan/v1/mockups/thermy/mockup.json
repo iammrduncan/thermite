@@ -3,7 +3,7 @@
   "title": "Full fxbot Thermy Plugin, Email-Style Inbox & Morning Home Models",
   "summary": "Compares 4 Home ↔ Thermy integration models (Morning Desk -> Lift into Thermy, Unified Morphing Canvas with zero duplicate Thermy tab, Chief-of-Staff Desk with real overnight suggested moves, and v3 Live Chat Split) alongside full fxbot bot plugins/library/memories and email-style Inbox.",
   "phaseDoc": "docs/plan/v1/phases/thermy.md",
-  "baseCommit": "c95803e72bc4062c27f8ad64f84c2ba7b7702ca6",
+  "baseCommit": "6d974580af284c8121d059e6acbeded5bf68c6e0",
   "defaultScenario": "active-lab",
   "tabs": [
     {
@@ -83,6 +83,25 @@
         }
       ],
       "defaultValue": "active-ask"
+    },
+    {
+      "id": "surfaceStyle",
+      "label": "Surface",
+      "options": [
+        {
+          "value": "cozy",
+          "label": "Cozy"
+        },
+        {
+          "value": "glass",
+          "label": "Glass"
+        },
+        {
+          "value": "crisp",
+          "label": "Crisp"
+        }
+      ],
+      "defaultValue": "cozy"
     }
   ],
   "notes": [
@@ -170,15 +189,15 @@
       "paths": [
         "#/plugins/inbox"
       ],
-      "title": "Email-Style Inbox from Thermy (#/plugins/inbox)",
+      "title": "Gmail-Style Inbox from Thermy (#/plugins/inbox)",
       "surface": "packages/ui/src/App.tsx (nav.item + live unread badge) · thermy plugin UI",
       "slots": [
         "nav.item (#/plugins/inbox)"
       ],
-      "whatChanges": "Full two-pane email-style Inbox for all Thermite Needs you items sent from Thermy: Open / Unread / Resolved / All filters, subject + body + evidence excerpt, Mark read / unread / all read, direct 1-click actions, AND a direct Reply composer that turns any Inbox item into a live fxbot Thermy session over that blocker.",
-      "why": "Gives async holds and proposals proper subject/body triage and turns any follow-up question into a real Thermy session.",
+      "whatChanges": "Gmail-style Inbox with left folder & label rail (Inbox, Starred, Replied, Done, All mail + labels), search bar, bulk selection toolbar (Done, Mark read/unread), full-width single-line message rows with star & hover quick actions (plus optional Split reading pane toggle), and stacked Gmail-style thread cards with 1-click actions and live Thermy reply composer.",
+      "why": "Fast keyboard/mouse triage like Gmail while turning any follow-up reply into a durable Thermy session.",
       "checks": [
-        "Reply inside any message to spawn a live Thermy session right inside Inbox, then click Open in Thermy."
+        "Select multiple rows with checkboxes to bulk mark read/done, star a row, hover for quick actions, click a row to open the Gmail thread view, or toggle List / Split."
       ]
     },
     {

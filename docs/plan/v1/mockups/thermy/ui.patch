@@ -1,8 +1,8 @@
 diff --git a/packages/ui/src/App.tsx b/packages/ui/src/App.tsx
-index 85a84ef..9a94f20 100644
+index cacc205..8159c1d 100644
 --- a/packages/ui/src/App.tsx
 +++ b/packages/ui/src/App.tsx
-@@ -28,8 +28,10 @@ import {
+@@ -29,8 +29,10 @@ import {
    isPluginTabVisibleInNav,
    loadModule,
    PluginErrorBoundary,
@@ -13,7 +13,7 @@ index 85a84ef..9a94f20 100644
    usePluginTabs,
  } from "./app/plugin-bridge.ts";
  import { RunView } from "./app/RunView.tsx";
-@@ -99,9 +101,22 @@ function clearPluginThemeDom() {
+@@ -171,9 +173,22 @@ function clearPluginThemeDom() {
  
  function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
    const href = `#/plugins/${encodeURIComponent(tab.id)}`;
@@ -37,7 +37,7 @@ index 85a84ef..9a94f20 100644
      );
    }
    return (
-@@ -110,6 +125,7 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
+@@ -182,6 +197,7 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
        iconNode={<M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />}
        label={tab.label}
        chosen={chosen}
@@ -45,7 +45,7 @@ index 85a84ef..9a94f20 100644
      />
    );
  }
-@@ -327,6 +343,8 @@ export function PluginTabHost({
+@@ -399,6 +415,8 @@ export function PluginTabHost({
  export function App() {
    const client = useMemo(() => Api.createAppClient(), []);
    const pluginTabs = usePluginTabs();
@@ -54,7 +54,7 @@ index 85a84ef..9a94f20 100644
    const [theme, setTheme] = useState(readTheme);
    const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
    const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
-@@ -651,6 +669,33 @@ export function App() {
+@@ -767,6 +785,33 @@ export function App() {
      return () => window.removeEventListener("hashchange", sync);
    }, []);
  
@@ -88,7 +88,7 @@ index 85a84ef..9a94f20 100644
    const navigate = useCallback((hash: string) => {
      window.location.hash = hash;
      setRoute(parseHash(hash));
-@@ -730,6 +775,41 @@ export function App() {
+@@ -847,6 +892,41 @@ export function App() {
      });
    }, []);
  
@@ -130,7 +130,7 @@ index 85a84ef..9a94f20 100644
    if (bootErr)
      return (
        <M.Alone>
-@@ -756,6 +836,9 @@ export function App() {
+@@ -873,6 +953,9 @@ export function App() {
    }
  
    const visiblePluginTabs = pluginTabs.filter(isPluginTabVisibleInNav);
@@ -140,7 +140,7 @@ index 85a84ef..9a94f20 100644
  
    return (
      <M.Frame
-@@ -769,8 +852,15 @@ export function App() {
+@@ -886,8 +969,15 @@ export function App() {
              icon={HomeIcon}
              label="Home"
              chosen={route.kind === "home"}
@@ -157,7 +157,7 @@ index 85a84ef..9a94f20 100644
            <M.NavLine
              href="#/compute"
              icon={CpuIcon}
-@@ -838,10 +928,10 @@ export function App() {
+@@ -955,10 +1045,10 @@ export function App() {
                })}
              </M.NavList>
            )}
@@ -170,7 +170,7 @@ index 85a84ef..9a94f20 100644
                  <PluginNavLine
                    key={`p-${t.id}`}
                    tab={t}
-@@ -875,6 +965,8 @@ export function App() {
+@@ -992,6 +1082,8 @@ export function App() {
        {route.kind === "home" && (
          <HomeView
            client={client}
@@ -179,7 +179,7 @@ index 85a84ef..9a94f20 100644
            onNeedsCount={setOpenNeeds}
            onSidebarSync={applySidebarSnapshot}
          />
-@@ -938,6 +1030,20 @@ export function App() {
+@@ -1055,6 +1147,20 @@ export function App() {
            grant={authMe?.grant ?? null}
          />
        )}
@@ -201,7 +201,7 @@ index 85a84ef..9a94f20 100644
    );
  }
 diff --git a/packages/ui/src/app/HomeView.tsx b/packages/ui/src/app/HomeView.tsx
-index b25fe90..167e9b6 100644
+index 16192aa..0d2be50 100644
 --- a/packages/ui/src/app/HomeView.tsx
 +++ b/packages/ui/src/app/HomeView.tsx
 @@ -4,6 +4,11 @@ import { addUsage, type UsageTotals } from "@thermite/core/machine";
@@ -216,7 +216,7 @@ index b25fe90..167e9b6 100644
  import { computeBlockedRunIds } from "./run-breakers.ts";
  import {
    eventTone,
-@@ -27,13 +32,18 @@ export interface SidebarSnapshot {
+@@ -51,13 +56,18 @@ export interface SidebarSnapshot {
  
  export function HomeView({
    client,
@@ -234,17 +234,17 @@ index b25fe90..167e9b6 100644
 +  const homeSlots = usePluginSlots("home.main");
    const [notes, setNotes] = useState<Record<string, string>>({});
    const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({});
-   const [readinessDismissed, setReadinessDismissed] = useState(false);
-@@ -154,7 +164,7 @@ export function HomeView({
-     "Loading overview"
-   );
+   const [readinessDismissed, setReadinessDismissed] = useState<boolean>(readHomeReadinessDismissed);
+@@ -162,7 +172,7 @@ export function HomeView({
+   const open = d?.needs.length ?? 0;
+   const barMeta = d ? undefined : "Loading overview";
  
 -  return (
 +  const defaultHome = (
      <M.Workbench>
        <M.WorkbenchBar
          title="Home"
-@@ -449,4 +459,59 @@ export function HomeView({
+@@ -460,4 +470,59 @@ export function HomeView({
        </main>
      </M.Workbench>
    );
