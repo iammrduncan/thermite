@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { lstat, readFile, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ThermiteError } from "@thermite/core/errors";
@@ -36,6 +37,60 @@ const STATIC_RELATIVE_IMPORT_RE =
 const DYNAMIC_RELATIVE_IMPORT_RE = /\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/;
 
 let esmReloadSeq = 0;
+
+const CONTROL_RESOLVE_ANCHOR_URL = import.meta.url;
+const registeredPluginRootUrls = new Set<string>();
+let pluginResolveHookInstalled = false;
+
+function isBarePackageSpecifier(specifier: string): boolean {
+  return (
+    specifier.length > 0 &&
+    !specifier.startsWith(".") &&
+    !specifier.startsWith("/") &&
+    !specifier.includes(":")
+  );
+}
+
+function isInsideRegisteredPluginRoot(parentURL: string | undefined): boolean {
+  if (!parentURL) return false;
+  for (const rootUrl of registeredPluginRootUrls) {
+    if (parentURL.startsWith(rootUrl)) return true;
+  }
+  return false;
+}
+
+/**
+ * Registers a scoped Node 22 `module.registerHooks` ESM resolve fallback so plugins loaded
+ * from an external overlay directory (e.g. `${THERMITE_DATA_DIR}/plugins/<slug>`, outside
+ * `/app/node_modules`) can still resolve Control-provided bare packages like `@thermite/core/*`
+ * and `zod`.
+ */
+function registerPluginModuleResolutionRoot(pluginDir: string): void {
+  const dirUrl = pathToFileURL(resolve(pluginDir)).href;
+  registeredPluginRootUrls.add(dirUrl.endsWith("/") ? dirUrl : `${dirUrl}/`);
+  if (pluginResolveHookInstalled) return;
+  pluginResolveHookInstalled = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        if (
+          code === "ERR_MODULE_NOT_FOUND" &&
+          isBarePackageSpecifier(specifier) &&
+          isInsideRegisteredPluginRoot(context.parentURL)
+        ) {
+          return nextResolve(specifier, { ...context, parentURL: CONTROL_RESOLVE_ANCHOR_URL });
+        }
+        throw err;
+      }
+    },
+  });
+}
 
 export type PluginSlugMutex = Readonly<{
   withLock<T>(slug: string, fn: () => Promise<T>): Promise<T>;
@@ -657,6 +712,7 @@ export async function loadPluginFromDisk(
     };
   }
 
+  registerPluginModuleResolutionRoot(pluginDir);
   const baseHref = pathToFileURL(entryPath as string).href;
   const importUrl =
     opts.cacheBust !== false

@@ -483,4 +483,99 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("overlay plugin in THERMITE_DATA_DIR/plugins outside repo resolves @thermite/core/* and zod on live install", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-plg-overlay-resolve-"));
+    const pluginDir = join(dataDir, "plugins", "overlay-core-import");
+    await mkdir(join(pluginDir, "src"), { recursive: true });
+    await writeFile(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify(
+        {
+          name: "overlay-core-import",
+          version: "1.0.0",
+          description: "Overlay plugin importing @thermite/core and zod outside node_modules.",
+          extensions: {
+            "com.usethermite": {
+              minThermite: "1.0.0",
+              category: "observability",
+              control: "./src/index.ts",
+              provides: ["dashboards.editable"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    await writeFile(
+      join(pluginDir, "src", "index.ts"),
+      [
+        'import { definePluginAction } from "@thermite/core/api";',
+        'import type { PluginApi } from "@thermite/core/plugin";',
+        'import { z } from "zod";',
+        "export function setup(t: PluginApi) {",
+        '  t.provide({ capabilities: ["dashboards.editable"], editable: true });',
+        "  t.registerActions([",
+        "    definePluginAction(",
+        "      {",
+        '        name: "overlay-core-import.ping",',
+        '        summary: "Overlay ping",',
+        '        capability: "overlay-core-import:read",',
+        "        idempotent: true,",
+        "        mcp: { readOnly: true },",
+        '        http: { method: "GET", path: "/v1/plugins/overlay-core-import/ping" },',
+        "        input: z.object({}),",
+        "        output: z.object({ ok: z.literal(true) }),",
+        "      },",
+        "      async () => ({ ok: true as const }),",
+        "    ),",
+        "  ]);",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      enablePlugins: [],
+    });
+
+    try {
+      const auth = ownerAuth();
+      const listed = await rt.server.door.execute("plugins.list", {}, auth);
+      assert.ok(
+        listed.available?.some((a) => a.name === "overlay-core-import"),
+        "overlay plugin must appear in plugins.list available",
+      );
+
+      const installed = await rt.server.door.execute(
+        "plugins.install",
+        { source: "overlay-core-import" },
+        auth,
+      );
+      assert.equal(installed.installed, true);
+      assert.equal(installed.name, "overlay-core-import");
+      assert.equal(rt.pluginHost.hasProvidedCapability("dashboards.editable"), true);
+
+      const ping = (await rt.server.door.execute("overlay-core-import.ping", {}, auth)) as {
+        ok: boolean;
+      };
+      assert.deepEqual(ping, { ok: true });
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

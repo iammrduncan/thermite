@@ -3515,7 +3515,11 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
               : `Installed ${res.name} v${res.version}${shortSha}.`,
           );
         },
-        (er) => setInstallErr(Api.errMsg(er)),
+        (er) => {
+          const msg = Api.errMsg(er);
+          setInstallErr(msg);
+          if (!fromForm) setErr(msg);
+        },
       )
       .finally(() => {
         if (fromForm) setBusy(false);
