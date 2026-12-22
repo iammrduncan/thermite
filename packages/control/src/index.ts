@@ -12,6 +12,13 @@ export * from "./kb/index.ts";
 export * from "./lib/task-scope.ts";
 export * from "./plugins/git-sync/index.ts";
 export * from "./plugins/nats/index.ts";
+export {
+  createWebPlugin,
+  WEB_PLUGIN_DEFAULTS,
+  WEB_PLUGIN_MANIFEST,
+  type WebPluginDeps,
+  type WebProvidedApi,
+} from "./plugins/web/src/index.ts";
 export * from "./providers/index.ts";
 export * from "./record/index.ts";
 export * from "./registries.ts";

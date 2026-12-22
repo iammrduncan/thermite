@@ -508,7 +508,9 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
       const hasRunnable = S.hasRunnableWorkerLane(r);
       const hasNewActivity =
         r.teacherLastCompletedAt === undefined ||
-        (r.lastWorkerActivityAt !== undefined && r.lastWorkerActivityAt > r.teacherLastCompletedAt);
+        (r.lastWorkerActivityAt !== undefined &&
+          r.lastWorkerActivityAt > r.teacherLastCompletedAt) ||
+        (r.researchRequests?.length ?? 0) > 0;
       if (
         cfg.teacherIntervalMs > 0 &&
         baseline !== undefined &&
@@ -529,9 +531,18 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
         const stEv: StoredEvent = { seq, at: t, event: trigEv };
         tickStored.push(stEv);
         tickPubs.push(buildEventPublishEffect(stEv, r.runId));
+        const consumedIds = r.researchRequests?.length
+          ? r.researchRequests.map((reqItem) => reqItem.requestId)
+          : undefined;
         r = {
           ...r,
-          teacherRun: { token, startedAt: t, leaseUntil, reason: "periodic" },
+          teacherRun: {
+            token,
+            startedAt: t,
+            leaseUntil,
+            reason: "periodic",
+            ...(consumedIds ? { consumedResearchRequestIds: consumedIds } : {}),
+          },
           teacherLastStartedAt: t,
           advisorLastAt: { ...r.advisorLastAt, teacher: t },
         };
@@ -541,6 +552,7 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
           role: "teacher",
           reason: "periodic",
           deadlineAt: leaseUntil,
+          ...(r.researchRequests?.length ? { researchRequests: r.researchRequests } : {}),
         });
         effects.push(liveEffect(`run.${r.runId}.advisor`, trigEv, r.runId, S.isPublicLiveRun(r)));
       }
@@ -2809,18 +2821,37 @@ function reducePersisted(
     }
     case "teacher.triggered": {
       if (run?.status !== "running" || run.advisorsPaused) return noop(s);
-      if (run.teacherRun !== undefined && now < run.teacherRun.leaseUntil) return noop(s);
+      const mergedRequests = S.mergePendingResearchRequests(
+        run.researchRequests,
+        e.researchRequests,
+      );
+      const leaseActive = run.teacherRun !== undefined && now < run.teacherRun.leaseUntil;
+      if (e.queueOnly === true || leaseActive) {
+        if (!e.researchRequests?.length) return noop(s);
+        const nextRun: S.RunState = {
+          ...run,
+          ...(mergedRequests.length ? { researchRequests: mergedRequests } : {}),
+        };
+        return fin("advisor", { p: { r: nextRun } });
+      }
+      const focusTopic = e.focusTopic?.trim() || undefined;
+      const consumedIds = mergedRequests.length
+        ? mergedRequests.map((reqItem) => reqItem.requestId)
+        : undefined;
       const teacherRun: T.TeacherRunLease = {
         token: e.token,
         startedAt: now,
         leaseUntil: e.leaseUntil,
         reason: e.reason,
+        ...(focusTopic ? { focusTopic } : {}),
+        ...(consumedIds ? { consumedResearchRequestIds: consumedIds } : {}),
       };
       const nextRun: S.RunState = {
         ...run,
         teacherRun,
         teacherLastStartedAt: now,
         advisorLastAt: { ...run.advisorLastAt, teacher: now },
+        ...(mergedRequests.length ? { researchRequests: mergedRequests } : {}),
       };
       const extra: Effect[] = replayingPersisted
         ? []
@@ -2832,6 +2863,8 @@ function reducePersisted(
               ...(e.targetId !== undefined ? { targetId: e.targetId } : {}),
               reason: e.reason,
               deadlineAt: e.leaseUntil,
+              ...(focusTopic ? { focusTopic } : {}),
+              ...(mergedRequests.length ? { researchRequests: mergedRequests } : {}),
             },
           ];
       return fin("advisor", { p: { r: nextRun }, extra });
@@ -2993,8 +3026,21 @@ function reducePersisted(
       const clearedTeacher =
         e.role === "teacher"
           ? (() => {
-              const { teacherRun: _dropTr, ...rest } = withDir;
-              return { ...rest, teacherLastCompletedAt: now };
+              const consumedIds = withDir.teacherRun?.consumedResearchRequestIds
+                ? new Set(withDir.teacherRun.consumedResearchRequestIds)
+                : null;
+              const { teacherRun: _dropTr, researchRequests: prevReqs, ...rest } = withDir;
+              const remainingReqs =
+                prevReqs?.length && consumedIds
+                  ? prevReqs.filter((req) => !consumedIds.has(req.requestId))
+                  : prevReqs?.length && withDir.teacherRun === undefined
+                    ? prevReqs
+                    : [];
+              return {
+                ...rest,
+                teacherLastCompletedAt: now,
+                ...(remainingReqs.length > 0 ? { researchRequests: remainingReqs } : {}),
+              };
             })()
           : withDir;
       const aud = B.evaluateAuditFinding(ctx, clearedTeacher, e);

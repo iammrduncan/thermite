@@ -553,7 +553,7 @@ export function buildPluginsRegistry(rootDir, nowIso) {
     plugins.push(entry);
   }
 
-  for (const requiredBundled of ["git-sync", "nats", "dashboards", "notebooks"]) {
+  for (const requiredBundled of ["git-sync", "nats", "dashboards", "notebooks", "web"]) {
     const found = plugins.find((p) => p.name === requiredBundled && p.bundled);
     if (!found) {
       throw new Error(

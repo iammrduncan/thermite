@@ -102,11 +102,15 @@ export function pushTeacherTrigger(
   const seq = ctx.nextSeq();
   const token = `teacher:${r.runId}:${seq}`;
   const leaseUntil = ctx.now + cfg.teacherLeaseMs;
+  const consumedIds = r.researchRequests?.length
+    ? r.researchRequests.map((reqItem) => reqItem.requestId)
+    : undefined;
   const teacherRun: T.TeacherRunLease = {
     token,
     startedAt: ctx.now,
     leaseUntil,
     reason: req.reason,
+    ...(consumedIds ? { consumedResearchRequestIds: consumedIds } : {}),
   };
   const advisorLastAt = { ...r.advisorLastAt, teacher: ctx.now };
   outSynEvents.push({
@@ -128,6 +132,7 @@ export function pushTeacherTrigger(
     ...(req.targetId !== undefined ? { targetId: req.targetId } : {}),
     reason: req.reason,
     deadlineAt: leaseUntil,
+    ...(r.researchRequests?.length ? { researchRequests: r.researchRequests } : {}),
   });
   return { ...r, teacherRun, teacherLastStartedAt: ctx.now, advisorLastAt };
 }

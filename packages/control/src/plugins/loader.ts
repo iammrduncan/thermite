@@ -27,6 +27,7 @@ export const BUILTIN_BUNDLED_PLUGIN_SLUGS: ReadonlySet<string> = new Set([
   "nats",
   "dashboards",
   "notebooks",
+  "web",
 ]);
 const FACTORY_EXPORT_RE = /^create[A-Z]\w*Plugin$/;
 const PACKAGE_PREFIX = "@thermite/plugin-";

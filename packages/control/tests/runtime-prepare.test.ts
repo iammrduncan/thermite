@@ -786,6 +786,18 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
       },
       supportsAuth: () => true,
       openSession: async (spec) => {
+        if (spec.role !== "worker") {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(): AsyncGenerator<HarnessEvent> {
+              yield { type: "text_delta", delta: "advisor-ok" };
+              yield { type: "turn_end", stopReason: "end_turn" };
+            },
+            steer: async () => ({ id: "st", mode: "queued" }),
+            cancel: async () => {},
+            close: async () => {},
+          };
+        }
         const idx = turnCount++;
         const gate = gates[idx];
         return {

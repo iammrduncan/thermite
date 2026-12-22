@@ -924,7 +924,7 @@ function makeSetupWebSection(rt) {
           }),
           h(
             "div",
-            { className: "relative w-full sm:w-56" },
+            { className: "relative w-full sm:w-44" },
             h(
               "span",
               {

@@ -68,6 +68,7 @@ function copyFixtureRepo(): string {
   copyFile("packages/control/src/plugins/git-sync/plugin.json");
   copyFile("packages/control/src/plugins/nats/plugin.json");
   copyFile("packages/control/src/plugins/notebooks/plugin.json");
+  copyFile("packages/control/src/plugins/web/plugin.json");
   copyDir("examples");
   copyFile("plugins/registry.json");
   for (const entry of readdirSync(join(REPO_ROOT, "plugins"), { withFileTypes: true })) {
@@ -95,7 +96,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /19 plugins \[4 bundled\]/);
+    assert.match(res.stdout, /20 plugins \[5 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -193,19 +194,19 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 19 plugins (15 external + 4 bundled dashboards/git-sync/nats/notebooks) preserving live minThermite and sorted by name", () => {
+  it("includes all 20 plugins (15 external + 5 bundled dashboards/git-sync/nats/notebooks/web) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 19);
+    assert.equal(pluginsReg.plugins.length, 20);
 
     const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
     assert.equal(external.length, 15);
     assert.deepEqual(
       bundled.map((p) => p.name),
-      ["dashboards", "git-sync", "nats", "notebooks"],
+      ["dashboards", "git-sync", "nats", "notebooks", "web"],
     );
 
     const sortedNames = [...pluginsReg.plugins.map((p) => p.name)].sort((a, b) =>

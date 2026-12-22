@@ -44,7 +44,7 @@ import {
   matchesNatsSubject,
 } from "@thermite/core/bus";
 import { ThermiteError } from "@thermite/core/errors";
-import { createPluginHost } from "@thermite/core/plugin";
+import { createPluginHost, PluginHookTimeoutError } from "@thermite/core/plugin";
 import { createCpuDevicePlugin } from "@thermite/runner";
 import {
   createDashboardsPlugin,
@@ -63,6 +63,10 @@ import {
   createNotebooksPlugin,
   NOTEBOOKS_PLUGIN_MANIFEST,
 } from "../packages/control/src/plugins/notebooks/src/index.ts";
+import {
+  createWebPlugin,
+  WEB_PLUGIN_MANIFEST,
+} from "../packages/control/src/plugins/web/src/index.ts";
 
 /** @typedef {import("@thermite/core/api").DoorExecutor} DoorExecutor */
 /** @typedef {import("@thermite/core/plugin").PluginSql} PluginSql */
@@ -581,8 +585,34 @@ let doorRef = null;
 let providerStoreRef;
 /** @type {import("@thermite/control").ProviderAuthCoordinator | undefined} */
 let providerAuthCoordRef;
+/** @type {import("@thermite/core/plugin").PluginHookTimeoutRunner} */
+const devWithHookTimeout = async (fn, timeoutMs) => {
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new PluginHookTimeoutError(timeoutMs)), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
+
 const pluginHost = createPluginHost({
   thermiteVersion: "1.0.0",
+  withHookTimeout: devWithHookTimeout,
+  isAllowNonAirGappedWorkers: async () => {
+    const webApi =
+      /** @type {import("../packages/control/src/plugins/web/src/index.ts").WebProvidedApi | null} */ (
+        pluginHost.getProvidedApi("web")
+      );
+    if (!webApi) return false;
+    return Boolean(await webApi.isAllowNonAirGappedWorkers().catch(() => false));
+  },
   callAction: async (name, input, grant) => {
     if (!doorRef) throw new Error("door not ready");
     return doorRef.execute(name, input, {
@@ -690,9 +720,25 @@ const loadDevNotebooksPlugin = async () => {
     description: notebooksPlugin.manifest.description,
   };
 };
+const loadDevWebPlugin = async () => {
+  if (!secretsRef) throw new Error("Secrets store not ready.");
+  const webPlugin = createWebPlugin({ now: clockNow });
+  const pluginSql = await createPluginSql(sql, webPlugin.manifest.name);
+  await pluginHost.load({
+    manifest: webPlugin.manifest,
+    setup: webPlugin.setup,
+    sql: pluginSql,
+    secrets: secretsRef.forPlugin(webPlugin.manifest.name),
+  });
+  return {
+    name: webPlugin.manifest.name,
+    version: webPlugin.manifest.version,
+    description: webPlugin.manifest.description,
+  };
+};
 
 const pluginsDir = resolvePluginsDir();
-const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards", "notebooks"]);
+const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards", "notebooks", "web"]);
 const pluginMutex = createPluginSlugMutex();
 /** @param {string} source */
 const deriveBundledOrDiskSlug = (source) => {
@@ -734,6 +780,7 @@ const ctl = await createControlServer({
     NATS_PLUGIN_MANIFEST,
     DASHBOARDS_PLUGIN_MANIFEST,
     NOTEBOOKS_PLUGIN_MANIFEST,
+    WEB_PLUGIN_MANIFEST,
   ],
   corePluginSlugs: ["dashboards", "notebooks"],
   onPluginInstall: async ({ source, settings }) => {
@@ -750,6 +797,10 @@ const ctl = await createControlServer({
     if (slug === "notebooks") {
       if (pluginHost.getPlugin("notebooks")) await pluginHost.unload("notebooks");
       return loadDevNotebooksPlugin();
+    }
+    if (slug === "web") {
+      if (pluginHost.getPlugin("web")) await pluginHost.unload("web");
+      return loadDevWebPlugin();
     }
     const effective = await resolveEffectivePluginDir(slug, {
       pluginsDir,
@@ -803,6 +854,10 @@ const ctl = await createControlServer({
     }
     if (pluginName === "notebooks") {
       await loadDevNotebooksPlugin();
+      return;
+    }
+    if (pluginName === "web") {
+      await loadDevWebPlugin();
       return;
     }
     if (!secretsRef) throw new Error("Secrets store not ready.");
@@ -2646,8 +2701,12 @@ const devNotebooks = await loadDevNotebooksPlugin();
 await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
   VALUES (${devNotebooks.name},${devNotebooks.version},${devNotebooks.description},${"bundled:notebooks"},'{}'::jsonb,TRUE)
   ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+const devWeb = await loadDevWebPlugin();
+await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+  VALUES (${devWeb.name},${devWeb.version},${devWeb.description},${"bundled:web"},'{}'::jsonb,TRUE)
+  ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
 await sql`INSERT INTO thermite_settings (section, value, updated_at)
-  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards", "notebooks"], bundledSeededSlugs: ["nats", "dashboards", "notebooks"] })}::jsonb, NOW())
+  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards", "notebooks", "web"], bundledSeededSlugs: ["nats", "dashboards", "notebooks", "web"] })}::jsonb, NOW())
   ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`;
 
 const judgeCalibration = await registerDefaultJudge(pluginHost, {

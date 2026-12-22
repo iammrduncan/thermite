@@ -463,6 +463,9 @@ export type DomainEvent =
         leaseUntil: number;
         reason: string;
         targetId?: string;
+        focusTopic?: string;
+        researchRequests?: readonly T.WorkerResearchRequest[];
+        queueOnly?: boolean;
       }
     >
   | REv<

@@ -2,7 +2,11 @@ import type { ActorRef } from "../policy/index.ts";
 import { scrubDiagnosticSecrets } from "./diagnostics.ts";
 import type { IdeaState } from "./ideas.ts";
 import type * as T from "./types.ts";
-import { DEFAULT_BREAKER_CONFIG } from "./types.ts";
+import {
+  DEFAULT_BREAKER_CONFIG,
+  MAX_PENDING_RESEARCH_REQUESTS,
+  MAX_RESEARCH_REQUEST_BYTES,
+} from "./types.ts";
 
 export type LaneStatus = "active" | "paused";
 export type HypothesisStatus = "active" | "stalled" | "settled";
@@ -110,6 +114,7 @@ export type RunState = R<
       teacherRun?: T.TeacherRunLease;
       teacherLastStartedAt?: number;
       teacherLastCompletedAt?: number;
+      researchRequests?: readonly T.WorkerResearchRequest[];
       lastWorkerActivityAt?: number;
       gitMode?: T.RunGitMode;
       gitPreflight?: T.GitPreflightResult;
@@ -440,6 +445,143 @@ export function pruneStalePauseDirectivesForLane(
     if (!d.laneId && pauseCueRe.test(d.instruction)) return false;
     return true;
   });
+}
+
+function measureUtf8Bytes(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (measureUtf8Bytes(text) <= maxBytes) return text;
+  const ellipsis = "…";
+  const ellipsisBytes = 3;
+  const budget = Math.max(0, maxBytes - ellipsisBytes);
+  let used = 0;
+  let end = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    let step = 1;
+    let charBytes = 3;
+    if (code <= 0x7f) charBytes = 1;
+    else if (code <= 0x7ff) charBytes = 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        charBytes = 4;
+        step = 2;
+      }
+    }
+    if (used + charBytes > budget) break;
+    used += charBytes;
+    end = i + step;
+    if (step === 2) i += 1;
+  }
+  return maxBytes >= ellipsisBytes ? `${text.slice(0, end)}${ellipsis}` : text.slice(0, end);
+}
+
+export function normalizeResearchQuestionKey(question: string): string {
+  return question.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+export function buildWorkerResearchRequest(input: {
+  requestId: string;
+  laneId: string;
+  attemptId?: string;
+  question: string;
+  context?: string;
+  urgency?: T.WorkerResearchRequestUrgency;
+  requestedAt?: number;
+}): T.WorkerResearchRequest {
+  const cleanQuestionRaw = scrubDiagnosticSecrets(input.question.trim()).trim();
+  const maxQuestionBytes = input.context?.trim()
+    ? Math.floor(MAX_RESEARCH_REQUEST_BYTES * 0.6)
+    : MAX_RESEARCH_REQUEST_BYTES;
+  const question = truncateUtf8Bytes(cleanQuestionRaw, maxQuestionBytes);
+  const questionBytes = measureUtf8Bytes(question);
+  let context: string | undefined;
+  if (typeof input.context === "string" && input.context.trim()) {
+    const cleanContext = scrubDiagnosticSecrets(input.context.trim()).trim();
+    const remBytes = Math.max(0, MAX_RESEARCH_REQUEST_BYTES - questionBytes);
+    if (cleanContext && remBytes > 0) {
+      context = truncateUtf8Bytes(cleanContext, remBytes);
+    }
+  }
+  const urgency: T.WorkerResearchRequestUrgency =
+    input.urgency === "low" || input.urgency === "high" ? input.urgency : "normal";
+  return Object.freeze({
+    requestId: input.requestId.trim(),
+    laneId: input.laneId.trim(),
+    ...(input.attemptId?.trim() ? { attemptId: input.attemptId.trim() } : {}),
+    question,
+    ...(context ? { context } : {}),
+    urgency,
+    ...(typeof input.requestedAt === "number" && Number.isFinite(input.requestedAt)
+      ? { requestedAt: input.requestedAt }
+      : {}),
+  });
+}
+
+export type PendingResearchRequestClassification =
+  | R<{ status: "new" }>
+  | R<{ status: "duplicate"; existing: T.WorkerResearchRequest }>
+  | R<{ status: "full"; count: number }>;
+
+export function classifyPendingResearchRequest(
+  existing: readonly T.WorkerResearchRequest[] | undefined,
+  incoming: Pick<T.WorkerResearchRequest, "requestId" | "question">,
+): PendingResearchRequestClassification {
+  const list = existing ?? [];
+  const key = normalizeResearchQuestionKey(incoming.question);
+  for (const item of list) {
+    if (
+      item.requestId === incoming.requestId ||
+      normalizeResearchQuestionKey(item.question) === key
+    ) {
+      return { status: "duplicate", existing: item };
+    }
+  }
+  if (list.length >= MAX_PENDING_RESEARCH_REQUESTS) {
+    return { status: "full", count: list.length };
+  }
+  return { status: "new" };
+}
+
+export function mergePendingResearchRequests(
+  existing: readonly T.WorkerResearchRequest[] | undefined,
+  incoming: readonly T.WorkerResearchRequest[] | undefined,
+): readonly T.WorkerResearchRequest[] {
+  const out: T.WorkerResearchRequest[] = [];
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const pushOne = (raw: T.WorkerResearchRequest) => {
+    if (out.length >= MAX_PENDING_RESEARCH_REQUESTS) return;
+    const key = normalizeResearchQuestionKey(raw.question);
+    if (!key || seenIds.has(raw.requestId) || seenKeys.has(key)) return;
+    seenIds.add(raw.requestId);
+    seenKeys.add(key);
+    out.push(buildWorkerResearchRequest(raw));
+  };
+  for (const item of existing ?? []) pushOne(item);
+  for (const item of incoming ?? []) pushOne(item);
+  return out;
 }
 
 export const ensureLane = (run: RunState, laneId: string): LaneState =>

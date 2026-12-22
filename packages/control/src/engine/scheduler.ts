@@ -128,6 +128,8 @@ type AdvOut = {
   answerGrade?: M.AnswerGrade;
   sessionId?: string;
   sessionIds?: readonly string[];
+  skipped?: boolean;
+  skipReason?: string;
 };
 export type AdvisorOutput = R<AdvOut>;
 type AdvRet = AdvisorOutput | null | undefined;
@@ -2291,10 +2293,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     return `${text.slice(0, half)}\n... [${text.length - half * 2} chars omitted] ...\n${text.slice(-half)}`;
   };
 
-  async function dispatch(event: M.DomainEvent, depth = 0): Promise<M.ReduceResult> {
-    const res = await deps.record.dispatch(event);
-    if (deps.effectsManagedByRecord) return res;
-    for (const ef of res.effects) {
+  let researchReqSeq = 0;
+
+  async function processEffects(effects: readonly M.Effect[], depth: number): Promise<void> {
+    for (const ef of effects) {
       if (ef.kind === "persist_pg")
         for (const s of ef.events) await deps.pluginHost.emitEvent(s.event);
       else if (ef.kind === "sync_git" && deps.onGitSync) {
@@ -2304,6 +2306,23 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (advRun?.status !== "running" || advRun.advisorsPaused) continue;
         const out = await deps.onAdvisor(ef, st());
         if (!out) continue;
+        if (out.skipped) {
+          if (ef.role === "teacher") {
+            const latestTeacherRun = st().runs[ef.runId]?.teacherRun;
+            if (latestTeacherRun) {
+              await dispatch(
+                {
+                  type: "teacher.timed_out",
+                  runId: ef.runId,
+                  token: latestTeacherRun.token,
+                  reason: out.skipReason ?? "hook_skipped",
+                },
+                depth + 1,
+              );
+            }
+          }
+          continue;
+        }
         const { runId, role, targetId } = ef;
         await dispatch({ type: "advisor.completed", runId, role, targetId, ...out }, depth + 1);
         if (role === "reviewer" && advRun.mode === "research" && targetId && out.answerGrade) {
@@ -2352,6 +2371,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
       }
     }
+  }
+
+  async function dispatch(event: M.DomainEvent, depth = 0): Promise<M.ReduceResult> {
+    const res = await deps.record.dispatch(event);
+    if (deps.effectsManagedByRecord) return res;
+    await processEffects(res.effects, depth);
     return res;
   }
   const requireJudge = (judgeId?: string) => {
@@ -5052,6 +5077,136 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               },
             });
           }
+
+          // 7. request_research (REQ-133 — non-blocking air-gap-safe research request to Teacher)
+          if (!run.advisorsPaused && M.resolveBreakerConfig(run.config).teacherIntervalMs > 0) {
+            extraTools.push({
+              name: "request_research",
+              description:
+                "Ask Teacher asynchronously to research an external specification, library API, paper, or documentation question and save verified URL-cited notes to research/ in the Knowledge Base. Non-blocking: returns immediately so you can keep working while air-gapped.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  question: { type: "string", minLength: 1, maxLength: 600 },
+                  context: { type: "string", maxLength: 600 },
+                  urgency: { type: "string", enum: ["low", "normal", "high"] },
+                },
+                required: ["question"],
+                additionalProperties: false,
+              },
+              idempotent: true,
+              writes: false,
+              async execute(input) {
+                const liveRun = st().runs[runId];
+                if (liveRun?.status !== "running") {
+                  throw new ThermiteError("CONFLICT", `Run "${runId}" is not running.`);
+                }
+                if (
+                  liveRun.advisorsPaused ||
+                  M.resolveBreakerConfig(liveRun.config).teacherIntervalMs <= 0
+                ) {
+                  return {
+                    queued: false,
+                    reason: "teacher_unavailable",
+                    note: "Teacher is currently paused or disabled for this run. Continue working using repository files and existing KB notes.",
+                  };
+                }
+                const o = of(input ?? {});
+                const question = str(o.question).trim();
+                if (!question) {
+                  throw new ThermiteError(
+                    "VALIDATION_ERROR",
+                    "request_research requires a non-empty question.",
+                  );
+                }
+                const rawContext = str(o.context).trim() || undefined;
+                const rawUrgency = str(o.urgency).trim();
+                const urgency: M.WorkerResearchRequestUrgency =
+                  rawUrgency === "low" || rawUrgency === "high" ? rawUrgency : "normal";
+                const nowMs = now();
+                const requestId = `rr_${nowMs.toString(36)}_${++researchReqSeq}`;
+                const baseReq = M.buildWorkerResearchRequest({
+                  requestId,
+                  laneId,
+                  attemptId,
+                  question,
+                  ...(rawContext ? { context: rawContext } : {}),
+                  urgency,
+                  requestedAt: nowMs,
+                });
+                const cls = M.classifyPendingResearchRequest(liveRun.researchRequests, baseReq);
+                if (cls.status === "duplicate") {
+                  return {
+                    queued: true,
+                    deduplicated: true,
+                    requestId: cls.existing.requestId,
+                    note: "An equivalent research request is already queued for Teacher. Continue working in the meantime.",
+                  };
+                }
+                if (cls.status === "full") {
+                  return {
+                    queued: false,
+                    reason: "limit_reached",
+                    maxPending: M.MAX_PENDING_RESEARCH_REQUESTS,
+                    pendingCount: cls.count,
+                    note: `Up to ${M.MAX_PENDING_RESEARCH_REQUESTS} research requests may be queued at once. Continue working while Teacher processes existing requests.`,
+                  };
+                }
+                const hookRes = await deps.pluginHost
+                  .runHooks("worker.research_requested", {
+                    runId,
+                    laneId,
+                    attemptId,
+                    request: baseReq,
+                  })
+                  .catch(() => null);
+                const mergedContext = hookRes?.extraPrompt
+                  ? baseReq.context
+                    ? `${baseReq.context}\n${hookRes.extraPrompt}`
+                    : hookRes.extraPrompt
+                  : baseReq.context;
+                const finalReq =
+                  mergedContext !== baseReq.context
+                    ? M.buildWorkerResearchRequest({
+                        requestId: baseReq.requestId,
+                        laneId: baseReq.laneId,
+                        attemptId: baseReq.attemptId,
+                        question: baseReq.question,
+                        context: mergedContext,
+                        urgency: baseReq.urgency,
+                        requestedAt: baseReq.requestedAt,
+                      })
+                    : baseReq;
+                const focusTopic = hookRes?.topicOverride ?? finalReq.question;
+                const suppressTrigger = hookRes?.suppressTrigger === true;
+                const latestRun = st().runs[runId] ?? liveRun;
+                const leaseActive =
+                  latestRun.teacherRun !== undefined && nowMs < latestRun.teacherRun.leaseUntil;
+                const cfg = M.resolveBreakerConfig(latestRun.config);
+                const token = `teacher:${runId}:research:${nowMs.toString(36)}:${researchReqSeq}`;
+                const res = await deps.record.dispatch({
+                  type: "teacher.triggered",
+                  runId,
+                  token,
+                  leaseUntil: nowMs + cfg.teacherLeaseMs,
+                  reason: "worker_research_request",
+                  targetId: laneId,
+                  focusTopic,
+                  researchRequests: [finalReq],
+                  ...(suppressTrigger ? { queueOnly: true } : {}),
+                });
+                if (!deps.effectsManagedByRecord && res.effects.length > 0) {
+                  void processEffects(res.effects, 1).catch(() => undefined);
+                }
+                return {
+                  queued: true,
+                  requestId: finalReq.requestId,
+                  teacherTriggered: !suppressTrigger && !leaseActive,
+                  note: "Teacher will research this asynchronously and save findings to research/ in the KB. Continue working in the meantime.",
+                };
+              },
+            });
+          }
         }
 
         const baseSessionTools = [
@@ -5070,7 +5225,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           explicitCampaignExtensions: req.campaignExtensions,
           baseTools: baseSessionTools,
         });
-        const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now(), allowedPaths);
+        const rawBaseInstr = buildTurnInstructions(
+          req.instructions,
+          run,
+          laneId,
+          now(),
+          allowedPaths,
+        );
+        const hasRequestResearch = extraTools.some((t) => t.name === "request_research");
+        const baseInstr = hasRequestResearch
+          ? `${rawBaseInstr.trimEnd()}\n\nIf you need external documentation, API specs, papers, or library verification, call request_research({ question, context?, urgency? }) — Teacher will research asynchronously and save verified URL-cited notes to research/ in the KB while you keep working.`
+          : rawBaseInstr;
         const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
         const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
         const t1 = {

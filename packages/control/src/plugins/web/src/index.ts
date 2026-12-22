@@ -918,6 +918,42 @@ export function createWebPlugin(deps?: WebPluginDeps): {
       },
     });
 
+    // -------------------------------------------------------------------------
+    // 5. Teacher Lifecycle Hook (`teacher.before_round`)
+    // -------------------------------------------------------------------------
+    t.registerHook(
+      "teacher.before_round",
+      async (input) => {
+        if (await t.isOfflineMode()) return undefined;
+        const [settings, records] = await Promise.all([store.getSettings(), store.listProviders()]);
+        const byId = new Map(records.map((r) => [r.providerId, r]));
+        const searchChain = resolveActiveSearchChain(settings, byId);
+        const fetchChain = resolveActiveFetchChain(settings, byId);
+        const capabilities =
+          searchChain.length > 0
+            ? `web_search/web_research (${searchChain.join(" -> ")}) and web_fetch (${fetchChain.join(" -> ")})`
+            : `web_fetch (${fetchChain.join(" -> ")}; no external search provider configured yet)`;
+        const parts: string[] = [
+          `Bundled web plugin active: ${capabilities} (max ${settings.maxCallsPerTurn} calls/turn).`,
+        ];
+        if (input.reason === "kickoff") {
+          parts.push(
+            "Kickoff pass: verify unfamiliar external APIs, specifications, papers, or repositories against primary sources and distill URL-cited findings into concise research/*.md KB notes via kb_write so workers start grounded.",
+          );
+        } else if (input.pendingRequests.length > 0 || input.focusTopic) {
+          parts.push(
+            "Prioritize answering the pending worker research requests and focus topic with primary-source verification, saving concise URL-cited notes under research/*.md via kb_write (never dump raw unedited web pages to KB).",
+          );
+        } else {
+          parts.push(
+            "When external verification helps unblock workers, verify against primary sources and save concise URL-cited notes under research/*.md via kb_write.",
+          );
+        }
+        return { extraPrompt: parts.join(" ") };
+      },
+      { priority: 50 },
+    );
+
     const provided: WebProvidedApi = {
       manifest: WEB_PLUGIN_MANIFEST,
       store,

@@ -5024,6 +5024,59 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(laneId !== undefined ? { laneId } : {}),
       };
     },
+    "runs.trigger_teacher": async ({ runId, topic, laneId }, { nowMs }) => {
+      const run = reqRun(runId);
+      check(
+        run.status === "running",
+        "CONFLICT",
+        `Run "${runId}" is ${run.status} and cannot trigger Teacher.`,
+      );
+      check(!run.advisorsPaused, "CONFLICT", `Advisors are paused on run "${runId}".`);
+      if (laneId !== undefined) {
+        check(
+          M.isConfiguredWorkerLaneId(run, laneId),
+          "VALIDATION_ERROR",
+          `Lane "${laneId}" is not a valid worker lane on run "${runId}".`,
+        );
+      }
+      if (run.teacherRun !== undefined && nowMs < run.teacherRun.leaseUntil) {
+        return {
+          triggered: false,
+          runId,
+          reason: "already_running",
+          token: run.teacherRun.token,
+        };
+      }
+      const cleanTopic = topic?.trim() || undefined;
+      const reason = cleanTopic ? "manual_topic" : "manual";
+      const cfg = M.resolveBreakerConfig(run.config);
+      const token = `teacher:${runId}:manual:${nowMs.toString(36)}:${randomBytes(3).toString("hex")}`;
+      const leaseUntil = nowMs + cfg.teacherLeaseMs;
+      const res = await disp({
+        type: "teacher.triggered",
+        runId,
+        token,
+        leaseUntil,
+        reason,
+        ...(laneId !== undefined ? { targetId: laneId } : {}),
+        ...(cleanTopic ? { focusTopic: cleanTopic } : {}),
+      });
+      const updated = res.state.runs[runId];
+      if (updated?.teacherRun && updated.teacherRun.token !== token) {
+        return {
+          triggered: false,
+          runId,
+          reason: "already_running",
+          token: updated.teacherRun.token,
+        };
+      }
+      return {
+        triggered: true,
+        runId,
+        reason,
+        token,
+      };
+    },
     "ideas.list": ({
       runId,
       status,

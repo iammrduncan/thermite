@@ -17,7 +17,14 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
 type Ef<K, P> = Readonly<{ kind: K } & P>;
 type REf<K, P> = Readonly<{ kind: K; runId: string } & P>;
 type Hdr = Readonly<Record<string, string>>;
-type Adv = { role: T.AdvisorRole; targetId?: string; reason: string; deadlineAt: number };
+type Adv = {
+  role: T.AdvisorRole;
+  targetId?: string;
+  reason: string;
+  deadlineAt: number;
+  focusTopic?: string;
+  researchRequests?: readonly T.WorkerResearchRequest[];
+};
 
 export type Effect =
   | Ef<"persist_pg", { events: readonly StoredEvent[]; projections: readonly T.ProjectionOp[] }>

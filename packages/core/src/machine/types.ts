@@ -113,6 +113,19 @@ export const STAGE1_NO_SUBMIT_TURNS = 4 as const;
 export const STAGE1_IDENTICAL_PREVIEW_ERROR_STREAK = 3 as const;
 export const STAGE2_NO_SUBMIT_TURNS = 8 as const;
 export const STAGE2_IDENTICAL_PREVIEW_ERROR_STREAK = 6 as const;
+export const MAX_PENDING_RESEARCH_REQUESTS = 5 as const;
+export const MAX_RESEARCH_REQUEST_BYTES = 1_024 as const;
+
+export type WorkerResearchRequestUrgency = "low" | "normal" | "high";
+export type WorkerResearchRequest = Readonly<{
+  requestId: string;
+  laneId: string;
+  attemptId?: string;
+  question: string;
+  context?: string;
+  urgency?: WorkerResearchRequestUrgency;
+  requestedAt?: number;
+}>;
 
 export type LaneWorkingPhase =
   | "idle"
@@ -583,6 +596,8 @@ export type TeacherRunLease = R<{
   startedAt: number;
   leaseUntil: number;
   reason: string;
+  focusTopic?: string;
+  consumedResearchRequestIds?: readonly string[];
 }>;
 export type JobHiddenRepoSpec = R<{
   repoUrl: string;

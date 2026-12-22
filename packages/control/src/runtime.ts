@@ -91,6 +91,8 @@ import {
   isSafeBuildCacheVolumeName,
   type MachineArtifactOpRequest,
   type MachineArtifactOpResult,
+  PluginHookTimeoutError,
+  type PluginHookTimeoutRunner,
   type PluginHost,
   type PluginManifest,
   type PluginSetup,
@@ -160,6 +162,7 @@ import {
   evaluateGuards,
   extractCampaignExtensions,
   extractExtraMetrics,
+  extractSafeManifestMeta,
   fetchAndArchiveSeeds,
   formatModelSpecLabel,
   type HarnessModelConfig,
@@ -232,6 +235,11 @@ import {
   type NatsPrincipalEntry,
 } from "./plugins/nats/index.ts";
 import { createNotebooksPlugin, NOTEBOOKS_PLUGIN_MANIFEST } from "./plugins/notebooks/src/index.ts";
+import {
+  createWebPlugin,
+  WEB_PLUGIN_MANIFEST,
+  type WebProvidedApi,
+} from "./plugins/web/src/index.ts";
 import {
   createProviderModelCache,
   createProviderStore,
@@ -7861,6 +7869,71 @@ export async function bootControlRuntime(
     };
 
     const pendingResumes = new Set<Promise<unknown>>();
+    const runStartedHookFired = new Set<string>();
+    const scheduleRunStartedKickoff = (runId: string) => {
+      if (closed || runStartedHookFired.has(runId)) return;
+      runStartedHookFired.add(runId);
+      void rootScope.spawn(
+        `run-started-hook:${runId}`,
+        async () => {
+          if (closed || !recordRef || !realPluginHost) return;
+          const rec = recordRef;
+          const liveRun = rec.getState().runs[runId];
+          if (liveRun?.status !== "running") return;
+          const meta = extractSafeManifestMeta(liveRun.campaignYaml);
+          const hasActiveWebTools =
+            !(await isOfflineMode().catch(() => true)) &&
+            Boolean(realPluginHost.getPlugin("web")) &&
+            meta.extensions?.web?.enabled !== false;
+          const hookRes = await realPluginHost
+            .runHooks(
+              "run.started",
+              {
+                runId,
+                campaignId: liveRun.campaignId,
+                mode: liveRun.mode,
+                ...(meta.objective ? { objective: meta.objective } : {}),
+                hasActiveWebTools,
+              },
+              {
+                onError: (failure) => {
+                  if (!closed) {
+                    log(
+                      `plugin hook ${failure.hookId} (${failure.event}) failed: ${failure.error}`,
+                    );
+                  }
+                },
+              },
+            )
+            .catch(() => null);
+          if (closed || !hookRes?.triggerTeacher) return;
+          const curRun = rec.getState().runs[runId];
+          if (curRun?.status !== "running" || curRun.advisorsPaused) return;
+          const nowMs = clock.now();
+          if (curRun.teacherRun !== undefined && nowMs < curRun.teacherRun.leaseUntil) return;
+          const hasEnabledProvider = (await providerStore.listProviders().catch(() => [])).some(
+            (p) => p.enabled,
+          );
+          if (!hasEnabledProvider) return;
+          const cfg = resolveBreakerConfig(curRun.config);
+          await rec
+            .dispatch({
+              type: "teacher.triggered",
+              runId,
+              token: `teacher:${runId}:kickoff:${nowMs.toString(36)}:${randomBytes(3).toString("hex")}`,
+              leaseUntil: nowMs + cfg.teacherLeaseMs,
+              reason: hookRes.triggerTeacher.reason,
+              ...(hookRes.triggerTeacher.topic ? { focusTopic: hookRes.triggerTeacher.topic } : {}),
+            })
+            .catch(() => undefined);
+        },
+        {
+          onError: (err) => {
+            if (!closed) log(`run-started hook error (${runId}): ${errMsg(err)}`);
+          },
+        },
+      );
+    };
     const onPersistedEvents = async (
       events: readonly { readonly event: Parameters<ControlRecord["dispatch"]>[0] }[],
       postState: ControlState,
@@ -7872,7 +7945,10 @@ export async function bootControlRuntime(
             if (p.manifest?.score?.metric) runScoreMetric.set(ev.runId, p.manifest.score.metric);
           }
           if (ev.initialStatus === "bootstrapping") startBootstrapLoop(ev.runId);
-          else startRunLoop(ev.runId);
+          else {
+            startRunLoop(ev.runId);
+            scheduleRunStartedKickoff(ev.runId);
+          }
         } else if (ev.type === "run.bootstrap_retry") {
           const existing = bootstrapSlots.get(ev.runId);
           if (existing && existing.state !== "idle") {
@@ -7885,6 +7961,7 @@ export async function bootControlRuntime(
           stopBootstrapLoop(ev.runId, "confirmed");
           runLiveBuffer.clear(ev.runId);
           startRunLoop(ev.runId);
+          scheduleRunStartedKickoff(ev.runId);
         } else if (ev.type === "run.status_changed") {
           if (ev.status === "running") {
             runsAwaitingBootReconnect.delete(ev.runId);
@@ -8471,6 +8548,23 @@ export async function bootControlRuntime(
         if (closed) return;
         if (!out) {
           failReason = "advisor returned no output";
+          return;
+        }
+        if (out.skipped) {
+          if (ef.role === "teacher") {
+            const activeTeacher = rec.getState().runs[ef.runId]?.teacherRun;
+            if (activeTeacher) {
+              await rec
+                .dispatch({
+                  type: "teacher.timed_out",
+                  runId: ef.runId,
+                  token: activeTeacher.token,
+                  reason: out.skipReason ?? "hook_skipped",
+                })
+                .catch(() => undefined);
+            }
+          }
+          completed = true;
           return;
         }
         await rec.dispatch({
@@ -9167,6 +9261,20 @@ export async function bootControlRuntime(
             }),
         },
       ],
+      [
+        WEB_PLUGIN_MANIFEST.name,
+        {
+          manifest: WEB_PLUGIN_MANIFEST,
+          defaultEnabled: true,
+          core: false,
+          create: () =>
+            createWebPlugin({
+              ...(opts.fetch ? { fetch: opts.fetch } : {}),
+              ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+              now: () => clock.now(),
+            }),
+        },
+      ],
     ]);
     const corePluginSlugs = [...BUNDLED_PLUGINS.values()]
       .filter((b) => b.core === true)
@@ -9544,10 +9652,37 @@ export async function bootControlRuntime(
       if (copy.scope) Object.freeze(copy.scope);
       return Object.freeze(copy);
     };
+    const withHookTimeout: PluginHookTimeoutRunner = async <T>(
+      fn: () => Promise<T>,
+      timeoutMs: number,
+    ): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new PluginHookTimeoutError(timeoutMs));
+            }, timeoutMs);
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    const isAllowNonAirGappedWorkers = async (): Promise<boolean> => {
+      if (await isOfflineMode().catch(() => true)) return false;
+      const webApi = realPluginHost?.getProvidedApi<WebProvidedApi>("web");
+      if (!webApi) return false;
+      return Boolean(await webApi.isAllowNonAirGappedWorkers().catch(() => false));
+    };
     const rawPluginHost = createPluginHost({
       thermiteVersion: THERMITE_VERSION.replace(/-.+$/, ""),
       localUrl: serverUrl,
       isOfflineMode,
+      isAllowNonAirGappedWorkers,
+      withHookTimeout,
       verifyGrant: (g) => activeCallerGrants.has(g),
       callAction: async <N extends CoreActionName>(
         name: N,
@@ -9597,6 +9732,19 @@ export async function bootControlRuntime(
       },
     };
     realPluginHost = pluginHost;
+
+    // Register Core default Teacher kickoff hook through the same t.registerHook pipeline so plugins
+    // can customize priority/topic or observe run.started cleanly (REQ-134).
+    pluginHost.registerCoreHook(
+      "run.started",
+      (input) => {
+        const liveRun = recordRef?.getState().runs[input.runId];
+        if (liveRun?.status !== "running" || liveRun.advisorsPaused) return undefined;
+        if (resolveBreakerConfig(liveRun.config).teacherIntervalMs <= 0) return undefined;
+        return { triggerTeacher: { reason: "kickoff" } };
+      },
+      { priority: 100 },
+    );
 
     const cal = await registerDefaultJudge(
       pluginHost,

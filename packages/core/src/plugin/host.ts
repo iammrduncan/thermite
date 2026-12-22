@@ -496,6 +496,8 @@ export function createPluginHost(opts: PluginHostOptions) {
     load,
     unload,
     getPlugin: (name: string) => loaded.get(name)?.manifest ?? null,
+    getProvidedApi: <U = Record<string, unknown>>(name: string) =>
+      (loaded.get(name)?.api as U | null) ?? null,
     emitEvent: async (ev: DomainEvent) => {
       for (const s of [...eventSubs])
         if (s.filter === "*" || s.filter === ev.type) await s.handler(ev);

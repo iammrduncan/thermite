@@ -1,7 +1,13 @@
 import { ThermiteError } from "../errors.ts";
-import type { RunMode } from "../machine/index.ts";
+import type {
+  RunMode,
+  WorkerResearchRequest,
+  WorkerResearchRequestUrgency,
+} from "../machine/index.ts";
 import { scrubLogText, sliceUtf8HeadTail } from "../telemetry/redact.ts";
 import { utf8ByteLength } from "../telemetry/types.ts";
+
+export type { WorkerResearchRequest, WorkerResearchRequestUrgency };
 
 type R<T> = Readonly<T>;
 type P<T> = Promise<T>;
@@ -21,16 +27,6 @@ export const MAX_PLUGIN_HOOK_TIMEOUT_MS = 60_000;
 export const MAX_HOOK_EXTRA_PROMPT_BYTES = 4_096;
 export const MAX_HOOK_TEXT_FIELD_BYTES = 512;
 
-export type WorkerResearchRequestUrgency = "low" | "normal" | "high";
-export type WorkerResearchRequest = R<{
-  requestId: string;
-  laneId: string;
-  attemptId?: string;
-  question: string;
-  context?: string;
-  urgency?: WorkerResearchRequestUrgency;
-  requestedAt?: number;
-}>;
 export type PluginHookTriggerTeacher = R<{ reason: string; topic?: string }>;
 
 export type PluginHookPayloads = R<{

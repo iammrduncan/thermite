@@ -1577,7 +1577,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
           models: { default: { providerId: prov.id, modelId: "test-model" } },
           resources: { machines: [{ machineId, deviceIds: ["cpu-0"] }] },
           parallelism: { workerLanes: 1 },
-          teacherIntervalMs: 0,
+          configOverrides: { teacherIntervalMs: 0 },
         },
         auth,
       );
@@ -1857,7 +1857,7 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
             pools: [{ poolId: "shared-cpu", role: "shared", machineId, deviceIds: ["cpu-0"] }],
           },
           parallelism: { workerLanes: 1 },
-          teacherIntervalMs: 0,
+          configOverrides: { teacherIntervalMs: 0 },
         },
         auth,
       );

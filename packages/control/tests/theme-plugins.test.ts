@@ -177,7 +177,11 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
         const listed0 = await rt1.server.door.execute("plugins.list", {}, auth);
         assert.deepEqual(
           listed0.plugins.filter(
-            (p) => p.name !== "nats" && p.name !== "dashboards" && p.name !== "notebooks",
+            (p) =>
+              p.name !== "nats" &&
+              p.name !== "dashboards" &&
+              p.name !== "notebooks" &&
+              p.name !== "web",
           ),
           [],
         );

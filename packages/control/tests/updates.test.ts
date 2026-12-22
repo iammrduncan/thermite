@@ -426,7 +426,7 @@ describe("Wave B: Writable plugin overlay, plugins.list, plugins.update, and rol
 
     try {
       // Bundled plugins are NEVER overlaid even if attacker drops a 9.9.9 dir into dataDir/plugins/
-      for (const bundledSlug of ["git-sync", "nats", "dashboards"] as const) {
+      for (const bundledSlug of ["git-sync", "nats", "dashboards", "notebooks", "web"] as const) {
         assert.ok(BUILTIN_BUNDLED_PLUGIN_SLUGS.has(bundledSlug));
         await writePluginDir(
           overlayRoot,
