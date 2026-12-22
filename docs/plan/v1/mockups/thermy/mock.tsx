@@ -4201,50 +4201,10 @@ function ThermySetupSection({ navigate }: { navigate?: (hash: string) => void })
                 </M.HairlineList>
               )}
 
-              <M.Group
-                title="Add from repository"
-                about="Install any fxbot plugin package or skill directly from a GitHub repository."
-              >
-                <form
-                  className="flex flex-wrap items-center gap-2"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const clean = repoUrl.trim();
-                    if (!clean) return;
-                    const slug = clean.split("/").filter(Boolean).pop()?.replace(/\.git$/, "") || "custom-plugin";
-                    setStore((prev) => ({
-                      ...prev,
-                      botPlugins: [
-                        ...prev.botPlugins,
-                        {
-                          id: `fx_custom_${Date.now().toString(36)}`,
-                          name: slug,
-                          kind: "code",
-                          summary: `Installed from ${clean}.`,
-                          meta: "Code · Custom repo",
-                          enabled: true,
-                          installed: true,
-                          source: "Listed",
-                        },
-                      ],
-                    }));
-                    setRepoUrl("");
-                    setPluginView("installed");
-                    notifySaved(`Installed ${slug} from repository.`);
-                  }}
-                >
-                  <M.TextInput
-                    aria-label="GitHub repository URL"
-                    placeholder="owner/repo or https://github.com/owner/repo"
-                    value={repoUrl}
-                    onChange={(e) => setRepoUrl(e.target.value)}
-                    className="h-8.5 min-w-[260px] flex-1 text-xs"
-                  />
-                  <P.Button type="submit" size="sm" variant="outline" disabled={!repoUrl.trim()}>
-                    Install
-                  </P.Button>
-                </form>
-              </M.Group>
+              <p className="text-xs text-quiet">
+                Only vetted first-class fxbot plugins are available here. Arbitrary third-party code
+                repositories are disabled.
+              </p>
             </div>
           )}
         </div>

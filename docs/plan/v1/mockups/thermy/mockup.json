@@ -232,15 +232,15 @@
       "paths": [
         "#/setup/thermy"
       ],
-      "title": "Setup › Thermy — General, Full fxbot Bot Plugins & Memories",
+      "title": "Setup › Thermy — General, First-Class fxbot Plugins & Memories",
       "surface": "packages/ui/src/app/SetupView.tsx (setup.section slot)",
       "slots": [
         "setup.section"
       ],
-      "whatChanges": "Three clean Magnesium tabs: General (model, effort, instructions, Ask/Auto/Yolo permissions + allow rules), Bot plugins (Installed switches + Browse fxbot registry / MCP / skills.sh + Add from repository), and Memories.",
-      "why": "True full fxbot bot configuration inside Thermite.",
+      "whatChanges": "Three clean Magnesium tabs: General (model, effort, instructions, Ask/Auto/Yolo permissions + allow rules), Bot plugins (Installed switches + Browse allowlisted first-class fxbot plugins/MCP/skills — arbitrary third-party code repos disabled), and Memories.",
+      "why": "Full first-class fxbot configuration inside Thermite without untrusted third-party code plugins.",
       "checks": [
-        "Open Bot plugins, toggle plugins, and install discord or a custom GitHub repo from Browse."
+        "Open Bot plugins, toggle plugins, and install allowlisted official plugins like discord from Browse."
       ]
     },
     {
