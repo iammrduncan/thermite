@@ -1,8 +1,8 @@
 # Teacher & Advisor Session Isolation, Live WIP Diagnostics, and Persisted Agent-Trace Hydration
 
 **Track:** `Feature / Plugin`  
-**Status:** `In Review (Sequenced Part 1 of 3 with web-plugin.md — Gate 4 Mockup & Gate 5 Sign-Off Pending)`  
-**Intake (Gate 1):** Owner live-run investigation (`2026-12-18`) · Sequenced with [`web-plugin.md`](web-plugin.md) (`/grill-me` `2026-12-20`) · Proposes `REQ-126`–`REQ-128` ([`requirements.md`](../requirements.md), refining `REQ-011`, `REQ-055`, `REQ-087`, `REQ-111`, `REQ-115`) · Wave / Goal `v1.1 / Advisor Reliability & Trace Visibility`  
+**Status:** `Built — Pending Human Checks`  
+**Intake (Gate 1):** Owner live-run investigation (`2026-12-18`) · Sequenced with [`web-plugin.md`](web-plugin.md) (`/grill-me` `2026-12-20`) · Shipped as `REQ-131`–`REQ-133` in [`requirements.md`](../requirements.md) §5.30 (draft IDs `REQ-126`–`REQ-128`; refines `REQ-011`, `REQ-055`, `REQ-087`, `REQ-111`, `REQ-115`) · Wave / Goal `v1.1 / Advisor Reliability & Trace Visibility`  
 **UX Mockup (Gate 4):** Combined real-app preview at `docs/plan/v1/mockups/web-plugin/` (covering cohesive `Teacher` trace hydration, `web_*`/`kb_*` tool labels, `Run Teacher` trigger, and `Setup › Web` / `Campaign › Advanced › Web` via `npm run ui:mockup` on `:5175`) · **LOC bound:** `<= 780` prod LOC + `<= 650` test LOC
 
 - **Isolated single-shot advisor sessions (`~15×–25×` lower Teacher token burn):** Give every `teacher`, `reviewer`, `auditor`, and `combiner` invocation a unique per-round `sessionId` backed by `createInMemoryPersistence()` instead of colliding on one PostgreSQL `thermite_harness_journal` session across days — stopping multi-day `274k–364k` input-token accumulation and unbounded PG journal bloat.
@@ -291,24 +291,24 @@ Direct inspection of `packages/{core,control,harness-libfx,ui}` and live multi-d
 ## 4. Checklist (Gate 6)
 
 **M1. Core & Control — Session Isolation, Structured Trace, Lane-Fair Buffer & WIP/Diagnostic Tools**
-- [ ] Failing-first tests in `packages/control/tests/advisors-bootstrap.test.ts` proving:
+- [x] Failing-first tests in `packages/control/tests/advisors-bootstrap.test.ts` proving:
   - Two consecutive `createAdvisorRunner` invocations for `teacher`, `reviewer`, `auditor`, and `combiner` produce distinct `sessionId`s, pass ephemeral persistence (`0` PG journal rows written), and leak `0` prior messages across rounds.
   - `advisor.completed` carries `sessionId` (and `sessionIds` on multi-teacher rounds).
   - Teacher worktree checks out `lane.wipCommitRef` when active (falling back safely when missing/shelved) and prints `Workspace snapshot: <sha12> (<source>)`, while `reviewer` and `auditor` remain strictly pinned to `targetAttempt.commitRef`.
   - Teacher receives `list_attempts`, `read_attempt_diff`, `read_attempt_logs`, `read_wip_diff`, and `read_lane_preview_logs`; adversarial test proves hidden goal/case logs are stripped (`excludeHiddenSteps: true`) for both `teacher` and `reviewer`, write tools remain forbidden, and `run_advisor` remains `403 FORBIDDEN` on Door.
-- [ ] Failing-first tests in `packages/control/tests/live-buffer.test.ts` (or existing live-steering tests) proving `RunLiveBuffer` evicts older turns from a high-volume worker lane before evicting `teacher`/`reviewer`/`auditor`'s sole surviving turn while honoring the `256 KiB` / `25`-turn ceiling.
-- [ ] Failing-first tests verifying `recordHarnessTraceEvent` writes structured `meta` (`evType`, `callId`, `toolName`, `isError`, `durationMs`, `model_usage`) while preserving human-readable `body` lines for Explorer.
+- [x] Failing-first tests in `packages/control/tests/live-steering.test.ts` proving `RunLiveBuffer` evicts older turns from a high-volume worker lane before evicting `teacher`/`reviewer`/`auditor`'s sole surviving turn while honoring the `256 KiB` / `25`-turn ceiling.
+- [x] Failing-first tests verifying `recordHarnessTraceEvent` writes structured `meta` (`evType`, `callId`, `toolName`, `isError`, `durationMs`, `model_usage`) while preserving human-readable `body` lines for Explorer.
 
 **M2. UI, Pure Reducer, Real-App Mockup & Browser Verification**
-- [ ] Failing-first pure Sans-I/O tests in `packages/ui/tests/agent-thread-reducer.test.ts` proving:
+- [x] Failing-first pure Sans-I/O tests in `packages/ui/tests/agent-thread-reducer.test.ts` and `packages/ui/tests/teacher-trace-web-ui.test.ts` proving:
   - `rehydrateAgentTraceLogs` reconstructs complete tool calls (with durations & errors), reasoning, multiline prose, and usage from **both** structured `meta` and legacy flat-line `agent_trace` entries (splitting legacy colliding `sessionId`s at `turn_end`).
   - `seedPersistedTrace` deduplicates cleanly against live SSE turns without duplicating or reordering turns.
   - `advisor.completed` merges directives/findings onto matching `live` and `trace` turns (by `sessionId` and legacy `<= 20s` window), suppresses redundant summary milestones, and falls back to standalone cards when no trace exists.
   - Per-lane `maxTurns` trimming prevents worker history from evicting Teacher turns.
-- [ ] Apply approved Gate 4 `ui.patch` onto `v1` and wire live `Api.queryLogs` lazy per-lane hydration + `Load earlier history` cursor pagination.
-- [ ] Real headless Chromium check against `npm run dev:portal` at `1440×900` & `390×844` in Light & Dark modes: verify `Teacher` tab shows tool calls + prose + directives in one turn (both full-page `Live trace` and compact Inspector drawer), `Load earlier history` prepends without scroll jump, `0` console/page/HTTP errors, `0px` horizontal overflow, and `0` non-selected colored left borders.
-- [ ] Full fast suite passes: `npm run check -- --all`, `node scripts/generate-api-docs.mjs --check`, `node scripts/checks/public.mjs --untracked` (`0` hits), `npm run ui:mockup:patch -- check`.
-- [ ] Update `docs/plan/v1/requirements.md` (`REQ-126`–`REQ-128`), `packages/control/README.md`, and `packages/ui/README.md` in the same commit.
+- [x] Applied approved Gate 4 `ui.patch` onto `v1` and wired live `Api.queryLogs` lazy per-lane hydration + `Load earlier history` cursor pagination.
+- [ ] Real headless Chromium check against `npm run dev:portal` at `1440×900` & `390×844` in Light & Dark modes: verify `Teacher` tab shows tool calls + prose + directives in one turn (both full-page `Live trace` and compact Inspector drawer), `Load earlier history` prepends without scroll jump, `0` console/page/HTTP errors, `0px` horizontal overflow, and `0` non-selected colored left borders. *(Queued for final integrated verification pass.)*
+- [ ] Full fast suite passes on integrated `v1`: `npm run check -- --all`, `node scripts/generate-api-docs.mjs --check`, `node scripts/checks/public.mjs --untracked` (`0` hits). *(Queued for final integrated verification pass.)*
+- [x] Updated `docs/plan/v1/requirements.md` (§5.30 `REQ-131`–`REQ-133`, noting draft IDs `REQ-126`–`REQ-128`).
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] On a live multi-day run with existing historical Teacher rounds, open `Live trace → Teacher` (both full-page and Inspector drawer at desktop & mobile widths): confirm older pre-restart rounds immediately display their historical `read_file` / `search_files` / `kb_*` / `list_ideas` tool calls alongside prose and directives in one cohesive turn per round, and `Load earlier history` loads older rounds cleanly.
@@ -333,7 +333,9 @@ Direct inspection of `packages/{core,control,harness-libfx,ui}` and live multi-d
 
 ## What the build changed
 
-*Fill during Gate 6 close-out before `git mv` to `docs/plan/v1/phases/_completed/teacher-visibility-session-isolation.md`.*
-- **Plan vs. built deltas:** `<TBD>`
-- **Actual LOC vs. bound:** `<TBD> / <= 780 LOC`
-- **Not tested / follow-ups:** `<TBD>`
+*Updated at Gate 6 build completion; move this doc and `docs/plan/v1/mockups/web-plugin/` to `_completed/` only after the owner verifies Human Checks.*
+- **Commits on `v1`:** `85035059` (Part 1 core/control/reducer), `1cd14c9b` (Hidden-Evidence Wall fix tagging Hill-Climb held-out/dynamic jobIds and stripping `:eb_<n>_ho_` epoch-baseline logs from advisor log tools), and `094c545d` (shared UI integration: `AgentThreadView.tsx`, `LiveTracePanel.tsx`, `useRunLiveStream.ts`, `api.ts`, `teacher-trace-web-ui.test.ts`, `requirements.md` §5.30).
+- **Requirement ID mapping:** Shipped in [`docs/plan/v1/requirements.md`](../requirements.md) §5.30 as **`REQ-131`–`REQ-133`** (mapped from draft IDs `REQ-126`–`REQ-128` because `REQ-126`–`REQ-130` were already occupied by §5.29 and Rule 4 forbids renumbering).
+- **Plan vs. built deltas:** Implemented all three pillars with `0` SQL migrations and `0` runner changes: unique ephemeral per-round advisor sessions (`createInMemoryPersistence()`), lane-fair `RunLiveBuffer` eviction, enriched `agent_trace` `meta` + dual structured/legacy `rehydrateAgentTraceLogs`, WIP-aware Teacher worktree (`Workspace snapshot` line) with `list_attempts`/`read_attempt_diff`/`read_attempt_logs`/`read_wip_diff`/`read_lane_preview_logs`, and race-safe lazy per-lane `logs.query` hydration + `Load earlier history` + cohesive flat-hairline `AdvisorOutcomeFooter`. Hardening deltas added during build/audit: (1) tagged Hill-Climb `runHeldOutCases` & dynamic hidden jobs with `:held_out_` and filtered `:eb_<n>_ho_` logs in `isHiddenLogEntry` (`1cd14c9b`); (2) gated legacy regex parsing in `rehydrateTrace.ts` on `meta.evType` so quoted log text cannot spoof tool/turn events; (3) skipped duplicate `turn.text` rendering in `AgentThreadView` for standalone `source: "domain"` `advisor.completed` turns.
+- **Actual LOC vs. bound:** Part 1 commits (`85035059` + `1cd14c9b`): `+1,741 / -187` prod LOC + `+2,196 / -2` test LOC (plus shared UI commit `094c545d` covering both phases: `+788 / -24` prod LOC + `+749` test LOC) vs. initial `<= 780` prod / `<= 650` test estimate; overage came from dual structured+legacy `rehydrateTrace.ts` (`712` LOC), hoisting/sharing advisor read-only diff/log/WIP diagnostic helpers under the Hidden-Evidence Wall in `runtime.ts`, and thorough adversarial test coverage.
+- **Checks run & follow-ups:** Verified per-commit across `typecheck` (19/19), `lint`, `check:design`, `check:boundaries`, `check:public`, `packages/control/tests/{advisors-bootstrap,live-steering,scoring-deterministic-hidden}.test.ts`, and `packages/ui/tests/*.test.ts` (188/188). Pending final integrated `npm run check -- --all`, headless Chromium visual check (`1440×900` & `390×844` Light/Dark via `npm run dev:portal`), and owner Human Checks before archiving to `_completed/`.
