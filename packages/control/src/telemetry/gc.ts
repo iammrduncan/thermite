@@ -292,37 +292,114 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
     }
   }
 
-  // 4. Enforce maxTotalLlmBytes ceiling down to 90% watermark (oldest completed/closed first).
+  // 4. Enforce maxTotalLlmBytes ceiling down to 90% watermark.
+  //    Measure actual stored JSONB payload bytes (not untruncated wire request_bytes/response_bytes),
+  //    and strip heavy payloads to `payload_mode = 'metadata_only'` first so completed/failed/archived
+  //    runs keep their token, cost, model, and latency telemetry intact for dashboards.
+  const llmStoredBytesSql = `(CASE
+    WHEN payload_mode = 'metadata_only' THEN 0::BIGINT
+    WHEN request_body IS NOT NULL OR response_body IS NOT NULL THEN
+      COALESCE(octet_length(request_body::text), 0)::BIGINT +
+      COALESCE(octet_length(response_body::text), 0)::BIGINT
+    ELSE request_bytes::BIGINT + response_bytes::BIGINT
+  END)`;
+
   const [llmSumRow] = await qSql<{ total: string | number }>(
     sql,
-    "SELECT COALESCE(SUM(request_bytes::BIGINT + response_bytes::BIGINT), 0)::BIGINT AS total FROM thermite_llm_requests",
+    `SELECT COALESCE(SUM(${llmStoredBytesSql}), 0)::BIGINT AS total FROM thermite_llm_requests`,
     [],
   );
   let remainingLlmBytes = num(llmSumRow?.total);
 
   if (!signal?.aborted && remainingLlmBytes > maxTotalLlmBytes) {
     const targetLlmBytes = Math.floor(maxTotalLlmBytes * watermarkRatio);
+
+    // 4A. Strip heavy request_body / response_body JSONB payloads (non-active runs first, then
+    //     oldest active-run payloads if active runs alone exceed the ceiling), preserving rows.
+    for (const includeActive of hasActive ? [false, true] : [true]) {
+      while (!signal?.aborted && remainingLlmBytes > targetLlmBytes) {
+        const candidates = !includeActive
+          ? await qSql<{ request_id: string; stored_bytes: string | number }>(
+              sql,
+              `SELECT request_id, ${llmStoredBytesSql} AS stored_bytes
+               FROM thermite_llm_requests
+               WHERE payload_mode <> 'metadata_only'
+                 AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+                 AND NOT (run_id = ANY($1::text[]))
+               ORDER BY started_at_ms ASC, request_id ASC
+               LIMIT $2`,
+              [activeRunIds, llmBatchSize],
+            )
+          : await qSql<{ request_id: string; stored_bytes: string | number }>(
+              sql,
+              `SELECT request_id, ${llmStoredBytesSql} AS stored_bytes
+               FROM thermite_llm_requests
+               WHERE payload_mode <> 'metadata_only'
+                 AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+               ORDER BY started_at_ms ASC, request_id ASC
+               LIMIT $1`,
+              [llmBatchSize],
+            );
+
+        if (candidates.length === 0) break;
+
+        const idsToStrip: string[] = [];
+        let batchBytes = 0;
+        for (const c of candidates) {
+          if (remainingLlmBytes - batchBytes <= targetLlmBytes) break;
+          idsToStrip.push(c.request_id);
+          batchBytes += num(c.stored_bytes);
+        }
+        if (idsToStrip.length === 0) break;
+
+        const updated = await qSql<{ request_id: string }>(
+          sql,
+          `UPDATE thermite_llm_requests
+              SET request_body = NULL,
+                  response_body = NULL,
+                  payload_mode = 'metadata_only'
+            WHERE request_id = ANY($1::text[])
+              AND payload_mode <> 'metadata_only'
+            RETURNING request_id`,
+          [idsToStrip],
+        );
+        if (updated.length === 0) break;
+
+        const updatedSet = new Set(updated.map((u) => u.request_id));
+        let reclaimed = 0;
+        for (const c of candidates) {
+          if (updatedSet.has(c.request_id)) reclaimed += num(c.stored_bytes);
+        }
+        evictedLlmRequests += updated.length;
+        evictedLlmBytes += reclaimed;
+        remainingLlmBytes = Math.max(0, remainingLlmBytes - reclaimed);
+      }
+    }
+
+    // 4B. Fallback for rows carrying non-zero byte counts without stored JSONB bodies.
     while (!signal?.aborted && remainingLlmBytes > targetLlmBytes) {
       const candidates = hasActive
         ? await qSql<{
             request_id: string;
-            request_bytes: string | number;
-            response_bytes: string | number;
+            stored_bytes: string | number;
           }>(
             sql,
-            `SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
-             WHERE NOT (run_id = ANY($1::text[]))
+            `SELECT request_id, ${llmStoredBytesSql} AS stored_bytes
+             FROM thermite_llm_requests
+             WHERE payload_mode <> 'metadata_only'
+               AND NOT (run_id = ANY($1::text[]))
              ORDER BY started_at_ms ASC, request_id ASC
              LIMIT $2`,
             [activeRunIds, llmBatchSize],
           )
         : await qSql<{
             request_id: string;
-            request_bytes: string | number;
-            response_bytes: string | number;
+            stored_bytes: string | number;
           }>(
             sql,
-            `SELECT request_id, request_bytes, response_bytes FROM thermite_llm_requests
+            `SELECT request_id, ${llmStoredBytesSql} AS stored_bytes
+             FROM thermite_llm_requests
+             WHERE payload_mode <> 'metadata_only'
              ORDER BY started_at_ms ASC, request_id ASC
              LIMIT $1`,
             [llmBatchSize],
@@ -335,7 +412,7 @@ export async function runTelemetryGc(opts: TelemetryGcOptions): Promise<Telemetr
       for (const c of candidates) {
         if (remainingLlmBytes - batchBytes <= targetLlmBytes) break;
         idsToDelete.push(c.request_id);
-        batchBytes += num(c.request_bytes) + num(c.response_bytes);
+        batchBytes += num(c.stored_bytes);
       }
       if (idsToDelete.length === 0) break;
 

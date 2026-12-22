@@ -235,7 +235,7 @@ INSERT INTO thermite_log_chunks (
   stream_id, source, stream, level, run_id, campaign_id, attempt_id, job_id,
   step_id, machine_id, lane_id, seq_start, seq_end, line_count, byte_count,
   start_ms, end_ms, body, meta
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::text::jsonb)
 RETURNING id
 `;
 

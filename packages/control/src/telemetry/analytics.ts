@@ -45,8 +45,91 @@ function formatSqlNum(n: number): string {
 }
 
 /**
+ * Unified `FROM` source for LLM request analytics & run/attempt cost rollups:
+ * reads exact per-request rows from `thermite_llm_requests` AND supplements any
+ * historical/evicted/pre-telemetry windows from immutable `thermite_events`
+ * (`type = 'usage.recorded'`) without double-counting covered windows.
+ * Exposes alias `t` and joined `thermite_providers` alias `p`.
+ */
+export const LLM_REQUESTS_AND_USAGE_FROM_SQL = `(
+  SELECT
+    lr.run_id::TEXT AS run_id,
+    lr.campaign_id::TEXT AS campaign_id,
+    lr.attempt_id::TEXT AS attempt_id,
+    lr.lane_id::TEXT AS lane_id,
+    lr.role::TEXT AS role,
+    lr.provider_id::TEXT AS provider_id,
+    lr.model_id::TEXT AS model_id,
+    lr.api_shape::TEXT AS api_shape,
+    lr.http_status::INT AS http_status,
+    lr.stop_reason::TEXT AS stop_reason,
+    lr.started_at_ms::BIGINT AS started_at_ms,
+    lr.duration_ms::DOUBLE PRECISION AS duration_ms,
+    lr.ttft_ms::DOUBLE PRECISION AS ttft_ms,
+    lr.tokens_in::DOUBLE PRECISION AS tokens_in,
+    lr.tokens_out::DOUBLE PRECISION AS tokens_out,
+    lr.total_tokens::DOUBLE PRECISION AS total_tokens,
+    lr.cache_read_tokens::DOUBLE PRECISION AS cache_read_tokens,
+    lr.cache_write_tokens::DOUBLE PRECISION AS cache_write_tokens,
+    lr.reasoning_tokens::DOUBLE PRECISION AS reasoning_tokens,
+    lr.cost_usd::DOUBLE PRECISION AS cost_usd,
+    lr.request_bytes::DOUBLE PRECISION AS request_bytes,
+    lr.response_bytes::DOUBLE PRECISION AS response_bytes,
+    1::DOUBLE PRECISION AS request_calls
+  FROM thermite_llm_requests lr
+  UNION ALL
+  SELECT
+    e.run_id::TEXT AS run_id,
+    (r.data->>'campaignId')::TEXT AS campaign_id,
+    (e.payload->>'attemptId')::TEXT AS attempt_id,
+    (e.payload->>'laneId')::TEXT AS lane_id,
+    COALESCE(NULLIF(e.payload->>'role', ''), 'worker')::TEXT AS role,
+    COALESCE(NULLIF(e.payload->'model'->>'providerId', ''), '')::TEXT AS provider_id,
+    COALESCE(NULLIF(e.payload->'model'->>'modelId', ''), '')::TEXT AS model_id,
+    (CASE
+       WHEN LOWER(COALESCE(e.payload->'model'->>'providerKind', '')) IN ('openai-chatgpt', 'grok', 'claude-subscription')
+       THEN 'plan'
+       ELSE 'usage_event'
+     END)::TEXT AS api_shape,
+    NULL::INT AS http_status,
+    NULL::TEXT AS stop_reason,
+    e.at::BIGINT AS started_at_ms,
+    NULL::DOUBLE PRECISION AS duration_ms,
+    NULL::DOUBLE PRECISION AS ttft_ms,
+    COALESCE(${safeJsonbNumber("e.payload->'usage'->>'inputTokens'")}, 0)::DOUBLE PRECISION AS tokens_in,
+    COALESCE(${safeJsonbNumber("e.payload->'usage'->>'outputTokens'")}, 0)::DOUBLE PRECISION AS tokens_out,
+    (COALESCE(${safeJsonbNumber("e.payload->'usage'->>'inputTokens'")}, 0) + COALESCE(${safeJsonbNumber("e.payload->'usage'->>'outputTokens'")}, 0))::DOUBLE PRECISION AS total_tokens,
+    COALESCE(${safeJsonbNumber("e.payload->'usage'->>'cacheReadTokens'")}, 0)::DOUBLE PRECISION AS cache_read_tokens,
+    COALESCE(${safeJsonbNumber("e.payload->'usage'->>'cacheWriteTokens'")}, 0)::DOUBLE PRECISION AS cache_write_tokens,
+    COALESCE(${safeJsonbNumber("e.payload->'usage'->>'reasoningTokens'")}, 0)::DOUBLE PRECISION AS reasoning_tokens,
+    ${safeJsonbNumber("e.payload->'usage'->>'costUsd'")}::DOUBLE PRECISION AS cost_usd,
+    0::DOUBLE PRECISION AS request_bytes,
+    0::DOUBLE PRECISION AS response_bytes,
+    GREATEST(COALESCE(${safeJsonbNumber("e.payload->'usage'->>'calls'")}, 1), 1)::DOUBLE PRECISION AS request_calls
+  FROM thermite_events e
+  LEFT JOIN thermite_projections r
+    ON r.table_name = 'runs' AND r.id = e.run_id
+  WHERE e.type = 'usage.recorded'
+    AND e.run_id IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM thermite_llm_requests lr2
+      WHERE lr2.run_id = e.run_id
+        AND lr2.started_at_ms >= e.at - 3600000
+        AND lr2.started_at_ms <= e.at + 60000
+        AND (
+          (e.payload->>'attemptId' IS NOT NULL AND lr2.attempt_id = e.payload->>'attemptId')
+          OR (
+            COALESCE(NULLIF(e.payload->'model'->>'modelId', ''), '') <> ''
+            AND lr2.model_id = e.payload->'model'->>'modelId'
+          )
+          OR lr2.role = COALESCE(NULLIF(e.payload->>'role', ''), lr2.role)
+        )
+    )
+) t LEFT JOIN thermite_providers p ON p.id = t.provider_id`;
+
+/**
  * Static SQL predicate identifying subscription-plan LLM rows (`api_shape = 'plan'` or a
- * subscription provider `auth_kind`). Assumes table aliases `t` (`thermite_llm_requests`) and
+ * subscription provider `auth_kind`). Assumes table aliases `t` and
  * `p` (`LEFT JOIN thermite_providers p ON p.id = t.provider_id`).
  */
 export const SUBSCRIPTION_LLM_ROW_SQL = `(t.api_shape = 'plan' OR p.auth_kind IN (${SUBSCRIPTION_AUTH_KINDS.map((k) => `'${k}'`).join(", ")}))`;
@@ -68,7 +151,7 @@ function buildPricingRateSql(pricing: ModelApiPricing): string {
     const thresh = Math.trunc(pricing.longContextThresholdTokens);
     const inMult = formatSqlNum(pricing.longInputMultiplier ?? 1);
     const outMult = formatSqlNum(pricing.longOutputMultiplier ?? 1);
-    return `((CASE WHEN COALESCE(t.tokens_in, 0) > ${thresh} THEN ((${inBase}) * ${inMult} + (${outBase}) * ${outMult}) ELSE ((${inBase}) + (${outBase})) END) / 1000000.0)`;
+    return `((CASE WHEN (COALESCE(t.tokens_in, 0)::DOUBLE PRECISION / GREATEST(COALESCE(t.request_calls, 1), 1)::DOUBLE PRECISION) > ${thresh} THEN ((${inBase}) * ${inMult} + (${outBase}) * ${outMult}) ELSE ((${inBase}) + (${outBase})) END) / 1000000.0)`;
   }
   return `(((${inBase}) + (${outBase})) / 1000000.0)`;
 }
@@ -133,7 +216,7 @@ type DatasetSqlSpec = Readonly<{
 
 const DATASET_SQL_SPECS: Readonly<Record<AnalyticsDataset, DatasetSqlSpec>> = Object.freeze({
   llm_requests: Object.freeze<DatasetSqlSpec>({
-    fromSql: "thermite_llm_requests t LEFT JOIN thermite_providers p ON p.id = t.provider_id",
+    fromSql: LLM_REQUESTS_AND_USAGE_FROM_SQL,
     timeCol: "t.started_at_ms",
     runCol: "t.run_id",
     campaignCol: "t.campaign_id",
@@ -291,7 +374,11 @@ function escapeLike(s: string): string {
 
 function compileMeasureExpr(dataset: AnalyticsDataset, ds: DatasetSqlSpec, m: MeasureSpec): string {
   if (m.agg === "count") {
-    if (!m.field) return "COUNT(*)::DOUBLE PRECISION";
+    if (!m.field) {
+      return dataset === "llm_requests"
+        ? "COALESCE(SUM(t.request_calls), 0)::DOUBLE PRECISION"
+        : "COUNT(*)::DOUBLE PRECISION";
+    }
     const fieldExpr = ds.measures[m.field];
     if (!fieldExpr) {
       throw new ThermiteError(

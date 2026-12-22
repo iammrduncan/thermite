@@ -53,7 +53,7 @@ export async function persistPg(
       try {
         const rows = await tx<{ seq: string | number }>`
           INSERT INTO thermite_events (seq, at, type, run_id, machine_id, payload)
-          VALUES (${s.seq}, ${s.at}, ${ev.type}, ${runId}, ${machineId}, ${JSON.stringify(ev)}::jsonb)
+          VALUES (${s.seq}, ${s.at}, ${ev.type}, ${runId}, ${machineId}, ${JSON.stringify(ev)}::text::jsonb)
           RETURNING seq`;
         inserted += rows.length;
       } catch (err) {
@@ -81,7 +81,7 @@ export async function persistPg(
         await tx`DELETE FROM thermite_projections WHERE table_name = ${p.table} AND id = ${p.id}`;
       } else {
         await tx`INSERT INTO thermite_projections (table_name, id, run_id, data, updated_at)
-          VALUES (${p.table}, ${p.id}, ${p.runId ?? null}, ${JSON.stringify(p.data)}::jsonb, ${ts})
+          VALUES (${p.table}, ${p.id}, ${p.runId ?? null}, ${JSON.stringify(p.data)}::text::jsonb, ${ts})
           ON CONFLICT (table_name, id) DO UPDATE
           SET run_id = EXCLUDED.run_id, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`;
       }

@@ -161,6 +161,13 @@ export const MIGRATIONS: readonly ControlMigration[] = [
   mig("016_llm_server_completion_ms", "thermite_llm_requests", [
     "ALTER TABLE thermite_llm_requests ADD COLUMN IF NOT EXISTS server_completion_ms DOUBLE PRECISION",
   ]),
+  mig("017_unwrap_double_encoded_jsonb", "thermite_events", [
+    "UPDATE thermite_events SET payload = (payload #>> '{}')::jsonb WHERE jsonb_typeof(payload) = 'string' AND left(payload #>> '{}', 1) IN ('{', '[')",
+    "UPDATE thermite_projections SET data = (data #>> '{}')::jsonb WHERE jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) IN ('{', '[')",
+    "UPDATE thermite_log_chunks SET meta = (meta #>> '{}')::jsonb WHERE jsonb_typeof(meta) = 'string' AND left(meta #>> '{}', 1) IN ('{', '[')",
+    "UPDATE thermite_llm_requests SET request_body = (request_body #>> '{}')::jsonb WHERE request_body IS NOT NULL AND jsonb_typeof(request_body) = 'string' AND left(request_body #>> '{}', 1) IN ('{', '[')",
+    "UPDATE thermite_llm_requests SET response_body = (response_body #>> '{}')::jsonb WHERE response_body IS NOT NULL AND jsonb_typeof(response_body) = 'string' AND left(response_body #>> '{}', 1) IN ('{', '[')",
+  ]),
 ];
 
 export async function migrateControlDb(sql: PluginSql): Promise<void> {

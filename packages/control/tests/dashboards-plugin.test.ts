@@ -143,7 +143,7 @@ describe("Core bundled dashboards plugin", () => {
       const rel = byId.get("builtin-run-reliability");
       const comp = byId.get("builtin-compute-utilization");
       assert.ok(llm && rel && comp, "All 3 builtin starters must be present");
-      assert.equal(llm.version, 3, "Upgraded builtin starter must advance version to 3");
+      assert.equal(llm.version, 4, "Upgraded builtin starter must advance version to 4");
 
       for (const starter of [llm, rel, comp]) {
         assert.equal(starter.builtin, true);

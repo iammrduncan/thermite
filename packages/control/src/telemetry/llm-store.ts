@@ -126,7 +126,7 @@ INSERT INTO thermite_llm_requests (
   $19,$20,$21,$22,$23,
   $24,$25,$26,$27,
   $28,$29,$30,$31,
-  $32::jsonb,$33::jsonb,$34
+  $32::text::jsonb,$33::text::jsonb,$34
 )
 ON CONFLICT (request_id) DO NOTHING
 `;

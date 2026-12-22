@@ -170,6 +170,7 @@ import {
   buildTelemetryScopeContext,
   createTelemetryQueryStore,
   deleteExplorerView,
+  LLM_REQUESTS_AND_USAGE_FROM_SQL,
   listExplorerViews,
   runAnalyticsQuery,
   SUBSCRIPTION_LLM_ROW_SQL,
@@ -1474,8 +1475,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
                 COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
                 BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
-           FROM thermite_llm_requests t
-           LEFT JOIN thermite_providers p ON p.id = t.provider_id
+           FROM ${LLM_REQUESTS_AND_USAGE_FROM_SQL}
           WHERE t.run_id = ANY($1::text[])
           GROUP BY t.run_id`,
         [[...runIds]],
@@ -1514,8 +1514,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
                 COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
                 BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
-           FROM thermite_llm_requests t
-           LEFT JOIN thermite_providers p ON p.id = t.provider_id
+           FROM ${LLM_REQUESTS_AND_USAGE_FROM_SQL}
           WHERE t.run_id = $1
             AND t.attempt_id = ANY($2::text[])
           GROUP BY t.attempt_id`,

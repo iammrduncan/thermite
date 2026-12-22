@@ -877,11 +877,9 @@ function makeDashboardsWorkbench(rt) {
 
         const windowBucketSec = defaultBucketSecForWindow(timeRange);
         const effectiveBucketSec =
-          widget.timeBucketSec !== undefined
-            ? Math.min(widget.timeBucketSec, windowBucketSec)
-            : widget.type === "line"
-              ? windowBucketSec
-              : undefined;
+          widget.timeBucketSec !== undefined || widget.type === "line"
+            ? windowBucketSec
+            : undefined;
         const spec = {
           dataset: widget.dataset,
           measures: widget.measures,
