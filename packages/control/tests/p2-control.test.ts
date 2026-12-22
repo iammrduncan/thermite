@@ -2308,8 +2308,8 @@ test("REQ-097 regression: ensureLaneSpawned preserves entry.poolId binding on si
           ) {
             const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
             if (sub) {
-              const defect = holdLane2Once;
-              holdLane2Once = false;
+              const defect = spec.role === "auditor" && holdLane2Once;
+              if (defect) holdLane2Once = false;
               await sub.execute(
                 {
                   finding: defect

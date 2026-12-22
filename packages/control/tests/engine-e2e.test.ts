@@ -3441,6 +3441,20 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       },
       supportsAuth: () => true,
       async openSession(spec) {
+        if (spec.role !== "worker") {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn() {
+              yield { type: "text_delta", delta: "advisor ok" } as HarnessEvent;
+              yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+            },
+            async steer() {
+              return { id: "st-sp", mode: "live" as const };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        }
         return {
           sessionId: spec.sessionId,
           async *runTurn() {

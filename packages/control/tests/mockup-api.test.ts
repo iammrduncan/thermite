@@ -245,6 +245,17 @@ test("scheduler propagates turn_end error/cancelled instead of masking as 'No ch
       },
       supportsAuth: () => true,
       async openSession(spec) {
+        if (spec.role !== "worker") {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(): AsyncIterable<HarnessEvent> {
+              yield { type: "turn_end", stopReason: "end_turn" };
+            },
+            steer: async () => ({ id: "s1", mode: "queued" }),
+            cancel: async () => {},
+            close: async () => {},
+          };
+        }
         capturedInstructions = spec.instructions;
         runtimeOnCredentials = spec.onCredentials;
         return {
