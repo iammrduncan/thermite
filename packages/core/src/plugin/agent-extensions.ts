@@ -25,13 +25,16 @@ export type AgentExtensionConfigurableRole = (typeof AGENT_EXTENSION_CONFIGURABL
 export const AGENT_EXTENSION_ROLES = [...AGENT_EXTENSION_CONFIGURABLE_ROLES, "combiner"] as const;
 export type AgentExtensionRole = (typeof AGENT_EXTENSION_ROLES)[number];
 
-/** Roles structurally air-gapped from external tools and dynamic `getPromptSection`. */
+/** Roles structurally air-gapped from external tools and dynamic `getPromptSection` by default. */
 export const AGENT_EXTENSION_WALLED_ROLES = [
   "worker_code",
   "reviewer",
   "auditor",
   "combiner",
 ] as const;
+
+/** Judge-side roles structurally air-gapped from external web tools regardless of config. */
+export const AGENT_EXTENSION_JUDGE_AIRGAPPED_ROLES = ["reviewer", "auditor", "combiner"] as const;
 
 /** Roles permitted to receive read-only, allowlisted external tools and `getPromptSection`. */
 export const AGENT_EXTENSION_TOOL_ROLES = ["worker_research", "teacher"] as const;
@@ -43,12 +46,24 @@ export const AGENT_EXTENSION_TOOL_TRANSPORTS = [
   "http_mcp",
   "stdio_mcp",
   "web_search",
+  "web_fetch",
   "builtin",
 ] as const;
 export type AgentExtensionToolTransport = (typeof AGENT_EXTENSION_TOOL_TRANSPORTS)[number];
 
-export const AGENT_EXTENSION_APPROVAL_TRANSPORTS = ["http_mcp", "stdio_mcp", "web_search"] as const;
+export const AGENT_EXTENSION_WEB_TRANSPORTS = ["web_search", "web_fetch"] as const;
+export type AgentExtensionWebTransport = (typeof AGENT_EXTENSION_WEB_TRANSPORTS)[number];
+
+export const AGENT_EXTENSION_APPROVAL_TRANSPORTS = [
+  "http_mcp",
+  "stdio_mcp",
+  "web_search",
+  "web_fetch",
+] as const;
 export type AgentExtensionApprovalTransport = (typeof AGENT_EXTENSION_APPROVAL_TRANSPORTS)[number];
+
+/** Slug of the bundled default-on web search & fetch plugin whose owner-sealed billing keys are exempt from per-entry `agent_extension_approvals`. */
+export const BUNDLED_WEB_PLUGIN_NAME = "web" as const;
 
 /** Core-protected `thermite_settings` key storing owner-approved secret/stdio extension entries. */
 export const AGENT_EXTENSION_APPROVALS_SETTING_KEY = "agent_extension_approvals" as const;
@@ -94,6 +109,7 @@ export const RESERVED_CORE_TOOL_NAMES_LIST = [
   "propose_campaign_config",
   "read_tool_output",
   "read_skill_file",
+  "request_research",
 ] as const;
 
 export const RESERVED_CORE_TOOL_NAMES: ReadonlySet<string> = new Set(RESERVED_CORE_TOOL_NAMES_LIST);
@@ -281,6 +297,11 @@ export type AgentExtensionContext = R<{
    * Inspected strictly by Core — stripped before passing sanitized context into plugin callbacks.
    */
   ownerApprovals?: readonly AgentExtensionApprovalRecord[];
+  /**
+   * Workspace owner break-glass opt-in (`Setup › Web`, `auth: "owner"`, audited in `thermite_audit`).
+   * Default `false`. Inspected strictly by Core — stripped before passing context to plugins.
+   */
+  allowNonAirGappedWorkers?: boolean;
 }>;
 
 export type AgentRoleExtension = R<{
@@ -319,6 +340,11 @@ export type ResolveAgentExtensionsOptions = R<{
   sha256?: Sha256Fn;
   /** Core-owned owner approval records (overrides `ctx.ownerApprovals` when provided). */
   ownerApprovals?: readonly AgentExtensionApprovalRecord[];
+  /**
+   * Workspace owner break-glass opt-in for non-air-gapped `worker_code` web access (Key 1 of 2).
+   * Default `false`. Overrides `ctx.allowNonAirGappedWorkers` when provided.
+   */
+  allowNonAirGappedWorkers?: boolean;
   /** Full `CampaignManifest.extensions` map sliced strictly per `ext.pluginName`. */
   campaignExtensions?: CampaignExtensions;
   /** Optional global allowlist of tool names (fail-closed: empty allows zero tools). */
@@ -339,7 +365,7 @@ export type ResolvedAgentExtensions = R<{
   role: AgentExtensionRole;
   skills: readonly VerifiedAgentExtensionSkill[];
   promptSections: readonly string[];
-  /** Verified, allowlisted, wrapped plugin-provided external tools (`[]` for walled roles & `combiner`). */
+  /** Verified, allowlisted, wrapped plugin-provided external tools (`[]` for Judge roles & air-gapped `worker_code`; bundled `web` tools allowed on `worker_code` only with explicit two-key break-glass). */
   tools: readonly AgentExtensionTool[];
   /** Core-owned static in-memory `read_skill_file` tool (non-null only when verified supporting files exist). */
   readSkillFileTool: HarnessTool | null;
@@ -358,6 +384,10 @@ export function isAgentExtensionWalledRole(role: AgentExtensionRole): boolean {
   return role === "worker_code" || role === "reviewer" || role === "auditor" || role === "combiner";
 }
 
+export function isJudgeAirGappedRole(role: AgentExtensionRole): boolean {
+  return role === "reviewer" || role === "auditor" || role === "combiner";
+}
+
 export function roleAllowsPromptSkills(role: AgentExtensionRole): boolean {
   return role !== "combiner";
 }
@@ -372,6 +402,83 @@ export function roleAllowsExternalTools(role: AgentExtensionRole): boolean {
 
 export function roleAllowsSecretOrStdioTools(role: AgentExtensionRole): boolean {
   return role === "teacher";
+}
+
+export function isRemoteExtensionTransport(
+  transport: AgentExtensionToolTransport | undefined,
+): boolean {
+  return transport === "http_mcp" || transport === "web_search" || transport === "web_fetch";
+}
+
+/**
+ * Returns `true` strictly for bundled `web` plugin tools using `"web_search"` or `"web_fetch"`.
+ * Their owner-sealed provider billing keys are configured via `auth: "owner"` Setup routes and
+ * permitted on `teacher`, `worker_research`, and two-key-unlocked `worker_code`, while third-party
+ * or `skills-mcp` secret `http_mcp`/`stdio_mcp` tools stay strictly `teacher`-only + approval-gated.
+ */
+export function isBundledWebBillingKeyTool(
+  pluginName: string | undefined,
+  tool: R<{ transport?: AgentExtensionToolTransport }>,
+): boolean {
+  return (
+    pluginName === BUNDLED_WEB_PLUGIN_NAME &&
+    (tool.transport === "web_search" || tool.transport === "web_fetch")
+  );
+}
+
+const WEB_BREAK_GLASS_WILDCARD_KEYS: readonly string[] = ["web", "enabled", "all"];
+const WEB_BREAK_GLASS_EXPLICIT_KEYS: readonly string[] = [
+  "web",
+  "enabled",
+  "all",
+  "web_search",
+  "web_fetch",
+  "web_research",
+];
+
+/**
+ * Evaluates Key 2 of the explicit two-key break-glass for `worker_code` web access:
+ * `manifest.extensions.web` must not be disabled (`enabled !== false`) and `roleOverrides` must
+ * explicitly enable `worker_code` (supporting both role-first `roleOverrides.worker_code.<key>`
+ * and entry-first `roleOverrides.<key>.worker_code` layouts).
+ *
+ * When `tool` is provided, checks exact tool name first (so an explicit `false` denies that tool),
+ * then `tool.transport` (`web_search` / `web_fetch`), then wildcard plugin keys (`web` / `enabled` / `all`).
+ */
+export function isCampaignWorkerCodeWebOptIn(
+  override: CampaignExtensionOverride | undefined,
+  tool?: R<{ name?: string; transport?: AgentExtensionToolTransport }>,
+): boolean {
+  if (!override || override.enabled === false) return false;
+  const ro = override.roleOverrides;
+  if (!ro) return false;
+  const byRole = ro.worker_code;
+  const explicitForKey = (key: string): boolean | undefined => {
+    if (byRole && typeof byRole[key] === "boolean") return byRole[key];
+    const entryMap = ro[key];
+    if (entryMap && typeof entryMap.worker_code === "boolean") return entryMap.worker_code;
+    return undefined;
+  };
+
+  if (tool) {
+    if (tool.transport !== "web_search" && tool.transport !== "web_fetch") return false;
+    if (tool.name) {
+      const byName = explicitForKey(tool.name);
+      if (byName !== undefined) return byName;
+    }
+    const byTransport = explicitForKey(tool.transport);
+    if (byTransport !== undefined) return byTransport;
+    for (const wildcard of WEB_BREAK_GLASS_WILDCARD_KEYS) {
+      const byWild = explicitForKey(wildcard);
+      if (byWild !== undefined) return byWild;
+    }
+    return false;
+  }
+
+  for (const key of WEB_BREAK_GLASS_EXPLICIT_KEYS) {
+    if (explicitForKey(key) === true) return true;
+  }
+  return false;
 }
 
 function hasDisallowedControlChars(text: string): boolean {
@@ -999,7 +1106,7 @@ function wrapAgentExtensionTool(
       if (execCtx.signal.aborted) {
         throw new ThermiteError("CONFLICT", `Tool "${tool.name}" aborted.`);
       }
-      if (guard.offlineMode && (tool.transport === "http_mcp" || tool.transport === "web_search")) {
+      if (guard.offlineMode && isRemoteExtensionTransport(tool.transport)) {
         throw new ThermiteError(
           "FORBIDDEN",
           `Tool "${tool.name}" uses remote transport "${tool.transport}" blocked in offline mode.`,
@@ -1060,15 +1167,20 @@ function adaptBootstrapExtension(ext: BootstrapExtension): AgentRoleExtension {
  *
  * Security invariants enforced structurally regardless of plugin claims:
  * - `combiner`: ALWAYS receives 0 skills, 0 prompt sections, 0 tools (no callbacks invoked).
- * - `worker_code`, `reviewer`, `auditor`: ALWAYS receive 0 external tools and 0 `getPromptSection`
- *   (callbacks NEVER invoked); only canonical-SHA-256-verified static UTF-8 skill packages +
- *   optional Core-owned in-memory `read_skill_file` lookup.
+ * - `reviewer`, `auditor`: ALWAYS receive 0 external tools and 0 `getPromptSection` (callbacks
+ *   NEVER invoked); only canonical-SHA-256-verified static UTF-8 skill packages + optional
+ *   Core-owned in-memory `read_skill_file` lookup.
+ * - `worker_code`: ALWAYS receives 0 `getPromptSection` and 0 external tools by default; ONLY
+ *   bundled `"web"` plugin `web_search`/`web_fetch` tools may be admitted under explicit two-key
+ *   break-glass (`allowNonAirGappedWorkers === true` AND `manifest.extensions.web.roleOverrides`).
  * - `worker_research`: verified skills + capped `<= 16 KiB` `getPromptSection` + read-only,
- *   non-destructive, non-secret, non-`stdio_mcp`, public HTTPS allowlisted tools (`0` remote in
+ *   non-destructive, non-`stdio_mcp`, public HTTPS allowlisted tools (bundled `"web"` owner-sealed
+ *   search/fetch keys allowed by default; third-party `usesSecrets` blocked; `0` remote in
  *   `offlineMode`).
  * - `teacher`: verified skills + capped `<= 16 KiB` `getPromptSection` + read-only allowlisted
- *   tools; `usesSecrets` / `stdio_mcp` allowed ONLY when matched by a Core-owned
- *   `AgentExtensionApprovalRecord` (`pluginName`, `entryId`, `transport`, `targetHash`).
+ *   tools (bundled `"web"` owner-sealed search/fetch keys allowed by default; `skills-mcp` /
+ *   third-party `usesSecrets` or `stdio_mcp` allowed ONLY when matched by a Core-owned
+ *   `AgentExtensionApprovalRecord` (`pluginName`, `entryId`, `transport`, `targetHash`)).
  * - Missing injected `sha256` verifier fails closed (`ThermiteError`) whenever skills are non-empty.
  * - Reserved Core tool collisions, duplicate tool names, and unlisted tools are rejected fail-closed.
  */
@@ -1124,6 +1236,10 @@ export async function resolveAgentRoleExtensions(
       `Ignored ${rawApprovals.length - validApprovals.length} malformed owner approval record(s).`,
     );
   }
+  const effectiveAllowNonAirGappedWorkers =
+    opts?.allowNonAirGappedWorkers !== undefined
+      ? opts.allowNonAirGappedWorkers === true
+      : ctx.allowNonAirGappedWorkers === true;
 
   const maxToolOutputBytes = Math.min(
     MAX_EXTENSION_TOOL_OUTPUT_BYTES,
@@ -1170,9 +1286,11 @@ export async function resolveAgentRoleExtensions(
 
     const pluginName = ext.pluginName;
     const pluginOverride =
-      (pluginName ? opts?.campaignExtensions?.[pluginName] : undefined) ??
-      ctx.campaignExtensionOverride ??
-      ctx.campaignConfig;
+      opts?.campaignExtensions !== undefined
+        ? pluginName
+          ? opts.campaignExtensions[pluginName]
+          : undefined
+        : (ctx.campaignExtensionOverride ?? ctx.campaignConfig);
     if (pluginOverride?.enabled === false) continue;
 
     const scopedCtx = sanitizeAgentExtensionContext(ctx, pluginOverride);
@@ -1245,8 +1363,17 @@ export async function resolveAgentRoleExtensions(
       }
     }
 
-    // 3. External tools (STRUCTURALLY BANNED on worker_code, reviewer, auditor, combiner).
-    if (roleAllowsExternalTools(ctx.role) && ext.getTools) {
+    // 3. External tools:
+    //    - Allowed by default on `teacher` & `worker_research`.
+    //    - Explicit two-key break-glass for `worker_code` ONLY (bundled `web` plugin + workspace
+    //      owner `allowNonAirGappedWorkers === true` + campaign `manifest.extensions.web.roleOverrides`).
+    //    - Structurally denied (`0` web tools EVER) on Judge-side `reviewer`, `auditor`, `combiner`.
+    const isWorkerCodeBreakGlass =
+      ctx.role === "worker_code" &&
+      pluginName === BUNDLED_WEB_PLUGIN_NAME &&
+      effectiveAllowNonAirGappedWorkers &&
+      isCampaignWorkerCodeWebOptIn(pluginOverride);
+    if ((roleAllowsExternalTools(ctx.role) || isWorkerCodeBreakGlass) && ext.getTools) {
       const rawTools = (await ext.getTools(scopedCtx)) ?? [];
       const pluginAllowRaw = pluginName ? opts?.allowedToolsByPlugin?.[pluginName] : undefined;
       const pluginAllowSet =
@@ -1307,6 +1434,31 @@ export async function resolveAgentRoleExtensions(
           continue;
         }
 
+        if (isWorkerCodeBreakGlass) {
+          if (!isBundledWebBillingKeyTool(pluginName, tool)) {
+            rejectedTools.push({
+              extensionId: ext.id,
+              toolName: tool.name,
+              reason:
+                'Non-air-gapped worker_code break-glass permits only bundled "web" plugin web_search/web_fetch tools.',
+            });
+            continue;
+          }
+          if (
+            !isCampaignWorkerCodeWebOptIn(pluginOverride, {
+              name: tool.name,
+              transport: tool.transport,
+            })
+          ) {
+            rejectedTools.push({
+              extensionId: ext.id,
+              toolName: tool.name,
+              reason: `Tool "${tool.name}" is not opted in under manifest.extensions.web.roleOverrides.worker_code.`,
+            });
+            continue;
+          }
+        }
+
         const lowerName = tool.name.toLowerCase();
         if (reservedLower.has(lowerName)) {
           rejectedTools.push({
@@ -1325,7 +1477,7 @@ export async function resolveAgentRoleExtensions(
           continue;
         }
 
-        if (ctx.offlineMode && (tool.transport === "http_mcp" || tool.transport === "web_search")) {
+        if (ctx.offlineMode && isRemoteExtensionTransport(tool.transport)) {
           rejectedTools.push({
             extensionId: ext.id,
             toolName: tool.name,
@@ -1343,7 +1495,9 @@ export async function resolveAgentRoleExtensions(
           continue;
         }
 
-        const needsOwnerApproval = tool.usesSecrets === true || tool.transport === "stdio_mcp";
+        const exemptBundledWebKey = isBundledWebBillingKeyTool(pluginName, tool);
+        const needsOwnerApproval =
+          tool.transport === "stdio_mcp" || (tool.usesSecrets === true && !exemptBundledWebKey);
         if (needsOwnerApproval) {
           if (!roleAllowsSecretOrStdioTools(ctx.role)) {
             rejectedTools.push({

@@ -2742,6 +2742,17 @@ const dmI = o({
   }
 });
 const dmO = o({ runId: s, directives: arr(RunDirective) });
+const rttI = o({
+  runId: id,
+  topic: s.trim().min(1).max(2_000).optional(),
+  laneId: s.trim().min(1).max(128).optional(),
+});
+const rttO = o({
+  triggered: b,
+  runId: s,
+  reason: opt,
+  token: opt,
+});
 const blO = o({ runId: s, entries: arr(rec) });
 const rvO = o({ queued: lit(true), machineId: s });
 const prcI = o({
@@ -3104,6 +3115,12 @@ export const CORE_ACTIONS = [
     "POST /runs/:runId/frontier|runs:write|Pin, advance, or revert the Goal working base without terminating the run.",
     sfI,
     sfO,
+  ),
+  idem(
+    "runs.trigger_teacher",
+    "POST /runs/:runId/trigger-teacher|runs:write|Trigger an on-demand Teacher research and review round on a run.",
+    rttI,
+    rttO,
   ),
   ro(
     "ideas.list",

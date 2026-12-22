@@ -365,6 +365,11 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       frontierGeneration: 1,
       ...(i.laneId ? { laneId: i.laneId } : {}),
     }),
+    "runs.trigger_teacher": (i) => ({
+      triggered: true,
+      runId: i.runId,
+      token: "teacher-tok-1",
+    }),
     "ideas.list": (i) => ({
       runId: i.runId,
       ideas: [
@@ -938,6 +943,11 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.retry_bootstrap": { runId: "run-1", feedback: "use cmake --build" },
   "runs.bootstrap_log": { runId: "run-1" },
   "runs.set_frontier": { runId: "run-1", attemptId: "att-1", reason: "pin best base" },
+  "runs.trigger_teacher": {
+    runId: "run-1",
+    topic: "Inspect quantization block scaling",
+    laneId: "lane-1",
+  },
   "ideas.list": { runId: "run-1", status: "queued", limit: 20 },
   "ideas.enqueue": {
     runId: "run-1",
@@ -1042,7 +1052,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 88);
+    assert.equal(CORE_ACTIONS.length, 89);
 
     const names = new Set<string>();
     const routes = new Set<string>();

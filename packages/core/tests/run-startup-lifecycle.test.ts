@@ -344,7 +344,7 @@ describe("Run startup lifecycle (Sans-I/O reducer & API schemas)", () => {
   });
 
   it("exposes optional additive startup on RunSummarySchema & RunDetailSchema with 0 new CORE_ACTIONS", () => {
-    assert.equal(CORE_ACTIONS.length, 88);
+    assert.equal(CORE_ACTIONS.length, 89);
     assert.equal(RunStartupStageSchema.parse("preparing_runtime"), "preparing_runtime");
     const parsedStartup = RunStartupStateSchema.parse({
       stage: "mirroring_repo",

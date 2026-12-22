@@ -12,6 +12,18 @@ import {
 } from "./agent-extensions.ts";
 import { compareSemver, DEFAULT_PLUGIN_BREAKS, type PluginBreakRule, unfit } from "./fit.ts";
 import type { HarnessPlugin } from "./harness.ts";
+import {
+  type AnyPluginHookRegistration,
+  createPluginHookRegistry,
+  type PluginHookEvent,
+  type PluginHookHandler,
+  type PluginHookInput,
+  type PluginHookOptions,
+  type PluginHookRegistration,
+  type PluginHookRunResult,
+  type PluginHookTimeoutRunner,
+  type RunPluginHooksOptions,
+} from "./hooks.ts";
 import type * as K from "./kb.ts";
 import {
   CAMPAIGN_MODE_RE,
@@ -57,6 +69,8 @@ type O3 = {
   unregisterPluginActions?: (p: string) => void;
   verifyGrant?: VerG;
   isOfflineMode?: () => Promise<boolean> | boolean;
+  isAllowNonAirGappedWorkers?: () => Promise<boolean> | boolean;
+  withHookTimeout?: PluginHookTimeoutRunner;
   dispatchMachineArtifactOp?: (
     pluginName: string,
     req: T.MachineArtifactOpRequest,
@@ -248,6 +262,7 @@ export function createPluginHost(opts: PluginHostOptions) {
   const loaded = new Map<string, Loaded>();
   const kbIndexed: ((ev: K.KbItemIndexedEvent) => Promise<void>)[] = [];
   const eventSubs: { filter: DomainEvent["type"] | "*"; handler: EvFn }[] = [];
+  const hookRegistry = createPluginHookRegistry();
   const resourceLeaseProviders = new Set<{
     readonly pluginName: string;
     readonly fn: T.ResourceLeaseProvider;
@@ -427,6 +442,16 @@ export function createPluginHost(opts: PluginHostOptions) {
         rec.undo.push(unregister);
         return unregister;
       },
+      registerHook: <E extends PluginHookEvent>(
+        event: E,
+        handler: PluginHookHandler<E>,
+        hookOpts?: PluginHookOptions,
+      ) => {
+        if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        const unregister = hookRegistry.register(name, event, handler, hookOpts);
+        rec.undo.push(unregister);
+        return unregister;
+      },
       isOfflineMode: async () => Boolean(await opts.isOfflineMode?.()),
       dispatchMachineArtifactOp: async (req) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
@@ -478,6 +503,26 @@ export function createPluginHost(opts: PluginHostOptions) {
     emitKbItemIndexed: async (ev: K.KbItemIndexedEvent) => {
       for (const fn of [...kbIndexed]) await fn(ev);
     },
+    registerCoreHook: <E extends PluginHookEvent>(
+      event: E,
+      handler: PluginHookHandler<E>,
+      hookOpts?: PluginHookOptions,
+    ): (() => void) => hookRegistry.register("core", event, handler, hookOpts),
+    getHooks: ((event?: PluginHookEvent) =>
+      event !== undefined ? hookRegistry.list(event) : hookRegistry.list()) as {
+      <E extends PluginHookEvent>(event: E): readonly PluginHookRegistration<E>[];
+      (): readonly AnyPluginHookRegistration[];
+    },
+    hasHooks: (event: PluginHookEvent): boolean => hookRegistry.has(event),
+    runHooks: <E extends PluginHookEvent>(
+      event: E,
+      input: PluginHookInput<E>,
+      runOpts?: RunPluginHooksOptions,
+    ): Promise<PluginHookRunResult> =>
+      hookRegistry.run(event, input, {
+        ...(opts.withHookTimeout ? { withTimeout: opts.withHookTimeout } : {}),
+        ...runOpts,
+      }),
     verifyWall: (id: string, t: WT) => prove(reg.walls, id, "Wall", (w) => w.selfTest(t)),
     getVerifiedWall: (id: string) => okOf(reg.walls, id),
     verifyJudge: (id: string) => prove(reg.judges, id, "Judge", (j) => j.calibrateAA()),
@@ -535,9 +580,18 @@ export function createPluginHost(opts: PluginHostOptions) {
     ): Promise<ResolvedAgentExtensions> => {
       const offlineMode =
         ctx.offlineMode !== undefined ? ctx.offlineMode : Boolean(await opts.isOfflineMode?.());
+      const allowNonAirGappedWorkers =
+        ctx.role === "worker_code"
+          ? resolveOpts?.allowNonAirGappedWorkers !== undefined
+            ? resolveOpts.allowNonAirGappedWorkers
+            : ctx.allowNonAirGappedWorkers !== undefined
+              ? ctx.allowNonAirGappedWorkers
+              : Boolean(await opts.isAllowNonAirGappedWorkers?.())
+          : false;
       const fullCtx: AgentExtensionContext = { ...ctx, offlineMode };
       return resolveAgentRoleExtensions([...reg.agentExtensions.values()], fullCtx, {
         ...resolveOpts,
+        allowNonAirGappedWorkers,
         bootstrapExtensions: resolveOpts?.bootstrapExtensions ?? [
           ...reg.bootstrapExtensions.values(),
         ],

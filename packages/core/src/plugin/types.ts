@@ -24,6 +24,7 @@ import {
 import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { AgentRoleExtension } from "./agent-extensions.ts";
 import type { HarnessPlugin, HarnessTool } from "./harness.ts";
+import type { PluginHookEvent, PluginHookHandler, PluginHookOptions } from "./hooks.ts";
 import type { KbPluginHooks } from "./kb.ts";
 import type { DeviceSocketMount, ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
 
@@ -421,6 +422,11 @@ type A10 = {
   registerAgentExtension(ext: AgentRoleExtension): void;
   registerHiddenInputGenerator(gen: HiddenInputGenerator): void;
   registerResourceLeaseProvider(fn: ResourceLeaseProvider): () => void;
+  registerHook<E extends PluginHookEvent>(
+    event: E,
+    handler: PluginHookHandler<E>,
+    opts?: PluginHookOptions,
+  ): () => void;
   isOfflineMode(): P<boolean>;
   dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;
 };
