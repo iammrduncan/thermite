@@ -3542,7 +3542,7 @@ export async function bootControlRuntime(
       if (entry.jobId) {
         const job = stNow.jobs[entry.jobId];
         if (job?.goalId && hiddenIds.has(job.goalId)) return true;
-        if (entry.jobId.includes("held_out")) return true;
+        if (entry.jobId.includes("held_out") || /:eb_\d+_ho_/.test(entry.jobId)) return true;
       }
       return false;
     };

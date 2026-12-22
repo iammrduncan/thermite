@@ -5514,7 +5514,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ? { runSignal: opts.runSignal as AbortSignal }
             : {}),
         };
-        const h = await execJob({ ...jBase, commitRef }, machineId, c);
+        const h = await execJob(
+          { ...jBase, commitRef, customJobId: `job:${runId}:held_out_${++jobSeq}` },
+          machineId,
+          c,
+        );
         if (h.runtimeImageDigest !== undefined) {
           runtimeImageDigest = h.runtimeImageDigest;
           if (h.runtimeCacheHit !== undefined) runtimeCacheHit = h.runtimeCacheHit;
@@ -5959,6 +5963,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                       kind: "measure",
                       commitRef: commit.commitRef,
                       executionRole: "judge",
+                      customJobId: `job:${runId}:held_out_dyn_${++jobSeq}`,
                       ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
                     },
                     req.machineId,

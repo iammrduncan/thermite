@@ -553,6 +553,7 @@ describe("Additive diff scoring, deterministic hill-climb, and hill-climb hidden
       });
 
       const jobCalls: Array<{
+        jobId: string;
         kind: string;
         role?: JobRunContext["role"];
         executionRole?: M.ExecutionRole;
@@ -590,6 +591,7 @@ describe("Additive diff scoring, deterministic hill-climb, and hill-climb hidden
         }),
         runJob: async (job, ctx) => {
           jobCalls.push({
+            jobId: job.jobId,
             kind: job.kind,
             role: ctx.role,
             executionRole: ctx.executionRole ?? job.executionRole,
@@ -680,6 +682,10 @@ describe("Additive diff scoring, deterministic hill-climb, and hill-climb hidden
         ["candidate", "held_out"],
       );
       assert.ok(a1Judge.every((c) => c.includeHidden === true && c.executionRole === "judge"));
+      assert.ok(
+        a1Judge.find((c) => c.role === "held_out")?.jobId.includes(":held_out_"),
+        "held_out case job must carry :held_out_ jobId tag for Hidden-Evidence Wall filtering",
+      );
       const previewCalls = jobCalls.filter((c) => c.kind === "worker_preview");
       assert.ok(previewCalls.length >= 1);
       assert.ok(

@@ -3098,18 +3098,46 @@ models:
         atMs: 1010,
       });
       writer.push({
-        streamId: "job:job_held_out_1",
+        streamId: `job:job:${runId}:held_out_1`,
         source: "attempt_log",
         stream: "stdout",
         level: "info",
         runId,
         campaignId: "cmp_req128",
         attemptId: "att_req128_1",
-        jobId: "job_held_out_1",
+        jobId: `job:${runId}:held_out_1`,
         laneId: "lane-1",
         text: "TOP_SECRET_HELD_OUT_CASE_OUTPUT",
         atMs: 1020,
-        meta: { jobKind: "held_out" },
+        meta: { jobKind: "measure", executionRole: "judge" },
+      });
+      writer.push({
+        streamId: `job:job:${runId}:eb_1_ho_secret`,
+        source: "attempt_log",
+        stream: "stdout",
+        level: "info",
+        runId,
+        campaignId: "cmp_req128",
+        attemptId: "att_req128_1",
+        jobId: `job:${runId}:eb_1_ho_secret`,
+        laneId: "lane-1",
+        text: "TOP_SECRET_EPOCH_BASELINE_HO_OUTPUT",
+        atMs: 1025,
+        meta: { jobKind: "measure", executionRole: "judge" },
+      });
+      writer.push({
+        streamId: `job:job:${runId}:held_out_dyn_2`,
+        source: "attempt_log",
+        stream: "stdout",
+        level: "info",
+        runId,
+        campaignId: "cmp_req128",
+        attemptId: "att_req128_1",
+        jobId: `job:${runId}:held_out_dyn_2`,
+        laneId: "lane-1",
+        text: "TOP_SECRET_DYNAMIC_HIDDEN_OUTPUT",
+        atMs: 1027,
+        meta: { jobKind: "measure", executionRole: "judge" },
       });
       writer.push({
         streamId: "job:job_prev_1",
@@ -3208,7 +3236,17 @@ models:
       assert.equal(
         tAttLogsStr.includes("TOP_SECRET_HELD_OUT_CASE_OUTPUT"),
         false,
-        "Teacher read_attempt_logs must strip held_out logs",
+        "Teacher read_attempt_logs must strip real held_out_ measure logs",
+      );
+      assert.equal(
+        tAttLogsStr.includes("TOP_SECRET_EPOCH_BASELINE_HO_OUTPUT"),
+        false,
+        "Teacher read_attempt_logs must strip real eb_N_ho_ baseline held-out logs",
+      );
+      assert.equal(
+        tAttLogsStr.includes("TOP_SECRET_DYNAMIC_HIDDEN_OUTPUT"),
+        false,
+        "Teacher read_attempt_logs must strip dynamic held_out_dyn_ logs",
       );
       assert.equal(
         ((t1.attemptLogsHiddenDirectOut as { entries?: unknown[] })?.entries ?? []).length,
@@ -3226,7 +3264,17 @@ models:
       assert.equal(
         tPrevLogsStr.includes("TOP_SECRET_HELD_OUT_CASE_OUTPUT"),
         false,
-        "Teacher read_lane_preview_logs must strip held_out logs",
+        "Teacher read_lane_preview_logs must strip real held_out_ measure logs",
+      );
+      assert.equal(
+        tPrevLogsStr.includes("TOP_SECRET_EPOCH_BASELINE_HO_OUTPUT"),
+        false,
+        "Teacher read_lane_preview_logs must strip real eb_N_ho_ baseline held-out logs",
+      );
+      assert.equal(
+        tPrevLogsStr.includes("TOP_SECRET_DYNAMIC_HIDDEN_OUTPUT"),
+        false,
+        "Teacher read_lane_preview_logs must strip dynamic held_out_dyn_ logs",
       );
       assert.equal(
         ((t1.previewLogsHiddenDirectOut as { entries?: unknown[] })?.entries ?? []).length,
