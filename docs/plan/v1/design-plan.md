@@ -100,18 +100,19 @@ Honoring the owner's standing layout order—static operational views at top, ev
 
 ### Bounded Plugin UI Slot Contract
 
-Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into twelve explicit domain-agnostic slots so extensions never shove clutter into arbitrary screens:
+Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into thirteen explicit domain-agnostic slots so extensions never shove clutter into arbitrary screens:
 
 | Slot ID | Location | Cap / Layout Rule | Reference Plugins |
 | --- | --- | --- | --- |
-| `nav.item` | Main sidebar above Campaigns | At most 1 `NavLine` per plugin, icon + label only (supports `layout?: "screen" \| "workbench"` and dynamic `showInNav`/`visible` toggling without unloading the plugin) | `thermy` (threads), `sql-explorer`, `machinelearning-models` (`Models`, hideable via `showNavItem`) |
-| `shell.corner` | Bottom-right floating launcher | Single compact button opening contextual popover | `thermy` (copilot over current page) |
+| `home.main` | Home main canvas (`#/home`) | 1-of-1 exclusive override inside `PluginErrorBoundary`, falling back verbatim to built-in `HomeView` (`renderDefault()`) when absent, disabled (`--no-thermy`), or errored | `thermy` (Morning Desk Home) |
+| `nav.item` | Main sidebar above Campaigns | At most 1 `NavLine` per optional plugin (bundled core `thermy` registers `Inbox` and `Thermy`), icon + label only (supports `layout?: "screen" \| "workbench"`, `navSection`, and dynamic `showInNav`/`visible` toggling without unloading the plugin) | `thermy` (`Inbox`, `Thermy`), `sql-explorer`, `machinelearning-models` (`Models`, hideable via `showNavItem`) |
+| `shell.corner` | Bottom-right floating launcher (`⌘J` / `Ctrl+J`) | Single compact button opening contextual popover; auto-suppressed on routes whose slot/tab declares `suppressesCorner: true` | `thermy` (copilot over current page) |
 | `run.header.action` | Run header right cluster (left of primary CTA) | Compact switch or single plain action button | `live-publish` (`Live` toggle), `distill-jsonl` (`Export JSONL`) |
 | `run.inspector.tab` | Run `BesidePanel` tab bar | One tab inside existing inspector; never adds a second side panel | `sql-explorer` (scoped SQL), `distill-jsonl` (trajectory preview) |
 | `run.summary.main` | Run Workspace › `Summary` main area | 1-of-1 exclusive per `campaignMode`, replacing `<M.StepChart>` inside shared `PluginErrorBoundary`; never stacks or adds a second side panel | Built-in `hill_climb` / `goal` / `research` (`order: 1000`), external `CampaignPlugin` overrides (`order: 100`) |
 | `runtime.artifacts` | Campaign creation (`M.Fold` collapsed by default), Bootstrap Confirm (`Proposed runtime`), and Run Config Sheet (Tier 3 Section 2) | Domain-agnostic artifact mount editor bound to `runtime.mounts[]`; `0` DOM nodes when no artifact plugin is enabled | `machinelearning-models`, future `artifact-s3` / `artifact-gcs` / `artifact-oci` / `artifact-wasm` |
 | `knowledge.toolbar` | Knowledge search bar trailing edge | Compact toggle or filter chip | `knowledge-semantic` (`Semantic HNSW` toggle), `knowledge-ingest-pdf` |
-| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl`, `machinelearning-models`, `skills-mcp` |
+| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `thermy`, `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl`, `machinelearning-models`, `skills-mcp` |
 | `compute.add_machine` | `Compute › Add machine` dialog | Enrollment transport option inside existing dialog; never adds a separate machine screen | `p2p-webrtc`, `net-wireguard` |
 | `compute.machine.summary` | `Compute` Machine List (`#/compute`) cards | Compact 1-line summary readout per active plugin (zero multi-row tables on list cards) | `machinelearning-models`, future `artifact-s3` / `artifact-oci` |
 | `compute.machine.detail` | `Compute` Machine Detail (`#/compute/:machineId`) | Full per-machine plugin inventory table, scan status, and verify/prune/rescan controls inside the dedicated detail page | `machinelearning-models`, future `artifact-s3` / `artifact-oci` / `device-*` |

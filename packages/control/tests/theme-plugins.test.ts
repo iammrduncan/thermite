@@ -181,6 +181,7 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
               p.name !== "nats" &&
               p.name !== "dashboards" &&
               p.name !== "notebooks" &&
+              p.name !== "thermy" &&
               p.name !== "web",
           ),
           [],

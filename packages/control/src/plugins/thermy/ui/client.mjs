@@ -13,8 +13,7 @@ const PERMISSION_MODES = [
   {
     value: "auto",
     label: "Auto",
-    about:
-      "A reviewer model checks changes against what you said, and asks you when it's unsure.",
+    about: "A reviewer model checks changes against what you said, and asks you when it's unsure.",
   },
   {
     value: "yolo",
@@ -395,27 +394,9 @@ const ICONS = {
       cls,
     ),
   list: (h, cls = "size-3.5") =>
-    svgIcon(
-      h,
-      [
-        "M8 6h13",
-        "M8 12h13",
-        "M8 18h13",
-        "M3 6h.01",
-        "M3 12h.01",
-        "M3 18h.01",
-      ],
-      cls,
-    ),
+    svgIcon(h, ["M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01"], cls),
   columns: (h, cls = "size-3.5") =>
-    svgIcon(
-      h,
-      [
-        ["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2 }],
-        "M12 3v18",
-      ],
-      cls,
-    ),
+    svgIcon(h, [["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2 }], "M12 3v18"], cls),
   chevronLeft: (h, cls = "size-3.5") => svgIcon(h, ["m15 18-6-6 6-6"], cls),
   chevronRight: (h, cls = "size-3.5") => svgIcon(h, ["m9 18 6-6-6-6"], cls),
   chevronDown: (h, cls = "size-3.5") => svgIcon(h, ["m6 9 6 6 6-6"], cls),
@@ -426,14 +407,7 @@ const ICONS = {
       cls,
     ),
   panelRight: (h, cls = "size-4") =>
-    svgIcon(
-      h,
-      [
-        ["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2 }],
-        "M15 3v18",
-      ],
-      cls,
-    ),
+    svgIcon(h, [["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2 }], "M15 3v18"], cls),
   sliders: (h, cls = "size-3.5") =>
     svgIcon(
       h,
@@ -451,11 +425,7 @@ const ICONS = {
       cls,
     ),
   maximize: (h, cls = "size-3.5") =>
-    svgIcon(
-      h,
-      ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"],
-      cls,
-    ),
+    svgIcon(h, ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], cls),
   fileText: (h, cls = "size-3.5") =>
     svgIcon(
       h,
@@ -471,19 +441,11 @@ const ICONS = {
   circleCheck: (h, cls = "size-3.5") =>
     svgIcon(h, [["circle", { cx: 12, cy: 12, r: 10 }], "m9 12 2 2 4-4"], cls),
   circleAlert: (h, cls = "size-3.5") =>
-    svgIcon(
-      h,
-      [["circle", { cx: 12, cy: 12, r: 10 }], "M12 8v4", "M12 16h.01"],
-      cls,
-    ),
+    svgIcon(h, [["circle", { cx: 12, cy: 12, r: 10 }], "M12 8v4", "M12 16h.01"], cls),
   trash: (h, cls = "size-3.5") =>
     svgIcon(
       h,
-      [
-        "M3 6h18",
-        "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6",
-        "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2",
-      ],
+      ["M3 6h18", "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"],
       cls,
     ),
 };
@@ -562,9 +524,7 @@ function createThermyStore(rt) {
         ...prev,
         status,
         unreadCount:
-          typeof status?.unreadInboxCount === "number"
-            ? status.unreadInboxCount
-            : prev.unreadCount,
+          typeof status?.unreadInboxCount === "number" ? status.unreadInboxCount : prev.unreadCount,
         permissions: status?.permissionMode
           ? { ...prev.permissions, mode: status.permissionMode }
           : prev.permissions,
@@ -766,7 +726,9 @@ function createThermyStore(rt) {
         update((prev) => {
           const existing = prev.permissions.asks.filter((a) => a.id !== ask.id);
           const nextAsks =
-            ask.state === "open" || !ask.state ? [...existing, { ...ask, state: "open" }] : existing;
+            ask.state === "open" || !ask.state
+              ? [...existing, { ...ask, state: "open" }]
+              : existing;
           return { ...prev, permissions: { ...prev.permissions, asks: nextAsks } };
         });
       } else {
@@ -793,7 +755,11 @@ function createThermyStore(rt) {
             : [...(cur.turns ?? []), turn];
         return {
           ...prev,
-          streamingSessionId: turn.done ? (prev.streamingSessionId === sid ? "" : prev.streamingSessionId) : sid,
+          streamingSessionId: turn.done
+            ? prev.streamingSessionId === sid
+              ? ""
+              : prev.streamingSessionId
+            : sid,
           sessionDetails: {
             ...prev.sessionDetails,
             [sid]: { ...cur, turns: nextTurns, updatedAt: new Date().toISOString() },
@@ -815,7 +781,7 @@ function createThermyStore(rt) {
         const cur = prev.sessionDetails[sid];
         if (!cur) return prev;
         const turns = [...(cur.turns ?? [])];
-        let idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
+        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
         if (idx < 0) {
           turns.push({ id: turnId || `turn_${Date.now()}`, reply: chunk, done: false });
         } else {
@@ -1401,7 +1367,11 @@ function makeSharedUi(rt, store) {
     if (chatMod?.Markdown) {
       return h(chatMod.Markdown, { mode: "static" }, text);
     }
-    return h("div", { className: "whitespace-pre-wrap text-sm leading-relaxed text-foreground" }, text);
+    return h(
+      "div",
+      { className: "whitespace-pre-wrap text-sm leading-relaxed text-foreground" },
+      text,
+    );
   }
 
   function TurnsStream({ turns, chatMod }) {
@@ -1441,11 +1411,7 @@ function makeSharedUi(rt, store) {
                     h(
                       chatMod.Bubble,
                       { align: "end", variant: "muted" },
-                      h(
-                        chatMod.BubbleContent,
-                        { className: "rounded-md text-sm" },
-                        turn.userText,
-                      ),
+                      h(chatMod.BubbleContent, { className: "rounded-md text-sm" }, turn.userText),
                     ),
                   ),
                 )
@@ -1500,7 +1466,9 @@ function makeSharedUi(rt, store) {
                     turn.steps.length > 0 &&
                     h(CollapsedTrace, { steps: turn.steps, chatMod }),
                   turn.reply && h(MarkdownText, { text: turn.reply, chatMod }),
-                  !turn.reply && !turn.done && h("span", { className: "text-xs text-quiet" }, "Thinking…"),
+                  !turn.reply &&
+                    !turn.done &&
+                    h("span", { className: "text-xs text-quiet" }, "Thinking…"),
                   turn.error && h(M.Wrong, { said: turn.error }),
                 )),
         ),
@@ -1669,8 +1637,7 @@ function makeSharedUi(rt, store) {
           open,
           onOpenChange: setOpen,
           title: "What Thermy can do alone",
-          description:
-            "Read-only lookups run automatically. Choose how Thermy handles changes.",
+          description: "Read-only lookups run automatically. Choose how Thermy handles changes.",
         },
         h(
           "div",
@@ -2214,7 +2181,11 @@ function makeHomeSurface(rt, store, ui) {
           h(
             "div",
             { className: "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet" },
-            h("span", { className: "truncate" }, `${modeLabel} · ${String(r.status ?? "").replace(/_/g, " ")}`),
+            h(
+              "span",
+              { className: "truncate" },
+              `${modeLabel} · ${String(r.status ?? "").replace(/_/g, " ")}`,
+            ),
             tokens > 0 &&
               h(
                 "span",
@@ -2324,9 +2295,7 @@ function makeHomeSurface(rt, store, ui) {
           "div",
           {
             className: "flex min-w-0 flex-col border-b bg-background lg:border-r lg:border-b-0",
-            style: isDesktop
-              ? { flex: 2, minHeight: 0, overflowY: "auto" }
-              : undefined,
+            style: isDesktop ? { flex: 2, minHeight: 0, overflowY: "auto" } : undefined,
           },
           h(
             "div",
@@ -2379,11 +2348,18 @@ function makeHomeSurface(rt, store, ui) {
                   : h(
                       "div",
                       { className: "flex flex-col gap-2" },
-                      h("p", { className: "text-sm leading-relaxed text-foreground" }, briefSummary),
+                      h(
+                        "p",
+                        { className: "text-sm leading-relaxed text-foreground" },
+                        briefSummary,
+                      ),
                       highlights.length > 0 &&
                         h(
                           "div",
-                          { className: "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft" },
+                          {
+                            className:
+                              "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
+                          },
                           ...highlights.map((hl) =>
                             hl.href
                               ? h(
@@ -2429,7 +2405,8 @@ function makeHomeSurface(rt, store, ui) {
                     {
                       type: "button",
                       onClick: () => slotCtx.navigate?.("#/plugins/thermy"),
-                      className: "cursor-pointer text-xs font-medium text-soft hover:text-foreground",
+                      className:
+                        "cursor-pointer text-xs font-medium text-soft hover:text-foreground",
                     },
                     "All threads",
                   ),
@@ -2447,7 +2424,10 @@ function makeHomeSurface(rt, store, ui) {
                       },
                       h(
                         "span",
-                        { className: "min-w-0 flex-1 truncate text-[13px] font-medium text-foreground" },
+                        {
+                          className:
+                            "min-w-0 flex-1 truncate text-[13px] font-medium text-foreground",
+                        },
                         s.title,
                       ),
                       h(
@@ -2521,10 +2501,17 @@ function makeHomeSurface(rt, store, ui) {
                       { className: "flex items-baseline justify-between gap-2" },
                       h(
                         "h2",
-                        { className: "text-sm font-semibold tracking-tight text-foreground tabular-nums" },
+                        {
+                          className:
+                            "text-sm font-semibold tracking-tight text-foreground tabular-nums",
+                        },
                         `Active runs (${home.activeRuns.length})`,
                       ),
-                      h(M.TextLink, { href: "#/campaigns", className: "text-xs font-medium" }, "View all"),
+                      h(
+                        M.TextLink,
+                        { href: "#/campaigns", className: "text-xs font-medium" },
+                        "View all",
+                      ),
                     ),
                     h(CompactRunList, { runs: home.shownRuns, blockedRunIds: home.blockedRunIds }),
                   ),
@@ -2601,13 +2588,19 @@ function makeHomeSurface(rt, store, ui) {
                                 ),
                                 h(
                                   "span",
-                                  { className: "shrink-0 font-mono text-[11px] text-quiet tabular-nums" },
+                                  {
+                                    className:
+                                      "shrink-0 font-mono text-[11px] text-quiet tabular-nums",
+                                  },
                                   formatRelativeTime(item.createdAt),
                                 ),
                               ),
                               h(
                                 "div",
-                                { className: "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet" },
+                                {
+                                  className:
+                                    "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet",
+                                },
                                 h(
                                   "span",
                                   { className: "truncate" },
@@ -2689,7 +2682,9 @@ function makeInboxScreen(rt, store, ui) {
       effectiveLayout === "split"
         ? (openThreadId ?? state.selectedInboxId ?? filtered[0]?.id ?? null)
         : openThreadId;
-    const selected = activeThreadId ? (allItems.find((i) => i.id === activeThreadId) ?? null) : null;
+    const selected = activeThreadId
+      ? (allItems.find((i) => i.id === activeThreadId) ?? null)
+      : null;
     const selectedIdx = selected ? filtered.findIndex((i) => i.id === selected.id) : -1;
 
     const linkedSession = selected?.sessionId
@@ -2848,8 +2843,7 @@ function makeInboxScreen(rt, store, ui) {
               className: `flex min-h-0 min-w-0 flex-col bg-background ${
                 effectiveLayout === "split" ? "flex-none border-r" : "flex-1"
               }`,
-              style:
-                effectiveLayout === "split" ? { width: isLg ? 420 : 380 } : undefined,
+              style: effectiveLayout === "split" ? { width: isLg ? 420 : 380 } : undefined,
             },
             // Inline Inbox / Starred / Done / All tabs + Search Bar
             h(
@@ -2983,7 +2977,10 @@ function makeInboxScreen(rt, store, ui) {
               filtered.length === 0
                 ? h(
                     "div",
-                    { className: "flex flex-col items-center justify-center gap-2 px-4 py-8 text-center" },
+                    {
+                      className:
+                        "flex flex-col items-center justify-center gap-2 px-4 py-8 text-center",
+                    },
                     ICONS.inbox(h, "size-6 text-quiet"),
                     h("p", { className: "text-sm font-medium text-foreground" }, "All caught up"),
                     h(
@@ -3073,7 +3070,8 @@ function makeInboxScreen(rt, store, ui) {
                                   ? { width: 192, flexShrink: 0 }
                                   : undefined,
                             },
-                            item.unread && h(M.Dot, { tone: "needs", className: "size-1.5 shrink-0" }),
+                            item.unread &&
+                              h(M.Dot, { tone: "needs", className: "size-1.5 shrink-0" }),
                             h(
                               "span",
                               {
@@ -3099,12 +3097,16 @@ function makeInboxScreen(rt, store, ui) {
                           ),
                           h(
                             "div",
-                            { className: "flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden" },
+                            {
+                              className:
+                                "flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden",
+                            },
                             h(
                               P.Badge,
                               {
                                 variant: "outline",
-                                className: "hidden shrink-0 px-1.5 text-[10px] font-medium text-soft sm:inline-flex",
+                                className:
+                                  "hidden shrink-0 px-1.5 text-[10px] font-medium text-soft sm:inline-flex",
                               },
                               item.kindLabel,
                             ),
@@ -3122,7 +3124,10 @@ function makeInboxScreen(rt, store, ui) {
                             item.preview &&
                               h(
                                 "span",
-                                { className: "hidden min-w-0 flex-1 truncate text-xs text-quiet sm:inline" },
+                                {
+                                  className:
+                                    "hidden min-w-0 flex-1 truncate text-xs text-quiet sm:inline",
+                                },
                                 `— ${item.preview}`,
                               ),
                           ),
@@ -3207,7 +3212,8 @@ function makeInboxScreen(rt, store, ui) {
               ? h(
                   "div",
                   {
-                    className: "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center",
+                    className:
+                      "flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center",
                   },
                   ICONS.mailOpen(h, "size-6 text-quiet"),
                   h(
@@ -3266,12 +3272,12 @@ function makeInboxScreen(rt, store, ui) {
                           variant: "ghost",
                           size: "xs",
                           onClick: () =>
-                            void store.updateInboxItems([selected.id], { unread: !selected.unread }),
+                            void store.updateInboxItems([selected.id], {
+                              unread: !selected.unread,
+                            }),
                           className: "h-7 gap-1 px-2 text-xs text-soft hover:text-foreground",
                         },
-                        selected.unread
-                          ? ICONS.mailOpen(h, "size-3.5")
-                          : ICONS.mail(h, "size-3.5"),
+                        selected.unread ? ICONS.mailOpen(h, "size-3.5") : ICONS.mail(h, "size-3.5"),
                         h("span", null, selected.unread ? "Mark read" : "Mark unread"),
                       ),
                       h(
@@ -3361,7 +3367,9 @@ function makeInboxScreen(rt, store, ui) {
                     { className: "min-h-0 flex-1 overflow-y-auto" },
                     h(
                       "div",
-                      { className: "mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-5 sm:px-6" },
+                      {
+                        className: "mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-5 sm:px-6",
+                      },
                       h(
                         "div",
                         { className: "flex flex-wrap items-center gap-2" },
@@ -3428,7 +3436,10 @@ function makeInboxScreen(rt, store, ui) {
                         ),
                         h(
                           "div",
-                          { className: "flex flex-col gap-3 text-sm leading-relaxed text-foreground" },
+                          {
+                            className:
+                              "flex flex-col gap-3 text-sm leading-relaxed text-foreground",
+                          },
                           h(MarkdownText, { text: selected.body || selected.preview, chatMod }),
                           selected.evidenceCode &&
                             h(
@@ -3481,7 +3492,10 @@ function makeInboxScreen(rt, store, ui) {
                             )
                           : h(
                               "div",
-                              { className: "flex items-center gap-2 border-t pt-3 text-xs text-soft" },
+                              {
+                                className:
+                                  "flex items-center gap-2 border-t pt-3 text-xs text-soft",
+                              },
                               h(M.Dot, { tone: "good", className: "size-1.5" }),
                               h(
                                 "span",
@@ -3505,7 +3519,10 @@ function makeInboxScreen(rt, store, ui) {
                             },
                             h(
                               "div",
-                              { className: "flex items-center justify-between gap-2 border-b pb-2.5" },
+                              {
+                                className:
+                                  "flex items-center justify-between gap-2 border-b pb-2.5",
+                              },
                               h(
                                 "span",
                                 { className: "text-xs font-semibold text-foreground" },
@@ -3583,8 +3600,9 @@ function makeWorkbenchScreen(rt, store, ui) {
     }, [tab]);
 
     const providerName =
-      (state.providers ?? []).find((p) => p.id === (state.config?.providerId || state.status?.providerId))
-        ?.name ||
+      (state.providers ?? []).find(
+        (p) => p.id === (state.config?.providerId || state.status?.providerId),
+      )?.name ||
       state.config?.providerId ||
       state.status?.providerId ||
       "Synced from Providers";
@@ -3593,7 +3611,9 @@ function makeWorkbenchScreen(rt, store, ui) {
     const activePlugins = (state.botPlugins ?? []).filter((p) => p.installed && p.enabled);
 
     const filteredMemories = (state.memories ?? []).filter((m) =>
-      String(m.text ?? "").toLowerCase().includes(memQuery.trim().toLowerCase()),
+      String(m.text ?? "")
+        .toLowerCase()
+        .includes(memQuery.trim().toLowerCase()),
     );
     const recentLib = (state.library ?? []).filter((i) => isRecentIso(i.updatedAt));
     const olderLib = (state.library ?? []).filter((i) => !isRecentIso(i.updatedAt));
@@ -3730,7 +3750,9 @@ function makeWorkbenchScreen(rt, store, ui) {
                         ),
                         h(
                           "span",
-                          { className: "flex items-center gap-1.5 font-mono text-[11px] text-quiet" },
+                          {
+                            className: "flex items-center gap-1.5 font-mono text-[11px] text-quiet",
+                          },
                           h("span", null, formatRelativeTime(s.updatedAt)),
                           s.inboxItemId &&
                             h(
@@ -3777,7 +3799,10 @@ function makeWorkbenchScreen(rt, store, ui) {
                             ICONS.fileText(h, "size-3.5 shrink-0 text-quiet"),
                             h(
                               "span",
-                              { className: "min-w-0 flex-1 truncate font-mono text-xs text-foreground" },
+                              {
+                                className:
+                                  "min-w-0 flex-1 truncate font-mono text-xs text-foreground",
+                              },
                               item.name,
                             ),
                             h(
@@ -3808,7 +3833,10 @@ function makeWorkbenchScreen(rt, store, ui) {
                             ICONS.fileText(h, "size-3.5 shrink-0 text-quiet"),
                             h(
                               "span",
-                              { className: "min-w-0 flex-1 truncate font-mono text-xs text-foreground" },
+                              {
+                                className:
+                                  "min-w-0 flex-1 truncate font-mono text-xs text-foreground",
+                              },
                               item.name,
                             ),
                             h(
@@ -3851,7 +3879,8 @@ function makeWorkbenchScreen(rt, store, ui) {
               h(
                 "span",
                 {
-                  className: "pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-quiet",
+                  className:
+                    "pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-quiet",
                   "aria-hidden": "true",
                 },
                 ICONS.search(h, "size-3.5"),
@@ -3876,8 +3905,15 @@ function makeWorkbenchScreen(rt, store, ui) {
                       h("p", { className: "leading-relaxed text-foreground" }, mem.text),
                       h(
                         "div",
-                        { className: "flex items-center justify-between gap-2 text-[11px] text-quiet" },
-                        h("span", null, `${formatRelativeTime(mem.updatedAt)} · ${mem.by || "Thermy"}`),
+                        {
+                          className:
+                            "flex items-center justify-between gap-2 text-[11px] text-quiet",
+                        },
+                        h(
+                          "span",
+                          null,
+                          `${formatRelativeTime(mem.updatedAt)} · ${mem.by || "Thermy"}`,
+                        ),
                         h(
                           P.Button,
                           {
@@ -4049,7 +4085,7 @@ function makeWorkbenchScreen(rt, store, ui) {
 // Surface 4: Page-Aware Corner Popover (`shell.corner`, ⌘J)
 // =============================================================================
 
-function makeCornerSurface(rt, store, ui) {
+function makeCornerSurface(rt, _store, ui) {
   const { createElement: h, useEffect } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
@@ -4235,7 +4271,9 @@ function makeSetupSection(rt, store, ui) {
     const activeProviderId = state.config?.providerId || providers[0]?.id || "";
     const activeProvider = providers.find((p) => p.id === activeProviderId) ?? providers[0] ?? null;
     const providerModels = Array.isArray(activeProvider?.models)
-      ? activeProvider.models.map((m) => (typeof m === "string" ? m : m?.id || m?.name)).filter(Boolean)
+      ? activeProvider.models
+          .map((m) => (typeof m === "string" ? m : m?.id || m?.name))
+          .filter(Boolean)
       : [];
     const currentModel = state.config?.model || state.status?.model || providerModels[0] || "";
     const allModels = Array.from(
@@ -4259,8 +4297,12 @@ function makeSetupSection(rt, store, ui) {
       (p) =>
         !p.installed &&
         (!pluginQuery.trim() ||
-          String(p.name ?? "").toLowerCase().includes(pluginQuery.toLowerCase()) ||
-          String(p.summary ?? "").toLowerCase().includes(pluginQuery.toLowerCase())),
+          String(p.name ?? "")
+            .toLowerCase()
+            .includes(pluginQuery.toLowerCase()) ||
+          String(p.summary ?? "")
+            .toLowerCase()
+            .includes(pluginQuery.toLowerCase())),
     );
 
     return h(
@@ -4311,7 +4353,9 @@ function makeSetupSection(rt, store, ui) {
                       const nextId = e.target.value;
                       const nextPrv = providers.find((p) => p.id === nextId);
                       const nextModels = Array.isArray(nextPrv?.models)
-                        ? nextPrv.models.map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean)
+                        ? nextPrv.models
+                            .map((m) => (typeof m === "string" ? m : m?.id))
+                            .filter(Boolean)
                         : [];
                       const ok = await store.updateConfig({
                         providerId: nextId,
@@ -4675,7 +4719,9 @@ function makeSetupSection(rt, store, ui) {
                             onCheckedChange: async (on) => {
                               const ok = await store.toggleBotPlugin(plugin.id, on);
                               if (ok) {
-                                notifySaved(`${on ? "Enabled" : "Disabled"} ${plugin.name} on Thermy.`);
+                                notifySaved(
+                                  `${on ? "Enabled" : "Disabled"} ${plugin.name} on Thermy.`,
+                                );
                               }
                             },
                           }),
@@ -4730,7 +4776,9 @@ function makeSetupSection(rt, store, ui) {
                               { className: "flex items-center gap-2" },
                               h(
                                 "span",
-                                { className: "font-mono text-[13px] font-semibold text-foreground" },
+                                {
+                                  className: "font-mono text-[13px] font-semibold text-foreground",
+                                },
                                 plugin.name,
                               ),
                               h("span", { className: "text-xs text-quiet" }, plugin.kind),

@@ -356,6 +356,7 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
               p.name !== "nats" &&
               p.name !== "dashboards" &&
               p.name !== "notebooks" &&
+              p.name !== "thermy" &&
               p.name !== "web",
           ),
           [],
