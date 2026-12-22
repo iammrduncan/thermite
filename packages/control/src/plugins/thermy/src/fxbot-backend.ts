@@ -54,6 +54,11 @@ async function parseJsonSafe<T>(res: Response, fallback: T): Promise<T> {
   }
 }
 
+async function parseOkJsonSafe<T>(res: Response, fallback: T): Promise<T> {
+  if (!res.ok) return fallback;
+  return parseJsonSafe(res, fallback);
+}
+
 /**
  * Real in-process `@iammrduncan/fxbot-sdk@0.18.0` backend adapter.
  * Lazy-boots on first operational call so unconfigured/idle instances incur zero timers or PG pools,
@@ -174,6 +179,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     path: string,
     body?: Record<string, unknown>,
   ): Promise<Response> => {
+    const url = new URL(`http://local${path}`);
     const init: RequestInit = {
       method,
       ...(body !== undefined
@@ -183,7 +189,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           }
         : {}),
     };
-    return fx.plugins.handle("permissions", new Request(`http://local${path}`, init), path);
+    return fx.plugins.handle("permissions", new Request(url, init), url.pathname);
   };
 
   return {
@@ -317,23 +323,27 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         handlePermissions(fx, "GET", "/reviewer"),
         handlePermissions(fx, "GET", "/thinking"),
       ]);
-      const botData = await parseJsonSafe<{
+      const botData = await parseOkJsonSafe<{
         mode?: ThermyPermissionMode;
         rules?: Array<{ id: string | number; tool: string; input?: string; at?: string }>;
       }>(botRes, {});
-      const rawAsks = await parseJsonSafe<
-        Array<{
-          id: string | number;
-          session?: string;
-          tool: string;
-          reason?: string;
-          input?: Record<string, unknown>;
-          state?: string;
-          at?: string;
-        }>
-      >(asksRes, []);
-      const reviewer = await parseJsonSafe<{ provider?: string; model?: string }>(revRes, {});
-      const thinking = await parseJsonSafe<{ effort?: string }>(thinkRes, {});
+      type RawAsk = {
+        id: string | number;
+        session?: string;
+        tool: string;
+        reason?: string;
+        input?: Record<string, unknown>;
+        state?: string;
+        at?: string;
+      };
+      const rawAsksPayload = await parseOkJsonSafe<RawAsk[] | { asks?: RawAsk[] }>(asksRes, []);
+      const rawAsks: RawAsk[] = Array.isArray(rawAsksPayload)
+        ? rawAsksPayload
+        : Array.isArray(rawAsksPayload?.asks)
+          ? rawAsksPayload.asks
+          : [];
+      const reviewer = await parseOkJsonSafe<{ provider?: string; model?: string }>(revRes, {});
+      const thinking = await parseOkJsonSafe<{ effort?: string }>(thinkRes, {});
 
       const asks: ThermyPermissionAsk[] = rawAsks.map((a) => ({
         id: String(a.id),
@@ -344,7 +354,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         state: (a.state === "expired" ? "expired" : "open") as ThermyPermissionAsk["state"],
         ...(a.at ? { createdAt: String(a.at) } : {}),
       }));
-      const rules: ThermyPermissionRule[] = (botData.rules ?? []).map((r) => ({
+      const rawRules = Array.isArray(botData.rules) ? botData.rules : [];
+      const rules: ThermyPermissionRule[] = rawRules.map((r) => ({
         id: String(r.id),
         tool: String(r.tool),
         ...(r.input ? { input: String(r.input) } : {}),
