@@ -1,0 +1,868 @@
+diff --git a/packages/ui/src/app/AgentThreadView.tsx b/packages/ui/src/app/AgentThreadView.tsx
+index 93ddda1..8457e32 100644
+--- a/packages/ui/src/app/AgentThreadView.tsx
++++ b/packages/ui/src/app/AgentThreadView.tsx
+@@ -14,15 +14,29 @@ import {
+   ArchiveIcon,
+   ArrowDownIcon,
+   BookmarkCheckIcon,
++  BookOpenIcon,
++  ChevronDownIcon,
++  ExternalLinkIcon,
+   FileDiffIcon,
++  FileTextIcon,
+   FlaskConicalIcon,
++  GlobeIcon,
++  HistoryIcon,
++  LightbulbIcon,
+   ListIcon,
+   LoaderCircleIcon,
++  SearchIcon,
+   SendIcon,
+   TerminalIcon,
+ } from "lucide-react";
+ import { useCallback, useLayoutEffect, useRef, useState } from "react";
+-import type { SseStatus, ThreadNotice, ThreadTurn, TurnUsageTotals } from "./agentThreadReducer.ts";
++import type {
++  SseStatus,
++  ThreadAdvisorOutcome,
++  ThreadNotice,
++  ThreadTurn,
++  TurnUsageTotals,
++} from "./agentThreadReducer.ts";
+ import type * as Api from "./api.ts";
+ import { formatCostUsd, formatTokens } from "./ui.tsx";
+ 
+@@ -43,9 +57,168 @@ export interface AgentThreadViewProps {
+   onOpenDiff?: (attemptId: string) => void;
+   runnerEvaluating?: boolean;
+   onViewRunnerLogs?: () => void;
++  hasEarlierHistory?: boolean;
++  loadingHistory?: boolean;
++  onLoadEarlier?: () => void;
+ }
+ 
+-const WORKER_TOOL_LABELS: Readonly<Record<string, ToolLabelSpec>> = {
++function shortUrlGist(raw: unknown): string | undefined {
++  if (typeof raw !== "string" || !raw.trim()) return undefined;
++  try {
++    const u = new URL(raw.trim());
++    const p = u.pathname && u.pathname !== "/" ? u.pathname : "";
++    const combined = `${u.hostname}${p}`;
++    return combined.length > 56 ? `${combined.slice(0, 55)}…` : combined;
++  } catch {
++    return raw.trim().slice(0, 56);
++  }
++}
++
++const AGENT_TOOL_LABELS: Readonly<Record<string, ToolLabelSpec>> = {
++  web_search: {
++    icon: GlobeIcon,
++    doing: "Searching web",
++    done: "web_search",
++    failed: "web_search failed",
++    gist: (input) => (typeof input?.query === "string" ? input.query : undefined),
++  },
++  web_fetch: {
++    icon: ExternalLinkIcon,
++    doing: "Fetching page",
++    done: "web_fetch",
++    failed: "web_fetch failed",
++    gist: (input) => shortUrlGist(input?.url),
++  },
++  web_research: {
++    icon: BookOpenIcon,
++    doing: "Researching web",
++    done: "web_research",
++    failed: "web_research failed",
++    gist: (input) => (typeof input?.question === "string" ? input.question : undefined),
++  },
++  request_research: {
++    icon: SearchIcon,
++    doing: "Requesting Teacher research",
++    done: "request_research",
++    failed: "request_research failed",
++    gist: (input) => (typeof input?.question === "string" ? input.question : undefined),
++  },
++  read_file: {
++    icon: FileTextIcon,
++    doing: "Reading file",
++    done: "read_file",
++    failed: "read_file failed",
++    gist: (input) => (typeof input?.path === "string" ? input.path : undefined),
++  },
++  search_files: {
++    icon: SearchIcon,
++    doing: "Searching workspace",
++    done: "search_files",
++    failed: "search_files failed",
++    gist: (input) => (typeof input?.pattern === "string" ? input.pattern : undefined),
++  },
++  list_files: {
++    icon: ListIcon,
++    doing: "Listing files",
++    done: "list_files",
++    failed: "list_files failed",
++    gist: (input) => (typeof input?.path === "string" ? input.path : undefined),
++  },
++  kb_search: {
++    icon: BookOpenIcon,
++    doing: "Searching KB",
++    done: "kb_search",
++    failed: "kb_search failed",
++    gist: (input) => (typeof input?.query === "string" ? input.query : undefined),
++  },
++  kb_read: {
++    icon: BookOpenIcon,
++    doing: "Reading KB note",
++    done: "kb_read",
++    failed: "kb_read failed",
++    gist: (input) =>
++      typeof input?.path === "string"
++        ? input.path
++        : input?.itemId !== undefined
++          ? `#${String(input.itemId)}`
++          : undefined,
++  },
++  kb_write: {
++    icon: BookOpenIcon,
++    doing: "Writing KB note",
++    done: "kb_write",
++    failed: "kb_write failed",
++    gist: (input) =>
++      typeof input?.path === "string"
++        ? input.path
++        : typeof input?.title === "string"
++          ? input.title
++          : undefined,
++  },
++  list_ideas: {
++    icon: LightbulbIcon,
++    doing: "Reviewing idea queue",
++    done: "list_ideas",
++    failed: "list_ideas failed",
++    gist: (input) => (typeof input?.limit === "number" ? `top ${input.limit}` : undefined),
++  },
++  propose_idea: {
++    icon: LightbulbIcon,
++    doing: "Queueing idea",
++    done: "propose_idea",
++    failed: "propose_idea failed",
++    gist: (input) => (typeof input?.title === "string" ? input.title : undefined),
++  },
++  update_idea: {
++    icon: LightbulbIcon,
++    doing: "Updating idea",
++    done: "update_idea",
++    failed: "update_idea failed",
++    gist: (input) => (typeof input?.ideaId === "string" ? input.ideaId : undefined),
++  },
++  dismiss_idea: {
++    icon: ArchiveIcon,
++    doing: "Dismissing idea",
++    done: "dismiss_idea",
++    failed: "dismiss_idea failed",
++    gist: (input) => (typeof input?.ideaId === "string" ? input.ideaId : undefined),
++  },
++  read_wip_diff: {
++    icon: FileDiffIcon,
++    doing: "Reading lane WIP diff",
++    done: "read_wip_diff",
++    failed: "read_wip_diff failed",
++    gist: (input) => (typeof input?.laneId === "string" ? input.laneId : undefined),
++  },
++  read_lane_preview_logs: {
++    icon: TerminalIcon,
++    doing: "Reading preview logs",
++    done: "read_lane_preview_logs",
++    failed: "read_lane_preview_logs failed",
++    gist: (input) => (typeof input?.laneId === "string" ? input.laneId : undefined),
++  },
++  read_attempt_diff: {
++    icon: FileDiffIcon,
++    doing: "Reading attempt diff",
++    done: "read_attempt_diff",
++    failed: "read_attempt_diff failed",
++    gist: (input) => (typeof input?.attemptId === "string" ? input.attemptId : undefined),
++  },
++  read_attempt_logs: {
++    icon: TerminalIcon,
++    doing: "Reading attempt logs",
++    done: "read_attempt_logs",
++    failed: "read_attempt_logs failed",
++    gist: (input) => (typeof input?.attemptId === "string" ? input.attemptId : undefined),
++  },
++  submit_advisor_output: {
++    icon: SendIcon,
++    doing: "Publishing directives",
++    done: "submit_advisor_output",
++    failed: "submit_advisor_output failed",
++    gist: (input) =>
++      Array.isArray(input?.directives) ? `${input.directives.length} directives` : undefined,
++  },
+   checkpoint_wip: {
+     icon: BookmarkCheckIcon,
+     doing: "Checkpointing WIP",
+@@ -323,11 +496,75 @@ function MilestoneRow({
+   );
+ }
+ 
++function AdvisorOutcomeFooter({
++  outcome,
++  compact,
++  hasTraceContext,
++}: {
++  outcome: ThreadAdvisorOutcome;
++  compact: boolean;
++  hasTraceContext: boolean;
++}) {
++  const defaultCollapsed = compact && hasTraceContext && outcome.directives.length >= 2;
++  const [expanded, setExpanded] = useState(!defaultCollapsed);
++  const count = outcome.directives.length;
++  const label =
++    count > 0
++      ? `${count} directive${count === 1 ? "" : "s"} emitted`
++      : outcome.findingKind
++        ? `Finding · ${outcome.findingKind}`
++        : "Advisor outcome";
++
++  return (
++    <div
++      data-testid="advisor-outcome-footer"
++      className="rounded-md border border-border bg-sidebar/60"
++    >
++      <button
++        type="button"
++        onClick={() => setExpanded((v) => !v)}
++        aria-expanded={expanded}
++        className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen/40 focus-visible:ring-2 focus-visible:ring-ring"
++      >
++        <span className="inline-flex items-center gap-1.5">
++          <M.Dot tone="good" className="size-1.5" />
++          <span>{label}</span>
++        </span>
++        <ChevronDownIcon
++          className={`size-3.5 text-quiet transition-transform ${expanded ? "rotate-180" : ""}`}
++          aria-hidden="true"
++        />
++      </button>
++      {expanded && (
++        <div className="flex flex-col gap-2 border-t border-border px-2.5 py-2 text-xs">
++          {outcome.findingSummary && (
++            <p className="leading-relaxed text-soft">{outcome.findingSummary}</p>
++          )}
++          {outcome.directives.map((d, idx) => (
++            <div
++              key={d.id ?? `${d.kind}-${idx}`}
++              className="flex flex-col gap-0.5 border-b border-border/60 pb-2 last:border-b-0 last:pb-0"
++            >
++              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-quiet">
++                <span className="font-semibold uppercase text-soft">{d.kind}</span>
++                {d.laneId && <span>· {d.laneId}</span>}
++              </div>
++              <p className="leading-relaxed text-foreground">{d.instruction}</p>
++            </div>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
++
+ function AgentTurnBlock({
+   turn,
++  compact,
+   onOpenDiff,
+ }: {
+   turn: ThreadTurn;
++  compact: boolean;
+   onOpenDiff?: (attemptId: string) => void;
+ }) {
+   const isStreaming = turn.status === "streaming";
+@@ -391,7 +628,7 @@ function AgentTurnBlock({
+       </header>
+ 
+       {turn.steps.length > 0 && (
+-        <TraceSteps steps={turn.steps} working={isStreaming} toolLabels={WORKER_TOOL_LABELS} />
++        <TraceSteps steps={turn.steps} working={isStreaming} toolLabels={AGENT_TOOL_LABELS} />
+       )}
+ 
+       {isStreaming && !turn.text && turn.steps.length === 0 && (
+@@ -414,6 +651,14 @@ function AgentTurnBlock({
+         </div>
+       )}
+ 
++      {turn.advisorOutcome && (
++        <AdvisorOutcomeFooter
++          outcome={turn.advisorOutcome}
++          compact={compact}
++          hasTraceContext={turn.steps.length > 0 || Boolean(turn.text)}
++        />
++      )}
++
+       {turn.notices.length > 0 && (
+         <div className="flex flex-col gap-1.5">
+           {turn.notices.map((notice) => (
+@@ -474,6 +719,9 @@ export function AgentThreadView({
+   onOpenDiff,
+   runnerEvaluating = false,
+   onViewRunnerLogs,
++  hasEarlierHistory = false,
++  loadingHistory = false,
++  onLoadEarlier,
+ }: AgentThreadViewProps) {
+   const viewportRef = useRef<HTMLDivElement | null>(null);
+   const restoredForRef = useRef<string>("");
+@@ -561,6 +809,20 @@ export function AgentThreadView({
+                 compact ? "px-2.5 pt-2.5" : "px-3 pt-3.5 md:px-4"
+               }`}
+             >
++              {hasEarlierHistory && onLoadEarlier && (
++                <div className="mb-2 flex justify-center border-b border-border pb-2.5">
++                  <button
++                    type="button"
++                    data-testid="load-earlier-history-btn"
++                    disabled={loadingHistory}
++                    onClick={onLoadEarlier}
++                    className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-ring"
++                  >
++                    <HistoryIcon className="size-3.5" aria-hidden="true" />
++                    <span>{loadingHistory ? "Loading earlier history…" : "Load earlier history"}</span>
++                  </button>
++                </div>
++              )}
+               {turns.length === 0 ? (
+                 <div className="my-6 rounded-md border bg-sidebar px-4 py-5 text-left">
+                   <div className="text-[13px] font-semibold text-foreground">{empty.title}</div>
+@@ -573,7 +835,12 @@ export function AgentThreadView({
+                   ) : turn.kind === "milestone" ? (
+                     <MilestoneRow key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
+                   ) : (
+-                    <AgentTurnBlock key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
++                    <AgentTurnBlock
++                      key={turn.id}
++                      turn={turn}
++                      compact={compact}
++                      onOpenDiff={onOpenDiff}
++                    />
+                   ),
+                 )
+               )}
+diff --git a/packages/ui/src/app/CampaignsView.tsx b/packages/ui/src/app/CampaignsView.tsx
+index d3e4c69..bb4d318 100644
+--- a/packages/ui/src/app/CampaignsView.tsx
++++ b/packages/ui/src/app/CampaignsView.tsx
+@@ -1397,6 +1397,8 @@ function NewCampaignWorkbench({
+   const artifactSlots = usePluginSlots("runtime.artifacts");
+   const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(() => {
+     if (!isNew) return false;
++    const hashQuery = typeof window !== "undefined" ? (window.location.hash.split("?")[1] ?? "") : "";
++    if (new URLSearchParams(hashQuery).get("advanced") === "1") return false;
+     try {
+       return !window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
+     } catch {
+@@ -1468,7 +1470,9 @@ function NewCampaignWorkbench({
+       prevIsNewRef.current = Boolean(isNew);
+       return;
+     }
+-    if (isNew && !prevIsNewRef.current) {
++    const hashQuery = typeof window !== "undefined" ? (window.location.hash.split("?")[1] ?? "") : "";
++    const skipPickerForAdvanced = new URLSearchParams(hashQuery).get("advanced") === "1";
++    if (isNew && !prevIsNewRef.current && !skipPickerForAdvanced) {
+       setTemplatePickerOpen(true);
+     } else if (!isNew && prevIsNewRef.current) {
+       setTemplatePickerOpen(false);
+@@ -2873,7 +2877,16 @@ function NewCampaignWorkbench({
+               </div>
+ 
+               {!rawYamlMode && (
+-                <details data-testid="fold-advanced" className="group border-y border-border">
++                <details
++                  data-testid="fold-advanced"
++                  open={
++                    typeof window !== "undefined" &&
++                    new URLSearchParams(window.location.hash.split("?")[1] ?? "").get(
++                      "advanced",
++                    ) === "1"
++                  }
++                  className="group border-y border-border"
++                >
+                   <summary className="flex min-h-13 cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-semibold text-foreground outline-none select-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
+                     <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                       <span>Advanced</span>
+diff --git a/packages/ui/src/app/LiveTracePanel.tsx b/packages/ui/src/app/LiveTracePanel.tsx
+index 9d86a11..64755e2 100644
+--- a/packages/ui/src/app/LiveTracePanel.tsx
++++ b/packages/ui/src/app/LiveTracePanel.tsx
+@@ -8,7 +8,7 @@ import {
+ import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
+ import * as M from "@iammrduncan/magnesium/parts";
+ import * as P from "@iammrduncan/magnesium/primitives";
+-import { ArrowDownIcon, SearchIcon, XIcon } from "lucide-react";
++import { ArrowDownIcon, PlayIcon, SearchIcon, XIcon } from "lucide-react";
+ import {
+   type RefObject,
+   useCallback,
+@@ -83,6 +83,10 @@ export interface LiveTracePanelProps {
+   steering?: SteeringDraftProps;
+   onOpenDiff?: (attemptId: string) => void;
+   onOpenRules?: () => void;
++  onTriggerTeacher?: (topic?: string) => Promise<void> | void;
++  hasEarlierHistory?: boolean;
++  loadingHistory?: boolean;
++  onLoadEarlier?: (laneId: string) => void;
+ }
+ 
+ function readStoredViewMode(): ThreadViewMode {
+@@ -289,11 +293,23 @@ export function LiveTracePanel({
+   steering,
+   onOpenDiff,
+   onOpenRules,
++  onTriggerTeacher,
++  hasEarlierHistory = false,
++  loadingHistory = false,
++  onLoadEarlier,
+ }: LiveTracePanelProps) {
+   const isMobile = useIsMobile();
+   const threadState = useRunLiveStreamState(liveStore);
+   const [viewMode, setViewMode] = useState<ThreadViewMode>(readStoredViewMode);
+-  const [selectedAgentLane, setSelectedAgentLane] = useState<string>("");
++  const [selectedAgentLane, setSelectedAgentLane] = useState<string>(() => {
++    if (typeof window === "undefined") return "";
++    const q = window.location.hash.split("?")[1] ?? "";
++    return new URLSearchParams(q).get("lane")?.trim() ?? "";
++  });
++  const [teacherPromptOpen, setTeacherPromptOpen] = useState(false);
++  const [teacherTopic, setTeacherTopic] = useState("");
++  const [teacherBusy, setTeacherBusy] = useState(false);
++  const [teacherNotice, setTeacherNotice] = useState<string | null>(null);
+   const [eventCategory, setEventCategory] = useState<"all" | EventCategory>("all");
+   const [eventLaneFilter, setEventLaneFilter] = useState<string>("all");
+   const [eventSearch, setEventSearch] = useState<string>("");
+@@ -352,6 +368,17 @@ export function LiveTracePanel({
+         turnCount: 0,
+       });
+     }
++    if (onTriggerTeacher && !byId.has("teacher")) {
++      byId.set("teacher", {
++        id: "teacher",
++        label: formatAgentRoleLabel("teacher"),
++        role: "teacher",
++        streaming: false,
++        status: "idle",
++        lastActivityMs: 0,
++        turnCount: 0,
++      });
++    }
+     if (byId.size === 0) {
+       if (isSyntheticControl && isTerminal && derived[0]) {
+         byId.set("control", derived[0]);
+@@ -372,7 +399,7 @@ export function LiveTracePanel({
+       const [bp, bn, bs] = laneOrderTuple(b.id);
+       return ap - bp || an - bn || as.localeCompare(bs);
+     });
+-  }, [threadState, knownLanes, isTerminal]);
++  }, [threadState, knownLanes, isTerminal, onTriggerTeacher]);
+ 
+   const activeAgentLane = useMemo<LaneDescriptor>(() => {
+     const found = agentLanes.find((l) => l.id === selectedAgentLane);
+@@ -607,6 +634,32 @@ export function LiveTracePanel({
+       </div>
+     ) : null;
+ 
++  const showRunTeacherTrigger =
++    !readOnly &&
++    !isTerminal &&
++    viewMode === "agent" &&
++    activeAgentLane.id === "teacher" &&
++    Boolean(onTriggerTeacher);
++
++  const handleRunTeacher = async () => {
++    if (!onTriggerTeacher || teacherBusy) return;
++    setTeacherBusy(true);
++    setTeacherNotice(null);
++    try {
++      const cleaned = teacherTopic.trim() || undefined;
++      await onTriggerTeacher(cleaned);
++      setTeacherTopic("");
++      setTeacherPromptOpen(false);
++      setTeacherNotice(
++        cleaned ? `Teacher round triggered: "${cleaned}"` : "Teacher research round triggered.",
++      );
++    } catch (err) {
++      setTeacherNotice(err instanceof Error ? err.message : String(err));
++    } finally {
++      setTeacherBusy(false);
++    }
++  };
++
+   const header = (
+     <div data-testid="trace-filter-bar" className="border-b bg-sidebar px-3 py-1.5 md:px-4">
+       <div
+@@ -636,6 +689,18 @@ export function LiveTracePanel({
+               <div className="hidden items-center lg:flex">{eventsFilterControls}</div>
+             )}
+ 
++            {showRunTeacherTrigger && (
++              <button
++                type="button"
++                data-testid="run-teacher-trigger-btn"
++                onClick={() => setTeacherPromptOpen((v) => !v)}
++                className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-sm border border-edge bg-background px-2 font-sans text-[11.5px] font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
++              >
++                <PlayIcon className="size-3 text-brand-accent" aria-hidden="true" />
++                <span>Run Teacher</span>
++              </button>
++            )}
++
+             <span
+               data-testid="live-stream-status"
+               className={`inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium whitespace-nowrap ${statusInfo.textClass}`}
+@@ -653,6 +718,58 @@ export function LiveTracePanel({
+           </div>
+         )}
+       </div>
++
++      {showRunTeacherTrigger && teacherPromptOpen && (
++        <div
++          data-testid="run-teacher-topic-bar"
++          className="mx-auto mt-2 flex w-full max-w-4xl flex-col gap-1.5 border-t border-border pt-2 sm:flex-row sm:items-center"
++        >
++          <input
++            type="text"
++            aria-label="Optional research topic for Teacher"
++            placeholder="Optional research topic (e.g. CUTLASS FP8 swizzle or FlashAttention-3)…"
++            value={teacherTopic}
++            onChange={(e) => setTeacherTopic(e.target.value)}
++            onKeyDown={(e) => {
++              if (e.key === "Enter") void handleRunTeacher();
++            }}
++            className="h-8 min-w-0 flex-1 rounded-sm border border-edge bg-background px-2.5 text-base text-foreground placeholder:text-quiet outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:text-xs"
++          />
++          <div className="flex items-center gap-1.5">
++            <M.Act
++              look="main"
++              disabled={teacherBusy}
++              onClick={() => void handleRunTeacher()}
++              className="h-7 px-2.5 text-xs"
++            >
++              {teacherBusy ? "Triggering…" : "Start round"}
++            </M.Act>
++            <M.Act
++              onClick={() => setTeacherPromptOpen(false)}
++              className="h-7 px-2 text-xs"
++            >
++              Cancel
++            </M.Act>
++          </div>
++        </div>
++      )}
++
++      {teacherNotice && activeAgentLane.id === "teacher" && (
++        <div className="mx-auto mt-1.5 flex w-full max-w-4xl items-center justify-between gap-2 border-t border-border pt-1.5 text-[11.5px] text-soft">
++          <span className="inline-flex items-center gap-1.5">
++            <M.Dot tone="good" className="size-1.5" />
++            <span>{teacherNotice}</span>
++          </span>
++          <button
++            type="button"
++            onClick={() => setTeacherNotice(null)}
++            className="cursor-pointer text-quiet hover:text-foreground"
++            aria-label="Dismiss notice"
++          >
++            <XIcon className="size-3" aria-hidden="true" />
++          </button>
++        </div>
++      )}
+     </div>
+   );
+ 
+@@ -709,6 +826,9 @@ export function LiveTracePanel({
+           onOpenDiff={onOpenDiff}
+           runnerEvaluating={Boolean(activeRunnerJob)}
+           onViewRunnerLogs={handleViewRunnerLogs}
++          hasEarlierHistory={hasEarlierHistory}
++          loadingHistory={loadingHistory}
++          onLoadEarlier={onLoadEarlier ? () => onLoadEarlier(activeAgentLane.id) : undefined}
+         />
+       ) : (
+         <EventsStreamView
+diff --git a/packages/ui/src/app/RunView.tsx b/packages/ui/src/app/RunView.tsx
+index 36ad168..8d6f80b 100644
+--- a/packages/ui/src/app/RunView.tsx
++++ b/packages/ui/src/app/RunView.tsx
+@@ -5747,6 +5747,19 @@ export function RunView({
+                   <M.Chip tone="none">Archived</M.Chip>
+                 </span>
+               )}
++              {(() => {
++                const wc = run.extensions?.web?.roleOverrides?.worker_code;
++                return Boolean(wc && Object.values(wc).some(Boolean));
++              })() && (
++                <span
++                  data-testid="run-non-airgapped-web-indicator"
++                  title="Code workers on this run have non-air-gapped external web access enabled via explicit owner opt-in."
++                  className="inline-flex items-center gap-1.5 rounded-sm border border-needs-edge bg-needs-tint px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-needs"
++                >
++                  <M.Dot tone="needs" className="size-1.5" />
++                  Workers: web
++                </span>
++              )}
+               <span
+                 className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"
+                 title={`${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
+@@ -6336,6 +6349,22 @@ export function RunView({
+               steering={steeringDraft}
+               onOpenDiff={selectAttemptForDiff}
+               onOpenRules={() => setRulesPopoverOpen(true)}
++              onTriggerTeacher={
++                canWriteRun
++                  ? async (topic) => {
++                      const res = await fetch(
++                        `/v1/runs/${encodeURIComponent(runId)}/trigger-teacher`,
++                        {
++                          method: "POST",
++                          credentials: "same-origin",
++                          headers: { "content-type": "application/json" },
++                          body: JSON.stringify({ ...(topic ? { topic } : {}) }),
++                        },
++                      );
++                      if (!res.ok) throw new Error(`Trigger failed (HTTP ${res.status})`);
++                    }
++                  : undefined
++              }
+             />
+           )}
+ 
+diff --git a/packages/ui/src/app/agentThreadReducer.ts b/packages/ui/src/app/agentThreadReducer.ts
+index 60db7b6..28f2e3d 100644
+--- a/packages/ui/src/app/agentThreadReducer.ts
++++ b/packages/ui/src/app/agentThreadReducer.ts
+@@ -98,6 +98,19 @@ export type ThreadNotice = R<{
+   eventType?: string;
+ }>;
+ 
++export type ThreadAdvisorDirective = R<{
++  id?: string;
++  kind: string;
++  laneId?: string;
++  instruction: string;
++}>;
++
++export type ThreadAdvisorOutcome = R<{
++  findingKind?: string;
++  findingSummary?: string;
++  directives: readonly ThreadAdvisorDirective[];
++}>;
++
+ export type ThreadTurn = R<{
+   id: string;
+   kind: ThreadTurnKind;
+@@ -107,7 +120,7 @@ export type ThreadTurn = R<{
+   role?: string;
+   laneId?: string;
+   attemptId?: string;
+-  source: "live" | "domain";
++  source: "live" | "trace" | "domain";
+   startedAtMs: number;
+   updatedAtMs: number;
+   endedAtMs?: number;
+@@ -122,6 +135,7 @@ export type ThreadTurn = R<{
+   badge?: string;
+   tone?: ThreadTone;
+   error?: string;
++  advisorOutcome?: ThreadAdvisorOutcome;
+   notices: readonly ThreadNotice[];
+   orderSeq?: number;
+ }>;
+@@ -2141,39 +2155,98 @@ function applyDomainEvent(
+     const roleName = normalizeSpecialistRole(str(p.role));
+     const roleLabel = formatAgentRoleLabel(roleName);
+     const targetId = str(p.targetId);
++    const evSessionId = str(p.sessionId);
++    const evSessionIds = Array.isArray(p.sessionIds)
++      ? p.sessionIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
++      : [];
+     if (isObj(p.finding) || Array.isArray(p.directives)) {
++      const fKind = isObj(p.finding) ? str(p.finding.kind) : undefined;
+       const fSum = isObj(p.finding) ? str(p.finding.summary) : undefined;
+-      const dirs = Array.isArray(p.directives) ? p.directives : [];
++      const rawDirs = Array.isArray(p.directives) ? p.directives : [];
++      const parsedDirs: ThreadAdvisorDirective[] = rawDirs
++        .filter(isObj)
++        .map((x) => {
++          const instruction = str(x.instruction) ?? "";
++          if (!instruction) return null;
++          const dirId = str(x.id);
++          const laneId = str(x.laneId);
++          return {
++            ...(dirId ? { id: dirId } : {}),
++            kind: str(x.kind) ?? "focus",
++            ...(laneId ? { laneId } : {}),
++            instruction,
++          };
++        })
++        .filter((x): x is ThreadAdvisorDirective => x !== null);
++      const outcome: ThreadAdvisorOutcome = {
++        ...(fKind ? { findingKind: fKind } : {}),
++        ...(fSum ? { findingSummary: fSum } : {}),
++        directives: parsedDirs,
++      };
+       const lines = [
+         ...(fSum ? [fSum] : []),
+-        ...dirs
+-          .filter(isObj)
+-          .map((x) =>
+-            str(x.instruction) ? `- [${str(x.kind) ?? "directive"}] ${str(x.instruction)}` : "",
+-          )
+-          .filter(Boolean),
++        ...parsedDirs.map((x) => `- [${x.kind}] ${x.instruction}`),
+       ];
+       const text = lines.length > 0 ? lines.join("\n") : `${roleLabel} completed review.`;
+       const badge =
+-        dirs.length > 0 ? `${dirs.length} directive${dirs.length === 1 ? "" : "s"}` : roleLabel;
+-      pushTurn(d, {
+-        id,
+-        kind: "agent",
+-        actor: roleName,
+-        laneKey: roleName,
+-        role: roleName,
+-        ...(targetId ? { attemptId: targetId } : {}),
+-        source: "domain",
+-        startedAtMs: atMs,
+-        updatedAtMs: atMs,
+-        endedAtMs: atMs,
+-        status: "done",
+-        steps: [],
+-        text: capPreview(text, d.s.maxTextBytes),
+-        badge,
+-        tone: "good",
+-        notices: [],
+-      });
++        parsedDirs.length > 0
++          ? `${parsedDirs.length} directive${parsedDirs.length === 1 ? "" : "s"}`
++          : (fKind ?? roleLabel);
++
++      // Cohesive merge: attach directives/finding directly onto matching live/trace advisor turn.
++      const turns = mutTurns(d);
++      let matchIdx = -1;
++      for (let i = turns.length - 1; i >= 0; i -= 1) {
++        const cand = turns[i];
++        if (!cand || cand.kind !== "agent" || cand.laneKey !== roleName) continue;
++        if (cand.source === "domain" || cand.advisorOutcome) continue;
++        if (
++          evSessionId &&
++          cand.sessionId &&
++          (cand.sessionId === evSessionId || evSessionIds.includes(cand.sessionId))
++        ) {
++          matchIdx = i;
++          break;
++        }
++        const refTs = cand.endedAtMs ?? cand.updatedAtMs;
++        if (refTs >= atMs - 25_000 && refTs <= atMs + 10_000) {
++          matchIdx = i;
++          break;
++        }
++      }
++      if (matchIdx >= 0) {
++        const targetTurn = turns[matchIdx];
++        if (targetTurn) {
++          turns[matchIdx] = {
++            ...targetTurn,
++            badge,
++            tone: "good",
++            advisorOutcome: outcome,
++            updatedAtMs: Math.max(targetTurn.updatedAtMs, atMs),
++          };
++        }
++      } else {
++        pushTurn(d, {
++          id,
++          kind: "agent",
++          ...(evSessionId ? { sessionId: evSessionId } : {}),
++          actor: roleName,
++          laneKey: roleName,
++          role: roleName,
++          ...(targetId ? { attemptId: targetId } : {}),
++          source: "domain",
++          startedAtMs: atMs,
++          updatedAtMs: atMs,
++          endedAtMs: atMs,
++          status: "done",
++          steps: [],
++          text: fSum ? capPreview(fSum, d.s.maxTextBytes) : "",
++          badge,
++          tone: "good",
++          advisorOutcome: outcome,
++          notices: [],
++        });
++      }
+       appendEvent(d, {
+         id: eventId,
+         atMs,
+@@ -2196,24 +2269,47 @@ function applyDomainEvent(
+       ]
+         .filter(Boolean)
+         .join(" · ");
+-      emitMilestone(d, {
+-        id,
+-        eventId,
+-        subject,
+-        evType: type,
+-        noticeKind: "advisor",
+-        actor: roleName,
+-        role: roleName,
+-        laneKey: roleName,
+-        attemptId: targetId,
+-        source: "domain",
+-        atMs,
+-        text,
+-        badge: dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : roleLabel,
+-        tone: "good",
+-        body,
+-        category: "agent",
+-      });
++      const hasMatchingAdvisorTurn = d.turns.some(
++        (t) =>
++          t.kind === "agent" &&
++          t.laneKey === roleName &&
++          t.source !== "domain" &&
++          Math.abs((t.endedAtMs ?? t.updatedAtMs) - atMs) <= 25_000,
++      );
++      if (hasMatchingAdvisorTurn) {
++        appendEvent(d, {
++          id: eventId,
++          atMs,
++          subject,
++          laneKey: roleName,
++          actor: roleName,
++          kind: type,
++          category: "agent",
++          summary: text,
++          body,
++          tone: "good",
++          ...(targetId ? { attemptId: targetId } : {}),
++        });
++      } else {
++        emitMilestone(d, {
++          id,
++          eventId,
++          subject,
++          evType: type,
++          noticeKind: "advisor",
++          actor: roleName,
++          role: roleName,
++          laneKey: roleName,
++          attemptId: targetId,
++          source: "domain",
++          atMs,
++          text,
++          badge: dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : roleLabel,
++          tone: "good",
++          body,
++          category: "agent",
++        });
++      }
+     }
+   } else if (type === "advisor.failed") {
+     const roleName = normalizeSpecialistRole(str(p.role));

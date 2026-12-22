@@ -1,9 +1,9 @@
 # Teacher & Advisor Session Isolation, Live WIP Diagnostics, and Persisted Agent-Trace Hydration
 
 **Track:** `Feature / Plugin`  
-**Status:** `Draft (Gate 1–3 Complete · Gate 4 Mockup & Gate 5 Sign-Off Pending)`  
-**Intake (Gate 1):** Owner live-run investigation (`2026-12-18`) · Proposes `REQ-126`–`REQ-128` ([`requirements.md`](../requirements.md), refining `REQ-011`, `REQ-055`, `REQ-087`, `REQ-111`, `REQ-115`) · Wave / Goal `v1.1 / Advisor Reliability & Trace Visibility`  
-**UX Mockup (Gate 4):** Planned at `docs/plan/v1/mockups/teacher-visibility-session-isolation/` (`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx`, via `npm run ui:mockup` on `:5175` — to be built & verified in Chromium at `1440px`/`390px` Light & Dark before Gate 5 sign-off; archived to `docs/plan/v1/mockups/_completed/teacher-visibility-session-isolation/` at Gate 6 close-out) · **LOC bound:** `<= 780` prod LOC + `<= 650` test LOC
+**Status:** `In Review (Sequenced Part 1 of 3 with web-plugin.md — Gate 4 Mockup & Gate 5 Sign-Off Pending)`  
+**Intake (Gate 1):** Owner live-run investigation (`2026-12-18`) · Sequenced with [`web-plugin.md`](web-plugin.md) (`/grill-me` `2026-12-20`) · Proposes `REQ-126`–`REQ-128` ([`requirements.md`](../requirements.md), refining `REQ-011`, `REQ-055`, `REQ-087`, `REQ-111`, `REQ-115`) · Wave / Goal `v1.1 / Advisor Reliability & Trace Visibility`  
+**UX Mockup (Gate 4):** Combined real-app preview at `docs/plan/v1/mockups/web-plugin/` (covering cohesive `Teacher` trace hydration, `web_*`/`kb_*` tool labels, `Run Teacher` trigger, and `Setup › Web` / `Campaign › Advanced › Web` via `npm run ui:mockup` on `:5175`) · **LOC bound:** `<= 780` prod LOC + `<= 650` test LOC
 
 - **Isolated single-shot advisor sessions (`~15×–25×` lower Teacher token burn):** Give every `teacher`, `reviewer`, `auditor`, and `combiner` invocation a unique per-round `sessionId` backed by `createInMemoryPersistence()` instead of colliding on one PostgreSQL `thermite_harness_journal` session across days — stopping multi-day `274k–364k` input-token accumulation and unbounded PG journal bloat.
 - **Full Teacher & specialist tool-call history in Live Trace (surviving restarts & lane churn):** Hydrate the `Agent` view lazily per selected lane from persisted `agent_trace` via existing `logs.query` (`runs:read`), protect specialist turns from worker eviction in `RunLiveBuffer`, and merge `advisor.completed` directives/findings directly into the matching advisor turn so one Teacher round renders as one cohesive turn (tool calls → prose → directives) instead of directives-only cards.
@@ -19,7 +19,7 @@
 
 **Placement:** `Core` — satisfies [`README.md`](../README.md) §1 and [`decisions.md`](../decisions.md) §1 Rules 1 and 3:
 1. **Every run needs it:** Advisors (`teacher`, `reviewer`, `auditor`, `combiner`), `RunLiveBuffer`, `agent_trace` persistence, and the Run Workspace `LiveTracePanel` (`Agent` / `Events` views) are built-in Core run infrastructure across all three campaign modes (`hill_climb`, `goal`, `research`).
-2. **External Teacher research tools stay in plugins:** Optional web search and external MCP servers for Teacher remain strictly behind the existing Core `AgentRoleExtension` seam + optional `plugins/skills-mcp` (`REQ-103`) — this phase adds zero external network tools to Core.
+2. **External Teacher research tools & lifecycle hooks live in companion phase [`web-plugin.md`](web-plugin.md):** Per `/grill-me` (`2026-12-20`), this phase ships first as **Part 1 of 3** (fixing Teacher's 170k-token colliding sessions, WIP visibility, and UI trace hydration), immediately followed by bundled default-on `web` plugin (`REQ-129`–`REQ-132`) and Teacher loop triggers / Core `t.registerHook` (`REQ-133`–`REQ-134`). `AGENT_TOOL_LABELS` includes workspace, KB, idea, inspection, advisor, and `web_*`/`request_research` labels cleanly.
 
 - **Smallest `PluginApi` hook needed:** `None` (`plugin-breaks.json` remains `[]`, `minThermite` unchanged, `0` new `CORE_ACTIONS`, `0` new `PLUGIN_UI_SLOTS`).
 - **Idle cost when unused:** `0` background processes, `0` new timers, `0` new SQL tables or migrations, `0` new Runner daemon changes (**Control + UI only**). Per-lane `logs.query` hydration fires lazily only when a user opens a run/lane in the UI; in-memory `RunLiveBuffer` keeps its existing `256 KiB` / `25` turns per-run ceiling.
@@ -278,7 +278,7 @@ Direct inspection of `packages/{core,control,harness-libfx,ui}` and live multi-d
 - **Deployment impact (Gate 6):** **Control only** (Control + UI). **Runners do not need updating** (`0` files under `packages/runner/`). Existing in-flight runs pick up all improvements cleanly on Control upgrade without resetting state.
 - **Not in this phase:**
   - Giving Teacher shell/GPU execution tools (`run_probe` / `run_experiment`) or write access to the repository (violates core separation of advisor vs. worker roles).
-  - Enabling built-in web search or external MCP servers in Core for Teacher (already available opt-in via `REQ-103` `AgentRoleExtension` + `plugins/skills-mcp` with owner approval).
+  - External web search/fetch/research tools (`web_search`, `web_fetch`, `web_research`) and Teacher `t=0` kickoff / `request_research` / `t.registerHook` lifecycle hooks — owned by companion phase [`web-plugin.md`](web-plugin.md) (`REQ-129`–`REQ-134`), built immediately after this phase.
   - Backfilling or deleting existing historical rows in `thermite_harness_journal` / `thermite_harness_checkpoints` (unique per-round `sessionId`s never read old rows; a separate small `telemetry/gc.ts` pass for closed-run harness journals can follow if PG disk growth warrants it).
   - Streaming raw `lane-1` LLM conversation transcripts into Teacher's prompt (high token/prompt-injection risk; `read_wip_diff` + `read_lane_preview_logs` + `read_attempt_diff` + `read_attempt_logs` give Teacher direct ground-truth code and execution evidence instead).
 - **Cut order if LOC bound is pressured:**

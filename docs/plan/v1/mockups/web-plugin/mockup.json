@@ -1,0 +1,146 @@
+{
+  "id": "web-plugin",
+  "title": "Core Bundled Web Plugin + Teacher Research Loop",
+  "summary": "Default-on Core bundled web search & fetch plugin (18 providers + optional Firecrawl Local sidecar), two-key non-air-gapped worker break-glass warning, and cohesive Teacher external-research trace with manual Run Teacher trigger.",
+  "phaseDoc": "docs/plan/v1/phases/web-plugin.md",
+  "baseCommit": "c4a6651a789e1d23614355068e8942f5602e0181",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "setup-web",
+      "label": "1. Setup › Web",
+      "hash": "#/setup/web",
+      "wave": "Part 2"
+    },
+    {
+      "id": "campaign-web",
+      "label": "2. Campaign › Advanced › Web",
+      "hash": "#/campaigns/new?advanced=1",
+      "wave": "Part 2"
+    },
+    {
+      "id": "teacher-trace",
+      "label": "3. Run › Teacher Trace",
+      "hash": "#/runs/run_web_teacher_demo?tab=live&lane=teacher",
+      "wave": "Parts 1–3"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "webState",
+      "label": "Web setup",
+      "defaultValue": "configured",
+      "options": [
+        { "value": "configured", "label": "Keiro + Exa + Firecrawl Local" },
+        { "value": "privacy-fresh", "label": "Fresh install (Direct Fetch only)" },
+        { "value": "local-unreachable", "label": "Firecrawl Local unreachable" },
+        { "value": "offline", "label": "Offline mode (0 outbound)" }
+      ]
+    },
+    {
+      "id": "workerBreakGlass",
+      "label": "Code workers",
+      "defaultValue": "air-gapped",
+      "options": [
+        { "value": "air-gapped", "label": "Air-gapped (default)" },
+        { "value": "non-air-gapped", "label": "Non-air-gapped opt-in" }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "setup-web",
+      "when": { "webState": "privacy-fresh" },
+      "title": "Setup › Web — Privacy-Strict Fresh Install",
+      "wave": "Part 2",
+      "req": "REQ-129 · REQ-130",
+      "surface": "packages/control/src/plugins/web/ui.tsx (via setup.section slot)",
+      "slots": ["setup.section"],
+      "whatChanges": "Fresh install enables only built-in Direct SSRF-safe Fetch by default. Parallel Free MCP (mcp.parallel.ai) sits OFF behind a 1-click opt-in switch until the owner enables it or configures an API-key / SearXNG provider.",
+      "why": "Decision #3 (privacy-strict default): zero third-party search traffic leaves the lab until the owner explicitly opts in or adds a provider.",
+      "checks": [
+        "Confirm Direct Fetch is active with zero keys required.",
+        "Confirm Parallel Free MCP starts OFF and toggles cleanly into the active Search chain.",
+        "Confirm no third-party API keys are prefilled or required."
+      ]
+    },
+    {
+      "tabId": "setup-web",
+      "when": { "webState": "local-unreachable" },
+      "title": "Setup › Web — Firecrawl Local Unreachable Fallback",
+      "wave": "Part 2",
+      "req": "REQ-130 · REQ-131",
+      "surface": "packages/control/src/plugins/web/ui.tsx (via setup.section slot)",
+      "slots": ["setup.section"],
+      "whatChanges": "Firecrawl Local reports unreachable on 127.0.0.1:3002 and shows automatic fallback to built-in Direct SSRF-safe Fetch alongside the one-line local launch command and Re-check button.",
+      "why": "Decision #4: Firecrawl Local is an optional external HTTP sidecar (zero AGPL-3.0 code bundled); when enabled and healthy it leads the Fetch chain ahead of Direct Fetch, and falls back gracefully when stopped.",
+      "checks": [
+        "Confirm unreachable Firecrawl Local clearly states fallback to Direct Fetch without breaking the rest of the page.",
+        "Click Re-check localhost:3002 to test live probe feedback.",
+        "Verify copyable launch command uses FIRECRAWL_CLOUD=off and 127.0.0.1:3002."
+      ]
+    },
+    {
+      "tabId": "setup-web",
+      "when": { "webState": "offline" },
+      "title": "Setup › Web — Air-Gapped / Offline Mode",
+      "wave": "Part 2",
+      "req": "REQ-131",
+      "surface": "packages/control/src/plugins/web/ui.tsx (via setup.section slot)",
+      "slots": ["setup.section"],
+      "whatChanges": "When settings.offlineMode is enabled, a uniform 1px hairline callout explains that outbound web search and fetch are structurally blocked (0 fetches, 0 external probes) and disables live Test actions.",
+      "why": "REQ-131 requires offlineMode to override all web providers with zero network I/O.",
+      "checks": [
+        "Confirm offline hairline notice uses a 6px dot and uniform 1px border (no colored left stripe).",
+        "Confirm Test and Detect actions are disabled while offline mode is active."
+      ]
+    },
+    {
+      "tabId": "setup-web",
+      "title": "Setup › Web — Providers, Priority Chain & Role Policy",
+      "wave": "Part 2",
+      "req": "REQ-129 · REQ-130 · REQ-131 · REQ-132",
+      "surface": "packages/control/src/plugins/web/ui.tsx (via setup.section slot)",
+      "slots": ["setup.section"],
+      "whatChanges": "Adds the default-on Web section inside Setup via the existing setup.section slot: ordered Search and Fetch fallback chains with Up/Down controls, privacy-strict Parallel Free MCP switch, Role Policy summary (Teacher & Research active; Reviewer/Auditor/Combiner locked air-gapped), owner-only worker_code break-glass toggle, Configured Providers with inline secret update & live Test, and a categorized 18-backend catalog.",
+      "why": "Zero new top-level navigation items or plugin slots; mirrors Setup › Providers inline craft with flat 1px hairlines and Magnesium primitives.",
+      "checks": [
+        "Reorder Search or Fetch chain providers with Up/Down controls.",
+        "Run Test on Keiro Labs or Exa and inspect inline latency + snippet preview.",
+        "Expand the 18-backend catalog and add a provider (e.g., SearXNG or Tavily).",
+        "Toggle the owner-only worker_code break-glass switch and verify no horizontal overflow at 390px in Light and Dark modes."
+      ]
+    },
+    {
+      "tabId": "campaign-web",
+      "title": "Campaign › Advanced › Web — Per-Campaign Policy & Two-Key Break-Glass Warning",
+      "wave": "Part 2",
+      "req": "REQ-132",
+      "surface": "packages/control/src/plugins/web/ui.tsx (via campaign.advanced.section slot) + packages/ui/src/app/CampaignsView.tsx",
+      "slots": ["campaign.advanced.section"],
+      "whatChanges": "Adds per-campaign Web overrides inside the existing Advanced fold: campaign enable switch, preferred search provider override, optional domain allowlist/blocklist, and the second key of the worker_code break-glass gate. Enabling web tools for code workers requires the workspace switch in Setup › Web first and renders an unmistakable 1px amber hairline warning explaining non-air-gapped effects.",
+      "why": "Decision #5: code-mutating workers stay air-gapped by default. Explicit two-key opt-in prevents accidental benchmark contamination, non-reproducibility, prompt injection, or surprise search billing.",
+      "checks": [
+        "Switch Code workers toggle between Air-gapped (default) and Non-air-gapped opt-in.",
+        "When workspace break-glass is OFF, confirm the per-campaign worker_code switch stays disabled with a direct link to Setup › Web.",
+        "When workspace break-glass is ON and worker_code is checked, confirm the uniform 1px border-needs-edge warning banner lists reproducibility, contamination, prompt injection, and billing risks without a colored left stripe."
+      ]
+    },
+    {
+      "tabId": "teacher-trace",
+      "title": "Run Workspace › Teacher Trace — Cohesive Web Research Round + Manual Trigger",
+      "wave": "Parts 1–3",
+      "req": "REQ-126 · REQ-127 · REQ-128 · REQ-133 · REQ-134",
+      "surface": "packages/ui/src/app/{agentThreadReducer.ts,AgentThreadView.tsx,LiveTracePanel.tsx,RunView.tsx}",
+      "slots": [],
+      "whatChanges": "Replaces the directives-only Teacher view with a single cohesive Teacher turn showing read_wip_diff, web_search, web_fetch, web_research, kb_write (research/*.md), and submit_advisor_output tool calls, summary prose, and a flat 1px hairline Directives footer. Adds the quiet Run Teacher hairline trigger (with optional inline research topic) on the Teacher lane, plus the quiet Workers: web provenance indicator in the Run header when worker_code break-glass is enabled.",
+      "why": "Parts 1–3 fix Teacher visibility (zero duplicate milestone cards) and close the external-research loop (t=0 async kickoff, non-blocking worker request_research on lane-1, and manual Run Teacher).",
+      "checks": [
+        "Confirm Teacher lane renders tool steps (web_search, web_fetch, web_research, kb_write) + summary prose + flat hairline Directives footer in ONE cohesive turn (no duplicate bullet card).",
+        "Click Run Teacher, enter an optional topic, and click Start round to test the inline manual trigger.",
+        "Switch to lane-1 to inspect a worker calling non-blocking request_research.",
+        "Toggle Code workers to Non-air-gapped opt-in and verify the quiet Workers: web provenance status appears in the Run header."
+      ]
+    }
+  ]
+}
