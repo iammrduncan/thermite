@@ -723,10 +723,14 @@ describe("Magnesium materiality surfaces, @container parts, and a11y contracts",
       }
     }
 
-    // Reduced transparency must explicitly reset backdrop-filter to none on Glass surfaces.
+    // Reduced transparency and High Contrast must explicitly reset backdrop-filter to none on Glass surfaces.
     assert.match(
       baseCss,
       /@media\s*\(\s*prefers-reduced-transparency\s*:\s*reduce\s*\)\s*\{[\s\S]*?-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/,
+    );
+    assert.match(
+      baseCss,
+      /:root\[data-ui-style="glass"\]\[data-theme="theme-high-contrast"\][\s\S]*?-webkit-backdrop-filter:\s*none;\s*backdrop-filter:\s*none;/,
     );
   });
 });

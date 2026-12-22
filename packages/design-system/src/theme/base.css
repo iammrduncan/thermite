@@ -1619,3 +1619,31 @@ html[data-resizing] iframe {
     backdrop-filter: none;
   }
 }
+
+/* Explicitly disable GPU backdrop-filter layers when High Contrast theme locks Glass to opaque AAA surfaces. */
+:root[data-ui-style="glass"][data-theme="theme-high-contrast"]
+  :is(
+    [data-mg-surface="sidebar"],
+    [data-mg-surface="bar"],
+    [data-mg-surface="popover"],
+    [data-mg-surface="card"],
+    [data-mg-surface="list"],
+    [data-mg-surface="pane"],
+    [data-mg-surface="kpi"],
+    .rounded-md.border.bg-card,
+    .rounded-lg.border.bg-card,
+    .rounded-xl.border.bg-card,
+    [data-testid="pool-allocation-strip"],
+    [data-testid="local-runner-attach-strip"],
+    [data-testid="explorer-query-bar"],
+    [data-testid="explorer-histogram-bar"],
+    [data-testid="kb-toolbar"],
+    [data-testid="explorer-facets-pane"],
+    [data-testid="kb-tree-pane"],
+    [data-testid="run-ops-rail"],
+    [data-slot="dropdown-menu-content"],
+    .bg-needs-card
+  ) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
