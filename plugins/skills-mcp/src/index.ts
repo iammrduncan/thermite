@@ -26,7 +26,6 @@ import {
   type StdioMcpRunnerOptions,
 } from "./stdio-runner.ts";
 import { createSkillsMcpStore, type SkillsMcpStore } from "./store.ts";
-import { buildWebSearchExtensionTools } from "./web-search.ts";
 
 export * from "./actions.ts";
 export * from "./catalog.ts";
@@ -34,7 +33,6 @@ export * from "./mcp-client.ts";
 export * from "./ssrf.ts";
 export * from "./stdio-runner.ts";
 export * from "./store.ts";
-export * from "./web-search.ts";
 export * from "./zip.ts";
 
 export const SKILLS_MCP_MANIFEST: PluginManifest = parsePluginManifest(
@@ -166,18 +164,6 @@ export function createSkillsMcpPlugin(opts?: SkillsMcpPluginOptions): {
             if (offline) continue;
             tools.push(
               ...buildHttpMcpExtensionTools(entry, {
-                isOfflineMode: () => t.isOfflineMode(),
-                getLiveEntry: (id) => store.getEntry(id),
-                getSecret: (key) => t.secrets.get(key),
-                baseFetch: opts?.baseFetch,
-                resolveHost: opts?.resolveHost,
-                timeoutMs: opts?.timeoutMs,
-              }),
-            );
-          } else if (entry.kind === "web_search") {
-            if (offline) continue;
-            tools.push(
-              ...buildWebSearchExtensionTools(entry, {
                 isOfflineMode: () => t.isOfflineMode(),
                 getLiveEntry: (id) => store.getEntry(id),
                 getSecret: (key) => t.secrets.get(key),

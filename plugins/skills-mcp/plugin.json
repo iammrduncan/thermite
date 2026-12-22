@@ -1,7 +1,7 @@
 {
   "name": "skills-mcp",
   "version": "1.0.0",
-  "description": "Optional default-OFF catalog of static multi-file skill packages, read-only MCP servers with per-tool allowlists, web search adapters, and role-gated agent access.",
+  "description": "Optional default-OFF catalog of static multi-file skill packages, read-only MCP servers with per-tool allowlists, and role-gated agent access.",
   "license": "Apache-2.0",
   "extensions": {
     "com.usethermite": {

@@ -111,6 +111,7 @@ export function isRoleAllowedForEntry(
   usesSecrets: boolean,
   role: AgentExtensionConfigurableRole,
 ): boolean {
+  if (kind === "web_search") return false;
   if (kind === "skill_package") return true;
   if (!roleAllowsExternalTools(role)) return false;
   if ((kind === "stdio_mcp" || usesSecrets) && !roleAllowsSecretOrStdioTools(role)) {
@@ -121,7 +122,7 @@ export function isRoleAllowedForEntry(
 
 /**
  * Validates requested role bindings against the Core Trust-Wall.
- * Throws `400 VALIDATION_ERROR` when attempting to bind MCP/web_search tools to walled roles
+ * Throws `400 VALIDATION_ERROR` when attempting to bind MCP tools to walled roles
  * (`worker_code`, `reviewer`, `auditor`), `combiner`, or `stdio_mcp`/secret tools to `worker_research`.
  */
 export function validateEntryRoles(

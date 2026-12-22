@@ -1,0 +1,24 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "description": "Bundled web search, SSRF-safe Markdown fetch, and multi-source research across 18 backends with Firecrawl Local sidecar support and privacy-strict defaults.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "category": "knowledge",
+      "core": false,
+      "defaultEnabled": true,
+      "control": "./src/index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/web/ui.js",
+      "ui": {
+        "entry": "./ui/client.mjs",
+        "slots": ["setup.section", "campaign.advanced.section"]
+      },
+      "migrations": "./migrations",
+      "uiSlots": ["setup.section", "campaign.advanced.section"],
+      "provides": ["agent-extension:web", "web:read", "web:search"]
+    }
+  }
+}

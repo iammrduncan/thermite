@@ -32,8 +32,10 @@ import {
   type SkillsMcpEntryRecord,
   type SkillsMcpStore,
 } from "./store.ts";
-import { DEFAULT_WEB_SEARCH_TOOL, DEFAULT_WEB_SEARCH_TOOLS_SCHEMA_HASH } from "./web-search.ts";
 import { ingestSkillFilesJson, parseSkillZipBase64, sha256Hex } from "./zip.ts";
+
+const LEGACY_WEB_SEARCH_DEPRECATION_MSG =
+  "Legacy web_search entries in skills-mcp are deprecated and removed. Configure web search providers in the bundled web plugin (Setup › Web)." as const;
 
 export type RegisterSkillsMcpOptions = Readonly<{
   store: SkillsMcpStore;
@@ -98,6 +100,7 @@ const LIST_INPUT = z.object({
 const LIST_OUTPUT = z.object({
   entries: z.array(EntryOutSchema),
   offlineMode: z.boolean(),
+  legacyWebSearchIgnored: z.number().int().nonnegative().optional(),
 });
 
 const RAW_FILE_IN = z.object({
@@ -270,6 +273,9 @@ export function registerSkillsMcpActionsAndRoutes(
     input: z.output<typeof ADD_INPUT>,
     signal?: AbortSignal,
   ): Promise<SkillsMcpEntryRecord> {
+    if (input.kind === "web_search") {
+      throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
+    }
     const apiKey = input.apiKey?.trim() ?? "";
     const usesSecrets =
       input.kind === "skill_package"
@@ -349,7 +355,7 @@ export function registerSkillsMcpActionsAndRoutes(
       });
     }
 
-    // http_mcp or web_search
+    // http_mcp
     const endpointUrl = input.endpointUrl?.trim() ?? "";
     if (!endpointUrl) {
       throw new ThermiteError(
@@ -369,18 +375,10 @@ export function registerSkillsMcpActionsAndRoutes(
       await assertSafeHttpsUrl(endpointUrl, { resolveHost });
     }
 
-    let discovered =
-      input.kind === "web_search"
-        ? [DEFAULT_WEB_SEARCH_TOOL]
-        : input.discoveredTools
-          ? normalizeDiscoveredMcpTools(input.discoveredTools)
-          : [];
-    let toolsSchemaHash =
-      input.kind === "web_search"
-        ? DEFAULT_WEB_SEARCH_TOOLS_SCHEMA_HASH
-        : discovered.length > 0
-          ? computeToolsSchemaHash(discovered)
-          : "";
+    let discovered = input.discoveredTools
+      ? normalizeDiscoveredMcpTools(input.discoveredTools)
+      : [];
+    let toolsSchemaHash = discovered.length > 0 ? computeToolsSchemaHash(discovered) : "";
 
     if (input.kind === "http_mcp" && input.discoverOnAdd === true) {
       const probe = await discoverHttpMcpTools(endpointUrl, {
@@ -495,28 +493,8 @@ export function registerSkillsMcpActionsAndRoutes(
       };
     }
 
-    // web_search
-    if (await t.isOfflineMode()) {
-      throw new ThermiteError(
-        "FORBIDDEN",
-        "Offline mode is active; remote web_search connectivity test is blocked.",
-      );
-    }
-    await assertSafeHttpsUrl(entry.endpointUrl, { resolveHost });
-    const tools =
-      entry.discoveredTools.length > 0 ? entry.discoveredTools : [DEFAULT_WEB_SEARCH_TOOL];
-    const toolsSchemaHash = computeToolsSchemaHash(tools);
-    const nextEnabled = reconcileEnabledToolsAfterDiscovery(entry.enabledTools, tools);
-    const updated = await store.updateEntry(entry.id, {
-      discoveredTools: tools,
-      enabledTools: nextEnabled,
-      toolsSchemaHash,
-    });
-    return {
-      ok: true,
-      entry: updated,
-      summary: `HTTPS endpoint verified · ${tools.length} read-only search tool ready`,
-    };
+    // Legacy web_search entries are deprecated and no longer executed
+    throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
   }
 
   // ---------------------------------------------------------------------------
@@ -526,7 +504,7 @@ export function registerSkillsMcpActionsAndRoutes(
     definePluginAction(
       {
         name: "skills-mcp.list",
-        summary: "List installed static skill packages, MCP servers, and web search adapters.",
+        summary: "List installed static skill packages and read-only MCP servers.",
         capability: "skills-mcp:read",
         idempotent: true,
         mcp: { readOnly: true },
@@ -535,13 +513,16 @@ export function registerSkillsMcpActionsAndRoutes(
         output: LIST_OUTPUT,
       },
       async (input) => {
-        const [entries, offlineMode] = await Promise.all([
+        const [allEntries, offlineMode] = await Promise.all([
           store.listEntries(input.kind),
           t.isOfflineMode(),
         ]);
+        const activeEntries = allEntries.filter((e) => e.kind !== "web_search");
+        const legacyWebSearchIgnored = allEntries.length - activeEntries.length;
         return {
-          entries: entries.map((e) => serializeEntry(e, false)),
+          entries: activeEntries.map((e) => serializeEntry(e, false)),
           offlineMode,
+          ...(legacyWebSearchIgnored > 0 ? { legacyWebSearchIgnored } : {}),
         };
       },
     ),
@@ -549,7 +530,7 @@ export function registerSkillsMcpActionsAndRoutes(
     definePluginAction(
       {
         name: "skills-mcp.add",
-        summary: "Install a static skill package, read-only MCP server, or web search adapter.",
+        summary: "Install a static skill package or read-only MCP server.",
         capability: "skills-mcp:write",
         http: { method: "POST", path: "/v1/plugins/skills-mcp/actions/add", status: 201 },
         input: ADD_INPUT,
@@ -585,6 +566,9 @@ export function registerSkillsMcpActionsAndRoutes(
         if (!existing) {
           throw new ThermiteError("NOT_FOUND", `Skills/MCP entry "${input.id}" not found.`);
         }
+        if (existing.kind === "web_search") {
+          throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
+        }
         const isSensitive = existing.kind === "stdio_mcp" || existing.usesSecrets;
         const enablesSensitive =
           isSensitive &&
@@ -617,7 +601,7 @@ export function registerSkillsMcpActionsAndRoutes(
     definePluginAction(
       {
         name: "skills-mcp.remove",
-        summary: "Remove an installed skill package, MCP server, or web search adapter.",
+        summary: "Remove an installed skill package or MCP server.",
         capability: "skills-mcp:write",
         mcp: { destructive: true },
         http: { method: "DELETE", path: "/v1/plugins/skills-mcp/actions/remove/:id" },
@@ -655,7 +639,9 @@ export function registerSkillsMcpActionsAndRoutes(
     "/entries",
     async (req) => {
       assertNotWebPairingRoute(req);
-      const [entries, offlineMode] = await Promise.all([store.listEntries(), t.isOfflineMode()]);
+      const [allEntries, offlineMode] = await Promise.all([store.listEntries(), t.isOfflineMode()]);
+      const activeEntries = allEntries.filter((e) => e.kind !== "web_search");
+      const legacyWebSearchIgnored = allEntries.length - activeEntries.length;
       const starterPacks = loadBuiltInStarterPacks().map((p) => ({
         id: p.id,
         name: p.name,
@@ -669,9 +655,10 @@ export function registerSkillsMcpActionsAndRoutes(
         status: 200,
         headers: NO_STORE_HEADERS,
         body: {
-          entries: entries.map((e) => serializeEntry(e, true)),
+          entries: activeEntries.map((e) => serializeEntry(e, true)),
           offlineMode,
           starterPacks,
+          ...(legacyWebSearchIgnored > 0 ? { legacyWebSearchIgnored } : {}),
         },
       };
     },
@@ -715,15 +702,15 @@ export function registerSkillsMcpActionsAndRoutes(
       if (!existing) {
         throw new ThermiteError("NOT_FOUND", `Skills/MCP entry "${id}" not found.`);
       }
+      if (existing.kind === "web_search") {
+        throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
+      }
       const patch = parsed.data;
       let nextEndpointUrl = existing.endpointUrl;
       let nextCommand: readonly string[] = existing.command;
       let targetChanged = false;
 
-      if (
-        patch.endpointUrl !== undefined &&
-        (existing.kind === "http_mcp" || existing.kind === "web_search")
-      ) {
+      if (patch.endpointUrl !== undefined && existing.kind === "http_mcp") {
         const offline = await t.isOfflineMode();
         if (offline) {
           if (!isValidSafeHttpsUrl(patch.endpointUrl)) {
@@ -830,6 +817,9 @@ export function registerSkillsMcpActionsAndRoutes(
       if (existing.kind === "skill_package") {
         throw new ThermiteError("VALIDATION_ERROR", "Skill packages do not expose MCP tools.");
       }
+      if (existing.kind === "web_search") {
+        throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
+      }
 
       let nextEnabledTools: readonly string[];
       if (parsed.data.action === "disable_all") {
@@ -873,6 +863,9 @@ export function registerSkillsMcpActionsAndRoutes(
       const existing = await store.getEntry(id);
       if (!existing) {
         throw new ThermiteError("NOT_FOUND", `Skills/MCP entry "${id}" not found.`);
+      }
+      if (existing.kind === "web_search") {
+        throw new ThermiteError("VALIDATION_ERROR", LEGACY_WEB_SEARCH_DEPRECATION_MSG);
       }
       const validatedRoles = validateEntryRoles(
         existing.kind,

@@ -291,21 +291,23 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
         OWNER_AUTH,
       );
 
-      // Add public web_search adapter
-      const webSearch = (await door.execute(
-        "skills-mcp.add",
-        {
-          kind: "web_search",
-          name: "public-search",
-          endpointUrl: "https://search.example.com/query",
-          roles: ["worker_research", "teacher"],
-        },
-        OWNER_AUTH,
-      )) as { entry: { id: string } };
-      await door.execute(
-        "skills-mcp.toggle",
-        { id: webSearch.entry.id, enabledTools: ["web_search"] },
-        OWNER_AUTH,
+      // Legacy web_search creation is deprecated & rejected in favor of bundled `web` plugin
+      await assert.rejects(
+        () =>
+          door.execute(
+            "skills-mcp.add",
+            {
+              kind: "web_search",
+              name: "public-search",
+              endpointUrl: "https://search.example.com/query",
+              roles: ["worker_research", "teacher"],
+            },
+            OWNER_AUTH,
+          ),
+        (err) =>
+          isThermiteError(err) &&
+          err.code === "VALIDATION_ERROR" &&
+          /deprecated|Setup › Web/i.test(err.message),
       );
 
       // 1. worker_code, reviewer, auditor: verified static skills + read_skill_file, ZERO external tools!
@@ -332,32 +334,19 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
       assert.equal(combRes.tools.length, 0);
       assert.equal(combRes.readSkillFileTool, null);
 
-      // 3. worker_research: receives public http_mcp + web_search, NEVER secret http_mcp!
+      // 3. worker_research: receives public http_mcp, NEVER secret http_mcp!
       const researchRes = await host.resolveAgentExtensions(
         { runId: "r1", mode: "research", role: "worker_research", nowMs: NOW_MS },
         { sha256: sha256Hex },
       );
-      assert.deepEqual(researchRes.tools.map((t) => t.name).sort(), [
-        "search_papers",
-        "web_search",
-      ]);
-      const wsTool = researchRes.tools.find((t) => t.name === "web_search");
-      assert.ok(wsTool);
-      const wsOut = await wsTool.execute(
-        { query: "flash attention", count: 3 },
-        { signal: new AbortController().signal, callId: "ws-1" },
-      );
-      assert.ok(String(wsOut).includes("FlashAttention-3"));
+      assert.deepEqual(researchRes.tools.map((t) => t.name).sort(), ["search_papers"]);
 
       // 4. teacher WITHOUT Core ownerApprovals: secret MCP rejected by Core Trust-Wall!
       const teacherNoApproval = await host.resolveAgentExtensions(
         { runId: "r1", mode: "research", role: "teacher", nowMs: NOW_MS },
         { sha256: sha256Hex, ownerApprovals: [] },
       );
-      assert.deepEqual(teacherNoApproval.tools.map((t) => t.name).sort(), [
-        "search_papers",
-        "web_search",
-      ]);
+      assert.deepEqual(teacherNoApproval.tools.map((t) => t.name).sort(), ["search_papers"]);
       assert.ok(teacherNoApproval.rejectedTools.some((r) => r.toolName === "tavily_search"));
 
       // 5. teacher WITH matching Core ownerApprovals: secret MCP permitted!
@@ -383,7 +372,6 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
       assert.deepEqual(teacherApproved.tools.map((t) => t.name).sort(), [
         "search_papers",
         "tavily_search",
-        "web_search",
       ]);
 
       // 6. Campaign overrides (`manifest.extensions["skills-mcp"]`):
@@ -426,7 +414,7 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
     }
   });
 
-  test("offlineMode guarantees strictly 0 outbound fetches across MCP, web_search, test, and remote skill install", async () => {
+  test("offlineMode guarantees strictly 0 outbound fetches across MCP, test, and remote skill install", async () => {
     const sql = await createTestPgSql();
     let offline = false;
     let fetchCalls = 0;
@@ -492,31 +480,14 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
         { id: mcp.entry.id, enabledTools: ["remote_search"] },
         OWNER_AUTH,
       );
-      const ws = (await door.execute(
-        "skills-mcp.add",
-        {
-          kind: "web_search",
-          name: "remote-search",
-          endpointUrl: "https://search.example.com/v1",
-          roles: ["worker_research"],
-        },
-        OWNER_AUTH,
-      )) as { entry: { id: string } };
-      await door.execute(
-        "skills-mcp.toggle",
-        { id: ws.entry.id, enabledTools: ["web_search"] },
-        OWNER_AUTH,
-      );
-
       // Acquire live tools while online
       const onlineResolved = await host.resolveAgentExtensions(
         { runId: "r1", mode: "research", role: "worker_research", nowMs: NOW_MS },
         { sha256: sha256Hex },
       );
-      assert.equal(onlineResolved.tools.length, 2);
+      assert.equal(onlineResolved.tools.length, 1);
       const remoteTool = onlineResolved.tools.find((t) => t.name === "remote_search");
-      const wsTool = onlineResolved.tools.find((t) => t.name === "web_search");
-      assert.ok(remoteTool && wsTool);
+      assert.ok(remoteTool);
 
       // Flip offlineMode = true and reset spy counter!
       offline = true;
@@ -535,16 +506,8 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
         () => remoteTool.execute({}, { signal: new AbortController().signal, callId: "off-1" }),
         (err) => isThermiteError(err) && err.code === "FORBIDDEN",
       );
-      await assert.rejects(
-        () =>
-          wsTool.execute(
-            { query: "test" },
-            { signal: new AbortController().signal, callId: "off-2" },
-          ),
-        (err) => isThermiteError(err) && err.code === "FORBIDDEN",
-      );
 
-      // 3. POST /entries/:id/test fails closed with 0 fetches on both http_mcp and web_search!
+      // 3. POST /entries/:id/test fails closed with 0 fetches!
       const testRoute = host.routes.get("POST /v1/plugins/skills-mcp/entries/:id/test");
       assert.ok(testRoute);
       await assert.rejects(
@@ -552,19 +515,6 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
           testRoute.handler({
             method: "POST",
             path: `/v1/plugins/skills-mcp/entries/${mcp.entry.id}/test`,
-            headers: {},
-            query: {},
-            signal: new AbortController().signal,
-            auth: { principalId: "owner:alice" },
-            body: {},
-          }),
-        (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
-      );
-      await assert.rejects(
-        async () =>
-          testRoute.handler({
-            method: "POST",
-            path: `/v1/plugins/skills-mcp/entries/${ws.entry.id}/test`,
             headers: {},
             query: {},
             signal: new AbortController().signal,
@@ -638,5 +588,70 @@ describe("skills-mcp plugin lifecycle, offline mode & Trust-Wall integration", (
 
     dispose();
     assert.equal(slots.size, 0);
+  });
+
+  test("safely ignores pre-existing legacy web_search DB rows without crashing and exposes 0 web_search tools", async () => {
+    const sql = await createTestPgSql();
+    const door = createDoorExecutor({ handlers: {} });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: async () => {
+        throw new Error("unused");
+      },
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    try {
+      const plugin = createSkillsMcpPlugin({
+        resolveHost: async () => [PUBLIC_V4],
+        seedStarterPacks: false,
+      });
+      await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql });
+
+      // Simulate an upgraded DB containing a pre-existing legacy `web_search` row
+      await sql.unsafe(
+        `INSERT INTO skills_mcp_entries (
+           id, kind, name, description, source, enabled,
+           endpoint_url, discovered_tools, enabled_tools, roles
+         ) VALUES (
+           'search-legacy-brave', 'web_search', 'legacy-brave', 'Old adapter', 'https://api.search.brave.com/res/v1/web/search', TRUE,
+           'https://api.search.brave.com/res/v1/web/search', '[{"name":"web_search","description":"legacy","inputSchema":{"type":"object"},"writes":false,"readOnlyHint":true,"destructiveHint":false}]'::jsonb,
+           ARRAY['web_search']::text[], ARRAY['teacher','worker_research']::text[]
+         )`,
+      );
+
+      // Reload plugin with legacy row present -> zero crash!
+      await host.unload("skills-mcp");
+      await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql });
+
+      // 1. skills-mcp.list omits legacy web_search and reports legacyWebSearchIgnored count
+      const listed = (await door.execute("skills-mcp.list", {}, OWNER_AUTH)) as {
+        entries: Array<{ id: string; kind: string }>;
+        legacyWebSearchIgnored?: number;
+      };
+      assert.equal(listed.entries.length, 0);
+      assert.equal(listed.legacyWebSearchIgnored, 1);
+
+      // 2. AgentRoleExtension exposes 0 web_search tools for both teacher and worker_research
+      for (const role of ["teacher", "worker_research"] as const) {
+        const resolved = await host.resolveAgentExtensions(
+          { runId: "r-legacy", mode: "research", role, nowMs: NOW_MS },
+          { sha256: sha256Hex },
+        );
+        assert.equal(resolved.tools.length, 0);
+      }
+
+      // 3. Legacy row can still be deleted cleanly via skills-mcp.remove
+      const removed = (await door.execute(
+        "skills-mcp.remove",
+        { id: "search-legacy-brave" },
+        OWNER_AUTH,
+      )) as { id: string; removed: boolean };
+      assert.equal(removed.removed, true);
+    } finally {
+      await host.unload("skills-mcp").catch(() => undefined);
+      await sql.end();
+    }
   });
 });

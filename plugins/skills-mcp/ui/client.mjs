@@ -43,12 +43,11 @@ function mcpBlockReason(entry, roleId) {
   }
   const roleLabel =
     roleId === "worker_code" ? "Worker (Code)" : roleId === "reviewer" ? "Reviewer" : "Auditor";
-  return `${roleLabel} stays air-gapped from external MCP and web search tools.`;
+  return `${roleLabel} stays air-gapped from external MCP tools.`;
 }
 
 function transportLabel(entry) {
   if (entry.kind === "stdio_mcp") return "Stdio";
-  if (entry.kind === "web_search") return entry.usesSecrets ? "Web search · API key" : "Web search";
   return entry.usesSecrets ? "HTTP · API key" : "HTTP";
 }
 
@@ -537,7 +536,7 @@ function makeSetupSection(rt) {
         onOpenChange,
         title: "Add MCP server",
         description:
-          "Connect a read-only remote HTTP MCP, local Stdio MCP, or web search adapter, then enable individual tools.",
+          "Connect a read-only remote HTTP MCP or local Stdio MCP server, then enable individual tools. For web search, configure providers in Setup › Web.",
       },
       h(
         "form",
@@ -585,7 +584,6 @@ function makeSetupSection(rt) {
             options: [
               { value: "http_mcp", label: "Remote HTTP" },
               { value: "stdio_mcp", label: "Local Stdio" },
-              { value: "web_search", label: "Web search" },
             ],
           }),
         ),
@@ -626,10 +624,7 @@ function makeSetupSection(rt) {
                   required: true,
                   value: endpointUrl,
                   onChange: (e) => setEndpointUrl(e.target.value),
-                  placeholder:
-                    kind === "web_search"
-                      ? "https://api.search.brave.com/res/v1/web/search"
-                      : "https://mcp.example.com/v1",
+                  placeholder: "https://mcp.example.com/v1",
                   className: "h-8 font-mono text-base sm:text-xs",
                 }),
               ),
@@ -690,6 +685,7 @@ function makeSetupSection(rt) {
 
   return function SkillsMcpSetupSection() {
     const [entries, setEntries] = useState([]);
+    const [legacyWebSearchIgnored, setLegacyWebSearchIgnored] = useState(0);
     const [offlineMode, setOfflineMode] = useState(false);
     const [approvals, setApprovals] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -710,6 +706,7 @@ function makeSetupSection(rt) {
           fetchApprovals(rt),
         ]);
         setEntries(Array.isArray(data?.entries) ? data.entries : []);
+        setLegacyWebSearchIgnored(Number(data?.legacyWebSearchIgnored ?? 0) || 0);
         setOfflineMode(Boolean(data?.offlineMode));
         setApprovals(appr);
         setError("");
@@ -903,7 +900,17 @@ function makeSetupSection(rt) {
           h(
             "span",
             { className: "text-xs text-foreground" },
-            "Offline mode is on — remote MCP servers and web search are paused (0 outbound calls). Installed static skill packages stay active.",
+            "Offline mode is on — remote MCP servers are paused (0 outbound calls). Installed static skill packages stay active.",
+          ),
+        ),
+      legacyWebSearchIgnored > 0 &&
+        h(
+          M.Callout,
+          { tone: "neutral", className: "py-2" },
+          h(
+            "span",
+            { className: "text-xs text-soft" },
+            `${legacyWebSearchIgnored} legacy web_search entry row${legacyWebSearchIgnored === 1 ? " was" : "s were"} ignored safely. Configure web search and fetch providers in Setup › Web.`,
           ),
         ),
       error &&
@@ -1121,7 +1128,7 @@ function makeSetupSection(rt) {
             h(
               "p",
               { className: "text-xs text-muted-foreground" },
-              "Read-only MCP servers and web search adapters. Newly discovered tools default disabled until toggled on.",
+              "Read-only HTTP and Stdio MCP servers. Newly discovered tools default disabled until toggled on (web search now lives in Setup › Web).",
             ),
           ),
           h(
