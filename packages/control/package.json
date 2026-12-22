@@ -18,6 +18,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@iammrduncan/fxbot-sdk": "0.18.0",
     "@nats-io/jetstream": "^3.5.0",
     "@nats-io/nats-core": "^3.5.0",
     "@nats-io/nkeys": "^2.1.0",

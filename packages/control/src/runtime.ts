@@ -240,6 +240,7 @@ import {
   type NatsPrincipalEntry,
 } from "./plugins/nats/index.ts";
 import { createNotebooksPlugin, NOTEBOOKS_PLUGIN_MANIFEST } from "./plugins/notebooks/src/index.ts";
+import { createThermyPlugin, THERMY_PLUGIN_MANIFEST } from "./plugins/thermy/src/index.ts";
 import {
   createWebPlugin,
   WEB_PLUGIN_MANIFEST,
@@ -9303,6 +9304,38 @@ export async function bootControlRuntime(
         },
       ],
     ]);
+    const thermyDisabled =
+      process.env.THERMITE_DISABLE_THERMY === "1" ||
+      process.env.THERMITE_DISABLE_THERMY?.toLowerCase() === "true";
+    if (!thermyDisabled) {
+      const thermyDatabaseUrl = process.env.THERMITE_THERMY_DATABASE_URL?.trim() || undefined;
+      BUNDLED_PLUGINS.set(THERMY_PLUGIN_MANIFEST.name, {
+        manifest: THERMY_PLUGIN_MANIFEST,
+        defaultEnabled: true,
+        core: true,
+        create: () =>
+          createThermyPlugin({
+            getState: () => {
+              if (!recordRef) {
+                throw new ThermiteError("INTERNAL", "Control record not initialized.");
+              }
+              return recordRef.getState();
+            },
+            getDoor: () => doorRef,
+            providerStore,
+            ...(server?.providerAuthCoordinator
+              ? { authCoordinator: server.providerAuthCoordinator }
+              : {}),
+            ...(llmStoreRef ? { llmStore: llmStoreRef } : {}),
+            secrets,
+            ...(thermyDatabaseUrl ? { thermyDatabaseUrl } : {}),
+            dataDir: join(dataDir, "thermy"),
+            ...(opts.fetch ? { fetch: opts.fetch } : {}),
+            ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+            now: () => clock.now(),
+          }),
+      });
+    }
     const corePluginSlugs = [...BUNDLED_PLUGINS.values()]
       .filter((b) => b.core === true)
       .map((b) => b.manifest.name);

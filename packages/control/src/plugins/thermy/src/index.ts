@@ -1,0 +1,932 @@
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
+import { ThermiteError } from "@thermite/core/errors";
+import type { ControlState, NeedState, RunState } from "@thermite/core/machine";
+import * as P from "@thermite/core/plugin";
+import type { ProviderAuthCoordinator } from "../../../providers/refresh.ts";
+import type { ResolveProviderHost } from "../../../providers/ssrf.ts";
+import type { ProviderStore } from "../../../providers/store.ts";
+import type { SecretsStore } from "../../../secrets.ts";
+import type { LlmExchangeStore } from "../../../telemetry/llm-store.ts";
+import { THERMY_PLUGIN_ACTIONS } from "./actions.ts";
+import {
+  createStubThermyBackend,
+  type ThermyBackend,
+  type ThermyConfig,
+  type ThermyPermissionMode,
+} from "./backend.ts";
+import {
+  assertNotThermyOrInternalActor,
+  createThermyDoorBridge,
+  type ThermyDoorBridge,
+} from "./door-bridge.ts";
+import { createFxbotInProcessBackend } from "./fxbot-backend.ts";
+
+export * from "./actions.ts";
+export * from "./backend.ts";
+export * from "./door-bridge.ts";
+export * from "./fxbot-backend.ts";
+export * from "./llm-bridge.ts";
+
+export const THERMY_PLUGIN_MANIFEST: P.PluginManifest = P.parsePluginManifest(
+  JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")),
+);
+
+const INIT_SQL = readFileSync(new URL("../migrations/001_init.sql", import.meta.url), "utf8");
+const UI_CLIENT_URL = new URL("../ui/client.mjs", import.meta.url);
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+export type ThermyPluginOptions = Readonly<{
+  getState?: () => ControlState;
+  getDoor?: () => DoorExecutor | null;
+  providerStore?: ProviderStore;
+  authCoordinator?: ProviderAuthCoordinator;
+  llmStore?: LlmExchangeStore;
+  secrets?: SecretsStore;
+  thermyDatabaseUrl?: string;
+  dataDir?: string;
+  backend?: ThermyBackend;
+  fetch?: typeof fetch;
+  resolveHost?: ResolveProviderHost;
+  now?: () => number;
+}>;
+
+export type ThermyProvidedApi = Readonly<{
+  manifest: P.PluginManifest;
+  backend: ThermyBackend;
+  doorBridge: ThermyDoorBridge | null;
+}>;
+
+type InboxStateRow = {
+  item_id: string;
+  owner_principal_id: string;
+  unread: boolean;
+  starred: boolean;
+  archived: boolean;
+  session_id: string | null;
+};
+
+type ConfigRow = {
+  owner_principal_id: string;
+  provider_id: string | null;
+  model: string | null;
+  effort: string;
+  instructions: string;
+  daily_spend_cap_usd: number | null;
+  permission_mode: ThermyPermissionMode;
+  reviewer_provider: string | null;
+  reviewer_model: string | null;
+  reviewer_effort: string | null;
+};
+
+function ownerIdOf(principalId?: string): string {
+  const trimmed = principalId?.trim();
+  return trimmed ? trimmed : "owner";
+}
+
+function needKindLabel(kind: NeedState["kind"]): string {
+  switch (kind) {
+    case "approval":
+      return "Approval";
+    case "audit_hold":
+      return "Audit hold";
+    case "audit_timeout":
+      return "Audit timeout";
+    case "infra_paused":
+      return "Infra paused";
+    case "build_loop":
+      return "Build loop";
+    case "goal_stalled":
+      return "Goal stalled";
+    case "worker_blocked":
+      return "Blocked";
+    case "planner_failed":
+      return "Planner failed";
+    case "research_oscillation":
+      return "Oscillation";
+    case "research_question_proposal":
+      return "Question proposal";
+    default:
+      return "Notice";
+  }
+}
+
+function defaultInboxActions(
+  need: NeedState,
+): Array<{ resolution: string; label: string; primary?: boolean }> {
+  if (
+    need.kind === "approval" ||
+    need.kind === "audit_hold" ||
+    need.kind === "research_question_proposal"
+  ) {
+    return [
+      { resolution: "approve", label: "Approve", primary: true },
+      { resolution: "reject", label: "Reject" },
+    ];
+  }
+  return [
+    { resolution: "acknowledge", label: "Acknowledge", primary: true },
+    { resolution: "resume", label: "Resume run" },
+  ];
+}
+
+function buildInboxItemsFromState(
+  state: ControlState | undefined,
+  overlays: ReadonlyMap<string, InboxStateRow>,
+) {
+  if (!state) return [];
+  const items: Array<{
+    id: string;
+    needId: string;
+    runId: string;
+    campaignName: string;
+    kindLabel: string;
+    subject: string;
+    preview: string;
+    body: string;
+    evidenceLabel?: string;
+    evidenceCode?: string;
+    footnote: string;
+    createdAt: string;
+    unread: boolean;
+    starred: boolean;
+    archived: boolean;
+    status: "open" | "resolved";
+    resolvedLabel?: string;
+    actions: Array<{ resolution: string; label: string; primary?: boolean }>;
+    sessionId?: string;
+  }> = [];
+
+  for (const need of Object.values(state.needs)) {
+    const run = state.runs[need.runId];
+    const campaignName = run?.campaignId ?? need.runId;
+    const id = need.needId;
+    const ov = overlays.get(id);
+    const isResolved = need.status !== "open";
+    const summary = need.summary || `${needKindLabel(need.kind)} on ${campaignName}`;
+    const createdAt = new Date(need.openedAt).toISOString();
+
+    items.push({
+      id,
+      needId: need.needId,
+      runId: need.runId,
+      campaignName,
+      kindLabel: needKindLabel(need.kind),
+      subject: summary,
+      preview: summary.slice(0, 140),
+      body: summary,
+      footnote: `${campaignName} · ${need.runId}`,
+      createdAt,
+      unread: ov ? Boolean(ov.unread) : !isResolved,
+      starred: ov ? Boolean(ov.starred) : false,
+      archived: ov ? Boolean(ov.archived) : isResolved,
+      status: isResolved ? "resolved" : "open",
+      ...(isResolved && need.resolution ? { resolvedLabel: String(need.resolution) } : {}),
+      actions: defaultInboxActions(need),
+      ...(ov?.session_id ? { sessionId: ov.session_id } : {}),
+    });
+  }
+
+  items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return items;
+}
+
+function buildBriefing(
+  state: ControlState | undefined,
+  unreadInboxCount: number,
+  pendingAsksCount: number,
+  nowMs: number,
+) {
+  const runs: RunState[] = state ? Object.values(state.runs) : [];
+  const activeRuns = runs.filter(
+    (r) => r.status === "running" || r.status === "bootstrapping" || r.status === "paused",
+  );
+  const openNeeds: NeedState[] = state
+    ? Object.values(state.needs).filter((n) => n.status === "open")
+    : [];
+
+  const highlights: Array<{
+    kind: "run" | "need" | "promotion" | "breaker" | "inbox";
+    id: string;
+    title: string;
+    detail: string;
+    href?: string;
+  }> = [];
+
+  for (const need of openNeeds.slice(0, 4)) {
+    const run = state?.runs[need.runId];
+    const kind =
+      need.kind === "approval" || need.kind === "audit_hold"
+        ? "promotion"
+        : need.kind === "infra_paused" || need.kind === "build_loop" || need.kind === "goal_stalled"
+          ? "breaker"
+          : "need";
+    highlights.push({
+      kind,
+      id: need.needId,
+      title: need.summary || `${needKindLabel(need.kind)} on ${need.runId}`,
+      detail: `${run?.campaignId ?? need.runId} · ${needKindLabel(need.kind)}`,
+      href: "#/plugins/inbox",
+    });
+  }
+  for (const run of activeRuns.slice(0, 3)) {
+    highlights.push({
+      kind: "run",
+      id: run.runId,
+      title: run.campaignId || run.runId,
+      detail: `Status: ${run.status}`,
+      href: `#/runs/${encodeURIComponent(run.runId)}`,
+    });
+  }
+
+  const headline =
+    activeRuns.length === 0 && openNeeds.length === 0
+      ? "All quiet across your lab."
+      : `${activeRuns.length} active ${activeRuns.length === 1 ? "run" : "runs"} · ${openNeeds.length} open ${openNeeds.length === 1 ? "item" : "items"} in Inbox`;
+
+  const summaryParts: string[] = [];
+  if (activeRuns.length > 0) {
+    summaryParts.push(
+      `${activeRuns.length} ${activeRuns.length === 1 ? "campaign is" : "campaigns are"} active.`,
+    );
+  } else {
+    summaryParts.push("No campaigns are currently running.");
+  }
+  if (openNeeds.length > 0) {
+    summaryParts.push(
+      `${openNeeds.length} ${openNeeds.length === 1 ? "decision waits" : "decisions wait"} in your Inbox.`,
+    );
+  }
+  if (pendingAsksCount > 0) {
+    summaryParts.push(
+      `${pendingAsksCount} Thermy permission ${pendingAsksCount === 1 ? "card is" : "cards are"} waiting.`,
+    );
+  }
+
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    headline,
+    summary: summaryParts.join(" "),
+    activeRunsCount: activeRuns.length,
+    openNeedsCount: openNeeds.length,
+    unreadInboxCount,
+    pendingAsksCount,
+    highlights,
+  };
+}
+
+export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
+  manifest: P.PluginManifest;
+  setup: P.PluginSetup;
+} {
+  const setup: P.PluginSetup = async (t: P.PluginApi) => {
+    const now = opts.now ?? (() => Date.now());
+    const sql = t.sql;
+
+    if (sql.unsafe) {
+      for (const stmt of INIT_SQL.split(/;\s*\n/)) {
+        const trimmed = stmt.trim();
+        if (trimmed) await sql.unsafe(trimmed);
+      }
+    }
+
+    const loadConfigRow = async (ownerPrincipalId: string): Promise<ConfigRow | null> => {
+      const [row] = await sql<ConfigRow>`
+        SELECT owner_principal_id, provider_id, model, effort, instructions,
+               daily_spend_cap_usd, permission_mode, reviewer_provider, reviewer_model, reviewer_effort
+        FROM config
+        WHERE owner_principal_id = ${ownerPrincipalId}
+      `;
+      return row ?? null;
+    };
+
+    const loadInboxOverlays = async (
+      ownerPrincipalId: string,
+    ): Promise<Map<string, InboxStateRow>> => {
+      const rows = await sql<InboxStateRow>`
+        SELECT item_id, owner_principal_id, unread, starred, archived, session_id
+        FROM inbox_state
+        WHERE owner_principal_id = ${ownerPrincipalId}
+      `;
+      return new Map(rows.map((r) => [r.item_id, r]));
+    };
+
+    let doorBridge: ThermyDoorBridge | null = null;
+    const ensureDoorBridge = (): ThermyDoorBridge | null => {
+      if (doorBridge) return doorBridge;
+      const door = opts.getDoor?.();
+      if (!door) return null;
+      doorBridge = createThermyDoorBridge({ door, now });
+      return doorBridge;
+    };
+
+    let currentEffort: string | undefined;
+
+    const backend: ThermyBackend =
+      opts.backend ??
+      (opts.thermyDatabaseUrl && opts.secrets && opts.providerStore
+        ? createFxbotInProcessBackend({
+            databaseUrl: opts.thermyDatabaseUrl,
+            secrets: opts.secrets,
+            ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
+            llmBridge: {
+              providerStore: opts.providerStore,
+              ...(opts.authCoordinator ? { authCoordinator: opts.authCoordinator } : {}),
+              ...(opts.llmStore ? { llmStore: opts.llmStore } : {}),
+              ...(opts.fetch ? { baseFetch: opts.fetch } : {}),
+              ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+              getEffort: () => currentEffort,
+              now,
+              onLog: (m) => t.log(m),
+            },
+            doorBridge:
+              ensureDoorBridge() ??
+              createThermyDoorBridge({
+                door: {
+                  listActions: () => [],
+                  getAction: () => undefined,
+                  registerPluginActions: () => undefined,
+                  unregisterPluginActions: () => undefined,
+                  execute: async () => {
+                    throw new ThermiteError("INTERNAL", "Door executor unavailable.");
+                  },
+                },
+                now,
+              }),
+            onLog: (m) => t.log(m),
+            now,
+          })
+        : createStubThermyBackend({ now }));
+
+    // Cleanup returned from PluginSetup is invoked on plugin unload.
+
+    // 1. Bounded public UI asset route
+    let cachedUiJs: string | null = null;
+    t.route(
+      "GET",
+      "/ui.js",
+      async () => {
+        if (cachedUiJs === null) {
+          try {
+            cachedUiJs = await readFile(UI_CLIENT_URL, "utf8");
+          } catch {
+            cachedUiJs = "export function activate() {}\n";
+          }
+        }
+        return {
+          status: 200,
+          headers: {
+            "content-type": "text/javascript; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+          body: cachedUiJs,
+        };
+      },
+      { auth: "public" },
+    );
+
+    // 2. Bounded live SSE stream route (chat events + permission cards)
+    t.route(
+      "GET",
+      "/stream",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const sessionId = req.query.sessionId?.trim() || undefined;
+        const encoder = new TextEncoder();
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const writeEvent = (event: string, data: Record<string, unknown>) => {
+              try {
+                controller.enqueue(
+                  encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+                );
+              } catch {
+                // Stream already closed.
+              }
+            };
+
+            writeEvent("ready", {
+              backend: backend.kind,
+              ...(sessionId ? { sessionId } : {}),
+              at: new Date(now()).toISOString(),
+            });
+
+            const unsub = backend.subscribe(
+              ownerPrincipalId,
+              sessionId,
+              (ev) => writeEvent(ev.event, ev.data as Record<string, unknown>),
+              req.signal,
+            );
+
+            req.signal.addEventListener(
+              "abort",
+              () => {
+                unsub();
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore double close.
+                }
+              },
+              { once: true },
+            );
+          },
+        });
+
+        return {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+            "x-accel-buffering": "no",
+          },
+          body: stream,
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    // 3. Bounded Library binary upload route
+    t.route(
+      "POST",
+      "/library/upload",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+          name?: unknown;
+          contentType?: unknown;
+          contentBase64?: unknown;
+          text?: unknown;
+        };
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (!name || name.length > 255 || name.includes("/") || name.includes("\\")) {
+          throw new ThermiteError("VALIDATION_ERROR", "Valid file name is required.");
+        }
+        const contentType =
+          typeof body.contentType === "string" && body.contentType.trim()
+            ? body.contentType.trim()
+            : typeof body.text === "string"
+              ? "text/plain; charset=utf-8"
+              : "application/octet-stream";
+
+        let data: Uint8Array;
+        if (typeof body.contentBase64 === "string") {
+          data = new Uint8Array(Buffer.from(body.contentBase64, "base64"));
+        } else if (typeof body.text === "string") {
+          data = new TextEncoder().encode(body.text);
+        } else {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Library upload requires either contentBase64 or text.",
+          );
+        }
+        if (data.byteLength > MAX_UPLOAD_BYTES) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `Library upload exceeds ${MAX_UPLOAD_BYTES} bytes.`,
+          );
+        }
+        const item = await backend.uploadLibrary(ownerPrincipalId, { name, contentType, data });
+        return {
+          status: 201,
+          headers: { "cache-control": "no-store" },
+          body: { item },
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    // 4. Bounded Library file download route
+    t.route(
+      "GET",
+      "/library/:id",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const id = req.params?.id?.trim() ?? "";
+        if (!id) throw new ThermiteError("VALIDATION_ERROR", "Library file id is required.");
+        const file = await backend.getLibraryFile(ownerPrincipalId, id);
+        return {
+          status: 200,
+          headers: {
+            "content-type": file.type,
+            "content-disposition": `inline; filename="${file.name.replace(/"/g, "")}"`,
+            etag: `"${file.sha256}"`,
+            "cache-control": "private, max-age=60",
+            "x-content-type-options": "nosniff",
+          },
+          body: file.data,
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    // Register all 23 explicit thermy.* actions (ZERO wildcard proxies!)
+    t.registerActions([
+      definePluginAction(THERMY_PLUGIN_ACTIONS.status, async (_input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const [bStatus, cfg, perms, overlays] = await Promise.all([
+          backend.status(owner),
+          loadConfigRow(owner),
+          backend.getPermissions(owner),
+          loadInboxOverlays(owner),
+        ]);
+        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+        const unreadInboxCount = inboxItems.filter((i) => i.unread && !i.archived).length;
+        const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
+        return {
+          enabled: true,
+          backend: bStatus.backend,
+          ready: bStatus.ready,
+          ...(bStatus.degradedReason ? { degradedReason: bStatus.degradedReason } : {}),
+          ...(cfg?.model ? { model: cfg.model } : {}),
+          ...(cfg?.provider_id ? { providerId: cfg.provider_id } : {}),
+          ...(cfg?.effort ? { effort: cfg.effort } : {}),
+          permissionMode: perms.mode,
+          pendingAsksCount,
+          unreadInboxCount,
+          ...(bStatus.activeSessionId ? { activeSessionId: bStatus.activeSessionId } : {}),
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.briefing_get, async (_input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const [perms, overlays] = await Promise.all([
+          backend.getPermissions(owner),
+          loadInboxOverlays(owner),
+        ]);
+        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+        const unreadInboxCount = inboxItems.filter((i) => i.unread && !i.archived).length;
+        const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
+        return buildBriefing(opts.getState?.(), unreadInboxCount, pendingAsksCount, now());
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.sessions_list, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.listSessions(owner, {
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.before !== undefined ? { before: input.before } : {}),
+        });
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.session_get, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const session = await backend.getSession(owner, input.sessionId);
+        return {
+          session: {
+            id: session.id,
+            title: session.title,
+            updatedAt: session.updatedAt,
+            current: session.current,
+            ...(session.inboxItemId ? { inboxItemId: session.inboxItemId } : {}),
+            turns: session.turns.map((turn) => ({
+              id: turn.id,
+              ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
+              ...(turn.files ? { files: [...turn.files] } : {}),
+              ...(turn.steps ? { steps: turn.steps.map((s) => ({ ...s })) } : {}),
+              ...(turn.reply !== undefined ? { reply: turn.reply } : {}),
+              done: turn.done,
+              ...(turn.error !== undefined ? { error: turn.error } : {}),
+              ...(turn.createdAt !== undefined ? { createdAt: turn.createdAt } : {}),
+            })),
+          },
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.send, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const res = await backend.send({
+          ownerPrincipalId: owner,
+          callerGrant: ctx.grant,
+          text: input.text,
+          ...(input.shown !== undefined ? { shown: input.shown } : {}),
+          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+          ...(input.files !== undefined ? { files: input.files } : {}),
+          ...(input.routeContext !== undefined ? { routeContext: input.routeContext } : {}),
+        });
+        await sql`
+          INSERT INTO session_owners (session_id, owner_principal_id, title, updated_at)
+          VALUES (${res.sessionId}, ${owner}, ${(input.shown ?? input.text).slice(0, 64)}, NOW())
+          ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW()
+        `;
+        return res;
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.stop, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.stop(owner, input.sessionId);
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.new_session, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const res = await backend.newSession(owner, {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.inboxItemId !== undefined ? { inboxItemId: input.inboxItemId } : {}),
+        });
+        await sql`
+          INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
+          VALUES (${res.sessionId}, ${owner}, ${res.title}, ${input.inboxItemId ?? null}, NOW())
+          ON CONFLICT (session_id) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
+        `;
+        return res;
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_get, async (_input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const snap = await backend.getPermissions(owner);
+        return {
+          mode: snap.mode,
+          ...(snap.reviewerProvider ? { reviewerProvider: snap.reviewerProvider } : {}),
+          ...(snap.reviewerModel ? { reviewerModel: snap.reviewerModel } : {}),
+          ...(snap.reviewerEffort ? { reviewerEffort: snap.reviewerEffort } : {}),
+          asks: [...snap.asks],
+          rules: [...snap.rules],
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_resolve, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.resolvePermission({
+          ownerPrincipalId: owner,
+          callerGrant: ctx.grant,
+          askId: input.askId,
+          answer: input.answer,
+          ...(input.note !== undefined ? { note: input.note } : {}),
+        });
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_set_mode, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const updated = await backend.setPermissionMode({
+          ownerPrincipalId: owner,
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.reviewerProvider !== undefined
+            ? { reviewerProvider: input.reviewerProvider }
+            : {}),
+          ...(input.reviewerModel !== undefined ? { reviewerModel: input.reviewerModel } : {}),
+          ...(input.reviewerEffort !== undefined ? { reviewerEffort: input.reviewerEffort } : {}),
+        });
+        await sql`
+          INSERT INTO config (owner_principal_id, permission_mode, reviewer_provider, reviewer_model, reviewer_effort, updated_at)
+          VALUES (${owner}, ${updated.mode}, ${updated.reviewerProvider ?? null}, ${updated.reviewerModel ?? null}, ${updated.reviewerEffort ?? null}, NOW())
+          ON CONFLICT (owner_principal_id) DO UPDATE SET
+            permission_mode = EXCLUDED.permission_mode,
+            reviewer_provider = EXCLUDED.reviewer_provider,
+            reviewer_model = EXCLUDED.reviewer_model,
+            reviewer_effort = EXCLUDED.reviewer_effort,
+            updated_at = NOW()
+        `;
+        return updated;
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_rule_delete, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.deletePermissionRule(owner, input.ruleId);
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.config_get, async (_input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const row = await loadConfigRow(owner);
+        if (!row) {
+          return { effort: "medium", instructions: "", dailySpendCapUsd: null };
+        }
+        return {
+          ...(row.provider_id ? { providerId: row.provider_id } : {}),
+          ...(row.model ? { model: row.model } : {}),
+          effort: row.effort,
+          instructions: row.instructions,
+          dailySpendCapUsd: row.daily_spend_cap_usd,
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.config_update, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const existing = await loadConfigRow(owner);
+        const next: ThermyConfig = {
+          ...(input.providerId !== undefined
+            ? { providerId: input.providerId }
+            : existing?.provider_id
+              ? { providerId: existing.provider_id }
+              : {}),
+          ...(input.model !== undefined
+            ? { model: input.model }
+            : existing?.model
+              ? { model: existing.model }
+              : {}),
+          effort: input.effort ?? existing?.effort ?? "medium",
+          instructions: input.instructions ?? existing?.instructions ?? "",
+          dailySpendCapUsd:
+            input.dailySpendCapUsd !== undefined
+              ? input.dailySpendCapUsd
+              : (existing?.daily_spend_cap_usd ?? null),
+        };
+        currentEffort = next.effort;
+        await sql`
+          INSERT INTO config (owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd, updated_at)
+          VALUES (${owner}, ${next.providerId ?? null}, ${next.model ?? null}, ${next.effort ?? "medium"}, ${next.instructions ?? ""}, ${next.dailySpendCapUsd ?? null}, NOW())
+          ON CONFLICT (owner_principal_id) DO UPDATE SET
+            provider_id = EXCLUDED.provider_id,
+            model = EXCLUDED.model,
+            effort = EXCLUDED.effort,
+            instructions = EXCLUDED.instructions,
+            daily_spend_cap_usd = EXCLUDED.daily_spend_cap_usd,
+            updated_at = NOW()
+        `;
+        await backend.syncConfig(owner, next);
+        return {
+          ...(next.providerId ? { providerId: next.providerId } : {}),
+          ...(next.model ? { model: next.model } : {}),
+          ...(next.effort ? { effort: next.effort } : {}),
+          ...(next.instructions !== undefined ? { instructions: next.instructions } : {}),
+          dailySpendCapUsd: next.dailySpendCapUsd ?? null,
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_list, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const overlays = await loadInboxOverlays(owner);
+        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+        const unreadCount = allItems.filter((i) => i.unread && !i.archived).length;
+
+        const filter = input.filter ?? "inbox";
+        const query = input.query?.trim().toLowerCase() ?? "";
+        const limit = input.limit ?? 100;
+
+        const filtered = allItems
+          .filter((item) => {
+            if (filter === "inbox") return !item.archived;
+            if (filter === "starred") return item.starred;
+            if (filter === "done") return item.archived || item.status === "resolved";
+            return true;
+          })
+          .filter(
+            (item) =>
+              !query ||
+              item.subject.toLowerCase().includes(query) ||
+              item.campaignName.toLowerCase().includes(query) ||
+              item.body.toLowerCase().includes(query),
+          )
+          .slice(0, limit);
+
+        return {
+          items: filtered,
+          unreadCount,
+          totalCount: allItems.length,
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_update, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const overlays = await loadInboxOverlays(owner);
+        for (const itemId of input.ids) {
+          const prev = overlays.get(itemId);
+          const unread = input.unread ?? prev?.unread ?? true;
+          const starred = input.starred ?? prev?.starred ?? false;
+          const archived = input.archived ?? prev?.archived ?? false;
+          await sql`
+            INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
+            VALUES (${itemId}, ${owner}, ${unread}, ${starred}, ${archived}, ${prev?.session_id ?? null}, NOW())
+            ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
+              unread = EXCLUDED.unread,
+              starred = EXCLUDED.starred,
+              archived = EXCLUDED.archived,
+              updated_at = NOW()
+          `;
+        }
+        return { updated: input.ids.length, ids: [...input.ids] };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_reply, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const overlays = await loadInboxOverlays(owner);
+        const prev = overlays.get(input.itemId);
+        let sessionId = prev?.session_id ?? undefined;
+        if (!sessionId) {
+          const created = await backend.newSession(owner, {
+            title: `Inbox: ${input.itemId}`,
+            inboxItemId: input.itemId,
+          });
+          sessionId = created.sessionId;
+        }
+        const sent = await backend.send({
+          ownerPrincipalId: owner,
+          callerGrant: ctx.grant,
+          sessionId,
+          text: input.text,
+          shown: input.text,
+        });
+        await sql`
+          INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
+          VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
+          ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
+            unread = FALSE,
+            session_id = EXCLUDED.session_id,
+            updated_at = NOW()
+        `;
+        return {
+          itemId: input.itemId,
+          sessionId: sent.sessionId,
+          messageId: sent.messageId,
+        };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.memories_list, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const memories = await backend.listMemories(owner, {
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        });
+        return { memories };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.memories_add, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const memory = await backend.addMemory(owner, input.text);
+        return { memory };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.memories_delete, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.deleteMemory(owner, input.memoryId);
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.library_list, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        const items = await backend.listLibrary(owner, {
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        });
+        return { items };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.library_delete, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const owner = ownerIdOf(ctx.actor.principalId);
+        return backend.deleteLibrary(owner, input.itemId);
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.bot_plugins_list, async (_input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        const plugins = await backend.listBotPlugins();
+        return { plugins };
+      }),
+
+      definePluginAction(THERMY_PLUGIN_ACTIONS.bot_plugins_set_enabled, async (input, ctx) => {
+        assertNotThermyOrInternalActor(ctx.actor);
+        return backend.setBotPluginEnabled(input.pluginId, input.enabled);
+      }),
+    ]);
+
+    const provided: ThermyProvidedApi = {
+      manifest: THERMY_PLUGIN_MANIFEST,
+      backend,
+      doorBridge: ensureDoorBridge(),
+    };
+    t.provide(provided);
+
+    return async () => {
+      await backend.close({ timeoutMs: 10_000 }).catch((err) => {
+        t.log(`thermy close warning: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    };
+  };
+
+  return { manifest: THERMY_PLUGIN_MANIFEST, setup };
+}
+
+export default createThermyPlugin;

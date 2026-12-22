@@ -1,0 +1,795 @@
+import { randomUUID } from "node:crypto";
+import { ThermiteError } from "@thermite/core/errors";
+import type { PolicyGrant } from "@thermite/core/policy";
+
+export type ThermyPermissionMode = "ask" | "auto" | "yolo";
+export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
+
+/**
+ * Locked first-class fxbot plugin allowlist (`docs/plan/v1/phases/thermy.md` §1.2).
+ * Explicitly excludes `web-pairing`, `computer`, `herdr`, `chat-rooms`, `messages`, `web`,
+ * and all non-allowlisted / arbitrary Git repositories.
+ */
+export const THERMY_ALLOWED_BOT_PLUGINS: ReadonlySet<string> = new Set([
+  "permissions",
+  "thermite-bridge",
+  "guard",
+  "routines",
+  "pages",
+  "mermaid",
+  "soul",
+  "dreams",
+  "subagents",
+  "gateways",
+  "telegram",
+  "discord",
+  "console",
+]);
+
+export const THERMY_BLOCKED_BOT_PLUGINS: ReadonlySet<string> = new Set([
+  "web-pairing",
+  "computer",
+  "herdr",
+  "chat-rooms",
+  "messages",
+  "web",
+]);
+
+export function isAllowedBotPlugin(
+  slug: string,
+  source?: { repo?: string; path?: string; local?: string },
+): boolean {
+  const normalized = slug.trim().toLowerCase();
+  if (!normalized) return false;
+  if (THERMY_BLOCKED_BOT_PLUGINS.has(normalized)) return false;
+  if (!THERMY_ALLOWED_BOT_PLUGINS.has(normalized)) return false;
+  if (source?.repo) {
+    const repo = source.repo
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\/github\.com\//, "")
+      .replace(/\.git$/, "");
+    if (repo !== "iammrduncan/fxbot") return false;
+  }
+  return true;
+}
+
+export type ThermyRouteContext = Readonly<{
+  path: string;
+  label?: string;
+  runId?: string;
+  campaignId?: string;
+  machineId?: string;
+}>;
+
+export type ThermyChatStep = Readonly<{
+  id: string;
+  kind: string;
+  label: string;
+  detail?: string;
+  status?: string;
+}>;
+
+export type ThermyChatTurn = Readonly<{
+  id: string;
+  userText?: string;
+  files?: readonly string[];
+  steps?: readonly ThermyChatStep[];
+  reply?: string;
+  done: boolean;
+  error?: string;
+  createdAt?: string;
+}>;
+
+export type ThermySessionSummary = Readonly<{
+  id: string;
+  title: string;
+  updatedAt: string;
+  current: boolean;
+  inboxItemId?: string;
+  turnCount: number;
+  lastPreview?: string;
+}>;
+
+export type ThermySessionDetail = Readonly<{
+  id: string;
+  title: string;
+  updatedAt: string;
+  current: boolean;
+  inboxItemId?: string;
+  turns: readonly ThermyChatTurn[];
+}>;
+
+export type ThermyPermissionAsk = Readonly<{
+  id: string;
+  sessionId: string;
+  tool: string;
+  reason?: string;
+  input: Readonly<Record<string, unknown>>;
+  state: "open" | "expired" | "allowed" | "always" | "denied";
+  createdAt?: string;
+}>;
+
+export type ThermyPermissionRule = Readonly<{
+  id: string;
+  tool: string;
+  input?: string;
+  addedAt: string;
+}>;
+
+export type ThermyPermissionsSnapshot = Readonly<{
+  mode: ThermyPermissionMode;
+  reviewerProvider?: string;
+  reviewerModel?: string;
+  reviewerEffort?: string;
+  asks: readonly ThermyPermissionAsk[];
+  rules: readonly ThermyPermissionRule[];
+}>;
+
+export type ThermyConfig = Readonly<{
+  providerId?: string;
+  model?: string;
+  effort?: string;
+  instructions?: string;
+  dailySpendCapUsd?: number | null;
+}>;
+
+export type ThermyMemoryItem = Readonly<{
+  id: string;
+  text: string;
+  updatedAt: string;
+  by: "Thermy" | "You";
+}>;
+
+export type ThermyLibraryItem = Readonly<{
+  id: string;
+  name: string;
+  type: string;
+  sizeBytes: number;
+  updatedAt: string;
+  previewText?: string;
+}>;
+
+export type ThermyLibraryFile = Readonly<{
+  id: string;
+  name: string;
+  type: string;
+  sha256: string;
+  data: Uint8Array;
+}>;
+
+export type ThermyBotPluginItem = Readonly<{
+  id: string;
+  name: string;
+  kind: "code" | "mcp" | "skill";
+  summary: string;
+  enabled: boolean;
+  core: boolean;
+  installed: boolean;
+  allowed: boolean;
+  status: string;
+}>;
+
+export type ThermyStreamEvent = Readonly<{
+  event: "ready" | "turn" | "delta" | "step" | "permission" | "status" | "ping";
+  data: Readonly<Record<string, unknown>>;
+}>;
+
+export type ThermySendInput = Readonly<{
+  ownerPrincipalId: string;
+  callerGrant: PolicyGrant;
+  text: string;
+  shown?: string;
+  sessionId?: string;
+  files?: readonly { id?: string; name: string; type?: string }[];
+  routeContext?: ThermyRouteContext;
+}>;
+
+export type ThermyBackendStatus = Readonly<{
+  backend: "fxbot" | "stub";
+  ready: boolean;
+  degradedReason?: string;
+  activeSessionId?: string;
+}>;
+
+export type ThermyBackend = Readonly<{
+  readonly kind: "fxbot" | "stub";
+  status(ownerPrincipalId: string): Promise<ThermyBackendStatus>;
+  listSessions(
+    ownerPrincipalId: string,
+    opts?: { limit?: number; before?: string },
+  ): Promise<{ sessions: ThermySessionSummary[]; next: string | null }>;
+  getSession(ownerPrincipalId: string, sessionId: string): Promise<ThermySessionDetail>;
+  newSession(
+    ownerPrincipalId: string,
+    opts?: { title?: string; inboxItemId?: string },
+  ): Promise<{ sessionId: string; title: string }>;
+  send(
+    input: ThermySendInput,
+  ): Promise<{ sessionId: string; messageId: string; handled?: boolean }>;
+  stop(
+    ownerPrincipalId: string,
+    sessionId?: string,
+  ): Promise<{ stopped: true; sessionId?: string }>;
+  getPermissions(ownerPrincipalId: string): Promise<ThermyPermissionsSnapshot>;
+  resolvePermission(input: {
+    ownerPrincipalId: string;
+    callerGrant: PolicyGrant;
+    askId: string;
+    answer: ThermyPermissionAnswer;
+    note?: string;
+  }): Promise<{ ok: true; askId: string; answer: ThermyPermissionAnswer; savedRule?: boolean }>;
+  setPermissionMode(input: {
+    ownerPrincipalId: string;
+    mode?: ThermyPermissionMode;
+    reviewerProvider?: string;
+    reviewerModel?: string;
+    reviewerEffort?: string;
+  }): Promise<{
+    mode: ThermyPermissionMode;
+    reviewerProvider?: string;
+    reviewerModel?: string;
+    reviewerEffort?: string;
+  }>;
+  deletePermissionRule(
+    ownerPrincipalId: string,
+    ruleId: string,
+  ): Promise<{ deleted: true; ruleId: string }>;
+  syncConfig(ownerPrincipalId: string, config: ThermyConfig): Promise<void>;
+  listMemories(
+    ownerPrincipalId: string,
+    opts?: { query?: string; limit?: number },
+  ): Promise<ThermyMemoryItem[]>;
+  addMemory(ownerPrincipalId: string, text: string): Promise<ThermyMemoryItem>;
+  deleteMemory(
+    ownerPrincipalId: string,
+    memoryId: string,
+  ): Promise<{ deleted: true; memoryId: string }>;
+  listLibrary(
+    ownerPrincipalId: string,
+    opts?: { query?: string; limit?: number },
+  ): Promise<ThermyLibraryItem[]>;
+  uploadLibrary(
+    ownerPrincipalId: string,
+    input: { name: string; contentType: string; data: Uint8Array },
+  ): Promise<ThermyLibraryItem>;
+  getLibraryFile(ownerPrincipalId: string, id: string): Promise<ThermyLibraryFile>;
+  deleteLibrary(
+    ownerPrincipalId: string,
+    itemId: string,
+  ): Promise<{ deleted: true; itemId: string }>;
+  listBotPlugins(): Promise<ThermyBotPluginItem[]>;
+  setBotPluginEnabled(
+    pluginId: string,
+    enabled: boolean,
+  ): Promise<{ pluginId: string; enabled: boolean; status: string }>;
+  subscribe(
+    ownerPrincipalId: string,
+    sessionId: string | undefined,
+    listener: (ev: ThermyStreamEvent) => void,
+    signal: AbortSignal,
+  ): () => void;
+  close(opts?: { timeoutMs?: number }): Promise<void>;
+}>;
+
+const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
+  ThermyBotPluginItem,
+  "enabled" | "installed" | "status"
+>[] = [
+  {
+    id: "permissions",
+    name: "Permissions",
+    kind: "code",
+    summary: "Ask / Auto / Yolo tool approval gate for Thermy mutations.",
+    core: true,
+    allowed: true,
+  },
+  {
+    id: "thermite-bridge",
+    name: "Thermite Bridge",
+    kind: "code",
+    summary: "In-process Door tool bridge for runs, campaigns, needs, and compute.",
+    core: true,
+    allowed: true,
+  },
+  {
+    id: "guard",
+    name: "Guard",
+    kind: "code",
+    summary: "Prompt-injection and sensitive tool-output guardrails.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "routines",
+    name: "Routines",
+    kind: "code",
+    summary: "Scheduled check-ins and morning brief follow-ups.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "pages",
+    name: "Pages",
+    kind: "code",
+    summary: "Structured notes and run summaries authored by Thermy.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "mermaid",
+    name: "Mermaid",
+    kind: "code",
+    summary: "Inline diagram rendering in Thermy responses.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "soul",
+    name: "Soul",
+    kind: "code",
+    summary: "Persistent persona and lab-style guidelines.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "dreams",
+    name: "Dreams",
+    kind: "code",
+    summary: "Background memory consolidation across past sessions.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "subagents",
+    name: "Subagents",
+    kind: "code",
+    summary: "Delegate focused read-only investigation subtasks.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "gateways",
+    name: "Gateways",
+    kind: "code",
+    summary: "Outbound chat channel adapter runtime.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "telegram",
+    name: "Telegram",
+    kind: "code",
+    summary: "Chat with Thermy and answer permission cards from Telegram.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "discord",
+    name: "Discord",
+    kind: "code",
+    summary: "Chat with Thermy and answer permission cards from Discord.",
+    core: false,
+    allowed: true,
+  },
+  {
+    id: "console",
+    name: "Console",
+    kind: "code",
+    summary: "Structured event trace inspector for Thermy turns.",
+    core: false,
+    allowed: true,
+  },
+];
+
+export type StubThermyBackendOptions = Readonly<{
+  now?: () => number;
+  degradedReason?: string;
+  onToolCall?: (
+    tool: string,
+    input: Record<string, unknown>,
+    callerGrant: PolicyGrant,
+  ) => Promise<unknown>;
+}>;
+
+/**
+ * Deterministic in-memory ThermyBackend for unit tests, PGlite `dev:portal`, and local dev
+ * without a dedicated PostgreSQL `thermy_fxbot` database.
+ * Uses ZERO background timers and ZERO Postgres pools.
+ */
+export function createStubThermyBackend(opts?: StubThermyBackendOptions): ThermyBackend {
+  const now = opts?.now ?? (() => Date.now());
+  const iso = () => new Date(now()).toISOString();
+
+  type StoredSession = {
+    id: string;
+    ownerPrincipalId: string;
+    title: string;
+    updatedAt: string;
+    inboxItemId?: string;
+    turns: ThermyChatTurn[];
+  };
+  type StoredLibrary = ThermyLibraryItem & {
+    ownerPrincipalId: string;
+    sha256: string;
+    data: Uint8Array;
+  };
+
+  const sessions = new Map<string, StoredSession>();
+  const activeByOwner = new Map<string, string>();
+  const asks = new Map<string, ThermyPermissionAsk & { ownerPrincipalId: string }>();
+  const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
+  const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
+  const library = new Map<string, StoredLibrary>();
+  const pluginEnabled = new Map<string, boolean>([
+    ["permissions", true],
+    ["thermite-bridge", true],
+  ]);
+  const listeners = new Set<{
+    ownerPrincipalId: string;
+    sessionId?: string;
+    fn: (ev: ThermyStreamEvent) => void;
+  }>();
+
+  let permissionMode: ThermyPermissionMode = "ask";
+  let reviewerProvider: string | undefined;
+  let reviewerModel: string | undefined;
+  let reviewerEffort: string | undefined;
+
+  const emit = (ownerPrincipalId: string, sessionId: string | undefined, ev: ThermyStreamEvent) => {
+    for (const sub of listeners) {
+      if (sub.ownerPrincipalId !== ownerPrincipalId) continue;
+      if (sub.sessionId && sessionId && sub.sessionId !== sessionId) continue;
+      try {
+        sub.fn(ev);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  };
+
+  const ensureSession = (ownerPrincipalId: string, sessionId?: string): StoredSession => {
+    if (sessionId) {
+      const existing = sessions.get(sessionId);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Thermy session "${sessionId}" not found.`);
+      }
+      return existing;
+    }
+    const currentId = activeByOwner.get(ownerPrincipalId);
+    if (currentId) {
+      const current = sessions.get(currentId);
+      if (current) return current;
+    }
+    const id = `sess_${randomUUID().slice(0, 12)}`;
+    const created: StoredSession = {
+      id,
+      ownerPrincipalId,
+      title: "New conversation",
+      updatedAt: iso(),
+      turns: [],
+    };
+    sessions.set(id, created);
+    activeByOwner.set(ownerPrincipalId, id);
+    return created;
+  };
+
+  return {
+    kind: "stub",
+
+    async status(ownerPrincipalId) {
+      const activeSessionId = activeByOwner.get(ownerPrincipalId);
+      return {
+        backend: "stub",
+        ready: !opts?.degradedReason,
+        ...(opts?.degradedReason ? { degradedReason: opts.degradedReason } : {}),
+        ...(activeSessionId ? { activeSessionId } : {}),
+      };
+    },
+
+    async listSessions(ownerPrincipalId, q) {
+      const limit = Math.max(1, Math.min(100, q?.limit ?? 30));
+      const activeId = activeByOwner.get(ownerPrincipalId);
+      const owned = [...sessions.values()]
+        .filter((s) => s.ownerPrincipalId === ownerPrincipalId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, limit);
+      return {
+        sessions: owned.map((s) => {
+          const last = s.turns.at(-1);
+          const preview = last?.reply ?? last?.userText;
+          return {
+            id: s.id,
+            title: s.title,
+            updatedAt: s.updatedAt,
+            current: s.id === activeId,
+            ...(s.inboxItemId ? { inboxItemId: s.inboxItemId } : {}),
+            turnCount: s.turns.length,
+            ...(preview ? { lastPreview: preview.slice(0, 140) } : {}),
+          };
+        }),
+        next: null,
+      };
+    },
+
+    async getSession(ownerPrincipalId, sessionId) {
+      const s = sessions.get(sessionId);
+      if (!s || s.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Thermy session "${sessionId}" not found.`);
+      }
+      return {
+        id: s.id,
+        title: s.title,
+        updatedAt: s.updatedAt,
+        current: activeByOwner.get(ownerPrincipalId) === s.id,
+        ...(s.inboxItemId ? { inboxItemId: s.inboxItemId } : {}),
+        turns: [...s.turns],
+      };
+    },
+
+    async newSession(ownerPrincipalId, input) {
+      const id = `sess_${randomUUID().slice(0, 12)}`;
+      const title = input?.title?.trim() || "New conversation";
+      const created: StoredSession = {
+        id,
+        ownerPrincipalId,
+        title,
+        updatedAt: iso(),
+        ...(input?.inboxItemId ? { inboxItemId: input.inboxItemId } : {}),
+        turns: [],
+      };
+      sessions.set(id, created);
+      activeByOwner.set(ownerPrincipalId, id);
+      return { sessionId: id, title };
+    },
+
+    async send(input) {
+      const s = ensureSession(input.ownerPrincipalId, input.sessionId);
+      const messageId = `msg_${randomUUID().slice(0, 12)}`;
+      const shown = (input.shown ?? input.text).trim();
+      if (s.turns.length === 0 && s.title === "New conversation" && shown) {
+        s.title = shown.slice(0, 64);
+      }
+      const reply = opts?.degradedReason
+        ? `Thermy is running in local preview mode (${opts.degradedReason}).`
+        : `Thermy received: ${shown}`;
+      const turn: ThermyChatTurn = {
+        id: messageId,
+        userText: shown,
+        ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
+        reply,
+        done: true,
+        createdAt: iso(),
+      };
+      s.turns.push(turn);
+      s.updatedAt = iso();
+      activeByOwner.set(input.ownerPrincipalId, s.id);
+      emit(input.ownerPrincipalId, s.id, {
+        event: "turn",
+        data: { sessionId: s.id, turn },
+      });
+      return { sessionId: s.id, messageId };
+    },
+
+    async stop(ownerPrincipalId, sessionId) {
+      const target = sessionId ?? activeByOwner.get(ownerPrincipalId);
+      return { stopped: true, ...(target ? { sessionId: target } : {}) };
+    },
+
+    async getPermissions(ownerPrincipalId) {
+      return {
+        mode: permissionMode,
+        ...(reviewerProvider ? { reviewerProvider } : {}),
+        ...(reviewerModel ? { reviewerModel } : {}),
+        ...(reviewerEffort ? { reviewerEffort } : {}),
+        asks: [...asks.values()]
+          .filter(
+            (a) =>
+              a.ownerPrincipalId === ownerPrincipalId &&
+              (a.state === "open" || a.state === "expired"),
+          )
+          .map(({ ownerPrincipalId: _o, ...rest }) => rest),
+        rules: [...rules.values()]
+          .filter((r) => r.ownerPrincipalId === ownerPrincipalId)
+          .map(({ ownerPrincipalId: _o, ...rest }) => rest),
+      };
+    },
+
+    async resolvePermission({ ownerPrincipalId, askId, answer }) {
+      const existing = asks.get(askId);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Permission ask "${askId}" not found.`);
+      }
+      const nextState =
+        answer === "deny"
+          ? "denied"
+          : answer === "always"
+            ? "always"
+            : answer === "once"
+              ? "allowed"
+              : "denied";
+      asks.set(askId, { ...existing, state: nextState });
+      let savedRule = false;
+      if (answer === "always") {
+        const ruleId = `rule_${randomUUID().slice(0, 10)}`;
+        rules.set(ruleId, {
+          id: ruleId,
+          ownerPrincipalId,
+          tool: existing.tool,
+          addedAt: iso(),
+        });
+        savedRule = true;
+      }
+      emit(ownerPrincipalId, existing.sessionId, {
+        event: "permission",
+        data: { askId, answer, state: nextState },
+      });
+      return { ok: true, askId, answer, savedRule };
+    },
+
+    async setPermissionMode(input) {
+      if (input.mode) permissionMode = input.mode;
+      if (input.reviewerProvider !== undefined)
+        reviewerProvider = input.reviewerProvider || undefined;
+      if (input.reviewerModel !== undefined) reviewerModel = input.reviewerModel || undefined;
+      if (input.reviewerEffort !== undefined) reviewerEffort = input.reviewerEffort || undefined;
+      emit(input.ownerPrincipalId, undefined, {
+        event: "status",
+        data: { permissionMode },
+      });
+      return {
+        mode: permissionMode,
+        ...(reviewerProvider ? { reviewerProvider } : {}),
+        ...(reviewerModel ? { reviewerModel } : {}),
+        ...(reviewerEffort ? { reviewerEffort } : {}),
+      };
+    },
+
+    async deletePermissionRule(ownerPrincipalId, ruleId) {
+      const existing = rules.get(ruleId);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Permission rule "${ruleId}" not found.`);
+      }
+      rules.delete(ruleId);
+      return { deleted: true, ruleId };
+    },
+
+    async syncConfig() {
+      // Stub persists config in plugin_thermy.config via ThermyStore.
+    },
+
+    async listMemories(ownerPrincipalId, q) {
+      const needle = q?.query?.trim().toLowerCase() ?? "";
+      const limit = Math.max(1, Math.min(200, q?.limit ?? 50));
+      return [...memories.values()]
+        .filter((m) => m.ownerPrincipalId === ownerPrincipalId)
+        .filter((m) => !needle || m.text.toLowerCase().includes(needle))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, limit)
+        .map(({ ownerPrincipalId: _o, ...rest }) => rest);
+    },
+
+    async addMemory(ownerPrincipalId, text) {
+      const trimmed = text.trim();
+      if (!trimmed) throw new ThermiteError("VALIDATION_ERROR", "Memory text must not be empty.");
+      const id = `mem_${randomUUID().slice(0, 10)}`;
+      const item: ThermyMemoryItem = { id, text: trimmed, updatedAt: iso(), by: "You" };
+      memories.set(id, { ...item, ownerPrincipalId });
+      return item;
+    },
+
+    async deleteMemory(ownerPrincipalId, memoryId) {
+      const existing = memories.get(memoryId);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Memory "${memoryId}" not found.`);
+      }
+      memories.delete(memoryId);
+      return { deleted: true, memoryId };
+    },
+
+    async listLibrary(ownerPrincipalId, q) {
+      const needle = q?.query?.trim().toLowerCase() ?? "";
+      const limit = Math.max(1, Math.min(200, q?.limit ?? 50));
+      return [...library.values()]
+        .filter((item) => item.ownerPrincipalId === ownerPrincipalId)
+        .filter((item) => !needle || item.name.toLowerCase().includes(needle))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, limit)
+        .map(({ ownerPrincipalId: _o, sha256: _s, data: _d, ...rest }) => rest);
+    },
+
+    async uploadLibrary(ownerPrincipalId, input) {
+      const id = `lib_${randomUUID().slice(0, 10)}`;
+      const previewText =
+        input.contentType.startsWith("text/") || input.contentType === "application/json"
+          ? new TextDecoder("utf-8", { fatal: false }).decode(input.data.slice(0, 400))
+          : undefined;
+      const item: ThermyLibraryItem = {
+        id,
+        name: input.name,
+        type: input.contentType,
+        sizeBytes: input.data.byteLength,
+        updatedAt: iso(),
+        ...(previewText ? { previewText } : {}),
+      };
+      library.set(id, {
+        ...item,
+        ownerPrincipalId,
+        sha256: id,
+        data: new Uint8Array(input.data),
+      });
+      return item;
+    },
+
+    async getLibraryFile(ownerPrincipalId, id) {
+      const existing = library.get(id);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Library file "${id}" not found.`);
+      }
+      return {
+        id: existing.id,
+        name: existing.name,
+        type: existing.type,
+        sha256: existing.sha256,
+        data: existing.data,
+      };
+    },
+
+    async deleteLibrary(ownerPrincipalId, itemId) {
+      const existing = library.get(itemId);
+      if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Library item "${itemId}" not found.`);
+      }
+      library.delete(itemId);
+      return { deleted: true, itemId };
+    },
+
+    async listBotPlugins() {
+      return DEFAULT_ALLOWLISTED_PLUGIN_CATALOG.map((p) => {
+        const enabled = p.core ? true : Boolean(pluginEnabled.get(p.id));
+        return {
+          ...p,
+          enabled,
+          installed: p.core || enabled,
+          status: enabled ? "running" : "available",
+        };
+      });
+    },
+
+    async setBotPluginEnabled(pluginId, enabled) {
+      const normalized = pluginId.trim().toLowerCase();
+      if (!isAllowedBotPlugin(normalized)) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Bot plugin "${pluginId}" is not on Thermy's first-class plugin allowlist.`,
+        );
+      }
+      if ((normalized === "permissions" || normalized === "thermite-bridge") && !enabled) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Core Thermy bot plugin "${normalized}" cannot be disabled.`,
+        );
+      }
+      pluginEnabled.set(normalized, enabled);
+      return { pluginId: normalized, enabled, status: enabled ? "running" : "disabled" };
+    },
+
+    subscribe(ownerPrincipalId, sessionId, listener, signal) {
+      const entry = { ownerPrincipalId, ...(sessionId ? { sessionId } : {}), fn: listener };
+      listeners.add(entry);
+      const cleanup = () => {
+        listeners.delete(entry);
+      };
+      if (signal.aborted) {
+        cleanup();
+      } else {
+        signal.addEventListener("abort", cleanup, { once: true });
+      }
+      return cleanup;
+    },
+
+    async close() {
+      listeners.clear();
+    },
+  };
+}

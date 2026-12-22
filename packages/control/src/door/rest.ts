@@ -2186,6 +2186,31 @@ export function createRestHandler(opts: RestHandlerOptions) {
             throw handlerErr;
           }
           await writePluginAudit(out.status, out.status < 400);
+          if (out.body instanceof ReadableStream) {
+            res.writeHead(out.status, out.headers);
+            res.flushHeaders?.();
+            const reader = (out.body as ReadableStream<Uint8Array>).getReader();
+            const abortRead = () => {
+              void reader.cancel().catch(() => undefined);
+            };
+            res.once("close", abortRead);
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done || res.writableEnded || res.destroyed) break;
+                if (value && value.byteLength > 0) {
+                  res.write(value);
+                }
+              }
+            } catch {
+              // Ignore stream read errors on client disconnect.
+            } finally {
+              res.off("close", abortRead);
+              reader.releaseLock();
+              if (!res.writableEnded && !res.destroyed) res.end();
+            }
+            return true;
+          }
           if (typeof out.body !== "string" && !(out.body instanceof Uint8Array))
             return send(out.status, out.body ?? null, out.headers);
           res.writeHead(out.status, out.headers);
