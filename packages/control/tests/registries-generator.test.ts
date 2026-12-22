@@ -95,7 +95,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /18 plugins \[4 bundled\]/);
+    assert.match(res.stdout, /19 plugins \[4 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -193,16 +193,16 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 18 plugins (14 external + 4 bundled dashboards/git-sync/nats/notebooks) preserving live minThermite and sorted by name", () => {
+  it("includes all 19 plugins (15 external + 4 bundled dashboards/git-sync/nats/notebooks) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 18);
+    assert.equal(pluginsReg.plugins.length, 19);
 
     const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
-    assert.equal(external.length, 14);
+    assert.equal(external.length, 15);
     assert.deepEqual(
       bundled.map((p) => p.name),
       ["dashboards", "git-sync", "nats", "notebooks"],
@@ -251,6 +251,13 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(dashboards.core, true);
     assert.equal(dashboards.defaultEnabled, true);
     assert.deepEqual(dashboards.uiSlots, ["nav.item"]);
+
+    const themeCobalt = pluginsReg.plugins.find((p) => p.name === "theme-cobalt");
+    assert.ok(themeCobalt);
+    assert.equal(themeCobalt.bundled, false);
+    assert.equal(themeCobalt.defaultEnabled, false);
+    assert.equal(themeCobalt.category, "theme");
+    assert.equal(themeCobalt.repoPath, "plugins/theme-cobalt");
 
     const notebooks = pluginsReg.plugins.find((p) => p.name === "notebooks");
     assert.ok(notebooks);

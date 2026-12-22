@@ -532,8 +532,12 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
     ];
 
     const allManifests = [...pluginDirs, ...bundledManifests];
-    assert.equal(pluginDirs.length, 14);
-    assert.equal(allManifests.length, 17);
+    assert.equal(pluginDirs.length, 15);
+    assert.equal(allManifests.length, 18);
+    assert.ok(
+      pluginDirs.some((file) => file.endsWith("/theme-cobalt/plugin.json")),
+      "Expected plugins/theme-cobalt/plugin.json in discovered plugin manifests",
+    );
 
     for (const file of allManifests) {
       const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
