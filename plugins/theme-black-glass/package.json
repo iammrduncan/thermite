@@ -1,0 +1,20 @@
+{
+  "name": "@thermite/plugin-theme-black-glass",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Thermite Black Glass theme plugin: token-only black glass CSS plus a WebGL2 thermite burn behind the app.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@thermite/core": "*"
+  }
+}

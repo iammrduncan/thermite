@@ -43,6 +43,12 @@ All CSS-only theme plugins harmonize orthogonally with Magnesium's three built-i
 | [`theme-high-contrast`](./theme-high-contrast/plugin.json) | Control + UI (`theme.css`) | *(none)* | WCAG AAA high-contrast surfaces, borders, and semantic colors for Light and Dark modes (explicitly locks opaque AAA rendering even when `Glass` is active). |
 | [`theme-slate`](./theme-slate/plugin.json) | Control + UI (`theme.css`) | *(none)* | Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes. |
 
+### Themes (CSS + browser module)
+
+| Plugin | Surfaces | Postgres schema | Summary |
+| --- | --- | --- | --- |
+| [`theme-black-glass`](./theme-black-glass/README.md) | Control + UI (`theme.css`, `ui.js`) | `plugin_theme_black_glass` (empty) | Dark-only see-through black glass with bolder text. On the `Glass` surface a WebGL2 thermite burn runs behind the app, on the GPU of the machine showing the page. |
+
 ## How plugins integrate with Core
 
 - **Manifest contract (`plugin.json`):** Every plugin declares `name`, `version`, `description`, `license`, and `extensions["com.usethermite"]` (`minThermite`, optional `control`, `runner`, `page`, `uiEntry`, `migrations`, `uiSlots`, `settings`, `needs`), validated by `PluginManifestSchema` in [`packages/core/src/plugin/manifest.ts`](../packages/core/src/plugin/manifest.ts).
