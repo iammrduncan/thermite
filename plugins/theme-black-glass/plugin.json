@@ -1,0 +1,26 @@
+{
+  "name": "theme-black-glass",
+  "version": "1.0.0",
+  "description": "Dark-only see-through black glass theme with bolder text and a live thermite burn (WebGL2) behind the app on the Glass surface.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "category": "theme",
+      "control": "./src/index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/theme-black-glass/ui.js",
+      "css": "./theme.css",
+      "theme": {
+        "label": "Black Glass",
+        "modes": ["dark"],
+        "swatches": {
+          "bg": "#050506",
+          "card": "#0d0d10",
+          "fg": "#ffffff",
+          "accent": "#ff8a3d"
+        }
+      }
+    }
+  }
+}

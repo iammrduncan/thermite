@@ -22,7 +22,7 @@ Read [CONVENTIONS.md](CONVENTIONS.md) before changing this repository. `CLAUDE.m
   - `packages/cli` (`@thermite/cli`) — Unified `thermite` CLI auto-generated from `CORE_ACTIONS`, dynamic `/v1/catalog.json` plugin action dispatch (`thermite plugin`), and `20` ergonomic workflows (`--json` everywhere).
   - `packages/ui` (`@thermite/ui`) — Thin React 19 / Vite / Tailwind 4 web app (`/`) and interactive API & MCP Portal (`/docs`) built on `@iammrduncan/magnesium`.
   - `packages/design-system` (`@iammrduncan/magnesium`) — Shared Magnesium tokens, primitives, operator parts, brand presets (`thermite.css`, `fxbot.css`), and lazy provider logos.
-- **Plugins (`plugins/*`, 14 directories — outside npm `workspaces`):**
+- **Plugins (`plugins/*`, 15 directories — outside npm `workspaces`):**
   - Networking: `p2p-webrtc`, `net-wireguard`
   - Knowledge: `knowledge-semantic`, `knowledge-ingest-pdf`
   - Compute providers: `compute-ssh`, `compute-runpod`
@@ -30,6 +30,7 @@ Read [CONVENTIONS.md](CONVENTIONS.md) before changing this repository. `CLAUDE.m
   - Artifacts & ML models: `machinelearning-models`
   - Agent extensions: `skills-mcp`
   - Themes (CSS-only): `theme-cobalt`, `theme-dracula`, `theme-high-contrast`, `theme-slate`
+  - Themes (CSS + browser module): `theme-black-glass`
 - **Planning & Governance (`docs/plan/v1/`):** [Direction](docs/plan/v1/README.md) · [Decisions](docs/plan/v1/decisions.md) · [Roadmap](docs/plan/v1/roadmap.md) · [Requirements (`REQ-NNN`)](docs/plan/v1/requirements.md) · [Process & 12 Red Lines](docs/plan/v1/process.md) · [Design Plan](docs/plan/v1/design-plan.md).
 
 ## Core v1 Tenets (Non-Negotiable)
