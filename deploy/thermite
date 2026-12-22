@@ -352,8 +352,83 @@ wait_for_health() {
   done
 }
 
+thermy_db_exists() {
+  local exists=""
+  exists="$(run_compose exec -T db psql -tA -U thermite -d thermite \
+    -c "SELECT 1 FROM pg_database WHERE datname = 'thermy_fxbot';" </dev/null 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$exists" == "1" ]]
+}
+
+thermy_companion_path() {
+  local base_path="$1"
+  case "$base_path" in
+    *.sql.gz) printf '%s.thermy.sql.gz\n' "${base_path%.sql.gz}" ;;
+    *.gz)     printf '%s.thermy.gz\n' "${base_path%.gz}" ;;
+    *.sql)    printf '%s.thermy.sql\n' "${base_path%.sql}" ;;
+    *)        printf '%s.thermy.sql\n' "$base_path" ;;
+  esac
+}
+
+ensure_thermy_db() {
+  local disable_thermy
+  disable_thermy="${THERMITE_DISABLE_THERMY:-$(env_get "$ENV_FILE" THERMITE_DISABLE_THERMY)}"
+  case "$disable_thermy" in
+    1|true|TRUE|True|yes|YES|Yes)
+      return 0
+      ;;
+  esac
+
+  local thermy_pw
+  thermy_pw="${THERMY_PG_PASSWORD:-$(env_get "$ENV_FILE" THERMY_PG_PASSWORD)}"
+  if [[ -z "$thermy_pw" ]]; then
+    return 0
+  fi
+  if [[ "$thermy_pw" == *$'\n'* || "$thermy_pw" == *$'\r'* ]]; then
+    die "Invalid THERMY_PG_PASSWORD: must not contain newline characters."
+  fi
+
+  run_compose up -d --no-build db || return 1
+
+  local wait_timeout="${THERMITE_DB_WAIT_TIMEOUT:-60}"
+  [[ "$wait_timeout" =~ ^[0-9]+$ ]] || wait_timeout=60
+  local deadline=$((SECONDS + wait_timeout))
+  while ! run_compose exec -T db pg_isready -U thermite -d thermite >/dev/null 2>&1; do
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      printf 'thermite: PostgreSQL db service did not become ready in time for thermy_fxbot setup\n' >&2
+      return 1
+    fi
+    sleep 1
+  done
+
+  local pw_sql="${thermy_pw//\'/\'\'}"
+  run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite <<SQL || return 1
+SELECT set_config('thermite.thermy_pw', '${pw_sql}', false);
+DO \$\$
+DECLARE
+  pw text := current_setting('thermite.thermy_pw');
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'thermy_fxbot') THEN
+    EXECUTE format('CREATE ROLE thermy_fxbot LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', pw);
+  ELSE
+    EXECUTE format('ALTER ROLE thermy_fxbot WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', pw);
+  END IF;
+END
+\$\$;
+SELECT 'CREATE DATABASE thermy_fxbot OWNER thermy_fxbot'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'thermy_fxbot')\gexec
+ALTER DATABASE thermy_fxbot OWNER TO thermy_fxbot;
+REVOKE ALL ON DATABASE thermite FROM PUBLIC;
+REVOKE ALL ON DATABASE thermy_fxbot FROM PUBLIC;
+GRANT ALL ON DATABASE thermy_fxbot TO thermy_fxbot;
+SQL
+
+  run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot \
+    -c "CREATE EXTENSION IF NOT EXISTS vector;" </dev/null || return 1
+}
+
 cmd_up() {
   ensure_nats_auth_config
+  ensure_thermy_db
   local arg has_build_flag=0
   for arg in "$@"; do
     case "$arg" in
@@ -483,6 +558,24 @@ cmd_backup() {
 
   chmod 0600 "$tmp" || { rm -f -- "$tmp"; return 1; }
   mv -f -- "$tmp" "$out_path" || { rm -f -- "$tmp"; return 1; }
+
+  if thermy_db_exists; then
+    local thermy_out thermy_tmp thermy_rc=0
+    thermy_out="$(thermy_companion_path "$out_path")"
+    thermy_tmp="$(umask 077 && mktemp "${out_dir}/.thermite-thermy-backup.XXXXXX")" || return 1
+    if [[ "$thermy_out" == *.gz ]]; then
+      run_compose exec -T db pg_dump -U thermite -d thermy_fxbot | gzip -c > "$thermy_tmp" || thermy_rc=$?
+    else
+      run_compose exec -T db pg_dump -U thermite -d thermy_fxbot > "$thermy_tmp" || thermy_rc=$?
+    fi
+    if [[ "$thermy_rc" -ne 0 ]]; then
+      rm -f -- "$thermy_tmp"
+      return "$thermy_rc"
+    fi
+    chmod 0600 "$thermy_tmp" || { rm -f -- "$thermy_tmp"; return 1; }
+    mv -f -- "$thermy_tmp" "$thermy_out" || { rm -f -- "$thermy_tmp"; return 1; }
+  fi
+
   printf '%s\n' "$out_path"
 }
 
@@ -532,7 +625,30 @@ cmd_restore() {
   else
     run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite < "$in_path" || return 1
   fi
-  info "restore complete from ${in_path}"
+
+  local thermy_in
+  thermy_in="$(thermy_companion_path "$in_path")"
+  if [[ -f "$thermy_in" && -r "$thermy_in" ]]; then
+    if ! thermy_db_exists; then
+      ensure_thermy_db || true
+      if ! thermy_db_exists; then
+        run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite <<'SQL' || return 1
+SELECT 'CREATE DATABASE thermy_fxbot'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'thermy_fxbot')\gexec
+SQL
+        run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot \
+          -c "CREATE EXTENSION IF NOT EXISTS vector;" </dev/null || return 1
+      fi
+    fi
+    if [[ "$thermy_in" == *.gz ]]; then
+      gzip -dc -- "$thermy_in" | run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot || return 1
+    else
+      run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot < "$thermy_in" || return 1
+    fi
+    info "restore complete from ${in_path} (and ${thermy_in})"
+  else
+    info "restore complete from ${in_path}"
+  fi
 }
 
 cmd_update() {
@@ -575,6 +691,12 @@ cmd_update() {
 
   if ! ensure_nats_auth_config; then
     printf 'thermite: NATS auth check failed for %s; rolling back to %s\n' "$target_image" "$prev_image" >&2
+    env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
+    return 1
+  fi
+
+  if ! ensure_thermy_db; then
+    printf 'thermite: thermy_fxbot DB setup failed for %s; rolling back to %s\n' "$target_image" "$prev_image" >&2
     env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
     return 1
   fi
@@ -1289,7 +1411,7 @@ find_node_cli_entry() {
 
 is_container_fallback_command() {
   case "${1:-}" in
-    init|run|pull|machine|machines|runs|campaigns|templates|attempts|promotions|needs|kb|settings|system|tokens|plugins|plugin|providers|events|logs|llm-requests|explorer|analytics|dashboards|notebooks|ideas|git|terminal|status)
+    init|run|pull|machine|machines|runs|campaigns|templates|attempts|promotions|needs|kb|settings|system|tokens|plugins|plugin|providers|events|logs|llm-requests|explorer|analytics|dashboards|notebooks|ideas|git|terminal|thermy|status)
       return 0
       ;;
     *)

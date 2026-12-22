@@ -8,6 +8,7 @@ ENGINE="${THERMITE_ENGINE:-}"
 DRY_RUN=0
 CHECK_ONLY=0
 NO_RUNNER=0
+NO_THERMY=0
 ASSUME_YES="${THERMITE_YES:-0}"
 
 THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
@@ -53,6 +54,7 @@ Options:
   --engine <engine>     Container engine: docker or podman (default: auto-detect)
   --install-url <url>   Override base URL for setup.sh / join.sh in Control UI (default: https://usethermite.com)
   --no-runner           Do not install or configure the local host runner service
+  --no-thermy           Disable the bundled Thermy copilot and skip thermy_fxbot DB provisioning
   -h, --help            Show this help message
 
 Positional arguments:
@@ -83,6 +85,10 @@ parse_args() {
         ;;
       --no-runner)
         NO_RUNNER=1
+        shift
+        ;;
+      --no-thermy)
+        NO_THERMY=1
         shift
         ;;
       -y|--yes)
@@ -486,6 +492,10 @@ print_dry_run_plan() {
   if [[ "$NO_RUNNER" -eq 1 ]]; then
     runner_plan="disabled (--no-runner)"
   fi
+  local thermy_plan="enabled (in-process, dedicated thermy_fxbot DB)"
+  if [[ "$NO_THERMY" -eq 1 || "${THERMITE_DISABLE_THERMY:-0}" == "1" ]]; then
+    thermy_plan="disabled (--no-thermy)"
+  fi
   cat <<EOF
 
 Dry-run plan (no files or services modified):
@@ -502,6 +512,7 @@ Dry-run plan (no files or services modified):
   Data dir:        ${THERMITE_DATA}/{data,nats (0755),backups (0700),control/{requests (0770),processed (root:root 0700),receipts (root:root 0700)}}
   Systemd units:   thermite.service, thermite-control.path, thermite-control.service
   Local runner:    ${runner_plan}
+  Thermy copilot:  ${thermy_plan}
 EOF
 }
 
@@ -937,6 +948,26 @@ write_stack_env_file() {
     pg_pass="$(openssl rand -hex 24)"
   fi
 
+  local disable_thermy=""
+  if [[ "$NO_THERMY" -eq 1 ]]; then
+    disable_thermy="1"
+  elif [[ -n "${THERMITE_DISABLE_THERMY+x}" ]]; then
+    disable_thermy="${THERMITE_DISABLE_THERMY}"
+  elif [[ -f "$env_file" ]]; then
+    disable_thermy="$(read_env_file_value "$env_file" "THERMITE_DISABLE_THERMY")"
+  fi
+  if [[ -z "$disable_thermy" ]]; then
+    disable_thermy="0"
+  fi
+
+  local thermy_pg_pass=""
+  if [[ -f "$env_file" ]]; then
+    thermy_pg_pass="$(read_env_file_value "$env_file" "THERMY_PG_PASSWORD")"
+  fi
+  if [[ "$disable_thermy" != "1" && -z "$thermy_pg_pass" ]]; then
+    thermy_pg_pass="$(openssl rand -hex 24)"
+  fi
+
   local public_url=""
   if [[ -n "${THERMITE_PUBLIC_URL+x}" ]]; then
     public_url="${THERMITE_PUBLIC_URL}"
@@ -1002,6 +1033,8 @@ write_stack_env_file() {
     printf 'THERMITE_PORT=%s\n' "$PORT"
     printf 'THERMITE_NATS_BIND=127.0.0.1:%s\n' "$NATS_PORT"
     printf 'THERMITE_PG_PASSWORD=%s\n' "$pg_pass"
+    printf 'THERMY_PG_PASSWORD=%s\n' "$thermy_pg_pass"
+    printf 'THERMITE_DISABLE_THERMY=%s\n' "$disable_thermy"
     printf 'THERMITE_UID=%s\n' "$t_uid"
     printf 'THERMITE_GID=%s\n' "$t_gid"
     printf 'THERMITE_PUBLIC_URL=%s\n' "$public_url"
@@ -1020,6 +1053,8 @@ write_stack_env_file() {
           managed["THERMITE_PORT"] = 1
           managed["THERMITE_NATS_BIND"] = 1
           managed["THERMITE_PG_PASSWORD"] = 1
+          managed["THERMY_PG_PASSWORD"] = 1
+          managed["THERMITE_DISABLE_THERMY"] = 1
           managed["THERMITE_UID"] = 1
           managed["THERMITE_GID"] = 1
           managed["THERMITE_PUBLIC_URL"] = 1
