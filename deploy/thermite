@@ -66,6 +66,7 @@ env_set_atomic() {
   local file="$1"
   local key="$2"
   local value="$3"
+  [[ ! -L "$file" ]] || die "Refusing symlinked env file: ${file}"
   local dir tmp
   dir="$(dirname -- "$file")"
   mkdir -p -- "$dir"
@@ -369,25 +370,115 @@ thermy_companion_path() {
   esac
 }
 
-ensure_thermy_db() {
-  local disable_thermy
-  disable_thermy="${THERMITE_DISABLE_THERMY:-$(env_get "$ENV_FILE" THERMITE_DISABLE_THERMY)}"
-  case "$disable_thermy" in
-    1|true|TRUE|True|yes|YES|Yes)
-      return 0
-      ;;
+is_truthy() {
+  local val
+  val="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$val" in
+    1|true|yes) return 0 ;;
+    *) return 1 ;;
   esac
+}
 
-  local thermy_pw
-  thermy_pw="${THERMY_PG_PASSWORD:-$(env_get "$ENV_FILE" THERMY_PG_PASSWORD)}"
-  if [[ -z "$thermy_pw" ]]; then
+generate_random_hex_24() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 24
+    return $?
+  fi
+  if command -v od >/dev/null 2>&1 && [[ -r /dev/urandom ]]; then
+    od -An -tx1 -N 24 /dev/urandom | tr -d ' \t\r\n'
+    printf '\n'
     return 0
   fi
-  if [[ "$thermy_pw" == *$'\n'* || "$thermy_pw" == *$'\r'* ]]; then
-    die "Invalid THERMY_PG_PASSWORD: must not contain newline characters."
+  if command -v hexdump >/dev/null 2>&1 && [[ -r /dev/urandom ]]; then
+    hexdump -vn 24 -e '24/1 "%02x"' /dev/urandom
+    printf '\n'
+    return 0
+  fi
+  die "Cannot generate THERMY_PG_PASSWORD: neither openssl nor /dev/urandom hex reader is available."
+}
+
+url_encode_pw() {
+  local raw="$1"
+  if [[ "$raw" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+    printf '%s' "$raw"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]).replace(/[!\x27()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()))' "$raw"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe=""))' "$raw"
+    return 0
+  fi
+  local LC_ALL=C i ch
+  for ((i = 0; i < ${#raw}; i++)); do
+    ch="${raw:i:1}"
+    case "$ch" in
+      [A-Za-z0-9._~-]) printf '%s' "$ch" ;;
+      *) printf '%%%02X' "'$ch" ;;
+    esac
+  done
+}
+
+compose_has_db_service() {
+  [[ -f "$COMPOSE_FILE" ]] && grep -qE '^[[:space:]]+db:[[:space:]]*$' "$COMPOSE_FILE"
+}
+
+ensure_thermy_db() {
+  local force=0
+  if [[ "${1:-}" == "--force" ]]; then
+    force=1
   fi
 
-  run_compose up -d --no-build db || return 1
+  local disable_thermy
+  disable_thermy="${THERMITE_DISABLE_THERMY:-$(env_get "$ENV_FILE" THERMITE_DISABLE_THERMY)}"
+  if [[ "$force" -eq 0 ]]; then
+    if is_truthy "$disable_thermy"; then
+      return 0
+    fi
+    if ! compose_has_db_service; then
+      return 0
+    fi
+  fi
+
+  local env_thermy_pw="" thermy_pw=""
+  env_thermy_pw="$(env_get "$ENV_FILE" THERMY_PG_PASSWORD)"
+  thermy_pw="${THERMY_PG_PASSWORD:-$env_thermy_pw}"
+  if [[ -z "$thermy_pw" ]]; then
+    thermy_pw="$(generate_random_hex_24)"
+    [[ "$thermy_pw" =~ ^[0-9a-f]{48}$ ]] || die "Failed to generate THERMY_PG_PASSWORD."
+    env_set_atomic "$ENV_FILE" THERMY_PG_PASSWORD "$thermy_pw" || return 1
+    info "generated and saved THERMY_PG_PASSWORD in ${ENV_FILE}"
+  else
+    if [[ "$thermy_pw" == *$'\n'* || "$thermy_pw" == *$'\r'* ]]; then
+      die "Invalid THERMY_PG_PASSWORD: must not contain newline characters."
+    fi
+    if [[ -z "$env_thermy_pw" && -f "$ENV_FILE" ]]; then
+      env_set_atomic "$ENV_FILE" THERMY_PG_PASSWORD "$thermy_pw" || return 1
+    fi
+  fi
+  export THERMY_PG_PASSWORD="$thermy_pw"
+
+  if ! is_truthy "$disable_thermy"; then
+    local env_thermy_url="" desired_thermy_url=""
+    env_thermy_url="$(env_get "$ENV_FILE" THERMITE_THERMY_DATABASE_URL)"
+    desired_thermy_url="postgres://thermy_fxbot:$(url_encode_pw "$thermy_pw")@db:5432/thermy_fxbot"
+    if [[ -z "${THERMITE_THERMY_DATABASE_URL:-}" ]]; then
+      if [[ -z "$env_thermy_url" || "$env_thermy_url" == postgres://thermy_fxbot:*@db:5432/thermy_fxbot ]]; then
+        if [[ "$env_thermy_url" != "$desired_thermy_url" ]]; then
+          env_set_atomic "$ENV_FILE" THERMITE_THERMY_DATABASE_URL "$desired_thermy_url" || return 1
+        fi
+        export THERMITE_THERMY_DATABASE_URL="$desired_thermy_url"
+      else
+        export THERMITE_THERMY_DATABASE_URL="$env_thermy_url"
+      fi
+    fi
+  fi
+
+  if [[ "$force" -eq 0 ]]; then
+    run_compose up -d --no-build db || return 1
+  fi
 
   local wait_timeout="${THERMITE_DB_WAIT_TIMEOUT:-60}"
   [[ "$wait_timeout" =~ ^[0-9]+$ ]] || wait_timeout=60
@@ -400,20 +491,15 @@ ensure_thermy_db() {
     sleep 1
   done
 
-  local pw_sql="${thermy_pw//\'/\'\'}"
-  run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite <<SQL || return 1
-SELECT set_config('thermite.thermy_pw', '${pw_sql}', false);
-DO \$\$
-DECLARE
-  pw text := current_setting('thermite.thermy_pw');
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'thermy_fxbot') THEN
-    EXECUTE format('CREATE ROLE thermy_fxbot LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', pw);
-  ELSE
-    EXECUTE format('ALTER ROLE thermy_fxbot WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', pw);
-  END IF;
-END
-\$\$;
+  run_compose exec -T db psql -v ON_ERROR_STOP=1 -v thermy_pw="$thermy_pw" -U thermite -d thermite <<'SQL' || return 1
+SELECT format(
+  CASE
+    WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'thermy_fxbot')
+      THEN 'ALTER ROLE thermy_fxbot WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L'
+    ELSE 'CREATE ROLE thermy_fxbot LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L'
+  END,
+  :'thermy_pw'
+)\gexec
 SELECT 'CREATE DATABASE thermy_fxbot OWNER thermy_fxbot'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'thermy_fxbot')\gexec
 ALTER DATABASE thermy_fxbot OWNER TO thermy_fxbot;
@@ -564,9 +650,9 @@ cmd_backup() {
     thermy_out="$(thermy_companion_path "$out_path")"
     thermy_tmp="$(umask 077 && mktemp "${out_dir}/.thermite-thermy-backup.XXXXXX")" || return 1
     if [[ "$thermy_out" == *.gz ]]; then
-      run_compose exec -T db pg_dump -U thermite -d thermy_fxbot | gzip -c > "$thermy_tmp" || thermy_rc=$?
+      run_compose exec -T db pg_dump --clean --if-exists -U thermite -d thermy_fxbot | gzip -c > "$thermy_tmp" || thermy_rc=$?
     else
-      run_compose exec -T db pg_dump -U thermite -d thermy_fxbot > "$thermy_tmp" || thermy_rc=$?
+      run_compose exec -T db pg_dump --clean --if-exists -U thermite -d thermy_fxbot > "$thermy_tmp" || thermy_rc=$?
     fi
     if [[ "$thermy_rc" -ne 0 ]]; then
       rm -f -- "$thermy_tmp"
@@ -629,17 +715,7 @@ cmd_restore() {
   local thermy_in
   thermy_in="$(thermy_companion_path "$in_path")"
   if [[ -f "$thermy_in" && -r "$thermy_in" ]]; then
-    if ! thermy_db_exists; then
-      ensure_thermy_db || true
-      if ! thermy_db_exists; then
-        run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite <<'SQL' || return 1
-SELECT 'CREATE DATABASE thermy_fxbot'
-WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'thermy_fxbot')\gexec
-SQL
-        run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot \
-          -c "CREATE EXTENSION IF NOT EXISTS vector;" </dev/null || return 1
-      fi
-    fi
+    ensure_thermy_db --force || return 1
     if [[ "$thermy_in" == *.gz ]]; then
       gzip -dc -- "$thermy_in" | run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermy_fxbot || return 1
     else
@@ -1448,8 +1524,8 @@ Host stack lifecycle commands:
   down                           Stop the Compose stack
   status [--json]                Show host stack status (or forward --json/--url/--token to CLI)
   logs [service]                 Show Compose logs
-  backup [--out <file>] [file]   Atomically dump PostgreSQL to .sql.gz or .sql (mode 0600)
-  restore [--in <file>] <file>   Restore PostgreSQL from a .sql or .sql.gz dump
+  backup [--out <file>] [file]   Atomically dump PostgreSQL to .sql.gz or .sql (mode 0600; plus .thermy.sql.gz when Thermy is enabled)
+  restore [--in <file>] <file>   Restore PostgreSQL from a .sql or .sql.gz dump (plus companion .thermy.sql.gz if present)
   update [version]               Backup, pull, restart, health-check, and auto-rollback on failure
   apply                          Process allowlisted Control action requests (update/backup/enroll-local-runner)
   mint-local-token               Mint a short-lived local runner join token via Control

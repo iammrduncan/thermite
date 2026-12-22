@@ -213,15 +213,17 @@ const ERGONOMIC_CLI_COMMANDS = [
   },
   {
     command: "backup",
-    usage: "thermite backup [--out <file.sql> | <file.sql>]",
+    usage: "thermite backup [--out <file.sql|file.sql.gz> | <file.sql|file.sql.gz>]",
     layer: "CLI / Host",
-    summary: "Write an atomic `0600` PostgreSQL logical dump (`pg_dump`) of the Control database.",
+    summary:
+      "Write an atomic `0600` PostgreSQL logical dump (`pg_dump`) of the Control database, plus a companion `<name>.thermy.sql.gz` (or `<name>.thermy.sql`) archive (`--clean --if-exists`) when Thermy's `thermy_fxbot` database is enabled.",
   },
   {
     command: "restore",
-    usage: "thermite restore [--in <file.sql> | <file.sql>]",
+    usage: "thermite restore [--in <file.sql|file.sql.gz> | <file.sql|file.sql.gz>]",
     layer: "CLI / Host",
-    summary: "Restore the Control PostgreSQL database from a SQL dump (`psql -v ON_ERROR_STOP=1`).",
+    summary:
+      "Restore the Control PostgreSQL database from a SQL dump (`psql -v ON_ERROR_STOP=1`), automatically ensuring `thermy_fxbot` exists and restoring its companion `<name>.thermy.sql.gz` (or `<name>.thermy.sql`) archive when present.",
   },
   {
     command: "apply",

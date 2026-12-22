@@ -11,7 +11,7 @@ services:
       - "${THERMITE_P2P_UDP_BIND:-0.0.0.0}:${THERMITE_P2P_UDP_PORT:-49160}:49160/udp"
     environment:
       THERMITE_DATABASE_URL: postgres://thermite:${THERMITE_PG_PASSWORD:?required}@db:5432/thermite
-      THERMITE_THERMY_DATABASE_URL: "postgres://thermy_fxbot:${THERMY_PG_PASSWORD}@db:5432/thermy_fxbot"
+      THERMITE_THERMY_DATABASE_URL: "${THERMITE_THERMY_DATABASE_URL}"
       THERMITE_DISABLE_THERMY: "${THERMITE_DISABLE_THERMY:-0}"
       THERMITE_NATS_URL: nats://nats:4222
       THERMITE_NATS_WS_URL: ws://nats:9222

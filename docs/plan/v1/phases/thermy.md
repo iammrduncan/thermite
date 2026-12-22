@@ -1,11 +1,11 @@
 # Core `thermy` Plugin (In-Process `@iammrduncan/fxbot-sdk` + `plugins/permissions`) & Chat-First Home Redesign
 
-**Track:** `Phase / Architecture` + `Feature / Plugin` *(core default bundled plugin `packages/control/src/plugins/thermy/` running `iammrduncan/fxbot` **in-process** via `@iammrduncan/fxbot-sdk` + `plugins/permissions`, paired with minimal additive Core UI slot/runtime bridge seams, Morning Desk Home, and Gmail-style Inbox)*  
+**Track:** `Phase / Architecture` + `Feature / Plugin` *(core default bundled plugin `packages/control/src/plugins/thermy/` running `iammrduncan/fxbot` **in-process** via `@iammrduncan/fxbot-sdk` + `plugins/permissions`, paired with minimal additive Core UI slots and runtime bridge hooks, Morning Desk Home, and Gmail-style Inbox)*  
 **Status:** `Built — Pending Human Checks`  
 **Intake (Gate 1):** Issue `#21` / Goal `266` (`docs/plan/goals/266-thermy.goal`) & Goal `260` (`docs/plan/goals/260-fxbot-and-thermite.goal`) · Refines `REQ-042` & `REQ-040` and proposes **`REQ-140`–`REQ-143`** (for [`requirements.md`](../requirements.md) at Gate 6) · Wave / Goal **`v1.0.0-alpha.1` pre-release UX priority** *(pulled forward from `v1.3 / Goal 14` by owner directive)*  
 **UX Mockup (Gate 4):** [`docs/plan/v1/mockups/thermy/`](../mockups/thermy/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx`, pinned to `baseCommit = 6d974580` on the Cozy/Glass/Crisp + 3D Blue Flame Thermy UI, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, across `6` views [`1. Home (Morning Desk — locked)`, `2. Inbox (Gmail-style)`, `3. Thermy`, `4. Corner (⌘J)`, `5. Setup › Thermy`, `6. Plugins`] × `4` states [`Active + Ask`, `Auto Mode`, `Fresh / Empty`, `No Model / Degraded`] × `3` surfaces [`Cozy`, `Glass`, `Crisp`])*  
-**Verified `v1` Baseline (`HEAD` `1e38dd9a`):** `CORE_ACTIONS = 89` · `PLUGIN_UI_SLOTS = 12` · `PLUGIN_CATEGORIES = 11` · `BUNDLED_PLUGINS = 5` (`dashboards` [`core: true`], `notebooks` [`core: true`], `git-sync`, `nats`, `web`) · Magnesium `Cozy` (default) / `Glass` / `Crisp` surfaces + 3D interactive Blue Flame Thermy (`@iammrduncan/magnesium/avatars`) · `AuthPlugin` seam (`PluginApi.registerAuthProvider`)  
-**LOC bound:** `<= 2,200` prod LOC (`Core UI/bridge/policy additive seams <= 240`, `Bundled thermy plugin in-process @fxbot/sdk adapter + actions + Door tool bridge <= 720`, `Thermy Magnesium UI across Home / Inbox / Workbench / Corner / Setup <= 1,100`, `Deploy/backup/--no-thermy wiring <= 140`; est. `~1,850`) + `<= 1,000` test LOC (est. `~850`) *(plus `~120 LOC` upstream prep in `iammrduncan/fxbot@0.17.0` to publish `@iammrduncan/fxbot-sdk`)* · **Deployment impact:** **Control stack only** (`3` containers unchanged: `control`, `nats`, `db`; `0` new Dockerfiles/images; `0` runner or `join.sh` changes).
+**Verified `v1` Baseline (`HEAD` `1e38dd9a`):** `CORE_ACTIONS = 89` · `PLUGIN_UI_SLOTS = 12` · `PLUGIN_CATEGORIES = 11` · `BUNDLED_PLUGINS = 5` (`dashboards` [`core: true`], `notebooks` [`core: true`], `git-sync`, `nats`, `web`) · Magnesium `Cozy` (default) / `Glass` / `Crisp` surfaces + 3D interactive Blue Flame Thermy (`@iammrduncan/magnesium/avatars`) · `AuthPlugin` extension point (`PluginApi.registerAuthProvider`)  
+**LOC bound:** `<= 2,200` prod LOC (`Core UI/bridge/policy additive hooks <= 240`, `Bundled thermy plugin in-process @fxbot/sdk adapter + actions + Door tool bridge <= 720`, `Thermy Magnesium UI across Home / Inbox / Workbench / Corner / Setup <= 1,100`, `Deploy/backup/--no-thermy wiring <= 140`; est. `~1,850`) + `<= 1,000` test LOC (est. `~850`) *(plus `~120 LOC` upstream prep in `iammrduncan/fxbot@0.17.0` to publish `@iammrduncan/fxbot-sdk`)* · **Deployment impact:** **Control stack only** (`3` containers unchanged: `control`, `nats`, `db`; `0` new Dockerfiles/images; `0` runner or `join.sh` changes).
 
 - **Real `fxbot` (`v0.17.0`) running IN-PROCESS — zero extra containers, zero re-implemented chat loop:** Thermy embeds `@iammrduncan/fxbot-sdk` (`createFxbot`) directly inside Control's bundled core plugin `packages/control/src/plugins/thermy/` (`core: true`, `defaultEnabled: true`), giving real durable multi-session threads, `/fresh` & `/compact`, `Library`, `Memories`, and `plugins/permissions` with **zero second Dockerfile, zero `:8787` reverse-proxy gate, zero `:8801` internal LLM proxy, and zero second Node V8 heap**.
 - **Defense-in-depth tool execution & strict first-class plugin allowlist:** Thermy executes Thermite actions in-process through `door.execute(...)` with **`effectiveGrant = callerGrant ∩ thermyGrant`** (no `"plugin:*"` wildcard, hard `agent:thermy → 403` guard against self-approval, and zero confused-deputy privilege escalation), every non-read-only tool call is gated by `fxbot`'s **`plugins/permissions`** defaulting to **`ask`** (`auto` / `yolo` switchable), and only an **explicit allowlist of vetted first-class `fxbot` plugins** may be enabled (blocking arbitrary third-party Git/code installs as well as incompatible official plugins like `web-pairing`, `computer`, `herdr`, and `web`).
@@ -22,7 +22,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core Bundled Plugin (`packages/control/src/plugins/thermy/`, `BUNDLED_PLUGINS`, `core: true`, `defaultEnabled: true`)** running **`@iammrduncan/fxbot-sdk` in-process**, paired with minimal 100% additive Core UI slot and policy seams (`0` breaking changes; `plugin-breaks.json` stays `[]`).
+**Placement:** **Core Bundled Plugin (`packages/control/src/plugins/thermy/`, `BUNDLED_PLUGINS`, `core: true`, `defaultEnabled: true`)** running **`@iammrduncan/fxbot-sdk` in-process**, paired with minimal 100% additive Core UI slots and policy boundaries (`0` breaking changes; `plugin-breaks.json` stays `[]`).
 
 Why **In-Process `@iammrduncan/fxbot-sdk`** beats a sidecar container (unanimously validated by 3 independent source-level audits of `thermite` + `fxbot@0.17.0`):
 1. **Eliminates ~600–850 prod LOC & 4 whole infrastructure layers:** No `deploy/Dockerfile.thermy`, no `thermy` Compose service, no `thermy-gate.mjs` (`:8787`), no unpublished `:8801` HTTP LLM proxy, no `THERMITE_FXBOT_API_SECRET` / `THERMITE_LLM_PROXY_SECRET` / `/etc/thermite/thermy-secret.key` / `thermite-thermy` UID, no 2-image `thermite update` rollback, and no `podman-compose 1.3.0` circular-dependency boot races.
@@ -47,7 +47,7 @@ Why **In-Process `@iammrduncan/fxbot-sdk`** beats a sidecar container (unanimous
 
 ### 0.2 Feature-Set Validation Across Tiers (Free OSS vs. Pro vs. Enterprise)
 
-| Capability | Tier | Rationale & Seam |
+| Capability | Tier | Rationale & Boundary |
 | --- | --- | --- |
 | Full core Thermy copilot (in-process `@fxbot/sdk`, Morning Desk Home, Gmail-style Inbox, `#/plugins/thermy` workbench, `⌘J` corner, `Setup › Thermy`, `plugins/permissions` `Ask`/`Auto`/`Yolo`, `Library`, `Memories`, vetted first-class `fxbot` plugins, 3D Blue Flame avatar across Cozy/Glass/Crisp) | **Free (OSS — Apache-2.0, 1 owner user)** | Core UX differentiator for solo researchers; stays uncrippled in OSS alongside `Explorer`, `Notebooks`, and read-only `Dashboards`. |
 | Per-user Thermy thread, inbox, and memory isolation when multi-user auth (`AuthPlugin` / `multiUserAuth: true`) is active | **Pro (`< $1M` revenue) + Enterprise** | Zero extra Gate 6 scope: `plugin_thermy` tags session/inbox metadata with `owner_principal_id TEXT NOT NULL DEFAULT 'owner'` so future multi-user auth plugins isolate users without forking `thermy`. |
@@ -74,7 +74,7 @@ Audited directly against `/root/github/fxbot` (`v0.17.0`, `libfx@0.0.18` — exa
    - `watchPluginDirs?: boolean` (default `true`; Thermite passes `false` to skip recursive `fs.watch`).
    - `allowPlugin?: (slug: string, repo?: string) => boolean` (enforces Thermite's explicit first-class plugin allowlist inside the SDK itself).
    - `close({ timeoutMs?: number })` aborting pending permission holds so `SIGTERM` on Control never hangs on an unanswered approval card.
-   - `localPlugins?: readonly { manifest, setup }[]` (in-memory registration for `thermite-bridge` with zero filesystem path or HTTP loopback hop).
+   - `pluginDirs?: string[]` (used in `@iammrduncan/fxbot-sdk@0.18.0` to load both bundled `plugins/permissions` and Thermite's bundled `thermite` local Door bridge plugin in-process with zero HTTP loopback hop; the originally proposed `localPlugins` option was not added to `0.18.0`).
    - `maxConnections?: { store?: number; world?: number; plugin?: number }` so Thermy stays `<= 12` PG connections total (with `turnsAtOnce: 4`).
 4. **P4 — Bootstrap hygiene:**
    - Initialize `embedder: "off"` (prevents `embeddings.ts:85` 60-second local-embedder error loop when `FXBOT_EMBED_URL` is unset).
@@ -82,7 +82,7 @@ Audited directly against `/root/github/fxbot` (`v0.17.0`, `libfx@0.0.18` — exa
    - Pass `secretKey: secrets.deriveSubkey("plugin:thermy:fxbot")` (HKDF-SHA256 32-byte `Buffer` from Control's existing `/etc/thermite/secret.key` — zero second key file, automatically covered by `thermite rotate-key`).
 
 ### 1.2 Verified Security & Runtime Findings
-1. **Explicit first-class `fxbot` plugin allowlist (not just `repo === "iammrduncan/fxbot"`):**
+1. **Explicit first-class `fxbot` plugin allowlist (stricter than `repo === "iammrduncan/fxbot"`):**
    - `fxbot`'s own official registry includes **`web-pairing`** (opens an outbound WebRTC relay bypassing Thermite auth!), **`computer`** (manages host Docker/Podman containers outside runners/walls), **`herdr`** (types into local host terminals), **`chat-rooms`/`messages`** (multi-bot), and **`web`** (duplicates Thermite's bundled `web` plugin).
    - **Locked allowlist:** `permissions`, `thermite-bridge`, `guard`, `routines`, `pages`, `mermaid`, `soul`, `dreams`, `subagents`, `gateways`, `telegram`, `discord`, `console` — all others (and all arbitrary Git/code installs) are blocked at both SDK and Door boundaries.
    - Remote HTTP/SSE MCP servers added in Thermy are checked against Control's existing SSRF blocklist (`packages/control/src/providers/ssrf.ts`).
@@ -97,7 +97,7 @@ Audited directly against `/root/github/fxbot` (`v0.17.0`, `libfx@0.0.18` — exa
 
 ### 2.1 Single Action Surface (`PluginApi.registerActions` — Zero Wildcard Proxies)
 
-All operational reads and writes are registered once via `PluginApi.registerActions` (`0` new `CORE_ACTIONS`, `0` wildcard `/fx/*` proxies), automatically gaining REST (`/v1/plugins/thermy/actions/*`), policy-filtered MCP, `ThermiteClient.callPlugin`, CLI (`thermite thermy <verb>`), `/v1/catalog.json`, OpenAPI, and `thermite_audit`:
+All operational reads and writes are registered once via `PluginApi.registerActions` (`0` new `CORE_ACTIONS`, `0` wildcard `/fx/*` proxies), automatically gaining REST (`/v1/plugins/thermy/<subpath>`), policy-filtered MCP, `ThermiteClient.callPlugin`, CLI (`thermite plugin thermy <verb>`), `/v1/catalog.json`, OpenAPI, and `thermite_audit`:
 
 | `ActionDef` name | Capability | Purpose |
 | --- | --- | --- |
@@ -151,16 +151,16 @@ All operational reads and writes are registered once via `PluginApi.registerActi
 ## 3. Checklist (Gate 6)
 
 **M0. Upstream `@iammrduncan/fxbot-sdk` prep (`~/github/fxbot`)**
-- [x] Publish compiled `@iammrduncan/fxbot-sdk` (`0.18.0`: `dist/*.js`, `.d.ts`, `migrations/*.sql`, `*.json`, compiled `plugins/permissions`), fix `providers.ts:180` `libfxFetch` bypass, and add `backupBeforeMigrate`, `watchPluginDirs`, `allowPlugin`, `localPlugins`, `maxConnections`, and bounded `close({ timeoutMs })`.
+- [x] Publish compiled `@iammrduncan/fxbot-sdk` (`0.18.0`: `dist/*.js`, `.d.ts`, `migrations/*.sql`, `*.json`, compiled `plugins/permissions`), fix `providers.ts:180` `libfxFetch` bypass, and add `backupBeforeMigrate`, `watchPluginDirs`, `allowPlugin`, `maxConnections`, and bounded `close({ timeoutMs })`. *(Note: `localPlugins` was not added to `@iammrduncan/fxbot-sdk@0.18.0`; Thermite's Door bridge loads via `pluginDirs` as the bundled `thermite` local plugin.)*
 
 **M1. Core logic, contract & security**
 - [x] `PLUGIN_UI_SLOTS` (`13`), `POLICY_PROFILES`, `"plugin:*"` exclusion of `CORE_BUNDLED_PLUGIN_PREFIXES`, and `PluginErrorBoundary` fallback tests pass in `< 1s`.
-- [x] Full `thermy.*` action parity verified across REST, policy-filtered MCP, `ThermiteClient.callPlugin`, CLI (`thermite thermy ...`), `/v1/catalog.json`, and `thermite_audit` (zero wildcard `/fx/*` routes).
-- [x] Security tests prove: `run_worker`/`run_advisor` get `403`; `agent:thermy` gets `403` on all `thermy.*` actions (zero self-approval); `operator` cannot escalate via `thermy:chat` + `thermy:approve` (`callerGrant ∩ thermyGrant` enforced); `web-pairing`, `computer`, `herdr`, `web`, and arbitrary Git installs are blocked by allowlist; SSRF blocklist enforced on remote MCP servers.
+- [x] Full `thermy.*` action parity verified across REST (`/v1/plugins/thermy/<subpath>`), policy-filtered MCP, `ThermiteClient.callPlugin`, CLI (`thermite plugin thermy <verb>`), `/v1/catalog.json`, and `thermite_audit` (zero wildcard `/fx/*` routes).
+- [x] Unit and Door security tests prove: `run_worker`/`run_advisor` get `403`; `agent:thermy` gets `403` on all `thermy.*` actions (zero self-approval); `operator` cannot escalate via `thermy:chat` + `thermy:approve` (`callerGrant ∩ thermyGrant` with `excludedCapabilities` enforced); `web-pairing`, `computer`, `herdr`, `web`, and arbitrary Git installs are blocked by allowlist; SSRF blocklist enforced on remote MCP servers. *(Live runtime enforcement through `@iammrduncan/fxbot-sdk@0.18.0`'s `pluginDirs` `thermite` local bridge is verified under M2 real-PG integration below.)*
 - [x] `plugins/permissions` defaults strictly to `ask` on fresh bootstrap, persists `always` rules, supports `ask ↔ auto ↔ yolo`, sets `embedder: "off"`, and cleanly honors `--no-thermy` / disabled state (`0` timers, `0` PG pools).
 
 **M2. Integration, UI, deployment & docs**
-- [ ] Real PG 18 (`thermy_fxbot` DB with `CREATE EXTENSION vector` + `NOSUPERUSER` role) integration test passes end-to-end (chat turn → in-memory `door.execute` tool call → `ask` card held → `Approve once` → action executes & audits → streamed reply + persisted session; bounded `close()` aborts open asks cleanly).
+- [ ] Real PG 18 (`thermy_fxbot` DB with `CREATE EXTENSION vector` + `NOSUPERUSER` role) integration test passes end-to-end (chat turn → `pluginDirs` bundled `thermite` bridge `door.execute` tool call → `ask` card held → `Approve once` → action executes & audits → streamed reply + persisted session; bounded `close()` aborts open asks cleanly).
 - [ ] Real Playwright Chromium check at `1440×900` and `390×844` in Light & Dark across Cozy, Glass, and Crisp on Home, Gmail-style Inbox, `#/plugins/thermy`, `⌘J` Corner, and `#/setup/thermy`: `0` console errors, `0` failed requests, `0px` horizontal overflow, `0` colored left borders on static cards/notices.
 - [x] `< 2 min` checks pass: `npm run check -- --all`, `node --experimental-strip-types scripts/generate-api-docs.mjs --check`, `bash -n setup.sh deploy/thermite && sh -n join.sh`, `node scripts/checks/public.mjs --untracked` (`0` hits).
 - [x] Docs updated in the same commit: `AGENTS.md` (`12 → 13` slots), `docs/plan/v1/design-plan.md`, `docs/plan/v1/process.md`, `docs/plan/v1/requirements.md` (`REQ-042`, `REQ-140`–`REQ-143`), `docs/reference/api-mcp-cli.md`, `CREDITS.md` (credit `@iammrduncan/fxbot-sdk`, `plugins/permissions`, `@workflow/world-postgres`).
@@ -179,7 +179,7 @@ All operational reads and writes are registered once via `PluginApi.registerActi
 - **Bot plugins policy:** **LOCKED — Explicit allowlist of vetted first-class `fxbot` plugins only** (`permissions`, `thermite-bridge`, `guard`, `routines`, `pages`, `mermaid`, `soul`, `dreams`, `subagents`, `gateways`, `telegram`, `discord`, `console`; blocks `web-pairing`, `computer`, `herdr`, `web`, and all third-party Git/code installs).
 - **Host opt-out:** **LOCKED — `--no-thermy` supported in `setup.sh`** (zero timers, zero PG pools, clean fallback to built-in `HomeView`).
 - **UX:** **LOCKED — Morning Desk Home** + **Gmail-style Inbox** (main canvas only, no secondary folder/label rail) + **`#/plugins/thermy` workbench** + **`⌘J` Corner** + **`Setup › Thermy`** across Cozy/Glass/Crisp with 3D Blue Flame Thermy.
-- **Security & Multi-user seam:** **LOCKED — `effectiveGrant = callerGrant ∩ thermyGrant`**, `agent:thermy → 403` self-approval guard, explicit `thermy.*` actions (zero wildcard `/fx/*`), and `owner_principal_id DEFAULT 'owner'` column for future multi-user auth plugins.
+- **Security & Multi-user boundary:** **LOCKED — `effectiveGrant = callerGrant ∩ thermyGrant`**, `agent:thermy → 403` self-approval guard, explicit `thermy.*` actions (zero wildcard `/fx/*`), and `owner_principal_id DEFAULT 'owner'` column for future multi-user auth plugins.
 
 - **Owner Sign-Off:** `[x] Approved to build` — Owner: `owner` · Date: `2026-12-22`.
 
@@ -189,15 +189,14 @@ All operational reads and writes are registered once via `PluginApi.registerActi
 
 *Built on `v1` (`2026-12-22`); pending owner Human Checks before archiving to `docs/plan/v1/phases/_completed/thermy.md`.*
 - **Plan vs. built deltas:**
-  - Published and consumed `@iammrduncan/fxbot-sdk@0.18.0` (instead of `0.17.0`) with compiled `dist/`, bundled `plugins/permissions`, `libfxFetch` forwarding, `backupBeforeMigrate`, `watchPluginDirs`, `allowPlugin`, `localPlugins`, `maxConnections`, and bounded `close({ timeoutMs })`.
+  - Published and consumed `@iammrduncan/fxbot-sdk@0.18.0` (instead of `0.17.0`) with compiled `dist/`, bundled `plugins/permissions`, `libfxFetch` forwarding, `backupBeforeMigrate`, `watchPluginDirs`, `allowPlugin`, `maxConnections`, and bounded `close({ timeoutMs })`.
+  - `@iammrduncan/fxbot-sdk@0.18.0` does **not** include a `localPlugins` option; Thermite loads its in-process Door tool bridge via `pluginDirs` as the bundled `thermite` local plugin (`packages/control/src/plugins/thermy/fxbot-bridge/`).
   - Added `excludedCapabilities` on `PolicyGrant` (`packages/core/src/policy/types.ts` & `evaluate.ts`) alongside `CORE_BUNDLED_PLUGIN_PREFIXES` (`"thermy"`) exclusion from `"plugin:*"` so delegated grants structurally cannot self-approve even with `"*"`. Explicitly added `"dashboards:*"` and `"notebooks:*"` to `autonomous_delegate` to preserve existing profile behavior.
   - Added `ReadableStream` SSE body support in `packages/control/src/door/rest.ts` for `GET /v1/plugins/thermy/stream`.
   - Authored `packages/control/src/plugins/thermy/ui/client.mjs` directly as a zero-bare-import Magnesium ESM module (no separate UI build step needed for the plugin) covering all 5 locked surfaces (Morning Desk Home, Gmail-style Inbox, Thermy Workbench, `⌘J` Corner, `Setup › Thermy`).
-- **Actual LOC vs. bound:**
-  - Core & Core UI seams: `~333` prod LOC (`packages/core/src/*`: `35`, `packages/ui/src/*`: `298`) + `458` new test LOC (`thermy-seams.test.ts`, `thermy-ui-seams.test.ts`).
-  - Bundled `thermy` plugin backend (`packages/control/src/plugins/thermy/{plugin.json,migrations/*,src/*}` + `runtime.ts`/`loader.ts`/`rest.ts`): `~3,600` prod LOC (includes full typed Zod schemas for all 23 `thermy.*` actions, full in-memory `StubThermyBackend`, `FxbotInProcessBackend`, `llm-bridge.ts`, and `door-bridge.ts`) + `559` test LOC (`thermy-plugin.test.ts`).
-  - Bundled `thermy` Magnesium ESM UI (`packages/control/src/plugins/thermy/ui/client.mjs`): `4,934` LOC (self-contained zero-bare-import ESM covering all 5 surfaces without a separate bundler).
-  - Deploy (`deploy/compose.yaml`, `deploy/thermite`, `setup.sh`): `+161 / -4` LOC.
-  - Exceeded the initial `<= 2,200` estimate primarily because all 5 full UI surfaces + full in-memory stub backend + all 23 Zod-validated action contracts were implemented cleanly without shortcuts or external bundlers.
+  - Hardened `deploy/compose.yaml`, `deploy/thermite`, and `setup.sh` so `THERMITE_THERMY_DATABASE_URL` never passes an invalid empty-password URI when disabled, upgrades auto-generate and persist `THERMY_PG_PASSWORD` (`chmod 0600`) in `ensure_thermy_db()`, SQL provisioning passes credentials via `psql -v` into a single-quoted `<<'SQL'` heredoc, and dual-DB `backup`/`restore` dumps `thermy_fxbot` with `--clean --if-exists` and provisions the `thermy_fxbot` role + DB + `vector` extension before restoring companion `.thermy.sql.gz` archives.
+- **Actual LOC vs. bound (`053b4259..HEAD` pre-audit baseline `~8.8k` prod LOC vs. `<= 2,200` initial estimate — `~4.0×`):**
+  - Bundled `thermy` Magnesium ESM UI (`packages/control/src/plugins/thermy/ui/client.mjs` + `client.d.mts`): **`~5.0k` LOC** (`4,983` lines; self-contained zero-bare-import ESM covering all 5 surfaces without a separate bundler, accounting for the bulk of the overrun against the `<= 1,100` UI estimate).
+  - Backend, Core/UI hooks, deploy, and tests: **`~3.8k` prod LOC** across Core & Core UI hooks (`packages/core/src/*`: `30`, `packages/ui/src/*`: `291`), bundled `thermy` plugin backend & Control wiring (`packages/control/src/plugins/thermy/{plugin.json,migrations/*,src/*}` + `runtime.ts`/`loader.ts`/`rest.ts`: `~3,010`), deploy & `dev:portal` wiring (`deploy/{compose.yaml,thermite}`, `setup.sh`, `scripts/dev-portal.mjs`, registries: `~330`, plus post-audit fixes), alongside **`~1,020` test LOC** (`thermy-seams.test.ts`: `254`, `thermy-ui-seams.test.ts`: `204`, `thermy-plugin.test.ts`: `559`).
 - **Not tested / follow-ups:**
-  - Real PG 18 (`thermy_fxbot` + `pgvector` + `NOSUPERUSER`) end-to-end integration test and live Playwright Chromium visual verification across Cozy/Glass/Crisp (`1440×900` & `390×844`, Light & Dark) are deferred to `@verifier-3` / owner Human Checks before archiving.
+  - Real PG 18 (`thermy_fxbot` + `pgvector` + `NOSUPERUSER`) end-to-end integration test (including `pluginDirs` bundled `thermite` local plugin bridge → `ask` card → `Approve once` → `door.execute` → streamed reply) and live Playwright Chromium visual verification across Cozy/Glass/Crisp (`1440×900` & `390×844`, Light & Dark) remain open prior to Gate 6 owner Human Checks and archiving.

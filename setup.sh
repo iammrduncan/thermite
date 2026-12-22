@@ -493,7 +493,7 @@ print_dry_run_plan() {
     runner_plan="disabled (--no-runner)"
   fi
   local thermy_plan="enabled (in-process, dedicated thermy_fxbot DB)"
-  if [[ "$NO_THERMY" -eq 1 || "${THERMITE_DISABLE_THERMY:-0}" == "1" ]]; then
+  if [[ "$NO_THERMY" -eq 1 ]] || is_truthy_yes "${THERMITE_DISABLE_THERMY:-0}"; then
     thermy_plan="disabled (--no-thermy)"
   fi
   cat <<EOF
@@ -930,6 +930,30 @@ detect_host_lan_ip() {
   fi
 }
 
+url_encode_pw() {
+  local raw="$1"
+  if [[ "$raw" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+    printf '%s' "$raw"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]).replace(/[!\x27()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()))' "$raw"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe=""))' "$raw"
+    return 0
+  fi
+  local LC_ALL=C i ch
+  for ((i = 0; i < ${#raw}; i++)); do
+    ch="${raw:i:1}"
+    case "$ch" in
+      [A-Za-z0-9._~-]) printf '%s' "$ch" ;;
+      *) printf '%%%02X' "'$ch" ;;
+    esac
+  done
+}
+
 write_stack_env_file() {
   local t_uid="$1"
   local t_gid="$2"
@@ -964,8 +988,28 @@ write_stack_env_file() {
   if [[ -f "$env_file" ]]; then
     thermy_pg_pass="$(read_env_file_value "$env_file" "THERMY_PG_PASSWORD")"
   fi
-  if [[ "$disable_thermy" != "1" && -z "$thermy_pg_pass" ]]; then
-    thermy_pg_pass="$(openssl rand -hex 24)"
+  if ! is_truthy_yes "$disable_thermy" && [[ -z "$thermy_pg_pass" ]]; then
+    if command -v openssl >/dev/null 2>&1; then
+      thermy_pg_pass="$(openssl rand -hex 24)"
+    else
+      thermy_pg_pass="$(od -An -tx1 -N 24 /dev/urandom | tr -d ' \t\r\n')"
+    fi
+  fi
+
+  local thermy_db_url=""
+  if is_truthy_yes "$disable_thermy"; then
+    thermy_db_url=""
+  elif [[ -n "${THERMITE_THERMY_DATABASE_URL+x}" ]]; then
+    thermy_db_url="${THERMITE_THERMY_DATABASE_URL}"
+  else
+    if [[ -f "$env_file" ]]; then
+      thermy_db_url="$(read_env_file_value "$env_file" "THERMITE_THERMY_DATABASE_URL")"
+    fi
+    if [[ -z "$thermy_db_url" || "$thermy_db_url" == postgres://thermy_fxbot:*@db:5432/thermy_fxbot ]]; then
+      if [[ -n "$thermy_pg_pass" ]]; then
+        thermy_db_url="postgres://thermy_fxbot:$(url_encode_pw "$thermy_pg_pass")@db:5432/thermy_fxbot"
+      fi
+    fi
   fi
 
   local public_url=""
@@ -1034,6 +1078,7 @@ write_stack_env_file() {
     printf 'THERMITE_NATS_BIND=127.0.0.1:%s\n' "$NATS_PORT"
     printf 'THERMITE_PG_PASSWORD=%s\n' "$pg_pass"
     printf 'THERMY_PG_PASSWORD=%s\n' "$thermy_pg_pass"
+    printf 'THERMITE_THERMY_DATABASE_URL=%s\n' "$thermy_db_url"
     printf 'THERMITE_DISABLE_THERMY=%s\n' "$disable_thermy"
     printf 'THERMITE_UID=%s\n' "$t_uid"
     printf 'THERMITE_GID=%s\n' "$t_gid"
@@ -1054,6 +1099,7 @@ write_stack_env_file() {
           managed["THERMITE_NATS_BIND"] = 1
           managed["THERMITE_PG_PASSWORD"] = 1
           managed["THERMY_PG_PASSWORD"] = 1
+          managed["THERMITE_THERMY_DATABASE_URL"] = 1
           managed["THERMITE_DISABLE_THERMY"] = 1
           managed["THERMITE_UID"] = 1
           managed["THERMITE_GID"] = 1
