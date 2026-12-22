@@ -23,7 +23,6 @@ Optional plugins that extend Thermite Control and thin hardware runners without 
 | Plugin | Surfaces | Postgres schema | Summary |
 | --- | --- | --- | --- |
 | [`compute-ssh`](./compute-ssh/README.md) | Control (`ComputePlugin`) | *(none)* | Provision and enroll compute runners over OpenSSH with stdin-only token delivery and wall-proof verification. |
-| [`compute-k8s`](./compute-k8s/README.md) | Control (`ComputePlugin`) | *(none)* | Provision and enroll hardened Kubernetes runner Pods via the K8s REST API with ephemeral Secret token delivery. |
 | [`compute-runpod`](./compute-runpod/README.md) | Control (`ComputePlugin`) | *(none)* | Provision and enroll RunPod GPU compute runners via GraphQL with WSS fallback transport and wall-proof enforcement. |
 
 ### Hardware Devices

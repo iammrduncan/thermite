@@ -1,21 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T03:03:32Z",
+  "generatedAt": "2026-12-22T05:02:50Z",
   "plugins": [
-    {
-      "name": "compute-k8s",
-      "version": "1.0.0",
-      "description": "Provision and enroll hardened Kubernetes runner Pods via direct K8s REST API with ephemeral Secret token delivery.",
-      "license": "Apache-2.0",
-      "bundled": false,
-      "category": "compute",
-      "provides": [],
-      "needs": [],
-      "minThermite": "1.0.0",
-      "defaultEnabled": false,
-      "uiSlots": [],
-      "repoPath": "plugins/compute-k8s"
-    },
     {
       "name": "compute-runpod",
       "version": "1.0.0",

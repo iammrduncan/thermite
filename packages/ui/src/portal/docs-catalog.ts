@@ -5,7 +5,6 @@ import designPlanRaw from "../../../../docs/plan/v1/design-plan.md?raw";
 import roadmapRaw from "../../../../docs/plan/v1/roadmap.md?raw";
 import apiMcpCliRaw from "../../../../docs/reference/api-mcp-cli.md?raw";
 import quickstartRaw from "../../../../docs/v1-quickstart.md?raw";
-import pluginComputeK8sRaw from "../../../../plugins/compute-k8s/README.md?raw";
 import pluginComputeRunpodRaw from "../../../../plugins/compute-runpod/README.md?raw";
 import pluginComputeSshRaw from "../../../../plugins/compute-ssh/README.md?raw";
 import pluginDeviceRocmRaw from "../../../../plugins/device-rocm/README.md?raw";
@@ -233,14 +232,6 @@ export const DOC_PAGES: readonly DocPage[] = [
     repoPath: "plugins/compute-ssh/README.md",
     format: "markdown",
     content: pluginComputeSshRaw,
-  },
-  {
-    slug: "plugin-compute-k8s",
-    title: "Kubernetes Compute",
-    section: "Plugins",
-    repoPath: "plugins/compute-k8s/README.md",
-    format: "markdown",
-    content: pluginComputeK8sRaw,
   },
   {
     slug: "plugin-compute-runpod",
