@@ -607,7 +607,12 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       string,
       unknown
     >;
-    assert.deepEqual(st0, { hasOwner: false, authenticated: false, noAuthLoopback: false });
+    assert.deepEqual(st0, {
+      hasOwner: false,
+      authenticated: false,
+      noAuthLoopback: false,
+      multiUserAuth: false,
+    });
 
     // Loopback mode reports authenticated=true, noAuthLoopback=true
     const loopSt = (await (await fetch(`${loopCtl.url}/v1/auth/status`)).json()) as Record<
@@ -620,6 +625,7 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       username: "loopback",
       principalId: "owner:loopback",
       noAuthLoopback: true,
+      multiUserAuth: false,
     });
 
     // Bootstrap owner
@@ -636,7 +642,12 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       string,
       unknown
     >;
-    assert.deepEqual(st1, { hasOwner: true, authenticated: false, noAuthLoopback: false });
+    assert.deepEqual(st1, {
+      hasOwner: true,
+      authenticated: false,
+      noAuthLoopback: false,
+      multiUserAuth: false,
+    });
 
     // Invalid/expired cookie & invalid bearer MUST return 200 authenticated=false (never 401!)
     const badCookieRes = await fetch(`${ctl.url}/v1/auth/status`, {
@@ -647,6 +658,7 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       hasOwner: true,
       authenticated: false,
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
 
     const badBearerRes = await fetch(`${ctl.url}/v1/auth/status`, {
@@ -657,6 +669,7 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       hasOwner: true,
       authenticated: false,
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
 
     // Valid owner session cookie -> authenticated=true with username + principalId
@@ -669,6 +682,7 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       username: "alice",
       principalId: "owner:alice",
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
 
     // Valid Bearer token -> authenticated=true with principalId (no username)
@@ -688,6 +702,7 @@ test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie,
       authenticated: true,
       principalId: `token:${tok.grant.id}`,
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
   } finally {
     await ctl.close();

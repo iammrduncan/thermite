@@ -95,6 +95,7 @@ test("owner profile: GET/PATCH profile updates status, supports PNG/WebP/JPEG av
       avatarUrl: VALID_PNG,
       principalId: "owner:alice.dev_1",
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
 
     const getAfterPng = await reqJson<{ profile: OwnerProfile }>(
@@ -152,6 +153,7 @@ test("owner profile: GET/PATCH profile updates status, supports PNG/WebP/JPEG av
       username: "alice.dev_1",
       principalId: "owner:alice.dev_1",
       noAuthLoopback: false,
+      multiUserAuth: false,
     });
 
     // Set again then clear with empty string ""
@@ -440,6 +442,7 @@ test("owner profile: enforces owner session authz, blocks Bearer tokens, handles
       avatarUrl: VALID_WEBP,
       principalId: "owner:loopback",
       noAuthLoopback: true,
+      multiUserAuth: false,
     });
   } finally {
     await ctl.close();
