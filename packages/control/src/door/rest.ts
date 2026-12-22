@@ -19,6 +19,7 @@ import {
   isInternalPrincipal,
   type PolicyGrant,
 } from "@thermite/core/policy";
+import type { PricingSettings } from "@thermite/core/providers";
 import {
   type LogEntry,
   type ObservabilitySettings,
@@ -392,6 +393,7 @@ type O2 = {
   llmExchangeStore?: LlmExchangeStore;
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
+  getPricingSettings?: () => PricingSettings;
   exportMaxBytes?: number;
   subscribeLiveDomainEvents?: (listener: (entry: LogEntry) => void) => () => void;
   oauthFetch?: typeof fetch;
@@ -1907,6 +1909,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
           record: opts.record,
           telemetryStore: opts.telemetryStore,
           getObservabilitySettings: opts.getObservabilitySettings,
+          getPricingSettings: opts.getPricingSettings,
           now,
           allowBulkExport,
           ...(opts.exportMaxBytes !== undefined ? { maxBytes: opts.exportMaxBytes } : {}),

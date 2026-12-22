@@ -285,6 +285,7 @@ export function createDashboardsStore(sql: PluginSql): DashboardsStore {
             scope_run_ids = EXCLUDED.scope_run_ids,
             scope_campaign_ids = EXCLUDED.scope_campaign_ids,
             time_range = EXCLUDED.time_range,
+            version = EXCLUDED.version,
             builtin = TRUE,
             widgets_json = EXCLUDED.widgets_json
           WHERE dashboards.builtin = TRUE`,

@@ -121,7 +121,13 @@ describe("Core bundled dashboards plugin", () => {
         { table_schema: "plugin_dashboards", table_name: "dashboards" },
       ]);
 
-      // Re-loading / re-running migration is strictly idempotent.
+      // Re-loading / re-running migration is strictly idempotent and upgrades older builtin versions.
+      await baseSql`
+        UPDATE plugin_dashboards.dashboards
+           SET version = 2,
+               widgets_json = '[]'::jsonb
+         WHERE id = 'builtin-token-llm-analytics' AND builtin = TRUE
+      `;
       await host.unload("dashboards");
       const def2 = createDashboardsPlugin();
       await host.load({ manifest: def2.manifest, setup: def2.setup, sql: pluginSql });
@@ -137,6 +143,7 @@ describe("Core bundled dashboards plugin", () => {
       const rel = byId.get("builtin-run-reliability");
       const comp = byId.get("builtin-compute-utilization");
       assert.ok(llm && rel && comp, "All 3 builtin starters must be present");
+      assert.equal(llm.version, 3, "Upgraded builtin starter must advance version to 3");
 
       for (const starter of [llm, rel, comp]) {
         assert.equal(starter.builtin, true);
@@ -144,7 +151,19 @@ describe("Core bundled dashboards plugin", () => {
         assert.ok(DashboardSchema.parse(starter));
       }
 
-      // Starter 1: includes per-run spend rollup + Last 20 LLM Requests live Explorer query table.
+      // Starter 1: includes Token Usage Over Time line chart (replacing stacked bar by model),
+      // per-run spend rollup, and Last 20 LLM Requests live Explorer query table.
+      const tokensOverTime = llm.widgets.find((w) => w.id === "w-llm-tokens-over-time");
+      assert.ok(tokensOverTime && tokensOverTime.type === "line");
+      assert.deepEqual(tokensOverTime.groupBy, ["model"]);
+      assert.equal(tokensOverTime.timeBucketSec, 3600);
+      assert.equal(tokensOverTime.unit, "tokens");
+      assert.equal(
+        llm.widgets.find((w) => w.id === "w-llm-tokens-by-model"),
+        undefined,
+        "stacked_bar tokens-by-model widget must be replaced by Token Usage Over Time line chart",
+      );
+
       const byRun = llm.widgets.find((w) => w.id === "w-llm-by-run");
       assert.ok(byRun && byRun.type === "table" && byRun.tableMode === "rollup");
       assert.deepEqual(byRun.groupBy, ["run_id", "model"]);
@@ -659,7 +678,45 @@ describe("Core bundled dashboards plugin", () => {
       // Dynamically import ui/client.mjs in Node and verify registerDashboardsUi() registers nav.item cleanly.
       const uiMod = (await import(UI_CLIENT_URL.href)) as {
         registerDashboardsUi: (rt: unknown) => () => void;
+        buildDashboardLabelMaps: (src: {
+          machines?: Array<{ machineId?: string; name?: string }>;
+          runs?: Array<{ runId?: string; campaignId?: string; campaignName?: string }>;
+          campaigns?: Array<{ campaignId?: string; name?: string }>;
+          providers?: Array<{ id?: string; name?: string }>;
+        }) => {
+          machineNameById: Record<string, string>;
+          runNameById: Record<string, string>;
+          campaignNameById: Record<string, string>;
+          providerNameById: Record<string, string>;
+        };
+        formatDimensionValue: (dim: string, raw: unknown, maps: unknown) => string;
       };
+      const labelMaps = uiMod.buildDashboardLabelMaps({
+        machines: [{ machineId: "m_1", name: "gpu-node-a" }],
+        runs: [
+          { runId: "run_aaaa1111", campaignId: "cmp_1", campaignName: "matmul-cpu" },
+          { runId: "run_bbbb2222", campaignId: "cmp_2", campaignName: "kernel-opt" },
+          { runId: "run_cccc3333", campaignId: "cmp_2", campaignName: "kernel-opt" },
+        ],
+        providers: [{ id: "prv_1", name: "ChatGPT Plan" }],
+      });
+      assert.equal(
+        uiMod.formatDimensionValue("run_id", "run_aaaa1111", labelMaps),
+        "matmul-cpu",
+        "Unique run must render campaignName instead of run_id or campaignId",
+      );
+      assert.equal(
+        uiMod.formatDimensionValue("run_id", "run_bbbb2222", labelMaps),
+        "kernel-opt (2222)",
+        "Duplicate campaignName runs must disambiguate cleanly with short run tail",
+      );
+      assert.equal(
+        uiMod.formatDimensionValue("run_id", "run_cccc3333", labelMaps),
+        "kernel-opt (3333)",
+      );
+      assert.equal(uiMod.formatDimensionValue("campaign_id", "cmp_1", labelMaps), "matmul-cpu");
+      assert.equal(uiMod.formatDimensionValue("provider", "prv_1", labelMaps), "ChatGPT Plan");
+      assert.equal(uiMod.formatDimensionValue("machine_id", "m_1", labelMaps), "gpu-node-a");
       const registeredTabs: Array<Record<string, unknown>> = [];
       const dispose = uiMod.registerDashboardsUi({
         React: { createElement: () => null },

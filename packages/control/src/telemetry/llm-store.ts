@@ -1,6 +1,11 @@
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginSql } from "@thermite/core/plugin";
 import {
+  DEFAULT_PRICING_SETTINGS,
+  type PricingSettings,
+  resolveEffectiveModelCostUsd,
+} from "@thermite/core/providers";
+import {
   computeRetainedUntilMs,
   type LlmPayloadCaptureMode,
   type LogEntry,
@@ -27,6 +32,7 @@ export type LlmExchangeLiveListener = (frame: LogEntry) => void;
 export type LlmExchangeStoreOptions = Readonly<{
   sql: PluginSql;
   getSettings?: () => ObservabilitySettings;
+  getPricingSettings?: () => PricingSettings;
   now?: () => number;
   maxPending?: number;
   maxPendingBytes?: number;
@@ -240,6 +246,7 @@ export function createLlmExchangeStore(opts: LlmExchangeStoreOptions): LlmExchan
   const { sql } = opts;
   const now = opts.now ?? (() => Date.now());
   const getSettings = opts.getSettings ?? (() => resolveObservabilitySettings());
+  const getPricingSettings = opts.getPricingSettings ?? (() => DEFAULT_PRICING_SETTINGS);
   const maxPending = Math.max(1, Math.floor(opts.maxPending ?? DEFAULT_MAX_LLM_PENDING));
   const maxPendingBytes = Math.max(
     4_096,
@@ -335,6 +342,26 @@ export function createLlmExchangeStore(opts: LlmExchangeStoreOptions): LlmExchan
       (requestBodyJson ? utf8ByteLength(requestBodyJson) : 0) +
       (responseBodyJson ? utf8ByteLength(responseBodyJson) : 0);
 
+    const tokensIn = nonNegInt(exchange.tokensIn);
+    const tokensOut = nonNegInt(exchange.tokensOut);
+    const cacheReadTokens = nonNegInt(exchange.cacheReadTokens);
+    const cacheWriteTokens = nonNegInt(exchange.cacheWriteTokens);
+    const rawCostUsd = nullableNum(exchange.costUsd);
+    const costUsd =
+      exchange.apiShape === "plan"
+        ? resolveEffectiveModelCostUsd({
+            reportedCostUsd: rawCostUsd,
+            modelId: exchange.modelId,
+            apiShape: exchange.apiShape,
+            tokensIn,
+            tokensOut,
+            cacheReadTokens,
+            cacheWriteTokens,
+            modelSubscriptionCostWithApiPricing:
+              getPricingSettings().modelSubscriptionCostWithApiPricing,
+          })
+        : rawCostUsd;
+
     return {
       requestId: exchange.requestId,
       runId: exchange.runId,
@@ -359,12 +386,12 @@ export function createLlmExchangeStore(opts: LlmExchangeStoreOptions): LlmExchan
         exchange.serverCompletionMs > 0
           ? exchange.serverCompletionMs
           : null,
-      tokensIn: nonNegInt(exchange.tokensIn),
-      tokensOut: nonNegInt(exchange.tokensOut),
-      cacheReadTokens: nonNegInt(exchange.cacheReadTokens),
-      cacheWriteTokens: nonNegInt(exchange.cacheWriteTokens),
+      tokensIn,
+      tokensOut,
+      cacheReadTokens,
+      cacheWriteTokens,
       reasoningTokens: nonNegInt(exchange.reasoningTokens),
-      costUsd: nullableNum(exchange.costUsd),
+      costUsd,
       stopReason: cleanStop,
       errorMessage: cleanError,
       payloadMode: mode,

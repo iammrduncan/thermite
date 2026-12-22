@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginSql } from "@thermite/core/plugin";
 import { checkPolicyAccess, evaluatePolicy } from "@thermite/core/policy";
+import { DEFAULT_PRICING_SETTINGS, type PricingSettings } from "@thermite/core/providers";
 import {
   buildPlane1GitClonePath,
   EXPLORER_EXPORT_CSV_COLUMNS,
@@ -44,6 +45,7 @@ export type ExplorerExportHandlerOptions = Readonly<{
   record?: ControlRecord;
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
+  getPricingSettings?: () => PricingSettings;
   now?: () => number;
   maxBytes?: number;
   batchSize?: number;
@@ -249,6 +251,7 @@ export async function handleExplorerExport(
   const { sql } = opts;
   const now = opts.now ?? Date.now;
   const getSettings = opts.getObservabilitySettings ?? (() => resolveObservabilitySettings());
+  const getPricingSettings = opts.getPricingSettings ?? (() => DEFAULT_PRICING_SETTINGS);
 
   // 1. Authenticate & authorize BEFORE sending response headers.
   const auth = await A.authenticateRequest(req, sql, opts.authOpts);
@@ -408,6 +411,7 @@ export async function handleExplorerExport(
     createTelemetryQueryStore({
       sql,
       getSettings,
+      getPricingSettings,
       now,
     });
 

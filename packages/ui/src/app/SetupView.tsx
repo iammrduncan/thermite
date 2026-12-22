@@ -539,13 +539,49 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
   const [keyDraft, setKeyDraft] = useState("");
   const [keyErr, setKeyErr] = useState("");
   const [savingKeyId, setSavingKeyId] = useState("");
+  const [pricingOverride, setPricingOverride] = useState<Api.PricingSettings | null>(null);
+  const [savingPricing, setSavingPricing] = useState(false);
   const consumedReauthParamRef = useRef("");
   const view = useAsync(async () => {
-    const [c, l] = await Promise.all([Api.getProviderCatalog(), Api.listProviders()]);
-    return { cat: c.providers, list: l.providers };
+    const [c, l, pricingSettings] = await Promise.all([
+      Api.getProviderCatalog(),
+      Api.listProviders(),
+      Api.getSettings(Api.PRICING_SETTING_KEY)
+        .then((res) => Api.resolvePricingSettings(res.settings[Api.PRICING_SETTING_KEY]))
+        .catch(() => Api.DEFAULT_PRICING_SETTINGS),
+    ]);
+    return { cat: c.providers, list: l.providers, pricing: pricingSettings };
   });
   const list = view.data?.list ?? [];
   const cat = view.data?.cat ?? null;
+  const pricingSettings = pricingOverride ?? view.data?.pricing ?? Api.DEFAULT_PRICING_SETTINGS;
+
+  const onToggleSubscriptionPricing = (next: boolean) => {
+    const prev = pricingSettings;
+    setErr("");
+    setNote("");
+    setSavingPricing(true);
+    setPricingOverride({ modelSubscriptionCostWithApiPricing: next });
+    void Api.updateSettings({
+      patch: { [Api.PRICING_SETTING_KEY]: { modelSubscriptionCostWithApiPricing: next } },
+    })
+      .then(
+        (res) => {
+          const resolved = Api.resolvePricingSettings(res.settings[Api.PRICING_SETTING_KEY]);
+          setPricingOverride(resolved);
+          setNote(
+            resolved.modelSubscriptionCostWithApiPricing
+              ? "Subscription plans now estimate cost using public API pricing."
+              : "Subscription plans now report cost as unmetered.",
+          );
+        },
+        (e) => {
+          setPricingOverride(prev);
+          setErr(Api.errMsg(e));
+        },
+      )
+      .finally(() => setSavingPricing(false));
+  };
 
   useEffect(() => {
     const applyHashReauth = () => {
@@ -1107,6 +1143,33 @@ export function ProvidersTab({ setErr, setNote }: Feedback) {
             })}
           </div>
         )}
+        <div
+          data-testid="provider-subscription-pricing-row"
+          className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-4 py-3"
+        >
+          <div className="min-w-0 flex-1">
+            <label
+              htmlFor="providers-subscription-pricing-switch"
+              className="block cursor-pointer text-[13px] font-semibold text-foreground"
+            >
+              Use API price to model cost for subscription-based plans
+            </label>
+            <p className="mt-0.5 text-xs leading-relaxed text-quiet">
+              Applies public API token pricing (such as OpenAI rates for ChatGPT/Codex plans) across
+              runs, Explorer, and Dashboards so you can gauge cost scale.
+            </p>
+          </div>
+          <div className="shrink-0">
+            <P.Switch
+              id="providers-subscription-pricing-switch"
+              data-testid="providers-subscription-pricing-switch"
+              checked={pricingSettings.modelSubscriptionCostWithApiPricing}
+              disabled={savingPricing}
+              onCheckedChange={onToggleSubscriptionPricing}
+              aria-label="Use API price to model cost for subscription-based plans"
+            />
+          </div>
+        </div>
       </M.Group>
       <P.Separator />
       <M.Group title="Add provider" about="Connect a hosted API or local/LAN server.">

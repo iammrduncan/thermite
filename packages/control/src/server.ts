@@ -24,6 +24,11 @@ import type {
 } from "@thermite/core/plugin";
 import { type Capability, checkPolicyAccess } from "@thermite/core/policy";
 import {
+  PRICING_SETTING_KEY,
+  type PricingSettings,
+  resolvePricingSettings,
+} from "@thermite/core/providers";
+import {
   resolveSystemRegistriesSettings,
   type SystemRegistriesSettings,
   type SystemRegistryKey,
@@ -140,6 +145,8 @@ type O5 = {
   exportMaxBytes?: number;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
+  getPricingSettings?: () => PricingSettings;
+  onPricingSettingsUpdated?: (settings: PricingSettings) => void;
   getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
@@ -630,6 +637,29 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     localObsSettings = next;
     opts.onObservabilitySettingsUpdated?.(next);
   };
+  let localPricingSettings: PricingSettings = resolvePricingSettings();
+  if (!opts.getPricingSettings) {
+    const [pricingRow] = await sql<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = ${PRICING_SETTING_KEY}
+    `.catch(() => []);
+    if (pricingRow) {
+      let parsed: unknown = pricingRow.value;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          parsed = undefined;
+        }
+      }
+      localPricingSettings = resolvePricingSettings(parsed);
+    }
+  }
+  const getPricingSettings = (): PricingSettings =>
+    opts.getPricingSettings ? opts.getPricingSettings() : localPricingSettings;
+  const onPricingSettingsUpdated = (next: PricingSettings) => {
+    localPricingSettings = next;
+    opts.onPricingSettingsUpdated?.(next);
+  };
   const ownsLogIngest = !opts.logIngestWriter;
   const logIngestWriter =
     opts.logIngestWriter ??
@@ -644,6 +674,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     createLlmExchangeStore({
       sql,
       getSettings: getObservabilitySettings,
+      getPricingSettings,
       now,
     });
   const ownsMetricRollup = !opts.metricRollupWriter;
@@ -658,6 +689,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     createTelemetryQueryStore({
       sql,
       getSettings: getObservabilitySettings,
+      getPricingSettings,
       now,
     });
   const attemptArtifacts =
@@ -1234,6 +1266,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     attemptArtifacts,
     getObservabilitySettings,
     onObservabilitySettingsUpdated,
+    getPricingSettings,
+    onPricingSettingsUpdated,
     resolveProviderHost: opts.resolveProviderHost,
     onRunConfigUpdated: opts.onRunConfigUpdated,
     onRunCampaignUpdated: opts.onRunCampaignUpdated,
@@ -1273,6 +1307,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     llmExchangeStore,
     telemetryStore,
     getObservabilitySettings,
+    getPricingSettings,
     exportMaxBytes: opts.exportMaxBytes,
     subscribeLiveDomainEvents,
     natsUrl,

@@ -2,6 +2,11 @@ import type { InputOf, OutputOf } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginSql } from "@thermite/core/plugin";
 import {
+  DEFAULT_PRICING_SETTINGS,
+  type PricingSettings,
+  resolveEffectiveModelCostUsd,
+} from "@thermite/core/providers";
+import {
   buildLogHistogramBuckets,
   type FacetBucket,
   type HistogramBucket,
@@ -42,6 +47,7 @@ export type ScopedLookupResult<T> =
 export type TelemetryQueryStoreOptions = Readonly<{
   sql: PluginSql;
   getSettings?: () => ObservabilitySettings;
+  getPricingSettings?: () => PricingSettings;
   now?: () => number;
 }>;
 
@@ -165,6 +171,8 @@ type LlmRow = {
   request_body?: unknown;
   response_body?: unknown;
   retained_until_ms?: string | number;
+  provider_auth_kind?: string | null;
+  provider_kind?: string | null;
 };
 
 type EventRow = {
@@ -214,7 +222,9 @@ const LLM_SUMMARY_COLUMNS = `
   started_at_ms, ttft_ms, duration_ms, server_completion_ms,
   tokens_in, tokens_out, total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   cost_usd, stop_reason, error_message, payload_mode,
-  request_bytes, response_bytes, request_truncated, response_truncated
+  request_bytes, response_bytes, request_truncated, response_truncated,
+  (SELECT p.auth_kind FROM thermite_providers p WHERE p.id = thermite_llm_requests.provider_id) AS provider_auth_kind,
+  (SELECT p.kind FROM thermite_providers p WHERE p.id = thermite_llm_requests.provider_id) AS provider_kind
 `;
 
 function qSql<T extends Row>(
@@ -544,12 +554,26 @@ function decodeLlmCursor(
   throw new ThermiteError("VALIDATION_ERROR", "Invalid LLM request pagination cursor.");
 }
 
-function mapLlmSummary(r: LlmRow): LlmRequestSummary {
+function mapLlmSummary(r: LlmRow, modelSubscriptionCostWithApiPricing = true): LlmRequestSummary {
   const tokensIn = num(r.tokens_in);
   const tokensOut = num(r.tokens_out);
+  const cacheReadTokens = num(r.cache_read_tokens);
+  const cacheWriteTokens = num(r.cache_write_tokens);
   const totalTokens = r.total_tokens !== undefined ? num(r.total_tokens) : tokensIn + tokensOut;
   const payloadMode: LlmPayloadCaptureMode =
     r.payload_mode === "metadata_only" || r.payload_mode === "full" ? r.payload_mode : "truncated";
+  const costUsd = resolveEffectiveModelCostUsd({
+    reportedCostUsd: nullableNum(r.cost_usd),
+    modelId: r.model_id,
+    authKind: r.provider_auth_kind ?? null,
+    apiShape: r.api_shape,
+    providerKind: r.provider_kind ?? null,
+    tokensIn,
+    tokensOut,
+    cacheReadTokens,
+    cacheWriteTokens,
+    modelSubscriptionCostWithApiPricing,
+  });
   return {
     requestId: r.request_id,
     runId: r.run_id,
@@ -572,10 +596,10 @@ function mapLlmSummary(r: LlmRow): LlmRequestSummary {
     tokensIn,
     tokensOut,
     totalTokens,
-    cacheReadTokens: num(r.cache_read_tokens),
-    cacheWriteTokens: num(r.cache_write_tokens),
+    cacheReadTokens,
+    cacheWriteTokens,
     reasoningTokens: num(r.reasoning_tokens),
-    costUsd: nullableNum(r.cost_usd),
+    costUsd,
     stopReason: r.stop_reason ?? null,
     errorMessage: r.error_message ?? null,
     payloadMode,
@@ -700,9 +724,13 @@ export function extractLlmContentPreview(
 
 function llmRowToLogEntry(
   r: LlmRow,
-  previewOpts?: Readonly<{ includeContentPreview: boolean; allowPreview: boolean }>,
+  previewOpts?: Readonly<{
+    includeContentPreview?: boolean;
+    allowPreview?: boolean;
+    modelSubscriptionCostWithApiPricing?: boolean;
+  }>,
 ): LogEntry {
-  const s = mapLlmSummary(r);
+  const s = mapLlmSummary(r, previewOpts?.modelSubscriptionCostWithApiPricing ?? true);
   const level = deriveLlmLogLevel(s.httpStatus, s.errorMessage);
   const outcome = s.stopReason ?? (s.httpStatus !== null ? String(s.httpStatus) : "error");
   const message = formatLlmSummaryMessage({
@@ -1156,6 +1184,8 @@ function topFacetBuckets(map: Map<string, number>, topN: number): FacetBucket[] 
 export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): TelemetryQueryStore {
   const { sql } = opts;
   const getSettings = opts.getSettings ?? (() => resolveObservabilitySettings());
+  const getPricingSettings = opts.getPricingSettings ?? (() => DEFAULT_PRICING_SETTINGS);
+  const isSubCostModeled = (): boolean => getPricingSettings().modelSubscriptionCostWithApiPricing;
   const now = opts.now ?? (() => Date.now());
 
   async function fetchChunkRows(
@@ -1393,10 +1423,13 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       params,
     );
 
-    const previewOpts =
-      qOpts.includeContentPreview === true
+    const modelSubscriptionCostWithApiPricing = isSubCostModeled();
+    const previewOpts = {
+      ...(qOpts.includeContentPreview === true
         ? { includeContentPreview: true, allowPreview: qOpts.allowPreview === true }
-        : undefined;
+        : {}),
+      modelSubscriptionCostWithApiPricing,
+    };
     const out: LogEntry[] = [];
     for (const r of rows) {
       const entry = llmRowToLogEntry(r, previewOpts);
@@ -2062,10 +2095,11 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
           : Promise.resolve<LlmRow[]>([]),
       ]);
 
+      const pricingOpt = { modelSubscriptionCostWithApiPricing: isSubCostModeled() };
       const lines: (LogEntry & { isTarget: boolean })[] = [
-        ...prevRows.map((r) => ({ ...llmRowToLogEntry(r), isTarget: false })),
-        { ...llmRowToLogEntry(target), isTarget: true },
-        ...nextRows.map((r) => ({ ...llmRowToLogEntry(r), isTarget: false })),
+        ...prevRows.map((r) => ({ ...llmRowToLogEntry(r, pricingOpt), isTarget: false })),
+        { ...llmRowToLogEntry(target, pricingOpt), isTarget: true },
+        ...nextRows.map((r) => ({ ...llmRowToLogEntry(r, pricingOpt), isTarget: false })),
       ];
 
       return {
@@ -2363,7 +2397,8 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
 
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
-    const requests = slice.map(mapLlmSummary);
+    const modelSubCost = isSubCostModeled();
+    const requests = slice.map((r) => mapLlmSummary(r, modelSubCost));
     const last = requests[requests.length - 1];
     const nextCursor =
       hasMore && last
@@ -2402,7 +2437,7 @@ export function createTelemetryQueryStore(opts: TelemetryQueryStoreOptions): Tel
       return { status: "forbidden" };
     }
 
-    const summary = mapLlmSummary(row);
+    const summary = mapLlmSummary(row, isSubCostModeled());
     return {
       status: "ok",
       data: {

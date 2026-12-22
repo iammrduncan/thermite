@@ -66,6 +66,15 @@ import {
   type PrincipalKind,
 } from "@thermite/core/policy";
 import {
+  DEFAULT_PRICING_SETTINGS,
+  estimateApiModelCostUsd,
+  isSubscriptionPlanProvider,
+  PRICING_SETTING_KEY,
+  type PricingSettings,
+  PricingSettingsPatchSchema,
+  resolvePricingSettings,
+} from "@thermite/core/providers";
+import {
   classifyRunnerVersion,
   compareSemver,
   DEFAULT_SYSTEM_REGISTRIES,
@@ -157,11 +166,13 @@ import {
 } from "../resources.ts";
 import type { SecretsStore } from "../secrets.ts";
 import {
+  buildEffectiveLlmCostSqlExpr,
   buildTelemetryScopeContext,
   createTelemetryQueryStore,
   deleteExplorerView,
   listExplorerViews,
   runAnalyticsQuery,
+  SUBSCRIPTION_LLM_ROW_SQL,
   saveExplorerView,
   type TelemetryQueryStore,
   type TelemetryScopeContext,
@@ -251,6 +262,8 @@ type D3 = {
   attemptArtifacts?: AttemptArtifactStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
+  getPricingSettings?: () => PricingSettings;
+  onPricingSettingsUpdated?: (settings: PricingSettings) => void;
   getAgentExtensionApprovals?: () => Promise<readonly AgentExtensionApprovalRecord[]>;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
@@ -979,11 +992,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   let localObsSettings = resolveObservabilitySettings();
   const getObsSettings = (): ObservabilitySettings =>
     deps.getObservabilitySettings ? deps.getObservabilitySettings() : localObsSettings;
+  let localPricingSettings: PricingSettings = DEFAULT_PRICING_SETTINGS;
+  const getPricingSettings = (): PricingSettings =>
+    deps.getPricingSettings ? deps.getPricingSettings() : localPricingSettings;
+  const loadPricingSettings = async (): Promise<PricingSettings> => {
+    if (deps.getPricingSettings) return deps.getPricingSettings();
+    const [row] = await q<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = ${PRICING_SETTING_KEY}
+    `.catch(() => []);
+    localPricingSettings = resolvePricingSettings(row ? jp<unknown>(row.value) : undefined);
+    return localPricingSettings;
+  };
   const telemetry =
     deps.telemetryStore ??
     createTelemetryQueryStore({
       sql: q,
       getSettings: getObsSettings,
+      getPricingSettings,
       now: deps.now,
     });
   const resolvedPluginsDir = deps.pluginsDir === undefined ? resolvePluginsDir() : deps.pluginsDir;
@@ -1427,6 +1452,142 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const effManifest = (r: M.RunState, campaigns: ReadonlyMap<S, CampaignMeta>) =>
     (r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml).manifest : undefined) ??
     campaigns.get(r.campaignId)?.manifest;
+  type CostRollup = Readonly<{
+    effectiveCostUsd: number | null;
+    hasSubscriptionRows: boolean;
+  }>;
+  const loadEffectiveRunCostByRunId = async (
+    runIds: readonly S[],
+    modelSubCost: boolean,
+  ): Promise<ReadonlyMap<S, CostRollup>> => {
+    const out = new Map<S, CostRollup>();
+    if (runIds.length === 0 || !q.unsafe) return out;
+    const costExpr = buildEffectiveLlmCostSqlExpr(modelSubCost);
+    const rows = await q
+      .unsafe<{
+        run_id: string;
+        effective_cost_usd: string | number | null;
+        priced_count: string | number;
+        has_sub: boolean | null;
+      }>(
+        `SELECT t.run_id,
+                SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
+                COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
+                BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
+           FROM thermite_llm_requests t
+           LEFT JOIN thermite_providers p ON p.id = t.provider_id
+          WHERE t.run_id = ANY($1::text[])
+          GROUP BY t.run_id`,
+        [[...runIds]],
+      )
+      .catch(() => []);
+    for (const row of rows) {
+      const priced = Number(row.priced_count) > 0;
+      const raw = row.effective_cost_usd === null ? null : Number(row.effective_cost_usd);
+      const effectiveCostUsd =
+        priced && raw !== null && Number.isFinite(raw) && raw >= 0
+          ? Math.round(raw * 1e6) / 1e6
+          : null;
+      out.set(String(row.run_id), {
+        effectiveCostUsd,
+        hasSubscriptionRows: Boolean(row.has_sub),
+      });
+    }
+    return out;
+  };
+  const loadEffectiveAttemptCostByRun = async (
+    runId: S,
+    attemptIds: readonly S[],
+    modelSubCost: boolean,
+  ): Promise<ReadonlyMap<S, CostRollup>> => {
+    const out = new Map<S, CostRollup>();
+    if (attemptIds.length === 0 || !q.unsafe) return out;
+    const costExpr = buildEffectiveLlmCostSqlExpr(modelSubCost);
+    const rows = await q
+      .unsafe<{
+        attempt_id: string;
+        effective_cost_usd: string | number | null;
+        priced_count: string | number;
+        has_sub: boolean | null;
+      }>(
+        `SELECT t.attempt_id,
+                SUM(${costExpr})::DOUBLE PRECISION AS effective_cost_usd,
+                COUNT(*) FILTER (WHERE ${costExpr} IS NOT NULL)::INT AS priced_count,
+                BOOL_OR(${SUBSCRIPTION_LLM_ROW_SQL}) AS has_sub
+           FROM thermite_llm_requests t
+           LEFT JOIN thermite_providers p ON p.id = t.provider_id
+          WHERE t.run_id = $1
+            AND t.attempt_id = ANY($2::text[])
+          GROUP BY t.attempt_id`,
+        [runId, [...attemptIds]],
+      )
+      .catch(() => []);
+    for (const row of rows) {
+      const priced = Number(row.priced_count) > 0;
+      const raw = row.effective_cost_usd === null ? null : Number(row.effective_cost_usd);
+      const effectiveCostUsd =
+        priced && raw !== null && Number.isFinite(raw) && raw >= 0
+          ? Math.round(raw * 1e6) / 1e6
+          : null;
+      out.set(String(row.attempt_id), {
+        effectiveCostUsd,
+        hasSubscriptionRows: Boolean(row.has_sub),
+      });
+    }
+    return out;
+  };
+  const applyEffectiveUsageCost = (
+    usage: M.UsageTotals | undefined,
+    rollup: CostRollup | undefined,
+    modelSubCost: boolean,
+    fallbackModel?: Readonly<{
+      modelId?: S;
+      providerId?: S;
+      providerKind?: S;
+    }>,
+    providersById?: ReadonlyMap<S, ProviderRecord>,
+  ): M.UsageTotals | undefined => {
+    if (!usage) return undefined;
+    if (rollup) {
+      if (!rollup.hasSubscriptionRows) return usage;
+      if (modelSubCost) {
+        const base = usage.costUsd;
+        const nextCost =
+          rollup.effectiveCostUsd !== null
+            ? base !== null && Number.isFinite(base)
+              ? Math.max(base, rollup.effectiveCostUsd)
+              : rollup.effectiveCostUsd
+            : base;
+        return nextCost === usage.costUsd ? usage : { ...usage, costUsd: nextCost };
+      }
+      return rollup.effectiveCostUsd === usage.costUsd
+        ? usage
+        : { ...usage, costUsd: rollup.effectiveCostUsd };
+    }
+    const prov = fallbackModel?.providerId
+      ? providersById?.get(fallbackModel.providerId)
+      : undefined;
+    const isSub = isSubscriptionPlanProvider({
+      authKind: prov?.authKind ?? null,
+      apiShape: prov?.apiShape ?? null,
+      providerKind: fallbackModel?.providerKind ?? prov?.kind ?? null,
+    });
+    if (!isSub) return usage;
+    if (!modelSubCost) {
+      return usage.costUsd === null ? usage : { ...usage, costUsd: null };
+    }
+    if (usage.costUsd !== null && usage.costUsd > 0) return usage;
+    const est = estimateApiModelCostUsd(fallbackModel?.modelId, {
+      tokensIn: usage.inputTokens,
+      tokensOut: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      applyLongContext: usage.calls <= 1,
+    });
+    if (est === null) return usage;
+    const rounded = Math.round(est * 1e6) / 1e6;
+    return rounded === usage.costUsd ? usage : { ...usage, costUsd: rounded };
+  };
   const toRun = (
     r: M.RunState,
     ctx: {
@@ -1434,6 +1595,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       campaigns: ReadonlyMap<S, CampaignMeta>;
       machineNames: ReadonlyMap<S, S>;
       providersById: ReadonlyMap<S, ProviderRecord>;
+      effectiveCostByRunId?: ReadonlyMap<S, CostRollup>;
+      modelSubscriptionCostWithApiPricing?: boolean;
       pluginProgress?: CampaignProgressOut;
       pluginProgressResolved?: boolean;
     },
@@ -1560,6 +1723,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         : undefined;
     }
     const activeModel = resolveActiveModel(r, runAttempts, providersById);
+    const effectiveUsage = applyEffectiveUsageCost(
+      r.usage,
+      ctx.effectiveCostByRunId?.get(runId),
+      ctx.modelSubscriptionCostWithApiPricing ?? true,
+      activeModel
+        ? {
+            modelId: activeModel.modelId,
+            providerId: activeModel.providerId,
+            providerKind: activeModel.providerKind,
+          }
+        : undefined,
+      providersById,
+    );
 
     return {
       runId,
@@ -1588,7 +1764,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(assignedDeviceLabel ? { assignedDeviceLabel } : {}),
       ...(r.config.models ? { models: r.config.models } : {}),
       ...(activeModel ? { activeModel } : {}),
-      ...(r.usage ? { usage: r.usage } : {}),
+      ...(effectiveUsage ? { usage: effectiveUsage } : {}),
       ...(r.bootstrap
         ? (() => {
             const { proposal, ...bRest } = r.bootstrap;
@@ -1712,6 +1888,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     );
     if (!sec || sec === "registries") {
       settings.registries = resolveSystemRegistriesSettings(settings.registries);
+    }
+    if (!sec || sec === PRICING_SETTING_KEY) {
+      const resolvedPricing = resolvePricingSettings(settings[PRICING_SETTING_KEY]);
+      localPricingSettings = resolvedPricing;
+      settings[PRICING_SETTING_KEY] = resolvedPricing;
     }
     if (!sec || sec === AGENT_EXTENSION_APPROVALS_SETTING_KEY) {
       settings[AGENT_EXTENSION_APPROVALS_SETTING_KEY] = deps.getAgentExtensionApprovals
@@ -3324,11 +3505,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           (!s || r.status === s) &&
           (archived === undefined || (r.archivedAt !== undefined) === archived),
       ).slice(0, limit ?? 1e9);
-      const [campaigns, machineNames, providersById] = await Promise.all([
+      const pricingSettings = await loadPricingSettings();
+      const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
+      const runIds = runs.map((r) => r.runId);
+      const [campaigns, machineNames, providersById, effectiveCostByRunId] = await Promise.all([
         loadCampaignMeta(c),
         loadMachineNames(),
         loadProvidersById(),
-        hydrateRunCreatedAt(runs.map((r) => r.runId)),
+        loadEffectiveRunCostByRunId(runIds, modelSubCost),
+        hydrateRunCreatedAt(runIds),
       ]);
       const pluginProg = await Prog.resolvePluginProgressMap(
         runs,
@@ -3341,6 +3526,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         campaigns,
         machineNames,
         providersById,
+        effectiveCostByRunId,
+        modelSubscriptionCostWithApiPricing: modelSubCost,
         pluginProgressResolved: true,
       };
       return {
@@ -3350,15 +3537,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "runs.get": async ({ runId }, { nowMs }) => {
       const curState = st();
       const r = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const [campaigns, machineNames, providersById, kbRows] = await Promise.all([
-        loadCampaignMeta(r.campaignId),
-        loadMachineNames(),
-        loadProvidersById(),
-        r.mode === "research"
-          ? q`SELECT id,kind,ref,title FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY id DESC LIMIT 80`
-          : Promise.resolve([]),
-        hydrateRunCreatedAt([runId]),
-      ]);
+      const pricingSettings = await loadPricingSettings();
+      const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
+      const [campaigns, machineNames, providersById, effectiveCostByRunId, kbRows] =
+        await Promise.all([
+          loadCampaignMeta(r.campaignId),
+          loadMachineNames(),
+          loadProvidersById(),
+          loadEffectiveRunCostByRunId([runId], modelSubCost),
+          r.mode === "research"
+            ? q`SELECT id,kind,ref,title FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY id DESC LIMIT 80`
+            : Promise.resolve([]),
+          hydrateRunCreatedAt([runId]),
+        ]);
       const activeJobByLane = new Map<S, S>();
       for (const j of Object.values(curState.jobs)) {
         if (j.runId === runId && j.laneId && (j.status === "running" || j.status === "cancelling"))
@@ -3595,6 +3786,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           campaigns,
           machineNames,
           providersById,
+          effectiveCostByRunId,
+          modelSubscriptionCostWithApiPricing: modelSubCost,
           pluginProgress: detailProg.campaignProgress,
           pluginProgressResolved: true,
         }),
@@ -5321,9 +5514,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       const start = offset ?? 0;
       const arr = limit !== undefined ? list.slice(start, start + limit) : list.slice(start);
-      const [campaigns, evRows] = await Promise.all([
+      const pricingSettings = await loadPricingSettings();
+      const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
+      const [campaigns, evRows, providersById, effectiveCostByAtt] = await Promise.all([
         loadCampaignMeta(run.campaignId),
         q`SELECT type, payload->>'attemptId' AS attempt_id, payload->>'jobId' AS job_id, at FROM thermite_events WHERE run_id=${runId} AND type IN ('attempt.submitted','job.dispatched','job.finished')`,
+        loadProvidersById(),
+        loadEffectiveAttemptCostByRun(
+          runId,
+          arr.map((a) => a.attemptId),
+          modelSubCost,
+        ),
       ]);
       const createdAtMsByAtt = new Map<S, number>();
       const jobDispatchedAt = new Map<S, number>();
@@ -5450,6 +5651,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ideaId?: S;
             targetGoalIds?: readonly S[];
           };
+          const effectiveAttemptUsage = applyEffectiveUsageCost(
+            a.usage,
+            effectiveCostByAtt.get(a.attemptId),
+            modelSubCost,
+            a.model
+              ? {
+                  modelId: a.model.modelId,
+                  providerId: a.model.providerId,
+                }
+              : undefined,
+            providersById,
+          );
           return {
             attemptId: a.attemptId,
             runId: a.runId,
@@ -5470,7 +5683,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(a.verdict?.summary !== undefined ? { verdictSummary: a.verdict.summary } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
             ...(a.model !== undefined ? { model: a.model } : {}),
-            ...(a.usage !== undefined ? { usage: a.usage } : {}),
+            ...(effectiveAttemptUsage !== undefined ? { usage: effectiveAttemptUsage } : {}),
             campaignRevision: lastVerdict?.campaignRevision ?? a.campaignRevision ?? 0,
             judgeEpoch: lastVerdict?.judgeEpoch ?? a.judgeEpoch ?? 1,
             ...(lastVerdict?.judgeDigest !== undefined
@@ -6621,6 +6834,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       let nextObs: ObservabilitySettings | null = null;
       let obsAuditScope: Record<S, unknown> | null = null;
+      let nextPricing: PricingSettings | null = null;
+      let pricingAuditScope: Record<S, unknown> | null = null;
       let nextRegistries: SystemRegistriesSettings | null = null;
       let regAuditScope: Record<S, unknown> | null = null;
       let nextApprovals: readonly AgentExtensionApprovalRecord[] | null = null;
@@ -6739,6 +6954,22 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           changedFields: Object.keys(obsPatch),
           previous: current,
           next: nextObs,
+        };
+      }
+      if (Object.hasOwn(patch, PRICING_SETTING_KEY) && patch[PRICING_SETTING_KEY] !== undefined) {
+        const pricingParsed = PricingSettingsPatchSchema.safeParse(patch[PRICING_SETTING_KEY]);
+        if (!pricingParsed.success) {
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid pricing settings patch.", {
+            issues: pricingParsed.error.issues,
+          });
+        }
+        const currentPricing = await loadPricingSettings();
+        nextPricing = resolvePricingSettings({ ...currentPricing, ...pricingParsed.data });
+        pricingAuditScope = {
+          section: PRICING_SETTING_KEY,
+          changedFields: Object.keys(pricingParsed.data),
+          previous: currentPricing,
+          next: nextPricing,
         };
       }
       if (Object.hasOwn(patch, "registries") && patch.registries !== undefined) {
@@ -6906,13 +7137,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const valueToStore =
           k === "observability" && nextObs
             ? nextObs
-            : k === "registries" && nextRegistries
-              ? nextRegistries
-              : k === AGENT_EXTENSION_APPROVALS_SETTING_KEY && nextApprovals !== null
-                ? nextApprovals
-                : k === "theme" && nextTheme !== null
-                  ? nextTheme
-                  : v;
+            : k === PRICING_SETTING_KEY && nextPricing
+              ? nextPricing
+              : k === "registries" && nextRegistries
+                ? nextRegistries
+                : k === AGENT_EXTENSION_APPROVALS_SETTING_KEY && nextApprovals !== null
+                  ? nextApprovals
+                  : k === "theme" && nextTheme !== null
+                    ? nextTheme
+                    : v;
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(valueToStore)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       }
       if (nextObs) {
@@ -6920,6 +7153,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         deps.onObservabilitySettingsUpdated?.(nextObs);
         if (obsAuditScope) {
           await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.observability_update','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(obsAuditScope)}::jsonb)`;
+        }
+      }
+      if (nextPricing) {
+        localPricingSettings = nextPricing;
+        deps.onPricingSettingsUpdated?.(nextPricing);
+        if (pricingAuditScope) {
+          await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'settings.pricing_updated','settings:write',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(pricingAuditScope)}::jsonb)`;
         }
       }
       if (nextRegistries && regAuditScope) {
@@ -7812,7 +8052,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         auth.callerKind,
         Boolean(viaWebPairing || auth.viaWebPairing),
       );
-      return runAnalyticsQuery(q, input, scopeCtx, { nowMs });
+      const pricingSettings = await loadPricingSettings();
+      return runAnalyticsQuery(q, input, scopeCtx, {
+        nowMs,
+        modelSubscriptionCostWithApiPricing: pricingSettings.modelSubscriptionCostWithApiPricing,
+      });
     },
   };
   door = createDoorExecutor({

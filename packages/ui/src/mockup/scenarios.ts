@@ -1,6 +1,7 @@
 import type { OutputOf } from "@thermite/core/api";
 import type { GitCredentialSummary } from "@thermite/core/git";
 import type { IdeaState } from "@thermite/core/machine";
+import { DEFAULT_PRICING_SETTINGS, type PricingSettings } from "@thermite/core/providers";
 import {
   DEFAULT_SYSTEM_REGISTRIES,
   type SystemRegistriesSettings,
@@ -171,6 +172,7 @@ export interface MockControlState {
       avatar?: Record<string, string> | null;
     };
     registries: SystemRegistriesSettings;
+    pricing: PricingSettings;
     observability: {
       retentionDays: number;
       maxJobLogBytes: number;
@@ -350,6 +352,7 @@ function defaultSettings(): MockControlState["settings"] {
       plugins: { enabled: true, url: DEFAULT_SYSTEM_REGISTRIES.plugins },
       updates: { enabled: true, url: DEFAULT_SYSTEM_REGISTRIES.updates },
     },
+    pricing: { ...DEFAULT_PRICING_SETTINGS },
     observability: {
       retentionDays: DEFAULT_LOG_RETENTION_DAYS,
       maxJobLogBytes: DEFAULT_MAX_JOB_LOG_BYTES,

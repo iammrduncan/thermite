@@ -219,6 +219,15 @@ export {
   WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 export type {
+  PricingSettings,
+  PricingSettingsPatch,
+} from "@thermite/core/providers";
+export {
+  DEFAULT_PRICING_SETTINGS,
+  PRICING_SETTING_KEY,
+  resolvePricingSettings,
+} from "@thermite/core/providers";
+export type {
   ControlUpdateChannel,
   RegistryEntrySetting,
   RegistryEntrySettingPatch,

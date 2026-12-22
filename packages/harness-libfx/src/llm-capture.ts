@@ -65,6 +65,7 @@ export type LlmCaptureMeta = Readonly<{
   apiShape: string;
   purpose?: string;
   defaultCostUsd?: number | null;
+  resolveCostUsd?: (usage: ScannedSseUsage | null) => number | null;
 }>;
 
 export type LlmCaptureFetchOptions = Readonly<{
@@ -834,7 +835,9 @@ function buildRecord(
     safeHeaders?: Readonly<Record<string, string>>;
   },
 ): LlmExchangeRecord {
-  const costUsd = fields.usage?.costUsd ?? meta.defaultCostUsd ?? null;
+  const costUsd = meta.resolveCostUsd
+    ? meta.resolveCostUsd(fields.usage)
+    : (fields.usage?.costUsd ?? meta.defaultCostUsd ?? null);
   const rawServerMs = fields.usage?.serverCompletionMs;
   const serverCompletionMs =
     typeof rawServerMs === "number" && Number.isFinite(rawServerMs) && rawServerMs > 0

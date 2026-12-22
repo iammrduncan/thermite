@@ -103,6 +103,11 @@ import {
   type Zone,
 } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import {
+  PRICING_SETTING_KEY,
+  type PricingSettings,
+  resolvePricingSettings,
+} from "@thermite/core/providers";
 import type { SystemRegistryKey } from "@thermite/core/registries";
 import {
   DEFAULT_AGENT_TRACE_TURN_MAX_BYTES,
@@ -2055,6 +2060,24 @@ export async function bootControlRuntime(
       }
     }
     const getObservabilitySettings = (): ObservabilitySettings => observabilitySettings;
+    let pricingSettings: PricingSettings = resolvePricingSettings();
+    {
+      const [pricingRow] = await sql<{ value: unknown }>`
+        SELECT value FROM thermite_settings WHERE section = ${PRICING_SETTING_KEY}
+      `.catch(() => []);
+      if (pricingRow) {
+        let parsed: unknown = pricingRow.value;
+        if (typeof parsed === "string") {
+          try {
+            parsed = JSON.parse(parsed);
+          } catch {
+            parsed = undefined;
+          }
+        }
+        pricingSettings = resolvePricingSettings(parsed);
+      }
+    }
+    const getPricingSettings = (): PricingSettings => pricingSettings;
 
     // 6. Connect NATS (bounded startup retry), reload synced users.conf, & provision JetStream streams
     let rawBus: ControlBus;
@@ -2111,6 +2134,7 @@ export async function bootControlRuntime(
     const llmExchangeStore = createLlmExchangeStore({
       sql,
       getSettings: getObservabilitySettings,
+      getPricingSettings,
       now: () => clock.now(),
       onDegraded: (msg) => log(msg),
     });
@@ -2123,6 +2147,7 @@ export async function bootControlRuntime(
     const telemetryStore = createTelemetryQueryStore({
       sql,
       getSettings: getObservabilitySettings,
+      getPricingSettings,
       now: () => clock.now(),
     });
     const coordinatorOwnedJobs = new Set<string>();
@@ -4145,6 +4170,8 @@ export async function bootControlRuntime(
         ...(campaignId ? { campaignId } : {}),
         scratchDir: join(scratchDir, sanitizeId(runId, "run")),
         fetch: opts.fetch,
+        getModelSubscriptionCostWithApiPricing: () =>
+          getPricingSettings().modelSubscriptionCostWithApiPricing,
         onLlmExchange: (exchange) => {
           llmExchangeStore.record(exchange);
           metricRollupWriter.recordLlmExchange({
@@ -9464,6 +9491,10 @@ export async function bootControlRuntime(
       getObservabilitySettings,
       onObservabilitySettingsUpdated: (next) => {
         observabilitySettings = next;
+      },
+      getPricingSettings,
+      onPricingSettingsUpdated: (next) => {
+        pricingSettings = next;
       },
       getAgentExtensionApprovals,
       pluginHost: pluginHostProxy,

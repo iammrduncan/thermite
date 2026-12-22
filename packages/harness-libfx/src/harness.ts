@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { runLiveSubject } from "@thermite/core/bus";
 import type * as P from "@thermite/core/plugin";
+import { resolveEffectiveModelCostUsd } from "@thermite/core/providers";
 import * as Fx from "libfx";
 import { createAnthropicMessagesFetch } from "./anthropic-shim.ts";
 import * as G from "./guards.ts";
@@ -37,6 +38,7 @@ type O2 = {
   toolOutputMaxBytes?: number;
   exposeReadToolOutput?: boolean;
   defaultStallMs?: number;
+  getModelSubscriptionCostWithApiPricing?: () => boolean;
 };
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
 
@@ -173,10 +175,20 @@ function safeEmitLlmExchange(cb: LlmExchangeCallback | undefined, record: LlmExc
     // Capture callbacks must never throw back into the LLM turn.
   }
 }
+type CostResolver = (
+  usage: Readonly<{
+    tokensIn?: number | null;
+    tokensOut?: number | null;
+    cacheReadTokens?: number | null;
+    cacheWriteTokens?: number | null;
+    costUsd?: number | null;
+  }> | null,
+) => number | null;
 function backfillExchangeUsage(
   ex: LlmExchangeRecord,
   scanned: ScannedSseUsage | null,
   native: NativeModelUsage | null | undefined,
+  resolveCostUsd?: CostResolver,
 ): LlmExchangeRecord {
   if (ex.tokensIn > 0 || ex.tokensOut > 0) return ex;
   const tokensIn = nnUsageInt(scanned?.tokensIn ?? native?.inputTokens);
@@ -187,7 +199,16 @@ function backfillExchangeUsage(
     ex.cacheWriteTokens || nnUsageInt(scanned?.cacheWriteIn ?? native?.cacheWriteTokens);
   const reasoningTokens =
     ex.reasoningTokens || nnUsageInt(scanned?.reasoning ?? native?.reasoningTokens);
-  const costUsd = ex.costUsd ?? scanned?.costUsd ?? null;
+  const reportedCostUsd = ex.costUsd ?? scanned?.costUsd ?? null;
+  const costUsd = resolveCostUsd
+    ? resolveCostUsd({
+        tokensIn,
+        tokensOut,
+        cacheReadTokens,
+        cacheWriteTokens,
+        costUsd: reportedCostUsd,
+      })
+    : reportedCostUsd;
   if (
     tokensIn === 0 &&
     tokensOut === 0 &&
@@ -212,18 +233,24 @@ function flushPendingExchange(
   st: SessionState,
   onExchange: LlmExchangeCallback | undefined,
   native?: NativeModelUsage | null,
+  resolveCostUsd?: CostResolver,
 ): void {
   const pending = st.pendingExchange;
   if (!pending) return;
   st.pendingExchange = null;
-  const enriched = backfillExchangeUsage(pending, st.scanned, native ?? st.lastNativeUsage);
+  const enriched = backfillExchangeUsage(
+    pending,
+    st.scanned,
+    native ?? st.lastNativeUsage,
+    resolveCostUsd,
+  );
   safeEmitLlmExchange(onExchange, enriched);
 }
 function createHookHandler(
   st: SessionState,
   countTokens: (n: number) => void,
   prov: HookProv,
-  defaultCostUsd: number | null,
+  resolveCostUsd: CostResolver,
   onExchange?: LlmExchangeCallback,
 ) {
   const timings = new Map<number, { t0: number; out: number | null; p: Purpose }>();
@@ -242,7 +269,7 @@ function createHookHandler(
       if (timings.size === 0) st.currentPurpose = "agent";
       const [s, n] = [st.scanned, ev.data.usage];
       if (st.pendingExchange) {
-        flushPendingExchange(st, onExchange, n ?? null);
+        flushPendingExchange(st, onExchange, n ?? null, resolveCostUsd);
         st.lastNativeUsage = null;
       } else {
         st.lastNativeUsage = n ?? null;
@@ -254,15 +281,23 @@ function createHookHandler(
       const purpose = t?.p ?? "agent";
       const firstTokenMs = t && t.out !== null ? Math.max(0, Math.round(t.out - t.t0)) : null;
       const callMs = t ? Math.max(0, Math.round(ev.timestamp - t.t0)) : null;
+      const cachedIn = s?.cachedIn ?? n?.cacheReadTokens ?? null;
+      const cacheWriteIn = s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null;
       const u1 = { at: new Date(ev.timestamp).toISOString(), calls: 1, tokensIn, tokensOut };
-      const u2 = { purpose, cachedIn: s?.cachedIn ?? n?.cacheReadTokens ?? null, firstTokenMs };
+      const u2 = { purpose, cachedIn, firstTokenMs };
       const u3 = {
-        cacheWriteIn: s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null,
+        cacheWriteIn,
         callMs,
         ...(s?.serverCompletionMs != null ? { serverCompletionMs: s.serverCompletionMs } : {}),
       };
       const reasoning = s?.reasoning ?? n?.reasoningTokens ?? null;
-      const costUsd = s?.costUsd ?? defaultCostUsd;
+      const costUsd = resolveCostUsd({
+        tokensIn,
+        tokensOut,
+        cacheReadTokens: cachedIn,
+        cacheWriteTokens: cacheWriteIn,
+        costUsd: s?.costUsd ?? null,
+      });
       st.emit?.({
         type: "model_usage",
         usage: { ...u1, ...u2, ...u3, reasoning, costUsd, ...prov },
@@ -302,6 +337,18 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   };
   let sessionId = spec.sessionId;
   const defaultCostUsd = spec.provider.authKind === "local_http" ? 0 : null;
+  const resolveCallCostUsd: CostResolver = (usage) =>
+    resolveEffectiveModelCostUsd({
+      reportedCostUsd: usage?.costUsd ?? null,
+      modelId: spec.model.id,
+      authKind: spec.provider.authKind,
+      apiShape: spec.provider.apiShape,
+      tokensIn: usage?.tokensIn ?? 0,
+      tokensOut: usage?.tokensOut ?? 0,
+      cacheReadTokens: usage?.cacheReadTokens ?? 0,
+      cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+      modelSubscriptionCostWithApiPricing: opts.getModelSubscriptionCostWithApiPricing?.() ?? true,
+    });
   const queued: { id: string; text: string }[] = [];
   const countTokens = (n: number) => {
     if (st.counted || n <= 0) return;
@@ -311,7 +358,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const pName = safeName(spec.provider.id);
   const { route, baseUrl, isGw } = buildRouteFetch(spec, opts, pName, st);
   const guardedFetch: Fx.FxFetch = async (input, init) => {
-    flushPendingExchange(st, opts.onLlmExchange);
+    flushPendingExchange(st, opts.onLlmExchange, undefined, resolveCallCostUsd);
     if (st.scanned) countTokens((st.scanned.tokensIn ?? 0) + (st.scanned.tokensOut ?? 0));
     const g = st.guard;
     g?.beforeModelCall();
@@ -344,12 +391,17 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
             st.lastNativeUsage ||
             (st.scanned && ((st.scanned.tokensIn ?? 0) > 0 || (st.scanned.tokensOut ?? 0) > 0))
           ) {
-            const enriched = backfillExchangeUsage(exchange, st.scanned, st.lastNativeUsage);
+            const enriched = backfillExchangeUsage(
+              exchange,
+              st.scanned,
+              st.lastNativeUsage,
+              resolveCallCostUsd,
+            );
             st.lastNativeUsage = null;
             safeEmitLlmExchange(targetOnExchange, enriched);
             return;
           }
-          flushPendingExchange(st, targetOnExchange);
+          flushPendingExchange(st, targetOnExchange, undefined, resolveCallCostUsd);
           st.pendingExchange = exchange;
         },
         meta: () => ({
@@ -365,6 +417,18 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
           apiShape: spec.provider.apiShape,
           purpose: st.currentPurpose,
           defaultCostUsd,
+          resolveCostUsd: (u) =>
+            resolveCallCostUsd(
+              u
+                ? {
+                    tokensIn: u.tokensIn,
+                    tokensOut: u.tokensOut,
+                    cacheReadTokens: u.cachedIn,
+                    cacheWriteTokens: u.cacheWriteIn,
+                    costUsd: u.costUsd,
+                  }
+                : null,
+            ),
         }),
       });
     }
@@ -437,7 +501,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     ...(ef ? { effort: ef } : {}),
   };
   const hooks = {
-    onEvent: createHookHandler(st, countTokens, prov, defaultCostUsd, opts.onLlmExchange),
+    onEvent: createHookHandler(st, countTokens, prov, resolveCallCostUsd, opts.onLlmExchange),
   };
   const shared = { ...s1, fetch: guardedFetch, hooks, model };
   const subCreds = async (): Promise<Creds> => {
@@ -698,7 +762,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                 }
               }
             } finally {
-              flushPendingExchange(st, opts.onLlmExchange);
+              flushPendingExchange(st, opts.onLlmExchange, undefined, resolveCallCostUsd);
               st.turn = st.guard = st.emit = st.onModelStepSuccess = st.lastTransportError = null;
               st.lastNativeUsage = null;
               st.modelCallEntered = false;
@@ -737,7 +801,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     },
     close: async () => {
       try {
-        flushPendingExchange(st, opts.onLlmExchange);
+        flushPendingExchange(st, opts.onLlmExchange, undefined, resolveCallCostUsd);
         await engine.close();
       } finally {
         if (ownsBufferStore) bufferStore.clear();

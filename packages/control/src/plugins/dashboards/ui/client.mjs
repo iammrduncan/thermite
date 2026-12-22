@@ -222,7 +222,64 @@ function inferMeasureUnit(alias, widgetUnit, row) {
   return widgetUnit || "";
 }
 
-function formatDimensionValue(dim, raw, labelMaps) {
+export function buildDashboardLabelMaps({ machines, runs, campaigns, providers } = {}) {
+  const machineNameById = {};
+  if (Array.isArray(machines)) {
+    for (const m of machines) {
+      if (m?.machineId && m?.name) machineNameById[m.machineId] = m.name;
+    }
+  }
+  const campaignNameById = {};
+  if (Array.isArray(campaigns)) {
+    for (const c of campaigns) {
+      const cid = c?.campaignId || c?.id;
+      const cname = typeof c?.name === "string" ? c.name.trim() : "";
+      if (cid && cname) campaignNameById[cid] = cname;
+    }
+  }
+  const runNameById = {};
+  if (Array.isArray(runs)) {
+    const baseNameCounts = new Map();
+    const entries = [];
+    for (const r of runs) {
+      if (!r?.runId) continue;
+      const rawName =
+        (typeof r.campaignName === "string" && r.campaignName.trim()) ||
+        (typeof r.name === "string" && r.name.trim()) ||
+        (r.campaignId && campaignNameById[r.campaignId]) ||
+        "";
+      if (r.campaignId && rawName && !campaignNameById[r.campaignId]) {
+        campaignNameById[r.campaignId] = rawName;
+      }
+      if (rawName) {
+        baseNameCounts.set(rawName, (baseNameCounts.get(rawName) || 0) + 1);
+      }
+      entries.push({ runId: r.runId, rawName, campaignId: r.campaignId });
+    }
+    for (const { runId, rawName, campaignId } of entries) {
+      if (rawName) {
+        const dupCount = baseNameCounts.get(rawName) || 0;
+        const shortId = runId.length > 4 ? runId.slice(-4) : runId;
+        runNameById[runId] = dupCount > 1 ? `${rawName} (${shortId})` : rawName;
+      } else if (campaignId && campaignNameById[campaignId]) {
+        runNameById[runId] = campaignNameById[campaignId];
+      } else {
+        runNameById[runId] = runId;
+      }
+    }
+  }
+  const providerNameById = {};
+  if (Array.isArray(providers)) {
+    for (const p of providers) {
+      if (p?.id && typeof p?.name === "string" && p.name.trim()) {
+        providerNameById[p.id] = p.name.trim();
+      }
+    }
+  }
+  return { machineNameById, runNameById, campaignNameById, providerNameById };
+}
+
+export function formatDimensionValue(dim, raw, labelMaps) {
   if (raw === null || raw === undefined || raw === "") return "—";
   const s = String(raw);
   if (dim === "machine_id" && labelMaps?.machineNameById?.[s]) {
@@ -230,6 +287,12 @@ function formatDimensionValue(dim, raw, labelMaps) {
   }
   if (dim === "run_id" && labelMaps?.runNameById?.[s]) {
     return labelMaps.runNameById[s];
+  }
+  if (dim === "campaign_id" && labelMaps?.campaignNameById?.[s]) {
+    return labelMaps.campaignNameById[s];
+  }
+  if (dim === "provider" && labelMaps?.providerNameById?.[s]) {
+    return labelMaps.providerNameById[s];
   }
   if (dim === "source" && METRIC_SOURCE_LABELS[s]) {
     return METRIC_SOURCE_LABELS[s];
@@ -241,7 +304,10 @@ function formatMetricValue(val, unit) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
   const n = Number(val);
   if (unit === "usd") {
-    return n >= 100 ? `$${n.toFixed(0)}` : `$${n.toFixed(2)}`;
+    const abs = Math.abs(n);
+    if (abs >= 100) return `$${n.toFixed(0)}`;
+    if (abs > 0 && abs < 0.01) return `$${n.toFixed(4)}`;
+    return `$${n.toFixed(2)}`;
   }
   if (unit === "%") {
     return `${Number(n.toFixed(1))}%`;
@@ -262,6 +328,7 @@ function formatMetricValue(val, unit) {
     return `${Math.round(n)} B`;
   }
   const abs = Math.abs(n);
+  if (abs >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, "")}B`;
   if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   if (abs >= 10_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
   if (Number.isInteger(n)) return n.toLocaleString("en-US");
@@ -321,7 +388,10 @@ function formatWidgetSubtitle(w) {
   return `${w.dataset} · ${mText}${grp}`;
 }
 
-function toneForCategory(rawLabel) {
+const SEMANTIC_TONE_DIMENSIONS = new Set(["outcome", "status", "level"]);
+
+function toneForCategory(dim, rawLabel) {
+  if (!SEMANTIC_TONE_DIMENSIONS.has(dim)) return undefined;
   const s = String(rawLabel || "").toLowerCase();
   if (
     s.includes("improve") ||
@@ -335,7 +405,13 @@ function toneForCategory(rawLabel) {
   if (s.includes("fail") || s.includes("error") || s.includes("reject") || s.includes("crash")) {
     return "wrong";
   }
-  if (s.includes("warn") || s.includes("hold") || s.includes("discard") || s.includes("need")) {
+  if (
+    s.includes("warn") ||
+    s.includes("hold") ||
+    s.includes("discard") ||
+    s.includes("need") ||
+    s.includes("regress")
+  ) {
     return "needs";
   }
   if (s.includes("run") || s.includes("work") || s.includes("pend")) {
@@ -595,11 +671,15 @@ function makeDashboardsWorkbench(rt) {
       const hasBuckets = rows.some((r) => r[bucketKey] !== undefined && r[bucketKey] !== null);
       if (hasBuckets && groupBy.length === 1) {
         const dim = groupBy[0];
-        const primaryAlias = measures[0]?.alias;
+        const primaryMeasure = measures[0];
+        const primaryAlias = primaryMeasure?.alias;
+        const fillMissingWithZero =
+          primaryMeasure?.agg === "sum" || primaryMeasure?.agg === "count";
         const bucketSet = [];
         const seenB = new Set();
         const groupSet = [];
         const seenG = new Set();
+        const groupTotals = new Map();
         const matrix = new Map();
         for (const r of rows) {
           const b = Number(r[bucketKey]);
@@ -612,15 +692,20 @@ function makeDashboardsWorkbench(rt) {
             seenG.add(g);
             groupSet.push(g);
           }
-          matrix.set(`${g}\0${b}`, r[primaryAlias] != null ? Number(r[primaryAlias]) : null);
+          const v = r[primaryAlias] != null ? Number(r[primaryAlias]) : null;
+          matrix.set(`${g}\0${b}`, v);
+          if (v !== null && Number.isFinite(v)) {
+            groupTotals.set(g, (groupTotals.get(g) ?? 0) + v);
+          }
         }
         bucketSet.sort((a, b) => a - b);
+        groupSet.sort((a, b) => (groupTotals.get(b) ?? 0) - (groupTotals.get(a) ?? 0));
         const labels = bucketSet.map((b) => formatBucketLabel(b, timeRange));
         const datasets = groupSet.slice(0, 6).map((g) => ({
           label: formatDimensionValue(dim, g, labelMaps),
           rawKey: g,
-          tone: toneForCategory(g),
-          data: bucketSet.map((b) => matrix.get(`${g}\0${b}`) ?? null),
+          tone: toneForCategory(dim, g),
+          data: bucketSet.map((b) => matrix.get(`${g}\0${b}`) ?? (fillMissingWithZero ? 0 : null)),
         }));
         return {
           type: "line",
@@ -690,7 +775,7 @@ function makeDashboardsWorkbench(rt) {
       }
       const datasets = sVals.slice(0, 8).map((s) => ({
         label: formatDimensionValue(seriesDim, s, labelMaps),
-        tone: toneForCategory(s),
+        tone: toneForCategory(seriesDim, s),
         data: xVals.map((x) => lookup.get(`${s}\0${x}`) ?? 0),
       }));
       return {
@@ -790,15 +875,18 @@ function makeDashboardsWorkbench(rt) {
           return;
         }
 
+        const windowBucketSec = defaultBucketSecForWindow(timeRange);
+        const effectiveBucketSec =
+          widget.timeBucketSec !== undefined
+            ? Math.min(widget.timeBucketSec, windowBucketSec)
+            : widget.type === "line"
+              ? windowBucketSec
+              : undefined;
         const spec = {
           dataset: widget.dataset,
           measures: widget.measures,
           groupBy: widget.groupBy || [],
-          ...(widget.timeBucketSec !== undefined
-            ? { timeBucketSec: widget.timeBucketSec }
-            : widget.type === "line"
-              ? { timeBucketSec: defaultBucketSecForWindow(timeRange) }
-              : {}),
+          ...(effectiveBucketSec !== undefined ? { timeBucketSec: effectiveBucketSec } : {}),
           filters: widget.filters || [],
           orderBy: widget.orderBy || [],
           limit: widget.limit ?? 100,
@@ -913,11 +1001,14 @@ function makeDashboardsWorkbench(rt) {
                   isLlm && entry.requestId ? entry.requestId : entry.runId || entry.source || "";
                 const canClick = Boolean(interactive && onDrillDown && drillKey && drillVal);
                 const sourceCell = isLlm
-                  ? entry.modelId || entry.providerId || "llm_request"
+                  ? entry.modelId ||
+                    formatDimensionValue("provider", entry.providerId, labelMaps) ||
+                    "llm_request"
                   : `${entry.source}·${entry.stream}`;
                 const meta = entry.meta || {};
                 const tokTotal = meta.totalTokens ?? meta.total_tokens;
                 const dur = entry.durationMs ?? meta.durationMs ?? meta.duration_ms;
+                const costVal = meta.costUsd ?? meta.cost_usd;
                 const metricsParts = [];
                 if (tokTotal != null && Number.isFinite(Number(tokTotal))) {
                   metricsParts.push(`${formatMetricValue(Number(tokTotal), "tokens")} tok`);
@@ -925,16 +1016,22 @@ function makeDashboardsWorkbench(rt) {
                 if (dur != null && Number.isFinite(Number(dur))) {
                   metricsParts.push(formatMetricValue(Number(dur), "ms"));
                 }
+                if (costVal != null && Number.isFinite(Number(costVal))) {
+                  metricsParts.push(formatMetricValue(Number(costVal), "usd"));
+                }
                 const metricsCell =
                   metricsParts.length > 0
                     ? metricsParts.join(" · ")
                     : entry.outcome || entry.level || "—";
                 const contentCell = entry.contentPreview || entry.message || "—";
+                const runDisplay = entry.runId
+                  ? formatDimensionValue("run_id", entry.runId, labelMaps)
+                  : "—";
 
                 const cellMap = {
                   time: formatShortTime(entry.atMs, showDate),
                   source: sourceCell,
-                  run: entry.runId || "—",
+                  run: runDisplay,
                   metrics: metricsCell,
                   content: contentCell,
                 };
@@ -960,7 +1057,12 @@ function makeDashboardsWorkbench(rt) {
                       "td",
                       {
                         key: col,
-                        title: col === "content" ? contentCell : undefined,
+                        title:
+                          col === "content"
+                            ? contentCell
+                            : col === "run" && entry.runId && runDisplay !== entry.runId
+                              ? entry.runId
+                              : undefined,
                         className:
                           col === "content"
                             ? "max-w-[380px] truncate font-sans text-foreground px-2 py-1.5"
@@ -1098,6 +1200,10 @@ function makeDashboardsWorkbench(rt) {
                       "td",
                       {
                         key: col,
+                        title:
+                          !isMeasure && raw != null && formatted !== String(raw)
+                            ? String(raw)
+                            : undefined,
                         className:
                           ci === 0
                             ? "font-semibold whitespace-nowrap text-foreground px-2 py-1.5"
@@ -1217,7 +1323,12 @@ function makeDashboardsWorkbench(rt) {
               {
                 key: `${idx}-${lbl}`,
                 type: "button",
-                onClick: () => onDrillDown(chartSpec.drillKey, lbl, widget.drilldown?.source),
+                onClick: () =>
+                  onDrillDown(
+                    chartSpec.drillKey,
+                    chartSpec.rawLabels?.[idx] ?? lbl,
+                    widget.drilldown?.source,
+                  ),
                 className:
                   "block w-full rounded-xs p-0.5 text-left transition-colors hover:bg-muted/60",
               },
@@ -1237,6 +1348,7 @@ function makeDashboardsWorkbench(rt) {
     timeRange,
     chartsState,
     savedViews,
+    labelMaps,
   }) {
     const initIsQuery = initialWidget?.type === "table" && initialWidget?.tableMode === "query";
     const [title, setTitle] = useState("");
@@ -1798,6 +1910,7 @@ function makeDashboardsWorkbench(rt) {
                   interactive: false,
                   chartsState,
                   savedViews,
+                  labelMaps,
                 })
               : null,
           ),
@@ -2273,7 +2386,12 @@ function makeDashboardsWorkbench(rt) {
     const [pendingDelete, setPendingDelete] = useState(null);
     const [statusNotice, setStatusNotice] = useState("");
 
-    const [labelMaps, setLabelMaps] = useState({ machineNameById: {}, runNameById: {} });
+    const [labelMaps, setLabelMaps] = useState({
+      machineNameById: {},
+      runNameById: {},
+      campaignNameById: {},
+      providerNameById: {},
+    });
 
     const initialDeepLinkRef = useRef(readDashboardQueryParam(ctx?.query));
 
@@ -2297,6 +2415,26 @@ function makeDashboardsWorkbench(rt) {
       }
     }, [client]);
 
+    const refreshLabelMaps = useCallback(() => {
+      void Promise.allSettled([
+        client.call("machines.list", {}),
+        client.call("runs.list", { limit: 200 }),
+        client.call("campaigns.list", {}),
+        client.call("providers.list", {}),
+      ]).then(([machinesRes, runsRes, campaignsRes, providersRes]) => {
+        setLabelMaps(
+          buildDashboardLabelMaps({
+            machines: machinesRes.status === "fulfilled" ? machinesRes.value?.machines : undefined,
+            runs: runsRes.status === "fulfilled" ? runsRes.value?.runs : undefined,
+            campaigns:
+              campaignsRes.status === "fulfilled" ? campaignsRes.value?.campaigns : undefined,
+            providers:
+              providersRes.status === "fulfilled" ? providersRes.value?.providers : undefined,
+          }),
+        );
+      });
+    }, [client]);
+
     useEffect(() => {
       void fetchDashboards();
       client
@@ -2307,27 +2445,12 @@ function makeDashboardsWorkbench(rt) {
         .catch(() => {
           // Saved views are optional convenience presets inside WidgetBuilderDialog.
         });
-      void Promise.allSettled([
-        client.call("machines.list", {}),
-        client.call("runs.list", { limit: 200 }),
-      ]).then(([machinesRes, runsRes]) => {
-        const machineNameById = {};
-        if (machinesRes.status === "fulfilled" && Array.isArray(machinesRes.value?.machines)) {
-          for (const m of machinesRes.value.machines) {
-            if (m?.machineId && m?.name) machineNameById[m.machineId] = m.name;
-          }
-        }
-        const runNameById = {};
-        if (runsRes.status === "fulfilled" && Array.isArray(runsRes.value?.runs)) {
-          for (const r of runsRes.value.runs) {
-            if (r?.runId) {
-              runNameById[r.runId] = r.name || r.campaignId || r.runId;
-            }
-          }
-        }
-        setLabelMaps({ machineNameById, runNameById });
-      });
-    }, [fetchDashboards, client]);
+      refreshLabelMaps();
+    }, [fetchDashboards, client, refreshLabelMaps]);
+
+    useEffect(() => {
+      if (refreshKey > 0) refreshLabelMaps();
+    }, [refreshKey, refreshLabelMaps]);
 
     // Honor deep-link changes from PluginTabContext.query (?dashboard=<id>).
     useEffect(() => {
@@ -3201,6 +3324,7 @@ function makeDashboardsWorkbench(rt) {
                   timeRange,
                   chartsState,
                   savedViews,
+                  labelMaps,
                 }),
                 h(SaveDashboardDialog, {
                   open: saveDialog.open,

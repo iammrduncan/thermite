@@ -1518,4 +1518,82 @@ describe("Track 1 F6(b): Responses API sse-usage, closed-controller guards & mod
     assert.equal(captured[0]?.tokensOut, 400);
     assert.equal(captured[0]?.serverCompletionMs, 200);
   });
+
+  it("models Codex/ChatGPT subscription cost with OpenAI API pricing by default and respects toggle OFF", async () => {
+    const fakePlanToken = [
+      Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url"),
+      Buffer.from(
+        JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_cost_1" } }),
+      ).toString("base64url"),
+      "sig",
+    ].join(".");
+
+    const makeSse = () =>
+      [
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ok" })}`,
+        `data: ${JSON.stringify({
+          type: "response.completed",
+          response: {
+            id: "resp_cost_1",
+            status: "completed",
+            usage: {
+              input_tokens: 100_000,
+              output_tokens: 10_000,
+              input_tokens_details: { cached_tokens: 80_000 },
+            },
+          },
+        })}`,
+        "",
+      ].join("\n\n");
+
+    const runCase = async (enabled: boolean) => {
+      const captured: LlmExchangeRecord[] = [];
+      const plugin = createLibfxHarnessPlugin({
+        runId: "run-sub-pricing",
+        onLlmExchange: (ex) => {
+          captured.push(ex);
+        },
+        getModelSubscriptionCostWithApiPricing: () => enabled,
+        fetch: async () =>
+          new Response(makeSse(), {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+      });
+      const session = await plugin.openSession(
+        baseSpec({
+          sessionId: `sess-sub-pricing-${enabled ? "on" : "off"}`,
+          model: { id: "gpt-6.2-sol" },
+          provider: {
+            id: "prv-codex",
+            authKind: "chatgpt_plan",
+            apiShape: "plan",
+          },
+          credentials: async () => ({
+            accessToken: fakePlanToken,
+            accountId: "acct_cost_1",
+            expiresAt: Date.now() + 3_600_000,
+          }),
+        }),
+      );
+      try {
+        const events = await collectEvents(session.runTurn("Test cost."));
+        const usageEv = events.find(
+          (e): e is Extract<HarnessEvent, { type: "model_usage" }> => e.type === "model_usage",
+        );
+        return { usageEv, captured: captured.find((ex) => ex.requestBody !== null) };
+      } finally {
+        await session.close();
+      }
+    };
+
+    // gpt-6.2-sol: 20k uncached * $2/1M ($0.04) + 80k cached * $0.10/1M ($0.008) + 10k out * $10/1M ($0.10) = $0.148
+    const onRes = await runCase(true);
+    assert.equal(onRes.usageEv?.usage.costUsd, 0.148);
+    assert.equal(onRes.captured?.costUsd, 0.148);
+
+    const offRes = await runCase(false);
+    assert.equal(offRes.usageEv?.usage.costUsd, null);
+    assert.equal(offRes.captured?.costUsd, null);
+  });
 });

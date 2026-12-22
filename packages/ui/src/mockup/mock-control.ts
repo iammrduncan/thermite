@@ -16,6 +16,7 @@ import {
 import { normalizeKbPath, validateKbPath } from "@thermite/core/kb";
 import type { IdeaState } from "@thermite/core/machine";
 import { PLUGIN_NAME_RE, SEMVER_RE } from "@thermite/core/plugin";
+import { resolvePricingSettings } from "@thermite/core/providers";
 import {
   classifyRunnerVersion,
   isVersionNewer,
@@ -2140,6 +2141,12 @@ function handleCoreAction(
           state.settings.registries,
           patch.registries as Parameters<typeof mergeSystemRegistriesSettings>[1],
         );
+      }
+      if (patch.pricing && typeof patch.pricing === "object") {
+        state.settings.pricing = resolvePricingSettings({
+          ...state.settings.pricing,
+          ...(patch.pricing as Record<string, unknown>),
+        });
       }
       if (patch.observability && typeof patch.observability === "object") {
         state.settings.observability = {

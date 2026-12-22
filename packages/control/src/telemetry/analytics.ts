@@ -1,6 +1,12 @@
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginSql } from "@thermite/core/plugin";
 import {
+  GPT6_FAMILY_TIER_PRICING,
+  type ModelApiPricing,
+  SORTED_API_MODEL_PRICING_KEYS,
+  SUBSCRIPTION_AUTH_KINDS,
+} from "@thermite/core/providers";
+import {
   ANALYTICS_BUCKET_SQL_ALIAS,
   type AnalyticsDataset,
   type AnalyticsDimension,
@@ -21,9 +27,97 @@ import { isEmptyScope, pushScopeClause, type TelemetryScopeContext } from "./sco
 export const DEFAULT_ANALYTICS_STATEMENT_TIMEOUT_MS = 5_000;
 
 const JSONB_NUMERIC_RE = "^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$";
+const SAFE_PRICING_KEY_RE = /^[a-z0-9._-]+$/;
 
 function safeJsonbNumber(textExpr: string): string {
   return `(CASE WHEN (${textExpr}) ~ '${JSONB_NUMERIC_RE}' THEN (${textExpr})::DOUBLE PRECISION END)`;
+}
+
+function escapeSqlLikeKey(key: string): string {
+  return key.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+function formatSqlNum(n: number): string {
+  if (!Number.isFinite(n) || n < 0) {
+    throw new ThermiteError("INTERNAL", `Invalid numeric pricing constant: ${String(n)}`);
+  }
+  return String(n);
+}
+
+/**
+ * Static SQL predicate identifying subscription-plan LLM rows (`api_shape = 'plan'` or a
+ * subscription provider `auth_kind`). Assumes table aliases `t` (`thermite_llm_requests`) and
+ * `p` (`LEFT JOIN thermite_providers p ON p.id = t.provider_id`).
+ */
+export const SUBSCRIPTION_LLM_ROW_SQL = `(t.api_shape = 'plan' OR p.auth_kind IN (${SUBSCRIPTION_AUTH_KINDS.map((k) => `'${k}'`).join(", ")}))`;
+
+function buildPricingRateSql(pricing: ModelApiPricing): string {
+  const cachedIn =
+    "LEAST(GREATEST(COALESCE(t.cache_read_tokens, 0), 0), GREATEST(COALESCE(t.tokens_in, 0), 0))::DOUBLE PRECISION";
+  const writeIn =
+    "LEAST(GREATEST(COALESCE(t.cache_write_tokens, 0), 0), GREATEST(COALESCE(t.tokens_in, 0) - LEAST(GREATEST(COALESCE(t.cache_read_tokens, 0), 0), GREATEST(COALESCE(t.tokens_in, 0), 0)), 0))::DOUBLE PRECISION";
+  const uncachedIn = `GREATEST(COALESCE(t.tokens_in, 0) - (${cachedIn}) - (${writeIn}), 0)::DOUBLE PRECISION`;
+  const outTok = "GREATEST(COALESCE(t.tokens_out, 0), 0)::DOUBLE PRECISION";
+  const inRate = formatSqlNum(pricing.inputPer1M);
+  const cachedRate = formatSqlNum(pricing.cachedInputPer1M);
+  const writeRate = formatSqlNum(pricing.cacheWritePer1M ?? pricing.inputPer1M);
+  const outRate = formatSqlNum(pricing.outputPer1M);
+  const inBase = `((${uncachedIn}) * ${inRate} + (${cachedIn}) * ${cachedRate} + (${writeIn}) * ${writeRate})`;
+  const outBase = `((${outTok}) * ${outRate})`;
+  if (pricing.longContextThresholdTokens !== undefined) {
+    const thresh = Math.trunc(pricing.longContextThresholdTokens);
+    const inMult = formatSqlNum(pricing.longInputMultiplier ?? 1);
+    const outMult = formatSqlNum(pricing.longOutputMultiplier ?? 1);
+    return `((CASE WHEN COALESCE(t.tokens_in, 0) > ${thresh} THEN ((${inBase}) * ${inMult} + (${outBase}) * ${outMult}) ELSE ((${inBase}) + (${outBase})) END) / 1000000.0)`;
+  }
+  return `(((${inBase}) + (${outBase})) / 1000000.0)`;
+}
+
+function buildModeledSubscriptionCostSql(): string {
+  // Mirrors `normalizePricingModelId` + `lookupApiModelPricing` in `@thermite/core/providers`.
+  const normModel =
+    "BTRIM(LOWER(SPLIT_PART(SPLIT_PART(REGEXP_REPLACE(COALESCE(t.model_id, ''), '^.*/', ''), '@', 1), ':', 1)))";
+  const whenClauses: string[] = [];
+  for (const { key, pricing } of SORTED_API_MODEL_PRICING_KEYS) {
+    if (!SAFE_PRICING_KEY_RE.test(key)) {
+      throw new ThermiteError("INTERNAL", `Invalid static pricing model key "${key}".`);
+    }
+    const escaped = escapeSqlLikeKey(key);
+    const cond = `(${normModel} = '${key}' OR ${normModel} LIKE '${escaped}-%' ESCAPE '\\' OR ${normModel} LIKE '${escaped}.%' ESCAPE '\\' OR ${normModel} LIKE '${escaped}\\_%' ESCAPE '\\')`;
+    whenClauses.push(`WHEN ${cond} THEN ${buildPricingRateSql(pricing)}`);
+  }
+  for (const [tier, pricing] of Object.entries(GPT6_FAMILY_TIER_PRICING)) {
+    if (!SAFE_PRICING_KEY_RE.test(tier)) {
+      throw new ThermiteError("INTERNAL", `Invalid static pricing tier "${tier}".`);
+    }
+    whenClauses.push(
+      `WHEN ${normModel} ~ '^gpt-6(\\.[0-9]+)?-${tier}($|-)' THEN ${buildPricingRateSql(pricing)}`,
+    );
+  }
+  const fallbackCost =
+    "(CASE WHEN t.cost_usd > 0 THEN t.cost_usd::DOUBLE PRECISION ELSE NULL::DOUBLE PRECISION END)";
+  return `(CASE WHEN GREATEST(COALESCE(t.tokens_in, 0), 0) + GREATEST(COALESCE(t.tokens_out, 0), 0) <= 0 THEN NULL::DOUBLE PRECISION ${whenClauses.join(" ")} ELSE ${fallbackCost} END)`;
+}
+
+let cachedEffectiveCostOnSql: string | null = null;
+let cachedEffectiveCostOffSql: string | null = null;
+
+/**
+ * Pure static SQL expression for `thermite_llm_requests` effective USD cost.
+ * Assumes aliases `t` (`thermite_llm_requests`) and `p` (`LEFT JOIN thermite_providers`).
+ */
+export function buildEffectiveLlmCostSqlExpr(modelSubscriptionCostWithApiPricing: boolean): string {
+  if (!modelSubscriptionCostWithApiPricing) {
+    if (!cachedEffectiveCostOffSql) {
+      cachedEffectiveCostOffSql = `(CASE WHEN ${SUBSCRIPTION_LLM_ROW_SQL} THEN NULL::DOUBLE PRECISION ELSE t.cost_usd::DOUBLE PRECISION END)`;
+    }
+    return cachedEffectiveCostOffSql;
+  }
+  if (!cachedEffectiveCostOnSql) {
+    const modeled = buildModeledSubscriptionCostSql();
+    cachedEffectiveCostOnSql = `(CASE WHEN ${SUBSCRIPTION_LLM_ROW_SQL} THEN ${modeled} ELSE t.cost_usd::DOUBLE PRECISION END)`;
+  }
+  return cachedEffectiveCostOnSql;
 }
 
 type DatasetSqlSpec = Readonly<{
@@ -39,7 +133,7 @@ type DatasetSqlSpec = Readonly<{
 
 const DATASET_SQL_SPECS: Readonly<Record<AnalyticsDataset, DatasetSqlSpec>> = Object.freeze({
   llm_requests: Object.freeze<DatasetSqlSpec>({
-    fromSql: "thermite_llm_requests t",
+    fromSql: "thermite_llm_requests t LEFT JOIN thermite_providers p ON p.id = t.provider_id",
     timeCol: "t.started_at_ms",
     runCol: "t.run_id",
     campaignCol: "t.campaign_id",
@@ -168,7 +262,28 @@ export type CompiledAnalyticsQuery = Readonly<{
 export type RunAnalyticsQueryOptions = Readonly<{
   nowMs?: number;
   statementTimeoutMs?: number;
+  modelSubscriptionCostWithApiPricing?: boolean;
 }>;
+
+export type CompileAnalyticsQueryOptions = Readonly<{
+  modelSubscriptionCostWithApiPricing?: boolean;
+}>;
+
+function resolveDatasetSqlSpec(
+  dataset: AnalyticsDataset,
+  opts?: CompileAnalyticsQueryOptions,
+): DatasetSqlSpec {
+  const base = DATASET_SQL_SPECS[dataset];
+  if (dataset !== "llm_requests") return base;
+  const modelSubCost = opts?.modelSubscriptionCostWithApiPricing ?? true;
+  return {
+    ...base,
+    measures: {
+      ...base.measures,
+      cost_usd: buildEffectiveLlmCostSqlExpr(modelSubCost),
+    },
+  };
+}
 
 function escapeLike(s: string): string {
   return s.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
@@ -365,9 +480,10 @@ export function compileAnalyticsQuery(
   rawSpec: QuerySpec,
   scopeCtx: TelemetryScopeContext,
   nowMs: number,
+  opts?: CompileAnalyticsQueryOptions,
 ): CompiledAnalyticsQuery {
   const spec = validateAnalyticsQuerySpec(rawSpec);
-  const ds = DATASET_SQL_SPECS[spec.dataset];
+  const ds = resolveDatasetSqlSpec(spec.dataset, opts);
   const { fromMs, toMs } = resolveAnalyticsTimeRange(spec, nowMs);
   const effectiveBucketSec = resolveEffectiveTimeBucketSec(fromMs, toMs, spec.timeBucketSec);
 
@@ -533,7 +649,11 @@ export async function runAnalyticsQuery(
   opts?: RunAnalyticsQueryOptions,
 ): Promise<AnalyticsQueryOutput> {
   const nowMs = Math.floor(opts?.nowMs ?? Date.now());
-  const compiled = compileAnalyticsQuery(rawSpec, scopeCtx, nowMs);
+  const compiled = compileAnalyticsQuery(rawSpec, scopeCtx, nowMs, {
+    ...(opts?.modelSubscriptionCostWithApiPricing !== undefined
+      ? { modelSubscriptionCostWithApiPricing: opts.modelSubscriptionCostWithApiPricing }
+      : {}),
+  });
   if (compiled.empty) {
     return {
       dataset: compiled.spec.dataset,
