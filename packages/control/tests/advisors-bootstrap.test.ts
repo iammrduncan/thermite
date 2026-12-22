@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { promisify } from "node:util";
 import { createUser } from "@nats-io/nkeys";
+import { createThermiteClient } from "@thermite/core/client";
 import type * as M from "@thermite/core/machine";
 import {
   createPluginHost,
@@ -13,6 +16,7 @@ import {
   type HarnessSessionSpec,
 } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
+import { createLibfxHarnessPlugin, createPgHarnessPersistence } from "@thermite/harness-libfx";
 import {
   createMatmulSampleBareRepo,
   MATMUL_CPU_OPTIMIZED_KERNEL,
@@ -2437,6 +2441,1047 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       }
     } finally {
       await sql.end();
+    }
+  });
+
+  test("REQ-126: isolated ephemeral advisor sessions mint unique sessionIds across restarts/instances, write 0 PG journal rows, leak 0 prior messages, and propagate sessionId/sessionIds", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql, now: () => 1_700_000_000_000 });
+      const yaml = `name: req126-isolation
+mode: hill_climb
+run: ./bench
+models:
+  advisors:
+    teachers:
+      - { provider_kind: openai, model_id: gpt-4o }
+      - { provider_kind: anthropic, model_id: claude-sonnet-4 }
+    combiner: { provider_kind: google, model_id: gemini-2.5-pro }
+    reviewer: { provider_kind: openai, model_id: gpt-4.1-mini }
+    auditor: { provider_kind: openai, model_id: gpt-4.1 }
+`;
+      const parsed = parseCampaignYaml(yaml, { strict: true });
+      assert.ok(parsed.manifest);
+      const cfg = manifestToRunConfig(parsed.manifest);
+      await record.dispatch({
+        type: "run.created",
+        runId: "run_iso_1",
+        campaignId: "cmp_iso_1",
+        mode: "hill_climb",
+        campaignYaml: yaml,
+        config: cfg,
+      });
+      await record.dispatch({
+        type: "attempt.submitted",
+        runId: "run_iso_1",
+        attemptId: "att_iso_1",
+        laneId: "lane-1",
+        commitRef: "aaa111222333444",
+        summary: "baseline candidate",
+      });
+
+      // 1. Two separate createAdvisorRunner instances (simulating restart / per-effect instantiation)
+      //    with the EXACT same frozen clock must mint distinct sessionIds for every role and pass
+      //    ephemeral persistence on every openSession.
+      const openedSpecs: HarnessSessionSpec[] = [];
+      const liveEvents: Array<Record<string, unknown>> = [];
+      const scripted = makeScriptedHarness(async function* (spec) {
+        openedSpecs.push(spec);
+        const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
+        const comb = spec.tools.find((t) => t.name === "submit_combined_directives");
+        if (comb) {
+          await comb.execute(
+            {
+              summary: "Combined",
+              directives: [{ kind: "focus", instruction: "Keep tiling" }],
+              coveredIds: [],
+            },
+            { signal: new AbortController().signal, callId: "c-comb" },
+          );
+        } else if (sub) {
+          await sub.execute(
+            spec.role === "teacher"
+              ? {
+                  summary: "Teacher note",
+                  directives: [{ kind: "focus", instruction: `Dir from ${spec.sessionId}` }],
+                }
+              : {
+                  summary: "Review note",
+                  finding: { kind: "clean", summary: "Clean candidate" },
+                },
+            { signal: new AbortController().signal, callId: "c-sub" },
+          );
+        }
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+
+      const mkRunner = () =>
+        createAdvisorRunner({
+          harness: scripted,
+          resolveModel: async (req) => ({
+            config: makeModelConfig(req.specOverride?.modelId ?? "m-default"),
+            provenance: {
+              providerId: "prov-openai",
+              modelId: req.specOverride?.modelId ?? "m-default",
+              harness: "scripted-harness",
+            },
+          }),
+          dispatch: (ev) => record.dispatch(ev),
+          now: () => 1_700_000_000_000,
+          publishLive: (_runId, payload) => liveEvents.push({ ...payload }),
+        });
+
+      const r1 = mkRunner();
+      const r2 = mkRunner();
+      const st = record.getState();
+
+      const tOut1 = await r1.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+      const tOut2 = await r2.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+      const revOut1 = await r1.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "reviewer",
+          targetId: "att_iso_1",
+          reason: "review",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+      const revOut2 = await r2.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "reviewer",
+          targetId: "att_iso_1",
+          reason: "review",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+      const audOut1 = await r1.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "auditor",
+          targetId: "att_iso_1",
+          reason: "audit",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+      const audOut2 = await r2.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_iso_1",
+          role: "auditor",
+          targetId: "att_iso_1",
+          reason: "audit",
+          deadlineAt: 1_700_000_600_000,
+        },
+        st,
+      );
+
+      // 2 rounds * (2 teachers + 1 combiner) + 2 reviewer + 2 auditor = 10 sessions
+      assert.equal(openedSpecs.length, 10);
+      const allSids = openedSpecs.map((s) => s.sessionId);
+      assert.equal(
+        new Set(allSids).size,
+        10,
+        "every advisor/combiner invocation must mint a unique sessionId",
+      );
+      for (const spec of openedSpecs) {
+        assert.ok(
+          spec.persistence,
+          `advisor session ${spec.sessionId} must explicitly pass ephemeral persistence`,
+        );
+      }
+
+      // Multi-teacher + combiner output carries both sessionId and 3-entry sessionIds
+      assert.ok(tOut1?.sessionId);
+      assert.equal(tOut1?.sessionIds?.length, 3);
+      assert.ok(tOut2?.sessionId && tOut2.sessionId !== tOut1.sessionId);
+      assert.equal(tOut2?.sessionIds?.length, 3);
+      assert.ok(
+        revOut1?.sessionId && revOut2?.sessionId && revOut1.sessionId !== revOut2.sessionId,
+      );
+      assert.ok(
+        audOut1?.sessionId && audOut2?.sessionId && audOut1.sessionId !== audOut2.sessionId,
+      );
+
+      // Live advisor.completed events propagate sessionId / sessionIds
+      const completedLive = liveEvents.filter((e) => e.type === "advisor.completed");
+      assert.equal(completedLive.length, 6);
+      assert.equal(completedLive[0]?.sessionId, tOut1.sessionId);
+      assert.deepEqual(completedLive[0]?.sessionIds, tOut1.sessionIds);
+      assert.equal(completedLive[2]?.sessionId, revOut1.sessionId);
+
+      // Persisted advisor.completed domain event accepts additive sessionId / sessionIds cleanly
+      await record.dispatch({
+        type: "advisor.completed",
+        runId: "run_iso_1",
+        role: "teacher",
+        ...tOut1,
+      });
+      const persistedEv = (await record.listEvents(0))
+        .map((e) => e.event)
+        .find((e) => e.type === "advisor.completed");
+      assert.ok(persistedEv && persistedEv.type === "advisor.completed");
+      assert.equal(persistedEv.sessionId, tOut1.sessionId);
+      assert.deepEqual(persistedEv.sessionIds, tOut1.sessionIds);
+
+      // 2. Real libfx + PG fallback proof: two consecutive Teacher rounds write 0 rows to
+      //    thermite_harness_journal / thermite_harness_checkpoints AND leak 0 messages between turns,
+      //    while a worker session using the same PG fallback DOES persist to PG.
+      const seenRequestMessageCounts: number[] = [];
+      const seenRequestBodies: string[] = [];
+      const sseReply = (content: string) =>
+        new Response(
+          `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      let callCount = 0;
+      const libfxBase = createLibfxHarnessPlugin({
+        runId: "run_iso_1",
+        fetch: async (_url, init) => {
+          callCount += 1;
+          const bodyStr = String(init.body ?? "{}");
+          seenRequestBodies.push(bodyStr);
+          const parsedBody = JSON.parse(bodyStr) as { messages?: unknown[] };
+          seenRequestMessageCounts.push(parsedBody.messages?.length ?? 0);
+          return sseReply(
+            JSON.stringify({
+              summary: `ROUND_MARKER_${callCount}`,
+              directives: [{ kind: "focus", instruction: `Step ${callCount}` }],
+            }),
+          );
+        },
+      });
+      // Mirror runtime.ts makeHarness: honor spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId)
+      const pgFallbackHarness: HarnessPlugin = {
+        ...libfxBase,
+        openSession: (spec) =>
+          libfxBase.openSession({
+            ...spec,
+            persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
+          }),
+      };
+
+      const singleParsed = parseCampaignYaml(
+        `name: single-iso\nmode: hill_climb\nrun: ./bench\nmodels:\n  advisors:\n    teacher: { provider_kind: openai, model_id: gpt-4o }\n`,
+        { strict: true },
+      );
+      assert.ok(singleParsed.manifest);
+      const singleTeacherCfg = manifestToRunConfig(singleParsed.manifest);
+      await record.dispatch({
+        type: "run.created",
+        runId: "run_pg_iso",
+        campaignId: "cmp_pg_iso",
+        mode: "hill_climb",
+        config: singleTeacherCfg,
+      });
+
+      const mkPgRunner = () =>
+        createAdvisorRunner({
+          harness: pgFallbackHarness,
+          resolveModel: async () => ({
+            config: {
+              model: { id: "gpt-4o" },
+              provider: {
+                id: "local",
+                authKind: "local_http",
+                apiShape: "openai_chat",
+                baseUrl: "http://127.0.0.1:11434/v1",
+              },
+              credentials: async () => ({ apiKey: "test-key" }),
+            },
+            provenance: { providerId: "local", modelId: "gpt-4o", harness: libfxBase.id },
+          }),
+          dispatch: (ev) => record.dispatch(ev),
+          now: () => 1_700_000_000_000,
+        });
+
+      const pgState = record.getState();
+      await mkPgRunner().onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_pg_iso",
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: 1_700_000_600_000,
+        },
+        pgState,
+      );
+      await mkPgRunner().onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId: "run_pg_iso",
+          role: "teacher",
+          reason: "periodic",
+          deadlineAt: 1_700_000_600_000,
+        },
+        pgState,
+      );
+
+      assert.equal(seenRequestMessageCounts.length, 2);
+      assert.equal(
+        seenRequestMessageCounts[1],
+        seenRequestMessageCounts[0],
+        "second Teacher round must have identical baseline message count (0 history bleed)",
+      );
+      assert.equal(
+        seenRequestBodies[1]?.includes("ROUND_MARKER_1"),
+        false,
+        "prior Teacher round assistant message must NOT bleed into round 2",
+      );
+
+      const advJournal = await sql<{
+        cnt: string;
+      }>`SELECT count(*)::text AS cnt FROM thermite_harness_journal`;
+      const advCheckpoints = await sql<{
+        cnt: string;
+      }>`SELECT count(*)::text AS cnt FROM thermite_harness_checkpoints`;
+      assert.equal(
+        Number(advJournal[0]?.cnt ?? 0),
+        0,
+        "advisor turns must write 0 rows to thermite_harness_journal",
+      );
+      assert.equal(
+        Number(advCheckpoints[0]?.cnt ?? 0),
+        0,
+        "advisor turns must write 0 rows to thermite_harness_checkpoints",
+      );
+
+      // Contrast: a worker session (omitting spec.persistence) still uses durable PG persistence
+      const workerSess = await pgFallbackHarness.openSession({
+        sessionId: "worker-pg-proof-1",
+        role: "worker",
+        laneId: "lane-1",
+        model: { id: "gpt-4o" },
+        provider: {
+          id: "local",
+          authKind: "local_http",
+          apiShape: "openai_chat",
+          baseUrl: "http://127.0.0.1:11434/v1",
+        },
+        instructions: "Worker system",
+        credentials: async () => ({ apiKey: "test-key" }),
+        tools: [],
+      });
+      try {
+        for await (const _ev of workerSess.runTurn("worker turn")) {
+          // drain
+        }
+      } finally {
+        await workerSess.close();
+      }
+      const workerJournal = await sql<{
+        cnt: string;
+      }>`SELECT count(*)::text AS cnt FROM thermite_harness_journal WHERE session_id = 'worker-pg-proof-1'`;
+      assert.ok(
+        Number(workerJournal[0]?.cnt ?? 0) > 0,
+        "worker sessions must preserve durable PG persistence",
+      );
+    } finally {
+      await sql.end();
+    }
+  });
+
+  test("REQ-128: Teacher WIP worktree checkout + fallback, Reviewer/Auditor immutable pin, diagnostic tools, Hidden-Evidence Wall, and run_advisor Door 403", async () => {
+    const execFileAsync = promisify(execFile);
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-req128-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Thermite Test",
+      GIT_AUTHOR_EMAIL: "test@thermite.local",
+      GIT_COMMITTER_NAME: "Thermite Test",
+      GIT_COMMITTER_EMAIL: "test@thermite.local",
+    };
+
+    const srcDir = path.join(tmp, "src-repo");
+    const bareDir = path.join(tmp, "origin.git");
+    await execFileAsync("git", ["init", srcDir], { env: gitEnv });
+    await fs.writeFile(
+      path.join(srcDir, "kernel.c"),
+      "// v0 epoch base\nint k() { return 0; }\n",
+      "utf8",
+    );
+    await execFileAsync("git", ["-C", srcDir, "add", "kernel.c"], { env: gitEnv });
+    await execFileAsync("git", ["-C", srcDir, "commit", "-m", "v0 base"], { env: gitEnv });
+    const v0 = (
+      await execFileAsync("git", ["-C", srcDir, "rev-parse", "HEAD"], { env: gitEnv })
+    ).stdout.trim();
+
+    await fs.writeFile(
+      path.join(srcDir, "kernel.c"),
+      "// v1 submitted attempt\nint k() { return 1; }\n",
+      "utf8",
+    );
+    await execFileAsync("git", ["-C", srcDir, "commit", "-am", "v1 submitted"], { env: gitEnv });
+    const v1 = (
+      await execFileAsync("git", ["-C", srcDir, "rev-parse", "HEAD"], { env: gitEnv })
+    ).stdout.trim();
+
+    await fs.writeFile(
+      path.join(srcDir, "kernel.c"),
+      "// v2 lane-1 live wip\nint k() { return 2; }\n",
+      "utf8",
+    );
+    await execFileAsync("git", ["-C", srcDir, "commit", "-am", "v2 lane-1 wip"], { env: gitEnv });
+    const v2 = (
+      await execFileAsync("git", ["-C", srcDir, "rev-parse", "HEAD"], { env: gitEnv })
+    ).stdout.trim();
+
+    // Branch v3 from v1 for lane-2
+    await execFileAsync("git", ["-C", srcDir, "checkout", "-b", "lane2-wip", v1], { env: gitEnv });
+    await fs.writeFile(
+      path.join(srcDir, "kernel.c"),
+      "// v3 lane-2 live wip\nint k() { return 3; }\n",
+      "utf8",
+    );
+    await execFileAsync("git", ["-C", srcDir, "commit", "-am", "v3 lane-2 wip"], { env: gitEnv });
+    const v3 = (
+      await execFileAsync("git", ["-C", srcDir, "rev-parse", "HEAD"], { env: gitEnv })
+    ).stdout.trim();
+
+    await execFileAsync("git", ["clone", "--bare", srcDir, bareDir], { env: gitEnv });
+
+    type Capture = {
+      role: string;
+      prompt: string;
+      toolNames: string[];
+      kernelContent: string;
+      attemptsOut?: unknown;
+      attemptDiffOut?: unknown;
+      attemptLogsPublicOut?: unknown;
+      attemptLogsHiddenDirectOut?: unknown;
+      wipDiffOut?: unknown;
+      previewLogsOut?: unknown;
+      previewLogsHiddenDirectOut?: unknown;
+    };
+    const captures: Capture[] = [];
+    const callCtx = () => ({ signal: new AbortController().signal, callId: "c-test" });
+
+    const scriptedHarness = makeScriptedHarness(async function* (spec, prompt) {
+      const names = spec.tools.map((t) => t.name);
+      const readFileTool = spec.tools.find((t) => t.name === "read_file");
+      const listAttemptsTool = spec.tools.find((t) => t.name === "list_attempts");
+      const readAttemptDiffTool = spec.tools.find((t) => t.name === "read_attempt_diff");
+      const readAttemptLogsTool = spec.tools.find((t) => t.name === "read_attempt_logs");
+      const readWipDiffTool = spec.tools.find((t) => t.name === "read_wip_diff");
+      const readPreviewTool = spec.tools.find((t) => t.name === "read_lane_preview_logs");
+      const submitTool = spec.tools.find((t) => t.name === "submit_advisor_output");
+
+      const rawRead = readFileTool
+        ? await readFileTool.execute({ path: "kernel.c" }, callCtx())
+        : "";
+      const kernelContent =
+        typeof rawRead === "string"
+          ? rawRead
+          : rawRead && typeof rawRead === "object" && "content" in rawRead
+            ? String((rawRead as { content?: unknown }).content ?? "")
+            : JSON.stringify(rawRead);
+
+      const cap: Capture = {
+        role: spec.role,
+        prompt,
+        toolNames: names,
+        kernelContent,
+      };
+      if (listAttemptsTool) {
+        cap.attemptsOut = await listAttemptsTool.execute({}, callCtx());
+      }
+      if (readAttemptDiffTool) {
+        cap.attemptDiffOut = await readAttemptDiffTool.execute(
+          { attemptId: "att_req128_1" },
+          callCtx(),
+        );
+      }
+      if (readAttemptLogsTool) {
+        cap.attemptLogsPublicOut = await readAttemptLogsTool.execute(
+          { attemptId: "att_req128_1" },
+          callCtx(),
+        );
+        cap.attemptLogsHiddenDirectOut = await readAttemptLogsTool.execute(
+          { attemptId: "att_req128_1", stepId: "g_secret_hidden" },
+          callCtx(),
+        );
+      }
+      if (readWipDiffTool) {
+        cap.wipDiffOut = await readWipDiffTool.execute({ laneId: "lane-1" }, callCtx());
+      }
+      if (readPreviewTool) {
+        cap.previewLogsOut = await readPreviewTool.execute({ laneId: "lane-1" }, callCtx());
+        cap.previewLogsHiddenDirectOut = await readPreviewTool.execute(
+          { laneId: "lane-1", stepId: "g_secret_hidden" },
+          callCtx(),
+        );
+      }
+      captures.push(cap);
+
+      if (submitTool) {
+        await submitTool.execute(
+          spec.role === "teacher"
+            ? {
+                summary: "Inspected WIP",
+                directives: [{ kind: "focus", instruction: "Keep going" }],
+              }
+            : { summary: "Checked candidate", finding: { kind: "clean", summary: "Clean" } },
+          callCtx(),
+        );
+      }
+      yield { type: "turn_end", stopReason: "end_turn" };
+    });
+
+    const dataDir = path.join(tmp, "data");
+    const repoId = "repo_req128";
+    const mirrorDest = path.join(dataDir, "repos", `${repoId}.git`);
+    await fs.mkdir(path.dirname(mirrorDest), { recursive: true });
+    await execFileAsync("git", ["clone", "--bare", bareDir, mirrorDest], { env: gitEnv });
+
+    const goalYaml = [
+      "name: req128-goal",
+      "mode: goal",
+      `repo: ${bareDir}`,
+      "device: cpu",
+      "editable_paths: [kernel.c]",
+      'build: "echo ok"',
+      "goals:",
+      "  - id: g_public",
+      '    run: "echo public-ok"',
+      "  - id: g_secret_hidden",
+      "    hidden: true",
+      '    run: "echo SECRET_HIDDEN_MARKER"',
+    ].join("\n");
+    const parsedGoal = parseCampaignYaml(goalYaml, { strict: true });
+    assert.ok(parsedGoal.manifest);
+    const runId = "run_req128";
+    const cfg = {
+      ...manifestToRunConfig(parsedGoal.manifest),
+      parallelism: { workerLanes: 2 },
+    };
+
+    // Seed initial running state before boot with autoResumeRuns: false so no background
+    // worker coordinator pauses the run for missing hardware runners during advisor tests.
+    await migrateControlDb(sql);
+    const seedRecord = await createControlRecord({ sql });
+    await seedRecord.dispatch({
+      type: "run.created",
+      runId,
+      campaignId: "cmp_req128",
+      mode: "goal",
+      repoId,
+      campaignYaml: goalYaml,
+      config: cfg,
+    });
+    await seedRecord.dispatch({
+      type: "run.epoch_baseline_recorded",
+      runId,
+      judgeEpoch: 1,
+      campaignRevision: 1,
+      baseCommitRef: v0,
+      status: "measured",
+      stage: "check_ok_partial_goals",
+      passedGoalIds: [],
+    });
+    await seedRecord.dispatch({
+      type: "attempt.submitted",
+      runId,
+      attemptId: "att_req128_1",
+      laneId: "lane-1",
+      commitRef: v1,
+      baseCommitRef: v0,
+      summary: "v1 candidate",
+    });
+    await seedRecord.dispatch({
+      type: "run.frontier_updated",
+      runId,
+      attemptId: "att_req128_1",
+      reason: "seed_frontier",
+      actor: OWNER,
+    });
+    await seedRecord.dispatch({
+      type: "lane.wip_updated",
+      runId,
+      laneId: "lane-1",
+      wipCommitRef: v2,
+      wipBaseCommitRef: v1,
+      wipSummary: "Fixing kernel v2 in live WIP",
+    });
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: false,
+      autoResumeRuns: false,
+      harness: scriptedHarness,
+    });
+
+    try {
+      // Bootstrap owner auth so we can also test run_advisor 403 on Door
+      const bootRes = await fetch(`${rt.url}/v1/auth/bootstrap`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "owner", password: "super-strong-password-123" }),
+      });
+      assert.equal(bootRes.status, 201);
+      const cookie = (bootRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const client = createThermiteClient({ baseUrl: rt.url, headers: { cookie } });
+
+      const providerStore = rt.server.providerStore;
+      assert.ok(providerStore);
+      const prov = await providerStore.connectProvider({
+        id: "prv_req128",
+        kind: "ollama",
+        name: "Req128 Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      // Seed public step log, hidden goal step log, and held_out job log into PGlite
+      const writer = rt.server.logIngestWriter;
+      assert.ok(writer);
+      writer.push({
+        streamId: "job:job_pub_1",
+        source: "attempt_log",
+        stream: "stdout",
+        level: "info",
+        runId,
+        campaignId: "cmp_req128",
+        attemptId: "att_req128_1",
+        jobId: "job_pub_1",
+        stepId: "g_public",
+        laneId: "lane-1",
+        text: "PUBLIC_STEP_OK_LINE",
+        atMs: 1000,
+      });
+      writer.push({
+        streamId: "job:job_hid_1",
+        source: "attempt_log",
+        stream: "stdout",
+        level: "info",
+        runId,
+        campaignId: "cmp_req128",
+        attemptId: "att_req128_1",
+        jobId: "job_hid_1",
+        stepId: "g_secret_hidden",
+        laneId: "lane-1",
+        text: "TOP_SECRET_HIDDEN_GOAL_OUTPUT",
+        atMs: 1010,
+      });
+      writer.push({
+        streamId: "job:job_held_out_1",
+        source: "attempt_log",
+        stream: "stdout",
+        level: "info",
+        runId,
+        campaignId: "cmp_req128",
+        attemptId: "att_req128_1",
+        jobId: "job_held_out_1",
+        laneId: "lane-1",
+        text: "TOP_SECRET_HELD_OUT_CASE_OUTPUT",
+        atMs: 1020,
+        meta: { jobKind: "held_out" },
+      });
+      writer.push({
+        streamId: "job:job_prev_1",
+        source: "attempt_log",
+        stream: "stderr",
+        level: "warn",
+        runId,
+        campaignId: "cmp_req128",
+        jobId: "job_prev_1",
+        stepId: "g_public",
+        laneId: "lane-1",
+        text: "PREVIEW_DIAG_LINE_42",
+        atMs: 1030,
+        meta: { jobKind: "worker_preview" },
+      });
+      await writer.flush();
+
+      const waitForCaptures = async (
+        expectedCount: number,
+        waitTeacherIdle = true,
+      ): Promise<Capture> => {
+        const dl = Date.now() + 10_000;
+        while (
+          (captures.length < expectedCount ||
+            (waitTeacherIdle &&
+              rt.server.record.getState().runs[runId]?.teacherRun !== undefined)) &&
+          Date.now() < dl
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (captures.length !== expectedCount) {
+          const evs = (await rt.server.record.listEvents(0)).map((e) => e.event);
+          assert.equal(
+            captures.length,
+            expectedCount,
+            `expected ${expectedCount} advisor captures; runStatus=${rt.server.record.getState().runs[runId]?.status}; attStatus=${rt.server.record.getState().attempts.att_req128_1?.status}; events=${JSON.stringify(evs.slice(-6))}`,
+          );
+        }
+        const cap = captures[expectedCount - 1];
+        assert.ok(cap, `missing capture #${expectedCount}`);
+        return cap;
+      };
+
+      // 1. Trigger Teacher (single active WIP lane-1 at v2)
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tok-t1",
+        leaseUntil: Date.now() + 60_000,
+        reason: "periodic",
+      });
+      const t1 = await waitForCaptures(1);
+      assert.equal(t1.role, "teacher");
+      assert.ok(
+        t1.kernelContent.includes("v2 lane-1 live wip"),
+        `Teacher must see v2 WIP, got: ${t1.kernelContent}`,
+      );
+      assert.ok(
+        t1.prompt.includes(`Workspace snapshot: ${v2.slice(0, 12)} (lane-1 live WIP draft)`),
+        `Teacher prompt must stamp WIP snapshot ref, got:\n${t1.prompt}`,
+      );
+      for (const reqTool of [
+        "read_file",
+        "list_attempts",
+        "read_attempt_diff",
+        "read_attempt_logs",
+        "read_wip_diff",
+        "read_lane_preview_logs",
+      ]) {
+        assert.ok(t1.toolNames.includes(reqTool), `Teacher missing required tool: ${reqTool}`);
+      }
+      for (const banned of [
+        "write_file",
+        "edit_file",
+        "run_probe",
+        "run_experiment",
+        "submit_attempt",
+      ]) {
+        assert.equal(t1.toolNames.includes(banned), false, `Teacher must NOT have ${banned}`);
+      }
+      const wipDiffStr = JSON.stringify(t1.wipDiffOut);
+      assert.ok(
+        wipDiffStr.includes("v2 lane-1 live wip"),
+        `read_wip_diff must include v2 diff: ${wipDiffStr}`,
+      );
+      assert.ok(wipDiffStr.length <= 26_000, "read_wip_diff must stay bounded <= 24 KiB");
+
+      // Adversarial Hidden-Evidence Wall on Teacher read_attempt_logs & read_lane_preview_logs
+      const tAttLogsStr = JSON.stringify(t1.attemptLogsPublicOut);
+      assert.ok(tAttLogsStr.includes("PUBLIC_STEP_OK_LINE"));
+      assert.equal(
+        tAttLogsStr.includes("TOP_SECRET_HIDDEN_GOAL_OUTPUT"),
+        false,
+        "Teacher read_attempt_logs must strip hidden goal logs",
+      );
+      assert.equal(
+        tAttLogsStr.includes("TOP_SECRET_HELD_OUT_CASE_OUTPUT"),
+        false,
+        "Teacher read_attempt_logs must strip held_out logs",
+      );
+      assert.equal(
+        ((t1.attemptLogsHiddenDirectOut as { entries?: unknown[] })?.entries ?? []).length,
+        0,
+        "Teacher direct query for hidden stepId must return empty entries",
+      );
+
+      const tPrevLogsStr = JSON.stringify(t1.previewLogsOut);
+      assert.ok(tPrevLogsStr.includes("PREVIEW_DIAG_LINE_42"));
+      assert.equal(
+        tPrevLogsStr.includes("TOP_SECRET_HIDDEN_GOAL_OUTPUT"),
+        false,
+        "Teacher read_lane_preview_logs must strip hidden goal logs",
+      );
+      assert.equal(
+        tPrevLogsStr.includes("TOP_SECRET_HELD_OUT_CASE_OUTPUT"),
+        false,
+        "Teacher read_lane_preview_logs must strip held_out logs",
+      );
+      assert.equal(
+        ((t1.previewLogsHiddenDirectOut as { entries?: unknown[] })?.entries ?? []).length,
+        0,
+        "Teacher direct preview query for hidden stepId must return empty entries",
+      );
+
+      // 2. Trigger Teacher when lane-1 wipCommitRef is missing/shelved -> automatic fallback to v1
+      await rt.server.record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-1",
+        wipCommitRef: "deadbeef00000000000000000000000000000000",
+        wipBaseCommitRef: v1,
+        wipSummary: "Stale shelved ref",
+      });
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tok-t2",
+        leaseUntil: Date.now() + 60_000,
+        reason: "periodic",
+        targetId: "att_req128_1",
+      });
+      const tFallback = await waitForCaptures(2);
+      assert.ok(
+        tFallback.kernelContent.includes("v1 submitted attempt"),
+        "Missing WIP ref must fall back to v1",
+      );
+      assert.ok(
+        tFallback.prompt.includes(`Workspace snapshot: ${v1.slice(0, 12)} (attempt att_req128_1)`),
+      );
+
+      // 3. Multi-lane divergent WIPs: periodic stays on targetAttempt + lists divergent WIPs; targeted picks lane-2
+      await rt.server.record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-1",
+        wipCommitRef: v2,
+        wipBaseCommitRef: v1,
+        wipSummary: "lane-1 draft",
+      });
+      await rt.server.record.dispatch({
+        type: "lane.wip_updated",
+        runId,
+        laneId: "lane-2",
+        wipCommitRef: v3,
+        wipBaseCommitRef: v1,
+        wipSummary: "lane-2 draft",
+      });
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tok-t3",
+        leaseUntil: Date.now() + 60_000,
+        reason: "periodic",
+      });
+      const tMultiPeriodic = await waitForCaptures(3);
+      assert.ok(
+        tMultiPeriodic.kernelContent.includes("v1 submitted attempt"),
+        "Multi-lane periodic Teacher stays on targetAttempt",
+      );
+      assert.ok(
+        tMultiPeriodic.prompt.includes(
+          "Other active lane WIP drafts (call read_wip_diff({ laneId }) to inspect):",
+        ),
+        `Expected divergent WIP hint in prompt:\n${tMultiPeriodic.prompt}`,
+      );
+      assert.ok(tMultiPeriodic.prompt.includes(`lane-1=${v2.slice(0, 12)}`));
+      assert.ok(tMultiPeriodic.prompt.includes(`lane-2=${v3.slice(0, 12)}`));
+
+      await rt.server.record.dispatch({
+        type: "teacher.triggered",
+        runId,
+        token: "tok-t4",
+        leaseUntil: Date.now() + 60_000,
+        reason: "lane_stalled",
+        targetId: "lane-2",
+      });
+      const tTargeted = await waitForCaptures(4);
+      assert.ok(
+        tTargeted.kernelContent.includes("v3 lane-2 live wip"),
+        "Targeted Teacher checks out lane-2 WIP draft",
+      );
+      assert.ok(
+        tTargeted.prompt.includes(`Workspace snapshot: ${v3.slice(0, 12)} (lane-2 live WIP draft)`),
+      );
+
+      // 4. Auditor must remain strictly pinned to immutable targetAttempt.commitRef (v1)
+      //    even while lane-1 has active WIP v2, and Auditor must have 0 kb_write / 0 propose_idea / 0 WIP tools
+      await rt.server.record.dispatch({
+        type: "attempt.submitted",
+        runId,
+        attemptId: "att_req128_aud",
+        laneId: "lane-1",
+        commitRef: v1,
+        baseCommitRef: v0,
+        summary: "v1 candidate for auditor",
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.judged",
+        runId,
+        attemptId: "att_req128_aud",
+        judgePlugin: "statistical-default",
+        judgeVersion: "1.0.0",
+        verdict: {
+          outcome: "pass",
+          metricDelta: 1,
+          summary: "Trigger auditor",
+          details: { promotionEligible: true },
+        },
+      });
+      const audCap = await waitForCaptures(5, false);
+      assert.equal(audCap.role, "auditor");
+      assert.ok(
+        audCap.kernelContent.includes("v1 submitted attempt"),
+        "Auditor MUST stay strictly pinned to immutable v1",
+      );
+      assert.ok(
+        audCap.prompt.includes(`Workspace snapshot: ${v1.slice(0, 12)} (attempt att_req128_aud)`),
+      );
+      assert.ok(audCap.toolNames.includes("list_attempts"));
+      assert.ok(audCap.toolNames.includes("read_attempt_diff"));
+      assert.ok(audCap.toolNames.includes("read_attempt_logs"));
+      assert.equal(
+        audCap.toolNames.includes("read_wip_diff"),
+        false,
+        "Auditor must NOT receive read_wip_diff",
+      );
+      assert.equal(
+        audCap.toolNames.includes("read_lane_preview_logs"),
+        false,
+        "Auditor must NOT receive read_lane_preview_logs",
+      );
+      assert.equal(audCap.toolNames.includes("kb_write"), false, "Auditor must have 0 kb_write");
+      assert.equal(
+        audCap.toolNames.includes("propose_idea"),
+        false,
+        "Auditor must have 0 propose_idea",
+      );
+      assert.equal(
+        JSON.stringify(audCap.attemptLogsPublicOut).includes("TOP_SECRET_HIDDEN_GOAL_OUTPUT"),
+        false,
+        "Auditor read_attempt_logs stays public (excludeHiddenSteps: true)",
+      );
+
+      // 5. Verify Reviewer role directly via createAdvisorRunner: pinned to immutable targetAttempt,
+      //    receives list_attempts / read_attempt_diff / read_attempt_logs (excludeHiddenSteps: true),
+      //    receives 0 WIP/preview tools, and strips hidden logs.
+      const revWsOptsSeen: Array<{ role?: string; targetLaneId?: string } | undefined> = [];
+      let revExcludeHiddenSeen: boolean | undefined;
+      let revToolsSeen: string[] = [];
+      const revRunner = createAdvisorRunner({
+        harness: makeScriptedHarness(async function* (spec) {
+          revToolsSeen = spec.tools.map((t) => t.name);
+          const logsTool = spec.tools.find((t) => t.name === "read_attempt_logs");
+          if (logsTool) {
+            await logsTool.execute({ attemptId: "att_req128_1" }, callCtx());
+          }
+          const sub = spec.tools.find((t) => t.name === "submit_advisor_output");
+          await sub?.execute(
+            { summary: "Reviewer checked", finding: { kind: "clean", summary: "OK" } },
+            callCtx(),
+          );
+          yield { type: "turn_end", stopReason: "end_turn" };
+        }),
+        resolveModel: async () => ({
+          config: makeModelConfig("gpt-4.1-mini"),
+          provenance: {
+            providerId: "prov-openai",
+            modelId: "gpt-4.1-mini",
+            harness: "scripted-harness",
+          },
+        }),
+        dispatch: (ev) => rt.server.record.dispatch(ev),
+        getState: () => rt.server.record.getState(),
+        buildWorkspaceTools: async (_r, targetAtt, _sig, wsOpts) => {
+          revWsOptsSeen.push(wsOpts);
+          return {
+            tools: [],
+            cleanup: async () => {},
+            snapshotRef: targetAtt?.commitRef,
+            snapshotLabel: targetAtt ? `attempt ${targetAtt.attemptId}` : "HEAD",
+          };
+        },
+        readAttemptDiff: async () => ({ diff: "v0..v1" }),
+        readAttemptLogs: async (inp) => {
+          revExcludeHiddenSeen = inp.excludeHiddenSteps;
+          return { entries: [{ stepId: "g_public", message: "PUBLIC_STEP_OK_LINE" }] };
+        },
+        readWipDiff: async () => ({ diff: "SHOULD_NOT_BE_EXPOSED_TO_REVIEWER" }),
+        readLanePreviewLogs: async () => ({ entries: [] }),
+      });
+      await revRunner.onAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "reviewer",
+          targetId: "att_req128_1",
+          reason: "goal_review_panel",
+          deadlineAt: Date.now() + 60_000,
+        },
+        rt.server.record.getState(),
+      );
+      assert.deepEqual(revWsOptsSeen, [{ role: "reviewer" }]);
+      assert.equal(
+        revExcludeHiddenSeen,
+        true,
+        "Reviewer read_attempt_logs must hardcode excludeHiddenSteps: true",
+      );
+      assert.ok(revToolsSeen.includes("list_attempts"));
+      assert.ok(revToolsSeen.includes("read_attempt_diff"));
+      assert.ok(revToolsSeen.includes("read_attempt_logs"));
+      assert.equal(
+        revToolsSeen.includes("read_wip_diff"),
+        false,
+        "Reviewer must NOT receive read_wip_diff",
+      );
+      assert.equal(
+        revToolsSeen.includes("read_lane_preview_logs"),
+        false,
+        "Reviewer must NOT receive read_lane_preview_logs",
+      );
+
+      // 6. Adversarial Door check: internal run_advisor principal is structurally 403 FORBIDDEN across REST & MCP
+      const advLogsRes = await fetch(`${rt.url}/v1/logs?runId=${encodeURIComponent(runId)}`, {
+        headers: { cookie, "x-thermite-internal-role": "run_advisor" },
+      });
+      assert.equal(
+        advLogsRes.status,
+        403,
+        "run_advisor must be structurally 403 FORBIDDEN on /v1/logs",
+      );
+      const advMcpRes = await fetch(`${rt.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          "x-thermite-internal-role": "run_advisor",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      assert.equal(advMcpRes.status, 403, "run_advisor must be structurally 403 FORBIDDEN on /mcp");
+
+      // Sanity check owner client still healthy
+      const logsCheck = await client.call("logs.query", {
+        runId,
+        sources: ["attempt_log"],
+        limit: 10,
+      });
+      assert.ok(logsCheck.entries.length >= 3);
+    } finally {
+      await rt.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });

@@ -1465,3 +1465,400 @@ test("RunSteeringRegistry never steers specialist agent roles (teacher/reviewer/
   assert.deepEqual(steered, ["s-worker-1:Try vectorization"]);
   assert.equal(registry.peekPendingSteers("r-roles").length, 0);
 });
+
+test("REQ-127: RunLiveBuffer lane-fair turn eviction protects sole specialist turns across worker churn and byte pressure", () => {
+  const buf = new RunLiveBuffer();
+  const runId = "run_fair_1";
+  const subj = runLiveSubject(runId, "harness");
+
+  // 1. Seed 1 turn each for teacher, reviewer, and auditor
+  let ts = 1_000;
+  for (const role of ["teacher", "reviewer", "auditor"] as const) {
+    ts += 10;
+    buf.append(runId, {
+      subject: subj,
+      at: ts,
+      data: {
+        type: "text_delta",
+        delta: `${role}-initial-analysis`,
+        sessionId: `s-${role}-1`,
+        role,
+        laneId: role,
+      },
+    });
+    ts += 10;
+    buf.append(runId, {
+      subject: subj,
+      at: ts,
+      data: {
+        type: "turn_end",
+        stopReason: "end_turn",
+        sessionId: `s-${role}-1`,
+        role,
+        laneId: role,
+      },
+    });
+  }
+
+  // 2. Flood 30 turns on lane-1 (exceeding DEFAULT_LIVE_BUFFER_MAX_TURNS = 25)
+  for (let i = 1; i <= 30; i += 1) {
+    ts += 10;
+    buf.append(runId, {
+      subject: subj,
+      at: ts,
+      data: {
+        type: "text_delta",
+        delta: `lane1-turn-${i}`,
+        sessionId: `s-l1-${i}`,
+        role: "worker",
+        laneId: "lane-1",
+      },
+    });
+    ts += 10;
+    buf.append(runId, {
+      subject: subj,
+      at: ts,
+      data: {
+        type: "turn_end",
+        stopReason: "end_turn",
+        sessionId: `s-l1-${i}`,
+        role: "worker",
+        laneId: "lane-1",
+      },
+    });
+  }
+
+  const snap = buf.getSnapshot(runId);
+  assert.equal(snap.truncated, true);
+  assert.ok(snap.bytes <= DEFAULT_LIVE_BUFFER_MAX_BYTES);
+  const sessions = new Set(
+    snap.entries
+      .map((e) => (e.data as Record<string, unknown>).sessionId)
+      .filter((x): x is string => typeof x === "string"),
+  );
+  assert.equal(sessions.size, DEFAULT_LIVE_BUFFER_MAX_TURNS, "strictly preserves 25-turn ceiling");
+  assert.ok(sessions.has("s-teacher-1"), "teacher sole turn must survive 30 lane-1 turns");
+  assert.ok(sessions.has("s-reviewer-1"), "reviewer sole turn must survive 30 lane-1 turns");
+  assert.ok(sessions.has("s-auditor-1"), "auditor sole turn must survive 30 lane-1 turns");
+  assert.equal(sessions.has("s-l1-1"), false, "oldest lane-1 turns must be evicted first");
+  assert.ok(sessions.has("s-l1-30"), "newest lane-1 turn must remain");
+
+  // 3. Byte-pressure eviction also evicts older multi-turn worker turns before sole teacher turn
+  const byteBuf = new RunLiveBuffer({ maxTurnsPerRun: 25, maxBytesPerRun: 2_048 });
+  const r2 = "run_fair_bytes";
+  const subj2 = runLiveSubject(r2, "harness");
+  byteBuf.append(r2, {
+    subject: subj2,
+    at: 100,
+    data: {
+      type: "text_delta",
+      delta: "keep-teacher",
+      sessionId: "st-sole",
+      role: "teacher",
+      laneId: "teacher",
+    },
+  });
+  byteBuf.append(r2, {
+    subject: subj2,
+    at: 110,
+    data: {
+      type: "turn_end",
+      stopReason: "end_turn",
+      sessionId: "st-sole",
+      role: "teacher",
+      laneId: "teacher",
+    },
+  });
+  for (let i = 1; i <= 5; i += 1) {
+    byteBuf.append(r2, {
+      subject: subj2,
+      at: 200 + i * 10,
+      data: {
+        type: "text_delta",
+        delta: `w${i}:${"x".repeat(450)}`,
+        sessionId: `sw-${i}`,
+        role: "worker",
+        laneId: "lane-1",
+      },
+    });
+    byteBuf.append(r2, {
+      subject: subj2,
+      at: 205 + i * 10,
+      data: {
+        type: "turn_end",
+        stopReason: "end_turn",
+        sessionId: `sw-${i}`,
+        role: "worker",
+        laneId: "lane-1",
+      },
+    });
+  }
+  const snap2 = byteBuf.getSnapshot(r2);
+  assert.ok(snap2.bytes <= 2_048, `byte ceiling violated: ${snap2.bytes}`);
+  const s2Set = new Set(snap2.entries.map((e) => (e.data as Record<string, unknown>).sessionId));
+  assert.ok(
+    s2Set.has("st-sole"),
+    "teacher sole turn must survive byte-pressure eviction of multi-turn lane-1",
+  );
+  assert.ok(s2Set.has("sw-5"), "newest worker turn survives");
+  assert.equal(s2Set.has("sw-1"), false, "oldest worker turn evicted under byte pressure");
+
+  // 4. Fallback to strict FIFO when every lane has <= 1 turn (26 distinct lanes)
+  const fifoBuf = new RunLiveBuffer({ maxTurnsPerRun: 4 });
+  const r3 = "run_fair_fifo";
+  const subj3 = runLiveSubject(r3, "harness");
+  for (let i = 1; i <= 6; i += 1) {
+    fifoBuf.append(r3, {
+      subject: subj3,
+      at: i * 10,
+      data: {
+        type: "text_delta",
+        delta: `d${i}`,
+        sessionId: `uniq-${i}`,
+        role: "worker",
+        laneId: `lane-${i}`,
+      },
+    });
+    fifoBuf.append(r3, {
+      subject: subj3,
+      at: i * 10 + 1,
+      data: {
+        type: "turn_end",
+        stopReason: "end_turn",
+        sessionId: `uniq-${i}`,
+        role: "worker",
+        laneId: `lane-${i}`,
+      },
+    });
+  }
+  const s3Set = new Set(
+    fifoBuf.getSnapshot(r3).entries.map((e) => (e.data as Record<string, unknown>).sessionId),
+  );
+  assert.equal(s3Set.size, 4);
+  assert.equal(s3Set.has("uniq-1"), false);
+  assert.equal(s3Set.has("uniq-2"), false);
+  assert.ok(s3Set.has("uniq-3") && s3Set.has("uniq-6"));
+});
+
+test("REQ-127: recordHarnessTraceEvent persists structured meta (evType, callId, toolName, durationMs, isError, model_usage debug) with human-readable body", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "thermite-trace-meta-"));
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+
+  let advisorSeen = false;
+  const scriptedHarness: HarnessPlugin = {
+    id: "scripted-trace",
+    name: "scripted-trace",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "none",
+      durableResume: false,
+      interactiveTerminal: false,
+      supportsResearch: true,
+      compactionControl: "native_only",
+    },
+    supportsAuth: () => true,
+    async openSession(spec): Promise<HarnessSession> {
+      return {
+        sessionId: spec.sessionId,
+        async *runTurn() {
+          if (spec.role === "reviewer") {
+            advisorSeen = true;
+            yield { type: "reasoning_delta", delta: "Checking evidence." };
+            yield {
+              type: "tool_start",
+              callId: "tc-1",
+              name: "read_file",
+              inputPreview: '{"path":"notes.md"}',
+            };
+            await new Promise((r) => setTimeout(r, 30));
+            yield {
+              type: "tool_end",
+              callId: "tc-1",
+              name: "read_file",
+              isError: false,
+              outputPreview: "ok contents",
+            };
+            yield {
+              type: "tool_start",
+              callId: "tc-2",
+              name: "read_attempt_logs",
+              inputPreview: '{"attemptId":"missing"}',
+            };
+            await new Promise((r) => setTimeout(r, 15));
+            yield {
+              type: "tool_end",
+              callId: "tc-2",
+              name: "read_attempt_logs",
+              isError: true,
+              outputPreview: "not found",
+            };
+            yield {
+              type: "model_usage",
+              usage: {
+                at: new Date().toISOString(),
+                calls: 1,
+                tokensIn: 3200,
+                cachedIn: 1100,
+                cacheWriteIn: 200,
+                tokensOut: 180,
+                reasoning: 40,
+                firstTokenMs: 50,
+                callMs: 300,
+                serverCompletionMs: 250,
+                purpose: "agent",
+                modelId: "test-model",
+                effort: "medium",
+                costUsd: 0.012,
+              },
+            };
+            yield { type: "compacted", tokensBefore: 5000, tokensAfter: 2000, summary: "trimmed" };
+            yield {
+              type: "provider_wait",
+              reason: "rate_limit",
+              untilIso: "2026-12-22T03:00:00Z",
+            };
+            yield {
+              type: "text_delta",
+              delta: JSON.stringify({
+                finding: { kind: "clean", summary: "Verified trace metadata" },
+                answerGrade: "solid",
+              }),
+            };
+            yield { type: "turn_end", stopReason: "end_turn" };
+            return;
+          }
+          yield { type: "text_delta", delta: "synthesized report" };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        },
+        async steer() {
+          return { id: "s1", mode: "queued" };
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  };
+
+  const rt = await bootControlRuntime({
+    dataDir,
+    sql,
+    bus,
+    port: 0,
+    noAuthLoopback: true,
+    harness: scriptedHarness,
+  });
+
+  try {
+    const client = createThermiteClient({ baseUrl: rt.url });
+    const providerStore = rt.server.providerStore;
+    assert.ok(providerStore);
+    const prov = await providerStore.connectProvider({
+      id: "prv_trace_meta",
+      kind: "ollama",
+      name: "Trace Ollama",
+      authKind: "local_http",
+      apiShape: "openai_chat",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      config: { defaultModel: "test-model", modelIds: ["test-model"] },
+      enabled: true,
+    });
+    await providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+    const cmp = await client.call("campaigns.create", {
+      name: "trace-meta-research",
+      yaml: [
+        "name: trace-meta-research",
+        "mode: research",
+        "topic: Trace metadata test",
+        "max_rounds: 1",
+        "questions:",
+        "  - Does agent_trace persist structured meta?",
+      ].join("\n"),
+    });
+    const started = await client.call("runs.start", { campaignId: cmp.campaignId });
+
+    const deadline = Date.now() + 10_000;
+    while (!advisorSeen && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(advisorSeen, true, "reviewer turn must execute");
+    // Wait briefly for turn_end + flush
+    await new Promise((r) => setTimeout(r, 100));
+    await rt.server.logIngestWriter?.flush();
+
+    const traceLogs = await client.call("logs.query", {
+      runId: started.runId,
+      sources: ["agent_trace"],
+      laneId: "reviewer",
+      order: "asc",
+      limit: 100,
+    });
+    const entries = traceLogs.entries;
+
+    const reasoning = entries.find((e) => e.meta?.evType === "reasoning");
+    assert.ok(reasoning?.message.includes("[reviewer:reasoning] Checking evidence."));
+
+    const toolStart = entries.find(
+      (e) => e.meta?.evType === "tool_start" && e.meta?.callId === "tc-1",
+    );
+    assert.ok(toolStart);
+    assert.equal(toolStart.meta?.toolName, "read_file");
+    assert.ok(toolStart.message.includes('[reviewer] tool_start read_file {"path":"notes.md"}'));
+
+    const toolEndOk = entries.find(
+      (e) => e.meta?.evType === "tool_end" && e.meta?.callId === "tc-1",
+    );
+    assert.ok(toolEndOk);
+    assert.equal(toolEndOk.meta?.toolName, "read_file");
+    assert.equal(toolEndOk.meta?.isError, false);
+    assert.ok(
+      typeof toolEndOk.meta?.durationMs === "number" && toolEndOk.meta.durationMs >= 15,
+      `expected numeric durationMs >= 15, got ${String(toolEndOk.meta?.durationMs)}`,
+    );
+    assert.ok(toolEndOk.message.includes("[reviewer] tool_end read_file ok contents"));
+
+    const toolEndErr = entries.find(
+      (e) => e.meta?.evType === "tool_end" && e.meta?.callId === "tc-2",
+    );
+    assert.ok(toolEndErr);
+    assert.equal(toolEndErr.level, "error");
+    assert.equal(toolEndErr.meta?.isError, true);
+    assert.ok(
+      typeof toolEndErr.meta?.durationMs === "number" && toolEndErr.meta.durationMs >= 5,
+      `expected numeric durationMs >= 5, got ${String(toolEndErr.meta?.durationMs)}`,
+    );
+    assert.ok(toolEndErr.message.includes("[reviewer] tool_end read_attempt_logs (error)"));
+
+    const usageRow = entries.find((e) => e.meta?.evType === "model_usage");
+    assert.ok(usageRow, "model_usage trace row must be persisted");
+    assert.equal(usageRow.level, "debug", "model_usage trace row must be level debug");
+    assert.equal(usageRow.meta?.tokensIn, 3200);
+    assert.equal(usageRow.meta?.tokensOut, 180);
+    assert.equal(usageRow.meta?.cacheReadTokens, 1100);
+    assert.equal(usageRow.meta?.cacheWriteTokens, 200);
+    assert.equal(usageRow.meta?.modelId, "test-model");
+    assert.equal(usageRow.meta?.costUsd, 0.012);
+    assert.equal(usageRow.meta?.serverCompletionMs, 250);
+    assert.ok(usageRow.message.includes("[reviewer] model_usage 3200 in / 180 out (test-model)"));
+
+    const compactRow = entries.find((e) => e.meta?.evType === "compacted");
+    assert.ok(compactRow?.message.includes("[reviewer] compacted 5000->2000 tok"));
+
+    const waitRow = entries.find((e) => e.meta?.evType === "provider_wait");
+    assert.ok(waitRow && waitRow.meta?.untilIso === "2026-12-22T03:00:00Z");
+
+    const textRow = entries.find((e) => e.meta?.evType === "text");
+    assert.ok(textRow?.message.includes("[reviewer:text]"));
+
+    const endRow = entries.find((e) => e.meta?.evType === "turn_end");
+    assert.ok(endRow);
+    assert.equal(endRow.meta?.stopReason, "end_turn");
+    assert.ok(endRow.message.includes("[reviewer] turn_end stop=end_turn"));
+  } finally {
+    await rt.close();
+    await sql.end();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

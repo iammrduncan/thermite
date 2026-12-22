@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
+import { createInMemoryPersistence } from "@thermite/harness-libfx";
 import {
   appendExtensionPrompt,
   extractSafeManifestMeta,
@@ -16,10 +17,13 @@ import {
   type AdvisorHandler,
   type AdvisorOutput,
   aggregateModelUsage,
+  buildAttemptInspectionTools,
   type EngineKbBriefFn,
   type EngineKbRole,
   type EngineKbToolsFn,
   type ModelConfigResolver,
+  type ReadAttemptDiffInput,
+  type ReadAttemptLogsInput,
   type RecordAdvisorHookInput,
   type RunSteeringRegistry,
 } from "./scheduler.ts";
@@ -86,6 +90,7 @@ const STOP_WORDS = new Set([
 
 export type TeacherMemberResult = R<{
   index: number;
+  sessionId?: string;
   model?: M.AttemptModelProvenance;
   ok: boolean;
   summary?: string;
@@ -100,6 +105,8 @@ export type AdvisorRunResult = R<{
   directives?: readonly M.ScopedDirective[];
   summary?: string;
   answerGrade?: M.AnswerGrade;
+  sessionId?: string;
+  sessionIds?: readonly string[];
   model?: M.AttemptModelProvenance;
   teachers?: readonly TeacherMemberResult[];
   combinerUsed?: boolean;
@@ -114,12 +121,23 @@ export type AdvisorRunResult = R<{
 export type AdvisorWorkspaceToolsHandle = R<{
   tools: readonly P.HarnessTool[];
   cleanup: () => Promise<void>;
+  snapshotRef?: string;
+  snapshotLabel?: string;
+}>;
+
+export type ReadLanePreviewLogsInput = R<{
+  runId: string;
+  laneId: string;
+  stepId?: string;
+  stream?: "stdout" | "stderr";
+  tailLines?: number;
 }>;
 
 export type AdvisorRunnerDeps = R<{
   harness: P.HarnessPlugin;
   resolveModel: ModelConfigResolver;
   dispatch: (event: M.DomainEvent) => Promise<M.ReduceResult>;
+  getState?: () => M.ControlState;
   now?: () => number;
   runSignal?: AbortSignal;
   publishLive?: (runId: string, payload: R<Obj>, channel?: string) => void;
@@ -131,12 +149,17 @@ export type AdvisorRunnerDeps = R<{
     run: M.RunState,
     targetAttempt: M.AttemptState | undefined,
     signal?: AbortSignal,
+    opts?: R<{ role?: M.AdvisorRole; targetLaneId?: string }>,
   ) => Promise<AdvisorWorkspaceToolsHandle | null>;
   buildIdeaTools?: (
     run: M.RunState,
     role: M.AdvisorRole,
     targetAttemptId?: string,
   ) => readonly P.HarnessTool[];
+  readAttemptDiff?: (input: ReadAttemptDiffInput) => Promise<unknown>;
+  readAttemptLogs?: (input: ReadAttemptLogsInput) => Promise<unknown>;
+  readWipDiff?: (run: M.RunState, laneId: string) => Promise<unknown>;
+  readLanePreviewLogs?: (input: ReadLanePreviewLogsInput) => Promise<unknown>;
   getCumulativeDiff?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getAttemptStepDiagnostics?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getHiddenEvidence?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
@@ -795,6 +818,8 @@ function buildRunSummaryContext(
     cumulativeDiff?: string | null;
     stepDiagnostics?: string | null;
     hiddenEvidence?: string | null;
+    workspaceSnapshotRef?: string;
+    workspaceSnapshotLabel?: string;
   }>,
 ): string {
   const attempts = Object.values(state.attempts)
@@ -817,6 +842,15 @@ function buildRunSummaryContext(
       run.frontierStage !== undefined ||
       run.wipHeadAttemptId !== undefined ||
       laneWips.length > 0);
+  const divergentWipLanes =
+    ef.role === "teacher" && extra?.workspaceSnapshotRef
+      ? Object.values(run.lanes).filter(
+          (l) =>
+            M.isConfiguredWorkerLaneId(run, l.laneId) &&
+            Boolean(l.wipCommitRef) &&
+            l.wipCommitRef !== extra.workspaceSnapshotRef,
+        )
+      : [];
   const lines = [
     `Run: ${run.runId} (campaign=${run.campaignId}, mode=${run.mode}, status=${run.status}, epoch=${run.judgeEpoch ?? 1})`,
     `Trigger reason: ${ef.reason}`,
@@ -827,6 +861,16 @@ function buildRunSummaryContext(
         ]
       : []),
     ...(run.epochBaseCommitRef ? [`Epoch base commit: ${run.epochBaseCommitRef}`] : []),
+    ...(extra?.workspaceSnapshotRef
+      ? [
+          `Workspace snapshot: ${extra.workspaceSnapshotRef.slice(0, 12)} (${extra.workspaceSnapshotLabel ?? "snapshot"})`,
+        ]
+      : []),
+    ...(divergentWipLanes.length > 0
+      ? [
+          `Other active lane WIP drafts (call read_wip_diff({ laneId }) to inspect): ${divergentWipLanes.map((l) => `${l.laneId}=${(l.wipCommitRef ?? "").slice(0, 12)}`).join(", ")}`,
+        ]
+      : []),
   ];
   if (target) {
     lines.push(
@@ -1063,7 +1107,7 @@ function roleInstructions(
           : "3. Enqueue at least 1 novel idea via propose_idea (with novel: true) proposing an unexplored angle nobody has tried yet. Always cite full attemptIds (never ambiguous short numbers).";
   return [
     "You are a Thermite Teacher.",
-    "Review run progress, frontier, active WIP head, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), and KB knowledge.",
+    "Review run progress, frontier, active WIP head, recent attempts, diagnostics, workspace files (read_file/list_files/search_files), read-only attempt/WIP diagnostics (list_attempts/read_attempt_diff/read_attempt_logs/read_wip_diff/read_lane_preview_logs), and KB knowledge.",
     "1. Update KB notes in lessons/, research/, or plans/ (via kb_write) when you synthesize reusable insights.",
     "2. Curate the Priority Idea Queue using list_ideas, update_idea, and dismiss_idea (reprioritize high-leverage leads, dismiss stale/redundant ideas).",
     step3,
@@ -1196,9 +1240,11 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     sig?.addEventListener("abort", onAbort, { once: true });
     let caught: unknown;
     let hasCaught = false;
+    const roundNonce = `${now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    const mintedSessionId = safeSid(run.runId, sessionTag, roundNonce, String(++seq));
     try {
       session = await deps.harness.openSession({
-        sessionId: safeSid(run.runId, sessionTag, String(++seq)),
+        sessionId: mintedSessionId,
         role: agentRole,
         laneId: agentRole,
         ...(attemptId ? { attemptId } : {}),
@@ -1209,6 +1255,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ...(config.refreshLock ? { refreshLock: config.refreshLock } : {}),
         instructions,
         tools: [...extraTools, ...kbTools, ...resolvedExt.allSessionTools],
+        persistence: createInMemoryPersistence(),
       });
       deps.steering?.registerSession({
         runId: run.runId,
@@ -1246,7 +1293,94 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         { model: provenance },
       );
     }
-    return { text, events, provenance, usage };
+    return { sessionId: session?.sessionId ?? mintedSessionId, text, events, provenance, usage };
+  }
+
+  function buildAdvisorInspectionTools(
+    run: M.RunState,
+    state: M.ControlState,
+  ): readonly P.HarnessTool[] {
+    return buildAttemptInspectionTools({
+      runId: run.runId,
+      getState: deps.getState ?? (() => state),
+      ...(deps.readAttemptDiff ? { readAttemptDiff: deps.readAttemptDiff } : {}),
+      ...(deps.readAttemptLogs ? { readAttemptLogs: deps.readAttemptLogs } : {}),
+    });
+  }
+
+  function buildTeacherDiagnosticTools(
+    run: M.RunState,
+    state: M.ControlState,
+  ): readonly P.HarnessTool[] {
+    const tools: P.HarnessTool[] = [];
+    if (deps.readWipDiff) {
+      const readWipDiff = deps.readWipDiff;
+      tools.push({
+        name: "read_wip_diff",
+        description:
+          "Read the bounded unified git diff (<= 24 KiB) for a configured worker lane's live WIP draft relative to its base commit.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            laneId: { type: "string" },
+          },
+          required: ["laneId"],
+        },
+        idempotent: true,
+        writes: false,
+        async execute(input) {
+          if (!isObj(input)) {
+            throw new ThermiteError("VALIDATION_ERROR", "Expected JSON object input.");
+          }
+          const laneId = str(input.laneId);
+          if (!laneId) throw new ThermiteError("VALIDATION_ERROR", "laneId is required.");
+          const latestRun = deps.getState?.().runs[run.runId] ?? state.runs[run.runId] ?? run;
+          return readWipDiff(latestRun, laneId);
+        },
+      });
+    }
+    if (deps.readLanePreviewLogs) {
+      const readLanePreviewLogs = deps.readLanePreviewLogs;
+      tools.push({
+        name: "read_lane_preview_logs",
+        description:
+          "Read bounded recent preview/attempt stdout or stderr logs (<= 500 lines, public steps only) for a configured worker lane in this run.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            laneId: { type: "string" },
+            stepId: { type: "string" },
+            stream: { type: "string", enum: ["stdout", "stderr"] },
+            tailLines: { type: "integer", minimum: 1, maximum: 500 },
+          },
+          required: ["laneId"],
+        },
+        idempotent: true,
+        writes: false,
+        async execute(input) {
+          if (!isObj(input)) {
+            throw new ThermiteError("VALIDATION_ERROR", "Expected JSON object input.");
+          }
+          const laneId = str(input.laneId);
+          if (!laneId) throw new ThermiteError("VALIDATION_ERROR", "laneId is required.");
+          const stepId = str(input.stepId) || undefined;
+          const stream =
+            input.stream === "stdout" || input.stream === "stderr" ? input.stream : undefined;
+          const tailLines =
+            typeof input.tailLines === "number" && Number.isFinite(input.tailLines)
+              ? Math.min(500, Math.max(1, Math.trunc(input.tailLines)))
+              : 120;
+          return readLanePreviewLogs({
+            runId: run.runId,
+            laneId,
+            ...(stepId ? { stepId } : {}),
+            ...(stream ? { stream } : {}),
+            tailLines,
+          });
+        },
+      });
+    }
+    return tools;
   }
 
   async function resolveContextExtras(
@@ -1370,19 +1504,32 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const submitTool = buildAdvisorSubmitTool(ef.role, run.mode, nowMs, idPrefix, (out) => {
       captured = out;
     });
-    const prompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
-    const ideaTools = deps.buildIdeaTools?.(run, ef.role, ef.targetId) ?? [];
     const wsHandle = deps.buildWorkspaceTools
-      ? await deps.buildWorkspaceTools(run, ctxExtras.target, signal).catch(() => null)
+      ? await deps
+          .buildWorkspaceTools(run, ctxExtras.target, signal, { role: ef.role })
+          .catch(() => null)
       : null;
-    const sessionTools = [submitTool, ...(wsHandle?.tools ?? []), ...ideaTools];
-    deps.publishLive?.(ef.runId, {
-      type: "advisor.started",
-      role: ef.role,
-      targetId: ef.targetId,
-      reason: ef.reason,
-    });
     try {
+      const prompt = buildRunSummaryContext(ef, run, state, nowMs, {
+        ...ctxExtras,
+        ...(wsHandle?.snapshotRef ? { workspaceSnapshotRef: wsHandle.snapshotRef } : {}),
+        ...(wsHandle?.snapshotLabel ? { workspaceSnapshotLabel: wsHandle.snapshotLabel } : {}),
+      });
+      const ideaTools =
+        ef.role === "auditor" ? [] : (deps.buildIdeaTools?.(run, ef.role, ef.targetId) ?? []);
+      const inspectionTools = buildAdvisorInspectionTools(run, state);
+      const sessionTools = [
+        submitTool,
+        ...(wsHandle?.tools ?? []),
+        ...ideaTools,
+        ...inspectionTools,
+      ];
+      deps.publishLive?.(ef.runId, {
+        type: "advisor.started",
+        role: ef.role,
+        targetId: ef.targetId,
+        reason: ef.reason,
+      });
       const turn = await execAdvisorSession({
         run,
         kbRole: ef.role,
@@ -1394,6 +1541,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         deadlineAt: ef.deadlineAt,
         signal,
       });
+      let finalSessionId = turn.sessionId;
+      const sessionIds: string[] = [turn.sessionId];
       const extractFromResult = (
         cap: {
           finding?: M.AuditFinding;
@@ -1453,6 +1602,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
               deadlineAt: ef.deadlineAt,
               signal,
             });
+            finalSessionId = retryTurn.sessionId;
+            sessionIds.push(retryTurn.sessionId);
             lastText = retryTurn.text || lastText;
             const repaired = extractFromResult(captured, retryTurn.text);
             finding = repaired.finding;
@@ -1482,6 +1633,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         type: "advisor.completed",
         role: ef.role,
         targetId: ef.targetId,
+        sessionId: finalSessionId,
+        ...(sessionIds.length > 1 ? { sessionIds } : {}),
         model: turn.provenance,
         directiveCount: deduped.length,
         ...(finding ? { findingKind: finding.kind } : {}),
@@ -1504,6 +1657,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ...(deduped.length ? { directives: deduped } : {}),
         ...(summary ? { summary } : {}),
         ...(answerGrade ? { answerGrade } : {}),
+        sessionId: finalSessionId,
+        ...(sessionIds.length > 1 ? { sessionIds } : {}),
         model: turn.provenance,
       };
     } finally {
@@ -1525,21 +1680,40 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const ctxExtras = await resolveContextExtras(ef, run, state);
     const goalZeroFunctionalPassing = isGoalZeroFunctionalPassing(run, ctxExtras.target);
     const goalHasUnmetDeterministic = hasUnmetDeterministicPublicGoals(run, ctxExtras.target);
-    const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
-    const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
+    const explicitTargetAttempt = ef.targetId ? state.attempts[ef.targetId] : undefined;
+    const targetLaneId =
+      ef.targetId && M.isConfiguredWorkerLaneId(run, ef.targetId)
+        ? ef.targetId
+        : explicitTargetAttempt && M.isConfiguredWorkerLaneId(run, explicitTargetAttempt.laneId)
+          ? explicitTargetAttempt.laneId
+          : undefined;
     const wsHandle = deps.buildWorkspaceTools
-      ? await deps.buildWorkspaceTools(run, ctxExtras.target, signal).catch(() => null)
+      ? await deps
+          .buildWorkspaceTools(run, ctxExtras.target, signal, {
+            role: "teacher",
+            ...(targetLaneId ? { targetLaneId } : {}),
+          })
+          .catch(() => null)
       : null;
 
-    deps.publishLive?.(ef.runId, {
-      type: "advisor.started",
-      role: "teacher",
-      targetId: ef.targetId,
-      reason: ef.reason,
-      teacherCount: teacherSpecs.length,
-    });
-
     try {
+      const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs, {
+        ...ctxExtras,
+        ...(wsHandle?.snapshotRef ? { workspaceSnapshotRef: wsHandle.snapshotRef } : {}),
+        ...(wsHandle?.snapshotLabel ? { workspaceSnapshotLabel: wsHandle.snapshotLabel } : {}),
+      });
+      const ideaTools = deps.buildIdeaTools?.(run, "teacher", ef.targetId) ?? [];
+      const inspectionTools = buildAdvisorInspectionTools(run, state);
+      const teacherDiagTools = buildTeacherDiagnosticTools(run, state);
+
+      deps.publishLive?.(ef.runId, {
+        type: "advisor.started",
+        role: "teacher",
+        targetId: ef.targetId,
+        reason: ef.reason,
+        teacherCount: teacherSpecs.length,
+      });
+
       const settled = await Promise.allSettled(
         teacherSpecs.map(async (spec, index): Promise<TeacherMemberResult> => {
           const idPrefix = `t${index + 1}`;
@@ -1563,7 +1737,13 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             specOverride: spec,
             sessionTag: `teacher-${index + 1}`,
             prompt,
-            extraTools: [tool, ...(wsHandle?.tools ?? []), ...ideaTools],
+            extraTools: [
+              tool,
+              ...(wsHandle?.tools ?? []),
+              ...ideaTools,
+              ...inspectionTools,
+              ...teacherDiagTools,
+            ],
             deadlineAt: ef.deadlineAt,
             signal,
             goalZeroFunctionalPassing,
@@ -1589,6 +1769,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           }
           return {
             index,
+            sessionId: turn.sessionId,
             model: turn.provenance,
             ok: true,
             ...(summary ? { summary } : {}),
@@ -1620,6 +1801,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       let combinerUsed = false;
       let combinerStructured = false;
       let combinerModel: M.AttemptModelProvenance | undefined;
+      let combinerSessionId: string | undefined;
       let combinerError: string | undefined;
       let summary = succeeded.find((t) => t.summary)?.summary;
 
@@ -1656,6 +1838,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             deadlineAt: ef.deadlineAt,
             signal,
           });
+          combinerSessionId = turn.sessionId;
           combinerModel = turn.provenance;
           let combDirectives: M.ScopedDirective[] = [];
           let coveredIds: string[] = [];
@@ -1695,10 +1878,22 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         }
       }
 
+      const memberSessionIds = succeeded
+        .map((t) => t.sessionId)
+        .filter((sid): sid is string => Boolean(sid));
+      const allSessionIds =
+        combinerUsed && combinerSessionId
+          ? [...memberSessionIds, combinerSessionId]
+          : memberSessionIds;
+      const primarySessionId = memberSessionIds[0] ?? combinerSessionId;
+      const roundSessionIds = allSessionIds.length > 1 || combinerUsed ? allSessionIds : undefined;
+
       deps.publishLive?.(ef.runId, {
         type: "advisor.completed",
         role: "teacher",
         targetId: ef.targetId,
+        ...(primarySessionId ? { sessionId: primarySessionId } : {}),
+        ...(roundSessionIds ? { sessionIds: roundSessionIds } : {}),
         succeededCount: succeeded.length,
         teacherCount: teachers.length,
         combinerUsed,
@@ -1725,6 +1920,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       return {
         ...(hasStructuredDirectives ? { directives: finalDirectives } : {}),
         ...(summary ? { summary } : {}),
+        ...(primarySessionId ? { sessionId: primarySessionId } : {}),
+        ...(roundSessionIds ? { sessionIds: roundSessionIds } : {}),
         teachers,
         combinerUsed,
         ...(combinerModel ? { combinerModel } : {}),
@@ -1760,6 +1957,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       ...(res.finding ? { finding: res.finding } : {}),
       ...(res.directives !== undefined ? { directives: res.directives } : {}),
       ...(res.answerGrade ? { answerGrade: res.answerGrade } : {}),
+      ...(res.sessionId ? { sessionId: res.sessionId } : {}),
+      ...(res.sessionIds?.length ? { sessionIds: res.sessionIds } : {}),
     };
   };
 

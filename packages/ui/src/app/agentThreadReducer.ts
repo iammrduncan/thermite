@@ -1,4 +1,11 @@
 import type { DomainEvent, PersistedDomainEvent } from "@thermite/core/machine";
+import {
+  rehydrateAgentTraceLogs,
+  type TraceLogEntry,
+  type TraceRehydrateCaps,
+} from "./rehydrateTrace.ts";
+
+export { rehydrateAgentTraceLogs, type TraceLogEntry, type TraceRehydrateCaps };
 
 export const DEFAULT_MAX_TURNS = 100;
 export const DEFAULT_MAX_EVENTS = 2000;
@@ -98,16 +105,30 @@ export type ThreadNotice = R<{
   eventType?: string;
 }>;
 
+export type ThreadAdvisorDirective = R<{
+  id?: string;
+  kind: string;
+  laneId?: string;
+  instruction: string;
+}>;
+
+export type ThreadAdvisorOutcome = R<{
+  findingKind?: string;
+  findingSummary?: string;
+  directives: readonly ThreadAdvisorDirective[];
+}>;
+
 export type ThreadTurn = R<{
   id: string;
   kind: ThreadTurnKind;
   sessionId?: string;
+  sessionIds?: readonly string[];
   actor: string;
   laneKey: string;
   role?: string;
   laneId?: string;
   attemptId?: string;
-  source: "live" | "domain";
+  source: "live" | "trace" | "domain";
   startedAtMs: number;
   updatedAtMs: number;
   endedAtMs?: number;
@@ -122,6 +143,7 @@ export type ThreadTurn = R<{
   badge?: string;
   tone?: ThreadTone;
   error?: string;
+  advisorOutcome?: ThreadAdvisorOutcome;
   notices: readonly ThreadNotice[];
   orderSeq?: number;
 }>;
@@ -189,6 +211,7 @@ export type AgentThreadState = R<{
   attemptLaneById: R<Record<string, string>>;
   seenDomainKeys: ReadonlySet<string>;
   seenLiveKeys: ReadonlySet<string>;
+  seenTraceTurnKeys: ReadonlySet<string>;
 }>;
 
 export type PersistedEventListItem = R<{
@@ -623,6 +646,7 @@ export function createInitialThreadState(options?: AgentThreadOptions): AgentThr
     attemptLaneById: {},
     seenDomainKeys: new Set<string>(),
     seenLiveKeys: new Set<string>(),
+    seenTraceTurnKeys: new Set<string>(),
   };
 }
 
@@ -633,8 +657,9 @@ interface Draft {
   attemptLane: Record<string, string>;
   seenDomain: Set<string>;
   seenLive: Set<string>;
+  seenTrace: Set<string>;
   nextSeq: number;
-  dirty: number; // bitmask: 1=turns, 2=active, 4=events, 8=attemptLane, 16=seenDomain, 32=seenLive
+  dirty: number; // bitmask: 1=turns, 2=active, 4=events, 8=attemptLane, 16=seenDomain, 32=seenLive, 64=seenTrace
   turnsOutOfOrder: boolean;
   eventsOutOfOrder: boolean;
   readonly s: AgentThreadState;
@@ -647,6 +672,7 @@ const mkDraft = (s: AgentThreadState): Draft => ({
   attemptLane: s.attemptLaneById as Record<string, string>,
   seenDomain: s.seenDomainKeys as Set<string>,
   seenLive: s.seenLiveKeys as Set<string>,
+  seenTrace: s.seenTraceTurnKeys as Set<string>,
   nextSeq: s.nextSeq,
   dirty: 0,
   turnsOutOfOrder: false,
@@ -696,6 +722,13 @@ function mutLive(d: Draft): Set<string> {
   }
   return d.seenLive;
 }
+function mutTrace(d: Draft): Set<string> {
+  if (!(d.dirty & 64)) {
+    d.seenTrace = new Set(d.seenTrace);
+    d.dirty |= 64;
+  }
+  return d.seenTrace;
+}
 function nextOrderSeq(d: Draft): number {
   const n = d.nextSeq;
   d.nextSeq = n + 1;
@@ -735,11 +768,37 @@ function findTurnIdx(turns: readonly ThreadTurn[], pred: (t: ThreadTurn) => bool
 
 function trimBuffers(d: Draft): void {
   if (!d.turnsOutOfOrder && d.turns.length > d.s.maxTurns) {
-    const removed = mutTurns(d).splice(0, d.turns.length - d.s.maxTurns);
-    if (removed.length > 0 && Object.keys(d.active).length > 0) {
-      const dead = new Set(removed.map((t) => t.id));
-      for (const [sid, tid] of Object.entries(d.active)) {
-        if (dead.has(tid)) delete mutActive(d)[sid];
+    const counts = new Map<string, number>();
+    let overCap = false;
+    for (const t of d.turns) {
+      const n = (counts.get(t.laneKey) ?? 0) + 1;
+      counts.set(t.laneKey, n);
+      if (n > d.s.maxTurns) overCap = true;
+    }
+    if (overCap) {
+      const dropByLane = new Map<string, number>();
+      for (const [lk, cnt] of counts) {
+        if (cnt > d.s.maxTurns) dropByLane.set(lk, cnt - d.s.maxTurns);
+      }
+      const turns = mutTurns(d);
+      const kept: ThreadTurn[] = [];
+      const removedIds: string[] = [];
+      for (const t of turns) {
+        const toDrop = dropByLane.get(t.laneKey) ?? 0;
+        if (toDrop > 0) {
+          dropByLane.set(t.laneKey, toDrop - 1);
+          removedIds.push(t.id);
+        } else {
+          kept.push(t);
+        }
+      }
+      turns.length = 0;
+      turns.push(...kept);
+      if (removedIds.length > 0 && Object.keys(d.active).length > 0) {
+        const dead = new Set(removedIds);
+        for (const [sid, tid] of Object.entries(d.active)) {
+          if (dead.has(tid)) delete mutActive(d)[sid];
+        }
       }
     }
   }
@@ -756,7 +815,7 @@ function pushTurn(d: Draft, turn: ThreadTurn): number {
     turn.orderSeq !== undefined ? turn : { ...turn, orderSeq: nextOrderSeq(d) };
   turns.push(stamped);
   if (!d.turnsOutOfOrder) trimBuffers(d);
-  return turns.length - 1;
+  return d.turns.length - 1;
 }
 
 function resolveSpecificLane(d: Draft, rawLane?: string, attemptId?: string): string | undefined {
@@ -832,6 +891,8 @@ function emitMilestone(
     laneKey: string;
     laneId?: string;
     attemptId?: string;
+    sessionId?: string;
+    sessionIds?: readonly string[];
     source: "live" | "domain";
     atMs: number;
     text: string;
@@ -858,6 +919,8 @@ function emitMilestone(
     pushTurn(d, {
       id: turnId,
       kind: "milestone",
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts.sessionIds?.length ? { sessionIds: opts.sessionIds } : {}),
       actor: opts.actor,
       laneKey: opts.laneKey,
       ...(opts.role ? { role: opts.role } : {}),
@@ -1717,17 +1780,184 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
   });
 }
 
+const ADVISOR_MERGE_BEFORE_MS = 20_000;
+const ADVISOR_MERGE_AFTER_MS = 5_000;
+
+function turnMatchesSessionIds(
+  candSessionId: string | undefined,
+  sessionId: string | undefined,
+  sessionIds: readonly string[] | undefined,
+): boolean {
+  if (!candSessionId) return false;
+  if (sessionId && candSessionId === sessionId) return true;
+  if (sessionIds?.includes(candSessionId)) return true;
+  return false;
+}
+
+function reconcileAdvisorTurns(d: Draft): void {
+  if (!(d.dirty & 1) || d.turns.length === 0) return;
+  let hasDomOutcome = false;
+  let hasAdvMilestone = false;
+  for (const t of d.turns) {
+    if (t.source === "domain" && t.kind === "agent" && t.advisorOutcome) {
+      hasDomOutcome = true;
+    } else if (
+      t.kind === "milestone" &&
+      t.notices.some((n) => n.eventType === "advisor.completed")
+    ) {
+      hasAdvMilestone = true;
+    }
+  }
+  if (!hasDomOutcome && !hasAdvMilestone) return;
+
+  const removeIndices = new Set<number>();
+
+  // Pass 1: fold standalone domain advisor.completed turns onto matching live/trace advisor turns.
+  if (hasDomOutcome) {
+    for (let i = 0; i < d.turns.length; i += 1) {
+      const dom = d.turns[i];
+      if (dom?.source !== "domain" || dom.kind !== "agent" || !dom.advisorOutcome) continue;
+      const hasExplicitSession = Boolean(dom.sessionId || dom.sessionIds?.length);
+      let matchIdx = -1;
+
+      if (hasExplicitSession) {
+        for (let j = d.turns.length - 1; j >= 0; j -= 1) {
+          if (j === i || removeIndices.has(j)) continue;
+          const cand = d.turns[j];
+          if (cand?.kind !== "agent" || cand.laneKey !== dom.laneKey) continue;
+          if (cand.source === "domain" || cand.advisorOutcome) continue;
+          if (turnMatchesSessionIds(cand.sessionId, dom.sessionId, dom.sessionIds)) {
+            matchIdx = j;
+            break;
+          }
+        }
+      }
+
+      if (matchIdx < 0) {
+        let bestDelta = Number.POSITIVE_INFINITY;
+        for (let j = d.turns.length - 1; j >= 0; j -= 1) {
+          if (j === i || removeIndices.has(j)) continue;
+          const cand = d.turns[j];
+          if (cand?.kind !== "agent" || cand.laneKey !== dom.laneKey) continue;
+          if (cand.source === "domain" || cand.advisorOutcome) continue;
+          // Do not mis-attach an explicit-session domain outcome onto a different sessionId.
+          if (hasExplicitSession && cand.sessionId) continue;
+          const refTs = cand.endedAtMs ?? cand.updatedAtMs;
+          if (
+            refTs >= dom.startedAtMs - ADVISOR_MERGE_BEFORE_MS &&
+            refTs <= dom.startedAtMs + ADVISOR_MERGE_AFTER_MS
+          ) {
+            const delta = Math.abs(dom.startedAtMs - refTs);
+            if (delta < bestDelta) {
+              bestDelta = delta;
+              matchIdx = j;
+            }
+          }
+        }
+      }
+
+      if (matchIdx >= 0) {
+        const turns = mutTurns(d);
+        const target = turns[matchIdx];
+        if (target) {
+          turns[matchIdx] = {
+            ...target,
+            badge: dom.badge ?? target.badge,
+            tone: "good",
+            advisorOutcome: dom.advisorOutcome,
+            updatedAtMs: Math.max(target.updatedAtMs, dom.startedAtMs),
+          };
+          removeIndices.add(i);
+        }
+      }
+    }
+  }
+
+  // Pass 2: suppress duplicate live advisor.completed summary milestones once a real turn exists.
+  if (hasAdvMilestone) {
+    for (let i = 0; i < d.turns.length; i += 1) {
+      if (removeIndices.has(i)) continue;
+      const ms = d.turns[i];
+      if (
+        ms?.kind !== "milestone" ||
+        !ms.notices.some((n) => n.eventType === "advisor.completed")
+      ) {
+        continue;
+      }
+      const hasExplicitSession = Boolean(ms.sessionId || ms.sessionIds?.length);
+      let matched = false;
+      for (let j = d.turns.length - 1; j >= 0; j -= 1) {
+        if (j === i || removeIndices.has(j)) continue;
+        const cand = d.turns[j];
+        if (cand?.kind !== "agent" || cand.laneKey !== ms.laneKey) continue;
+        if (cand.source === "domain" && !cand.advisorOutcome) continue;
+        if (
+          hasExplicitSession &&
+          turnMatchesSessionIds(cand.sessionId, ms.sessionId, ms.sessionIds)
+        ) {
+          matched = true;
+          break;
+        }
+        if (hasExplicitSession && cand.sessionId) continue;
+        const refTs = cand.endedAtMs ?? cand.updatedAtMs;
+        if (
+          refTs >= ms.startedAtMs - ADVISOR_MERGE_BEFORE_MS &&
+          refTs <= ms.startedAtMs + ADVISOR_MERGE_AFTER_MS
+        ) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) removeIndices.add(i);
+    }
+  }
+
+  if (removeIndices.size > 0) {
+    const turns = mutTurns(d);
+    d.turns = turns.filter((_, idx) => !removeIndices.has(idx));
+  }
+}
+
+function isDuplicateTraceTurn(
+  existing: ThreadTurn,
+  cand: ThreadTurn,
+  isCollidingSession: boolean,
+): boolean {
+  if (existing.kind !== "agent" || existing.laneKey !== cand.laneKey) return false;
+  if (existing.source !== "live" && existing.source !== "trace") return false;
+  const eSid = existing.sessionId;
+  const cSid = cand.sessionId;
+  // Distinct non-empty sessionIds represent distinct turns (e.g., concurrent multi-teacher rounds).
+  if (eSid && cSid && eSid !== cSid) return false;
+  const eStart = existing.startedAtMs;
+  const eEnd = existing.endedAtMs ?? existing.updatedAtMs;
+  const cStart = cand.startedAtMs;
+  const cEnd = cand.endedAtMs ?? cand.updatedAtMs;
+  const overlaps = eStart <= cEnd + 2_000 && cStart <= eEnd + 2_000;
+  if (eSid && cSid && eSid === cSid) {
+    if (overlaps) return true;
+    if (!isCollidingSession && (existing.status === "streaming" || existing.status === "waiting")) {
+      return cStart >= eStart - 2_000;
+    }
+    return false;
+  }
+  return overlaps;
+}
+
 function finalize(s: AgentThreadState, d: Draft): AgentThreadState {
   const needTrim = d.turnsOutOfOrder || d.eventsOutOfOrder;
   if (d.turnsOutOfOrder) {
     mutTurns(d).sort(compareTurns);
     d.turnsOutOfOrder = false;
   }
+  if (d.dirty & 1) {
+    reconcileAdvisorTurns(d);
+  }
   if (d.eventsOutOfOrder) {
     mutEvents(d).sort(compareEvents);
     d.eventsOutOfOrder = false;
   }
-  if (needTrim) trimBuffers(d);
+  if (needTrim || d.dirty & 1) trimBuffers(d);
   if (d.dirty === 0 && d.nextSeq === s.nextSeq) return s;
   return {
     ...s,
@@ -1737,8 +1967,75 @@ function finalize(s: AgentThreadState, d: Draft): AgentThreadState {
     attemptLaneById: d.attemptLane,
     seenDomainKeys: d.seenDomain,
     seenLiveKeys: d.seenLive,
+    seenTraceTurnKeys: d.seenTrace,
     nextSeq: d.nextSeq,
   };
+}
+
+export function seedPersistedTrace(
+  state: AgentThreadState,
+  laneKey: string,
+  entries: readonly TraceLogEntry[],
+  _nowMs = 0,
+): AgentThreadState {
+  const lane = laneKey.trim();
+  if (!lane || lane === "all" || lane === "*" || entries.length === 0) return state;
+  const reconstructed = rehydrateAgentTraceLogs(entries, lane, {
+    maxTextBytes: state.maxTextBytes,
+    maxReasoningBytes: state.maxReasoningBytes,
+    maxToolPreviewBytes: state.maxToolPreviewBytes,
+  });
+  if (reconstructed.length === 0) return state;
+
+  const sessionCounts = new Map<string, number>();
+  for (const t of reconstructed) {
+    if (t.sessionId) {
+      sessionCounts.set(t.sessionId, (sessionCounts.get(t.sessionId) ?? 0) + 1);
+    }
+  }
+
+  const d = mkDraft(state);
+  let inserted = false;
+
+  for (const traceTurn of reconstructed) {
+    const traceKey = `trace:${traceTurn.laneKey}|${traceTurn.sessionId ?? ""}|${traceTurn.startedAtMs}|${traceTurn.endedAtMs ?? traceTurn.updatedAtMs}`;
+    if (d.seenTrace.has(traceKey)) continue;
+    const isColliding = traceTurn.sessionId
+      ? (sessionCounts.get(traceTurn.sessionId) ?? 0) >= 2
+      : false;
+    if (d.turns.some((existing) => isDuplicateTraceTurn(existing, traceTurn, isColliding))) {
+      continue;
+    }
+
+    const domIdx = traceTurn.attemptId
+      ? findTurnIdx(
+          d.turns,
+          (t) =>
+            t.source === "domain" &&
+            t.kind === "agent" &&
+            !t.advisorOutcome &&
+            t.laneKey === traceTurn.laneKey &&
+            t.attemptId === traceTurn.attemptId,
+        )
+      : -1;
+    if (domIdx >= 0) {
+      const prevDom = d.turns[domIdx];
+      const replacement: ThreadTurn = {
+        ...traceTurn,
+        ...(prevDom?.badge && !traceTurn.badge ? { badge: prevDom.badge } : {}),
+        orderSeq: prevDom?.orderSeq ?? nextOrderSeq(d),
+      };
+      mutTurns(d)[domIdx] = replacement;
+      d.turnsOutOfOrder = true;
+    } else {
+      pushTurn(d, traceTurn);
+    }
+    mutTrace(d).add(traceKey);
+    inserted = true;
+  }
+
+  if (!inserted) return state;
+  return finalize(state, d);
 }
 
 export function reduceLiveMessage(
@@ -2141,24 +2438,48 @@ function applyDomainEvent(
     const roleName = normalizeSpecialistRole(str(p.role));
     const roleLabel = formatAgentRoleLabel(roleName);
     const targetId = str(p.targetId);
+    const evSessionId = str(p.sessionId);
+    const evSessionIds = Array.isArray(p.sessionIds)
+      ? p.sessionIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
     if (isObj(p.finding) || Array.isArray(p.directives)) {
+      const fKind = isObj(p.finding) ? str(p.finding.kind) : undefined;
       const fSum = isObj(p.finding) ? str(p.finding.summary) : undefined;
-      const dirs = Array.isArray(p.directives) ? p.directives : [];
+      const rawDirs = Array.isArray(p.directives) ? p.directives : [];
+      const parsedDirs: ThreadAdvisorDirective[] = rawDirs
+        .filter(isObj)
+        .map((x) => {
+          const instruction = str(x.instruction) ?? "";
+          if (!instruction) return null;
+          const dirId = str(x.id);
+          const laneId = str(x.laneId);
+          return {
+            ...(dirId ? { id: dirId } : {}),
+            kind: str(x.kind) ?? "focus",
+            ...(laneId ? { laneId } : {}),
+            instruction,
+          };
+        })
+        .filter((x): x is ThreadAdvisorDirective => x !== null);
+      const outcome: ThreadAdvisorOutcome = {
+        ...(fKind ? { findingKind: fKind } : {}),
+        ...(fSum ? { findingSummary: fSum } : {}),
+        directives: parsedDirs,
+      };
       const lines = [
         ...(fSum ? [fSum] : []),
-        ...dirs
-          .filter(isObj)
-          .map((x) =>
-            str(x.instruction) ? `- [${str(x.kind) ?? "directive"}] ${str(x.instruction)}` : "",
-          )
-          .filter(Boolean),
+        ...parsedDirs.map((x) => `- [${x.kind}] ${x.instruction}`),
       ];
       const text = lines.length > 0 ? lines.join("\n") : `${roleLabel} completed review.`;
       const badge =
-        dirs.length > 0 ? `${dirs.length} directive${dirs.length === 1 ? "" : "s"}` : roleLabel;
+        parsedDirs.length > 0
+          ? `${parsedDirs.length} directive${parsedDirs.length === 1 ? "" : "s"}`
+          : (fKind ?? roleLabel);
       pushTurn(d, {
         id,
         kind: "agent",
+        ...(evSessionId ? { sessionId: evSessionId } : {}),
+        ...(evSessionIds.length > 0 ? { sessionIds: evSessionIds } : {}),
         actor: roleName,
         laneKey: roleName,
         role: roleName,
@@ -2172,6 +2493,7 @@ function applyDomainEvent(
         text: capPreview(text, d.s.maxTextBytes),
         badge,
         tone: "good",
+        advisorOutcome: outcome,
         notices: [],
       });
       appendEvent(d, {
@@ -2206,6 +2528,8 @@ function applyDomainEvent(
         role: roleName,
         laneKey: roleName,
         attemptId: targetId,
+        ...(evSessionId ? { sessionId: evSessionId } : {}),
+        ...(evSessionIds.length > 0 ? { sessionIds: evSessionIds } : {}),
         source: "domain",
         atMs,
         text,

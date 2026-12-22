@@ -46,6 +46,7 @@ type InternalEntry = {
   bytes: number;
   turnGroup: number | null;
   sessionId: string | null;
+  laneKey: string | null;
   noisyJobChunk: boolean;
 };
 
@@ -58,6 +59,7 @@ type RunBucket = {
   truncated: boolean;
   activeTurnBySession: Map<string, number>;
   turnOrder: number[];
+  turnLane: Map<number, string>;
 };
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -84,6 +86,13 @@ const isDeltaObj = (v: unknown): v is DeltaObj =>
 
 const sessionIdOf = (v: unknown): string | null =>
   isObj(v) && typeof v.sessionId === "string" && v.sessionId.length > 0 ? v.sessionId : null;
+
+const laneKeyOf = (v: unknown): string | null => {
+  if (!isObj(v)) return null;
+  if (typeof v.laneId === "string" && v.laneId.length > 0) return v.laneId;
+  if (typeof v.role === "string" && v.role.length > 0) return v.role;
+  return null;
+};
 
 const entryByteSize = (entry: RunLiveEntry): number => {
   try {
@@ -161,6 +170,7 @@ export class RunLiveBuffer {
       truncated: false,
       activeTurnBySession: new Map(),
       turnOrder: [],
+      turnLane: new Map(),
     };
     this.#runs.set(runId, created);
     while (this.#runs.size > this.#maxRuns) {
@@ -208,13 +218,33 @@ export class RunLiveBuffer {
   }
 
   #evictOldestTurn(bucket: RunBucket): boolean {
-    const oldestTurn = bucket.turnOrder.shift();
-    if (oldestTurn === undefined) return false;
+    if (bucket.turnOrder.length === 0) return false;
+    const laneCounts = new Map<string, number>();
+    for (const tg of bucket.turnOrder) {
+      const lk = bucket.turnLane.get(tg);
+      if (lk !== undefined) {
+        laneCounts.set(lk, (laneCounts.get(lk) ?? 0) + 1);
+      }
+    }
+    let victimIdx = -1;
+    for (let i = 0; i < bucket.turnOrder.length; i += 1) {
+      const tg = bucket.turnOrder[i];
+      if (tg === undefined) continue;
+      const lk = bucket.turnLane.get(tg);
+      if (lk !== undefined && (laneCounts.get(lk) ?? 0) >= 2) {
+        victimIdx = i;
+        break;
+      }
+    }
+    if (victimIdx < 0) victimIdx = 0;
+    const [victimTurn] = bucket.turnOrder.splice(victimIdx, 1);
+    if (victimTurn === undefined) return false;
+    bucket.turnLane.delete(victimTurn);
     bucket.truncated = true;
     const kept: InternalEntry[] = [];
     let removedBytes = 0;
     for (const item of bucket.items) {
-      if (item.turnGroup === oldestTurn) {
+      if (item.turnGroup === victimTurn) {
         removedBytes += item.bytes;
       } else {
         kept.push(item);
@@ -223,7 +253,7 @@ export class RunLiveBuffer {
     bucket.items = kept;
     bucket.bytes = Math.max(0, bucket.bytes - removedBytes);
     for (const [sid, tg] of bucket.activeTurnBySession.entries()) {
-      if (tg === oldestTurn) bucket.activeTurnBySession.delete(sid);
+      if (tg === victimTurn) bucket.activeTurnBySession.delete(sid);
     }
     if (bucket.turnOrder.length > 0) {
       while (
@@ -281,6 +311,7 @@ export class RunLiveBuffer {
       if (!stillPresent) {
         const idx = bucket.turnOrder.indexOf(dropped.turnGroup);
         if (idx >= 0) bucket.turnOrder.splice(idx, 1);
+        bucket.turnLane.delete(dropped.turnGroup);
         for (const [sid, tg] of bucket.activeTurnBySession.entries()) {
           if (tg === dropped.turnGroup) bucket.activeTurnBySession.delete(sid);
         }
@@ -314,6 +345,7 @@ export class RunLiveBuffer {
     bucket.lastSeq = seq;
 
     const sessionId = sessionIdOf(data);
+    const laneKey = laneKeyOf(data);
     if (isDeltaObj(data)) {
       const target = this.#findCoalesceTarget(bucket, subject, data.type, sessionId);
       if (target && isDeltaObj(target.entry.data)) {
@@ -357,12 +389,18 @@ export class RunLiveBuffer {
         bucket.turnOrder.push(existingTurn);
       }
       turnGroup = existingTurn;
+      if (laneKey !== null && !bucket.turnLane.has(turnGroup)) {
+        bucket.turnLane.set(turnGroup, laneKey);
+      }
       if (isObj(data) && data.type === "turn_end") {
         bucket.activeTurnBySession.delete(sessionId);
       }
     } else if (subject.endsWith(".live.terminal")) {
       turnGroup = ++this.#turnSeq;
       bucket.turnOrder.push(turnGroup);
+      if (laneKey !== null) {
+        bucket.turnLane.set(turnGroup, laneKey);
+      }
     }
 
     let entry: RunLiveEntry = { seq, subject, data, at };
@@ -388,7 +426,7 @@ export class RunLiveBuffer {
     }
 
     const noisy = turnGroup === null && isNoisyJobChunk(subject, data);
-    bucket.items.push({ entry, bytes, turnGroup, sessionId, noisyJobChunk: noisy });
+    bucket.items.push({ entry, bytes, turnGroup, sessionId, laneKey, noisyJobChunk: noisy });
     bucket.bytes += bytes;
     if (turnGroup === null) {
       bucket.nonTurnBytes += bytes;

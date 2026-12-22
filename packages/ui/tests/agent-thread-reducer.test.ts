@@ -17,7 +17,9 @@ import {
   RUN_REFRESH_EVENT_KINDS,
   reduceLiveBatch,
   reduceLiveMessage,
+  rehydrateAgentTraceLogs,
   seedPersistedEvents,
+  seedPersistedTrace,
   selectActiveRunnerJob,
   selectEventCategoryCounts,
   selectEventRows,
@@ -25,6 +27,7 @@ import {
   selectTurnsForLane,
   shouldTriggerRunRefresh,
   type ThreadToolCall,
+  type TraceLogEntry,
 } from "../src/app/agentThreadReducer.ts";
 
 const subj = (ch = "harness") => `t.run.run_1.live.${ch}`;
@@ -2090,10 +2093,26 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
         "bootstrap:Bootstrap",
       ],
     );
-    assert.ok(
-      selectTurnsForLane(s, "teacher").some((t) => t.text.includes("Wire native ITL timing")),
+    const teacherTurns = selectTurnsForLane(s, "teacher");
+    assert.equal(
+      teacherTurns.length,
+      1,
+      "teacher live turn and advisor.completed merge into 1 turn",
     );
-    assert.ok(selectTurnsForLane(s, "auditor").some((t) => t.text.includes("Diff is clean")));
+    assert.ok(teacherTurns[0]?.text.includes("Mentoring workers..."));
+    assert.ok(
+      teacherTurns[0]?.advisorOutcome?.directives.some((d) =>
+        d.instruction.includes("Wire native ITL timing"),
+      ),
+    );
+    const auditorTurns = selectTurnsForLane(s, "auditor");
+    assert.equal(
+      auditorTurns.length,
+      1,
+      "auditor live turn and advisor.completed merge into 1 turn",
+    );
+    assert.ok(auditorTurns[0]?.text.includes("Auditing promotion diff..."));
+    assert.equal(auditorTurns[0]?.advisorOutcome?.findingSummary, "Diff is clean");
     assert.ok(
       selectTurnsForLane(s, "reviewer").some((t) => t.text.includes("Grading research answer")),
     );
@@ -2202,5 +2221,684 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       Math.round((turn.usage.serverTpsSum ?? 0) / (turn.usage.serverTpsCount ?? 1)),
       1750,
     );
+  });
+
+  it("REQ-127: rehydrateAgentTraceLogs reconstructs structured meta turns (tools, durations, errors, multiline output, reasoning, usage, notices)", () => {
+    const entries: TraceLogEntry[] = [
+      // Deliberately passed out-of-order (descending, matching logs.query order: 'desc')
+      {
+        id: "c:8",
+        atMs: 5000,
+        seq: 8,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "[teacher] turn_end stop=end_turn",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "turn_end",
+          stopReason: "end_turn",
+        },
+      },
+      {
+        id: "c:7",
+        atMs: 4800,
+        seq: 7,
+        source: "agent_trace",
+        level: "debug",
+        laneId: "teacher",
+        message: "[teacher] model_usage 12400 in / 420 out (claude-sonnet-4)",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "model_usage",
+          modelId: "claude-sonnet-4",
+          effort: "medium",
+          tokensIn: 12400,
+          tokensOut: 420,
+          cacheReadTokens: 8000,
+          cacheWriteTokens: 1200,
+          costUsd: 0.042,
+          serverCompletionMs: 2100,
+        },
+      },
+      {
+        id: "c:6",
+        atMs: 4600,
+        seq: 6,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "Second line of Teacher summary.",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-abc-1", evType: "text" },
+      },
+      {
+        id: "c:5",
+        atMs: 4500,
+        seq: 5,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "[teacher:text] Inspected kernel WIP diff.",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-abc-1", evType: "text" },
+      },
+      {
+        id: "c:4",
+        atMs: 4300,
+        seq: 4,
+        source: "agent_trace",
+        level: "error",
+        laneId: "teacher",
+        message: "[teacher] tool_end read_wip_diff (error) missing ref",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "tool_end",
+          callId: "call-2",
+          toolName: "read_wip_diff",
+          isError: true,
+          durationMs: 18,
+        },
+      },
+      {
+        id: "c:3b",
+        atMs: 4200,
+        seq: 3,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "+return fast_path();",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "tool_end",
+          callId: "call-1",
+          toolName: "read_file",
+          isError: false,
+          durationMs: 45,
+        },
+      },
+      {
+        id: "c:3a",
+        atMs: 4150,
+        seq: 2,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "[teacher] tool_end read_file int main() {",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "tool_end",
+          callId: "call-1",
+          toolName: "read_file",
+          isError: false,
+          durationMs: 45,
+        },
+      },
+      {
+        id: "c:2",
+        atMs: 4100,
+        seq: 1,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: '[teacher] tool_start read_file {"path":"src/kernel.c"}',
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-abc-1",
+          evType: "tool_start",
+          callId: "call-1",
+          toolName: "read_file",
+        },
+      },
+      {
+        id: "c:1",
+        atMs: 4000,
+        seq: 0,
+        source: "agent_trace",
+        laneId: "teacher",
+        message: "[teacher:reasoning] Checking active lane diff first.",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-abc-1", evType: "reasoning" },
+      },
+      // Non-agent_trace entry must be ignored
+      {
+        id: "c:99",
+        atMs: 4050,
+        seq: 99,
+        source: "attempt_log",
+        laneId: "teacher",
+        message: "build stdout noise",
+      },
+    ];
+
+    const turns = rehydrateAgentTraceLogs(entries, "teacher");
+    assert.equal(turns.length, 1);
+    const turn = turns[0];
+    assert.ok(turn);
+    assert.equal(turn.source, "trace");
+    assert.equal(turn.sessionId, "run_1-teacher-1-abc-1");
+    assert.equal(turn.status, "done");
+    assert.equal(turn.stopReason, "end_turn");
+    assert.equal(turn.startedAtMs, 4000);
+    assert.equal(turn.endedAtMs, 5000);
+    assert.equal(turn.text, "Inspected kernel WIP diff.\nSecond line of Teacher summary.");
+    assert.equal(turn.steps.length, 3);
+    assert.deepEqual(turn.steps[0], {
+      type: "reasoning",
+      text: "Checking active lane diff first.",
+    });
+    const tool1 = turn.steps[1] as ThreadToolCall;
+    assert.equal(tool1.id, "call-1");
+    assert.equal(tool1.name, "read_file");
+    assert.equal(tool1.inputPreview, '{"path":"src/kernel.c"}');
+    assert.equal(tool1.output, "int main() {\n+return fast_path();");
+    assert.equal(tool1.durationMs, 45);
+    assert.equal(tool1.error, false);
+    assert.equal(tool1.done, true);
+    const tool2 = turn.steps[2] as ThreadToolCall;
+    assert.equal(tool2.id, "call-2");
+    assert.equal(tool2.name, "read_wip_diff");
+    assert.equal(tool2.error, true);
+    assert.equal(tool2.durationMs, 18);
+    assert.equal(turn.usage?.inputTokens, 12400);
+    assert.equal(turn.usage?.outputTokens, 420);
+    assert.equal(turn.usage?.cacheReadTokens, 8000);
+    assert.equal(turn.usage?.modelId, "claude-sonnet-4");
+    assert.equal(turn.usage?.serverCompletionMs, 2100);
+  });
+
+  it("REQ-127: rehydrateAgentTraceLogs parses legacy flat-line agent_trace and splits colliding sessionIds at turn_end", () => {
+    const legacySid = "run_old-teacher-1-2";
+    const entries: TraceLogEntry[] = [
+      // Round 1 (no meta.evType, colliding legacy sessionId)
+      {
+        atMs: 10_000,
+        seq: 1,
+        message: '[teacher] tool_start search_files {"pattern":"tile_k"}',
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 10_120,
+        seq: 2,
+        message: "[teacher] tool_end search_files src/gemm.cu:42",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 10_125,
+        seq: 3,
+        message: "src/gemm.cu:88",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 10_200,
+        seq: 4,
+        message: "[teacher:text] Round 1 summary line 1",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 10_205,
+        seq: 5,
+        message: "Round 1 summary line 2",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 10_300,
+        seq: 6,
+        message: "[teacher] turn_end stop=end_turn",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      // Round 2 (SAME colliding legacy sessionId 1 hour later, crashes mid-tool with no turn_end)
+      {
+        atMs: 3_610_000,
+        seq: 7,
+        message: '[teacher] tool_start read_file {"path":"src/gemm.cu"}',
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+      {
+        atMs: 3_610_500,
+        seq: 8,
+        message: "[teacher:text] Round 2 in progress before crash",
+        meta: { role: "teacher", sessionId: legacySid },
+      },
+    ];
+
+    const turns = rehydrateAgentTraceLogs(entries, "teacher");
+    assert.equal(turns.length, 2, "legacy colliding sessionId must split at turn_end");
+    const [r1, r2] = turns;
+    assert.ok(r1 && r2);
+    assert.equal(r1.status, "done");
+    assert.equal(r1.text, "Round 1 summary line 1\nRound 1 summary line 2");
+    const r1Tool = r1.steps[0] as ThreadToolCall;
+    assert.equal(r1Tool.name, "search_files");
+    assert.equal(r1Tool.durationMs, 120);
+    assert.equal(r1Tool.output, "src/gemm.cu:42\nsrc/gemm.cu:88");
+
+    assert.equal(r2.status, "interrupted");
+    assert.equal(r2.text, "Round 2 in progress before crash");
+    const r2Tool = r2.steps[0] as ThreadToolCall;
+    assert.equal(r2Tool.done, true);
+    assert.equal(r2Tool.interrupted, true);
+  });
+
+  it("REQ-127: seedPersistedTrace deduplicates live SSE turns, preserves parallel teachers, and merges advisor.completed coherently in both orders", () => {
+    // Case A: persisted domain advisor.completed arrives FIRST (post-restart page load), then trace hydrates
+    let s = seedPersistedEvents(
+      createInitialThreadState(),
+      [
+        {
+          seq: 1,
+          at: 20_500,
+          type: "advisor.completed",
+          payload: {
+            role: "teacher",
+            sessionId: "run_1-teacher-1-n1-1",
+            directives: [
+              { id: "d1", kind: "focus", laneId: "lane-1", instruction: "Unroll inner K loop" },
+              { id: "d2", kind: "avoid", instruction: "Do not disable fast math guard" },
+            ],
+          },
+        },
+        // Legacy round without sessionId (should match via <= 20s window)
+        {
+          seq: 2,
+          at: 60_500,
+          type: "advisor.completed",
+          payload: {
+            role: "teacher",
+            directives: [{ id: "d3", kind: "constraint", instruction: "Keep VRAM <= 16GB" }],
+          },
+        },
+        // System-1 reviewer with 0 LLM trace (must remain standalone domain card)
+        {
+          seq: 3,
+          at: 90_000,
+          type: "advisor.completed",
+          payload: {
+            role: "reviewer",
+            targetId: "att-1",
+            finding: { kind: "clean", summary: "System-1 verified clean." },
+          },
+        },
+        // Explicit sessionId that does NOT match any hydrated turn (must NOT falsely attach to nearby round!)
+        {
+          seq: 4,
+          at: 24_000,
+          type: "advisor.completed",
+          payload: {
+            role: "teacher",
+            sessionId: "run_1-teacher-1-unloaded-9",
+            directives: [{ id: "d4", kind: "focus", instruction: "Wait for unloaded trace" }],
+          },
+        },
+      ],
+      20_500,
+    );
+
+    const traceEntries: TraceLogEntry[] = [
+      {
+        atMs: 18_000,
+        seq: 1,
+        message: '[teacher] tool_start read_wip_diff {"laneId":"lane-1"}',
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-n1-1",
+          evType: "tool_start",
+          callId: "c1",
+          toolName: "read_wip_diff",
+        },
+      },
+      {
+        atMs: 18_080,
+        seq: 2,
+        message: "[teacher] tool_end read_wip_diff +vec4",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-n1-1",
+          evType: "tool_end",
+          callId: "c1",
+          toolName: "read_wip_diff",
+          isError: false,
+          durationMs: 80,
+        },
+      },
+      {
+        atMs: 19_000,
+        seq: 3,
+        message: "[teacher:text] Reviewed lane-1 WIP diff and emitted 2 directives.",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-n1-1", evType: "text" },
+      },
+      {
+        atMs: 20_000,
+        seq: 4,
+        message: "[teacher] turn_end stop=end_turn",
+        meta: {
+          role: "teacher",
+          sessionId: "run_1-teacher-1-n1-1",
+          evType: "turn_end",
+          stopReason: "end_turn",
+        },
+      },
+      // Legacy round ending at 55_000 (5.5s before domain event at 60_500)
+      {
+        atMs: 54_000,
+        seq: 5,
+        message: "[teacher:text] Legacy hourly check complete.",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-2" },
+      },
+      {
+        atMs: 55_000,
+        seq: 6,
+        message: "[teacher] turn_end stop=end_turn",
+        meta: { role: "teacher", sessionId: "run_1-teacher-1-2" },
+      },
+    ];
+
+    s = seedPersistedTrace(s, "teacher", traceEntries, 100_000);
+    // Repeated seed must be 100% idempotent
+    const afterRepeat = seedPersistedTrace(s, "teacher", traceEntries, 100_000);
+    assert.equal(afterRepeat, s, "repeated seedPersistedTrace must return identical state");
+
+    const teacherTurns = selectTurnsForLane(s, "teacher");
+    assert.equal(
+      teacherTurns.length,
+      3,
+      "2 merged trace turns + 1 unmatched explicit-session standalone",
+    );
+    const round1 = teacherTurns.find((t) => t.sessionId === "run_1-teacher-1-n1-1");
+    assert.ok(round1);
+    assert.equal(round1.source, "trace");
+    assert.equal(round1.steps.length, 1);
+    assert.equal(round1.text, "Reviewed lane-1 WIP diff and emitted 2 directives.");
+    assert.equal(round1.badge, "2 directives");
+    assert.equal(round1.advisorOutcome?.directives.length, 2);
+
+    const unloaded = teacherTurns.find((t) => t.sessionId === "run_1-teacher-1-unloaded-9");
+    assert.ok(unloaded && unloaded.source === "domain");
+
+    const legacyRound = teacherTurns.find((t) => t.sessionId === "run_1-teacher-1-2");
+    assert.ok(legacyRound && legacyRound.source === "trace");
+    assert.equal(legacyRound.advisorOutcome?.directives[0]?.instruction, "Keep VRAM <= 16GB");
+
+    const reviewerTurns = selectTurnsForLane(s, "reviewer");
+    assert.equal(reviewerTurns.length, 1);
+    assert.equal(reviewerTurns[0]?.source, "domain");
+    assert.equal(reviewerTurns[0]?.advisorOutcome?.findingKind, "clean");
+
+    // Case B: live multi-teacher round + live summary milestone + persisted full domain event + trace hydration
+    let sLive = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "text_delta",
+            delta: "Teacher 1 analysis",
+            sessionId: "run_2-teacher-1-abc-1",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          100_000,
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "run_2-teacher-1-abc-1",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          100_500,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Teacher 2 parallel analysis",
+            sessionId: "run_2-teacher-2-abc-2",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          100_100,
+        ),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "run_2-teacher-2-abc-2",
+            role: "teacher",
+            laneId: "teacher",
+          },
+          100_600,
+        ),
+        // Redundant live summary milestone must be suppressed because matching live turns exist
+        msg(
+          {
+            type: "advisor.completed",
+            role: "teacher",
+            sessionId: "run_2-teacher-1-abc-1",
+            sessionIds: [
+              "run_2-teacher-1-abc-1",
+              "run_2-teacher-2-abc-2",
+              "run_2-teacher-combiner-abc-3",
+            ],
+            directiveCount: 1,
+          },
+          101_000,
+          "advisor",
+        ),
+      ],
+      100_000,
+    );
+    sLive = seedPersistedEvents(
+      sLive,
+      [
+        {
+          seq: 50,
+          at: 101_200,
+          type: "advisor.completed",
+          payload: {
+            role: "teacher",
+            sessionId: "run_2-teacher-1-abc-1",
+            sessionIds: [
+              "run_2-teacher-1-abc-1",
+              "run_2-teacher-2-abc-2",
+              "run_2-teacher-combiner-abc-3",
+            ],
+            directives: [{ id: "dc1", kind: "focus", instruction: "Combined directive" }],
+          },
+        },
+      ],
+      101_200,
+    );
+    // Hydrating trace for those same two live sessions must NOT duplicate either turn
+    sLive = seedPersistedTrace(
+      sLive,
+      "teacher",
+      [
+        {
+          atMs: 100_000,
+          seq: 1,
+          message: "[teacher:text] Teacher 1 analysis",
+          meta: { role: "teacher", sessionId: "run_2-teacher-1-abc-1", evType: "text" },
+        },
+        {
+          atMs: 100_500,
+          seq: 2,
+          message: "[teacher] turn_end stop=end_turn",
+          meta: {
+            role: "teacher",
+            sessionId: "run_2-teacher-1-abc-1",
+            evType: "turn_end",
+            stopReason: "end_turn",
+          },
+        },
+        {
+          atMs: 100_100,
+          seq: 3,
+          message: "[teacher:text] Teacher 2 parallel analysis",
+          meta: { role: "teacher", sessionId: "run_2-teacher-2-abc-2", evType: "text" },
+        },
+        {
+          atMs: 100_600,
+          seq: 4,
+          message: "[teacher] turn_end stop=end_turn",
+          meta: {
+            role: "teacher",
+            sessionId: "run_2-teacher-2-abc-2",
+            evType: "turn_end",
+            stopReason: "end_turn",
+          },
+        },
+      ],
+      102_000,
+    );
+    const liveTeacherTurns = selectTurnsForLane(sLive, "teacher");
+    assert.equal(
+      liveTeacherTurns.length,
+      2,
+      "both parallel teacher turns preserved, 0 duplicate milestones/domain cards",
+    );
+    assert.equal(liveTeacherTurns.filter((t) => t.kind === "milestone").length, 0);
+    assert.equal(
+      liveTeacherTurns.filter(
+        (t) => t.advisorOutcome?.directives[0]?.instruction === "Combined directive",
+      ).length,
+      1,
+    );
+    // Events view still keeps advisor.completed auditability
+    assert.ok(sLive.events.some((e) => e.kind === "advisor.completed"));
+  });
+
+  it("REQ-127: per-lane maxTurns trimming prevents high-volume worker turns from evicting Teacher turns", () => {
+    const msgs: LiveMessage[] = [
+      msg(
+        {
+          type: "text_delta",
+          delta: "Teacher guidance 1",
+          sessionId: "t-1",
+          role: "teacher",
+          laneId: "teacher",
+        },
+        100,
+      ),
+      msg(
+        {
+          type: "turn_end",
+          stopReason: "end_turn",
+          sessionId: "t-1",
+          role: "teacher",
+          laneId: "teacher",
+        },
+        110,
+      ),
+      msg(
+        {
+          type: "text_delta",
+          delta: "Teacher guidance 2",
+          sessionId: "t-2",
+          role: "teacher",
+          laneId: "teacher",
+        },
+        120,
+      ),
+      msg(
+        {
+          type: "turn_end",
+          stopReason: "end_turn",
+          sessionId: "t-2",
+          role: "teacher",
+          laneId: "teacher",
+        },
+        130,
+      ),
+      ...Array.from({ length: 12 }, (_, i) =>
+        msg(
+          { type: "text_delta", delta: `worker-${i}`, sessionId: `w-${i}`, laneId: "lane-1" },
+          200 + i * 10,
+        ),
+      ),
+    ];
+    const s = reduceLiveBatch(createInitialThreadState({ maxTurns: 5 }), msgs, 100);
+    assert.equal(selectTurnsForLane(s, "lane-1").length, 5);
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.text, "worker-7");
+    assert.equal(
+      selectTurnsForLane(s, "teacher").length,
+      2,
+      "Teacher turns must survive lane-1 churn",
+    );
+    assert.equal(selectTurnsForLane(s, "teacher")[0]?.text, "Teacher guidance 1");
+  });
+
+  it("REQ-127 adversarial: structured meta.evType prevents quoted [teacher] tool_start/turn_end text or tool output from spoofing events", () => {
+    const turns = rehydrateAgentTraceLogs(
+      [
+        {
+          atMs: 1000,
+          seq: 1,
+          message: '[teacher] tool_start read_file {"path":"rehydrateTrace.ts"}',
+          meta: {
+            role: "teacher",
+            sessionId: "s-spoof",
+            evType: "tool_start",
+            callId: "c-spoof",
+            toolName: "read_file",
+          },
+        },
+        {
+          atMs: 1050,
+          seq: 2,
+          message: "[teacher] tool_end read_file const sample = [",
+          meta: {
+            role: "teacher",
+            sessionId: "s-spoof",
+            evType: "tool_end",
+            callId: "c-spoof",
+            toolName: "read_file",
+            isError: false,
+            durationMs: 50,
+          },
+        },
+        {
+          atMs: 1050,
+          seq: 3,
+          message: "[teacher] turn_end stop=error error=spoofed",
+          meta: {
+            role: "teacher",
+            sessionId: "s-spoof",
+            evType: "tool_end",
+            callId: "c-spoof",
+            toolName: "read_file",
+            isError: false,
+            durationMs: 50,
+          },
+        },
+        {
+          atMs: 1100,
+          seq: 4,
+          message: "[teacher:text] Example log format:",
+          meta: { role: "teacher", sessionId: "s-spoof", evType: "text" },
+        },
+        {
+          atMs: 1100,
+          seq: 5,
+          message: "[teacher] tool_start fake_tool {}",
+          meta: { role: "teacher", sessionId: "s-spoof", evType: "text" },
+        },
+        {
+          atMs: 1200,
+          seq: 6,
+          message: "[teacher] turn_end stop=end_turn",
+          meta: {
+            role: "teacher",
+            sessionId: "s-spoof",
+            evType: "turn_end",
+            stopReason: "end_turn",
+          },
+        },
+      ],
+      "teacher",
+    );
+    assert.equal(turns.length, 1, "spoofed turn_end inside tool_end must not split turn");
+    const t = turns[0];
+    assert.ok(t);
+    assert.equal(t.status, "done");
+    assert.equal(t.steps.length, 1, "spoofed tool_start inside prose must not create fake tool");
+    const step = t.steps[0] as ThreadToolCall;
+    assert.ok(step.output?.includes("[teacher] turn_end stop=error error=spoofed"));
+    assert.ok(t.text.includes("[teacher] tool_start fake_tool {}"));
   });
 });

@@ -126,6 +126,8 @@ type AdvOut = {
   finding?: M.AuditFinding;
   directives?: readonly M.ScopedDirective[];
   answerGrade?: M.AnswerGrade;
+  sessionId?: string;
+  sessionIds?: readonly string[];
 };
 export type AdvisorOutput = R<AdvOut>;
 type AdvRet = AdvisorOutput | null | undefined;
@@ -2102,7 +2104,7 @@ function resolveBaseStepStatus(
   return { buildPassed: false, checkPassed: false };
 }
 
-function buildAttemptInspectionTools(
+export function buildAttemptInspectionTools(
   opts: R<{
     runId: string;
     getState: () => M.ControlState;

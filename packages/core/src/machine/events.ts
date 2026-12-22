@@ -498,7 +498,14 @@ export type DomainEvent =
         activeElapsedMs: number;
       }
     >
-  | REv<"advisor.completed", Adv & { directives?: readonly T.ScopedDirective[] }>
+  | REv<
+      "advisor.completed",
+      Adv & {
+        directives?: readonly T.ScopedDirective[];
+        sessionId?: string;
+        sessionIds?: readonly string[];
+      }
+    >
   | REv<
       "advisor.failed",
       {
