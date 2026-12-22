@@ -1399,6 +1399,11 @@ export function CampaignsView({
   return <NewCampaignWorkbench client={client} onNavigate={onNavigate} isNew={isNew} />;
 }
 
+export function isAdvancedCampaignDeepLink(hash: string): boolean {
+  const hashQuery = hash.split("?")[1] ?? "";
+  return new URLSearchParams(hashQuery).get("advanced") === "1";
+}
+
 function NewCampaignWorkbench({
   client,
   onNavigate,
@@ -1410,8 +1415,14 @@ function NewCampaignWorkbench({
 }) {
   const id = useId();
   const artifactSlots = usePluginSlots("runtime.artifacts");
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? isAdvancedCampaignDeepLink(window.location.hash) : false,
+  );
   const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(() => {
     if (!isNew) return false;
+    if (typeof window !== "undefined" && isAdvancedCampaignDeepLink(window.location.hash)) {
+      return false;
+    }
     try {
       return !window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
     } catch {
@@ -1483,7 +1494,10 @@ function NewCampaignWorkbench({
       prevIsNewRef.current = Boolean(isNew);
       return;
     }
-    if (isNew && !prevIsNewRef.current) {
+    const skipPickerForAdvanced =
+      typeof window !== "undefined" && isAdvancedCampaignDeepLink(window.location.hash);
+    if (skipPickerForAdvanced) setAdvancedOpen(true);
+    if (isNew && !prevIsNewRef.current && !skipPickerForAdvanced) {
       setTemplatePickerOpen(true);
     } else if (!isNew && prevIsNewRef.current) {
       setTemplatePickerOpen(false);
@@ -2888,7 +2902,12 @@ function NewCampaignWorkbench({
               </div>
 
               {!rawYamlMode && (
-                <details data-testid="fold-advanced" className="group border-y border-border">
+                <details
+                  data-testid="fold-advanced"
+                  open={advancedOpen}
+                  onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+                  className="group border-y border-border"
+                >
                   <summary className="flex min-h-13 cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-semibold text-foreground outline-none select-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
                     <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
                       <span>Advanced</span>

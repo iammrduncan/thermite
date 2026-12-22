@@ -3,6 +3,7 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
+import { isCampaignWorkerCodeWebOptIn } from "@thermite/core/plugin";
 import {
   ActivityIcon,
   ArchiveIcon,
@@ -102,6 +103,17 @@ const RUN_TABS = [
 ] as const;
 
 export type JournalFilter = "all" | "records" | "workers" | "advisors" | "research";
+
+/**
+ * Returns true when `run.extensions?.web` explicitly enables non-air-gapped external web tools
+ * for `worker_code` (Key 2 of the Core Trust-Wall break-glass; supports both role-first and
+ * entry-first `roleOverrides` shapes).
+ */
+export function hasNonAirGappedWebWorkers(
+  extensions: Api.RunDetail["extensions"] | undefined,
+): boolean {
+  return isCampaignWorkerCodeWebOptIn(extensions?.web);
+}
 
 export const JOURNAL_FILTERS: readonly { id: JournalFilter; label: string }[] = [
   { id: "all", label: "All" },
@@ -4175,6 +4187,7 @@ export function RunView({
 
   const liveStore = useRunLiveStore({
     runId,
+    client,
     enabled: Boolean(run) && !isBootstrapMode && !isRunInitializing,
     persistedEvents,
     persistedRunId: view.data?.run.runId,
@@ -4865,6 +4878,7 @@ export function RunView({
             activeRulesCount={run.directives?.length ?? 0}
             liveStore={liveStore}
             readOnly
+            includeTeacherLane={Boolean(run)}
             onOpenDiff={selectAttemptForDiff}
           />
         </div>
@@ -5017,6 +5031,15 @@ export function RunView({
     if (!run) return;
     await Api.setRunArchived(client, runId, !run.archivedAt);
   });
+
+  const handleTriggerTeacher = useCallback(
+    async (topic?: string): Promise<Api.TriggerTeacherResult> => {
+      const res = await Api.triggerTeacher({ runId, ...(topic ? { topic } : {}) }, client);
+      if (res.triggered) scheduleLiveRefresh();
+      return res;
+    },
+    [client, runId, scheduleLiveRefresh],
+  );
 
   useEffect(() => {
     const onRunsChanged = () => {
@@ -5651,6 +5674,17 @@ export function RunView({
   const showStartupPeekBanner = Boolean(
     run && !isFocusedSetupScreen && runStartup && runStartup.stage !== "ready",
   );
+  const nonAirGappedWebIndicator =
+    run && hasNonAirGappedWebWorkers(run.extensions) ? (
+      <span
+        data-testid="run-non-airgapped-web-indicator"
+        title="Code workers on this run have non-air-gapped external web access enabled via explicit owner opt-in."
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-needs-edge bg-needs-tint px-1.5 py-0.5 font-mono text-[10.5px] font-medium whitespace-nowrap text-needs"
+      >
+        <M.Dot tone="needs" className="size-1.5" />
+        Workers: web
+      </span>
+    ) : null;
 
   return (
     <M.Workbench>
@@ -5851,6 +5885,7 @@ export function RunView({
                     <M.Chip tone="none">Archived</M.Chip>
                   </span>
                 )}
+                {nonAirGappedWebIndicator}
               </span>
             ) : undefined
           }
@@ -5905,6 +5940,7 @@ export function RunView({
                 <M.Chip tone="none">Archived</M.Chip>
               </span>
             )}
+            {nonAirGappedWebIndicator}
           </span>
           <span aria-hidden="true" className="hidden h-3.5 w-px bg-border sm:inline-block" />
           <button
@@ -6174,8 +6210,10 @@ export function RunView({
                 activeRulesCount={activeDirectives.length}
                 liveStore={liveStore}
                 steering={steeringDraft}
+                includeTeacherLane={Boolean(run)}
                 onOpenDiff={selectAttemptForDiff}
                 onOpenRules={() => setRulesPopoverOpen(true)}
+                onTriggerTeacher={canWriteRun ? handleTriggerTeacher : undefined}
               />
             </div>
           )}

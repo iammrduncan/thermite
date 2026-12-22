@@ -14,15 +14,29 @@ import {
   ArchiveIcon,
   ArrowDownIcon,
   BookmarkCheckIcon,
+  BookOpenIcon,
+  ChevronDownIcon,
+  ExternalLinkIcon,
   FileDiffIcon,
+  FileTextIcon,
   FlaskConicalIcon,
+  GlobeIcon,
+  HistoryIcon,
+  LightbulbIcon,
   ListIcon,
   LoaderCircleIcon,
+  SearchIcon,
   SendIcon,
   TerminalIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { SseStatus, ThreadNotice, ThreadTurn, TurnUsageTotals } from "./agentThreadReducer.ts";
+import type {
+  SseStatus,
+  ThreadAdvisorOutcome,
+  ThreadNotice,
+  ThreadTurn,
+  TurnUsageTotals,
+} from "./agentThreadReducer.ts";
 import type * as Api from "./api.ts";
 import { formatCostUsd, formatTokens } from "./ui.tsx";
 
@@ -43,9 +57,178 @@ export interface AgentThreadViewProps {
   onOpenDiff?: (attemptId: string) => void;
   runnerEvaluating?: boolean;
   onViewRunnerLogs?: () => void;
+  hasEarlierHistory?: boolean;
+  loadingHistory?: boolean;
+  historyError?: string | null;
+  onLoadEarlier?: () => void;
+  onRetryHistory?: () => void;
 }
 
-const WORKER_TOOL_LABELS: Readonly<Record<string, ToolLabelSpec>> = {
+function shortUrlGist(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const u = new URL(raw.trim());
+    const p = u.pathname && u.pathname !== "/" ? u.pathname : "";
+    const combined = `${u.hostname}${p}`;
+    return combined.length > 56 ? `${combined.slice(0, 55)}…` : combined;
+  } catch {
+    return raw.trim().slice(0, 56);
+  }
+}
+
+export const AGENT_TOOL_LABELS: Readonly<Record<string, ToolLabelSpec>> = {
+  web_search: {
+    icon: GlobeIcon,
+    doing: "Searching web",
+    done: "web_search",
+    failed: "web_search failed",
+    gist: (input) => (typeof input?.query === "string" ? input.query : undefined),
+  },
+  web_fetch: {
+    icon: ExternalLinkIcon,
+    doing: "Fetching page",
+    done: "web_fetch",
+    failed: "web_fetch failed",
+    gist: (input) => shortUrlGist(input?.url),
+  },
+  web_research: {
+    icon: BookOpenIcon,
+    doing: "Researching web",
+    done: "web_research",
+    failed: "web_research failed",
+    gist: (input) => (typeof input?.question === "string" ? input.question : undefined),
+  },
+  request_research: {
+    icon: SearchIcon,
+    doing: "Requesting Teacher research",
+    done: "request_research",
+    failed: "request_research failed",
+    gist: (input) => (typeof input?.question === "string" ? input.question : undefined),
+  },
+  read_file: {
+    icon: FileTextIcon,
+    doing: "Reading file",
+    done: "read_file",
+    failed: "read_file failed",
+    gist: (input) => (typeof input?.path === "string" ? input.path : undefined),
+  },
+  search_files: {
+    icon: SearchIcon,
+    doing: "Searching workspace",
+    done: "search_files",
+    failed: "search_files failed",
+    gist: (input) => (typeof input?.pattern === "string" ? input.pattern : undefined),
+  },
+  list_files: {
+    icon: ListIcon,
+    doing: "Listing files",
+    done: "list_files",
+    failed: "list_files failed",
+    gist: (input) => (typeof input?.path === "string" ? input.path : undefined),
+  },
+  kb_search: {
+    icon: BookOpenIcon,
+    doing: "Searching KB",
+    done: "kb_search",
+    failed: "kb_search failed",
+    gist: (input) => (typeof input?.query === "string" ? input.query : undefined),
+  },
+  kb_read: {
+    icon: BookOpenIcon,
+    doing: "Reading KB note",
+    done: "kb_read",
+    failed: "kb_read failed",
+    gist: (input) =>
+      typeof input?.path === "string"
+        ? input.path
+        : input?.itemId !== undefined
+          ? `#${String(input.itemId)}`
+          : undefined,
+  },
+  kb_write: {
+    icon: BookOpenIcon,
+    doing: "Writing KB note",
+    done: "kb_write",
+    failed: "kb_write failed",
+    gist: (input) =>
+      typeof input?.path === "string"
+        ? input.path
+        : typeof input?.title === "string"
+          ? input.title
+          : undefined,
+  },
+  list_ideas: {
+    icon: LightbulbIcon,
+    doing: "Reviewing idea queue",
+    done: "list_ideas",
+    failed: "list_ideas failed",
+    gist: (input) => (typeof input?.limit === "number" ? `top ${input.limit}` : undefined),
+  },
+  propose_idea: {
+    icon: LightbulbIcon,
+    doing: "Queueing idea",
+    done: "propose_idea",
+    failed: "propose_idea failed",
+    gist: (input) => (typeof input?.title === "string" ? input.title : undefined),
+  },
+  update_idea: {
+    icon: LightbulbIcon,
+    doing: "Updating idea",
+    done: "update_idea",
+    failed: "update_idea failed",
+    gist: (input) => (typeof input?.ideaId === "string" ? input.ideaId : undefined),
+  },
+  dismiss_idea: {
+    icon: ArchiveIcon,
+    doing: "Dismissing idea",
+    done: "dismiss_idea",
+    failed: "dismiss_idea failed",
+    gist: (input) => (typeof input?.ideaId === "string" ? input.ideaId : undefined),
+  },
+  read_wip_diff: {
+    icon: FileDiffIcon,
+    doing: "Reading lane WIP diff",
+    done: "read_wip_diff",
+    failed: "read_wip_diff failed",
+    gist: (input) => (typeof input?.laneId === "string" ? input.laneId : undefined),
+  },
+  read_lane_preview_logs: {
+    icon: TerminalIcon,
+    doing: "Reading preview logs",
+    done: "read_lane_preview_logs",
+    failed: "read_lane_preview_logs failed",
+    gist: (input) => (typeof input?.laneId === "string" ? input.laneId : undefined),
+  },
+  read_attempt_diff: {
+    icon: FileDiffIcon,
+    doing: "Reading attempt diff",
+    done: "read_attempt_diff",
+    failed: "read_attempt_diff failed",
+    gist: (input) => (typeof input?.attemptId === "string" ? input.attemptId : undefined),
+  },
+  read_attempt_logs: {
+    icon: TerminalIcon,
+    doing: "Reading attempt logs",
+    done: "read_attempt_logs",
+    failed: "read_attempt_logs failed",
+    gist: (input) => (typeof input?.attemptId === "string" ? input.attemptId : undefined),
+  },
+  submit_advisor_output: {
+    icon: SendIcon,
+    doing: "Publishing directives",
+    done: "submit_advisor_output",
+    failed: "submit_advisor_output failed",
+    gist: (input) =>
+      Array.isArray(input?.directives) ? `${input.directives.length} directives` : undefined,
+  },
+  submit_combined_directives: {
+    icon: SendIcon,
+    doing: "Combining directives",
+    done: "submit_combined_directives",
+    failed: "submit_combined_directives failed",
+    gist: (input) =>
+      Array.isArray(input?.directives) ? `${input.directives.length} directives` : undefined,
+  },
   checkpoint_wip: {
     icon: BookmarkCheckIcon,
     doing: "Checkpointing WIP",
@@ -323,11 +506,88 @@ function MilestoneRow({
   );
 }
 
+function AdvisorOutcomeFooter({
+  outcome,
+  compact,
+  hasTraceContext,
+}: {
+  outcome: ThreadAdvisorOutcome;
+  compact: boolean;
+  hasTraceContext: boolean;
+}) {
+  const hasDetails = Boolean(outcome.findingSummary) || outcome.directives.length > 0;
+  const defaultCollapsed = compact && hasTraceContext && outcome.directives.length >= 2;
+  const [expanded, setExpanded] = useState(!defaultCollapsed);
+  const count = outcome.directives.length;
+  const label =
+    count > 0
+      ? `${count} directive${count === 1 ? "" : "s"} emitted`
+      : outcome.findingKind
+        ? `Finding · ${outcome.findingKind}`
+        : "Advisor outcome";
+
+  if (!hasDetails) {
+    return (
+      <div
+        data-testid="advisor-outcome-footer"
+        className="flex items-center gap-1.5 rounded-md border border-border bg-sidebar/60 px-2.5 py-1.5 text-xs font-medium text-foreground"
+      >
+        <M.Dot tone="good" className="size-1.5" />
+        <span>{label}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="advisor-outcome-footer"
+      className="rounded-md border border-border bg-sidebar/60"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen/40 focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <M.Dot tone="good" className="size-1.5" />
+          <span>{label}</span>
+        </span>
+        <ChevronDownIcon
+          className={`size-3.5 text-quiet transition-transform ${expanded ? "rotate-180" : ""}`}
+          aria-hidden="true"
+        />
+      </button>
+      {expanded && (
+        <div className="flex flex-col gap-2 border-t border-border px-2.5 py-2 text-xs">
+          {outcome.findingSummary && (
+            <p className="leading-relaxed text-soft">{outcome.findingSummary}</p>
+          )}
+          {outcome.directives.map((d, idx) => (
+            <div
+              key={d.id ?? `${d.kind}-${idx}`}
+              className="flex flex-col gap-0.5 border-b border-border/60 pb-2 last:border-b-0 last:pb-0"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-quiet">
+                <span className="font-semibold uppercase text-soft">{d.kind}</span>
+                {d.laneId && <span>· {d.laneId}</span>}
+              </div>
+              <p className="leading-relaxed text-foreground">{d.instruction}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentTurnBlock({
   turn,
+  compact,
   onOpenDiff,
 }: {
   turn: ThreadTurn;
+  compact: boolean;
   onOpenDiff?: (attemptId: string) => void;
 }) {
   const isStreaming = turn.status === "streaming";
@@ -335,6 +595,9 @@ function AgentTurnBlock({
   const modelLabel = turn.usage?.modelId
     ? `${turn.usage.modelId}${turn.usage.effort ? ` · ${turn.usage.effort}` : ""}`
     : "";
+  // Standalone domain advisor.completed fallback populates both `text` (plain summary/bullets)
+  // and structured `advisorOutcome`; skip rendering duplicate `turn.text` so directives print once.
+  const showTurnText = Boolean(turn.text && !(turn.source === "domain" && turn.advisorOutcome));
 
   return (
     <article
@@ -391,17 +654,17 @@ function AgentTurnBlock({
       </header>
 
       {turn.steps.length > 0 && (
-        <TraceSteps steps={turn.steps} working={isStreaming} toolLabels={WORKER_TOOL_LABELS} />
+        <TraceSteps steps={turn.steps} working={isStreaming} toolLabels={AGENT_TOOL_LABELS} />
       )}
 
-      {isStreaming && !turn.text && turn.steps.length === 0 && (
+      {isStreaming && !showTurnText && turn.steps.length === 0 && (
         <div className="inline-flex items-center gap-2 py-0.5 text-xs text-quiet">
           <LoaderCircleIcon className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
           <span>Thinking…</span>
         </div>
       )}
 
-      {turn.text && (
+      {showTurnText && (
         <div className="min-w-0 text-[13.5px] leading-relaxed text-foreground">
           <Markdown
             mode={isStreaming ? "streaming" : "static"}
@@ -412,6 +675,14 @@ function AgentTurnBlock({
             {turn.text}
           </Markdown>
         </div>
+      )}
+
+      {turn.advisorOutcome && (
+        <AdvisorOutcomeFooter
+          outcome={turn.advisorOutcome}
+          compact={compact}
+          hasTraceContext={turn.steps.length > 0 || showTurnText}
+        />
       )}
 
       {turn.notices.length > 0 && (
@@ -474,6 +745,11 @@ export function AgentThreadView({
   onOpenDiff,
   runnerEvaluating = false,
   onViewRunnerLogs,
+  hasEarlierHistory = false,
+  loadingHistory = false,
+  historyError = null,
+  onLoadEarlier,
+  onRetryHistory,
 }: AgentThreadViewProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const restoredForRef = useRef<string>("");
@@ -553,6 +829,7 @@ export function AgentThreadView({
         <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport
             ref={viewportRef}
+            preserveScrollOnPrepend={true}
             aria-label={`${laneLabel} agent stream`}
             onScroll={handleScroll}
           >
@@ -561,11 +838,79 @@ export function AgentThreadView({
                 compact ? "px-2.5 pt-2.5" : "px-3 pt-3.5 md:px-4"
               }`}
             >
-              {turns.length === 0 ? (
-                <div className="my-6 rounded-md border bg-sidebar px-4 py-5 text-left">
-                  <div className="text-[13px] font-semibold text-foreground">{empty.title}</div>
-                  <p className="mt-1 text-xs leading-relaxed text-quiet">{empty.detail}</p>
+              {historyError && (
+                <div
+                  role="status"
+                  data-testid="trace-history-error"
+                  className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-needs-edge bg-needs-card px-2.5 py-1.5 text-xs text-needs"
+                >
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                    <M.Dot tone="needs" className="size-1.5 shrink-0" />
+                    <span className="min-w-0 break-words">
+                      Couldn&apos;t load earlier trace history — live stream and persisted
+                      milestones are still shown.
+                    </span>
+                  </span>
+                  {onRetryHistory && (
+                    <button
+                      type="button"
+                      data-testid="retry-trace-history-btn"
+                      onClick={onRetryHistory}
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center rounded-sm border border-needs-edge bg-background px-2 font-sans text-[11px] font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
+              )}
+              {hasEarlierHistory && onLoadEarlier && (
+                <div className="mb-2 flex justify-center border-b border-border pb-2.5">
+                  <button
+                    type="button"
+                    data-testid="load-earlier-history-btn"
+                    disabled={loadingHistory}
+                    onClick={onLoadEarlier}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <HistoryIcon className="size-3.5" aria-hidden="true" />
+                    <span>
+                      {loadingHistory ? "Loading earlier history…" : "Load earlier history"}
+                    </span>
+                  </button>
+                </div>
+              )}
+              {loadingHistory && !hasEarlierHistory && turns.length > 0 && (
+                <div
+                  role="status"
+                  data-testid="loading-trace-history"
+                  className="mb-2 flex items-center justify-center gap-1.5 border-b border-border pb-2 text-xs text-quiet"
+                >
+                  <LoaderCircleIcon
+                    className="size-3.5 motion-safe:animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span>Loading trace history…</span>
+                </div>
+              )}
+              {turns.length === 0 ? (
+                loadingHistory ? (
+                  <div
+                    role="status"
+                    data-testid="loading-trace-history"
+                    className="my-6 flex items-center gap-2 rounded-md border bg-sidebar px-4 py-4 text-xs text-soft"
+                  >
+                    <LoaderCircleIcon
+                      className="size-3.5 shrink-0 motion-safe:animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>Loading trace history…</span>
+                  </div>
+                ) : (
+                  <div className="my-6 rounded-md border bg-sidebar px-4 py-5 text-left">
+                    <div className="text-[13px] font-semibold text-foreground">{empty.title}</div>
+                    <p className="mt-1 text-xs leading-relaxed text-quiet">{empty.detail}</p>
+                  </div>
+                )
               ) : (
                 turns.map((turn) =>
                   turn.kind === "operator" ? (
@@ -573,7 +918,12 @@ export function AgentThreadView({
                   ) : turn.kind === "milestone" ? (
                     <MilestoneRow key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
                   ) : (
-                    <AgentTurnBlock key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
+                    <AgentTurnBlock
+                      key={turn.id}
+                      turn={turn}
+                      compact={compact}
+                      onOpenDiff={onOpenDiff}
+                    />
                   ),
                 )
               )}

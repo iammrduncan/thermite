@@ -360,6 +360,8 @@ export type UploadKbItemResult = OutputOf<"kb.item_upload">;
 export type KbGrant = OutputOf<"kb.grants_list">["grants"][number];
 export type SetRunFrontierInput = InputOf<"runs.set_frontier">;
 export type SetRunFrontierResult = OutputOf<"runs.set_frontier">;
+export type TriggerTeacherInput = InputOf<"runs.trigger_teacher">;
+export type TriggerTeacherResult = OutputOf<"runs.trigger_teacher">;
 export type IdeaItem = OutputOf<"ideas.list">["ideas"][number];
 export type ListIdeasInput = InputOf<"ideas.list">;
 export type ListIdeasResult = OutputOf<"ideas.list">;
@@ -1042,6 +1044,10 @@ export const setRunFrontier = (
   input: SetRunFrontierInput,
   client: ThermiteClient = createAppClient(),
 ): Promise<SetRunFrontierResult> => client.call("runs.set_frontier", input);
+export const triggerTeacher = (
+  input: TriggerTeacherInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<TriggerTeacherResult> => client.call("runs.trigger_teacher", input);
 export const listIdeas = (
   input: ListIdeasInput,
   client: ThermiteClient = createAppClient(),

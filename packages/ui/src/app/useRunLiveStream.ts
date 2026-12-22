@@ -1,3 +1,4 @@
+import type { ThermiteClient } from "@thermite/core/client";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   type AgentThreadState,
@@ -8,14 +9,51 @@ import {
   reduceLiveBatch,
   reduceLiveMessage,
   seedPersistedEvents,
+  seedPersistedTrace,
+  type TraceLogEntry,
 } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 
+export const DEFAULT_TRACE_HISTORY_PAGE_LIMIT = 300;
+
+export interface LaneTraceHydrationState {
+  readonly loading: boolean;
+  readonly loaded: boolean;
+  readonly nextCursor: string | null;
+  readonly error: string | null;
+}
+
+export const IDLE_LANE_TRACE_HYDRATION: LaneTraceHydrationState = Object.freeze({
+  loading: false,
+  loaded: false,
+  nextCursor: null,
+  error: null,
+});
+
+const NON_HYDRATABLE_TRACE_LANES = new Set(["all", "*", "control", "bootstrap"]);
+
+export function isHydratableTraceLane(laneKey: string): boolean {
+  const clean = laneKey.trim();
+  return clean.length > 0 && !NON_HYDRATABLE_TRACE_LANES.has(clean);
+}
+
+export type FetchTracePageFn = (
+  input: Api.LogsQueryInput,
+) => Promise<Pick<Api.LogsQueryResult, "entries" | "nextCursor">>;
+
 export interface RunLiveStore {
   getSnapshot: () => AgentThreadState;
+  getTraceHydrationSnapshot: () => Readonly<Record<string, LaneTraceHydrationState>>;
   subscribe: (listener: () => void) => () => void;
-  reset: () => void;
+  reset: (nextRunId?: string) => void;
   seedPersisted: (events: readonly Api.EventListItem[]) => void;
+  seedPersistedTrace: (laneKey: string, entries: readonly TraceLogEntry[]) => void;
+  ensureLaneTraceHydrated: (
+    runId: string,
+    laneKey: string,
+    opts?: Readonly<{ force?: boolean }>,
+  ) => Promise<void>;
+  loadEarlierLaneTrace: (runId: string, laneKey: string) => Promise<void>;
   applyLiveSnapshot: (snapshot: Api.RunLiveSnapshot) => void;
   enqueueLive: (msg: Api.LiveMessage) => void;
   appendLocal: (msg: ReducerLiveMessage) => void;
@@ -29,10 +67,15 @@ function isControlBlocked(data: unknown): boolean {
 }
 
 export function createRunLiveStore(callbacks?: {
+  initialRunId?: string;
   onControlBlocked?: () => ((msg: Api.LiveMessage) => void) | undefined;
   onReconnect?: () => (() => void) | undefined;
+  fetchTracePage?: () => FetchTracePageFn | undefined;
 }): RunLiveStore {
   let state: AgentThreadState = createInitialThreadState();
+  let traceHydration: Readonly<Record<string, LaneTraceHydrationState>> = {};
+  let currentRunId: string | null = callbacks?.initialRunId ?? null;
+  let resetEpoch = 0;
   const listeners = new Set<() => void>();
   const pendingQueue: ReducerLiveMessage[] = [];
   let rafId: number | null = null;
@@ -75,8 +118,95 @@ export function createRunLiveStore(callbacks?: {
     }
   };
 
+  const resetStore = (nextRunId?: string) => {
+    if (nextRunId !== undefined && currentRunId === nextRunId) return;
+    cancelPendingFlush();
+    pendingQueue.length = 0;
+    resetEpoch += 1;
+    currentRunId = nextRunId ?? null;
+    state = createInitialThreadState();
+    traceHydration = {};
+    notify();
+  };
+
+  const setLaneHydration = (lane: string, next: LaneTraceHydrationState) => {
+    traceHydration = { ...traceHydration, [lane]: next };
+  };
+
+  const fetchAndSeedLane = async (
+    runId: string,
+    laneKey: string,
+    opts?: Readonly<{ cursor?: string; force?: boolean }>,
+  ) => {
+    const cleanRunId = runId.trim();
+    const lane = laneKey.trim();
+    if (!cleanRunId || !isHydratableTraceLane(lane)) return;
+    const fetcher = callbacks?.fetchTracePage?.();
+    if (!fetcher) return;
+
+    if (currentRunId !== null && currentRunId !== cleanRunId) {
+      resetStore(cleanRunId);
+    } else if (currentRunId === null) {
+      currentRunId = cleanRunId;
+    }
+
+    const cur = traceHydration[lane];
+    if (cur?.loading) return;
+    if (!opts?.cursor) {
+      if (cur?.loaded && !opts?.force) return;
+      if (cur?.error && !opts?.force) return;
+    } else if (!cur?.nextCursor) {
+      return;
+    }
+
+    const reqEpoch = resetEpoch;
+    const activeCursor = opts?.cursor;
+    setLaneHydration(lane, {
+      loading: true,
+      loaded: cur?.loaded ?? false,
+      nextCursor: cur?.nextCursor ?? null,
+      error: null,
+    });
+    notify();
+
+    try {
+      const res = await fetcher({
+        runId: cleanRunId,
+        sources: ["agent_trace"],
+        laneId: lane,
+        order: "desc",
+        limit: DEFAULT_TRACE_HISTORY_PAGE_LIMIT,
+        includeHistogram: false,
+        ...(activeCursor ? { cursor: activeCursor } : {}),
+      });
+      if (reqEpoch !== resetEpoch || currentRunId !== cleanRunId) return;
+      if (res.entries.length > 0) {
+        const next = seedPersistedTrace(state, lane, res.entries, Date.now());
+        if (next !== state) state = next;
+      }
+      const nextCursor = res.nextCursor && res.nextCursor !== activeCursor ? res.nextCursor : null;
+      setLaneHydration(lane, {
+        loading: false,
+        loaded: true,
+        nextCursor,
+        error: null,
+      });
+      notify();
+    } catch (err) {
+      if (reqEpoch !== resetEpoch || currentRunId !== cleanRunId) return;
+      setLaneHydration(lane, {
+        loading: false,
+        loaded: cur?.loaded ?? false,
+        nextCursor: cur?.nextCursor ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      notify();
+    }
+  };
+
   return {
     getSnapshot: () => state,
+    getTraceHydrationSnapshot: () => traceHydration,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {
@@ -84,12 +214,7 @@ export function createRunLiveStore(callbacks?: {
       };
     },
     cancelPendingFlush,
-    reset: () => {
-      cancelPendingFlush();
-      pendingQueue.length = 0;
-      state = createInitialThreadState();
-      notify();
-    },
+    reset: resetStore,
     seedPersisted: (events) => {
       if (events.length === 0) return;
       const next = seedPersistedEvents(state, events, Date.now());
@@ -97,6 +222,22 @@ export function createRunLiveStore(callbacks?: {
         state = next;
         notify();
       }
+    },
+    seedPersistedTrace: (laneKey, entries) => {
+      if (entries.length === 0) return;
+      const next = seedPersistedTrace(state, laneKey, entries, Date.now());
+      if (next !== state) {
+        state = next;
+        notify();
+      }
+    },
+    ensureLaneTraceHydrated: (runId, laneKey, opts) =>
+      fetchAndSeedLane(runId, laneKey, { ...(opts?.force ? { force: true } : {}) }),
+    loadEarlierLaneTrace: (runId, laneKey) => {
+      const lane = laneKey.trim();
+      const cursor = traceHydration[lane]?.nextCursor;
+      if (!cursor) return Promise.resolve();
+      return fetchAndSeedLane(runId, lane, { cursor });
     },
     applyLiveSnapshot: (snapshot) => {
       const next = applySnapshot(state, snapshot, Date.now());
@@ -136,6 +277,7 @@ export function createRunLiveStore(callbacks?: {
 export interface UseRunLiveStoreOptions {
   runId: string;
   enabled: boolean;
+  client?: ThermiteClient;
   persistedEvents?: readonly Api.EventListItem[];
   /** Matches `runId` once `persistedEvents` belong to the current run, preventing cross-run bleed. */
   persistedRunId?: string;
@@ -150,6 +292,7 @@ export interface UseRunLiveStoreOptions {
 export function useRunLiveStore({
   runId,
   enabled,
+  client,
   persistedEvents,
   persistedRunId,
   onControlBlocked,
@@ -159,11 +302,15 @@ export function useRunLiveStore({
   onBlockedRef.current = onControlBlocked;
   const onReconnectRef = useRef(onReconnect);
   onReconnectRef.current = onReconnect;
+  const clientRef = useRef(client);
+  clientRef.current = client;
 
   const [store] = useState(() =>
     createRunLiveStore({
+      initialRunId: runId,
       onControlBlocked: () => onBlockedRef.current,
       onReconnect: () => onReconnectRef.current,
+      fetchTracePage: () => (input) => Api.queryLogs(input, clientRef.current),
     }),
   );
 
@@ -171,7 +318,7 @@ export function useRunLiveStore({
   useEffect(() => {
     if (prevRunIdRef.current !== runId) {
       prevRunIdRef.current = runId;
-      store.reset();
+      store.reset(runId);
     }
   }, [runId, store]);
 
@@ -200,6 +347,18 @@ export function useRunLiveStore({
 
 export function useRunLiveStreamState(store: RunLiveStore): AgentThreadState {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}
+
+export function useLaneTraceHydration(
+  store: RunLiveStore,
+  laneKey: string,
+): LaneTraceHydrationState {
+  const all = useSyncExternalStore(
+    store.subscribe,
+    store.getTraceHydrationSnapshot,
+    store.getTraceHydrationSnapshot,
+  );
+  return all[laneKey.trim()] ?? IDLE_LANE_TRACE_HYDRATION;
 }
 
 /** Convenience standalone hook returning the `rAF`-batched thread state and store directly. */

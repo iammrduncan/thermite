@@ -8,7 +8,7 @@ import {
 import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { ArrowDownIcon, SearchIcon, XIcon } from "lucide-react";
+import { ArrowDownIcon, PlayIcon, SearchIcon, XIcon } from "lucide-react";
 import {
   type RefObject,
   useCallback,
@@ -37,7 +37,11 @@ import {
   type ThreadViewMode,
 } from "./agentThreadReducer.ts";
 import type * as Api from "./api.ts";
-import { type RunLiveStore, useRunLiveStreamState } from "./useRunLiveStream.ts";
+import {
+  type RunLiveStore,
+  useLaneTraceHydration,
+  useRunLiveStreamState,
+} from "./useRunLiveStream.ts";
 
 const VIEW_MODE_STORAGE_KEY = "thermite.liveTrace.viewMode";
 
@@ -83,6 +87,35 @@ export interface LiveTracePanelProps {
   steering?: SteeringDraftProps;
   onOpenDiff?: (attemptId: string) => void;
   onOpenRules?: () => void;
+  onTriggerTeacher?: (topic?: string) => Promise<Api.TriggerTeacherResult>;
+  includeTeacherLane?: boolean;
+  hasEarlierHistory?: boolean;
+  loadingHistory?: boolean;
+  onLoadEarlier?: (laneId: string) => void;
+}
+
+export function formatTriggerTeacherNotice(
+  result: Api.TriggerTeacherResult | undefined,
+  topic?: string,
+): { tone: M.Tone; text: string } {
+  if (result && result.triggered === false) {
+    if (result.reason === "already_running") {
+      return {
+        tone: "needs",
+        text: "Teacher is already running a round — wait for the active turn to finish.",
+      };
+    }
+    return {
+      tone: "needs",
+      text: result.reason
+        ? `Teacher round was not triggered (${result.reason}).`
+        : "Teacher round was not triggered.",
+    };
+  }
+  return {
+    tone: "good",
+    text: topic ? `Teacher round triggered: "${topic}"` : "Teacher research round triggered.",
+  };
 }
 
 function readStoredViewMode(): ThreadViewMode {
@@ -289,11 +322,24 @@ export function LiveTracePanel({
   steering,
   onOpenDiff,
   onOpenRules,
+  onTriggerTeacher,
+  includeTeacherLane = false,
+  hasEarlierHistory,
+  loadingHistory,
+  onLoadEarlier,
 }: LiveTracePanelProps) {
   const isMobile = useIsMobile();
   const threadState = useRunLiveStreamState(liveStore);
   const [viewMode, setViewMode] = useState<ThreadViewMode>(readStoredViewMode);
-  const [selectedAgentLane, setSelectedAgentLane] = useState<string>("");
+  const [selectedAgentLane, setSelectedAgentLane] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    const q = window.location.hash.split("?")[1] ?? "";
+    return new URLSearchParams(q).get("lane")?.trim() ?? "";
+  });
+  const [teacherPromptOpen, setTeacherPromptOpen] = useState(false);
+  const [teacherTopic, setTeacherTopic] = useState("");
+  const [teacherBusy, setTeacherBusy] = useState(false);
+  const [teacherNotice, setTeacherNotice] = useState<{ tone: M.Tone; text: string } | null>(null);
   const [eventCategory, setEventCategory] = useState<"all" | EventCategory>("all");
   const [eventLaneFilter, setEventLaneFilter] = useState<string>("all");
   const [eventSearch, setEventSearch] = useState<string>("");
@@ -309,6 +355,10 @@ export function LiveTracePanel({
       scrollMemoryRef.current = {};
       manualLaneOverrideRef.current = false;
       setSelectedAgentLane("");
+      setTeacherPromptOpen(false);
+      setTeacherTopic("");
+      setTeacherBusy(false);
+      setTeacherNotice(null);
       setEventCategory("all");
       setEventLaneFilter("all");
       setEventSearch("");
@@ -352,6 +402,17 @@ export function LiveTracePanel({
         turnCount: 0,
       });
     }
+    if ((onTriggerTeacher || includeTeacherLane) && !byId.has("teacher")) {
+      byId.set("teacher", {
+        id: "teacher",
+        label: formatAgentRoleLabel("teacher"),
+        role: "teacher",
+        streaming: false,
+        status: "idle",
+        lastActivityMs: 0,
+        turnCount: 0,
+      });
+    }
     if (byId.size === 0) {
       if (isSyntheticControl && isTerminal && derived[0]) {
         byId.set("control", derived[0]);
@@ -372,7 +433,7 @@ export function LiveTracePanel({
       const [bp, bn, bs] = laneOrderTuple(b.id);
       return ap - bp || an - bn || as.localeCompare(bs);
     });
-  }, [threadState, knownLanes, isTerminal]);
+  }, [threadState, knownLanes, isTerminal, onTriggerTeacher, includeTeacherLane]);
 
   const activeAgentLane = useMemo<LaneDescriptor>(() => {
     const found = agentLanes.find((l) => l.id === selectedAgentLane);
@@ -436,6 +497,37 @@ export function LiveTracePanel({
     () => selectTurnsForLane(threadState, activeAgentLane.id),
     [threadState, activeAgentLane.id],
   );
+
+  const laneHydration = useLaneTraceHydration(liveStore, activeAgentLane.id);
+
+  // Lazy per-lane persisted agent_trace hydration when viewing a lane in Agent view.
+  useEffect(() => {
+    if (viewMode !== "agent") return;
+    if (!runId || !activeAgentLane.id) return;
+    if (hasEarlierHistory !== undefined || onLoadEarlier !== undefined) return;
+    void liveStore.ensureLaneTraceHydrated(runId, activeAgentLane.id);
+  }, [viewMode, runId, activeAgentLane.id, liveStore, hasEarlierHistory, onLoadEarlier]);
+
+  const effectiveHasEarlierHistory = hasEarlierHistory ?? Boolean(laneHydration.nextCursor);
+  const effectiveLoadingHistory = loadingHistory ?? laneHydration.loading;
+  const effectiveHistoryError =
+    hasEarlierHistory === undefined && onLoadEarlier === undefined ? laneHydration.error : null;
+
+  const handleLoadEarlierHistory = useCallback(() => {
+    if (onLoadEarlier) {
+      onLoadEarlier(activeAgentLane.id);
+      return;
+    }
+    void liveStore.loadEarlierLaneTrace(runId, activeAgentLane.id);
+  }, [onLoadEarlier, liveStore, runId, activeAgentLane.id]);
+
+  const handleRetryHistory = useCallback(() => {
+    if (laneHydration.loaded && laneHydration.nextCursor) {
+      void liveStore.loadEarlierLaneTrace(runId, activeAgentLane.id);
+      return;
+    }
+    void liveStore.ensureLaneTraceHydrated(runId, activeAgentLane.id, { force: true });
+  }, [liveStore, runId, activeAgentLane.id, laneHydration.loaded, laneHydration.nextCursor]);
 
   const activeRunnerJob = useMemo(
     () =>
@@ -607,6 +699,36 @@ export function LiveTracePanel({
       </div>
     ) : null;
 
+  const showRunTeacherTrigger =
+    !readOnly &&
+    !isTerminal &&
+    viewMode === "agent" &&
+    activeAgentLane.id === "teacher" &&
+    Boolean(onTriggerTeacher);
+
+  const handleRunTeacher = async () => {
+    if (!onTriggerTeacher || teacherBusy) return;
+    setTeacherBusy(true);
+    setTeacherNotice(null);
+    try {
+      const cleaned = teacherTopic.trim() || undefined;
+      const result = await onTriggerTeacher(cleaned);
+      const notice = formatTriggerTeacherNotice(result, cleaned);
+      setTeacherNotice(notice);
+      if (result?.triggered !== false) {
+        setTeacherTopic("");
+        setTeacherPromptOpen(false);
+      }
+    } catch (err) {
+      setTeacherNotice({
+        tone: "wrong",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTeacherBusy(false);
+    }
+  };
+
   const header = (
     <div data-testid="trace-filter-bar" className="border-b bg-sidebar px-3 py-1.5 md:px-4">
       <div
@@ -636,6 +758,18 @@ export function LiveTracePanel({
               <div className="hidden items-center lg:flex">{eventsFilterControls}</div>
             )}
 
+            {showRunTeacherTrigger && (
+              <button
+                type="button"
+                data-testid="run-teacher-trigger-btn"
+                onClick={() => setTeacherPromptOpen((v) => !v)}
+                className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-sm border border-edge bg-background px-2 font-sans text-[11.5px] font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <PlayIcon className="size-3 text-brand-accent" aria-hidden="true" />
+                <span>Run Teacher</span>
+              </button>
+            )}
+
             <span
               data-testid="live-stream-status"
               className={`inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium whitespace-nowrap ${statusInfo.textClass}`}
@@ -653,6 +787,59 @@ export function LiveTracePanel({
           </div>
         )}
       </div>
+
+      {showRunTeacherTrigger && teacherPromptOpen && (
+        <div
+          data-testid="run-teacher-topic-bar"
+          className="mx-auto mt-2 flex w-full max-w-4xl flex-col gap-1.5 border-t border-border pt-2 sm:flex-row sm:items-center"
+        >
+          <input
+            type="text"
+            aria-label="Optional research topic for Teacher"
+            placeholder="Optional research topic (e.g. CUTLASS FP8 swizzle or FlashAttention-3)…"
+            value={teacherTopic}
+            onChange={(e) => setTeacherTopic(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleRunTeacher();
+            }}
+            className="h-8 min-w-0 flex-1 rounded-sm border border-edge bg-background px-2.5 text-base text-foreground placeholder:text-quiet outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:text-xs"
+          />
+          <div className="flex items-center gap-1.5">
+            <M.Act
+              look="main"
+              disabled={teacherBusy}
+              onClick={() => void handleRunTeacher()}
+              className="h-7 px-2.5 text-xs"
+            >
+              {teacherBusy ? "Triggering…" : "Start round"}
+            </M.Act>
+            <M.Act onClick={() => setTeacherPromptOpen(false)} className="h-7 px-2 text-xs">
+              Cancel
+            </M.Act>
+          </div>
+        </div>
+      )}
+
+      {teacherNotice && activeAgentLane.id === "teacher" && (
+        <div
+          role="status"
+          data-testid="teacher-trigger-notice"
+          className="mx-auto mt-1.5 flex w-full max-w-4xl items-center justify-between gap-2 border-t border-border pt-1.5 text-[11.5px] text-soft"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <M.Dot tone={teacherNotice.tone} className="size-1.5" />
+            <span>{teacherNotice.text}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setTeacherNotice(null)}
+            className="cursor-pointer text-quiet hover:text-foreground"
+            aria-label="Dismiss notice"
+          >
+            <XIcon className="size-3" aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -709,6 +896,11 @@ export function LiveTracePanel({
           onOpenDiff={onOpenDiff}
           runnerEvaluating={Boolean(activeRunnerJob)}
           onViewRunnerLogs={handleViewRunnerLogs}
+          hasEarlierHistory={effectiveHasEarlierHistory}
+          loadingHistory={effectiveLoadingHistory}
+          historyError={effectiveHistoryError}
+          onLoadEarlier={effectiveHasEarlierHistory ? handleLoadEarlierHistory : undefined}
+          onRetryHistory={effectiveHistoryError ? handleRetryHistory : undefined}
         />
       ) : (
         <EventsStreamView
