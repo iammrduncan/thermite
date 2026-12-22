@@ -200,7 +200,7 @@ describe("Pure Sans-I/O isOwnerSessionAuth & isDirectOwnerSessionAuth", () => {
 
 describe("12th UI slot, additive PluginApi seams & zero plugin breaks", () => {
   it("adds campaign.advanced.section (11 -> 12) and extensions category with 0 breaks", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 12);
+    assert.equal(PLUGIN_UI_SLOTS.length, 13);
     assert.equal(PLUGIN_UI_SLOTS.includes("campaign.advanced.section"), true);
     assert.equal(PLUGIN_CATEGORIES.includes("extensions"), true);
     assert.deepEqual(DEFAULT_PLUGIN_BREAKS, []);

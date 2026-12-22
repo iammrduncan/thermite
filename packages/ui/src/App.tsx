@@ -29,8 +29,11 @@ import {
   isPluginTabVisibleInNav,
   loadModule,
   PluginErrorBoundary,
+  type PluginRouteContext,
+  type PluginSlotSpec,
   type PluginTabSpec,
   unregisterPlugin,
+  usePluginSlots,
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
 import { RunView } from "./app/RunView.tsx";
@@ -171,9 +174,22 @@ function clearPluginThemeDom() {
 
 function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
   const href = `#/plugins/${encodeURIComponent(tab.id)}`;
+  const End = tab.endComponent;
+  const end = End ? <End /> : undefined;
+  if (tab.iconNode) {
+    return (
+      <M.NavLine href={href} iconNode={tab.iconNode} label={tab.label} chosen={chosen} end={end} />
+    );
+  }
   if (tab.icon) {
     return (
-      <M.NavLine href={href} icon={tab.icon as LucideIcon} label={tab.label} chosen={chosen} />
+      <M.NavLine
+        href={href}
+        icon={tab.icon as LucideIcon}
+        label={tab.label}
+        chosen={chosen}
+        end={end}
+      />
     );
   }
   return (
@@ -182,8 +198,30 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
       iconNode={<M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />}
       label={tab.label}
       chosen={chosen}
+      end={end}
     />
   );
+}
+
+export function resolveCornerSuppression(
+  route: Route,
+  homeSlots: readonly PluginSlotSpec[],
+  pluginTabs: readonly PluginTabSpec[],
+): { suppressed: boolean; composerSelector?: string } {
+  if (route.kind === "home") {
+    const primary = homeSlots[0];
+    if (primary?.suppressesCorner) {
+      return { suppressed: true, composerSelector: primary.composerSelector };
+    }
+    return { suppressed: false };
+  }
+  if (route.kind === "plugin") {
+    const tab = pluginTabs.find((t) => t.id === route.pluginId);
+    if (tab?.suppressesCorner) {
+      return { suppressed: true, composerSelector: tab.composerSelector };
+    }
+  }
+  return { suppressed: false };
 }
 
 export interface ExplorerRouteQuery {
@@ -399,6 +437,9 @@ export function PluginTabHost({
 export function App() {
   const client = useMemo(() => Api.createAppClient(), []);
   const pluginTabs = usePluginTabs();
+  const homeSlots = usePluginSlots("home.main");
+  const cornerSlots = usePluginSlots("shell.corner");
+  const [cornerOpen, setCornerOpen] = useState(false);
   const [theme, setTheme] = useState(readTheme);
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
@@ -767,6 +808,34 @@ export function App() {
     return () => window.removeEventListener("hashchange", sync);
   }, []);
 
+  const cornerSuppression = useMemo(
+    () => resolveCornerSuppression(route, homeSlots, pluginTabs),
+    [route, homeSlots, pluginTabs],
+  );
+
+  useEffect(() => {
+    if (cornerSuppression.suppressed && cornerOpen) setCornerOpen(false);
+  }, [cornerSuppression.suppressed, cornerOpen]);
+
+  useEffect(() => {
+    if (cornerSlots.length === 0) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "j") {
+        ev.preventDefault();
+        if (cornerSuppression.suppressed) {
+          if (cornerSuppression.composerSelector) {
+            const box = document.querySelector<HTMLElement>(cornerSuppression.composerSelector);
+            box?.focus();
+          }
+          return;
+        }
+        setCornerOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cornerSlots.length, cornerSuppression.suppressed, cornerSuppression.composerSelector]);
+
   const navigate = useCallback((hash: string) => {
     window.location.hash = hash;
     setRoute(parseHash(hash));
@@ -847,6 +916,46 @@ export function App() {
     });
   }, []);
 
+  const routeContext: PluginRouteContext = useMemo(() => {
+    const hash = window.location.hash || "#/";
+    if (route.kind === "run") {
+      const matched = recentRuns.find((r) => r.runId === route.runId);
+      const label = matched?.campaignName
+        ? `${matched.campaignName} · ${route.runId}`
+        : route.runId;
+      return { kind: "run", hash, label, runId: route.runId };
+    }
+    if (route.kind === "machine") {
+      return { kind: "machine", hash, label: route.machineId, machineId: route.machineId };
+    }
+    if (route.kind === "plugin") {
+      const tab = pluginTabs.find((t) => t.id === route.pluginId);
+      return {
+        kind: "plugin",
+        hash,
+        label: tab?.label ?? route.pluginId,
+        pluginId: route.pluginId,
+      };
+    }
+    if (route.kind === "setup") {
+      return {
+        kind: "setup",
+        hash,
+        label: route.section ? `Setup › ${route.section}` : "Setup",
+        ...(route.section ? { setupSection: route.section } : {}),
+      };
+    }
+    const labels: Record<string, string> = {
+      home: "Home",
+      compute: "Compute",
+      knowledge: "Knowledge",
+      explorer: "Explorer",
+      campaigns: route.kind === "campaigns" && route.isNew ? "New campaign" : "Campaigns",
+      profile: "Profile",
+    };
+    return { kind: route.kind, hash, label: labels[route.kind] ?? route.kind };
+  }, [pluginTabs, recentRuns, route]);
+
   if (bootErr)
     return (
       <M.Alone>
@@ -873,6 +982,9 @@ export function App() {
   }
 
   const visiblePluginTabs = pluginTabs.filter(isPluginTabVisibleInNav);
+  const primaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection === "primary");
+  const secondaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection !== "primary");
+  const hidesHomeNeedsBadge = visiblePluginTabs.some((t) => t.hidesHomeNeedsBadge === true);
 
   return (
     <M.Frame
@@ -886,8 +998,15 @@ export function App() {
             icon={HomeIcon}
             label="Home"
             chosen={route.kind === "home"}
-            end={openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
+            end={!hidesHomeNeedsBadge && openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
           />
+          {primaryPluginTabs.map((t) => (
+            <PluginNavLine
+              key={`p-${t.id}`}
+              tab={t}
+              chosen={route.kind === "plugin" && route.pluginId === t.id}
+            />
+          ))}
           <M.NavLine
             href="#/compute"
             icon={CpuIcon}
@@ -955,10 +1074,10 @@ export function App() {
               })}
             </M.NavList>
           )}
-          {visiblePluginTabs.length > 0 && (
+          {secondaryPluginTabs.length > 0 && (
             <>
               <M.NavDivider />
-              {visiblePluginTabs.map((t) => (
+              {secondaryPluginTabs.map((t) => (
                 <PluginNavLine
                   key={`p-${t.id}`}
                   tab={t}
@@ -992,6 +1111,8 @@ export function App() {
       {route.kind === "home" && (
         <HomeView
           client={client}
+          grant={authMe?.grant ?? null}
+          onNavigate={navigate}
           onNeedsCount={setOpenNeeds}
           onSidebarSync={applySidebarSnapshot}
         />
@@ -1055,6 +1176,21 @@ export function App() {
           grant={authMe?.grant ?? null}
         />
       )}
+      {!cornerSuppression.suppressed &&
+        cornerSlots.length > 0 &&
+        cornerSlots.map((spec) => (
+          <PluginErrorBoundary key={spec.id} pluginName={spec.pluginName}>
+            {spec.render({
+              client,
+              pluginId: spec.id,
+              navigate,
+              grant: authMe?.grant ?? null,
+              routeContext,
+              cornerOpen,
+              onCornerOpenChange: setCornerOpen,
+            })}
+          </PluginErrorBoundary>
+        ))}
     </M.Frame>
   );
 }

@@ -23,6 +23,10 @@ export type Capability = CoreCapability | `${string}:${string}`;
 export const CORE_CAPABILITY_PREFIXES: ReadonlySet<string> = new Set(
   "runs attempts promotions needs compute kb settings terminal plugins tokens plugin".split(" "),
 );
+export const CORE_BUNDLED_PLUGIN_PREFIXES = ["dashboards", "notebooks", "thermy"] as const;
+export const CORE_BUNDLED_PLUGIN_PREFIX_SET: ReadonlySet<string> = new Set(
+  CORE_BUNDLED_PLUGIN_PREFIXES,
+);
 export const PRINCIPAL_KINDS = [
   "owner_session",
   "delegated_agent",
@@ -50,6 +54,7 @@ export type PolicyGrant = {
   readonly label: string;
   readonly principalKind: PrincipalKind;
   readonly capabilities: readonly Capability[];
+  readonly excludedCapabilities?: readonly Capability[];
   readonly scope?: PolicyScope;
   readonly grantedBy: string;
   readonly expiresAt?: string;

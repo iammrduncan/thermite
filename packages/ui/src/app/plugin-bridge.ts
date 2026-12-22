@@ -2,6 +2,7 @@ import * as parts from "@iammrduncan/magnesium/parts";
 import * as primitives from "@iammrduncan/magnesium/primitives";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
+import type { UsageTotals } from "@thermite/core/machine";
 import {
   type CampaignExtensionOverride,
   type CampaignExtensions,
@@ -10,6 +11,7 @@ import {
 } from "@thermite/core/plugin";
 import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom";
+import { Thermy } from "../brand/thermy.tsx";
 import type * as Api from "./api.ts";
 
 export type PluginTabLayout = "screen" | "workbench";
@@ -21,11 +23,18 @@ export type PluginTabContext = {
   grant?: Api.CorePolicyGrant | null;
 };
 export type MagnesiumChartsModule = typeof import("@iammrduncan/magnesium/charts");
+export type MagnesiumChatModule = typeof import("@iammrduncan/magnesium/chat");
 export type PluginTabSpec = {
   id: string;
   label: string;
   pluginName: string;
   icon?: ComponentType<{ className?: string }>;
+  iconNode?: ReactNode;
+  endComponent?: ComponentType;
+  navSection?: "primary" | "plugins";
+  suppressesCorner?: boolean;
+  hidesHomeNeedsBadge?: boolean;
+  composerSelector?: string;
   layout?: PluginTabLayout;
   showInNav?: boolean;
   visible?: () => boolean;
@@ -42,13 +51,60 @@ export type PluginRunSlotContext = Readonly<{
   onSelectAttempt: (attemptId: string) => void;
   onRefresh: () => void;
 }>;
+export type PluginRouteContext = Readonly<{
+  kind: string;
+  hash: string;
+  label: string;
+  runId?: string;
+  machineId?: string;
+  pluginId?: string;
+  setupSection?: string;
+}>;
+export type PluginHomeSlotContext = Readonly<{
+  loading: boolean;
+  error: string;
+  actionError: string;
+  needs: readonly Api.NeedSummary[];
+  runs: readonly Api.RunSummary[];
+  activeRuns: readonly Api.RunSummary[];
+  shownRuns: readonly Api.RunSummary[];
+  machines: readonly Api.MachineSummary[];
+  providers: readonly Api.ProviderRecord[];
+  events: readonly Api.EventListItem[];
+  runNames: ReadonlyMap<string, string>;
+  waitingRunIds: ReadonlySet<string>;
+  blockedRunIds: ReadonlySet<string>;
+  onlineCount: number;
+  drainingCount: number;
+  offlineCount: number;
+  enabledProviders: number;
+  runningCount: number;
+  pausedCount: number;
+  totalAttempts: number;
+  totalUsage: UsageTotals | undefined;
+  readinessMissing: readonly (readonly [string, string])[];
+  readinessDismissed: boolean;
+  onDismissReadiness: () => void;
+  busyNeedId: string;
+  notes: Readonly<Record<string, string>>;
+  openNotes: Readonly<Record<string, boolean>>;
+  onNoteChange: (needId: string, value: string) => void;
+  onToggleNote: (needId: string) => void;
+  onResolveNeed: (need: Api.NeedSummary, resolution: Api.NeedResolution) => void;
+  onReload: () => void;
+  onRefresh: () => void;
+}>;
 export type RuntimeArtifactsSurface = "create" | "bootstrap" | "config";
 type SlotCbs = {
   navigate?: (hash: string) => void;
   onClose?: () => void;
   onRefresh?: () => void;
   runContext?: PluginRunSlotContext;
-  /** Renders the built-in core fallback view inside a matching `run.summary.main` plugin slot. */
+  homeContext?: PluginHomeSlotContext;
+  routeContext?: PluginRouteContext;
+  cornerOpen?: boolean;
+  onCornerOpenChange?: (open: boolean) => void;
+  /** Renders the built-in core fallback view inside a matching `run.summary.main` or `home.main` plugin slot. */
   renderDefault?: () => ReactNode;
   surface?: RuntimeArtifactsSurface;
   mode?: string;
@@ -116,6 +172,10 @@ type SlotMeta = {
   order?: number;
   campaignMode?: string;
   width?: "default" | "wide";
+  /** When true on a route-owning slot (e.g. `home.main`), suppresses `shell.corner` on that route. */
+  suppressesCorner?: boolean;
+  /** Optional CSS selector for an inline composer to focus on `⌘J` / `Ctrl+J` while corner is suppressed. */
+  composerSelector?: string;
   /** Optional per-run predicate for run-scoped slots (`run.summary.main`, `run.header.action`). */
   matches?: (ctx: PluginRunSlotContext) => boolean;
 };
@@ -168,6 +228,10 @@ export interface ThermitePluginRuntime {
     readonly parts: typeof parts;
     readonly primitives: typeof primitives;
     readonly loadCharts: () => Promise<MagnesiumChartsModule>;
+    readonly loadChat: () => Promise<MagnesiumChatModule>;
+  }>;
+  readonly brand: Readonly<{
+    readonly Thermy: typeof Thermy;
   }>;
   readonly client: ThermiteClient;
   readonly navigate: (hash: string) => void;
@@ -404,6 +468,7 @@ export const goPluginHash = (h: string, onSetup?: (id: string) => void) => {
 };
 
 let chartsModulePromise: Promise<MagnesiumChartsModule> | null = null;
+let chatModulePromise: Promise<MagnesiumChatModule> | null = null;
 
 /**
  * Lazily loads `@iammrduncan/magnesium/charts` (and its `chart.js` dependency) in a dedicated
@@ -419,6 +484,20 @@ export function loadCharts(): Promise<MagnesiumChartsModule> {
   return chartsModulePromise;
 }
 
+/**
+ * Lazily loads `@iammrduncan/magnesium/chat` (`Markdown`, `TraceSteps`, `Message`, `Bubble`)
+ * for conversational plugins without inflating routes that do not render chat threads.
+ */
+export function loadChat(): Promise<MagnesiumChatModule> {
+  if (!chatModulePromise) {
+    chatModulePromise = import("@iammrduncan/magnesium/chat").catch((err) => {
+      chatModulePromise = null;
+      throw err;
+    });
+  }
+  return chatModulePromise;
+}
+
 export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePluginRuntime {
   const existing = Object.getOwnPropertyDescriptor(window, "__THERMITE_PLUGIN_RUNTIME__");
   if (existing?.value) return existing.value as ThermitePluginRuntime;
@@ -426,7 +505,8 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     version: THERMITE_VERSION,
     React,
     ReactDOM,
-    magnesium: Object.freeze({ parts, primitives, loadCharts }),
+    magnesium: Object.freeze({ parts, primitives, loadCharts, loadChat }),
+    brand: Object.freeze({ Thermy }),
     client,
     navigate: (hash: string) => goPluginHash(hash),
     registerTab,

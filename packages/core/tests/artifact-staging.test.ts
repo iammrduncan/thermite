@@ -515,7 +515,7 @@ describe("Machine storage/capability schemas, prepare_artifacts & CORE_ACTIONS p
 
 describe("Plugin SDK v2 contracts: ReadOnlyMount, RuntimeArtifactProvider v2, BootstrapExtension, artifact_op & 12 UI slots", () => {
   it("expands PLUGIN_UI_SLOTS to 12 while keeping plugin-breaks.json empty", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 12);
+    assert.equal(PLUGIN_UI_SLOTS.length, 13);
     assert.equal(PLUGIN_UI_SLOTS.includes("runtime.artifacts"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.summary"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.detail"), true);

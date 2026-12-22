@@ -1,5 +1,9 @@
 import type * as T from "./types.ts";
-import { CORE_CAPABILITY_PREFIXES, INTERNAL_PRINCIPAL_KINDS } from "./types.ts";
+import {
+  CORE_BUNDLED_PLUGIN_PREFIX_SET,
+  CORE_CAPABILITY_PREFIXES,
+  INTERNAL_PRINCIPAL_KINDS,
+} from "./types.ts";
 
 type DenyCode = "UNAUTHORIZED" | "FORBIDDEN";
 type AccessOpts = T.CapabilityMatchOptions & {
@@ -25,7 +29,11 @@ export function capabilityMatches(
     return false;
   if (gp !== "plugin") return gp === rp;
   const allowed = opts?.installedPluginPrefixes;
-  return !CORE_CAPABILITY_PREFIXES.has(rp) && (!allowed || allowed.includes(rp));
+  return (
+    !CORE_CAPABILITY_PREFIXES.has(rp) &&
+    !CORE_BUNDLED_PLUGIN_PREFIX_SET.has(rp) &&
+    (!allowed || allowed.includes(rp))
+  );
 }
 
 export function isGrantActive(grant: T.PolicyGrant | null | undefined, nowMs: number) {
@@ -49,6 +57,8 @@ export function checkPolicyAccess(
     return deny("FORBIDDEN", "Run-internal principals are excluded from the Door.");
   const active = isGrantActive(grant, nowMs);
   if (!active.ok) return deny("UNAUTHORIZED", active.reason);
+  if (active.grant.excludedCapabilities?.some((c) => capabilityMatches(c, cap, opts)))
+    return deny("FORBIDDEN", `Grant "${active.grant.id}" excludes "${cap}".`);
   if (!active.grant.capabilities.some((c) => capabilityMatches(c, cap, opts)))
     return deny("FORBIDDEN", `Grant "${active.grant.id}" lacks "${cap}".`);
   return active;

@@ -1,10 +1,15 @@
 import { ThermiteError, type ThermiteErrorCode } from "../errors.ts";
-import { CORE_CAPABILITY_PREFIXES, checkPolicyAccess, evaluatePolicy } from "../policy/index.ts";
+import {
+  CORE_BUNDLED_PLUGIN_PREFIXES,
+  CORE_CAPABILITY_PREFIXES,
+  checkPolicyAccess,
+  evaluatePolicy,
+} from "../policy/index.ts";
 import { type ActionByName, CORE_ACTIONS, type CoreActionName, type OutputOf } from "./actions.ts";
 import type * as A from "./types.ts";
 
+export { CORE_BUNDLED_PLUGIN_PREFIXES };
 export const PLUGIN_SLUG_RE = /^[a-z][a-z0-9-]*$/;
-export const CORE_BUNDLED_PLUGIN_PREFIXES = ["dashboards", "notebooks"] as const;
 const PLUGIN_VERB_RE = /^[a-z][a-z0-9_-]*$/;
 type Entry = {
   readonly def: A.ActionDef;

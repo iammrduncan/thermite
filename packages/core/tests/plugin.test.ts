@@ -81,7 +81,8 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     minFxbot: "0.12.0",
     server: "./fxbot/server.ts",
   });
-  assert.equal(PLUGIN_UI_SLOTS.length, 12);
+  assert.equal(PLUGIN_UI_SLOTS.length, 13);
+  assert.equal(PLUGIN_UI_SLOTS.includes("home.main"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.add_machine"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("run.summary.main"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("runtime.artifacts"), true);

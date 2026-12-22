@@ -4,6 +4,11 @@ import { addUsage, type UsageTotals } from "@thermite/core/machine";
 import { MessageSquareIcon, PlusIcon } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 import * as Api from "./api.ts";
+import {
+  PluginErrorBoundary,
+  type PluginHomeSlotContext,
+  usePluginSlots,
+} from "./plugin-bridge.ts";
 import { computeBlockedRunIds } from "./run-breakers.ts";
 import {
   eventTone,
@@ -51,13 +56,18 @@ export interface SidebarSnapshot {
 
 export function HomeView({
   client,
+  grant,
+  onNavigate,
   onNeedsCount,
   onSidebarSync,
 }: {
   client: ThermiteClient;
+  grant?: Api.CorePolicyGrant | null;
+  onNavigate?: (hash: string) => void;
   onNeedsCount?: (n: number) => void;
   onSidebarSync?: (snap: SidebarSnapshot) => void;
 }) {
+  const homeSlots = usePluginSlots("home.main");
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({});
   const [readinessDismissed, setReadinessDismissed] = useState<boolean>(readHomeReadinessDismissed);
@@ -162,7 +172,7 @@ export function HomeView({
   const open = d?.needs.length ?? 0;
   const barMeta = d ? undefined : "Loading overview";
 
-  return (
+  const defaultHome = (
     <M.Workbench>
       <M.WorkbenchBar
         title="Home"
@@ -459,5 +469,63 @@ export function HomeView({
         </div>
       </main>
     </M.Workbench>
+  );
+
+  const primaryHomeSlot = homeSlots[0];
+  if (!primaryHomeSlot) return defaultHome;
+
+  const homeContext: PluginHomeSlotContext = {
+    loading: view.loading,
+    error: view.error,
+    actionError: actErr,
+    needs: d?.needs ?? [],
+    runs: d?.runs ?? [],
+    activeRuns,
+    shownRuns,
+    machines: d?.machines ?? [],
+    providers: d?.providers ?? [],
+    events: d?.events ?? [],
+    runNames,
+    waitingRunIds,
+    blockedRunIds,
+    onlineCount,
+    drainingCount,
+    offlineCount,
+    enabledProviders,
+    runningCount,
+    pausedCount,
+    totalAttempts,
+    totalUsage,
+    readinessMissing: missing,
+    readinessDismissed,
+    onDismissReadiness: () => {
+      writeHomeReadinessDismissed(true);
+      setReadinessDismissed(true);
+    },
+    busyNeedId: busyId,
+    notes,
+    openNotes,
+    onNoteChange: (needId, value) => setNotes((p) => ({ ...p, [needId]: value })),
+    onToggleNote: (needId) => setOpenNotes((p) => ({ ...p, [needId]: !p[needId] })),
+    onResolveNeed: (need, resolution) => resolve(need, resolution)(),
+    onReload: () => void view.reload(),
+    onRefresh: () => void view.refresh(),
+  };
+
+  return (
+    <PluginErrorBoundary
+      key={primaryHomeSlot.id}
+      pluginName={primaryHomeSlot.pluginName}
+      fallback={defaultHome}
+    >
+      {primaryHomeSlot.render({
+        client,
+        pluginId: primaryHomeSlot.id,
+        navigate: onNavigate,
+        grant: grant ?? null,
+        homeContext,
+        renderDefault: () => defaultHome,
+      })}
+    </PluginErrorBoundary>
   );
 }

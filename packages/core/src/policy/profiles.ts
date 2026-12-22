@@ -7,6 +7,7 @@ const VIEWER: readonly Capability[] = [
   "kb:read",
   "dashboards:read",
   "notebooks:read",
+  "thermy:read",
 ];
 
 export const POLICY_PROFILES: Readonly<Record<PolicyProfileName, readonly Capability[]>> = {
@@ -20,6 +21,8 @@ export const POLICY_PROFILES: Readonly<Record<PolicyProfileName, readonly Capabi
     "dashboards:write",
     "notebooks:write",
     "notebooks:execute",
+    "thermy:chat",
+    "thermy:approve",
   ],
   autonomous_delegate: [
     "runs:*",
@@ -30,6 +33,8 @@ export const POLICY_PROFILES: Readonly<Record<PolicyProfileName, readonly Capabi
     "kb:*",
     "settings:*",
     "terminal:input",
+    "dashboards:*",
+    "notebooks:*",
     "plugin:*",
   ],
   owner: ["*"],

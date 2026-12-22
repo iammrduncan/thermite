@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ThermiteError } from "../errors.ts";
 
-const S1 = ["nav.item", "shell.corner", "run.header.action"] as const;
+const S1 = ["nav.item", "shell.corner", "run.header.action", "home.main"] as const;
 const S2 = [
   "run.inspector.tab",
   "run.summary.main",

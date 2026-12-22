@@ -51,9 +51,9 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
   });
 
   it("registers campaign.advanced.section as the 12th plugin UI slot and renders strictly 0 DOM when empty", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 12);
+    assert.equal(PLUGIN_UI_SLOTS.length, 13);
     assert.ok(PLUGIN_UI_SLOTS.includes("campaign.advanced.section"));
-    assert.equal(pluginBridgeMod.PLUGIN_UI_SLOTS.length, 12);
+    assert.equal(pluginBridgeMod.PLUGIN_UI_SLOTS.length, 13);
     assert.ok(pluginBridgeMod.PLUGIN_UI_SLOTS.includes("campaign.advanced.section"));
     assert.equal(pluginBridgeMod.getSlots("campaign.advanced.section").length, 0);
 

@@ -175,6 +175,7 @@ describe("built-in policy profiles & evaluatePolicy", () => {
       "kb:read",
       "dashboards:read",
       "notebooks:read",
+      "thermy:read",
     ]);
     for (const cap of [
       "runs:read",

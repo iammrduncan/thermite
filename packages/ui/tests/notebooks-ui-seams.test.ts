@@ -75,7 +75,7 @@ describe("Core notebooks plugin Stage 1 UI seams (run.header.action + PluginTabC
   });
 
   it("mounts run.header.action in RunView overflow menus with 0 DOM when unregistered and forwards run context, grant, and navigate", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 12);
+    assert.equal(PLUGIN_UI_SLOTS.length, 13);
     assert.ok(PLUGIN_UI_SLOTS.includes("run.header.action"));
     assert.equal(pluginBridgeMod.getSlots("run.header.action").length, 0);
 
