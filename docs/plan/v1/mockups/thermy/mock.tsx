@@ -31,7 +31,6 @@ import {
   ShieldIcon,
   SlidersHorizontalIcon,
   StarIcon,
-  TagIcon,
   TerminalIcon,
   XIcon,
 } from "lucide-react";
@@ -2125,7 +2124,6 @@ function HomeSummaryBody({
 function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) {
   const state = useThermyStore();
   const [folder, setFolder] = useState<InboxFilter>("inbox");
-  const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [layoutMode, setLayoutMode] = useState<"list" | "split">("list");
   const [openThreadId, setOpenThreadId] = useState<string | null>(null);
@@ -2134,18 +2132,13 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
   const inboxItems = state.inbox.filter((i) => !i.archived && i.status === "open");
   const unreadInboxCount = inboxItems.filter((i) => i.unread).length;
   const starredCount = state.inbox.filter((i) => i.starred).length;
-  const repliedCount = state.inbox.filter((i) => Boolean(i.sessionId)).length;
   const doneCount = state.inbox.filter((i) => i.status === "resolved" || i.archived).length;
-
-  const uniqueLabels = Array.from(new Set(state.inbox.map((i) => i.kindLabel)));
 
   const q = searchQuery.trim().toLowerCase();
   const filtered = state.inbox.filter((item) => {
     if (folder === "inbox" && (item.archived || item.status !== "open")) return false;
     if (folder === "starred" && !item.starred) return false;
-    if (folder === "replied" && !item.sessionId) return false;
     if (folder === "done" && item.status !== "resolved" && !item.archived) return false;
-    if (labelFilter && item.kindLabel !== labelFilter) return false;
     if (q) {
       const hay = `${item.subject} ${item.preview} ${item.body} ${item.campaignName} ${item.kindLabel}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -2222,13 +2215,11 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
     id: InboxFilter;
     label: string;
     count?: number;
-    icon: typeof InboxIcon;
   }> = [
-    { id: "inbox", label: "Inbox", count: unreadInboxCount || inboxItems.length, icon: InboxIcon },
-    { id: "starred", label: "Starred", count: starredCount || undefined, icon: StarIcon },
-    { id: "replied", label: "Replied", count: repliedCount || undefined, icon: MessageSquareIcon },
-    { id: "done", label: "Done", count: doneCount || undefined, icon: CircleCheckIcon },
-    { id: "all", label: "All mail", count: state.inbox.length || undefined, icon: MailIcon },
+    { id: "inbox", label: "Inbox", count: unreadInboxCount || inboxItems.length },
+    { id: "starred", label: "Starred", count: starredCount || undefined },
+    { id: "done", label: "Done", count: doneCount || undefined },
+    { id: "all", label: "All", count: state.inbox.length || undefined },
   ];
 
   return (
@@ -2292,93 +2283,7 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
         }
       />
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-        {/* Gmail-style Left Folder & Label Rail */}
-        <aside
-          aria-label="Inbox folders"
-          className="flex flex-none flex-row items-center gap-1 overflow-x-auto border-b bg-sidebar/30 px-2.5 py-2 md:w-[196px] md:flex-col md:items-stretch md:gap-0.5 md:overflow-y-auto md:border-r md:border-b-0 md:px-2.5 md:py-3"
-        >
-          <P.Button
-            type="button"
-            variant="default"
-            size="sm"
-            onClick={() => {
-              if (navigate) navigate("#/plugins/thermy");
-              else window.location.hash = "#/plugins/thermy";
-            }}
-            className="mb-0 mr-1.5 h-8 shrink-0 gap-1.5 rounded-md px-3 text-xs md:mb-2.5 md:mr-0 md:w-full md:justify-start"
-          >
-            <PlusIcon className="size-3.5" aria-hidden="true" />
-            <span>Ask Thermy</span>
-          </P.Button>
-
-          {folderItems.map((f) => {
-            const Icon = f.icon;
-            const active = folder === f.id && !labelFilter;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => {
-                  setFolder(f.id);
-                  setLabelFilter(null);
-                  setOpenThreadId(null);
-                  setCheckedIds(new Set());
-                }}
-                className={`flex shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-                  active
-                    ? "bg-chosen font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
-                    : "text-soft hover:bg-chosen/50 hover:text-foreground"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>{f.label}</span>
-                </span>
-                {f.count !== undefined && f.count > 0 && (
-                  <span
-                    className={`font-mono text-[11px] tabular-nums ${
-                      active ? "font-semibold text-foreground" : "text-quiet"
-                    }`}
-                  >
-                    {f.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          {uniqueLabels.length > 0 && (
-            <div className="hidden pt-3 md:flex md:flex-col md:gap-0.5">
-              <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-quiet uppercase">
-                Labels
-              </div>
-              {uniqueLabels.map((lbl) => {
-                const active = labelFilter === lbl;
-                return (
-                  <button
-                    key={lbl}
-                    type="button"
-                    onClick={() => {
-                      setLabelFilter(active ? null : lbl);
-                      setFolder("all");
-                      setOpenThreadId(null);
-                    }}
-                    className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                      active
-                        ? "bg-chosen font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
-                        : "text-soft hover:bg-chosen/50 hover:text-foreground"
-                    }`}
-                  >
-                    <TagIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
-                    <span className="truncate">{lbl}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </aside>
-
+      <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Main Gmail Mail List Pane */}
         {showListPane && (
           <div
@@ -2389,9 +2294,24 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
                 : "flex-1"
             }`}
           >
-            {/* Gmail Search Bar */}
-            <div className="flex flex-none items-center gap-2 border-b px-3 py-2 sm:px-4">
-              <div className="relative flex flex-1 items-center">
+            {/* Gmail Top Filter Tabs + Search Bar */}
+            <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 sm:px-4">
+              <M.Tabs
+                label="Filter inbox"
+                bare
+                chosen={folder}
+                onChoose={(id) => {
+                  setFolder(id as InboxFilter);
+                  setOpenThreadId(null);
+                  setCheckedIds(new Set());
+                }}
+                tabs={folderItems.map((f) => ({
+                  id: f.id,
+                  label: f.label,
+                  ...(f.count !== undefined && f.count > 0 ? { count: f.count } : {}),
+                }))}
+              />
+              <div className="relative flex w-full items-center sm:w-64 lg:w-80">
                 <SearchIcon
                   className="pointer-events-none absolute left-2.5 size-3.5 text-quiet"
                   aria-hidden="true"
@@ -2399,9 +2319,9 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
                 <P.Input
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search mail by campaign, subject, or body…"
+                  placeholder="Search inbox…"
                   aria-label="Search inbox"
-                  className="h-8 bg-surface-header/60 pl-8 pr-8 text-xs"
+                  className="h-7.5 bg-surface-header/60 pl-8 pr-8 text-xs"
                 />
                 {searchQuery && (
                   <button
@@ -2459,9 +2379,7 @@ function ThermyInboxScreen({ navigate }: { navigate?: (hash: string) => void }) 
                   </div>
                 ) : (
                   <span className="text-xs text-quiet">
-                    {labelFilter
-                      ? `Label: ${labelFilter}`
-                      : folderItems.find((f) => f.id === folder)?.label}
+                    {folderItems.find((f) => f.id === folder)?.label}
                   </span>
                 )}
               </div>

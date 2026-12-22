@@ -194,7 +194,7 @@
       "slots": [
         "nav.item (#/plugins/inbox)"
       ],
-      "whatChanges": "Gmail-style Inbox with left folder & label rail (Inbox, Starred, Replied, Done, All mail + labels), search bar, bulk selection toolbar (Done, Mark read/unread), full-width single-line message rows with star & hover quick actions (plus optional Split reading pane toggle), and stacked Gmail-style thread cards with 1-click actions and live Thermy reply composer.",
+      "whatChanges": "Gmail-style Inbox main canvas (no secondary sidebar or labels): inline Inbox/Starred/Done/All tabs + search bar, bulk selection toolbar (Done, Read, Unread), full-width single-line message rows with checkboxes, stars, and hover quick actions (plus optional List/Split toggle), and stacked Gmail-style thread cards with 1-click actions and live Thermy reply composer.",
       "why": "Fast keyboard/mouse triage like Gmail while turning any follow-up reply into a durable Thermy session.",
       "checks": [
         "Select multiple rows with checkboxes to bulk mark read/done, star a row, hover for quick actions, click a row to open the Gmail thread view, or toggle List / Split."
