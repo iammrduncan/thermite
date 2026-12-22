@@ -23,6 +23,7 @@ import {
 } from "../machine/index.ts";
 import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { AgentRoleExtension } from "./agent-extensions.ts";
+import type { AuthProvider } from "./auth.ts";
 import type { HarnessPlugin, HarnessTool } from "./harness.ts";
 import type { PluginHookEvent, PluginHookHandler, PluginHookOptions } from "./hooks.ts";
 import type { KbPluginHooks } from "./kb.ts";
@@ -416,6 +417,7 @@ type A10 = {
   registerCompute(c: ComputePlugin): void;
   registerWall(w: WallPlugin): void;
   registerCampaign(c: CampaignPlugin): void;
+  registerAuthProvider(provider: AuthProvider): void;
   registerRuntimeArtifactProvider(p: RuntimeArtifactProvider): void;
   registerArtifactPrepTokenProvider(providerId: string, provider: ArtifactPrepTokenProvider): void;
   registerBootstrapExtension(ext: BootstrapExtension): void;

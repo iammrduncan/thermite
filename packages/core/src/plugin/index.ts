@@ -1,4 +1,5 @@
 export * from "./agent-extensions.ts";
+export * from "./auth.ts";
 export * from "./fit.ts";
 export * from "./harness.ts";
 export * from "./hooks.ts";

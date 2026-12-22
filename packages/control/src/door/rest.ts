@@ -5,6 +5,8 @@ import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { matchGitCredential, validateSafeRepoUrl } from "@thermite/core/git";
 import type {
+  AuthProvider,
+  AuthResolveRequest,
   PluginEndpointAuth,
   PluginHost,
   PluginSql,
@@ -14,6 +16,7 @@ import {
   type Capability,
   checkPolicyAccess,
   evaluatePolicy,
+  isInternalPrincipal,
   type PolicyGrant,
 } from "@thermite/core/policy";
 import {
@@ -1020,7 +1023,54 @@ export type AuthorizePluginEndpointOptions = Readonly<{
   acceptJupyterToken?: boolean;
   deferScopeToHandler?: boolean;
   queryToken?: S;
+  authProvider?: AuthProvider | null;
 }>;
+
+function buildAuthResolveRequest(
+  req: A.RequestLike,
+  nowMs: number,
+  viaWebPairing: boolean,
+): AuthResolveRequest {
+  const headers: Record<S, S> = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (typeof v === "string") headers[k.toLowerCase()] = v;
+    else if (Array.isArray(v) && typeof v[0] === "string") headers[k.toLowerCase()] = v[0];
+  }
+  const remoteAddress = req.socket?.remoteAddress;
+  return {
+    headers,
+    ...(remoteAddress !== undefined ? { remoteAddress } : {}),
+    nowMs,
+    ...(viaWebPairing ? { viaWebPairing: true } : {}),
+  };
+}
+
+function assertDoorAuthNotInternal(auth: Api.DoorAuth): void {
+  if (auth.callerKind && isInternalPrincipal(auth.callerKind)) {
+    throw new ThermiteError("FORBIDDEN", "Internal callers blocked.");
+  }
+}
+
+async function authenticateWithProvider(
+  req: A.RequestLike,
+  sql: PluginSql,
+  authOpts: A.AuthenticateOptions,
+  authProvider?: AuthProvider | null,
+): Promise<Api.DoorAuth> {
+  A.assertNotInternalCaller(req);
+  if (authProvider) {
+    const nowMs = authOpts.nowMs ?? Date.now();
+    const wp = [req.headers["x-thermite-web-pairing"]]
+      .flat()
+      .some((v) => typeof v === "string" && v.trim() !== "");
+    const resolved = await authProvider.resolveSession(buildAuthResolveRequest(req, nowMs, wp));
+    if (resolved) {
+      assertDoorAuthNotInternal(resolved);
+      return wp && !resolved.viaWebPairing ? { ...resolved, viaWebPairing: true } : resolved;
+    }
+  }
+  return A.authenticateRequest(req, sql, authOpts);
+}
 
 function extractQueryToken(req: A.RequestLike & { readonly url?: S }, explicit?: S): S | undefined {
   if (explicit !== undefined) return explicit.trim() || undefined;
@@ -1079,7 +1129,7 @@ export async function authorizePluginEndpoint(
   }
   if (endpointAuth === "public") return null;
   const effReq = normalizeJupyterTokenRequest(req, opts);
-  const auth = await A.authenticateRequest(effReq, sql, authOpts);
+  const auth = await authenticateWithProvider(effReq, sql, authOpts, opts?.authProvider);
   if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Authentication required.");
   if (endpointAuth === "authenticated") return auth;
   if (endpointAuth === "owner") {
@@ -1163,12 +1213,14 @@ export function createRestHandler(opts: RestHandlerOptions) {
     : null;
   const readObj = async (req: IncomingMessage, maxBytes = MAX_BODY) =>
     asObj(await readJson(req, maxBytes));
+  const authRequest = (req: IncomingMessage) =>
+    authenticateWithProvider(req, sql, authOpts(), pluginHost?.getAuthProvider());
   const requirePolicy = async (
     req: IncomingMessage,
     capability: Capability,
     scope?: { runId?: S; campaignId?: S },
   ) => {
-    const auth = await A.authenticateRequest(req, sql, authOpts());
+    const auth = await authRequest(req);
     const dec = evaluatePolicy(
       auth.grant,
       { capability, principalId: auth.principalId, ...scope },
@@ -1178,7 +1230,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
     return auth;
   };
   const requireOwnerSession = async (req: IncomingMessage, message: S): Promise<Api.DoorAuth> => {
-    const auth = await A.authenticateRequest(req, sql, authOpts());
+    const auth = await authRequest(req);
     if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
     if (!Api.isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", message);
     return auth;
@@ -1260,11 +1312,42 @@ export function createRestHandler(opts: RestHandlerOptions) {
       if (key === "GET /v1/dev/demo-tokens" && opts.devDemoTokens)
         return send(200, opts.devDemoTokens(), { "cache-control": "no-store" });
       if (key === "GET /v1/health") return send(200, health);
+      const tryAuthProviderRoute = async (): Promise<
+        | { readonly handled: true }
+        | { readonly handled: false; readonly body?: unknown; readonly bodyRead: boolean }
+      > => {
+        const authProvider = pluginHost?.getAuthProvider();
+        if (!authProvider?.handleAuthRoute) return { handled: false, bodyRead: false };
+        const ac = new AbortController();
+        res.on("close", () => ac.abort());
+        const needBody = method !== "GET" && method !== "HEAD";
+        const body = needBody ? await readJson(req) : undefined;
+        const [headers, query] = [flatHeaders(req), Object.fromEntries(url.searchParams)];
+        const out = await authProvider.handleAuthRoute({
+          method,
+          path: p,
+          headers,
+          query,
+          body,
+          signal: ac.signal,
+        });
+        if (!out) return { handled: false, body, bodyRead: needBody };
+        if (typeof out.body !== "string" && !(out.body instanceof Uint8Array)) {
+          send(out.status, out.body ?? null, out.headers);
+        } else {
+          res.writeHead(out.status, out.headers);
+          res.end(out.body);
+        }
+        return { handled: true };
+      };
       if (key === "GET /v1/auth/status") {
-        const hasOwner = (await sql`SELECT 1 FROM thermite_owners LIMIT 1`).length > 0;
+        const authProvider = pluginHost?.getAuthProvider() ?? null;
+        const multiUserAuth = pluginHost?.hasMultiUserAuth() ?? false;
+        let hasOwner = (await sql`SELECT 1 FROM thermite_owners LIMIT 1`).length > 0;
         let auth: Api.DoorAuth | null = null;
+        const currentAuthOpts = authOpts();
         try {
-          auth = await A.authenticateRequest(req, sql, authOpts());
+          auth = await authenticateWithProvider(req, sql, currentAuthOpts, authProvider);
         } catch (err) {
           if (!isThermiteError(err) || err.code !== "UNAUTHORIZED") throw err;
         }
@@ -1275,22 +1358,39 @@ export function createRestHandler(opts: RestHandlerOptions) {
               ? await A.getOwnerProfile(sql, auth.grant.grantedBy)
               : await A.getFirstOwnerProfile(sql)
             : null;
+        const wp = [req.headers["x-thermite-web-pairing"]]
+          .flat()
+          .some((v) => typeof v === "string" && v.trim() !== "");
+        const statusExt = authProvider?.getStatusExtension
+          ? await authProvider.getStatusExtension(
+              buildAuthResolveRequest(req, currentAuthOpts.nowMs, wp),
+              ok ? auth : null,
+            )
+          : null;
+        if (typeof statusExt?.hasOwner === "boolean") hasOwner = statusExt.hasOwner;
         const u =
+          statusExt?.username ??
           profile?.username ??
           (ok && auth?.principalId.startsWith("owner:") ? auth.principalId.slice(6) : "");
+        const displayName = statusExt?.displayName ?? profile?.displayName ?? undefined;
+        const avatarUrl = statusExt?.avatarUrl ?? profile?.avatarUrl ?? undefined;
         const body = {
+          ...(statusExt?.extra ?? {}),
           hasOwner,
           authenticated: ok,
           ...(u ? { username: u } : {}),
-          ...(profile?.displayName ? { displayName: profile.displayName } : {}),
-          ...(profile?.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
+          ...(displayName ? { displayName } : {}),
+          ...(avatarUrl ? { avatarUrl } : {}),
           ...(ok && auth ? { principalId: auth.principalId } : {}),
           noAuthLoopback: Boolean(opts.noAuthLoopback),
+          multiUserAuth,
         };
         return send(200, body, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/auth/bootstrap" || key === "POST /v1/auth/login") {
-        const b = await readObj(req);
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
+        const b = delegated.bodyRead ? asObj(delegated.body) : await readObj(req);
         const [u, pw, boot] = [str(b.username ?? ""), str(b.password ?? ""), key.endsWith("p")];
         if (boot) await A.bootstrapOwner(sql, u, pw);
         const s = await A.loginOwner(sql, u, pw, { secure: sec(req), nowMs: now() });
@@ -1298,21 +1398,31 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return send(boot ? 201 : 200, { ownerId, username, expiresAt }, { "set-cookie": s.cookie });
       }
       if (key === "POST /v1/auth/logout") {
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
         await A.logoutOwner(sql, A.parseCookies(req.headers.cookie)[A.SESSION_COOKIE_NAME] ?? "");
         return send(200, { ok: true }, { "set-cookie": A.clearSessionCookie(sec(req)) });
       }
       if (key === "GET /v1/auth/me") {
-        const a = await A.authenticateRequest(req, sql, authOpts());
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
+        const a = await authRequest(req);
         if (!a.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
         return send(200, { principalId: a.principalId, grant: a.grant });
       }
       if (key === "GET /v1/auth/profile") {
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
         const { profile } = await resolveOwnerProfile(req);
         return send(200, { profile }, { "cache-control": "no-store" });
       }
       if (key === "PATCH /v1/auth/profile") {
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
         const { auth, profile: current } = await resolveOwnerProfile(req);
-        const parsed = UPDATE_OWNER_PROFILE_SCHEMA.safeParse(await readJson(req));
+        const parsed = UPDATE_OWNER_PROFILE_SCHEMA.safeParse(
+          delegated.bodyRead ? delegated.body : await readJson(req),
+        );
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid owner profile payload.", {
             issues: parsed.error.issues,
@@ -1322,8 +1432,12 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return send(200, { profile }, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/auth/password") {
+        const delegated = await tryAuthProviderRoute();
+        if (delegated.handled) return true;
         const { auth, profile: current } = await resolveOwnerProfile(req);
-        const parsed = CHANGE_OWNER_PASSWORD_SCHEMA.safeParse(await readJson(req));
+        const parsed = CHANGE_OWNER_PASSWORD_SCHEMA.safeParse(
+          delegated.bodyRead ? delegated.body : await readJson(req),
+        );
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid password change payload.", {
             issues: parsed.error.issues,
@@ -1734,7 +1848,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return await streamRunLive(req, res, runId, opts.bus, opts.liveBuffer);
       }
       if (key === "GET /v1/logs/live") {
-        const auth = await A.authenticateRequest(req, sql, authOpts());
+        const auth = await authRequest(req);
         const access = checkPolicyAccess(auth.grant, "runs:read", auth.nowMs, {
           ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
         });
@@ -1888,7 +2002,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       if (key === "POST /mcp") {
         try {
-          const a = await A.authenticateRequest(req, sql, authOpts());
+          const a = await authRequest(req);
           if (!a.grant) throw new ThermiteError("UNAUTHORIZED", "Auth required.");
           const r = await handleMcpRpc(await readJson(req), door, a);
           return send(r.status, r.body);
@@ -1907,7 +2021,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         if (!best || n > best.n) best = { action, params, n };
       }
       if (best) {
-        const rawAuth = await A.authenticateRequest(req, sql, authOpts());
+        const rawAuth = await authRequest(req);
         const body =
           method === "GET" ? {} : await readObj(req, best.action.http.maxBodyBytes ?? MAX_BODY);
         let auth = rawAuth;
@@ -1998,6 +2112,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
                 acceptJupyterToken: ep.acceptJupyterToken === true,
                 deferScopeToHandler: ep.deferScopeToHandler === true,
                 ...(queryToken !== undefined ? { queryToken } : {}),
+                authProvider: pluginHost?.getAuthProvider() ?? null,
               },
             );
           } catch (authErr) {

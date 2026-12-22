@@ -10,6 +10,7 @@ import {
   type ResolvedAgentExtensions,
   resolveAgentRoleExtensions,
 } from "./agent-extensions.ts";
+import type { AuthProvider } from "./auth.ts";
 import { compareSemver, DEFAULT_PLUGIN_BREAKS, type PluginBreakRule, unfit } from "./fit.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import {
@@ -267,6 +268,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     readonly pluginName: string;
     readonly fn: T.ResourceLeaseProvider;
   }>();
+  let authProvider: { readonly pluginName: string; readonly provider: AuthProvider } | null = null;
   const reg = {
     actions: new Map<string, A.PluginActionBinding>(),
     routes: new Map<string, RegisteredPluginRoute>(),
@@ -384,6 +386,25 @@ export function createPluginHost(opts: PluginHostOptions) {
         if (!CAMPAIGN_MODE_RE.test(c.mode))
           throw err("VALIDATION_ERROR", `Invalid campaign mode "${c.mode}"`);
         put(reg.campaigns, c.mode, c, "Campaign");
+      },
+      registerAuthProvider: (provider) => {
+        if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        const pid = provider?.id?.trim();
+        if (!pid) throw err("VALIDATION_ERROR", "AuthProvider id must be non-empty.");
+        if (typeof provider.resolveSession !== "function") {
+          throw err("VALIDATION_ERROR", "AuthProvider must implement resolveSession().");
+        }
+        if (authProvider !== null) {
+          throw err(
+            "CONFLICT",
+            `AuthProvider already registered by plugin "${authProvider.pluginName}".`,
+          );
+        }
+        const entry = { pluginName: name, provider: { ...provider, id: pid } };
+        authProvider = entry;
+        rec.undo.push(() => {
+          if (authProvider === entry) authProvider = null;
+        });
       },
       registerRuntimeArtifactProvider: (p) =>
         put(reg.runtimeArtifactProviders, p.id, p, "RuntimeArtifactProvider"),
@@ -529,6 +550,8 @@ export function createPluginHost(opts: PluginHostOptions) {
     getVerifiedWall: (id: string) => okOf(reg.walls, id),
     verifyJudge: (id: string) => prove(reg.judges, id, "Judge", (j) => j.calibrateAA()),
     getVerifiedJudge: (id: string) => okOf(reg.judges, id),
+    getAuthProvider: (): AuthProvider | null => authProvider?.provider ?? null,
+    hasMultiUserAuth: (): boolean => authProvider?.provider.supportsMultiUser === true,
     ...reg,
     campaigns: reg.campaigns as ReadonlyMap<string, T.CampaignPlugin>,
     runtimeArtifactProviders: reg.runtimeArtifactProviders as ReadonlyMap<
