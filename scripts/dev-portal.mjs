@@ -64,6 +64,10 @@ import {
   NOTEBOOKS_PLUGIN_MANIFEST,
 } from "../packages/control/src/plugins/notebooks/src/index.ts";
 import {
+  createThermyPlugin,
+  THERMY_PLUGIN_MANIFEST,
+} from "../packages/control/src/plugins/thermy/src/index.ts";
+import {
   createWebPlugin,
   WEB_PLUGIN_MANIFEST,
 } from "../packages/control/src/plugins/web/src/index.ts";
@@ -736,9 +740,45 @@ const loadDevWebPlugin = async () => {
     description: webPlugin.manifest.description,
   };
 };
+const thermyDisabled =
+  process.env.THERMITE_DISABLE_THERMY === "1" ||
+  process.env.THERMITE_DISABLE_THERMY?.toLowerCase() === "true";
+const loadDevThermyPlugin = async () => {
+  if (!secretsRef) throw new Error("Secrets store not ready.");
+  const thermyDatabaseUrl = process.env.THERMITE_THERMY_DATABASE_URL?.trim() || undefined;
+  const thermyPlugin = createThermyPlugin({
+    getState: () => ctl.record.getState(),
+    getDoor: () => doorRef,
+    ...(providerStoreRef ? { providerStore: providerStoreRef } : {}),
+    ...(providerAuthCoordRef ? { authCoordinator: providerAuthCoordRef } : {}),
+    secrets: secretsRef,
+    ...(thermyDatabaseUrl ? { thermyDatabaseUrl } : {}),
+    dataDir: join(tempDir, "thermy"),
+    now: clockNow,
+  });
+  const pluginSql = await createPluginSql(sql, thermyPlugin.manifest.name);
+  await pluginHost.load({
+    manifest: thermyPlugin.manifest,
+    setup: thermyPlugin.setup,
+    sql: pluginSql,
+    secrets: secretsRef.forPlugin(thermyPlugin.manifest.name),
+  });
+  return {
+    name: thermyPlugin.manifest.name,
+    version: thermyPlugin.manifest.version,
+    description: thermyPlugin.manifest.description,
+  };
+};
 
 const pluginsDir = resolvePluginsDir();
-const bundledPluginSlugs = new Set(["git-sync", "nats", "dashboards", "notebooks", "web"]);
+const bundledPluginSlugs = new Set([
+  "git-sync",
+  "nats",
+  "dashboards",
+  "notebooks",
+  ...(thermyDisabled ? [] : ["thermy"]),
+  "web",
+]);
 const pluginMutex = createPluginSlugMutex();
 /** @param {string} source */
 const deriveBundledOrDiskSlug = (source) => {
@@ -780,9 +820,10 @@ const ctl = await createControlServer({
     NATS_PLUGIN_MANIFEST,
     DASHBOARDS_PLUGIN_MANIFEST,
     NOTEBOOKS_PLUGIN_MANIFEST,
+    ...(thermyDisabled ? [] : [THERMY_PLUGIN_MANIFEST]),
     WEB_PLUGIN_MANIFEST,
   ],
-  corePluginSlugs: ["dashboards", "notebooks"],
+  corePluginSlugs: ["dashboards", "notebooks", ...(thermyDisabled ? [] : ["thermy"])],
   onPluginInstall: async ({ source, settings }) => {
     const slug = deriveBundledOrDiskSlug(source);
     if (!slug) return null;
@@ -797,6 +838,10 @@ const ctl = await createControlServer({
     if (slug === "notebooks") {
       if (pluginHost.getPlugin("notebooks")) await pluginHost.unload("notebooks");
       return loadDevNotebooksPlugin();
+    }
+    if (slug === "thermy" && !thermyDisabled) {
+      if (pluginHost.getPlugin("thermy")) await pluginHost.unload("thermy");
+      return loadDevThermyPlugin();
     }
     if (slug === "web") {
       if (pluginHost.getPlugin("web")) await pluginHost.unload("web");
@@ -823,7 +868,11 @@ const ctl = await createControlServer({
     });
   },
   onPluginUninstall: async (pluginName) => {
-    if (pluginName === "dashboards" || pluginName === "notebooks") {
+    if (
+      pluginName === "dashboards" ||
+      pluginName === "notebooks" ||
+      (!thermyDisabled && pluginName === "thermy")
+    ) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Core plugin "${pluginName}" is required by Thermite and cannot be uninstalled.`,
@@ -833,7 +882,12 @@ const ctl = await createControlServer({
     await removePluginOverlay(tempDir, pluginName);
   },
   onPluginSetEnabled: async (pluginName, enabled) => {
-    if (!enabled && (pluginName === "dashboards" || pluginName === "notebooks")) {
+    if (
+      !enabled &&
+      (pluginName === "dashboards" ||
+        pluginName === "notebooks" ||
+        (!thermyDisabled && pluginName === "thermy"))
+    ) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Core plugin "${pluginName}" is required by Thermite and cannot be disabled.`,
@@ -854,6 +908,10 @@ const ctl = await createControlServer({
     }
     if (pluginName === "notebooks") {
       await loadDevNotebooksPlugin();
+      return;
+    }
+    if (pluginName === "thermy" && !thermyDisabled) {
+      await loadDevThermyPlugin();
       return;
     }
     if (pluginName === "web") {
@@ -2705,8 +2763,21 @@ const devWeb = await loadDevWebPlugin();
 await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
   VALUES (${devWeb.name},${devWeb.version},${devWeb.description},${"bundled:web"},'{}'::jsonb,TRUE)
   ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+if (!thermyDisabled) {
+  const devThermy = await loadDevThermyPlugin();
+  await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+    VALUES (${devThermy.name},${devThermy.version},${devThermy.description},${"bundled:thermy"},'{}'::jsonb,TRUE)
+    ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+}
+const devSeededBundledSlugs = [
+  "nats",
+  "dashboards",
+  "notebooks",
+  ...(thermyDisabled ? [] : ["thermy"]),
+  "web",
+];
 await sql`INSERT INTO thermite_settings (section, value, updated_at)
-  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats", "dashboards", "notebooks", "web"], bundledSeededSlugs: ["nats", "dashboards", "notebooks", "web"] })}::jsonb, NOW())
+  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: devSeededBundledSlugs, bundledSeededSlugs: devSeededBundledSlugs })}::jsonb, NOW())
   ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`;
 
 const judgeCalibration = await registerDefaultJudge(pluginHost, {
