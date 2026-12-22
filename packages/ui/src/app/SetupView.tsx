@@ -11,12 +11,14 @@ import {
   CopyIcon,
   GitBranchIcon,
   KeyRoundIcon,
+  LockIcon,
   PaletteIcon,
   PlusIcon,
   PuzzleIcon,
   RefreshCwIcon,
   ServerIcon,
   ShieldIcon,
+  UsersIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
@@ -36,6 +38,7 @@ const TABS = [
   { id: "providers", label: "Providers", icon: KeyRoundIcon },
   { id: "git", label: "Git & Sync", icon: GitBranchIcon },
   { id: "tokens", label: "Policy & Grants", icon: ShieldIcon },
+  { id: "users", label: "User accounts", icon: UsersIcon },
   { id: "plugins", label: "Plugins", icon: PuzzleIcon },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
   { id: "system", label: "System", icon: ServerIcon },
@@ -261,6 +264,7 @@ function normalizeTabId(raw: string | null): string {
   if (!raw) return "providers";
   if (raw === "policy") return "tokens";
   if (raw === "theme") return "appearance";
+  if (raw === "user-accounts") return "users";
   return raw;
 }
 
@@ -4878,6 +4882,146 @@ function SystemTab({ client }: { client: ThermiteClient }) {
   );
 }
 
+export type UserAccountsAuthStatus = Api.AuthStatus & {
+  multiUserAuth?: boolean;
+};
+
+const PREVIEW_ACCOUNTS = [
+  { email: "owner@lab.example", role: "Owner", auth: "Local", status: "Active" },
+  { email: "researcher@lab.example", role: "Operator", auth: "SSO (OIDC)", status: "Active" },
+  { email: "reviewer@lab.example", role: "Viewer", auth: "SSO (SAML)", status: "Active" },
+  { email: "ci-runner@lab.example", role: "Delegate", auth: "SCIM", status: "Active" },
+] as const;
+
+export function UserAccountsTab({
+  client,
+  authStatus,
+  pluginSlot,
+  onNavigate,
+  onSelectSetupTab,
+}: {
+  client: ThermiteClient;
+  authStatus?: UserAccountsAuthStatus | null;
+  pluginSlot?: Bridge.PluginSlotSpec;
+  onNavigate?: (hash: string) => void;
+  onSelectSetupTab?: (id: string) => void;
+}) {
+  const authView = useAsync(async (): Promise<UserAccountsAuthStatus | null> => {
+    if (authStatus !== undefined) return authStatus;
+    try {
+      return (await Api.getAuthStatus()) as UserAccountsAuthStatus;
+    } catch {
+      return null;
+    }
+  });
+  const effectiveAuth = authStatus !== undefined ? authStatus : (authView.data ?? null);
+
+  if (pluginSlot) {
+    return (
+      <Bridge.PluginErrorBoundary key={pluginSlot.id} pluginName={pluginSlot.pluginName}>
+        <SetupSlotBody
+          slot={pluginSlot}
+          client={client}
+          onSelect={onSelectSetupTab ?? (() => {})}
+        />
+      </Bridge.PluginErrorBoundary>
+    );
+  }
+
+  if (effectiveAuth?.multiUserAuth === true) {
+    return (
+      <M.Group
+        title="User accounts"
+        about="Multi-user authentication is active for this workspace."
+      >
+        <div
+          data-testid="setup-users-plugin-active"
+          className="flex flex-col gap-3 rounded-md border bg-card p-4"
+        >
+          <M.Status tone="good">Managed by active authentication plugin</M.Status>
+          <p className="text-sm text-soft">
+            Workspace user accounts, roles, and SSO sessions are provided by the enabled
+            authentication plugin.
+          </p>
+        </div>
+      </M.Group>
+    );
+  }
+
+  return (
+    <M.Group
+      title="User accounts"
+      about="Workspace users, role-based access control, and single sign-on."
+    >
+      <div
+        data-testid="setup-users-oss-gate"
+        className="relative min-h-[320px] overflow-hidden rounded-md border bg-card"
+      >
+        <div aria-hidden="true" className="pointer-events-none select-none opacity-70 blur-sm">
+          <div className="grid grid-cols-4 gap-3 border-b bg-surface-header px-4 py-2.5 text-xs font-medium text-quiet">
+            <span>User</span>
+            <span>Role</span>
+            <span>Auth</span>
+            <span>Status</span>
+          </div>
+          <div className="divide-y">
+            {PREVIEW_ACCOUNTS.map((acct) => (
+              <div
+                key={acct.email}
+                className="grid grid-cols-4 items-center gap-3 px-4 py-3 text-sm"
+              >
+                <span className="truncate font-mono text-xs text-foreground">{acct.email}</span>
+                <span className="text-xs text-soft">{acct.role}</span>
+                <span className="text-xs text-quiet">{acct.auth}</span>
+                <span>
+                  <M.Status tone="good">{acct.status}</M.Status>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="absolute inset-0 flex items-center justify-center bg-background/60 p-4 backdrop-blur-[2px]">
+          <div className="flex w-full max-w-md flex-col gap-3 rounded-md border bg-card p-5 shadow-sm">
+            <div className="flex items-center gap-2">
+              <LockIcon className="size-4 shrink-0 text-brand-accent" aria-hidden="true" />
+              <h3 className="text-sm font-semibold text-foreground">
+                Multi-user accounts &amp; SSO/RBAC
+              </h3>
+            </div>
+            <p className="text-sm text-soft">
+              This workspace is running in open-source single-owner mode. Multi-user accounts and
+              SSO/RBAC require{" "}
+              <strong className="font-semibold text-foreground">
+                Thermite Pro (&lt; $1M revenue)
+              </strong>{" "}
+              or <strong className="font-semibold text-foreground">Enterprise</strong>.
+            </p>
+            <div className="pt-1">
+              <span data-testid="setup-users-edit-profile-action">
+                <M.Act
+                  look="main"
+                  href="#/profile"
+                  onClick={
+                    onNavigate
+                      ? (e) => {
+                          e.preventDefault();
+                          onNavigate("#/profile");
+                        }
+                      : undefined
+                  }
+                >
+                  Edit Owner Profile &amp; Password
+                </M.Act>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </M.Group>
+  );
+}
+
 function SetupSlotBody({
   slot,
   client,
@@ -4907,8 +5051,10 @@ export function SetupView({
   colorMode: ColorMode;
   onColorModeChange: (mode: ColorMode) => void;
 }) {
-  const extra = Bridge.usePluginSlots("setup.section").filter(
-    (s) => !TABS.some((t) => t.id === s.id),
+  const allSetupSlots = Bridge.usePluginSlots("setup.section");
+  const usersPluginSlot = allSetupSlots.find((s) => s.id === "users" || s.id === "user-accounts");
+  const extra = allSetupSlots.filter(
+    (s) => !TABS.some((t) => t.id === s.id) && s.id !== "user-accounts",
   );
   const [rawTab, setTab] = useState<string>(() => normalizeTabId(Bridge.readSetupTab()));
   const [error, setError] = useState("");
@@ -4941,7 +5087,7 @@ export function SetupView({
       header={
         <M.WorkbenchBar
           title="Setup"
-          meta="Providers, git sync, policy grants, plugins, appearance, and control health"
+          meta="Providers, git sync, policy grants, user accounts, plugins, appearance, and control health"
         />
       }
     >
@@ -4953,6 +5099,9 @@ export function SetupView({
       {tab === "providers" && <ProvidersTab {...fb} />}
       {tab === "git" && <GitTab client={client} {...fb} />}
       {tab === "tokens" && <TokensTab client={client} {...fb} />}
+      {tab === "users" && (
+        <UserAccountsTab client={client} pluginSlot={usersPluginSlot} onSelectSetupTab={onSelect} />
+      )}
       {tab === "plugins" && <PluginsTab client={client} {...fb} />}
       {tab === "appearance" && (
         <AppearanceTab

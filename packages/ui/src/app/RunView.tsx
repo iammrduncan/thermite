@@ -14,6 +14,7 @@ import {
   CheckIcon,
   CircleAlertIcon,
   CopyIcon,
+  DownloadIcon,
   FlagIcon,
   GitBranchIcon,
   GitForkIcon,
@@ -4030,6 +4031,71 @@ export function RunHeaderActionMenuItems({
   );
 }
 
+export function isDistillSftPluginEnabled(
+  plugins: ReadonlyArray<{ name: string; enabled: boolean }> | null | undefined,
+): boolean {
+  return Boolean(plugins?.some((p) => p.name === "distill-sft" && p.enabled));
+}
+
+export function ResultsDatasetExportRow({ distillSftEnabled }: { distillSftEnabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (distillSftEnabled) return null;
+
+  return (
+    <>
+      <section
+        aria-label="Training dataset export"
+        data-testid="results-sft-export-row"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-4 py-3"
+      >
+        <div className="min-w-0">
+          <p className="text-sm font-medium text-foreground">Training dataset export</p>
+          <p className="text-xs text-quiet">
+            Judge-verified SFT traces and DPO preference pairs (JSONL / Parquet) with redaction.
+          </p>
+        </div>
+        <M.Act
+          type="button"
+          icon={DownloadIcon}
+          data-testid="results-sft-export-btn"
+          onClick={() => setOpen(true)}
+          className="h-8 px-2.5 text-xs"
+        >
+          Export SFT / DPO training dataset
+        </M.Act>
+      </section>
+
+      <M.ResponsiveDialog
+        open={open}
+        onOpenChange={setOpen}
+        title="Export SFT / DPO training dataset"
+        description="Judge-verified dataset distillation for fine-tuning and preference optimization."
+      >
+        <div className="flex flex-col gap-4 text-sm text-soft">
+          <p>
+            Export Judge-verified SFT trajectories and DPO preference pairs directly from campaign
+            results in <strong className="font-semibold text-foreground">JSONL</strong> or{" "}
+            <strong className="font-semibold text-foreground">Parquet</strong> format, with
+            automatic secret and PII redaction before download.
+          </p>
+          <p>
+            SFT / DPO training dataset export is available in{" "}
+            <strong className="font-semibold text-foreground">
+              Thermite Pro (&lt; $1M revenue)
+            </strong>{" "}
+            and <strong className="font-semibold text-foreground">Enterprise</strong>.
+          </p>
+          <M.Acts>
+            <M.Act type="button" onClick={() => setOpen(false)}>
+              Close
+            </M.Act>
+          </M.Acts>
+        </div>
+      </M.ResponsiveDialog>
+    </>
+  );
+}
+
 export function RunView({
   runId,
   client,
@@ -4104,7 +4170,7 @@ export function RunView({
   const diffRequestedRef = useRef(new Set<string>());
 
   const view = useAsync(async () => {
-    const [run, a, n, ev, pv, cat, idRes, gitCreds] = await Promise.all([
+    const [run, a, n, ev, pv, cat, idRes, gitCreds, pluginsRes] = await Promise.all([
       Api.getRun(client, runId),
       client.call("attempts.list", { runId, order: "desc" }),
       Api.listNeeds(client, { status: "open" }).catch(() => ({ needs: [] as Api.NeedSummary[] })),
@@ -4117,6 +4183,7 @@ export function RunView({
         total: 0,
       })),
       Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
+      Api.listPlugins(client, {}).catch(() => ({ plugins: [] as Api.PluginSummary[] })),
     ]);
     return {
       run,
@@ -4127,6 +4194,7 @@ export function RunView({
       catalog: cat.providers,
       ideas: idRes.ideas,
       gitCredentials: gitCreds.credentials,
+      plugins: pluginsRes.plugins,
     };
   }, runId);
 
@@ -4147,6 +4215,7 @@ export function RunView({
   const providers = view.data?.providers ?? [];
   const ideas = view.data?.ideas ?? [];
   const gitCredentials = view.data?.gitCredentials ?? [];
+  const distillSftEnabled = isDistillSftPluginEnabled(view.data?.plugins);
   const activeIdeasCount = useMemo(() => {
     const active = ideas.filter((i) => i.status === "queued" || i.status === "claimed").length;
     return active > 0 ? active : (run?.queuedIdeasCount ?? 0);
@@ -6434,6 +6503,8 @@ export function RunView({
                     ]}
                   />
                 </section>
+
+                <ResultsDatasetExportRow distillSftEnabled={distillSftEnabled} />
 
                 {run.mode === "hill_climb" && promoted.length > 0 && (
                   <AttemptsGridCard
