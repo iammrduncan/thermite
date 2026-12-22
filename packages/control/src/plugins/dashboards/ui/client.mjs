@@ -154,11 +154,100 @@ function defaultBucketSecForWindow(win) {
   return 86_400;
 }
 
+const METRIC_SOURCE_LABELS = {
+  gpu_util_pct: "GPU / Device Util",
+  gpu_mem_bytes: "Memory Used",
+  gpu_temp_c: "GPU Temp",
+  active_jobs: "Active Jobs",
+};
+
+const METRIC_SOURCE_UNITS = {
+  gpu_util_pct: "%",
+  gpu_mem_bytes: "bytes",
+  gpu_temp_c: "°C",
+  active_jobs: "",
+};
+
+const COLUMN_LABELS = {
+  machine_id: "Machine",
+  run_id: "Run",
+  campaign_id: "Campaign",
+  model: "Model",
+  provider: "Provider",
+  source: "Metric",
+  level: "Level",
+  outcome: "Outcome",
+  stream: "Stream",
+  cost_usd: "Spend",
+  total_tokens: "Total Tokens",
+  tokens_in: "Input",
+  tokens_out: "Output",
+  cache_read_tokens: "Cached",
+  p95_ms: "p95",
+  p50_ms: "p50",
+  requests: "Requests",
+  attempts: "Attempts",
+  failed_attempts: "Failed",
+  error_lines: "Errors/Warns",
+  lines: "Lines",
+  avg_pct: "Mean",
+  peak_pct: "Peak",
+  avg_bytes: "Mean",
+  peak_bytes: "Peak",
+  avg_c: "Mean",
+  peak_c: "Peak",
+  avg_val: "Mean",
+  peak_val: "Peak",
+  min_val: "Min",
+  samples: "Samples",
+};
+
+function formatColumnLabel(key) {
+  return COLUMN_LABELS[key] || key.replaceAll("_", " ");
+}
+
+function inferMeasureUnit(alias, widgetUnit, row) {
+  if (alias === "samples" || alias === "requests" || alias === "attempts" || alias === "lines") {
+    return "";
+  }
+  if (row && typeof row.source === "string" && row.source in METRIC_SOURCE_UNITS) {
+    return METRIC_SOURCE_UNITS[row.source];
+  }
+  if (alias === "cost_usd" || alias.endsWith("_usd")) return "usd";
+  if (alias.endsWith("_ms")) return "ms";
+  if (alias.endsWith("_bytes")) return "bytes";
+  if (alias.endsWith("_pct")) return "%";
+  if (alias.endsWith("_c")) return "°C";
+  if (alias.includes("token")) return "tokens";
+  return widgetUnit || "";
+}
+
+function formatDimensionValue(dim, raw, labelMaps) {
+  if (raw === null || raw === undefined || raw === "") return "—";
+  const s = String(raw);
+  if (dim === "machine_id" && labelMaps?.machineNameById?.[s]) {
+    return labelMaps.machineNameById[s];
+  }
+  if (dim === "run_id" && labelMaps?.runNameById?.[s]) {
+    return labelMaps.runNameById[s];
+  }
+  if (dim === "source" && METRIC_SOURCE_LABELS[s]) {
+    return METRIC_SOURCE_LABELS[s];
+  }
+  return s;
+}
+
 function formatMetricValue(val, unit) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
   const n = Number(val);
   if (unit === "usd") {
     return n >= 100 ? `$${n.toFixed(0)}` : `$${n.toFixed(2)}`;
+  }
+  if (unit === "%") {
+    return `${Number(n.toFixed(1))}%`;
+  }
+  if (unit === "°C" || unit === "c") {
+    return `${Math.round(n)}°C`;
   }
   if (unit === "ms") {
     if (Math.abs(n) >= 10_000) return `${(n / 1000).toFixed(1)}s`;
@@ -495,7 +584,7 @@ function makeDashboardsWorkbench(rt) {
   const M = rt.magnesium.parts;
   const icons = makeIcons(rt);
 
-  function buildChartPropsForAnalytics(widget, result, timeRange) {
+  function buildChartPropsForAnalytics(widget, result, timeRange, labelMaps) {
     const rows = Array.isArray(result?.rows) ? result.rows : [];
     const measures = widget.measures || [];
     const groupBy = widget.groupBy || [];
@@ -528,7 +617,8 @@ function makeDashboardsWorkbench(rt) {
         bucketSet.sort((a, b) => a - b);
         const labels = bucketSet.map((b) => formatBucketLabel(b, timeRange));
         const datasets = groupSet.slice(0, 6).map((g) => ({
-          label: g,
+          label: formatDimensionValue(dim, g, labelMaps),
+          rawKey: g,
           tone: toneForCategory(g),
           data: bucketSet.map((b) => matrix.get(`${g}\0${b}`) ?? null),
         }));
@@ -539,25 +629,34 @@ function makeDashboardsWorkbench(rt) {
           datasets,
           drillKey: dim,
           drillFromDataset: true,
+          unit,
         };
       }
 
       const labelKey = hasBuckets ? bucketKey : groupBy[0];
-      const labels = rows.map((r, i) =>
+      const rawLabels = rows.map((r, i) =>
         hasBuckets
           ? formatBucketLabel(r[bucketKey], timeRange)
           : labelKey
             ? String(r[labelKey] ?? `#${i + 1}`)
             : `#${i + 1}`,
       );
+      const labels = rows.map((r, i) =>
+        hasBuckets
+          ? formatBucketLabel(r[bucketKey], timeRange)
+          : labelKey
+            ? formatDimensionValue(labelKey, r[labelKey] ?? `#${i + 1}`, labelMaps)
+            : `#${i + 1}`,
+      );
       const datasets = measures.map((m) => ({
-        label: m.alias,
+        label: formatColumnLabel(m.alias),
         data: rows.map((r) => (r[m.alias] != null ? Number(r[m.alias]) : null)),
       }));
       return {
         type: "line",
         stacked: false,
         labels,
+        rawLabels,
         datasets,
         drillKey: !hasBuckets ? groupBy[0] : undefined,
         drillFromDataset: false,
@@ -590,14 +689,15 @@ function makeDashboardsWorkbench(rt) {
         lookup.set(`${s}\0${x}`, r[primaryAlias] != null ? Number(r[primaryAlias]) : 0);
       }
       const datasets = sVals.slice(0, 8).map((s) => ({
-        label: s,
+        label: formatDimensionValue(seriesDim, s, labelMaps),
         tone: toneForCategory(s),
         data: xVals.map((x) => lookup.get(`${s}\0${x}`) ?? 0),
       }));
       return {
         type: "bar",
         stacked: true,
-        labels: xVals,
+        labels: xVals.map((x) => formatDimensionValue(primaryDim, x, labelMaps)),
+        rawLabels: xVals,
         datasets,
         drillKey: primaryDim,
         drillFromDataset: false,
@@ -606,17 +706,23 @@ function makeDashboardsWorkbench(rt) {
     }
 
     const dim = groupBy[0];
-    const labels = rows.map((r, idx) =>
+    const rawLabels = rows.map((r, idx) =>
       dim ? String(r[dim] ?? "unknown") : measures[0]?.alias || `Series ${idx + 1}`,
     );
+    const labels = rows.map((r, idx) =>
+      dim
+        ? formatDimensionValue(dim, r[dim] ?? "unknown", labelMaps)
+        : formatColumnLabel(measures[0]?.alias || `Series ${idx + 1}`),
+    );
     const datasets = measures.map((m) => ({
-      label: m.alias,
+      label: formatColumnLabel(m.alias),
       data: rows.map((r) => (r[m.alias] != null ? Number(r[m.alias]) : 0)),
     }));
     return {
       type: "bar",
       stacked,
       labels,
+      rawLabels,
       datasets,
       drillKey: dim,
       drillFromDataset: false,
@@ -633,6 +739,7 @@ function makeDashboardsWorkbench(rt) {
     onDrillDown,
     chartsState,
     savedViews,
+    labelMaps,
   }) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
@@ -886,9 +993,10 @@ function makeDashboardsWorkbench(rt) {
     if (widget.type === "stat") {
       const firstRow = rows[0] || {};
       const primaryVal = primaryMeasure ? firstRow[primaryMeasure.alias] : null;
-      const secondaryParts = measures
-        .slice(1)
-        .map((m) => `${m.alias}: ${formatMetricValue(firstRow[m.alias], "")}`);
+      const secondaryParts = measures.slice(1).map((m) => {
+        const mUnit = inferMeasureUnit(m.alias, unit, firstRow);
+        return `${formatColumnLabel(m.alias)}: ${formatMetricValue(firstRow[m.alias], mUnit)}`;
+      });
       const drillSource = widget.drilldown?.source;
       const canClick = Boolean(interactive && onDrillDown && drillSource);
 
@@ -898,7 +1006,7 @@ function makeDashboardsWorkbench(rt) {
         h(
           "div",
           { className: "font-mono text-2xl font-semibold text-foreground tabular-nums" },
-          rows.length === 0 ? "0" : formatMetricValue(primaryVal, unit),
+          rows.length === 0 ? "—" : formatMetricValue(primaryVal, unit),
         ),
         h(
           "div",
@@ -955,7 +1063,11 @@ function makeDashboardsWorkbench(rt) {
                 "tr",
                 { className: "border-b text-[10.5px] font-semibold text-quiet" },
                 ...colKeys.map((col) =>
-                  h("th", { key: col, scope: "col", className: "px-2 py-1.5" }, col),
+                  h(
+                    "th",
+                    { key: col, scope: "col", className: "px-2 py-1.5" },
+                    formatColumnLabel(col),
+                  ),
                 ),
               ),
             ),
@@ -980,10 +1092,8 @@ function makeDashboardsWorkbench(rt) {
                     const isMeasure = !dims.includes(col);
                     const raw = r[col];
                     const formatted = isMeasure
-                      ? formatMetricValue(raw, measures.length === 1 ? unit : "")
-                      : raw != null
-                        ? String(raw)
-                        : "—";
+                      ? formatMetricValue(raw, inferMeasureUnit(col, unit, r))
+                      : formatDimensionValue(col, raw, labelMaps);
                     return h(
                       "td",
                       {
@@ -1010,7 +1120,7 @@ function makeDashboardsWorkbench(rt) {
     }
 
     // 4. Bar, Stacked Bar, Line via lazy @iammrduncan/magnesium/charts <Chart />
-    const chartSpec = buildChartPropsForAnalytics(widget, analyticsRes, timeRange);
+    const chartSpec = buildChartPropsForAnalytics(widget, analyticsRes, timeRange, labelMaps);
     const hasPoints = chartSpec.labels.length > 0 && chartSpec.datasets.length > 0;
 
     if (!hasPoints) {
@@ -1038,7 +1148,9 @@ function makeDashboardsWorkbench(rt) {
         interactive && onDrillDown
           ? (payload) => {
               const key = chartSpec.drillKey;
-              const val = chartSpec.drillFromDataset ? payload.datasetLabel : payload.label;
+              const val = chartSpec.drillFromDataset
+                ? (chartSpec.datasets?.[payload.datasetIndex]?.rawKey ?? payload.datasetLabel)
+                : (chartSpec.rawLabels?.[payload.index] ?? payload.label);
               if (key && val) {
                 onDrillDown(key, val, widget.drilldown?.source);
               } else if (widget.drilldown?.source) {
@@ -2161,6 +2273,8 @@ function makeDashboardsWorkbench(rt) {
     const [pendingDelete, setPendingDelete] = useState(null);
     const [statusNotice, setStatusNotice] = useState("");
 
+    const [labelMaps, setLabelMaps] = useState({ machineNameById: {}, runNameById: {} });
+
     const initialDeepLinkRef = useRef(readDashboardQueryParam(ctx?.query));
 
     const fetchDashboards = useCallback(async () => {
@@ -2193,6 +2307,26 @@ function makeDashboardsWorkbench(rt) {
         .catch(() => {
           // Saved views are optional convenience presets inside WidgetBuilderDialog.
         });
+      void Promise.allSettled([
+        client.call("machines.list", {}),
+        client.call("runs.list", { limit: 200 }),
+      ]).then(([machinesRes, runsRes]) => {
+        const machineNameById = {};
+        if (machinesRes.status === "fulfilled" && Array.isArray(machinesRes.value?.machines)) {
+          for (const m of machinesRes.value.machines) {
+            if (m?.machineId && m?.name) machineNameById[m.machineId] = m.name;
+          }
+        }
+        const runNameById = {};
+        if (runsRes.status === "fulfilled" && Array.isArray(runsRes.value?.runs)) {
+          for (const r of runsRes.value.runs) {
+            if (r?.runId) {
+              runNameById[r.runId] = r.name || r.campaignId || r.runId;
+            }
+          }
+        }
+        setLabelMaps({ machineNameById, runNameById });
+      });
     }, [fetchDashboards, client]);
 
     // Honor deep-link changes from PluginTabContext.query (?dashboard=<id>).
@@ -3051,6 +3185,7 @@ function makeDashboardsWorkbench(rt) {
                                 onDrillDown: goExplorer,
                                 chartsState,
                                 savedViews,
+                                labelMaps,
                               }),
                             );
                           }),

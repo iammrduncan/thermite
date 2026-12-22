@@ -144,7 +144,11 @@ describe("Core bundled dashboards plugin", () => {
         assert.ok(DashboardSchema.parse(starter));
       }
 
-      // Starter 1: includes Last 20 LLM Requests live Explorer query table widget.
+      // Starter 1: includes per-run spend rollup + Last 20 LLM Requests live Explorer query table.
+      const byRun = llm.widgets.find((w) => w.id === "w-llm-by-run");
+      assert.ok(byRun && byRun.type === "table" && byRun.tableMode === "rollup");
+      assert.deepEqual(byRun.groupBy, ["run_id", "model"]);
+
       const last20 = llm.widgets.find((w) => w.id === "w-llm-last-20");
       assert.ok(last20 && isExplorerQueryTableWidget(last20));
       assert.equal(last20.explorerQuery, "source:llm_request");
@@ -153,7 +157,12 @@ describe("Core bundled dashboards plugin", () => {
       assert.equal(last20.includeContentPreview, true);
       assert.deepEqual(last20.columns, ["time", "source", "run", "metrics", "content"]);
 
-      // Starter 2: uses comma-separated level:error,warn (never boolean OR).
+      // Starter 2: tracks failed/invalid attempts, error spikes over time, and comma-separated level:error,warn.
+      const failedAttempts = rel.widgets.find((w) => w.id === "w-rel-failed-attempts");
+      assert.ok(failedAttempts && failedAttempts.type === "stat");
+      const errorTrend = rel.widgets.find((w) => w.id === "w-rel-error-trend");
+      assert.ok(errorTrend && errorTrend.type === "line");
+
       const recentErrors = rel.widgets.find((w) => w.id === "w-rel-recent-errors");
       assert.ok(recentErrors && isExplorerQueryTableWidget(recentErrors));
       assert.equal(recentErrors.explorerQuery, "level:error,warn");
@@ -165,7 +174,19 @@ describe("Core bundled dashboards plugin", () => {
       );
       assert.deepEqual(parsedQ.terms, []);
 
-      // Starter 3: includes aggregated rollup table widget on machines dataset.
+      // Starter 3: every Compute widget must explicitly filter `source` (never mixing bytes, %, °C, and tokens).
+      for (const w of comp.widgets) {
+        assert.ok(!isExplorerQueryTableWidget(w));
+        const sourceFilter = w.filters.find((f) => f.field === "source");
+        assert.ok(sourceFilter, `Compute widget ${w.id} must filter metric source`);
+      }
+      const avgUtil = comp.widgets.find((w) => w.id === "w-comp-avg-util");
+      assert.ok(avgUtil && !isExplorerQueryTableWidget(avgUtil) && avgUtil.unit === "%");
+      const peakMem = comp.widgets.find((w) => w.id === "w-comp-peak-mem");
+      assert.ok(peakMem && !isExplorerQueryTableWidget(peakMem) && peakMem.unit === "bytes");
+      const peakTemp = comp.widgets.find((w) => w.id === "w-comp-peak-temp");
+      assert.ok(peakTemp && !isExplorerQueryTableWidget(peakTemp) && peakTemp.unit === "°C");
+
       const machineTable = comp.widgets.find((w) => w.id === "w-comp-machine-table");
       assert.ok(machineTable && machineTable.type === "table");
       assert.equal(machineTable.tableMode, "rollup");
