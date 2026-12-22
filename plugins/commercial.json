@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "plugins": [
+    {
+      "name": "audit-siem",
+      "version": "1.0.0",
+      "description": "SIEM audit log streaming for Door and Thermy actions, org-wide permission ceilings, and team spend quotas.",
+      "tier": "enterprise",
+      "category": "observability",
+      "provides": ["audit.siem", "policy.org_ceilings", "spend.quotas"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "auth-sso",
+      "version": "1.0.0",
+      "description": "Enterprise OIDC and SAML 2.0 single sign-on, SCIM directory sync, and org-wide role-based access control.",
+      "tier": "enterprise",
+      "category": "extensions",
+      "provides": ["auth.provider", "auth.sso", "auth.rbac"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "auth-users",
+      "version": "1.0.0",
+      "description": "Multi-user workspace accounts, team roles, and per-user Thermy thread, inbox, and memory isolation.",
+      "tier": "pro",
+      "category": "extensions",
+      "provides": ["auth.provider", "auth.multi_user"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "compute-k8s",
+      "version": "1.0.0",
+      "description": "Provision, autoscale, and manage GPU and CPU Thermite runners on Kubernetes clusters with isolated job pods.",
+      "tier": "enterprise",
+      "category": "compute",
+      "provides": ["compute.k8s"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "uiSlots": ["compute.add_machine"]
+    },
+    {
+      "name": "dashboards-pro",
+      "version": "1.0.0",
+      "description": "Create, edit, and share custom 12-column telemetry dashboards and widgets on top of core Dashboards.",
+      "tier": "pro",
+      "category": "observability",
+      "provides": ["dashboards.editable"],
+      "needs": ["dashboards"],
+      "minThermite": "1.0.0",
+      "uiSlots": []
+    },
+    {
+      "name": "distill-sft",
+      "version": "1.0.0",
+      "description": "Export Judge-verified SFT trajectories and DPO preference pairs (JSONL and Parquet with secret and PII redaction) plus 50k-row Explorer exports with LLM payloads.",
+      "tier": "pro",
+      "category": "knowledge",
+      "provides": ["explorer.bulk_export", "distill.sft"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "uiSlots": ["run.summary.main"]
+    }
+  ]
+}

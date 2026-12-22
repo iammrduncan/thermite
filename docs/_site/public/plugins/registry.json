@@ -1,7 +1,63 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T19:48:39Z",
+  "generatedAt": "2026-12-22T23:43:47Z",
   "plugins": [
+    {
+      "name": "audit-siem",
+      "version": "1.0.0",
+      "description": "SIEM audit log streaming for Door and Thermy actions, org-wide permission ceilings, and team spend quotas.",
+      "bundled": false,
+      "tier": "enterprise",
+      "installable": false,
+      "category": "observability",
+      "provides": ["audit.siem", "policy.org_ceilings", "spend.quotas"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "auth-sso",
+      "version": "1.0.0",
+      "description": "Enterprise OIDC and SAML 2.0 single sign-on, SCIM directory sync, and org-wide role-based access control.",
+      "bundled": false,
+      "tier": "enterprise",
+      "installable": false,
+      "category": "extensions",
+      "provides": ["auth.provider", "auth.sso", "auth.rbac"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "auth-users",
+      "version": "1.0.0",
+      "description": "Multi-user workspace accounts, team roles, and per-user Thermy thread, inbox, and memory isolation.",
+      "bundled": false,
+      "tier": "pro",
+      "installable": false,
+      "category": "extensions",
+      "provides": ["auth.provider", "auth.multi_user"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["setup.section"]
+    },
+    {
+      "name": "compute-k8s",
+      "version": "1.0.0",
+      "description": "Provision, autoscale, and manage GPU and CPU Thermite runners on Kubernetes clusters with isolated job pods.",
+      "bundled": false,
+      "tier": "enterprise",
+      "installable": false,
+      "category": "compute",
+      "provides": ["compute.k8s"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["compute.add_machine"]
+    },
     {
       "name": "compute-runpod",
       "version": "1.0.0",
@@ -46,6 +102,20 @@
       "repoPath": "packages/control/src/plugins/dashboards"
     },
     {
+      "name": "dashboards-pro",
+      "version": "1.0.0",
+      "description": "Create, edit, and share custom 12-column telemetry dashboards and widgets on top of core Dashboards.",
+      "bundled": false,
+      "tier": "pro",
+      "installable": false,
+      "category": "observability",
+      "provides": ["dashboards.editable"],
+      "needs": ["dashboards"],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": []
+    },
+    {
       "name": "device-rocm",
       "version": "1.0.0",
       "description": "AMD ROCm GPU device plugin using rocm-smi and /dev/kfd.",
@@ -72,6 +142,20 @@
       "defaultEnabled": false,
       "uiSlots": [],
       "repoPath": "plugins/device-vulkan"
+    },
+    {
+      "name": "distill-sft",
+      "version": "1.0.0",
+      "description": "Export Judge-verified SFT trajectories and DPO preference pairs (JSONL and Parquet with secret and PII redaction) plus 50k-row Explorer exports with LLM payloads.",
+      "bundled": false,
+      "tier": "pro",
+      "installable": false,
+      "category": "knowledge",
+      "provides": ["explorer.bulk_export", "distill.sft"],
+      "needs": [],
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "uiSlots": ["run.summary.main"]
     },
     {
       "name": "git-sync",

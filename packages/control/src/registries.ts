@@ -109,6 +109,7 @@ export interface SystemRegistryClient {
   ): Promise<RegistryFetchResult<SystemRegistryPayloadMap[K]>>;
   getTemplates(opts?: FetchRegistryOptions): Promise<RegistryFetchResult<TemplatesRegistryV1>>;
   getPlugins(opts?: FetchRegistryOptions): Promise<RegistryFetchResult<PluginsRegistryV1>>;
+  getBundledPlugins?(): Promise<PluginsRegistryV1 | null>;
   getUpdates(opts?: FetchRegistryOptions): Promise<RegistryFetchResult<ReleasesRegistryV1>>;
   getTemplateYaml(
     entry: TemplateRegistryEntryV1,
@@ -681,6 +682,7 @@ export function createSystemRegistryClient(
     fetch: fetchRegistry,
     getTemplates: (callOpts) => fetchRegistry("templates", callOpts),
     getPlugins: (callOpts) => fetchRegistry("plugins", callOpts),
+    getBundledPlugins: () => loadBundled("plugins"),
     getUpdates: (callOpts) => fetchRegistry("updates", callOpts),
     getTemplateYaml,
     resolveTemplateDevice,

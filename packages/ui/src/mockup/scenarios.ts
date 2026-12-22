@@ -336,6 +336,67 @@ function defaultPlugins(): { plugins: MockPlugin[]; available: MockPluginCatalog
         description: "Enroll remote Linux runners over SSH.",
         source: "compute-ssh",
         installed: false,
+        installable: true,
+      },
+      {
+        name: "auth-users",
+        version: "1.0.0",
+        description:
+          "Multi-user workspace accounts, team roles, and per-user Thermy thread, inbox, and memory isolation.",
+        source: "auth-users",
+        installed: false,
+        tier: "pro",
+        installable: false,
+      },
+      {
+        name: "dashboards-pro",
+        version: "1.0.0",
+        description:
+          "Create, edit, and share custom 12-column telemetry dashboards and widgets on top of core Dashboards.",
+        source: "dashboards-pro",
+        installed: false,
+        tier: "pro",
+        installable: false,
+      },
+      {
+        name: "distill-sft",
+        version: "1.0.0",
+        description:
+          "Export Judge-verified SFT trajectories and DPO preference pairs (JSONL and Parquet with secret and PII redaction) plus 50k-row Explorer exports with LLM payloads.",
+        source: "distill-sft",
+        installed: false,
+        tier: "pro",
+        installable: false,
+      },
+      {
+        name: "audit-siem",
+        version: "1.0.0",
+        description:
+          "SIEM audit log streaming for Door and Thermy actions, org-wide permission ceilings, and team spend quotas.",
+        source: "audit-siem",
+        installed: false,
+        tier: "enterprise",
+        installable: false,
+      },
+      {
+        name: "auth-sso",
+        version: "1.0.0",
+        description:
+          "Enterprise OIDC and SAML 2.0 single sign-on, SCIM directory sync, and org-wide role-based access control.",
+        source: "auth-sso",
+        installed: false,
+        tier: "enterprise",
+        installable: false,
+      },
+      {
+        name: "compute-k8s",
+        version: "1.0.0",
+        description:
+          "Provision, autoscale, and manage GPU and CPU Thermite runners on Kubernetes clusters with isolated job pods.",
+        source: "compute-k8s",
+        installed: false,
+        tier: "enterprise",
+        installable: false,
       },
     ],
   };

@@ -5,8 +5,10 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   actionToJsonSchema,
+  COMMERCIAL_PLUGIN_TIERS,
   CONTROL_UPDATE_CHANNELS,
   CORE_ACTIONS,
+  CommercialPluginsCatalogV1Schema,
   ControlUpdateChannelSchema,
   classifyRunnerVersion,
   cliCommandPath,
@@ -27,9 +29,11 @@ import {
   mcpToolName,
   mergeSystemRegistriesSettings,
   PLUGIN_CATEGORIES,
+  PLUGIN_TIERS,
   PluginManifestSchema,
   PluginRegistryEntryV1Schema,
   PluginsRegistryV1Schema,
+  PluginTierSchema,
   PluginUpdateOutputSchema,
   PluginUpdateSourceSchema,
   parsePluginManifest,
@@ -1022,6 +1026,44 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       }).success,
       false,
     );
+
+    assert.deepEqual(PLUGIN_TIERS, ["oss", "pro", "enterprise"]);
+    assert.deepEqual(COMMERCIAL_PLUGIN_TIERS, ["pro", "enterprise"]);
+    assert.equal(PluginTierSchema.parse("pro"), "pro");
+    assert.equal(PluginTierSchema.parse("enterprise"), "enterprise");
+    assert.equal(PluginTierSchema.safeParse("free").success, false);
+
+    // Commercial entries may omit repoPath and mark installable: false; OSS entries still require repoPath.
+    const proEntry = PluginRegistryEntryV1Schema.parse({
+      name: "distill-sft",
+      version: "1.0.0",
+      description: "SFT/DPO dataset export.",
+      bundled: false,
+      tier: "pro",
+      installable: false,
+      category: "knowledge",
+      provides: ["explorer.bulk_export"],
+      needs: [],
+      minThermite: "1.0.0",
+      defaultEnabled: false,
+      uiSlots: ["run.summary.main"],
+    });
+    assert.equal(proEntry.tier, "pro");
+    assert.equal(proEntry.installable, false);
+    assert.equal(proEntry.repoPath, undefined);
+
+    const { repoPath: _dropRepoPath, ...ossMissingRepoPath } = baseEntry;
+    assert.equal(
+      PluginRegistryEntryV1Schema.safeParse(ossMissingRepoPath).success,
+      false,
+      "OSS plugin registry entry without repoPath must be rejected",
+    );
+
+    const commercialCatalog = CommercialPluginsCatalogV1Schema.parse(
+      JSON.parse(readFileSync(join(REPO_ROOT, "plugins/commercial.json"), "utf8")),
+    );
+    assert.equal(commercialCatalog.schemaVersion, 1);
+    assert.equal(commercialCatalog.plugins.length, 6);
 
     const coreManifest = parsePluginManifest({
       name: "dashboards",

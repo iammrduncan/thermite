@@ -43,6 +43,19 @@ All CSS-only theme plugins harmonize orthogonally with Magnesium's three built-i
 | [`theme-high-contrast`](./theme-high-contrast/plugin.json) | Control + UI (`theme.css`) | *(none)* | WCAG AAA high-contrast surfaces, borders, and semantic colors for Light and Dark modes (explicitly locks opaque AAA rendering even when `Glass` is active). |
 | [`theme-slate`](./theme-slate/plugin.json) | Control + UI (`theme.css`) | *(none)* | Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes. |
 
+### Pro & Enterprise Plugins (Commercial Catalog)
+
+Commercial plugin entries are declared in [`plugins/commercial.json`](./commercial.json) (merged into `plugins/registry.json`) so **Setup › Plugins** surfaces them with **Pro** or **Enterprise** badges and no direct OSS install button. No commercial plugin source lives in this open-source repository.
+
+| Plugin | Tier | Extension seam / provides | Summary |
+| --- | --- | --- | --- |
+| `auth-users` | Pro | `AuthPlugin` (`auth.provider`, `auth.multi_user`) | Multi-user workspace accounts, team roles, and per-user Thermy thread, inbox, and memory isolation. |
+| `dashboards-pro` | Pro | `dashboards.editable` | Create, edit, and share custom 12-column telemetry dashboards and widgets on top of core Dashboards. |
+| `distill-sft` | Pro | `explorer.bulk_export`, `distill.sft` | Export Judge-verified SFT trajectories and DPO preference pairs (JSONL/Parquet with secret and PII redaction) plus 50k-row Explorer exports with LLM payloads. |
+| `audit-siem` | Enterprise | `audit.siem`, `policy.org_ceilings`, `spend.quotas` | SIEM audit log streaming for Door and Thermy actions, org-wide permission ceilings, and team spend quotas. |
+| `auth-sso` | Enterprise | `AuthPlugin` (`auth.provider`, `auth.sso`, `auth.rbac`) | Enterprise OIDC and SAML 2.0 single sign-on, SCIM directory sync, and org-wide role-based access control. |
+| `compute-k8s` | Enterprise | `ComputePlugin` (`compute.k8s`) | Provision, autoscale, and manage GPU and CPU Thermite runners on Kubernetes clusters with isolated job pods. |
+
 ## How plugins integrate with Core
 
 - **Manifest contract (`plugin.json`):** Every plugin declares `name`, `version`, `description`, `license`, and `extensions["com.usethermite"]` (`minThermite`, optional `control`, `runner`, `page`, `uiEntry`, `migrations`, `uiSlots`, `settings`, `needs`), validated by `PluginManifestSchema` in [`packages/core/src/plugin/manifest.ts`](../packages/core/src/plugin/manifest.ts).

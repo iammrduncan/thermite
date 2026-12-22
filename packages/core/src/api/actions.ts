@@ -24,6 +24,8 @@ import { ProviderAuthStatusSchema } from "../providers/auth-status.ts";
 import {
   type ControlUpdateChannel,
   ControlUpdateChannelSchema,
+  type PluginTier,
+  PluginTierSchema,
   RegistryEntrySettingPatchSchema,
   RegistryEntrySettingSchema,
   type RunnerVersionStatus,
@@ -62,6 +64,7 @@ export type {
   CampaignExtensions,
   CampaignExtensionsPatch,
   ControlUpdateChannel,
+  PluginTier,
   RunnerVersionStatus,
   ThemeMeta,
 };
@@ -1708,6 +1711,7 @@ const Plug = o({
   seededByDefault: ob,
   core: ob,
   bundled: ob,
+  tier: PluginTierSchema.optional(),
   bundledVersion: opt,
   overlayVersion: opt,
   latestVersion: opt,
@@ -1731,6 +1735,8 @@ const PluginCatalogItem = o({
   seededByDefault: ob,
   bundled: ob,
   core: ob,
+  tier: PluginTierSchema.optional(),
+  installable: ob,
   category: opt,
   minThermite: opt,
   compatible: ob,

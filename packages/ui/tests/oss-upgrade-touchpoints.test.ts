@@ -223,4 +223,63 @@ describe("OSS UI Upgrade Touchpoints: Setup › User accounts & Results SFT/DPO 
     assert.match(explorerSrc, /disabled=\{!bulkExportEnabled\}/);
     assert.match(explorerSrc, /Thermite Pro/);
   });
+
+  it("Setup › Plugins renders Pro and Enterprise badges with no Install button for commercial placeholders while preserving Install for OSS plugins", () => {
+    const { AvailablePluginsSection } = setupMod;
+    assert.equal(typeof AvailablePluginsSection, "function");
+
+    const html = renderToStaticMarkup(
+      createElement(AvailablePluginsSection, {
+        available: [
+          {
+            name: "compute-ssh",
+            version: "1.0.0",
+            description: "Enroll remote Linux runners over SSH.",
+            source: "compute-ssh",
+            installed: false,
+            installable: true,
+          },
+          {
+            name: "distill-sft",
+            version: "1.0.0",
+            description: "Export Judge-verified SFT trajectories and DPO preference pairs.",
+            source: "distill-sft",
+            installed: false,
+            tier: "pro",
+            installable: false,
+          },
+          {
+            name: "compute-k8s",
+            version: "1.0.0",
+            description: "Provision and autoscale Thermite runners on Kubernetes clusters.",
+            source: "compute-k8s",
+            installed: false,
+            tier: "enterprise",
+            installable: false,
+          },
+        ],
+        loading: false,
+        error: null,
+        onReload: () => {},
+        installingSource: "",
+        busy: false,
+        onInstall: () => {},
+      }),
+    );
+
+    // OSS plugin keeps its version and Install button
+    assert.match(html, /data-testid="available-plugin-row-compute-ssh"/);
+    assert.match(html, /data-testid="plugin-install-btn-compute-ssh"/);
+    assert.doesNotMatch(html, /data-testid="plugin-tier-badge-compute-ssh"/);
+
+    // Pro plugin shows Pro badge and NO Install button
+    assert.match(html, /data-testid="available-plugin-row-distill-sft"/);
+    assert.match(html, /data-testid="plugin-tier-badge-distill-sft"[^>]*>Pro</);
+    assert.doesNotMatch(html, /data-testid="plugin-install-btn-distill-sft"/);
+
+    // Enterprise plugin shows Enterprise badge and NO Install button
+    assert.match(html, /data-testid="available-plugin-row-compute-k8s"/);
+    assert.match(html, /data-testid="plugin-tier-badge-compute-k8s"[^>]*>Enterprise</);
+    assert.doesNotMatch(html, /data-testid="plugin-install-btn-compute-k8s"/);
+  });
 });

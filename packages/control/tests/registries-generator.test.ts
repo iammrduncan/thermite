@@ -71,6 +71,7 @@ function copyFixtureRepo(): string {
   copyFile("packages/control/src/plugins/thermy/plugin.json");
   copyFile("packages/control/src/plugins/web/plugin.json");
   copyDir("examples");
+  copyFile("plugins/commercial.json");
   copyFile("plugins/registry.json");
   for (const entry of readdirSync(join(REPO_ROOT, "plugins"), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -97,7 +98,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     );
     assert.match(res.stdout, /generate-registries: up to date/);
     assert.match(res.stdout, /7 templates/);
-    assert.match(res.stdout, /20 plugins \[6 bundled\]/);
+    assert.match(res.stdout, /26 plugins \[6 bundled\]/);
   });
 
   it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
@@ -195,16 +196,36 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 20 plugins (14 external + 6 bundled dashboards/git-sync/nats/notebooks/thermy/web) preserving live minThermite and sorted by name", () => {
+  it("includes all 26 plugins (14 external OSS + 6 bundled + 6 commercial Pro/Enterprise placeholders) preserving live minThermite and sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
     assert.equal(pluginsReg.schemaVersion, 1);
-    assert.equal(pluginsReg.plugins.length, 20);
+    assert.equal(pluginsReg.plugins.length, 26);
 
-    const external = pluginsReg.plugins.filter((p) => !p.bundled);
     const bundled = pluginsReg.plugins.filter((p) => p.bundled);
-    assert.equal(external.length, 14);
+    const commercial = pluginsReg.plugins.filter(
+      (p) => p.tier === "pro" || p.tier === "enterprise",
+    );
+    const externalOss = pluginsReg.plugins.filter(
+      (p) => !p.bundled && p.tier !== "pro" && p.tier !== "enterprise",
+    );
+    assert.equal(externalOss.length, 14);
+    assert.equal(commercial.length, 6);
+    assert.deepEqual(
+      commercial.filter((p) => p.tier === "pro").map((p) => p.name),
+      ["auth-users", "dashboards-pro", "distill-sft"],
+    );
+    assert.deepEqual(
+      commercial.filter((p) => p.tier === "enterprise").map((p) => p.name),
+      ["audit-siem", "auth-sso", "compute-k8s"],
+    );
+    for (const c of commercial) {
+      assert.equal(c.installable, false);
+      assert.equal(c.bundled, false);
+      assert.equal(c.defaultEnabled, false);
+      assert.equal(c.repoPath, undefined);
+    }
     assert.deepEqual(
       bundled.map((p) => p.name),
       ["dashboards", "git-sync", "nats", "notebooks", "thermy", "web"],
@@ -218,7 +239,8 @@ describe("Public system registries generator & CI anti-break gate", () => {
       sortedNames,
     );
 
-    for (const entry of pluginsReg.plugins) {
+    for (const entry of [...externalOss, ...bundled]) {
+      assert.ok(entry.repoPath, `Expected repoPath for OSS plugin ${entry.name}`);
       const manifestPath = join(REPO_ROOT, entry.repoPath, "plugin.json");
       assert.equal(existsSync(manifestPath), true, `Missing manifest at ${manifestPath}`);
       const manifest = PluginManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));

@@ -82,6 +82,8 @@ import {
   isValidRegistryUrl,
   isVersionNewer,
   mergeSystemRegistriesSettings,
+  type PluginRegistryEntryV1,
+  type PluginTier,
   type ReleasesRegistryV1,
   resolveLatestControlVersion,
   resolveSystemRegistriesSettings,
@@ -297,6 +299,7 @@ type PR = {
   seededByDefault?: boolean;
   core?: boolean;
   bundled?: boolean;
+  tier?: PluginTier;
   bundledVersion?: S;
   overlayVersion?: S;
   latestVersion?: S;
@@ -2290,7 +2293,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ? (fetched.error ?? "Could not reach remote plugins registry; using bundled registry.")
       : undefined;
     const checkedAt = iso(fetched.fetchedAtMs ?? nowMs);
-    const regByName = new Map((fetched.data?.plugins ?? []).map((p) => [p.name, p]));
+    const bundledReg =
+      fetched.source === "remote" && registryClient.getBundledPlugins
+        ? await registryClient.getBundledPlugins().catch(() => null)
+        : null;
+    const regByName = new Map<S, PluginRegistryEntryV1>();
+    for (const p of bundledReg?.plugins ?? []) {
+      regByName.set(p.name, p);
+    }
+    for (const p of fetched.data?.plugins ?? []) {
+      regByName.set(p.name, p);
+    }
     const cssOf = (name: S): S | undefined => getLoadedPluginCssEntry(pluginHost, name);
 
     const enrichInstalled = async (base: {
@@ -2378,6 +2391,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(base.seededByDefault ? { seededByDefault: true } : {}),
         core: isCore,
         bundled: isBundled,
+        ...(regEntry?.tier ? { tier: regEntry.tier } : {}),
         ...(bundledVersion ? { bundledVersion } : {}),
         ...(overlayVersion ? { overlayVersion } : {}),
         ...(latestVersion ? { latestVersion } : {}),
@@ -2438,6 +2452,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       seededByDefault?: boolean;
       bundled?: boolean;
       core?: boolean;
+      tier?: PluginTier;
+      installable?: boolean;
       category?: S;
       minThermite?: S;
       compatible?: boolean;
@@ -2472,6 +2488,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         installed: false,
         bundled: false,
         core: false,
+        ...(regEntry?.tier ? { tier: regEntry.tier } : {}),
+        installable: true,
         ...(category ? { category } : {}),
         minThermite,
         compatible: isMinThermiteCompatible(minThermite, controlVersion),
@@ -2494,6 +2512,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         installed: false,
         bundled: true,
         core: corePluginSlugs.has(manifest.name),
+        ...(regEntry?.tier ? { tier: regEntry.tier } : {}),
+        installable: true,
         ...(category ? { category } : {}),
         minThermite,
         compatible: isMinThermiteCompatible(minThermite, controlVersion),
@@ -2502,7 +2522,28 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
       seenAvail.add(manifest.name);
     }
-    available.sort((a, b) => a.name.localeCompare(b.name));
+    for (const regEntry of regByName.values()) {
+      if (regEntry.tier !== "pro" && regEntry.tier !== "enterprise") continue;
+      if (byName.has(regEntry.name) || seenAvail.has(regEntry.name)) continue;
+      available.push({
+        name: regEntry.name,
+        version: regEntry.version,
+        description: regEntry.description,
+        source: regEntry.name,
+        installed: false,
+        bundled: false,
+        core: false,
+        tier: regEntry.tier,
+        installable: regEntry.installable ?? false,
+        ...(regEntry.category ? { category: regEntry.category } : {}),
+        minThermite: regEntry.minThermite,
+        compatible: isMinThermiteCompatible(regEntry.minThermite, controlVersion),
+      });
+      seenAvail.add(regEntry.name);
+    }
+    const tierOrder = (tier?: PluginTier): number =>
+      tier === "pro" ? 1 : tier === "enterprise" ? 2 : 0;
+    available.sort((a, b) => tierOrder(a.tier) - tierOrder(b.tier) || a.name.localeCompare(b.name));
     return {
       plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
       available,
@@ -7334,10 +7375,40 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         (trimmedSource.startsWith("bundled:")
           ? trimmedSource.slice(8).trim()
           : derivePluginSlugFromSource(trimmedSource)) ?? trimmedSource;
+      const findCommercialPlaceholder = async (
+        slug: S,
+      ): Promise<PluginRegistryEntryV1 | undefined> => {
+        const regSettings = await loadRegistriesSettings();
+        const [fetched, bundledReg] = await Promise.all([
+          registryClient.getPlugins({ settings: regSettings }).catch(() => null),
+          registryClient.getBundledPlugins?.().catch(() => null) ?? Promise.resolve(null),
+        ]);
+        const entry =
+          fetched?.data?.plugins.find((p) => p.name === slug) ??
+          bundledReg?.plugins.find((p) => p.name === slug);
+        if (
+          entry &&
+          (entry.tier === "pro" || entry.tier === "enterprise") &&
+          entry.installable === false
+        ) {
+          return entry;
+        }
+        return undefined;
+      };
+      const failIfCommercialPlaceholder = async (slug: S): Promise<void> => {
+        const commercial = await findCommercialPlaceholder(slug);
+        if (!commercial) return;
+        const tierLabel = commercial.tier === "enterprise" ? "Enterprise" : "Pro";
+        fail(
+          "FORBIDDEN",
+          `Plugin "${commercial.name}" is a Thermite ${tierLabel} plugin and is not available for direct install in Thermite OSS.`,
+        );
+      };
       return pluginMutex.withLock(lockSlug, async () => {
         if (deps.onPluginInstall) {
           const loaded = await deps.onPluginInstall({ source, settings });
           if (!loaded) {
+            await failIfCommercialPlaceholder(lockSlug);
             return fail(
               "VALIDATION_ERROR",
               `Unknown or missing plugin source "${source}". Use a bundled plugin slug or a Git URL (https://... or git@host:org/repo.git).`,
@@ -7356,6 +7427,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               })
             : null;
           if (!effective) {
+            await failIfCommercialPlaceholder(lockSlug);
             return fail(
               "VALIDATION_ERROR",
               `Unknown or missing plugin source "${source}". Use a bundled plugin slug or a Git URL (https://... or git@host:org/repo.git).`,
@@ -7365,6 +7437,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
           return { name: manifest.name, version: manifest.version, installed: true };
         }
+        await failIfCommercialPlaceholder(lockSlug);
         const tail = source.split("/").pop() ?? "";
         const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
         await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;

@@ -3307,6 +3307,7 @@ export function InstalledPluginsSection({
                           Default
                         </P.Badge>
                       ) : null}
+                      <PluginTierBadge name={p.name} tier={p.tier} />
                     </div>
                     {p.description && <p className="mt-1 text-xs text-soft">{p.description}</p>}
                     {hasUpdate && (p.updateSummary || safeChangelogUrl) && (
@@ -3408,6 +3409,120 @@ export function InstalledPluginsSection({
         </div>
       )}
     </>
+  );
+}
+
+export function PluginTierBadge({
+  name,
+  tier,
+}: {
+  name: string;
+  tier?: Api.PluginSummary["tier"];
+}) {
+  if (tier === "pro") {
+    return (
+      <P.Badge
+        variant="outline"
+        data-testid={`plugin-tier-badge-${name}`}
+        className="border-brand-accent/40 text-[11px] text-brand-accent"
+      >
+        Pro
+      </P.Badge>
+    );
+  }
+  if (tier === "enterprise") {
+    return (
+      <P.Badge
+        variant="outline"
+        data-testid={`plugin-tier-badge-${name}`}
+        className="border-working-edge text-[11px] text-working"
+      >
+        Enterprise
+      </P.Badge>
+    );
+  }
+  return null;
+}
+
+export function AvailablePluginsSection({
+  available,
+  loading,
+  error,
+  onReload,
+  installingSource,
+  busy,
+  onInstall,
+}: {
+  available: readonly Api.PluginCatalogItem[];
+  loading: boolean;
+  error: string | null;
+  onReload: () => void;
+  installingSource: string;
+  busy: boolean;
+  onInstall: (source: string) => void;
+}) {
+  if (loading) return <M.Loading what="Loading plugins" />;
+  if (error) return <M.Failure said={error} again={onReload} />;
+  if (!available.length) {
+    return <M.Nothing>All available plugins are currently installed.</M.Nothing>;
+  }
+  return (
+    <div className="divide-y overflow-hidden rounded-md border bg-card">
+      {available.map((a) => {
+        const source = a.source || a.name;
+        const isInstalling = installingSource === source;
+        const isTheme = Boolean(a.theme || a.cssEntry);
+        const isCommercial = a.tier === "pro" || a.tier === "enterprise";
+        const isInstallable = a.installable !== false && !isCommercial;
+        return (
+          <div
+            key={a.name}
+            data-testid={`available-plugin-row-${a.name}`}
+            className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+              <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={32} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="font-mono text-[13.5px] font-semibold text-foreground">
+                    {a.name}
+                  </strong>
+                  {isInstallable && (
+                    <span className="font-mono text-xs text-quiet">v{a.version}</span>
+                  )}
+                  <PluginTierBadge name={a.name} tier={a.tier} />
+                  {isTheme && (
+                    <P.Badge variant="outline" className="text-[11px] text-soft">
+                      Theme
+                    </P.Badge>
+                  )}
+                  {a.seededByDefault && (
+                    <P.Badge variant="outline" className="text-[11px] text-quiet">
+                      Default
+                    </P.Badge>
+                  )}
+                </div>
+                {a.description && <p className="mt-1 text-xs text-soft">{a.description}</p>}
+              </div>
+            </div>
+            {isInstallable && (
+              <div className="flex shrink-0 items-center">
+                <P.Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid={`plugin-install-btn-${a.name}`}
+                  disabled={isInstalling || Boolean(installingSource) || busy}
+                  onClick={() => onInstall(source)}
+                >
+                  {isInstalling ? "Installing..." : "Install"}
+                </P.Button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -3758,64 +3873,18 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
       </M.Group>
       <P.Separator />
       <M.Group
-        title="Available bundled plugins"
-        about="Optional plugins bundled with Control. Install any plugin in one click; nothing runs until installed."
+        title="Available plugins"
+        about="Optional open-source plugins bundled with Control, plus Thermite Pro and Enterprise plugins. Nothing runs until installed."
       >
-        {view.loading ? (
-          <M.Loading what="Loading bundled plugins" />
-        ) : view.error ? (
-          <M.Failure said={view.error} again={() => void view.reload()} />
-        ) : !available.length ? (
-          <M.Nothing>All bundled plugins are currently installed.</M.Nothing>
-        ) : (
-          <div className="divide-y overflow-hidden rounded-md border bg-card">
-            {available.map((a) => {
-              const source = a.source || a.name;
-              const isInstalling = installingSource === source;
-              const isTheme = Boolean(a.theme || a.cssEntry);
-              return (
-                <div
-                  key={a.name}
-                  className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
-                >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={32} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <strong className="font-mono text-[13.5px] font-semibold text-foreground">
-                          {a.name}
-                        </strong>
-                        <span className="font-mono text-xs text-quiet">v{a.version}</span>
-                        {isTheme && (
-                          <P.Badge variant="outline" className="text-[11px] text-soft">
-                            Theme
-                          </P.Badge>
-                        )}
-                        {a.seededByDefault && (
-                          <P.Badge variant="outline" className="text-[11px] text-quiet">
-                            Default
-                          </P.Badge>
-                        )}
-                      </div>
-                      {a.description && <p className="mt-1 text-xs text-soft">{a.description}</p>}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center">
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={isInstalling || Boolean(installingSource) || busy}
-                      onClick={() => installFromSource(source, false)}
-                    >
-                      {isInstalling ? "Installing..." : "Install"}
-                    </P.Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <AvailablePluginsSection
+          available={available}
+          loading={view.loading}
+          error={view.error}
+          onReload={() => void view.reload()}
+          installingSource={installingSource}
+          busy={busy}
+          onInstall={(source) => installFromSource(source, false)}
+        />
       </M.Group>
       <P.Separator />
       <M.Group
@@ -3918,7 +3987,8 @@ export function AppearanceTab({
   const installedNames = new Set(plugins.map((p) => p.name));
   const enabledThemePlugins = plugins.filter((p) => p.enabled && Boolean(p.theme || p.cssEntry));
   const availableThemes = (view.data?.available ?? []).filter(
-    (a) => !a.installed && !installedNames.has(a.name) && Boolean(a.theme),
+    (a) =>
+      !a.installed && !installedNames.has(a.name) && a.installable !== false && Boolean(a.theme),
   );
   const rawActive = view.data?.activePlugin ?? null;
   const activeThemePlugin = enabledThemePlugins.find((p) => p.name === rawActive) ?? null;

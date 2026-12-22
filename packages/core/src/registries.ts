@@ -207,25 +207,65 @@ export const TemplatesRegistryV1Schema = z.object({
 });
 export type TemplatesRegistryV1 = z.output<typeof TemplatesRegistryV1Schema>;
 
-export const PluginRegistryEntryV1Schema = z.object({
+export const PLUGIN_TIERS = ["oss", "pro", "enterprise"] as const;
+export const PluginTierSchema = z.enum(PLUGIN_TIERS);
+export type PluginTier = z.output<typeof PluginTierSchema>;
+
+export const COMMERCIAL_PLUGIN_TIERS = ["pro", "enterprise"] as const;
+export const CommercialPluginTierSchema = z.enum(COMMERCIAL_PLUGIN_TIERS);
+export type CommercialPluginTier = z.output<typeof CommercialPluginTierSchema>;
+
+export const CommercialPluginCatalogEntryV1Schema = z.object({
   name: z.string().regex(PLUGIN_NAME_RE, "Expected valid plugin slug"),
   version: semverStr,
   description: z.string().min(1),
-  license: z.string().min(1).optional(),
-  bundled: z.boolean(),
-  core: z.boolean().optional(),
+  tier: CommercialPluginTierSchema,
   category: z.string().min(1).optional(),
-  provides: z.array(z.string().min(1)),
-  needs: z.array(z.string().min(1)),
+  provides: z.array(z.string().min(1)).default([]),
+  needs: z.array(z.string().min(1)).default([]),
   minThermite: semverStr,
-  defaultEnabled: z.boolean().optional(),
-  uiSlots: z.array(z.string().min(1)),
-  repoPath: z.string().min(1),
-  tarballUrl: z.string().min(1).optional(),
-  sha256: sha256Hex.optional(),
-  updateSummary: z.string().min(1).max(500).optional(),
-  changelogUrl: RegistryUrlSchema.optional(),
+  uiSlots: z.array(z.string().min(1)).default([]),
 });
+export type CommercialPluginCatalogEntryV1 = z.output<typeof CommercialPluginCatalogEntryV1Schema>;
+
+export const CommercialPluginsCatalogV1Schema = z.object({
+  schemaVersion: z.literal(1),
+  plugins: z.array(CommercialPluginCatalogEntryV1Schema),
+});
+export type CommercialPluginsCatalogV1 = z.output<typeof CommercialPluginsCatalogV1Schema>;
+
+export const PluginRegistryEntryV1Schema = z
+  .object({
+    name: z.string().regex(PLUGIN_NAME_RE, "Expected valid plugin slug"),
+    version: semverStr,
+    description: z.string().min(1),
+    license: z.string().min(1).optional(),
+    bundled: z.boolean(),
+    core: z.boolean().optional(),
+    tier: PluginTierSchema.optional(),
+    installable: z.boolean().optional(),
+    category: z.string().min(1).optional(),
+    provides: z.array(z.string().min(1)),
+    needs: z.array(z.string().min(1)),
+    minThermite: semverStr,
+    defaultEnabled: z.boolean().optional(),
+    uiSlots: z.array(z.string().min(1)),
+    repoPath: z.string().min(1).optional(),
+    tarballUrl: z.string().min(1).optional(),
+    sha256: sha256Hex.optional(),
+    updateSummary: z.string().min(1).max(500).optional(),
+    changelogUrl: RegistryUrlSchema.optional(),
+  })
+  .superRefine((entry, ctx) => {
+    const isCommercial = entry.tier === "pro" || entry.tier === "enterprise";
+    if (!isCommercial && !entry.repoPath) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["repoPath"],
+        message: "Expected non-empty repoPath for open-source plugin registry entries",
+      });
+    }
+  });
 export type PluginRegistryEntryV1 = z.output<typeof PluginRegistryEntryV1Schema>;
 
 export const PluginsRegistryV1Schema = z.object({

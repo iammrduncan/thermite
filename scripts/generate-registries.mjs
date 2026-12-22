@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { PluginManifestSchema } from "@thermite/core/plugin";
 import {
+  CommercialPluginsCatalogV1Schema,
   DEFAULT_SYSTEM_REGISTRIES,
   PluginsRegistryV1Schema,
   ReleasesRegistryV1Schema,
@@ -559,6 +560,49 @@ export function buildPluginsRegistry(rootDir, nowIso) {
       throw new Error(
         `Required bundled plugin "${requiredBundled}" not found under packages/control/src/plugins/`,
       );
+    }
+  }
+
+  const commercialCatalogPath = join(rootDir, "plugins/commercial.json");
+  if (existsSync(commercialCatalogPath)) {
+    /** @type {unknown} */
+    let rawCommercial;
+    try {
+      rawCommercial = JSON.parse(readFileSync(commercialCatalogPath, "utf8"));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid JSON in plugins/commercial.json: ${msg}`);
+    }
+    const parsedCommercial = CommercialPluginsCatalogV1Schema.safeParse(rawCommercial);
+    if (!parsedCommercial.success) {
+      const issues = parsedCommercial.error.issues
+        .map((i) => `${i.path.map(String).join(".") || "(root)"}: ${i.message}`)
+        .join("; ");
+      throw new Error(`Invalid commercial plugin catalog at plugins/commercial.json: ${issues}`);
+    }
+    for (const item of parsedCommercial.data.plugins) {
+      if (seenNames.has(item.name)) {
+        throw new Error(
+          `Duplicate plugin name "${item.name}" in plugins/commercial.json (collides with another catalog entry)`,
+        );
+      }
+      seenNames.add(item.name);
+      /** @type {PluginRegistryEntryV1} */
+      const commercialEntry = {
+        name: item.name,
+        version: item.version,
+        description: item.description,
+        bundled: false,
+        tier: item.tier,
+        installable: false,
+        ...(item.category !== undefined ? { category: item.category } : {}),
+        provides: dedupeStrings(item.provides),
+        needs: [...dedupeStrings(item.needs)].sort(compareAscii),
+        minThermite: item.minThermite,
+        defaultEnabled: false,
+        uiSlots: dedupeStrings(item.uiSlots),
+      };
+      plugins.push(commercialEntry);
     }
   }
 
