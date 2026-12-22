@@ -1,1 +1,124 @@
+export type NeedResolution = "approve" | "decline" | "override" | "resume" | "dismiss";
+
+export interface ThermyAttachment {
+  id?: string;
+  name: string;
+  type?: string;
+}
+
+export interface ThermyInboxAction {
+  resolution: NeedResolution;
+  label: string;
+  primary: boolean;
+}
+
+export interface ThermyToolLabelSpec {
+  doing: string;
+  done: string;
+  failed: string;
+  gist?: (input?: Record<string, unknown>) => unknown;
+}
+
+export type ThermyTraceStep =
+  | { type: "reasoning"; text: string }
+  | {
+      type: "tool";
+      id: string;
+      name: string;
+      done: boolean;
+      error?: boolean;
+      input?: unknown;
+      inputPreview?: string;
+      output?: string;
+      durationMs?: number;
+    };
+
+export interface ThermyApiClient {
+  status(): Promise<unknown>;
+  briefingGet(): Promise<unknown>;
+  sessionsList(params?: Record<string, unknown>): Promise<unknown>;
+  sessionGet(sessionId: string): Promise<unknown>;
+  send(input: Record<string, unknown>): Promise<unknown>;
+  stop(input?: Record<string, unknown>): Promise<unknown>;
+  newSession(input?: Record<string, unknown>): Promise<unknown>;
+  permissionsGet(): Promise<unknown>;
+  permissionsResolve(askId: string, answer: string, note?: string): Promise<unknown>;
+  permissionsSetMode(input: Record<string, unknown>): Promise<unknown>;
+  permissionsRuleDelete(ruleId: string): Promise<unknown>;
+  configGet(): Promise<unknown>;
+  configUpdate(input: Record<string, unknown>): Promise<unknown>;
+  inboxList(params?: Record<string, unknown>): Promise<unknown>;
+  inboxUpdate(input: Record<string, unknown>): Promise<unknown>;
+  inboxReply(itemId: string, text: string): Promise<unknown>;
+  memoriesList(params?: Record<string, unknown>): Promise<unknown>;
+  memoriesAdd(text: string): Promise<unknown>;
+  memoriesDelete(memoryId: string): Promise<unknown>;
+  libraryList(params?: Record<string, unknown>): Promise<unknown>;
+  libraryDelete(itemId: string): Promise<unknown>;
+  libraryUpload(input: Record<string, unknown>): Promise<unknown>;
+  botPluginsList(): Promise<unknown>;
+  botPluginsSetEnabled(pluginId: string, enabled: boolean): Promise<unknown>;
+  listProviders(): Promise<unknown[]>;
+  listProviderModels(providerId: string): Promise<string[]>;
+  resolveNeed(
+    needIdOrInput: string | { needId: string; runId?: string; resolution: string; note?: string },
+    resolutionArg?: string,
+    opts?: { runId?: string; note?: string },
+  ): Promise<unknown>;
+}
+
+export interface ThermyStore {
+  api: ThermyApiClient;
+  getState(): Record<string, unknown>;
+  subscribe(listener: () => void): () => void;
+  update(patch: unknown): void;
+  bootstrap(): Promise<void>;
+  refreshStatus(): Promise<unknown>;
+  refreshBriefing(): Promise<unknown>;
+  refreshSessions(): Promise<unknown[]>;
+  loadSession(sessionId: string): Promise<unknown>;
+  refreshPermissions(): Promise<void>;
+  loadProviderModels(providerId: string, opts?: { force?: boolean }): Promise<string[]>;
+  refreshConfig(): Promise<void>;
+  refreshInbox(params?: Record<string, unknown>): Promise<unknown[]>;
+  refreshMemories(query?: string): Promise<void>;
+  refreshLibrary(): Promise<void>;
+  refreshBotPlugins(): Promise<void>;
+  selectSession(sessionId: string): Promise<void>;
+  startFreshThread(opts?: Record<string, unknown>): Promise<string | null>;
+  sendMessage(rawText: string, opts?: Record<string, unknown>): Promise<unknown>;
+  stopTurn(sessionId?: string): Promise<void>;
+  resolveAsk(askId: string, answer: string, note?: string): Promise<void>;
+  setPermissionMode(patch: Record<string, unknown>): Promise<boolean>;
+  deletePermissionRule(ruleId: string): Promise<boolean>;
+  updateConfig(patch: Record<string, unknown>): Promise<boolean>;
+  updateInboxItems(ids: Iterable<string>, patch: Record<string, unknown>): Promise<void>;
+  replyInbox(itemId: string, rawText: string): Promise<unknown>;
+  resolveInboxNeed(
+    item: { needId: string; runId?: string },
+    resolution: string,
+    note?: string,
+  ): Promise<boolean>;
+  addMemory(text: string): Promise<boolean>;
+  deleteMemory(memoryId: string): Promise<boolean>;
+  uploadFile(file: File): Promise<ThermyAttachment>;
+  deleteLibraryItem(itemId: string): Promise<boolean>;
+  toggleBotPlugin(pluginId: string, enabled: boolean): Promise<boolean>;
+  dispose(): void;
+}
+
+export declare const THERMY_TOOL_LABELS: Readonly<Record<string, ThermyToolLabelSpec>>;
+export declare function normalizeNeedResolution(raw: unknown): NeedResolution;
+export declare function normalizeInboxActions(actions: unknown): ThermyInboxAction[];
+export declare function normalizeAttachment(file: unknown): ThermyAttachment | null;
+export declare function attachmentDisplayName(file: unknown): string;
+export declare function extractProviderModelIds(provider: unknown): string[];
+export declare function computeIsNoModel(
+  status: { ready?: boolean; model?: string; degradedReason?: string } | null | undefined,
+  opts?: { enabledProviders?: number; homeLoading?: boolean; homeError?: boolean },
+): boolean;
+export declare function lookupThermyToolLabel(name: unknown): ThermyToolLabelSpec | undefined;
+export declare function normalizeTraceStep(step: unknown, idx?: number): ThermyTraceStep | null;
+export declare function createThermyApi(runtime: unknown): ThermyApiClient;
+export declare function createThermyStore(runtime: unknown): ThermyStore;
 export declare function registerThermyUi(runtime?: unknown): () => void;

@@ -11,7 +11,8 @@
 //      no allowlist entry may be stale, and none may shadow a `CORE_ACTIONS` route.
 // 4. Plugin Endpoint Auth (`packages/*/src/**`, `plugins/*/src/**`):
 //    - Every production `route(...)` and `socket(...)` registration must declare explicit `auth`.
-// 5. Locked v1 Magnesium Design System Guardrails (`packages/ui/src/**`):
+// 5. Locked v1 Magnesium Design System Guardrails (`packages/ui/src/**`,
+//    `packages/control/src/plugins/*/ui/*.mjs`, `plugins/*/ui/*.mjs`):
 //    - Zero direct `radix-ui` / `@radix-ui/*` / `class-variance-authority` imports.
 //    - Zero raw Tailwind palette colors (`bg-red-500`, etc.) or arbitrary color brackets (`bg-[#...]`).
 //    - Zero raw `<input type="checkbox">` or `<select>` controls (use `@iammrduncan/magnesium`).
@@ -710,8 +711,34 @@ function checkPluginEndpointAuth() {
 }
 
 // =============================================================================
-// 5. Locked v1 Magnesium Design System Guardrails (`packages/ui/src/**`)
+// 5. Locked v1 Magnesium Design System Guardrails
+//    (`packages/ui/src/**`, `packages/control/src/plugins/*/ui/*.mjs`, `plugins/*/ui/*.mjs`)
 // =============================================================================
+/**
+ * Collects plugin browser UI bundles (`packages/control/src/plugins/<name>/ui/*.mjs`
+ * and `plugins/<name>/ui/*.mjs`), excluding vendored `jupyter-ui/dist`.
+ * @returns {string[]}
+ */
+function collectPluginUiBundles() {
+  /** @type {string[]} */
+  const out = [];
+  const roots = [resolve(REPO_ROOT, "packages/control/src/plugins"), resolve(REPO_ROOT, "plugins")];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
+      if (!entry.isDirectory()) continue;
+      const uiDir = join(root, entry.name, "ui");
+      if (!existsSync(uiDir)) continue;
+      for (const file of walkCode(uiDir)) {
+        if (file.endsWith(".mjs")) out.push(file);
+      }
+    }
+  }
+  return out.sort();
+}
+
 function checkUiDesignSystemGuardrails() {
   const uiSrc = resolve(REPO_ROOT, "packages/ui/src");
   if (!existsSync(uiSrc)) {
@@ -726,10 +753,12 @@ function checkUiDesignSystemGuardrails() {
     /\b(?:bg|text|border|ring|fill|stroke|from|via|to|outline|decoration|accent|caret|divide|shadow)-\[(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([^\]]+\))\]/gi;
   const rawCheckboxRe = /<input\b[^>]*\btype\s*=\s*["']checkbox["']/g;
   const rawSelectRe = /<select\b/g;
+  const hyperscriptSelectRe = /\b(?:h|createElement)\s*\(\s*["']select["']/g;
   const coloredLeftBorderRe =
     /\bborder-[ls]-(?:needs|wrong|good|working|destructive|primary|brand-accent|idle|input|edge)(?:-[a-z]+)?(?:\/\d+)?\b/g;
 
-  for (const file of walkCode(uiSrc)) {
+  const files = [...walkCode(uiSrc), ...collectPluginUiBundles()];
+  for (const file of files) {
     const rel = relative(REPO_ROOT, file).split("\\").join("/");
     const src = readFileSync(file, "utf8");
     const noComments = maskSource(src, { blankStrings: false });
@@ -739,7 +768,7 @@ function checkUiDesignSystemGuardrails() {
       const pkg = barePackageName(imp.spec);
       if (forbiddenImports.has(pkg) || pkg.startsWith("@radix-ui/")) {
         errors.push(
-          `ui-magnesium: ${rel}:${imp.line}: direct import "${imp.spec}" is forbidden in packages/ui (import primitives/parts from "@iammrduncan/magnesium")`,
+          `ui-magnesium: ${rel}:${imp.line}: direct import "${imp.spec}" is forbidden in UI bundles (import primitives/parts from "@iammrduncan/magnesium")`,
         );
       }
     }
@@ -762,6 +791,11 @@ function checkUiDesignSystemGuardrails() {
     for (const m of noComments.matchAll(rawSelectRe)) {
       errors.push(
         `ui-magnesium: ${rel}:${lineOf(src, m.index ?? 0)}: raw <select> is forbidden (use Magnesium Select primitive)`,
+      );
+    }
+    for (const m of noComments.matchAll(hyperscriptSelectRe)) {
+      errors.push(
+        `ui-magnesium: ${rel}:${lineOf(src, m.index ?? 0)}: raw select element (${m[0]}) is forbidden (use Magnesium Select primitive)`,
       );
     }
     for (const m of noComments.matchAll(coloredLeftBorderRe)) {

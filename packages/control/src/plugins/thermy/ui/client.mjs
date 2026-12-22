@@ -35,7 +35,80 @@ const REVIEWER_EFFORT_OPTIONS = [
   { value: "high", label: "High" },
 ];
 
-const THERMY_TOOL_LABELS = {
+const VALID_NEED_RESOLUTIONS = new Set(["approve", "decline", "override", "resume", "dismiss"]);
+
+export function normalizeNeedResolution(raw) {
+  if (VALID_NEED_RESOLUTIONS.has(raw)) return raw;
+  if (raw === "reject") return "decline";
+  if (raw === "acknowledge") return "dismiss";
+  return "dismiss";
+}
+
+export function normalizeInboxActions(actions) {
+  if (!Array.isArray(actions) || actions.length === 0) {
+    return [{ resolution: "dismiss", label: "Dismiss", primary: true }];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const act of actions) {
+    if (!act || typeof act !== "object") continue;
+    const resolution = normalizeNeedResolution(act.resolution);
+    if (seen.has(resolution)) continue;
+    seen.add(resolution);
+    let label = typeof act.label === "string" ? act.label.trim() : "";
+    if (act.resolution === "reject" && (!label || label === "Reject")) label = "Decline";
+    if (act.resolution === "acknowledge" && (!label || label === "Acknowledge")) label = "Dismiss";
+    out.push({
+      resolution,
+      label: label || `${resolution.charAt(0).toUpperCase()}${resolution.slice(1)}`,
+      primary: Boolean(act.primary),
+    });
+  }
+  return out.length > 0 ? out : [{ resolution: "dismiss", label: "Dismiss", primary: true }];
+}
+
+export function normalizeAttachment(file) {
+  if (typeof file === "string") {
+    const name = file.trim();
+    return name ? { name } : null;
+  }
+  if (!file || typeof file !== "object") return null;
+  const name = String(file.name ?? "").trim();
+  if (!name) return null;
+  return {
+    ...(file.id ? { id: String(file.id) } : {}),
+    name,
+    ...(file.type ? { type: String(file.type) } : {}),
+  };
+}
+
+export function attachmentDisplayName(file) {
+  return typeof file === "string" ? file : String(file?.name ?? "");
+}
+
+export function extractProviderModelIds(provider) {
+  if (!provider || typeof provider !== "object") return [];
+  const out = [];
+  if (typeof provider.defaultModel === "string" && provider.defaultModel.trim()) {
+    out.push(provider.defaultModel.trim());
+  }
+  if (Array.isArray(provider.modelIds)) {
+    for (const id of provider.modelIds) {
+      if (typeof id === "string" && id.trim()) out.push(id.trim());
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+export function computeIsNoModel(status, opts) {
+  if (opts?.homeLoading !== true && opts?.homeError !== true && opts?.enabledProviders === 0) {
+    return true;
+  }
+  if (!status) return false;
+  return !status.ready || (!status.model && Boolean(status.degradedReason));
+}
+
+const BASE_THERMY_TOOL_LABELS = {
   runs_get: {
     doing: "Checking run",
     done: "Checked run",
@@ -89,6 +162,54 @@ const THERMY_TOOL_LABELS = {
     gist: (i) => i?.runId,
   },
 };
+
+export const THERMY_TOOL_LABELS = Object.fromEntries(
+  Object.entries(BASE_THERMY_TOOL_LABELS).flatMap(([k, v]) => [
+    [k, v],
+    [`thermite_${k}`, v],
+  ]),
+);
+
+export function lookupThermyToolLabel(name) {
+  if (!name) return undefined;
+  const bare = String(name).replace(/^thermite_/, "");
+  return BASE_THERMY_TOOL_LABELS[bare];
+}
+
+export function normalizeTraceStep(step, idx = 0) {
+  if (!step || typeof step !== "object") return null;
+  if (step.type === "reasoning") {
+    return { type: "reasoning", text: String(step.text ?? "") };
+  }
+  if (step.type === "tool") {
+    return {
+      type: "tool",
+      id: String(step.id ?? `tool-${idx}`),
+      name: String(step.name ?? "tool"),
+      done: step.done !== undefined ? Boolean(step.done) : true,
+      ...(step.error !== undefined ? { error: Boolean(step.error) } : {}),
+      ...(step.input !== undefined ? { input: step.input } : {}),
+      ...(step.inputPreview !== undefined ? { inputPreview: String(step.inputPreview) } : {}),
+      ...(step.output !== undefined ? { output: String(step.output) } : {}),
+      ...(typeof step.durationMs === "number" && Number.isFinite(step.durationMs)
+        ? { durationMs: step.durationMs }
+        : {}),
+    };
+  }
+  if (step.kind === "reasoning" || step.kind === "thinking") {
+    return { type: "reasoning", text: String(step.detail ?? step.label ?? "") };
+  }
+  return {
+    type: "tool",
+    id: String(step.id ?? `tool-${idx}`),
+    name: String(step.name ?? step.label ?? step.kind ?? "tool"),
+    done: step.status !== "running",
+    ...(step.status === "error" || step.status === "failed" || step.error === true
+      ? { error: true }
+      : {}),
+    ...(step.detail !== undefined ? { output: String(step.detail) } : {}),
+  };
+}
 
 function errMsg(e) {
   return e instanceof Error ? e.message : String(e);
@@ -195,7 +316,7 @@ async function callThermy(rt, method, path, body) {
   return data;
 }
 
-function createThermyApi(rt) {
+export function createThermyApi(rt) {
   return {
     status: () => callThermy(rt, "GET", "/v1/plugins/thermy/status"),
     briefingGet: () => callThermy(rt, "GET", "/v1/plugins/thermy/briefing"),
@@ -253,9 +374,33 @@ function createThermyApi(rt) {
       }
       return [];
     },
-    resolveNeed: async (needId, resolution) => {
+    listProviderModels: async (providerId) => {
+      if (!providerId) return [];
       if (typeof rt?.client?.call === "function") {
-        return rt.client.call("needs.resolve", { needId, resolution });
+        const res = await rt.client.call("providers.models", { providerId });
+        const raw = Array.isArray(res?.models) ? res.models : [];
+        return raw.map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean);
+      }
+      return [];
+    },
+    resolveNeed: async (needIdOrInput, resolutionArg, opts) => {
+      const raw =
+        typeof needIdOrInput === "object" && needIdOrInput !== null
+          ? needIdOrInput
+          : {
+              needId: needIdOrInput,
+              resolution: resolutionArg,
+              runId: opts?.runId,
+              note: opts?.note,
+            };
+      const payload = {
+        needId: raw.needId,
+        ...(raw.runId ? { runId: raw.runId } : {}),
+        resolution: normalizeNeedResolution(raw.resolution),
+        ...(raw.note ? { note: raw.note } : {}),
+      };
+      if (typeof rt?.client?.call === "function") {
+        return rt.client.call("needs.resolve", payload);
       }
       throw new Error("Thermite client unavailable for needs.resolve.");
     },
@@ -454,7 +599,7 @@ const ICONS = {
 // Shared Reactive Store & Live SSE Manager
 // =============================================================================
 
-function createThermyStore(rt) {
+export function createThermyStore(rt) {
   const api = createThermyApi(rt);
   const listeners = new Set();
   let streamSource = null;
@@ -486,6 +631,8 @@ function createThermyStore(rt) {
       dailySpendCapUsd: null,
     },
     providers: [],
+    providerModelsById: {},
+    providerModelsLoading: {},
     inbox: [],
     unreadCount: 0,
     totalCount: 0,
@@ -600,6 +747,36 @@ function createThermyStore(rt) {
     }
   }
 
+  async function loadProviderModels(providerId, opts) {
+    if (!providerId) return [];
+    const force = Boolean(opts?.force);
+    if (!force && Array.isArray(state.providerModelsById[providerId])) {
+      return state.providerModelsById[providerId];
+    }
+    if (state.providerModelsLoading[providerId]) {
+      return state.providerModelsById[providerId] ?? [];
+    }
+    update((prev) => ({
+      ...prev,
+      providerModelsLoading: { ...prev.providerModelsLoading, [providerId]: true },
+    }));
+    try {
+      const ids = await api.listProviderModels(providerId);
+      update((prev) => ({
+        ...prev,
+        providerModelsById: { ...prev.providerModelsById, [providerId]: ids },
+        providerModelsLoading: { ...prev.providerModelsLoading, [providerId]: false },
+      }));
+      return ids;
+    } catch {
+      update((prev) => ({
+        ...prev,
+        providerModelsLoading: { ...prev.providerModelsLoading, [providerId]: false },
+      }));
+      return [];
+    }
+  }
+
   async function refreshConfig() {
     try {
       const [cfg, providers] = await Promise.all([
@@ -616,6 +793,15 @@ function createThermyStore(rt) {
         },
         providers,
       });
+      const activePid =
+        cfg?.providerId ||
+        providers.find((p) => p.isDefault && p.enabled !== false)?.id ||
+        providers.find((p) => p.enabled !== false)?.id ||
+        providers[0]?.id ||
+        "";
+      if (activePid) {
+        await loadProviderModels(activePid);
+      }
     } catch {
       // Keep prior config on transient errors.
     }
@@ -678,6 +864,7 @@ function createThermyStore(rt) {
       refreshBriefing(),
       refreshSessions(),
       refreshPermissions(),
+      refreshConfig(),
       refreshInbox(),
       refreshBotPlugins(),
     ]);
@@ -891,7 +1078,9 @@ function createThermyStore(rt) {
 
   async function sendMessage(rawText, opts) {
     const text = String(rawText ?? "").trim();
-    const files = opts?.files ?? [];
+    const rawFiles = Array.isArray(opts?.files) ? opts.files : [];
+    const files = rawFiles.map(normalizeAttachment).filter(Boolean);
+    const fileNames = files.map((f) => f.name);
     if (!text && files.length === 0) return null;
     if (text === "/fresh") {
       return startFreshThread();
@@ -920,8 +1109,8 @@ function createThermyStore(rt) {
                 ...(cur.turns ?? []),
                 {
                   id: optimisticId,
-                  userText: text || `Attached ${files.join(", ")}`,
-                  ...(files.length > 0 ? { files } : {}),
+                  userText: text || `Attached ${fileNames.join(", ")}`,
+                  ...(fileNames.length > 0 ? { files: fileNames } : {}),
                   done: false,
                 },
               ],
@@ -941,7 +1130,7 @@ function createThermyStore(rt) {
           }
         : undefined;
       const res = await api.send({
-        text: text || `Attached ${files.join(", ")}`,
+        text: text || `Attached ${fileNames.join(", ")}`,
         ...(targetSessionId ? { sessionId: targetSessionId } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(routeCtx ? { routeContext: routeCtx } : {}),
@@ -1080,9 +1269,21 @@ function createThermyStore(rt) {
     }
   }
 
-  async function resolveInboxNeed(item, resolution) {
+  async function resolveInboxNeed(item, resolution, note) {
     try {
-      await api.resolveNeed(item.needId, resolution);
+      await api.resolveNeed({
+        needId: item.needId,
+        ...(item.runId ? { runId: item.runId } : {}),
+        resolution: normalizeNeedResolution(resolution),
+        ...(note ? { note } : {}),
+      });
+      if (
+        typeof window !== "undefined" &&
+        typeof window.dispatchEvent === "function" &&
+        typeof CustomEvent === "function"
+      ) {
+        window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
+      }
       await Promise.all([refreshInbox(), refreshBriefing()]);
       return true;
     } catch (e) {
@@ -1123,7 +1324,12 @@ function createThermyStore(rt) {
       contentBase64,
     });
     await refreshLibrary();
-    return res?.item ?? { name: file.name };
+    const item = res?.item;
+    return {
+      ...(item?.id ? { id: item.id } : {}),
+      name: item?.name || file.name,
+      ...(item?.type || file.type ? { type: item?.type || file.type } : {}),
+    };
   }
 
   async function deleteLibraryItem(itemId) {
@@ -1165,6 +1371,7 @@ function createThermyStore(rt) {
     refreshSessions,
     loadSession,
     refreshPermissions,
+    loadProviderModels,
     refreshConfig,
     refreshInbox,
     refreshMemories,
@@ -1290,10 +1497,13 @@ function makeSharedUi(rt, store) {
 
   function CollapsedTrace({ steps, chatMod }) {
     const [open, setOpen] = useState(false);
-    if (!steps || steps.length === 0) return null;
-    const tools = steps.filter((s) => s.type === "tool");
-    const failed = tools.filter((t) => t.error).length;
-    const thought = steps.some((s) => s.type === "reasoning");
+    const normalizedSteps = (steps ?? [])
+      .map((s, idx) => normalizeTraceStep(s, idx))
+      .filter(Boolean);
+    if (normalizedSteps.length === 0) return null;
+    const tools = normalizedSteps.filter((s) => s.type === "tool");
+    const failed = tools.filter((t) => Boolean(t.error)).length;
+    const thought = normalizedSteps.some((s) => s.type === "reasoning");
     const title = !tools.length
       ? "Thought"
       : `${thought ? "Thought and used" : "Used"} ${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
@@ -1322,23 +1532,29 @@ function makeSharedUi(rt, store) {
                 null,
                 failed
                   ? `${failed} failed`
-                  : `${steps.length} ${steps.length === 1 ? "step" : "steps"}`,
+                  : `${normalizedSteps.length} ${normalizedSteps.length === 1 ? "step" : "steps"}`,
               ),
             ),
           ),
           h(
             chatMod.TraceCollapsibleContent,
             null,
-            h(chatMod.TraceSteps, { steps, toolLabels: THERMY_TOOL_LABELS }),
+            h(chatMod.TraceSteps, { steps: normalizedSteps, toolLabels: THERMY_TOOL_LABELS }),
           ),
         ),
       );
     }
 
+    const firstTool = tools[0];
+    const firstLabel = firstTool ? lookupThermyToolLabel(firstTool.name) : undefined;
+    const detailText =
+      firstTool && firstLabel
+        ? `${firstTool.error ? firstLabel.failed : firstTool.done ? firstLabel.done : firstLabel.doing}`
+        : `${normalizedSteps.length} ${normalizedSteps.length === 1 ? "step" : "steps"}`;
     return h(
       "div",
       { className: "rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs text-soft" },
-      `${title} · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`,
+      `${title} · ${detailText}`,
     );
   }
 
@@ -1395,18 +1611,20 @@ function makeSharedUi(rt, store) {
                       h(
                         "div",
                         { className: "flex flex-wrap justify-end gap-1.5" },
-                        ...turn.files.map((f) =>
-                          h(
+                        ...turn.files.map((f, idx) => {
+                          const fileName = attachmentDisplayName(f);
+                          const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
+                          return h(
                             "span",
                             {
-                              key: f,
+                              key: fileKey,
                               className:
                                 "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
                             },
                             ICONS.fileText(h, "size-3"),
-                            f,
-                          ),
-                        ),
+                            fileName,
+                          );
+                        }),
                       ),
                     h(
                       chatMod.Bubble,
@@ -1417,7 +1635,27 @@ function makeSharedUi(rt, store) {
                 )
               : h(
                   "div",
-                  { className: "flex justify-end" },
+                  { className: "flex flex-col items-end gap-1" },
+                  turn.files &&
+                    turn.files.length > 0 &&
+                    h(
+                      "div",
+                      { className: "flex flex-wrap justify-end gap-1.5" },
+                      ...turn.files.map((f, idx) => {
+                        const fileName = attachmentDisplayName(f);
+                        const fileKey = (typeof f === "object" && f?.id) || `${fileName}-${idx}`;
+                        return h(
+                          "span",
+                          {
+                            key: fileKey,
+                            className:
+                              "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
+                          },
+                          ICONS.fileText(h, "size-3"),
+                          fileName,
+                        );
+                      }),
+                    ),
                   h(
                     "div",
                     {
@@ -1545,7 +1783,7 @@ function makeSharedUi(rt, store) {
               placeholder: "Say why, if you like",
               value: note,
               onChange: (e) => setNote(e.target.value),
-              className: "h-8 min-w-0 flex-1 text-xs",
+              className: "h-8 min-w-0 flex-1 text-base sm:text-xs",
             }),
             h(
               P.Button,
@@ -1641,23 +1879,36 @@ function makeSharedUi(rt, store) {
         },
         h(
           "div",
-          { className: "grid gap-2 pt-1", role: "radiogroup", "aria-label": "Permission mode" },
+          {
+            className: "grid gap-2 pt-1",
+            role: "radiogroup",
+            "aria-label": "Permission mode",
+            "data-mg-radio-cards": "",
+            style: { borderRadius: "var(--radius-md)" },
+          },
           ...PERMISSION_MODES.map((opt) => {
             const active = mode === opt.value;
             return h(
-              P.Button,
+              "button",
               {
                 key: opt.value,
                 type: "button",
                 role: "radio",
                 "aria-checked": active,
-                variant: active ? "default" : "outline",
                 onClick: () => {
                   void onPick(opt.value);
                   setOpen(false);
                 },
-                className: "h-auto rounded-md px-3 py-2.5 text-left",
-                style: { justifyContent: "flex-start", whiteSpace: "normal" },
+                className: `flex w-full cursor-pointer items-start rounded-[var(--radius-md)] border px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  active
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-background text-foreground hover:bg-muted"
+                }`,
+                style: {
+                  borderRadius: "var(--radius-md)",
+                  justifyContent: "flex-start",
+                  whiteSpace: "normal",
+                },
               },
               h(
                 "span",
@@ -1727,8 +1978,18 @@ function makeSharedUi(rt, store) {
       setUploading(true);
       try {
         const item = await store.uploadFile(file);
-        const name = item?.name || file.name;
-        setAttached((cur) => (cur.includes(name) ? cur : [...cur, name]));
+        const nextFile = {
+          ...(item?.id ? { id: item.id } : {}),
+          name: item?.name || file.name,
+          ...(item?.type || file.type ? { type: item?.type || file.type } : {}),
+        };
+        setAttached((cur) =>
+          cur.some((f) =>
+            nextFile.id ? f?.id === nextFile.id : attachmentDisplayName(f) === nextFile.name,
+          )
+            ? cur
+            : [...cur, nextFile],
+        );
       } catch (err) {
         store.update({ sendingError: errMsg(err) });
       } finally {
@@ -1759,9 +2020,16 @@ function makeSharedUi(rt, store) {
           {
             role: "listbox",
             "aria-label": "Skills",
+            "data-mg-surface": "popover",
             className:
-              "absolute mb-1.5 overflow-hidden rounded-md border border-edge bg-popover p-1 shadow-sm",
-            style: { bottom: "100%", left: 0, right: 0, zIndex: 20 },
+              "absolute mb-1.5 overflow-hidden rounded-md border border-edge bg-popover p-1",
+            style: {
+              bottom: "100%",
+              left: 0,
+              right: 0,
+              zIndex: 20,
+              boxShadow: "var(--elev-dialog)",
+            },
           },
           ...matchingSkills.map((skill) =>
             h(
@@ -1791,28 +2059,30 @@ function makeSharedUi(rt, store) {
               className: "flex w-full flex-wrap gap-1.5 px-2 pt-2",
               style: { order: -1 },
             },
-            ...attached.map((file, idx) =>
-              h(
+            ...attached.map((file, idx) => {
+              const fileName = attachmentDisplayName(file);
+              const fileKey = (typeof file === "object" && file?.id) || `${fileName}-${idx}`;
+              return h(
                 "span",
                 {
-                  key: `${file}-${idx}`,
+                  key: fileKey,
                   className:
                     "inline-flex items-center gap-1.5 rounded-sm border border-border bg-muted px-2 py-0.5 text-xs text-foreground",
                 },
                 ICONS.fileText(h, "size-3 text-quiet"),
-                h("span", { className: "font-mono" }, file),
+                h("span", { className: "font-mono" }, fileName),
                 h(
                   "button",
                   {
                     type: "button",
-                    "aria-label": `Remove ${file}`,
+                    "aria-label": `Remove ${fileName}`,
                     onClick: () => setAttached((cur) => cur.filter((_, i) => i !== idx)),
                     className: "cursor-pointer text-quiet hover:text-foreground",
                   },
                   ICONS.x(h, "size-3"),
                 ),
-              ),
-            ),
+              );
+            }),
           ),
         h(
           P.InputGroupAddon,
@@ -1849,7 +2119,7 @@ function makeSharedUi(rt, store) {
           value: draft,
           onChange: (e) => setDraft(e.target.value),
           onKeyDown: handleKeyDown,
-          className: "max-h-40 min-h-0 py-2.5 text-sm",
+          className: "max-h-40 min-h-0 py-2.5 text-base sm:text-sm",
         }),
         h(
           P.InputGroupAddon,
@@ -1908,9 +2178,7 @@ function makeSharedUi(rt, store) {
       : { id: "", title: "Current chat", current: true, turns: [] };
 
     const viewingPast = Boolean(activeMeta && !activeMeta.current);
-    const isNoModel = Boolean(
-      state.status && (!state.status.ready || (!state.status.model && state.status.degradedReason)),
-    );
+    const isNoModel = computeIsNoModel(state.status);
     const turns = activeDetail.turns ?? [];
     const empty = turns.length === 0;
     const openAsks = (state.permissions?.asks ?? []).filter(
@@ -1991,7 +2259,7 @@ function makeSharedUi(rt, store) {
 
     return h(
       "div",
-      { className: "flex min-h-0 min-w-0 flex-1 flex-col bg-background" },
+      { className: "flex min-h-0 min-w-0 flex-1 flex-col bg-transparent" },
       viewingPast &&
         h(
           "div",
@@ -2171,11 +2439,11 @@ function makeHomeSurface(rt, store, ui) {
                 r.campaignName || r.runId,
               ),
             ),
-            r.attemptCount !== undefined &&
+            r.attemptsCount !== undefined &&
               h(
                 "span",
                 { className: "flex-none font-mono text-[11px] font-medium text-soft tabular-nums" },
-                `${r.attemptCount} att`,
+                `${r.attemptsCount} att`,
               ),
           ),
           h(
@@ -2214,9 +2482,11 @@ function makeHomeSurface(rt, store, ui) {
 
     const openItems = (state.inbox ?? []).filter((i) => i.status === "open" && !i.archived);
     const unreadCount = state.unreadCount || openItems.filter((i) => i.unread).length;
-    const isNoModel = Boolean(
-      state.status && (!state.status.ready || (!state.status.model && state.status.degradedReason)),
-    );
+    const isNoModel = computeIsNoModel(state.status, {
+      enabledProviders: home?.enabledProviders,
+      homeLoading: Boolean(home?.loading),
+      homeError: Boolean(home?.error),
+    });
     const hasSkills = (state.botPlugins ?? []).some(
       (p) => p.installed && p.enabled && p.kind === "skill",
     );
@@ -2287,331 +2557,347 @@ function makeHomeSurface(rt, store, ui) {
       h(
         "main",
         {
-          className: "flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row",
-          style: isDesktop ? { overflow: "hidden" } : undefined,
+          "data-mg-surface": "pane",
+          className: "flex min-h-0 flex-1 flex-col bg-background",
         },
-        // Left 2/3: Morning Desk Brief + Ignition Composer + Recent Threads
         h(
           "div",
           {
-            className: "flex min-w-0 flex-col border-b bg-background lg:border-r lg:border-b-0",
-            style: isDesktop ? { flex: 2, minHeight: 0, overflowY: "auto" } : undefined,
+            className: "flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row",
+            style: isDesktop ? { overflow: "hidden" } : undefined,
           },
+          // Left 2/3: Morning Desk Brief + Ignition Composer + Recent Threads
           h(
             "div",
             {
-              className:
-                "mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-8 px-5 py-8 sm:px-8",
+              className: "flex min-w-0 flex-col border-b bg-transparent lg:border-r lg:border-b-0",
+              style: isDesktop ? { flex: 2, minHeight: 0, overflowY: "auto" } : undefined,
             },
             h(
               "div",
-              { className: "flex w-full flex-col gap-5" },
+              {
+                className:
+                  "mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-8 px-5 py-8 sm:px-8",
+              },
               h(
                 "div",
-                { className: "flex flex-col gap-2.5" },
+                { className: "flex w-full flex-col gap-5" },
                 h(
                   "div",
-                  { className: "flex items-center gap-2.5" },
-                  h(ThermyAvatar, { size: "small", asleep: isNoModel }),
+                  { className: "flex flex-col gap-2.5" },
                   h(
-                    "h2",
-                    { className: "text-lg font-semibold tracking-tight text-foreground" },
-                    state.briefing?.headline || greetingForHour(),
+                    "div",
+                    { className: "flex items-center gap-2.5" },
+                    h(ThermyAvatar, { size: "small", asleep: isNoModel }),
+                    h(
+                      "h2",
+                      { className: "text-lg font-semibold tracking-tight text-foreground" },
+                      isNoModel
+                        ? "Thermy has no provider"
+                        : state.briefing?.headline || greetingForHour(),
+                    ),
                   ),
-                ),
-                isNoModel
-                  ? h(
-                      "div",
-                      { className: "flex flex-col items-start gap-3" },
-                      h(
-                        "p",
-                        { className: "text-sm leading-relaxed text-soft" },
-                        state.status?.degradedReason ||
-                          "Connect a model provider in Setup › Providers so Thermy can brief you on overnight runs and start conversations.",
-                      ),
-                      h(
-                        M.Act,
-                        {
-                          look: "main",
-                          href: "#/setup/providers",
-                          onClick: (e) => {
-                            if (slotCtx.navigate) {
-                              e.preventDefault();
-                              slotCtx.navigate("#/setup/providers");
-                            }
-                          },
-                          className: "h-8 px-3 text-xs",
-                        },
-                        "Open Providers",
-                      ),
-                    )
-                  : h(
-                      "div",
-                      { className: "flex flex-col gap-2" },
-                      h(
-                        "p",
-                        { className: "text-sm leading-relaxed text-foreground" },
-                        briefSummary,
-                      ),
-                      highlights.length > 0 &&
+                  isNoModel
+                    ? h(
+                        "div",
+                        { className: "flex flex-col items-start gap-3" },
                         h(
-                          "div",
-                          {
-                            className:
-                              "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
-                          },
-                          ...highlights.map((hl) =>
-                            hl.href
-                              ? h(
-                                  M.TextLink,
-                                  {
-                                    key: hl.id || hl.title,
-                                    href: hl.href,
-                                    onClick: (e) => {
-                                      if (slotCtx.navigate) {
-                                        e.preventDefault();
-                                        slotCtx.navigate(hl.href);
-                                      }
-                                    },
-                                  },
-                                  hl.title,
-                                )
-                              : h("span", { key: hl.id || hl.title }, hl.title),
-                          ),
+                          "p",
+                          { className: "text-sm leading-relaxed text-soft" },
+                          state.status?.degradedReason ||
+                            "Connect a model provider in Setup › Providers so Thermy can brief you on overnight runs and start conversations.",
                         ),
-                    ),
-              ),
-              !isNoModel &&
-                h(FxbotComposer, {
-                  state,
-                  composerKind: "inline",
-                  showAttach: true,
-                  placeholder: hasSkills
-                    ? "Ask Thermy, or $ for a skill"
-                    : "Ask Thermy anything about your lab…",
-                  onSend: (text, files) => void liftToThermyWithPrompt(text, files),
-                }),
-            ),
-            recentThreads.length > 0 &&
-              h(
-                "section",
-                { "aria-label": "Recent Thermy threads", className: "flex w-full flex-col gap-2" },
-                h(
-                  "div",
-                  { className: "flex items-baseline justify-between gap-2" },
-                  h("h3", { className: "text-xs font-semibold text-quiet" }, "Recent threads"),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      onClick: () => slotCtx.navigate?.("#/plugins/thermy"),
-                      className:
-                        "cursor-pointer text-xs font-medium text-soft hover:text-foreground",
-                    },
-                    "All threads",
-                  ),
-                ),
-                h(
-                  M.HairlineList,
-                  null,
-                  ...recentThreads.map((s) =>
-                    h(
-                      M.HairlineRow,
-                      {
-                        key: s.id,
-                        onClick: () => liftToThermySession(s.id),
-                        className: "justify-between gap-3 px-2.5 py-2",
-                      },
-                      h(
-                        "span",
-                        {
-                          className:
-                            "min-w-0 flex-1 truncate text-[13px] font-medium text-foreground",
-                        },
-                        s.title,
-                      ),
-                      h(
-                        "span",
-                        { className: "shrink-0 font-mono text-[11px] text-quiet tabular-nums" },
-                        formatRelativeTime(s.updatedAt),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ),
-        ),
-        // Right 1/3: Active runs + Compact Inbox summary
-        h(
-          "aside",
-          {
-            "aria-label": "Active runs and inbox summary",
-            className: "min-w-0 flex-none bg-surface-header/60",
-            style: isDesktop ? { flex: 1, minHeight: 0, overflowY: "auto" } : undefined,
-          },
-          home.loading
-            ? h("div", { className: "p-4" }, h(M.Loading, { what: "Loading workspace" }))
-            : home.error
-              ? h(
-                  "div",
-                  { className: "p-4" },
-                  h(M.Failure, { said: home.error, again: home.onReload }),
-                )
-              : h(
-                  "div",
-                  { className: "flex flex-col gap-6 p-4" },
-                  home.actionError && h(M.Wrong, { said: home.actionError }),
-                  !home.readinessDismissed &&
-                    home.readinessMissing.length > 0 &&
-                    h(
-                      M.Callout,
-                      {
-                        tone: "neutral",
-                        className: "px-3 py-2",
-                        action: h(
+                        h(
                           M.Act,
                           {
-                            type: "button",
-                            look: "text",
-                            onClick: home.onDismissReadiness,
-                            className: "h-auto text-xs",
+                            look: "main",
+                            href: "#/setup/providers",
+                            onClick: (e) => {
+                              if (slotCtx.navigate) {
+                                e.preventDefault();
+                                slotCtx.navigate("#/setup/providers");
+                              }
+                            },
+                            className: "h-8 px-3 text-xs",
                           },
-                          "Dismiss",
+                          "Open Providers",
                         ),
-                      },
-                      h(
-                        "span",
-                        { className: "inline-flex flex-wrap items-center gap-1.5 text-xs" },
-                        h("strong", { className: "font-semibold text-soft" }, "Finish setup"),
-                        ...home.readinessMissing.map(([label, href]) =>
+                      )
+                    : h(
+                        "div",
+                        { className: "flex flex-col gap-2" },
+                        h(
+                          "p",
+                          { className: "text-sm leading-relaxed text-foreground" },
+                          briefSummary,
+                        ),
+                        highlights.length > 0 &&
                           h(
-                            Fragment,
-                            { key: href },
-                            h("span", { "aria-hidden": "true", className: "text-quiet" }, "·"),
-                            h(M.TextLink, { href }, label),
+                            "div",
+                            {
+                              className:
+                                "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-soft",
+                            },
+                            ...highlights.map((hl) =>
+                              hl.href
+                                ? h(
+                                    M.TextLink,
+                                    {
+                                      key: hl.id || hl.title,
+                                      href: hl.href,
+                                      onClick: (e) => {
+                                        if (slotCtx.navigate) {
+                                          e.preventDefault();
+                                          slotCtx.navigate(hl.href);
+                                        }
+                                      },
+                                    },
+                                    hl.title,
+                                  )
+                                : h("span", { key: hl.id || hl.title }, hl.title),
+                            ),
                           ),
-                        ),
                       ),
-                    ),
+                ),
+                !isNoModel &&
+                  h(FxbotComposer, {
+                    state,
+                    composerKind: "inline",
+                    showAttach: true,
+                    placeholder: hasSkills
+                      ? "Ask Thermy, or $ for a skill"
+                      : "Ask Thermy anything about your lab…",
+                    onSend: (text, files) => void liftToThermyWithPrompt(text, files),
+                  }),
+              ),
+              recentThreads.length > 0 &&
+                h(
+                  "section",
+                  {
+                    "aria-label": "Recent Thermy threads",
+                    className: "flex w-full flex-col gap-2",
+                  },
                   h(
-                    "section",
-                    { "aria-label": "Active runs", className: "flex flex-col gap-2" },
+                    "div",
+                    { className: "flex items-baseline justify-between gap-2" },
+                    h("h3", { className: "text-xs font-semibold text-quiet" }, "Recent threads"),
                     h(
-                      "div",
-                      { className: "flex items-baseline justify-between gap-2" },
-                      h(
-                        "h2",
-                        {
-                          className:
-                            "text-sm font-semibold tracking-tight text-foreground tabular-nums",
-                        },
-                        `Active runs (${home.activeRuns.length})`,
-                      ),
-                      h(
-                        M.TextLink,
-                        { href: "#/campaigns", className: "text-xs font-medium" },
-                        "View all",
-                      ),
+                      "button",
+                      {
+                        type: "button",
+                        onClick: () => slotCtx.navigate?.("#/plugins/thermy"),
+                        className:
+                          "cursor-pointer text-xs font-medium text-soft hover:text-foreground",
+                      },
+                      "All threads",
                     ),
-                    h(CompactRunList, { runs: home.shownRuns, blockedRunIds: home.blockedRunIds }),
                   ),
                   h(
-                    "section",
-                    { "aria-label": "Inbox summary", className: "flex flex-col gap-2" },
-                    h(
-                      "div",
-                      { className: "flex items-baseline justify-between gap-2" },
+                    M.HairlineList,
+                    null,
+                    ...recentThreads.map((s) =>
                       h(
-                        "div",
-                        { className: "flex items-baseline gap-2" },
+                        M.HairlineRow,
+                        {
+                          key: s.id,
+                          onClick: () => liftToThermySession(s.id),
+                          className: "justify-between gap-3 px-2.5 py-2",
+                        },
                         h(
-                          "h2",
-                          { className: "text-sm font-semibold tracking-tight text-foreground" },
-                          "Inbox",
+                          "span",
+                          {
+                            className:
+                              "min-w-0 flex-1 truncate text-[13px] font-medium text-foreground",
+                          },
+                          s.title,
                         ),
                         h(
                           "span",
-                          { className: "font-mono text-xs text-quiet tabular-nums" },
-                          unreadCount > 0 ? `${unreadCount} unread` : `${openItems.length} open`,
+                          { className: "shrink-0 font-mono text-[11px] text-quiet tabular-nums" },
+                          formatRelativeTime(s.updatedAt),
                         ),
                       ),
-                      h(
-                        M.TextLink,
-                        {
-                          href: "#/plugins/inbox",
-                          onClick: (e) => {
-                            if (slotCtx.navigate) {
-                              e.preventDefault();
-                              slotCtx.navigate("#/plugins/inbox");
-                            }
-                          },
-                          className: "text-xs font-medium",
-                        },
-                        "Open inbox",
-                      ),
                     ),
-                    openItems.length === 0
-                      ? h(
-                          "p",
-                          { className: "border-y py-3 text-xs text-soft" },
-                          "Inbox clear — nothing waiting on you.",
-                        )
-                      : h(
-                          M.HairlineList,
-                          null,
-                          ...openItems.slice(0, 6).map((item) =>
+                  ),
+                ),
+            ),
+          ),
+          // Right 1/3: Active runs + Compact Inbox summary
+          h(
+            "aside",
+            {
+              "aria-label": "Active runs and inbox summary",
+              className: "min-w-0 flex-none bg-surface-header/60",
+              style: isDesktop ? { flex: 1, minHeight: 0, overflowY: "auto" } : undefined,
+            },
+            home.loading
+              ? h("div", { className: "p-4" }, h(M.Loading, { what: "Loading workspace" }))
+              : home.error
+                ? h(
+                    "div",
+                    { className: "p-4" },
+                    h(M.Failure, { said: home.error, again: home.onReload }),
+                  )
+                : h(
+                    "div",
+                    { className: "flex flex-col gap-6 p-4" },
+                    home.actionError && h(M.Wrong, { said: home.actionError }),
+                    !home.readinessDismissed &&
+                      home.readinessMissing.length > 0 &&
+                      h(
+                        M.Callout,
+                        {
+                          tone: "neutral",
+                          className: "px-3 py-2",
+                          action: h(
+                            M.Act,
+                            {
+                              type: "button",
+                              look: "text",
+                              onClick: home.onDismissReadiness,
+                              className: "h-auto text-xs",
+                            },
+                            "Dismiss",
+                          ),
+                        },
+                        h(
+                          "span",
+                          { className: "inline-flex flex-wrap items-center gap-1.5 text-xs" },
+                          h("strong", { className: "font-semibold text-soft" }, "Finish setup"),
+                          ...home.readinessMissing.map(([label, href]) =>
                             h(
-                              M.HairlineRow,
-                              {
-                                key: item.id,
-                                onClick: () => openInboxItem(item.id),
-                                className: "flex-col items-stretch gap-1 px-2.5 py-2.5",
-                              },
+                              Fragment,
+                              { key: href },
+                              h("span", { "aria-hidden": "true", className: "text-quiet" }, "·"),
+                              h(M.TextLink, { href }, label),
+                            ),
+                          ),
+                        ),
+                      ),
+                    h(
+                      "section",
+                      { "aria-label": "Active runs", className: "flex flex-col gap-2" },
+                      h(
+                        "div",
+                        { className: "flex items-baseline justify-between gap-2" },
+                        h(
+                          "h2",
+                          {
+                            className:
+                              "text-sm font-semibold tracking-tight text-foreground tabular-nums",
+                          },
+                          `Active runs (${home.activeRuns.length})`,
+                        ),
+                        h(
+                          M.TextLink,
+                          { href: "#/campaigns", className: "text-xs font-medium" },
+                          "View all",
+                        ),
+                      ),
+                      h(CompactRunList, {
+                        runs: home.shownRuns,
+                        blockedRunIds: home.blockedRunIds,
+                      }),
+                    ),
+                    h(
+                      "section",
+                      { "aria-label": "Inbox summary", className: "flex flex-col gap-2" },
+                      h(
+                        "div",
+                        { className: "flex items-baseline justify-between gap-2" },
+                        h(
+                          "div",
+                          { className: "flex items-baseline gap-2" },
+                          h(
+                            "h2",
+                            { className: "text-sm font-semibold tracking-tight text-foreground" },
+                            "Inbox",
+                          ),
+                          h(
+                            "span",
+                            { className: "font-mono text-xs text-quiet tabular-nums" },
+                            unreadCount > 0 ? `${unreadCount} unread` : `${openItems.length} open`,
+                          ),
+                        ),
+                        h(
+                          M.TextLink,
+                          {
+                            href: "#/plugins/inbox",
+                            onClick: (e) => {
+                              if (slotCtx.navigate) {
+                                e.preventDefault();
+                                slotCtx.navigate("#/plugins/inbox");
+                              }
+                            },
+                            className: "text-xs font-medium",
+                          },
+                          "Open inbox",
+                        ),
+                      ),
+                      openItems.length === 0
+                        ? h(
+                            "p",
+                            { className: "border-y py-3 text-xs text-soft" },
+                            "Inbox clear — nothing waiting on you.",
+                          )
+                        : h(
+                            M.HairlineList,
+                            null,
+                            ...openItems.slice(0, 6).map((item) =>
                               h(
-                                "div",
-                                { className: "flex min-w-0 items-center justify-between gap-2" },
+                                M.HairlineRow,
+                                {
+                                  key: item.id,
+                                  onClick: () => openInboxItem(item.id),
+                                  className: "flex-col items-stretch gap-1 px-2.5 py-2.5",
+                                },
                                 h(
-                                  "span",
-                                  { className: "flex min-w-0 items-center gap-1.5" },
-                                  item.unread && h(M.Dot, { tone: "needs", className: "size-1.5" }),
+                                  "div",
+                                  { className: "flex min-w-0 items-center justify-between gap-2" },
+                                  h(
+                                    "span",
+                                    { className: "flex min-w-0 items-center gap-1.5" },
+                                    item.unread &&
+                                      h(M.Dot, { tone: "needs", className: "size-1.5" }),
+                                    h(
+                                      "span",
+                                      {
+                                        className: `truncate text-[13px] ${
+                                          item.unread
+                                            ? "font-semibold text-foreground"
+                                            : "font-medium text-soft"
+                                        }`,
+                                      },
+                                      item.subject,
+                                    ),
+                                  ),
                                   h(
                                     "span",
                                     {
-                                      className: `truncate text-[13px] ${
-                                        item.unread
-                                          ? "font-semibold text-foreground"
-                                          : "font-medium text-soft"
-                                      }`,
+                                      className:
+                                        "shrink-0 font-mono text-[11px] text-quiet tabular-nums",
                                     },
-                                    item.subject,
+                                    formatRelativeTime(item.createdAt),
                                   ),
                                 ),
                                 h(
-                                  "span",
+                                  "div",
                                   {
                                     className:
-                                      "shrink-0 font-mono text-[11px] text-quiet tabular-nums",
+                                      "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet",
                                   },
-                                  formatRelativeTime(item.createdAt),
-                                ),
-                              ),
-                              h(
-                                "div",
-                                {
-                                  className:
-                                    "flex min-w-0 items-center justify-between gap-2 text-xs text-quiet",
-                                },
-                                h(
-                                  "span",
-                                  { className: "truncate" },
-                                  `${item.campaignName} · ${item.kindLabel}`,
+                                  h(
+                                    "span",
+                                    { className: "truncate" },
+                                    `${item.campaignName} · ${item.kindLabel}`,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
+                    ),
                   ),
-                ),
+          ),
         ),
       ),
     );
@@ -2651,7 +2937,6 @@ function makeInboxScreen(rt, store, ui) {
     const [layoutMode, setLayoutMode] = useState("list");
     const [openThreadId, setOpenThreadId] = useState(null);
     const [checkedIds, setCheckedIds] = useState(() => new Set());
-    const [hoveredRowId, setHoveredRowId] = useState(null);
     const [resolvingKey, setResolvingKey] = useState("");
 
     useEffect(() => {
@@ -2834,13 +3119,16 @@ function makeInboxScreen(rt, store, ui) {
       }),
       h(
         "div",
-        { className: "flex min-h-0 flex-1 overflow-hidden" },
+        {
+          "data-mg-surface": "pane",
+          className: "flex min-h-0 flex-1 overflow-hidden bg-background",
+        },
         showListPane &&
           h(
             "div",
             {
               "aria-label": "Inbox messages",
-              className: `flex min-h-0 min-w-0 flex-col bg-background ${
+              className: `flex min-h-0 min-w-0 flex-col bg-transparent ${
                 effectiveLayout === "split" ? "flex-none border-r" : "flex-1"
               }`,
               style: effectiveLayout === "split" ? { width: isLg ? 420 : 380 } : undefined,
@@ -2886,7 +3174,7 @@ function makeInboxScreen(rt, store, ui) {
                   onChange: (e) => setSearchQuery(e.target.value),
                   placeholder: "Search inbox…",
                   "aria-label": "Search inbox",
-                  className: "h-7 bg-surface-header/60 pl-8 text-xs",
+                  className: "h-7 bg-surface-header/60 pl-8 text-base sm:text-xs",
                   style: { paddingRight: 32 },
                 }),
                 searchQuery &&
@@ -2995,7 +3283,6 @@ function makeInboxScreen(rt, store, ui) {
                     ...filtered.map((item) => {
                       const isChecked = checkedIds.has(item.id);
                       const isSelected = effectiveLayout === "split" && selected?.id === item.id;
-                      const isHovered = hoveredRowId === item.id;
                       const thread = item.sessionId ? state.sessionDetails[item.sessionId] : null;
                       const replyCount = thread?.turns?.length ?? 0;
 
@@ -3003,35 +3290,21 @@ function makeInboxScreen(rt, store, ui) {
                         "div",
                         {
                           key: item.id,
-                          role: "button",
-                          tabIndex: 0,
-                          onClick: () => openThread(item),
-                          onMouseEnter: () => setHoveredRowId(item.id),
-                          onMouseLeave: () =>
-                            setHoveredRowId((cur) => (cur === item.id ? null : cur)),
-                          onKeyDown: (e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              openThread(item);
-                            }
-                          },
-                          className: `flex cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left transition-colors sm:px-4 ${
+                          "data-testid": `inbox-row-${item.id}`,
+                          className: `group flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors sm:px-4 ${
                             isSelected
                               ? "bg-chosen shadow-[inset_2px_0_0_var(--brand-accent)]"
                               : isChecked
                                 ? "bg-chosen"
                                 : item.unread
-                                  ? "bg-card hover:bg-muted/60"
-                                  : "bg-background hover:bg-muted/60"
+                                  ? "bg-card/80 hover:bg-muted/60"
+                                  : "bg-transparent hover:bg-muted/60"
                           }`,
                         },
-                        // Checkbox + Star
+                        // Sibling 1: Checkbox + Star
                         h(
                           "div",
-                          {
-                            className: "flex shrink-0 items-center gap-2",
-                            onClick: (e) => e.stopPropagation(),
-                          },
+                          { className: "flex shrink-0 items-center gap-2" },
                           h(P.Checkbox, {
                             checked: isChecked,
                             onCheckedChange: () => toggleCheck(item.id),
@@ -3044,18 +3317,20 @@ function makeInboxScreen(rt, store, ui) {
                               "aria-label": item.starred ? "Unstar message" : "Star message",
                               onClick: () =>
                                 void store.updateInboxItems([item.id], { starred: !item.starred }),
-                              className: `cursor-pointer rounded-sm p-0.5 transition-colors ${
+                              className: `cursor-pointer rounded-sm p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                                 item.starred ? "text-needs" : "text-quiet hover:text-foreground"
                               }`,
                             },
                             ICONS.star(h, "size-3.5", Boolean(item.starred)),
                           ),
                         ),
-                        // Row body
+                        // Sibling 2: Row subject/body button (zero nested interactive controls)
                         h(
-                          "div",
+                          "button",
                           {
-                            className: `flex min-w-0 flex-1 ${
+                            type: "button",
+                            onClick: () => openThread(item),
+                            className: `flex min-w-0 flex-1 cursor-pointer rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                               effectiveLayout === "list"
                                 ? "flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-3"
                                 : "flex-col gap-0.5"
@@ -3132,68 +3407,76 @@ function makeInboxScreen(rt, store, ui) {
                               ),
                           ),
                         ),
-                        // Right status / hover quick actions / timestamp
+                        // Sibling 3: Right status / keyboard & hover quick actions / timestamp
                         h(
                           "div",
                           {
-                            className: "flex shrink-0 items-center gap-1.5",
-                            onClick: (e) => e.stopPropagation(),
+                            className:
+                              "relative flex min-w-[52px] shrink-0 items-center justify-end gap-1.5",
                           },
-                          item.status === "resolved" &&
-                            item.resolvedLabel &&
-                            !isHovered &&
-                            isLg &&
+                          h(
+                            "div",
+                            {
+                              className:
+                                "flex items-center gap-1.5 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0",
+                            },
+                            item.status === "resolved" &&
+                              item.resolvedLabel &&
+                              isLg &&
+                              h(
+                                "span",
+                                { className: "font-mono text-[11px] text-good" },
+                                item.resolvedLabel,
+                              ),
                             h(
                               "span",
-                              { className: "font-mono text-[11px] text-good" },
-                              item.resolvedLabel,
+                              {
+                                className: `font-mono text-[11px] tabular-nums ${
+                                  item.unread ? "font-semibold text-foreground" : "text-quiet"
+                                }`,
+                              },
+                              formatRelativeTime(item.createdAt),
                             ),
-                          isHovered
-                            ? h(
-                                "div",
-                                { className: "flex items-center gap-0.5" },
-                                h(
-                                  "button",
-                                  {
-                                    type: "button",
-                                    title: item.archived ? "Move to Inbox" : "Mark done",
-                                    "aria-label": item.archived ? "Move to Inbox" : "Mark done",
-                                    onClick: () =>
-                                      void store.updateInboxItems([item.id], {
-                                        archived: !item.archived,
-                                      }),
-                                    className:
-                                      "cursor-pointer rounded-sm p-1 text-soft hover:bg-chosen hover:text-foreground",
-                                  },
-                                  ICONS.archive(h, "size-3.5"),
-                                ),
-                                h(
-                                  "button",
-                                  {
-                                    type: "button",
-                                    title: item.unread ? "Mark read" : "Mark unread",
-                                    "aria-label": item.unread ? "Mark read" : "Mark unread",
-                                    onClick: () =>
-                                      void store.updateInboxItems([item.id], {
-                                        unread: !item.unread,
-                                      }),
-                                    className:
-                                      "cursor-pointer rounded-sm p-1 text-soft hover:bg-chosen hover:text-foreground",
-                                  },
-                                  item.unread
-                                    ? ICONS.mailOpen(h, "size-3.5")
-                                    : ICONS.mail(h, "size-3.5"),
-                                ),
-                              )
-                            : h(
-                                "span",
-                                {
-                                  className: `font-mono text-[11px] tabular-nums ${
-                                    item.unread ? "font-semibold text-foreground" : "text-quiet"
-                                  }`,
-                                },
-                                formatRelativeTime(item.createdAt),
-                              ),
+                          ),
+                          h(
+                            "div",
+                            {
+                              className:
+                                "pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                            },
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                title: item.archived ? "Move to Inbox" : "Mark done",
+                                "aria-label": item.archived ? "Move to Inbox" : "Mark done",
+                                onClick: () =>
+                                  void store.updateInboxItems([item.id], {
+                                    archived: !item.archived,
+                                  }),
+                                className:
+                                  "cursor-pointer rounded-sm p-1 text-soft outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                              },
+                              ICONS.archive(h, "size-3.5"),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                title: item.unread ? "Mark read" : "Mark unread",
+                                "aria-label": item.unread ? "Mark read" : "Mark unread",
+                                onClick: () =>
+                                  void store.updateInboxItems([item.id], {
+                                    unread: !item.unread,
+                                  }),
+                                className:
+                                  "cursor-pointer rounded-sm p-1 text-soft outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                              },
+                              item.unread
+                                ? ICONS.mailOpen(h, "size-3.5")
+                                : ICONS.mail(h, "size-3.5"),
+                            ),
+                          ),
                         ),
                       );
                     }),
@@ -3206,7 +3489,7 @@ function makeInboxScreen(rt, store, ui) {
             "section",
             {
               "aria-label": "Message thread",
-              className: "flex min-h-0 min-w-0 flex-1 flex-col bg-background",
+              className: "flex min-h-0 min-w-0 flex-1 flex-col bg-transparent",
             },
             !selected
               ? h(
@@ -3464,11 +3747,11 @@ function makeInboxScreen(rt, store, ui) {
                             h("p", { className: "text-xs text-quiet" }, selected.footnote),
                         ),
                         // 1-click needs.resolve action bar
-                        selected.status === "open" && selected.actions?.length > 0
+                        selected.status === "open"
                           ? h(
                               "div",
                               { className: "flex flex-wrap items-center gap-2 border-t pt-3" },
-                              ...selected.actions.map((act) =>
+                              ...normalizeInboxActions(selected.actions).map((act) =>
                                 h(
                                   P.Button,
                                   {
@@ -3583,12 +3866,12 @@ function makeInboxScreen(rt, store, ui) {
 // =============================================================================
 
 function makeWorkbenchScreen(rt, store, ui) {
-  const { createElement: h, Fragment, useState, useEffect } = rt.React;
+  const { createElement: h, Fragment, useState, useEffect, useRef } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
   const { useThermyState, useViewportWidth, ThermyChatPane } = ui;
 
-  function ThermyRightPanel({ state, navigate, onSelectSession, onNew, onClose }) {
+  function ThermyRightPanel({ state, navigate, onSelectSession, onNew, onClose, closeButtonRef }) {
     const [tab, setTab] = useState("details");
     const [memQuery, setMemQuery] = useState("");
     const [memDraft, setMemDraft] = useState("");
@@ -3620,7 +3903,7 @@ function makeWorkbenchScreen(rt, store, ui) {
 
     return h(
       "div",
-      { className: "flex min-h-0 flex-1 flex-col bg-background" },
+      { className: "flex min-h-0 flex-1 flex-col bg-transparent" },
       h(
         "div",
         { className: "flex flex-none items-center justify-between gap-2 border-b px-3" },
@@ -3639,6 +3922,7 @@ function makeWorkbenchScreen(rt, store, ui) {
           h(
             P.Button,
             {
+              ref: closeButtonRef,
               type: "button",
               variant: "ghost",
               size: "icon-xs",
@@ -3868,7 +4152,7 @@ function makeWorkbenchScreen(rt, store, ui) {
                 placeholder: "Something Thermy should remember…",
                 value: memDraft,
                 onChange: (e) => setMemDraft(e.target.value),
-                className: "h-8 text-xs",
+                className: "h-8 text-base sm:text-xs",
               }),
               memDraft.trim() &&
                 h(P.Button, { type: "submit", size: "xs", className: "self-start" }, "Add memory"),
@@ -3890,7 +4174,7 @@ function makeWorkbenchScreen(rt, store, ui) {
                 placeholder: "Search memories",
                 value: memQuery,
                 onChange: (e) => setMemQuery(e.target.value),
-                className: "h-8 pl-8 text-xs",
+                className: "h-8 pl-8 text-base sm:text-xs",
               }),
             ),
             filteredMemories.length === 0
@@ -3994,6 +4278,8 @@ function makeWorkbenchScreen(rt, store, ui) {
     const vw = useViewportWidth();
     const isMd = vw >= 768;
     const [panelOpen, setPanelOpen] = useState(() => vw >= 768);
+    const closeBtnRef = useRef(null);
+    const toggleBtnRef = useRef(null);
 
     useEffect(() => {
       void store.refreshStatus();
@@ -4002,6 +4288,25 @@ function makeWorkbenchScreen(rt, store, ui) {
       void store.refreshLibrary();
       void store.refreshMemories();
     }, []);
+
+    useEffect(() => {
+      if (!panelOpen || isMd || typeof window === "undefined") return undefined;
+      closeBtnRef.current?.focus();
+      const onKeyDown = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setPanelOpen(false);
+          toggleBtnRef.current?.focus();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }, [panelOpen, isMd]);
+
+    const closePanel = () => {
+      setPanelOpen(false);
+      if (!isMd) toggleBtnRef.current?.focus();
+    };
 
     return h(
       M.Workbench,
@@ -4015,6 +4320,7 @@ function makeWorkbenchScreen(rt, store, ui) {
           h(
             P.Button,
             {
+              ref: toggleBtnRef,
               type: "button",
               variant: "ghost",
               size: "icon",
@@ -4039,41 +4345,60 @@ function makeWorkbenchScreen(rt, store, ui) {
         { className: "relative flex min-h-0 flex-1 overflow-hidden" },
         h(
           "div",
-          { className: "flex min-h-0 min-w-0 flex-1 flex-col" },
-          h(ThermyChatPane, { state, navigate, showAttach: true }),
+          { "data-chat": "", className: "flex min-h-0 min-w-0 flex-1 flex-col" },
+          h(
+            "div",
+            {
+              "data-mg-surface": "pane",
+              className: "flex min-h-0 min-w-0 flex-1 flex-col bg-background",
+            },
+            h(ThermyChatPane, { state, navigate, showAttach: true }),
+          ),
         ),
+        panelOpen &&
+          !isMd &&
+          h("div", {
+            role: "presentation",
+            "aria-hidden": "true",
+            "data-testid": "thermy-right-panel-backdrop",
+            onClick: closePanel,
+            className: "absolute inset-0 z-20 bg-foreground/20",
+          }),
         panelOpen &&
           h(
             "aside",
             {
               "aria-label": "Thermy details, library and memories",
+              "data-mg-surface": "sidebar",
+              ...(isMd ? {} : { role: "dialog", "aria-modal": true }),
               className: `${isMd ? "flex" : "absolute flex"} flex-col border-l bg-background`,
               style: {
                 width: 312,
                 maxWidth: "90vw",
                 ...(isMd
-                  ? { boxShadow: "none" }
+                  ? {}
                   : {
                       top: 0,
                       bottom: 0,
                       right: 0,
                       zIndex: 30,
-                      boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
+                      boxShadow: "var(--elev-md)",
                     }),
               },
             },
             h(ThermyRightPanel, {
               state,
               navigate,
+              closeButtonRef: closeBtnRef,
               onSelectSession: (id) => {
                 void store.selectSession(id);
-                if (!isMd) setPanelOpen(false);
+                if (!isMd) closePanel();
               },
               onNew: () => {
                 void store.startFreshThread();
-                if (!isMd) setPanelOpen(false);
+                if (!isMd) closePanel();
               },
-              onClose: () => setPanelOpen(false),
+              onClose: closePanel,
             }),
           ),
       ),
@@ -4086,7 +4411,7 @@ function makeWorkbenchScreen(rt, store, ui) {
 // =============================================================================
 
 function makeCornerSurface(rt, _store, ui) {
-  const { createElement: h, useEffect } = rt.React;
+  const { createElement: h } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
   const { useThermyState, useViewportWidth, ThermyNavGlyph, ThermyChatPane } = ui;
@@ -4098,18 +4423,6 @@ function makeCornerSurface(rt, _store, ui) {
     const route = slotCtx.routeContext;
     const open = Boolean(slotCtx.cornerOpen);
     const setOpen = slotCtx.onCornerOpenChange;
-
-    const isSuppressed =
-      route?.kind === "home" ||
-      (route?.kind === "plugin" && (route.pluginId === "thermy" || route.pluginId === "inbox"));
-
-    useEffect(() => {
-      if (isSuppressed && open) {
-        setOpen?.(false);
-      }
-    }, [isSuppressed, open]);
-
-    if (isSuppressed) return null;
 
     const pendingAsks = (state.permissions?.asks ?? []).filter((a) => a.state === "open").length;
 
@@ -4124,8 +4437,10 @@ function makeCornerSurface(rt, _store, ui) {
             type: "button",
             onClick: () => setOpen?.(true),
             "aria-label": "Open Thermy (⌘J)",
+            "data-mg-surface": "popover",
             className:
-              "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-background px-2.5 text-[13px] font-medium text-foreground shadow-sm transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
+            style: { boxShadow: "var(--elev-md)" },
           },
           h(ThermyNavGlyph),
           h("span", null, "Thermy"),
@@ -4146,22 +4461,23 @@ function makeCornerSurface(rt, _store, ui) {
       {
         "aria-label": "Thermy assistant",
         "data-testid": "thermy-corner-popover",
+        "data-mg-surface": "popover",
         className:
-          "fixed z-40 flex flex-col overflow-hidden rounded-md border border-edge bg-background",
+          "fixed z-40 flex flex-col overflow-hidden rounded-md border border-edge bg-popover",
         style: isSm
           ? {
               right: 16,
               bottom: 16,
               width: 400,
               height: "min(540px, 76dvh)",
-              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.22)",
+              boxShadow: "var(--elev-dialog)",
             }
           : {
               left: 8,
               right: 8,
               bottom: 8,
               height: "min(540px, 76dvh)",
-              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.22)",
+              boxShadow: "var(--elev-dialog)",
             },
       },
       h(
@@ -4247,6 +4563,8 @@ function makeSetupSection(rt, store, ui) {
     const [memDraft, setMemDraft] = useState("");
     const [instructionsDraft, setInstructionsDraft] = useState("");
     const [instructionsDirty, setInstructionsDirty] = useState(false);
+    const [customModelDraft, setCustomModelDraft] = useState("");
+    const [customReviewerDraft, setCustomReviewerDraft] = useState("");
     const [savedNotice, setSavedNotice] = useState("");
 
     useEffect(() => {
@@ -4268,25 +4586,71 @@ function makeSetupSection(rt, store, ui) {
     };
 
     const providers = state.providers ?? [];
-    const activeProviderId = state.config?.providerId || providers[0]?.id || "";
+    const activeProviderId =
+      state.config?.providerId ||
+      providers.find((p) => p.isDefault && p.enabled !== false)?.id ||
+      providers.find((p) => p.enabled !== false)?.id ||
+      providers[0]?.id ||
+      "";
     const activeProvider = providers.find((p) => p.id === activeProviderId) ?? providers[0] ?? null;
-    const providerModels = Array.isArray(activeProvider?.models)
-      ? activeProvider.models
-          .map((m) => (typeof m === "string" ? m : m?.id || m?.name))
-          .filter(Boolean)
-      : [];
-    const currentModel = state.config?.model || state.status?.model || providerModels[0] || "";
-    const allModels = Array.from(
+    const reviewerProviderId = state.permissions?.reviewerProvider || activeProviderId;
+    const reviewerProvider =
+      providers.find((p) => p.id === reviewerProviderId) ?? activeProvider ?? null;
+
+    useEffect(() => {
+      if (activeProviderId) {
+        void store.loadProviderModels(activeProviderId);
+      }
+    }, [activeProviderId]);
+
+    useEffect(() => {
+      if (reviewerProviderId && reviewerProviderId !== activeProviderId) {
+        void store.loadProviderModels(reviewerProviderId);
+      }
+    }, [reviewerProviderId, activeProviderId]);
+
+    const liveProviderModels = state.providerModelsById?.[activeProviderId] ?? [];
+    const staticProviderModels = extractProviderModelIds(activeProvider);
+    const providerModels = Array.from(new Set([...liveProviderModels, ...staticProviderModels]));
+    const isLoadingModels = Boolean(
+      activeProviderId && state.providerModelsLoading?.[activeProviderId],
+    );
+    const currentModel =
+      state.config?.model ||
+      state.status?.model ||
+      activeProvider?.defaultModel ||
+      providerModels[0] ||
+      "";
+    const activeModelOptions = Array.from(
+      new Set([...(currentModel ? [currentModel] : []), ...providerModels]),
+    );
+
+    const liveReviewerModels = state.providerModelsById?.[reviewerProviderId] ?? [];
+    const staticReviewerModels = extractProviderModelIds(reviewerProvider);
+    const isLoadingReviewerModels = Boolean(
+      reviewerProviderId && state.providerModelsLoading?.[reviewerProviderId],
+    );
+    const currentReviewerModel = state.permissions?.reviewerModel || "";
+    const reviewerModelOptions = Array.from(
       new Set([
-        ...(currentModel ? [currentModel] : []),
+        ...(currentReviewerModel ? [currentReviewerModel] : []),
+        ...liveReviewerModels,
+        ...staticReviewerModels,
         ...providerModels,
-        ...providers.flatMap((p) =>
-          Array.isArray(p.models)
-            ? p.models.map((m) => (typeof m === "string" ? m : m?.id || m?.name)).filter(Boolean)
-            : [],
-        ),
+        ...providers.flatMap((p) => [
+          ...(state.providerModelsById?.[p.id] ?? []),
+          ...extractProviderModelIds(p),
+        ]),
       ]),
     );
+
+    useEffect(() => {
+      setCustomModelDraft(currentModel);
+    }, [currentModel]);
+
+    useEffect(() => {
+      setCustomReviewerDraft(currentReviewerModel);
+    }, [currentReviewerModel]);
 
     const activeModeAbout =
       PERMISSION_MODES.find((m) => m.value === state.permissions?.mode)?.about ?? "";
@@ -4352,14 +4716,12 @@ function makeSetupSection(rt, store, ui) {
                     onChange: async (e) => {
                       const nextId = e.target.value;
                       const nextPrv = providers.find((p) => p.id === nextId);
-                      const nextModels = Array.isArray(nextPrv?.models)
-                        ? nextPrv.models
-                            .map((m) => (typeof m === "string" ? m : m?.id))
-                            .filter(Boolean)
-                        : [];
+                      const fetched = await store.loadProviderModels(nextId);
+                      const staticIds = extractProviderModelIds(nextPrv);
+                      const nextModel = nextPrv?.defaultModel || fetched[0] || staticIds[0] || "";
                       const ok = await store.updateConfig({
                         providerId: nextId,
-                        ...(nextModels[0] ? { model: nextModels[0] } : {}),
+                        ...(nextModel ? { model: nextModel } : {}),
                       });
                       if (ok) notifySaved(`Switched provider to ${nextPrv?.name || nextId}.`);
                     },
@@ -4376,30 +4738,47 @@ function makeSetupSection(rt, store, ui) {
                 htmlFor: "thermy-model",
                 help: "Default model used for Thermy chats and Inbox replies.",
               },
-              allModels.length > 0
+              activeModelOptions.length > 0
                 ? h(
-                    M.Select,
-                    {
-                      id: "thermy-model",
-                      value: currentModel,
-                      onChange: async (e) => {
-                        const ok = await store.updateConfig({ model: e.target.value });
-                        if (ok) notifySaved(`Updated model to ${e.target.value}.`);
+                    "div",
+                    { className: "flex flex-col gap-1" },
+                    h(
+                      M.Select,
+                      {
+                        id: "thermy-model",
+                        value: currentModel,
+                        onChange: async (e) => {
+                          const ok = await store.updateConfig({ model: e.target.value });
+                          if (ok) notifySaved(`Updated model to ${e.target.value}.`);
+                        },
                       },
-                    },
-                    ...allModels.map((m) => h(P.NativeSelectOption, { key: m, value: m }, m)),
+                      ...activeModelOptions.map((m) =>
+                        h(P.NativeSelectOption, { key: m, value: m }, m),
+                      ),
+                    ),
+                    isLoadingModels &&
+                      h("span", { className: "text-xs text-quiet" }, "Loading live models…"),
                   )
-                : h(M.TextInput, {
-                    id: "thermy-model",
-                    value: currentModel,
-                    placeholder: "e.g. claude-sonnet-4-6",
-                    onBlur: async (e) => {
-                      if (e.target.value.trim()) {
-                        const ok = await store.updateConfig({ model: e.target.value.trim() });
-                        if (ok) notifySaved(`Updated model to ${e.target.value.trim()}.`);
-                      }
-                    },
-                  }),
+                : h(
+                    "div",
+                    { className: "flex flex-col gap-1" },
+                    h(M.TextInput, {
+                      id: "thermy-model",
+                      value: customModelDraft,
+                      disabled: isLoadingModels,
+                      placeholder: isLoadingModels ? "Loading models…" : "e.g. claude-sonnet-4-6",
+                      onChange: (e) => setCustomModelDraft(e.target.value),
+                      onBlur: async (e) => {
+                        const next = e.target.value.trim();
+                        if (next && next !== currentModel) {
+                          const ok = await store.updateConfig({ model: next });
+                          if (ok) notifySaved(`Updated model to ${next}.`);
+                        }
+                      },
+                    }),
+                    isLoadingModels &&
+                      h("span", { className: "text-xs text-quiet" }, "Loading live models…"),
+                  ),
             ),
             h(
               M.Field,
@@ -4528,23 +4907,49 @@ function makeSetupSection(rt, store, ui) {
                     htmlFor: "thermy-reviewer-model",
                     help: "Checks changes against your request in Auto mode and asks you when unsure.",
                   },
-                  h(
-                    M.Select,
-                    {
-                      id: "thermy-reviewer-model",
-                      value: state.permissions?.reviewerModel || allModels[0] || "",
-                      onChange: async (e) => {
-                        const ok = await store.setPermissionMode({
-                          mode: "auto",
-                          reviewerModel: e.target.value,
-                        });
-                        if (ok) notifySaved(`Reviewer model set to ${e.target.value}.`);
-                      },
-                    },
-                    ...(allModels.length > 0 ? allModels : ["claude-haiku-4-5"]).map((m) =>
-                      h(P.NativeSelectOption, { key: m, value: m }, m),
-                    ),
-                  ),
+                  reviewerModelOptions.length > 0
+                    ? h(
+                        "div",
+                        { className: "flex flex-col gap-1" },
+                        h(
+                          M.Select,
+                          {
+                            id: "thermy-reviewer-model",
+                            value: currentReviewerModel || reviewerModelOptions[0] || "",
+                            onChange: async (e) => {
+                              const ok = await store.setPermissionMode({
+                                mode: "auto",
+                                reviewerModel: e.target.value,
+                              });
+                              if (ok) notifySaved(`Reviewer model set to ${e.target.value}.`);
+                            },
+                          },
+                          ...reviewerModelOptions.map((m) =>
+                            h(P.NativeSelectOption, { key: m, value: m }, m),
+                          ),
+                        ),
+                        isLoadingReviewerModels &&
+                          h("span", { className: "text-xs text-quiet" }, "Loading live models…"),
+                      )
+                    : h(M.TextInput, {
+                        id: "thermy-reviewer-model",
+                        value: customReviewerDraft,
+                        disabled: isLoadingReviewerModels,
+                        placeholder: isLoadingReviewerModels
+                          ? "Loading models…"
+                          : "Enter reviewer model id",
+                        onChange: (e) => setCustomReviewerDraft(e.target.value),
+                        onBlur: async (e) => {
+                          const next = e.target.value.trim();
+                          if (next && next !== currentReviewerModel) {
+                            const ok = await store.setPermissionMode({
+                              mode: "auto",
+                              reviewerModel: next,
+                            });
+                            if (ok) notifySaved(`Reviewer model set to ${next}.`);
+                          }
+                        },
+                      }),
                 ),
                 h(
                   M.Field,
@@ -4749,7 +5154,7 @@ function makeSetupSection(rt, store, ui) {
                     placeholder: "Search allowlisted fxbot plugins…",
                     value: pluginQuery,
                     onChange: (e) => setPluginQuery(e.target.value),
-                    className: "h-8 pl-8 text-xs",
+                    className: "h-8 pl-8 text-base sm:text-xs",
                   }),
                 ),
                 browseablePlugins.length === 0
@@ -4834,7 +5239,7 @@ function makeSetupSection(rt, store, ui) {
               placeholder: "Add something Thermy should remember…",
               value: memDraft,
               onChange: (e) => setMemDraft(e.target.value),
-              className: "h-8 min-w-0 flex-1 text-xs",
+              className: "h-8 min-w-0 flex-1 text-base sm:text-xs",
             }),
             h(
               P.Button,
