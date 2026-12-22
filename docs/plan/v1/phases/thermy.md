@@ -1,7 +1,7 @@
 # Core `thermy` Plugin (In-Process `@iammrduncan/fxbot-sdk` + `plugins/permissions`) & Chat-First Home Redesign
 
 **Track:** `Phase / Architecture` + `Feature / Plugin` *(core default bundled plugin `packages/control/src/plugins/thermy/` running `iammrduncan/fxbot` **in-process** via `@iammrduncan/fxbot-sdk` + `plugins/permissions`, paired with minimal additive Core UI slot/runtime bridge seams, Morning Desk Home, and Gmail-style Inbox)*  
-**Status:** `In Review (Gate 5)`  
+**Status:** `Approved`  
 **Intake (Gate 1):** Issue `#21` / Goal `266` (`docs/plan/goals/266-thermy.goal`) & Goal `260` (`docs/plan/goals/260-fxbot-and-thermite.goal`) · Refines `REQ-042` & `REQ-040` and proposes **`REQ-140`–`REQ-143`** (for [`requirements.md`](../requirements.md) at Gate 6) · Wave / Goal **`v1.0.0-alpha.1` pre-release UX priority** *(pulled forward from `v1.3 / Goal 14` by owner directive)*  
 **UX Mockup (Gate 4):** [`docs/plan/v1/mockups/thermy/`](../mockups/thermy/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx`, pinned to `baseCommit = 6d974580` on the Cozy/Glass/Crisp + 3D Blue Flame Thermy UI, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, across `6` views [`1. Home (Morning Desk — locked)`, `2. Inbox (Gmail-style)`, `3. Thermy`, `4. Corner (⌘J)`, `5. Setup › Thermy`, `6. Plugins`] × `4` states [`Active + Ask`, `Auto Mode`, `Fresh / Empty`, `No Model / Degraded`] × `3` surfaces [`Cozy`, `Glass`, `Crisp`])*  
 **Verified `v1` Baseline (`HEAD` `1e38dd9a`):** `CORE_ACTIONS = 89` · `PLUGIN_UI_SLOTS = 12` · `PLUGIN_CATEGORIES = 11` · `BUNDLED_PLUGINS = 5` (`dashboards` [`core: true`], `notebooks` [`core: true`], `git-sync`, `nats`, `web`) · Magnesium `Cozy` (default) / `Glass` / `Crisp` surfaces + 3D interactive Blue Flame Thermy (`@iammrduncan/magnesium/avatars`) · `AuthPlugin` seam (`PluginApi.registerAuthProvider`)  
@@ -181,7 +181,7 @@ All operational reads and writes are registered once via `PluginApi.registerActi
 - **UX:** **LOCKED — Morning Desk Home** + **Gmail-style Inbox** (main canvas only, no secondary folder/label rail) + **`#/plugins/thermy` workbench** + **`⌘J` Corner** + **`Setup › Thermy`** across Cozy/Glass/Crisp with 3D Blue Flame Thermy.
 - **Security & Multi-user seam:** **LOCKED — `effectiveGrant = callerGrant ∩ thermyGrant`**, `agent:thermy → 403` self-approval guard, explicit `thermy.*` actions (zero wildcard `/fx/*`), and `owner_principal_id DEFAULT 'owner'` column for future multi-user auth plugins.
 
-- **Owner Sign-Off:** `[ ] Approved to build` — Owner: `<name>` · Date: `YYYY-MM-DD`.
+- **Owner Sign-Off:** `[x] Approved to build` — Owner: `owner` · Date: `2026-12-22`.
 
 ---
 
