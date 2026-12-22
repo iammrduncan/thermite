@@ -1899,7 +1899,7 @@ function makeSharedUi(rt, store) {
                   void onPick(opt.value);
                   setOpen(false);
                 },
-                className: `flex w-full cursor-pointer items-start rounded-[var(--radius-md)] border px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className: `flex w-full cursor-pointer items-start rounded-md border px-3 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   active
                     ? "border-primary bg-primary text-primary-foreground"
                     : "border-border bg-background text-foreground hover:bg-muted"
@@ -2937,6 +2937,7 @@ function makeInboxScreen(rt, store, ui) {
     const [layoutMode, setLayoutMode] = useState("list");
     const [openThreadId, setOpenThreadId] = useState(null);
     const [checkedIds, setCheckedIds] = useState(() => new Set());
+    const [activeRowId, setActiveRowId] = useState(null);
     const [resolvingKey, setResolvingKey] = useState("");
 
     useEffect(() => {
@@ -3283,6 +3284,7 @@ function makeInboxScreen(rt, store, ui) {
                     ...filtered.map((item) => {
                       const isChecked = checkedIds.has(item.id);
                       const isSelected = effectiveLayout === "split" && selected?.id === item.id;
+                      const isRowActive = activeRowId === item.id;
                       const thread = item.sessionId ? state.sessionDetails[item.sessionId] : null;
                       const replyCount = thread?.turns?.length ?? 0;
 
@@ -3291,13 +3293,22 @@ function makeInboxScreen(rt, store, ui) {
                         {
                           key: item.id,
                           "data-testid": `inbox-row-${item.id}`,
+                          onMouseEnter: () => setActiveRowId(item.id),
+                          onMouseLeave: () =>
+                            setActiveRowId((cur) => (cur === item.id ? null : cur)),
+                          onFocus: () => setActiveRowId(item.id),
+                          onBlur: (e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget)) {
+                              setActiveRowId((cur) => (cur === item.id ? null : cur));
+                            }
+                          },
                           className: `group flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors sm:px-4 ${
                             isSelected
                               ? "bg-chosen shadow-[inset_2px_0_0_var(--brand-accent)]"
                               : isChecked
                                 ? "bg-chosen"
                                 : item.unread
-                                  ? "bg-card/80 hover:bg-muted/60"
+                                  ? "bg-card hover:bg-muted/60"
                                   : "bg-transparent hover:bg-muted/60"
                           }`,
                         },
@@ -3411,14 +3422,14 @@ function makeInboxScreen(rt, store, ui) {
                         h(
                           "div",
                           {
-                            className:
-                              "relative flex min-w-[52px] shrink-0 items-center justify-end gap-1.5",
+                            className: "relative flex shrink-0 items-center justify-end gap-1.5",
+                            style: { minWidth: 52 },
                           },
                           h(
                             "div",
                             {
-                              className:
-                                "flex items-center gap-1.5 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0",
+                              className: "flex items-center gap-1.5 transition-opacity",
+                              style: { opacity: isRowActive ? 0 : 1 },
                             },
                             item.status === "resolved" &&
                               item.resolvedLabel &&
@@ -3441,8 +3452,13 @@ function makeInboxScreen(rt, store, ui) {
                           h(
                             "div",
                             {
+                              "data-inbox-row-actions": "",
                               className:
-                                "pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                                "absolute right-0 flex items-center gap-0.5 transition-opacity",
+                              style: {
+                                opacity: isRowActive ? 1 : 0,
+                                pointerEvents: isRowActive ? "auto" : "none",
+                              },
                             },
                             h(
                               "button",
@@ -4362,7 +4378,10 @@ function makeWorkbenchScreen(rt, store, ui) {
             "aria-hidden": "true",
             "data-testid": "thermy-right-panel-backdrop",
             onClick: closePanel,
-            className: "absolute inset-0 z-20 bg-foreground/20",
+            className: "absolute inset-0 z-20",
+            style: {
+              backgroundColor: "color-mix(in srgb, var(--foreground) 20%, transparent)",
+            },
           }),
         panelOpen &&
           h(

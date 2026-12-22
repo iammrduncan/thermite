@@ -959,7 +959,7 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       );
       assert.match(inboxHtml, /aria-label="Mark done"/);
       assert.match(inboxHtml, /aria-label="Mark read"/);
-      assert.match(inboxHtml, /focus-within:opacity-100/);
+      assert.match(inboxHtml, /data-inbox-row-actions/);
 
       // 4. Workbench: pane surface, sidebar surface, H3 CollapsedTrace, C2 attachment display names
       const workbenchTab = tabs.get("thermy");
@@ -1070,6 +1070,11 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       clientSrc,
       /data-mg-radio-cards/,
       "H6: PermissionModeButton must guard radio cards against Glass 9999px capsule distortion",
+    );
+    assert.match(
+      clientSrc,
+      /onFocus:\s*\(\)\s*=>\s*setActiveRowId\(item\.id\)/,
+      "M9: Inbox row quick actions must reveal on keyboard focus, not mouse-only hover",
     );
     assert.match(
       clientSrc,
