@@ -16,6 +16,7 @@ export type DashboardsListInput = z.output<typeof DashboardsListInputSchema>;
 
 export const DashboardsListOutputSchema = z.object({
   dashboards: z.array(DashboardSchema),
+  editable: z.boolean(),
 });
 export type DashboardsListOutput = z.output<typeof DashboardsListOutputSchema>;
 

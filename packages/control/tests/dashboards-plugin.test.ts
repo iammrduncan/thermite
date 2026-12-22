@@ -49,7 +49,7 @@ function makeAuth(
   };
 }
 
-async function createDashboardsHarness() {
+async function createDashboardsHarness(opts?: { editable?: boolean }) {
   const baseSql = await createTestPgSql();
   const pluginSql = await createPluginSql(baseSql, "dashboards");
   const door = createDoorExecutor({
@@ -69,6 +69,26 @@ async function createDashboardsHarness() {
     setup: def.setup,
     sql: pluginSql,
   });
+  if (opts?.editable) {
+    await host.load({
+      manifest: parsePluginManifest({
+        name: "test-dashboards-editable",
+        version: "1.0.0",
+        description: "Test plugin providing dashboards.editable.",
+        license: "Apache-2.0",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            needs: { dashboards: ">=1.0.0" },
+            provides: ["dashboards.editable"],
+          },
+        },
+      }),
+      setup: (t) => {
+        t.provide({ capabilities: ["dashboards.editable"], editable: true });
+      },
+    });
+  }
   return { baseSql, pluginSql, door, host };
 }
 
@@ -156,7 +176,7 @@ describe("Core bundled dashboards plugin", () => {
   });
 
   test("PolicyGrant enforcement: viewer read-only, operator CRUD, autonomous_delegate allowed, run_worker/run_advisor 403", async () => {
-    const { baseSql, door, host } = await createDashboardsHarness();
+    const { baseSql, door, host } = await createDashboardsHarness({ editable: true });
     try {
       // Viewer can list dashboards (dashboards:read is in POLICY_PROFILES.viewer).
       const viewerList = (await door.execute("dashboards.list", {}, makeAuth("viewer"))) as {
@@ -283,7 +303,7 @@ describe("Core bundled dashboards plugin", () => {
   });
 
   test("transactional builtin = TRUE overwrite/delete protection returns 403 even for owner", async () => {
-    const { baseSql, door, host } = await createDashboardsHarness();
+    const { baseSql, door, host } = await createDashboardsHarness({ editable: true });
     try {
       const owner = makeAuth("owner");
 
@@ -345,7 +365,7 @@ describe("Core bundled dashboards plugin", () => {
   });
 
   test("scope containment and cross-scope mutation guards enforce 403 FORBIDDEN", async () => {
-    const { baseSql, door, host } = await createDashboardsHarness();
+    const { baseSql, door, host } = await createDashboardsHarness({ editable: true });
     try {
       const owner = makeAuth("owner");
       const runAOp = makeAuth("operator", { scope: { runIds: ["run_a"] } });
@@ -479,7 +499,7 @@ describe("Core bundled dashboards plugin", () => {
   });
 
   test("dual-mode Table widget validation accepts tableMode query and rollup and rejects malformed specs", async () => {
-    const { baseSql, door, host } = await createDashboardsHarness();
+    const { baseSql, door, host } = await createDashboardsHarness({ editable: true });
     try {
       const owner = makeAuth("owner");
 

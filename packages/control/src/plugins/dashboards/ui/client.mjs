@@ -1833,6 +1833,7 @@ function makeDashboardsWorkbench(rt) {
     dashboards,
     activeId,
     readOnly,
+    editable,
     onSelect,
     onDuplicate,
     onEdit,
@@ -1934,7 +1935,7 @@ function makeDashboardsWorkbench(rt) {
                             type: "button",
                             variant: "outline",
                             size: "xs",
-                            disabled: readOnly,
+                            disabled: editable && readOnly,
                             onClick: () => {
                               onDuplicate(d);
                               onOpenChange(false);
@@ -1951,7 +1952,7 @@ function makeDashboardsWorkbench(rt) {
                               type: "button",
                               variant: "outline",
                               size: "xs",
-                              disabled: readOnly,
+                              disabled: editable && readOnly,
                               onClick: () => {
                                 onEdit(d.id);
                                 onOpenChange(false);
@@ -1965,7 +1966,7 @@ function makeDashboardsWorkbench(rt) {
                               type: "button",
                               variant: "outline",
                               size: "xs",
-                              disabled: readOnly,
+                              disabled: editable && readOnly,
                               onClick: () => onDelete(d),
                               className:
                                 "border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong",
@@ -2002,7 +2003,7 @@ function makeDashboardsWorkbench(rt) {
             { type: "button", variant: "outline", size: "sm", onClick: () => onOpenChange(false) },
             "Close",
           ),
-          !readOnly
+          !editable || !readOnly
             ? h(
                 P.Button,
                 {
@@ -2022,6 +2023,111 @@ function makeDashboardsWorkbench(rt) {
     );
   }
 
+  function DashboardsUpgradeDialog({ open, action, onOpenChange }) {
+    return h(
+      M.ResponsiveDialog,
+      {
+        open,
+        onOpenChange,
+        title: "Custom dashboards",
+        description:
+          action === "new"
+            ? "Create custom telemetry dashboards with Thermite Pro or Enterprise."
+            : "Edit and customize telemetry dashboards with Thermite Pro or Enterprise.",
+        className: "sm:max-w-lg",
+      },
+      h(
+        "div",
+        {
+          "data-testid": "dashboards-upgrade-modal",
+          className: "relative overflow-hidden rounded-md border bg-background p-4",
+          style: { minHeight: "230px" },
+        },
+        // Blurred dashboard editor preview
+        h(
+          "div",
+          {
+            "data-testid": "dashboards-upgrade-blurred-preview",
+            "aria-hidden": true,
+            className: "pointer-events-none select-none flex flex-col gap-3 opacity-50",
+            style: { filter: "blur(3px)" },
+          },
+          h(
+            "div",
+            {
+              className:
+                "flex items-center justify-between gap-2 rounded-md border bg-surface-header px-3 py-2 text-xs text-quiet",
+            },
+            h("span", { className: "font-medium" }, "Custom dashboard layout"),
+            h(
+              "div",
+              { className: "flex items-center gap-1.5" },
+              h("span", { className: "rounded border bg-background px-2 py-0.5" }, "Add widget"),
+              h("span", { className: "rounded border bg-background px-2 py-0.5" }, "Save changes"),
+            ),
+          ),
+          h(
+            "div",
+            { className: "grid grid-cols-2 gap-3" },
+            h(
+              "div",
+              { className: "flex flex-col gap-2 rounded-md border bg-background p-3" },
+              h("span", { className: "text-xs font-medium text-quiet" }, "Token throughput"),
+              h("div", { className: "h-12 rounded bg-muted" }),
+            ),
+            h(
+              "div",
+              { className: "flex flex-col gap-2 rounded-md border bg-background p-3" },
+              h("span", { className: "text-xs font-medium text-quiet" }, "Run reliability"),
+              h("div", { className: "h-12 rounded bg-muted" }),
+            ),
+          ),
+        ),
+        // Centered upgrade callout over blurred editor preview
+        h(
+          "div",
+          {
+            className: "absolute inset-0 flex items-center justify-center p-4",
+            style: { backdropFilter: "blur(4px)" },
+          },
+          h(
+            "div",
+            {
+              className:
+                "flex w-full max-w-sm flex-col items-center gap-2 rounded-md border bg-card p-4 text-center shadow-sm",
+            },
+            h(icons.Lock, { className: "size-5 text-quiet" }),
+            h(
+              "div",
+              { className: "text-sm font-semibold text-foreground" },
+              "Custom dashboard editing",
+            ),
+            h(
+              "p",
+              { className: "text-xs text-soft" },
+              "Creating and editing custom dashboards requires Thermite Pro (< $1M revenue) or Enterprise. Built-in starter dashboards remain fully viewable and filterable in Thermite OSS.",
+            ),
+            h(
+              "div",
+              { className: "mt-1 flex items-center justify-center" },
+              h(
+                P.Button,
+                {
+                  type: "button",
+                  variant: "outline",
+                  size: "sm",
+                  "data-testid": "dashboards-upgrade-close-btn",
+                  onClick: () => onOpenChange(false),
+                },
+                "Close",
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   return function DashboardsPluginWorkbench(ctx) {
     const client = ctx?.client || rt.client;
     const navigate = ctx?.navigate || rt.navigate;
@@ -2034,6 +2140,7 @@ function makeDashboardsWorkbench(rt) {
     const [loadErr, setLoadErr] = useState("");
     const [mutErr, setMutErr] = useState("");
     const [readOnly, setReadOnly] = useState(false);
+    const [editable, setEditable] = useState(false);
     const [saving, setSaving] = useState(false);
 
     const [activeId, setActiveId] = useState(() => readDashboardQueryParam(ctx?.query));
@@ -2049,6 +2156,7 @@ function makeDashboardsWorkbench(rt) {
 
     const [widgetModal, setWidgetModal] = useState({ open: false, editing: null });
     const [saveDialog, setSaveDialog] = useState({ open: false, mode: "new" });
+    const [upgradeModal, setUpgradeModal] = useState({ open: false, action: "edit" });
     const [directoryOpen, setDirectoryOpen] = useState(false);
     const [pendingDelete, setPendingDelete] = useState(null);
     const [statusNotice, setStatusNotice] = useState("");
@@ -2062,6 +2170,7 @@ function makeDashboardsWorkbench(rt) {
         const res = await client.callPlugin("GET", "/v1/plugins/dashboards/items");
         const list = Array.isArray(res?.dashboards) ? res.dashboards : [];
         setDashboards(list);
+        setEditable(res?.editable === true);
         setActiveId((prev) => {
           const requested = prev || initialDeepLinkRef.current;
           if (requested && list.some((d) => d.id === requested)) return requested;
@@ -2153,7 +2262,15 @@ function makeDashboardsWorkbench(rt) {
       }
     };
 
+    const openUpgradeModal = (action) => {
+      setUpgradeModal({ open: true, action });
+    };
+
     const enterEdit = (target) => {
+      if (!editable) {
+        openUpgradeModal("edit");
+        return;
+      }
       const d = target || active;
       if (!d || d.builtin || readOnly) return;
       setDraftName(d.name);
@@ -2165,6 +2282,10 @@ function makeDashboardsWorkbench(rt) {
     };
 
     const handleDuplicateAndEdit = async (source) => {
+      if (!editable) {
+        openUpgradeModal("edit");
+        return;
+      }
       if (!source || readOnly) return;
       const saved = await persistDashboard({
         name: `${source.name} (Copy)`,
@@ -2501,7 +2622,7 @@ function makeDashboardsWorkbench(rt) {
                             saving ? "Saving…" : "Save changes",
                           ),
                         )
-                      : active.builtin
+                      : !editable
                         ? h(
                             rt.React.Fragment,
                             null,
@@ -2511,99 +2632,127 @@ function makeDashboardsWorkbench(rt) {
                                 type: "button",
                                 variant: "outline",
                                 size: "xs",
-                                disabled: saving || readOnly,
-                                "data-testid": "dashboard-duplicate-edit-btn",
-                                onClick: () => handleDuplicateAndEdit(active),
+                                "data-testid": "dashboard-edit-btn",
+                                onClick: () => openUpgradeModal("edit"),
                               },
-                              h(icons.Copy, { className: "size-3" }),
-                              "Duplicate & edit",
+                              h(icons.Pencil, { className: "size-3" }),
+                              "Edit dashboard",
                             ),
                             h(
                               P.Button,
                               {
                                 type: "button",
                                 size: "xs",
-                                disabled: saving || readOnly,
                                 "data-testid": "dashboard-new-btn",
-                                onClick: () => setSaveDialog({ open: true, mode: "new" }),
+                                onClick: () => openUpgradeModal("new"),
                               },
                               h(icons.Plus, { className: "size-3" }),
                               "New dashboard",
                             ),
                           )
-                        : h(
-                            rt.React.Fragment,
-                            null,
-                            h(
-                              P.Button,
-                              {
-                                type: "button",
-                                variant: "outline",
-                                size: "xs",
-                                disabled: readOnly,
-                                "data-testid": "dashboard-edit-btn",
-                                onClick: () => enterEdit(active),
-                              },
-                              h(icons.Pencil, { className: "size-3" }),
-                              "Edit",
-                            ),
-                            h(
-                              P.Button,
-                              {
-                                type: "button",
-                                variant: "outline",
-                                size: "xs",
-                                disabled: readOnly,
-                                "data-testid": "dashboard-save-as-btn",
-                                onClick: () => setSaveDialog({ open: true, mode: "save_as" }),
-                              },
-                              h(icons.Copy, { className: "size-3" }),
-                              "Save as…",
-                            ),
-                            !readOnly
-                              ? h(
-                                  M.Menu,
-                                  {
-                                    lines: [
-                                      {
-                                        label: "Duplicate & edit",
-                                        icon: icons.Copy,
-                                        onChoose: () => void handleDuplicateAndEdit(active),
-                                      },
-                                      {
-                                        label: "Delete dashboard",
-                                        icon: icons.Trash2,
-                                        red: true,
-                                        onChoose: () => setPendingDelete(active),
-                                      },
-                                    ],
-                                  },
-                                  h(
-                                    P.Button,
+                        : active.builtin
+                          ? h(
+                              rt.React.Fragment,
+                              null,
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  variant: "outline",
+                                  size: "xs",
+                                  disabled: saving || readOnly,
+                                  "data-testid": "dashboard-duplicate-edit-btn",
+                                  onClick: () => handleDuplicateAndEdit(active),
+                                },
+                                h(icons.Copy, { className: "size-3" }),
+                                "Duplicate & edit",
+                              ),
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  size: "xs",
+                                  disabled: saving || readOnly,
+                                  "data-testid": "dashboard-new-btn",
+                                  onClick: () => setSaveDialog({ open: true, mode: "new" }),
+                                },
+                                h(icons.Plus, { className: "size-3" }),
+                                "New dashboard",
+                              ),
+                            )
+                          : h(
+                              rt.React.Fragment,
+                              null,
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  variant: "outline",
+                                  size: "xs",
+                                  disabled: readOnly,
+                                  "data-testid": "dashboard-edit-btn",
+                                  onClick: () => enterEdit(active),
+                                },
+                                h(icons.Pencil, { className: "size-3" }),
+                                "Edit",
+                              ),
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  variant: "outline",
+                                  size: "xs",
+                                  disabled: readOnly,
+                                  "data-testid": "dashboard-save-as-btn",
+                                  onClick: () => setSaveDialog({ open: true, mode: "save_as" }),
+                                },
+                                h(icons.Copy, { className: "size-3" }),
+                                "Save as…",
+                              ),
+                              !readOnly
+                                ? h(
+                                    M.Menu,
                                     {
-                                      type: "button",
-                                      variant: "outline",
-                                      size: "icon-xs",
-                                      "aria-label": "More dashboard actions",
-                                      className: "size-7 text-soft hover:text-foreground",
+                                      lines: [
+                                        {
+                                          label: "Duplicate & edit",
+                                          icon: icons.Copy,
+                                          onChoose: () => void handleDuplicateAndEdit(active),
+                                        },
+                                        {
+                                          label: "Delete dashboard",
+                                          icon: icons.Trash2,
+                                          red: true,
+                                          onChoose: () => setPendingDelete(active),
+                                        },
+                                      ],
                                     },
-                                    h(icons.MoreHorizontal, { className: "size-3.5" }),
-                                  ),
-                                )
-                              : null,
-                            h(
-                              P.Button,
-                              {
-                                type: "button",
-                                size: "xs",
-                                disabled: saving || readOnly,
-                                "data-testid": "dashboard-new-btn",
-                                onClick: () => setSaveDialog({ open: true, mode: "new" }),
-                              },
-                              h(icons.Plus, { className: "size-3" }),
-                              "New dashboard",
+                                    h(
+                                      P.Button,
+                                      {
+                                        type: "button",
+                                        variant: "outline",
+                                        size: "icon-xs",
+                                        "aria-label": "More dashboard actions",
+                                        className: "size-7 text-soft hover:text-foreground",
+                                      },
+                                      h(icons.MoreHorizontal, { className: "size-3.5" }),
+                                    ),
+                                  )
+                                : null,
+                              h(
+                                P.Button,
+                                {
+                                  type: "button",
+                                  size: "xs",
+                                  disabled: saving || readOnly,
+                                  "data-testid": "dashboard-new-btn",
+                                  onClick: () => setSaveDialog({ open: true, mode: "new" }),
+                                },
+                                h(icons.Plus, { className: "size-3" }),
+                                "New dashboard",
+                              ),
                             ),
-                          ),
                   ),
                 ),
                 // Scrollable Dashboard Canvas
@@ -2935,18 +3084,29 @@ function makeDashboardsWorkbench(rt) {
                   dashboards,
                   activeId: active.id,
                   readOnly,
+                  editable,
                   onSelect: (id) => {
                     setIsEditing(false);
                     selectDashboard(id);
                   },
                   onDuplicate: (d) => void handleDuplicateAndEdit(d),
                   onEdit: (id) => {
+                    if (!editable) {
+                      openUpgradeModal("edit");
+                      return;
+                    }
                     selectDashboard(id);
                     const found = dashboards.find((d) => d.id === id);
                     if (found) enterEdit(found);
                   },
-                  onDelete: (d) => setPendingDelete(d),
-                  onNew: () => setSaveDialog({ open: true, mode: "new" }),
+                  onDelete: (d) => (editable ? setPendingDelete(d) : openUpgradeModal("edit")),
+                  onNew: () =>
+                    editable ? setSaveDialog({ open: true, mode: "new" }) : openUpgradeModal("new"),
+                }),
+                h(DashboardsUpgradeDialog, {
+                  open: upgradeModal.open,
+                  action: upgradeModal.action,
+                  onOpenChange: (open) => setUpgradeModal((prev) => ({ ...prev, open })),
                 }),
                 h(M.Confirm, {
                   open: pendingDelete !== null,
