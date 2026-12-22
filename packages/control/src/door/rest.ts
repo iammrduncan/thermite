@@ -52,6 +52,7 @@ import * as Ptl from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_JUPYTER_BODY = 10 * 1024 * 1024;
+const MAX_THERMY_UPLOAD_BODY = 8 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
   VALIDATION_ERROR: -32700,
   FORBIDDEN: -32003,
@@ -2129,7 +2130,14 @@ export function createRestHandler(opts: RestHandlerOptions) {
           }
           const ac = new AbortController();
           res.on("close", () => ac.abort());
-          const maxBodyBytes = ep.acceptJupyterToken === true ? MAX_JUPYTER_BODY : MAX_BODY;
+          const isThermyUpload =
+            ep.pluginName === "thermy" && method === "POST" && ep.path === "/library/upload";
+          const maxBodyBytes =
+            ep.acceptJupyterToken === true
+              ? MAX_JUPYTER_BODY
+              : isThermyUpload
+                ? MAX_THERMY_UPLOAD_BODY
+                : MAX_BODY;
           let body: unknown;
           try {
             body =

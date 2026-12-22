@@ -1,28 +1,49 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 import { createDoorExecutor, defineAction } from "@thermite/core/api";
 import { isThermiteError } from "@thermite/core/errors";
-import { type ControlState, createInitialState } from "@thermite/core/machine";
+import {
+  type ControlState,
+  createInitialState,
+  type NeedResolution,
+  type NeedState,
+} from "@thermite/core/machine";
 import { createPluginHost } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
 import { z } from "zod";
+import { createRestHandler } from "../src/door/rest.ts";
+import { migrateControlDb } from "../src/index.ts";
 import { BUILTIN_BUNDLED_PLUGIN_SLUGS } from "../src/plugins/loader.ts";
 import {
   assertNotThermyOrInternalActor,
   buildThermyProviderBaseUrl,
+  createFxbotInProcessBackend,
+  createFxbotStreamLineTranslator,
   createStubThermyBackend,
   createThermyDoorBridge,
   createThermyLlmFetch,
   createThermyPlugin,
+  defaultInboxActions,
+  drainFxbotStreamToTurns,
   intersectPolicyGrants,
   isAllowedBotPlugin,
+  isEnvTruthy,
+  mapFxbotTurnToThermyTurn,
+  mergeFxbotPluginCatalog,
+  resolveBridgePluginDir,
+  resolveProviderBaseUrl,
   THERMY_AGENT_PRINCIPAL_ID,
   THERMY_MANAGED_SENTINEL_KEY,
   THERMY_PLUGIN_MANIFEST,
+  ThermyChatStepSchema,
+  validateBotPluginToggle,
   validateThermyMcpUrl,
 } from "../src/plugins/thermy/src/index.ts";
 import type { ProviderRecord, ProviderStore } from "../src/providers/store.ts";
 import { createPluginSql } from "../src/record/pg.ts";
+import type { SecretsStore } from "../src/secrets.ts";
 import type { LlmExchangeStore } from "../src/telemetry/llm-store.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -552,6 +573,1010 @@ describe("Thermy bundled core plugin backend", () => {
       assert.ok(chunkText.includes("event: ready"));
       sseAc.abort();
       reader.releaseLock();
+    } finally {
+      await host.unload("thermy");
+    }
+  });
+
+  it("respects excludedCapabilities in intersectPolicyGrants and blocks unauthorized permission approvals", async () => {
+    const restrictedOwner = makeGrant({
+      id: "g-no-promo",
+      capabilities: ["*"],
+      excludedCapabilities: ["promotions:approve", "runs:*"],
+    });
+    const effective = intersectPolicyGrants(restrictedOwner);
+    assert.ok(!effective.capabilities.includes("promotions:approve"));
+    assert.ok(!effective.capabilities.includes("runs:read"));
+    assert.ok(!effective.capabilities.includes("runs:write"));
+    assert.ok(!effective.capabilities.includes("runs:close"));
+    assert.ok(effective.capabilities.includes("compute:read"));
+    assert.ok(effective.excludedCapabilities?.includes("promotions:approve"));
+    assert.ok(effective.excludedCapabilities?.includes("runs:*"));
+
+    const promoAction = defineAction({
+      name: "test.promotions_approve",
+      summary: "Approve a promotion.",
+      capability: "promotions:approve",
+      http: { method: "POST", path: "/v1/test/promotions/approve" },
+      input: z.object({ runId: z.string() }),
+      output: z.object({ ok: z.literal(true) }),
+    });
+    const runsListAction = defineAction({
+      name: "test.runs_list",
+      summary: "List runs.",
+      capability: "runs:read",
+      http: { method: "GET", path: "/v1/test/runs" },
+      mcp: { readOnly: true },
+      input: z.object({}),
+      output: z.object({ count: z.number() }),
+    });
+    const door = createDoorExecutor({
+      actions: [promoAction, runsListAction],
+      handlers: {
+        "test.promotions_approve": async () => ({ ok: true as const }),
+        "test.runs_list": async () => ({ count: 1 }),
+      },
+    });
+    const bridge = createThermyDoorBridge({ door });
+
+    // Restricted owner cannot execute or approve excluded capabilities.
+    await assert.rejects(
+      () => bridge.executeAction("test.promotions_approve", { runId: "r1" }, restrictedOwner),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    assert.throws(
+      () => bridge.assertCanApproveTool("thermite_test_promotions_approve", restrictedOwner),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Operator cannot approve promotions:approve (prevents saving always rule for ungranted capability).
+    const operatorGrant = createGrantFromProfile({
+      id: "g-op-approve",
+      label: "Operator",
+      profile: "operator",
+      grantedBy: "owner",
+    });
+    assert.throws(
+      () => bridge.assertCanApproveTool("thermite_test_promotions_approve", operatorGrant),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    assert.doesNotThrow(() =>
+      bridge.assertCanApproveTool("thermite_test_runs_list", operatorGrant),
+    );
+    // Unknown thermite_* tools fail closed.
+    assert.throws(
+      () => bridge.assertCanApproveTool("thermite_nonexistent_tool", makeGrant()),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Pre-bound botId fallback works before sessionId is known and clears cleanly on turn end.
+    bridge.bindTurnGrant({ messageId: "m1", botId: "bot_1" }, operatorGrant);
+    const out = await bridge.executeAction("test.runs_list", {}, { botId: "bot_1", sessionId: "" });
+    assert.deepEqual(out, { count: 1 });
+    bridge.clearTurnGrant({ messageId: "m1", botId: "bot_1" });
+    await assert.rejects(
+      () => bridge.executeAction("test.runs_list", {}, { botId: "bot_1", sessionId: "" }),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+  });
+
+  it("loads fxbot-bridge plugin manifest and server.js, wiring Door tools, permissions cards, and cleanup", async () => {
+    const bridgeDir = resolveBridgePluginDir();
+    const manifest = JSON.parse(readFileSync(`${bridgeDir}/plugin.json`, "utf8")) as {
+      name: string;
+      extensions: { "sh.fxbot": { server: string; needs: { permissions: { optional: boolean } } } };
+    };
+    assert.equal(manifest.name, "thermite");
+    assert.equal(manifest.extensions["sh.fxbot"].server, "server.js");
+    assert.equal(manifest.extensions["sh.fxbot"].needs.permissions.optional, true);
+
+    const serverSource = readFileSync(`${bridgeDir}/server.js`, "utf8");
+    assert.equal(/\.\s*(?:route|socket)\s*\(/.test(serverSource), false);
+
+    const promoAction = defineAction({
+      name: "promotions.approve",
+      summary: "Approve a promotion.",
+      capability: "promotions:approve",
+      http: { method: "POST", path: "/v1/promotions/approve" },
+      input: z.object({ runId: z.string(), attemptId: z.string() }),
+      output: z.object({ attemptId: z.string(), runId: z.string(), promoted: z.literal(true) }),
+    });
+    const runsListAction = defineAction({
+      name: "runs.list",
+      summary: "List runs.",
+      capability: "runs:read",
+      http: { method: "GET", path: "/v1/runs" },
+      mcp: { readOnly: true },
+      input: z.object({}),
+      output: z.object({ runs: z.array(z.unknown()) }),
+    });
+    const door = createDoorExecutor({
+      actions: [promoAction, runsListAction],
+      handlers: {
+        "promotions.approve": async () => ({
+          attemptId: "a_1",
+          runId: "r_1",
+          promoted: true as const,
+        }),
+        "runs.list": async () => ({ runs: [] }),
+      },
+    });
+    const doorBridge = createThermyDoorBridge({ door });
+    const operatorGrant = createGrantFromProfile({
+      id: "g-op-bridge",
+      label: "Operator",
+      profile: "operator",
+      grantedBy: "owner",
+    });
+
+    const registeredTools: Array<{
+      name: string;
+      safe?: boolean;
+      idempotent: boolean;
+      execute: (
+        input: unknown,
+        call: { bot: string; session: string; messageId: string },
+      ) => Promise<unknown>;
+    }> = [];
+    const hooks = new Map<string, Array<(ev: unknown) => void>>();
+    const cardListeners = new Set<(card: unknown) => void>();
+    const receivedCards: unknown[] = [];
+    let turnEndCalled = false;
+    let attachedHandle: unknown = null;
+    let detached = false;
+
+    const sym = Symbol.for("thermite.thermy.bridge");
+    const g = globalThis as Record<PropertyKey, unknown>;
+    g[sym] = {
+      doorBridge,
+      onAttached: (h: unknown) => {
+        attachedHandle = h;
+      },
+      onDetached: () => {
+        detached = true;
+      },
+      onPermissionCard: (card: unknown) => {
+        receivedCards.push(card);
+      },
+      onTurnEnd: () => {
+        turnEndCalled = true;
+      },
+    };
+
+    const ac = new AbortController();
+    try {
+      const mod = (await import(`${bridgeDir}/server.js`)) as {
+        default: (fx: unknown) => Promise<() => void>;
+      };
+      const mockPerms = {
+        asks: async () => [],
+        answer: async () => null,
+        on: (fn: (card: unknown) => void) => {
+          cardListeners.add(fn);
+          return () => cardListeners.delete(fn);
+        },
+      };
+      await mod.default({
+        tool: (t: (typeof registeredTools)[number]) => registeredTools.push(t),
+        on: (ev: string, fn: (e: unknown) => void) => {
+          hooks.set(ev, [...(hooks.get(ev) ?? []), fn]);
+        },
+        need: (name: string) => (name === "permissions" ? mockPerms : null),
+        library: { save: async () => ({}) },
+        chats: { newSession: async () => "sess_fx" },
+        signal: ac.signal,
+      });
+    } finally {
+      delete g[sym];
+    }
+
+    assert.ok(attachedHandle);
+    const listTool = registeredTools.find((t) => t.name === "runs_list");
+    const promoTool = registeredTools.find((t) => t.name === "promotions_approve");
+    assert.ok(listTool);
+    assert.ok(promoTool);
+    assert.equal(`thermite_${listTool.name}`.length <= 64, true);
+    assert.equal(listTool.safe, true);
+    assert.equal(promoTool.safe, false);
+
+    // Tool execution enforces callerGrant ∩ thermyGrant cleanly via call context.
+    doorBridge.bindTurnGrant({ sessionId: "s_1", messageId: "m_1", botId: "b_1" }, operatorGrant);
+    const listRes = await listTool.execute({}, { bot: "b_1", session: "s_1", messageId: "m_1" });
+    assert.deepEqual(listRes, { runs: [] });
+    await assert.rejects(
+      () =>
+        promoTool.execute(
+          { runId: "r_1", attemptId: "a_1" },
+          { bot: "b_1", session: "s_1", messageId: "m_1" },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Permissions card and turn.end events forward cleanly.
+    for (const listener of cardListeners) {
+      listener({
+        id: 7,
+        bot: "b_1",
+        session: "s_1",
+        tool: "thermite_promotions_approve",
+        state: "open",
+      });
+    }
+    assert.equal(receivedCards.length, 1);
+    for (const fn of hooks.get("turn.end") ?? []) {
+      fn({ bot: "b_1", session: "s_1", messageId: "m_1" });
+    }
+    assert.equal(turnEndCalled, true);
+
+    // Signal abort cleans up permissions listener and marks handle detached.
+    ac.abort();
+    assert.equal(cardListeners.size, 0);
+    assert.equal(detached, true);
+  });
+
+  it("hydrates fxbot NDJSON turns and live SSE events with Magnesium TraceStep schema", async () => {
+    const ndjson = [
+      JSON.stringify({
+        cursor: 1,
+        type: "turn_start",
+        messageId: "msg_1",
+        input: "Check run_alpha",
+        files: [{ name: "log.txt", type: "text/plain" }],
+      }),
+      JSON.stringify({
+        cursor: 2,
+        type: "reasoning_delta",
+        messageId: "msg_1",
+        delta: "Checking ",
+      }),
+      JSON.stringify({
+        cursor: 3,
+        type: "reasoning_delta",
+        messageId: "msg_1",
+        delta: "run state.",
+      }),
+      JSON.stringify({
+        cursor: 4,
+        type: "tool_start",
+        messageId: "msg_1",
+        id: "call_1",
+        name: "thermite_runs_get",
+        input: { runId: "run_alpha" },
+      }),
+      JSON.stringify({
+        cursor: 5,
+        type: "tool_end",
+        messageId: "msg_1",
+        id: "call_1",
+        name: "thermite_runs_get",
+        content: '{"status":"running"}',
+        isError: false,
+      }),
+      JSON.stringify({
+        cursor: 6,
+        type: "text_delta",
+        messageId: "msg_1",
+        delta: "Run is healthy.",
+      }),
+      JSON.stringify({ cursor: 7, type: "turn_end", messageId: "msg_1", stopReason: "end_turn" }),
+    ].join("\n");
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`${ndjson}\n`));
+      },
+    });
+    const rawTurns = await drainFxbotStreamToTurns(stream, 7);
+    assert.equal(rawTurns.length, 1);
+    const firstTurn = rawTurns[0];
+    assert.ok(firstTurn);
+    const hydrated = mapFxbotTurnToThermyTurn(firstTurn);
+    assert.equal(hydrated.id, "msg_1");
+    assert.equal(hydrated.userText, "Check run_alpha");
+    assert.deepEqual(hydrated.files, ["log.txt"]);
+    assert.equal(hydrated.reply, "Run is healthy.");
+    assert.equal(hydrated.done, true);
+    assert.equal(hydrated.steps?.length, 2);
+    for (const step of hydrated.steps ?? []) {
+      assert.doesNotThrow(() => ThermyChatStepSchema.parse(step));
+    }
+    assert.equal(hydrated.steps?.[0]?.type, "reasoning");
+    assert.equal(hydrated.steps?.[1]?.type, "tool");
+
+    // Legacy incompatible step shape is rejected by ThermyChatStepSchema.
+    assert.throws(() => ThermyChatStepSchema.parse({ id: "s1", kind: "tool", label: "Legacy" }));
+
+    // Live SSE line translator emits UI-compatible turn/step/delta/done events with durationMs.
+    let clockMs = 1000;
+    const translate = createFxbotStreamLineTranslator(() => clockMs);
+    const evStart = translate("sess_1", {
+      type: "turn_start",
+      messageId: "msg_2",
+      input: "Hi",
+    });
+    assert.equal(evStart[0]?.event, "turn");
+    assert.equal((evStart[0]?.data.turn as { id?: string } | undefined)?.id, "msg_2");
+
+    const evToolStart = translate("sess_1", {
+      type: "tool_start",
+      messageId: "msg_2",
+      id: "c1",
+      name: "thermite_runs_list",
+    });
+    assert.equal(evToolStart[0]?.event, "step");
+    clockMs = 1250;
+    const evToolEnd = translate("sess_1", {
+      type: "tool_end",
+      messageId: "msg_2",
+      id: "c1",
+      name: "thermite_runs_list",
+      content: "[]",
+      isError: false,
+    });
+    const endedStep = evToolEnd[0]?.data.step as {
+      type: string;
+      done: boolean;
+      durationMs: number;
+    };
+    assert.equal(endedStep.type, "tool");
+    assert.equal(endedStep.done, true);
+    assert.equal(endedStep.durationMs, 250);
+
+    const evEnd = translate("sess_1", {
+      type: "turn_end",
+      messageId: "msg_2",
+      stopReason: "end_turn",
+    });
+    assert.equal(
+      evEnd.some((e) => e.event === "turn" && (e.data.turn as { done: boolean }).done),
+      true,
+    );
+    assert.equal(
+      evEnd.some((e) => e.event === "done"),
+      true,
+    );
+  });
+
+  it("handles /models locally, preserves Anthropic thinking signatures + OAuth Bearer, supports chatgpt_plan/grok_plan/vertex, blocks SSRF redirects, and enforces dailySpendCapUsd", async () => {
+    const publicIp = [93, 184, 216, 34].join(".");
+    const imdsIp = [169, 254, 169, 254].join(".");
+    const recorded: Array<Record<string, unknown>> = [];
+    let upstreamCalls = 0;
+
+    const providers = new Map<string, ProviderRecord>([
+      [
+        "anth_oauth",
+        {
+          id: "anth_oauth",
+          kind: "anthropic",
+          name: "Anthropic OAuth",
+          authKind: "claude_subscription",
+          apiShape: "anthropic_messages",
+          baseUrl: "https://api.anthropic.com",
+          headers: {},
+          config: { defaultModel: "claude-sonnet-4-5" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "codex_plan",
+        {
+          id: "codex_plan",
+          kind: "openai-chatgpt",
+          name: "ChatGPT Plan",
+          authKind: "chatgpt_plan",
+          apiShape: "plan",
+          baseUrl: null,
+          headers: {},
+          config: { defaultModel: "gpt-6.2-sol" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "grok_sub",
+        {
+          id: "grok_sub",
+          kind: "grok",
+          name: "Grok Plan",
+          authKind: "grok_plan",
+          apiShape: "plan",
+          baseUrl: null,
+          headers: {},
+          config: { defaultModel: "grok-3" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      [
+        "vertex_main",
+        {
+          id: "vertex_main",
+          kind: "vertex",
+          name: "Vertex AI",
+          authKind: "service_account",
+          apiShape: "openai_chat",
+          baseUrl: null,
+          headers: {},
+          config: {
+            projectId: "demo-proj",
+            location: "us-central1",
+            defaultModel: "google/gemini-2.5-pro",
+          },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    ]);
+
+    // Vertex baseUrl resolves cleanly without throwing VALIDATION_ERROR.
+    const vertexProvider = providers.get("vertex_main");
+    assert.ok(vertexProvider);
+    assert.equal(
+      resolveProviderBaseUrl(vertexProvider),
+      "https://us-central1-aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-central1/endpoints/openapi",
+    );
+
+    const providerStore = {
+      getProvider: async (id: string) => providers.get(id) ?? null,
+      resolveCredentials: async (id: string) => {
+        if (id === "anth_oauth") return { accessToken: "oauth-token-123" };
+        if (id === "codex_plan") return { accessToken: "codex-tok", accountId: "acct_codex_9" };
+        if (id === "grok_sub") return { accessToken: "grok-tok", accountId: "uid_grok_7" };
+        return { accessToken: "vertex-tok" };
+      },
+    } as unknown as ProviderStore;
+
+    const llmStore = {
+      record: (rec: Record<string, unknown>) => {
+        recorded.push(rec);
+      },
+      flush: async () => undefined,
+    } as unknown as LlmExchangeStore;
+
+    const capturedAnthReqs: Array<{
+      url: string;
+      headers: Headers;
+      body: Record<string, unknown>;
+    }> = [];
+    const capturedPlanReqs: Array<{
+      url: string;
+      headers: Headers;
+      body: Record<string, unknown>;
+    }> = [];
+    let currentCap: number | null = null;
+    let spentToday = 0;
+
+    let clockMs = 1_700_000_000_000;
+    const llmFetch = createThermyLlmFetch({
+      providerStore,
+      llmStore,
+      resolveHost: async () => [publicIp],
+      getEffort: async () => "medium",
+      getDailySpendCapUsd: async () => currentCap,
+      getDailySpendUsd: async () => spentToday,
+      now: () => clockMs,
+      baseFetch: async (url, init) => {
+        upstreamCalls += 1;
+        const u = String(url);
+        const h = new Headers(init?.headers);
+
+        // Redirect test targets
+        if (u === "https://redirect.example.com/mcp") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: `http://${imdsIp}/latest/meta-data/` },
+          });
+        }
+        if (u === "https://api.anthropic.com/v1/messages") {
+          const parsedBody = JSON.parse(
+            typeof init?.body === "string"
+              ? init.body
+              : new TextDecoder().decode(init?.body as Uint8Array),
+          ) as Record<string, unknown>;
+          capturedAnthReqs.push({ url: u, headers: h, body: parsedBody });
+          clockMs += 50;
+          const sse = [
+            `data: ${JSON.stringify({ type: "message_start", message: { id: "msg_a1", model: "claude-sonnet-4-5", usage: { input_tokens: 120, cache_read_input_tokens: 40 } } })}`,
+            `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } })}`,
+            `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Step 1" } })}`,
+            `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_preserved_xyz" } })}`,
+            `data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}`,
+            `data: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "thermite_runs_list" } })}`,
+            `data: ${JSON.stringify({ type: "content_block_stop", index: 1 })}`,
+            `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 30 } })}`,
+            `data: ${JSON.stringify({ type: "message_stop" })}`,
+          ].join("\n\n");
+          return new Response(`${sse}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (
+          u === "https://chatgpt.com/backend-api/codex/responses" ||
+          u === "https://cli-chat-proxy.grok.com/v1/responses"
+        ) {
+          const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          capturedPlanReqs.push({ url: u, headers: h, body: parsedBody });
+          clockMs += 40;
+          const sse = [
+            `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_1", model: parsedBody.model } })}`,
+            `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello from plan" })}`,
+            `data: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 200, output_tokens: 50, input_tokens_details: { cached_tokens: 25 }, output_tokens_details: { reasoning_tokens: 10 } } } })}`,
+          ].join("\n\n");
+          return new Response(`${sse}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    // 1. GET .../models returns locally with 0 upstream calls and 0 telemetry rows.
+    const modelsRes = await llmFetch(`${buildThermyProviderBaseUrl("anth_oauth")}/models`, {
+      method: "GET",
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = (await modelsRes.json()) as { object: string; data: Array<{ id: string }> };
+    assert.equal(modelsJson.object, "list");
+    assert.equal(modelsJson.data[0]?.id, "claude-sonnet-4-5");
+    assert.equal(upstreamCalls, 0);
+    assert.equal(recorded.length, 0);
+
+    // 2. Anthropic OAuth Bearer preserved + thinking signature survives into turn 2!
+    const anthUrl = `${buildThermyProviderBaseUrl("anth_oauth")}/chat/completions`;
+    const r1 = await llmFetch(anthUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${THERMY_MANAGED_SENTINEL_KEY}`,
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-5",
+        messages: [{ role: "user", content: "List runs" }],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    assert.equal(capturedAnthReqs[0]?.headers.get("authorization"), "Bearer oauth-token-123");
+    assert.equal(capturedAnthReqs[0]?.headers.get("x-api-key"), null);
+
+    const r2 = await llmFetch(anthUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-5",
+        messages: [
+          { role: "user", content: "List runs" },
+          {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              {
+                id: "toolu_1",
+                type: "function",
+                function: { name: "thermite_runs_list", arguments: "{}" },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "toolu_1", content: "[]" },
+        ],
+      }),
+    });
+    await r2.text();
+    const secondMessages = capturedAnthReqs[1]?.body.messages as Array<{
+      role: string;
+      content: Array<{ type: string; signature?: string }>;
+    }>;
+    const assistantMsg = secondMessages.find((m) => m.role === "assistant");
+    assert.ok(
+      assistantMsg?.content.some(
+        (b) => b.type === "thinking" && b.signature === "sig_preserved_xyz",
+      ),
+      "expected persisted Anthropic thinking signature across turns",
+    );
+
+    // 3. chatgpt_plan + grok_plan use Responses API + plan headers and capture real SSE telemetry.
+    const codexRes = await llmFetch(
+      `${buildThermyProviderBaseUrl("codex_plan")}/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          messages: [{ role: "user", content: "Hi" }],
+        }),
+      },
+    );
+    const codexSse = await codexRes.text();
+    assert.ok(codexSse.includes("Hello from plan"));
+    assert.equal(capturedPlanReqs[0]?.url, "https://chatgpt.com/backend-api/codex/responses");
+    assert.equal(capturedPlanReqs[0]?.headers.get("chatgpt-account-id"), "acct_codex_9");
+    const codexTelemetry = recorded.at(-1);
+    assert.equal(codexTelemetry?.modelId, "gpt-6.2-sol");
+    assert.equal(codexTelemetry?.tokensIn, 200);
+    assert.equal(codexTelemetry?.tokensOut, 50);
+    assert.equal(codexTelemetry?.cacheReadTokens, 25);
+    assert.equal(codexTelemetry?.reasoningTokens, 10);
+    assert.equal(codexTelemetry?.stopReason, "stop");
+
+    const grokRes = await llmFetch(`${buildThermyProviderBaseUrl("grok_sub")}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "grok-3",
+        messages: [{ role: "user", content: "Hi" }],
+      }),
+    });
+    await grokRes.text();
+    assert.equal(capturedPlanReqs[1]?.url, "https://cli-chat-proxy.grok.com/v1/responses");
+    assert.equal(capturedPlanReqs[1]?.headers.get("x-userid"), "uid_grok_7");
+    assert.equal(capturedPlanReqs[1]?.headers.get("x-grok-user-id"), "uid_grok_7");
+
+    // 4. SSRF redirect to IMDS is blocked on non-bridge GET & POST.
+    await assert.rejects(
+      () => llmFetch("https://redirect.example.com/mcp", { method: "GET" }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    await assert.rejects(
+      () =>
+        llmFetch("https://redirect.example.com/mcp", {
+          method: "POST",
+          body: JSON.stringify({ jsonrpc: "2.0" }),
+        }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+
+    // 5. dailySpendCapUsd rejects with RATE_LIMITED (429) once reached.
+    currentCap = 0.25;
+    spentToday = 0.3;
+    const callsBeforeCap = upstreamCalls;
+    await assert.rejects(
+      () =>
+        llmFetch(`${buildThermyProviderBaseUrl("codex_plan")}/chat/completions`, {
+          method: "POST",
+          body: JSON.stringify({ model: "gpt-6.2-sol", messages: [] }),
+        }),
+      (err) => isThermiteError(err) && err.code === "RATE_LIMITED" && err.status === 429,
+    );
+    assert.equal(upstreamCalls, callsBeforeCap);
+  });
+
+  it("fails closed when SecretsStore.deriveSubkey is missing in FxbotInProcessBackend", async () => {
+    const door = createDoorExecutor({ actions: [], handlers: {} });
+    const badBackend = createFxbotInProcessBackend({
+      databaseUrl: "postgres://invalid:invalid@127.0.0.1:1/unused",
+      secrets: {
+        get: async () => null,
+        set: async () => undefined,
+        forPlugin: () => ({ get: async () => null, set: async () => undefined }),
+      } as unknown as SecretsStore,
+      llmBridge: {
+        providerStore: {
+          getProvider: async () => null,
+          resolveCredentials: async () => ({}),
+        } as unknown as ProviderStore,
+      },
+      doorBridge: createThermyDoorBridge({ door }),
+    });
+    const status = await badBackend.status("owner");
+    assert.equal(status.ready, false);
+    assert.match(status.degradedReason ?? "", /deriveSubkey/);
+    await assert.rejects(
+      () => badBackend.listSessions("owner"),
+      (err) => isThermiteError(err) && err.code === "INTERNAL",
+    );
+
+    // MCP enable checks URL SSRF BEFORE package allowlist, and Browse catalog merges uninstalled plugins.
+    const publicIp = [93, 184, 216, 34].join(".");
+    const imdsIp = [169, 254, 169, 254].join(".");
+    const installedList = [
+      {
+        id: "p_perm",
+        name: "permissions",
+        kind: "package" as const,
+        enabled: true,
+        status: "running",
+      },
+      {
+        id: "p_bridge",
+        name: "thermite",
+        kind: "package" as const,
+        enabled: true,
+        status: "running",
+      },
+      {
+        id: "mcp_ok",
+        name: "custom-mcp-docs",
+        kind: "mcp" as const,
+        enabled: false,
+        status: "disabled",
+        url: "https://mcp.example.com/sse",
+      },
+      {
+        id: "mcp_bad",
+        name: "evil-mcp",
+        kind: "mcp" as const,
+        enabled: false,
+        status: "disabled",
+        url: `https://${imdsIp}/latest/meta-data`,
+      },
+    ];
+    const merged = mergeFxbotPluginCatalog(installedList);
+    assert.equal(merged.find((p) => p.name === "Thermite Bridge")?.installed, true);
+    assert.equal(merged.find((p) => p.id === "guard")?.installed, false);
+    assert.equal(merged.find((p) => p.id === "guard")?.status, "available");
+    assert.equal(merged.find((p) => p.id === "mcp_ok")?.kind, "mcp");
+
+    const allowedMcp = await validateBotPluginToggle("mcp_ok", true, installedList, {
+      resolveHost: async () => [publicIp],
+    });
+    assert.equal(allowedMcp.id, "mcp_ok");
+    await assert.rejects(
+      () => validateBotPluginToggle("mcp_bad", true, installedList),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    await assert.rejects(
+      () => validateBotPluginToggle("thermite-bridge", false, installedList),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+  });
+
+  it("emits only valid NeedResolution inbox actions, filters resolved items from inbox, degrades on 0 providers, preserves installed plugins on disable, isolates session_owners, allows 5 MiB upload via REST, and parses isEnvTruthy", async () => {
+    // 1. Valid NeedResolution actions across every NeedState kind (zero "reject" or "acknowledge")
+    const validResolutions = new Set<NeedResolution>([
+      "approve",
+      "decline",
+      "override",
+      "resume",
+      "dismiss",
+    ]);
+    const kinds: NeedState["kind"][] = [
+      "approval",
+      "audit_hold",
+      "audit_timeout",
+      "infra_paused",
+      "build_loop",
+      "goal_stalled",
+      "worker_blocked",
+      "planner_failed",
+      "research_oscillation",
+      "research_question_proposal",
+    ];
+    for (const kind of kinds) {
+      const actions = defaultInboxActions({
+        needId: `n_${kind}`,
+        runId: "run_1",
+        kind,
+        scope: kind === "worker_blocked" ? { goalId: "g1" } : {},
+        status: "open",
+        summary: kind,
+        openedAt: 1,
+      });
+      assert.ok(actions.length > 0);
+      for (const act of actions) {
+        assert.ok(
+          validResolutions.has(act.resolution),
+          `invalid resolution "${act.resolution}" for kind "${kind}"`,
+        );
+      }
+    }
+
+    // 2. isEnvTruthy accepts 1|true|yes (case-insensitive)
+    assert.equal(isEnvTruthy("1"), true);
+    assert.equal(isEnvTruthy("true"), true);
+    assert.equal(isEnvTruthy("TRUE"), true);
+    assert.equal(isEnvTruthy("yes"), true);
+    assert.equal(isEnvTruthy(" YES "), true);
+    assert.equal(isEnvTruthy("0"), false);
+    assert.equal(isEnvTruthy("false"), false);
+    assert.equal(isEnvTruthy("no"), false);
+    assert.equal(isEnvTruthy(undefined), false);
+
+    // 3. 0-provider degraded status + fallback to defaultModel when configured + inbox open filter + session isolation + installed tracking
+    const nowMs = 1_700_000_200_000;
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    let mockProviders: ProviderRecord[] = [];
+    const providerStore = {
+      listProviders: async () => mockProviders,
+      getWorkspaceDefaultProviderId: async () => mockProviders[0]?.id ?? null,
+    } as unknown as ProviderStore;
+
+    const sample = makeSampleState();
+    const stateWithResolved: ControlState = {
+      ...sample,
+      needs: {
+        ...sample.needs,
+        need_done_3: {
+          needId: "need_done_3",
+          runId: "run_alpha",
+          kind: "approval",
+          scope: {},
+          status: "resolved",
+          resolution: "approve",
+          summary: "Already resolved promotion",
+          openedAt: 1_700_000_060_000,
+        },
+      },
+    };
+    const backend = createStubThermyBackend({ now: () => nowMs });
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => stateWithResolved,
+      providerStore,
+      backend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const ownerAuth = { principalId: "owner", grant: makeGrant(), nowMs };
+      const bobAuth = { principalId: "user:bob", grant: makeGrant(), nowMs };
+
+      // 0 providers -> ready: false with degradedReason
+      const status0 = (await door.execute("thermy.status", {}, ownerAuth)) as {
+        ready: boolean;
+        degradedReason?: string;
+        model?: string;
+      };
+      assert.equal(status0.ready, false);
+      assert.equal(
+        status0.degradedReason,
+        "Connect a model provider in Setup › Providers to start chatting.",
+      );
+
+      // 1 enabled provider -> ready: true + fallback defaultModel
+      mockProviders = [
+        {
+          id: "prov_1",
+          kind: "openai",
+          name: "OpenAI",
+          authKind: "api_key",
+          apiShape: "openai_chat",
+          baseUrl: "https://api.openai.com/v1",
+          headers: {},
+          config: { defaultModel: "gpt-5" },
+          enabled: true,
+          hasSecret: true,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ];
+      const status1 = (await door.execute("thermy.status", {}, ownerAuth)) as {
+        ready: boolean;
+        degradedReason?: string;
+        model?: string;
+        providerId?: string;
+      };
+      assert.equal(status1.ready, true);
+      assert.equal(status1.degradedReason, undefined);
+      assert.equal(status1.model, "gpt-5");
+      assert.equal(status1.providerId, "prov_1");
+
+      // inbox_list(filter: "inbox") excludes resolved needs even with archived=false overlay
+      await door.execute(
+        "thermy.inbox_update",
+        { ids: ["need_done_3"], archived: false, unread: true },
+        ownerAuth,
+      );
+      const inbox = (await door.execute("thermy.inbox_list", { filter: "inbox" }, ownerAuth)) as {
+        items: Array<{ id: string; status: string }>;
+      };
+      assert.equal(
+        inbox.items.some((i) => i.id === "need_done_3"),
+        false,
+      );
+
+      // StubThermyBackend tracks installed separately from enabled (disabling keeps installed: true)
+      await door.execute(
+        "thermy.bot_plugins_set_enabled",
+        { pluginId: "guard", enabled: true },
+        ownerAuth,
+      );
+      await door.execute(
+        "thermy.bot_plugins_set_enabled",
+        { pluginId: "guard", enabled: false },
+        ownerAuth,
+      );
+      const pluginsRes = (await door.execute("thermy.bot_plugins_list", {}, ownerAuth)) as {
+        plugins: Array<{ id: string; installed: boolean; enabled: boolean; status: string }>;
+      };
+      const guard = pluginsRes.plugins.find((p) => p.id === "guard");
+      assert.equal(guard?.installed, true);
+      assert.equal(guard?.enabled, false);
+      assert.equal(guard?.status, "disabled");
+
+      // session_owners enforces principal isolation + attachment upload & send roundtrip
+      const sent = (await door.execute(
+        "thermy.send",
+        {
+          text: "Inspect attachment",
+          files: [{ id: "lib_1", name: "report.md", type: "text/markdown" }],
+        },
+        ownerAuth,
+      )) as { sessionId: string };
+      await assert.rejects(
+        () => door.execute("thermy.session_get", { sessionId: sent.sessionId }, bobAuth),
+        (err) => isThermiteError(err) && err.code === "NOT_FOUND",
+      );
+      await assert.rejects(
+        () => door.execute("thermy.send", { sessionId: sent.sessionId, text: "hijack" }, bobAuth),
+        (err) => isThermiteError(err) && err.code === "NOT_FOUND",
+      );
+
+      // REST /v1/plugins/thermy/library/upload accepts payloads > 2 MiB (e.g. 2.5 MiB raw -> ~3.3 MiB JSON)
+      const rest = createRestHandler({
+        door,
+        sql: baseSql,
+        pluginHost: host,
+        natsUrl: "nats://127.0.0.1:4222",
+        wsFallbackUrl: "ws://127.0.0.1:8800/nats",
+        noAuthLoopback: true,
+        now: () => nowMs,
+      });
+      const bigRaw = Buffer.alloc(2_500_000, 0x61); // 2.5 MiB raw -> ~3.33 MiB base64 JSON (> 2 MiB MAX_BODY)
+      const jsonPayload = JSON.stringify({
+        name: "large.txt",
+        contentType: "text/plain",
+        contentBase64: bigRaw.toString("base64"),
+      });
+      const req = Object.assign(Readable.from([Buffer.from(jsonPayload, "utf8")]), {
+        method: "POST",
+        url: "/v1/plugins/thermy/library/upload",
+        headers: { "content-type": "application/json", host: "127.0.0.1:8800" },
+        socket: { remoteAddress: "127.0.0.1" },
+      });
+      let resStatus = 0;
+      const chunks: Buffer[] = [];
+      const res = {
+        statusCode: 200,
+        setHeader: () => undefined,
+        writeHead: (code: number) => {
+          resStatus = code;
+        },
+        write: (c: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          return true;
+        },
+        end: (c?: Buffer | string) => {
+          if (c) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        },
+        on: () => undefined,
+      };
+      await rest(req as never, res as never);
+      assert.equal(resStatus, 201);
+      const parsedUp = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        item: { sizeBytes: number };
+      };
+      assert.equal(parsedUp.item.sizeBytes, 2_500_000);
     } finally {
       await host.unload("thermy");
     }

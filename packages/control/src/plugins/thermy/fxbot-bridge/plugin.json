@@ -1,0 +1,16 @@
+{
+  "name": "thermite",
+  "version": "1.0.0",
+  "description": "In-process Thermite Control Door bridge for Thermy.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "sh.fxbot": {
+      "server": "server.js",
+      "needs": {
+        "permissions": {
+          "optional": true
+        }
+      }
+    }
+  }
+}

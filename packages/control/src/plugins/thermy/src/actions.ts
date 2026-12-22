@@ -13,13 +13,24 @@ export const ThermyRouteContextSchema = z.object({
   machineId: z.string().max(128).optional(),
 });
 
-export const ThermyChatStepSchema = z.object({
-  id: z.string(),
-  kind: z.string(),
-  label: z.string(),
-  detail: z.string().optional(),
-  status: z.string().optional(),
-});
+export const ThermyChatStepSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("reasoning"),
+    id: z.string().optional(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("tool"),
+    id: z.string(),
+    name: z.string(),
+    done: z.boolean(),
+    error: z.boolean().optional(),
+    input: z.unknown().optional(),
+    inputPreview: z.string().optional(),
+    output: z.string().optional(),
+    durationMs: z.number().nonnegative().optional(),
+  }),
+]);
 
 export const ThermyChatTurnSchema = z.object({
   id: z.string(),
@@ -76,8 +87,16 @@ export const ThermyConfigSchema = z.object({
   dailySpendCapUsd: z.number().nonnegative().nullable().optional(),
 });
 
+export const ThermyInboxResolutionSchema = z.enum([
+  "approve",
+  "decline",
+  "override",
+  "resume",
+  "dismiss",
+]);
+
 export const ThermyInboxActionSchema = z.object({
-  resolution: z.string(),
+  resolution: ThermyInboxResolutionSchema,
   label: z.string(),
   primary: z.boolean().optional(),
 });

@@ -65,6 +65,7 @@ import {
 } from "../packages/control/src/plugins/notebooks/src/index.ts";
 import {
   createThermyPlugin,
+  isEnvTruthy,
   THERMY_PLUGIN_MANIFEST,
 } from "../packages/control/src/plugins/thermy/src/index.ts";
 import {
@@ -740,9 +741,7 @@ const loadDevWebPlugin = async () => {
     description: webPlugin.manifest.description,
   };
 };
-const thermyDisabled =
-  process.env.THERMITE_DISABLE_THERMY === "1" ||
-  process.env.THERMITE_DISABLE_THERMY?.toLowerCase() === "true";
+const thermyDisabled = isEnvTruthy(process.env.THERMITE_DISABLE_THERMY);
 const loadDevThermyPlugin = async () => {
   if (!secretsRef) throw new Error("Secrets store not ready.");
   const thermyDatabaseUrl = process.env.THERMITE_THERMY_DATABASE_URL?.trim() || undefined;
@@ -751,6 +750,15 @@ const loadDevThermyPlugin = async () => {
     getDoor: () => doorRef,
     ...(providerStoreRef ? { providerStore: providerStoreRef } : {}),
     ...(providerAuthCoordRef ? { authCoordinator: providerAuthCoordRef } : {}),
+    getDailySpendUsd: async (dayStartMs) => {
+      const [row] = await sql`
+        SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total
+        FROM thermite_llm_requests
+        WHERE role = 'thermy' AND started_at_ms >= ${dayStartMs}
+      `;
+      const total = Number(row?.total ?? 0);
+      return Number.isFinite(total) ? total : 0;
+    },
     secrets: secretsRef,
     ...(thermyDatabaseUrl ? { thermyDatabaseUrl } : {}),
     dataDir: join(tempDir, "thermy"),

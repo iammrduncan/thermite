@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PolicyGrant } from "@thermite/core/policy";
+import type { ThermyDoorBridge } from "./door-bridge.ts";
 
 export type ThermyPermissionMode = "ask" | "auto" | "yolo";
 export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
@@ -62,13 +63,23 @@ export type ThermyRouteContext = Readonly<{
   machineId?: string;
 }>;
 
-export type ThermyChatStep = Readonly<{
-  id: string;
-  kind: string;
-  label: string;
-  detail?: string;
-  status?: string;
-}>;
+export type ThermyChatStep =
+  | Readonly<{
+      type: "reasoning";
+      id?: string;
+      text: string;
+    }>
+  | Readonly<{
+      type: "tool";
+      id: string;
+      name: string;
+      done: boolean;
+      error?: boolean;
+      input?: unknown;
+      inputPreview?: string;
+      output?: string;
+      durationMs?: number;
+    }>;
 
 export type ThermyChatTurn = Readonly<{
   id: string;
@@ -171,7 +182,7 @@ export type ThermyBotPluginItem = Readonly<{
 }>;
 
 export type ThermyStreamEvent = Readonly<{
-  event: "ready" | "turn" | "delta" | "step" | "permission" | "status" | "ping";
+  event: "ready" | "turn" | "delta" | "step" | "permission" | "status" | "done" | "error" | "ping";
   data: Readonly<Record<string, unknown>>;
 }>;
 
@@ -272,7 +283,7 @@ export type ThermyBackend = Readonly<{
   close(opts?: { timeoutMs?: number }): Promise<void>;
 }>;
 
-const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
+export const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
   ThermyBotPluginItem,
   "enabled" | "installed" | "status"
 >[] = [
@@ -385,11 +396,7 @@ const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
 export type StubThermyBackendOptions = Readonly<{
   now?: () => number;
   degradedReason?: string;
-  onToolCall?: (
-    tool: string,
-    input: Record<string, unknown>,
-    callerGrant: PolicyGrant,
-  ) => Promise<unknown>;
+  doorBridge?: ThermyDoorBridge;
 }>;
 
 /**
@@ -421,6 +428,7 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
   const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
   const library = new Map<string, StoredLibrary>();
+  const pluginInstalled = new Set<string>(["permissions", "thermite-bridge"]);
   const pluginEnabled = new Map<string, boolean>([
     ["permissions", true],
     ["thermite-bridge", true],
@@ -595,10 +603,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       };
     },
 
-    async resolvePermission({ ownerPrincipalId, askId, answer }) {
+    async resolvePermission({ ownerPrincipalId, callerGrant, askId, answer }) {
       const existing = asks.get(askId);
       if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
         throw new ThermiteError("NOT_FOUND", `Permission ask "${askId}" not found.`);
+      }
+      if ((answer === "once" || answer === "always") && opts?.doorBridge) {
+        opts.doorBridge.assertCanApproveTool(existing.tool, callerGrant, now());
       }
       const nextState =
         answer === "deny"
@@ -622,7 +633,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       }
       emit(ownerPrincipalId, existing.sessionId, {
         event: "permission",
-        data: { askId, answer, state: nextState },
+        data: {
+          ask: { ...existing, state: nextState },
+          sessionId: existing.sessionId,
+          askId,
+          answer,
+          state: nextState,
+        },
       });
       return { ok: true, askId, answer, savedRule };
     },
@@ -746,12 +763,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
 
     async listBotPlugins() {
       return DEFAULT_ALLOWLISTED_PLUGIN_CATALOG.map((p) => {
+        const installed = p.core || pluginInstalled.has(p.id);
         const enabled = p.core ? true : Boolean(pluginEnabled.get(p.id));
         return {
           ...p,
           enabled,
-          installed: p.core || enabled,
-          status: enabled ? "running" : "available",
+          installed,
+          status: enabled ? "running" : installed ? "disabled" : "available",
         };
       });
     },
@@ -769,6 +787,9 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
           "FORBIDDEN",
           `Core Thermy bot plugin "${normalized}" cannot be disabled.`,
         );
+      }
+      if (enabled) {
+        pluginInstalled.add(normalized);
       }
       pluginEnabled.set(normalized, enabled);
       return { pluginId: normalized, enabled, status: enabled ? "running" : "disabled" };

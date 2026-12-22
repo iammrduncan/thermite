@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import type { ActionDef, DoorExecutor } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import {
   type Capability,
   capabilityMatches,
+  checkPolicyAccess,
+  isGrantActive,
   isInternalPrincipal,
   type PolicyGrant,
   type PolicyScope,
@@ -14,6 +17,10 @@ import {
 } from "../../../providers/ssrf.ts";
 
 export const THERMY_AGENT_PRINCIPAL_ID = "agent:thermy" as const;
+
+const TOOL_PREFIX = "thermite_";
+const MAX_FX_TOOL_NAME_LEN = 64;
+const MAX_FX_TOOL_SUFFIX_LEN = MAX_FX_TOOL_NAME_LEN - TOOL_PREFIX.length;
 
 /**
  * Explicit ceiling of capabilities Thermy's in-process Door tool bridge may ever exercise.
@@ -123,7 +130,8 @@ function earliestIso(a?: string, b?: string): string | undefined {
 /**
  * Computes `effectiveGrant = callerGrant ∩ thermyGrant` to eliminate confused-deputy
  * privilege escalation (e.g., an `operator` cannot use Thermy to approve promotions or
- * mutate settings beyond their own grant).
+ * mutate settings beyond their own grant). Respects and merges `excludedCapabilities`
+ * from both grants so an explicitly excluded capability is never restored.
  */
 export function intersectPolicyGrants(
   callerGrant: PolicyGrant,
@@ -133,9 +141,20 @@ export function intersectPolicyGrants(
   const revoked = Boolean(callerGrant.revoked || thermyGrant.revoked);
   const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
 
+  const mergedExcluded: Capability[] = [];
+  for (const ex of [
+    ...(callerGrant.excludedCapabilities ?? []),
+    ...(thermyGrant.excludedCapabilities ?? []),
+  ]) {
+    if (!mergedExcluded.includes(ex)) {
+      mergedExcluded.push(ex);
+    }
+  }
+
   const intersectedCaps: Capability[] = [];
   for (const cap of thermyGrant.capabilities) {
     if (cap === "*" || cap === "plugin:*" || cap.startsWith("thermy:")) continue;
+    if (mergedExcluded.some((ex) => capabilityMatches(ex, cap, mOpts))) continue;
     const callerAllows = callerGrant.capabilities.some((cc) => capabilityMatches(cc, cap, mOpts));
     if (callerAllows) {
       intersectedCaps.push(cap);
@@ -150,12 +169,19 @@ export function intersectPolicyGrants(
     label: `Thermy effective grant (${callerGrant.label})`,
     principalKind: "delegated_agent",
     capabilities: intersectedCaps,
+    ...(mergedExcluded.length ? { excludedCapabilities: mergedExcluded } : {}),
     grantedBy: callerGrant.grantedBy,
     ...(scope ? { scope } : {}),
     ...(expiresAt ? { expiresAt } : {}),
     ...(revoked ? { revoked: true } : {}),
   };
 }
+
+export type ThermyToolCallContext = Readonly<{
+  sessionId?: string;
+  messageId?: string;
+  botId?: string;
+}>;
 
 export type ThermyDoorToolSpec = Readonly<{
   name: string;
@@ -186,13 +212,38 @@ export type ThermyDoorBridgeOptions = Readonly<{
 export type ThermyDoorBridge = Readonly<{
   bindSessionGrant(sessionId: string, callerGrant: PolicyGrant): void;
   clearSessionGrant(sessionId: string): void;
+  bindTurnGrant(ctx: ThermyToolCallContext, callerGrant: PolicyGrant): void;
+  clearTurnGrant(ctx: ThermyToolCallContext): void;
+  clearAllGrants(): void;
   getEffectiveGrant(callerGrant: PolicyGrant): PolicyGrant;
-  executeAction(actionName: string, rawInput: unknown, callerGrant: PolicyGrant): Promise<unknown>;
+  getActionForTool(toolName: string): ActionDef | null;
+  assertCanApproveTool(toolName: string, callerGrant: PolicyGrant, nowMs?: number): void;
+  executeAction(
+    actionName: string,
+    rawInput: unknown,
+    callerGrantOrCall: PolicyGrant | ThermyToolCallContext,
+  ): Promise<unknown>;
   buildTools(): ThermyDoorToolSpec[];
 }>;
 
-function toToolName(actionName: string): string {
-  return `thermite_${actionName.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+export function toThermyToolSuffix(actionName: string): string {
+  const normalized = actionName
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_|_$/g, "");
+  const base = normalized || "action";
+  if (base.length <= MAX_FX_TOOL_SUFFIX_LEN) return base;
+  const hash = createHash("sha256").update(actionName).digest("hex").slice(0, 6);
+  return `${base.slice(0, MAX_FX_TOOL_SUFFIX_LEN - 7)}_${hash}`;
+}
+
+export function toThermyToolName(actionName: string): string {
+  return `${TOOL_PREFIX}${toThermyToolSuffix(actionName)}`;
+}
+
+function isPolicyGrant(value: PolicyGrant | ThermyToolCallContext): value is PolicyGrant {
+  return Array.isArray((value as PolicyGrant).capabilities);
 }
 
 function toJsonSchema(schema: z.ZodType): Record<string, unknown> {
@@ -225,19 +276,107 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const now = opts.now ?? (() => Date.now());
   const baseGrant = opts.thermyGrant ?? createThermyBaseGrant();
   const sessionGrants = new Map<string, PolicyGrant>();
+  const messageGrants = new Map<string, PolicyGrant>();
+  const botGrants = new Map<string, PolicyGrant>();
+  const activeTurnsBySession = new Map<string, Set<string>>();
+  const activeTurnsByBot = new Map<string, Set<string>>();
 
   const getEffectiveGrant = (callerGrant: PolicyGrant): PolicyGrant =>
     intersectPolicyGrants(callerGrant, baseGrant, opts.resolveInstalledPluginPrefixes?.());
 
+  const resolveBoundGrant = (ctx: ThermyToolCallContext): PolicyGrant | undefined => {
+    if (ctx.messageId) {
+      const byMsg = messageGrants.get(ctx.messageId);
+      if (byMsg) return byMsg;
+    }
+    if (ctx.sessionId) {
+      const bySession = sessionGrants.get(ctx.sessionId);
+      if (bySession) return bySession;
+    }
+    if (ctx.botId) {
+      const byBot = botGrants.get(ctx.botId);
+      if (byBot) return byBot;
+    }
+    return undefined;
+  };
+
+  const getActionForTool = (toolName: string): ActionDef | null => {
+    const trimmed = toolName.trim();
+    if (!trimmed) return null;
+    const stripped = trimmed.startsWith(TOOL_PREFIX) ? trimmed.slice(TOOL_PREFIX.length) : trimmed;
+    for (const action of opts.door.listActions()) {
+      if (
+        action.name === trimmed ||
+        toThermyToolName(action.name) === trimmed ||
+        toThermyToolSuffix(action.name) === stripped
+      ) {
+        return action;
+      }
+    }
+    return null;
+  };
+
+  const assertCanApproveTool = (
+    toolName: string,
+    callerGrant: PolicyGrant,
+    nowMs: number = now(),
+  ): void => {
+    const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+    const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
+    const effectiveGrant = getEffectiveGrant(callerGrant);
+    const active = isGrantActive(effectiveGrant, nowMs);
+    if (!active.ok) {
+      throw new ThermiteError("FORBIDDEN", active.reason);
+    }
+    const action = getActionForTool(toolName);
+    if (action) {
+      if (!isExposedToThermy(action)) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Tool "${toolName}" maps to non-delegable action "${action.name}".`,
+        );
+      }
+      const decision = checkPolicyAccess(effectiveGrant, action.capability, nowMs, mOpts);
+      if (!decision.ok) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Caller grant cannot approve tool "${toolName}" (${action.capability}): ${decision.reason}`,
+        );
+      }
+      return;
+    }
+    if (toolName.trim().startsWith(TOOL_PREFIX)) {
+      throw new ThermiteError(
+        "FORBIDDEN",
+        `Unknown Thermite bridge tool "${toolName}" cannot be approved.`,
+      );
+    }
+  };
+
   const executeAction = async (
     actionName: string,
     rawInput: unknown,
-    callerGrant: PolicyGrant,
+    callerGrantOrCall: PolicyGrant | ThermyToolCallContext,
   ): Promise<unknown> => {
     if (actionName.startsWith("thermy.")) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Thermy tool bridge cannot invoke self action "${actionName}".`,
+      );
+    }
+    const callerGrant = isPolicyGrant(callerGrantOrCall)
+      ? callerGrantOrCall
+      : resolveBoundGrant(callerGrantOrCall);
+    if (!callerGrant) {
+      const label = isPolicyGrant(callerGrantOrCall)
+        ? ""
+        : (callerGrantOrCall.sessionId ??
+          callerGrantOrCall.messageId ??
+          callerGrantOrCall.botId ??
+          "");
+      throw new ThermiteError(
+        "FORBIDDEN",
+        `No active caller PolicyGrant bound for Thermy call "${label}".`,
       );
     }
     const effectiveGrant = getEffectiveGrant(callerGrant);
@@ -250,32 +389,106 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
 
   return {
     bindSessionGrant(sessionId, callerGrant) {
+      if (!sessionId) return;
       sessionGrants.set(sessionId, callerGrant);
     },
     clearSessionGrant(sessionId) {
+      if (!sessionId) return;
       sessionGrants.delete(sessionId);
+      activeTurnsBySession.delete(sessionId);
+    },
+    bindTurnGrant(ctx, callerGrant) {
+      if (ctx.messageId) {
+        messageGrants.set(ctx.messageId, callerGrant);
+      }
+      if (ctx.sessionId) {
+        sessionGrants.set(ctx.sessionId, callerGrant);
+        if (ctx.messageId) {
+          let set = activeTurnsBySession.get(ctx.sessionId);
+          if (!set) {
+            set = new Set();
+            activeTurnsBySession.set(ctx.sessionId, set);
+          }
+          set.add(ctx.messageId);
+        }
+      }
+      if (ctx.botId) {
+        botGrants.set(ctx.botId, callerGrant);
+        if (ctx.messageId) {
+          let set = activeTurnsByBot.get(ctx.botId);
+          if (!set) {
+            set = new Set();
+            activeTurnsByBot.set(ctx.botId, set);
+          }
+          set.add(ctx.messageId);
+        }
+      }
+    },
+    clearTurnGrant(ctx) {
+      if (ctx.messageId) {
+        messageGrants.delete(ctx.messageId);
+      }
+      if (ctx.sessionId) {
+        const set = activeTurnsBySession.get(ctx.sessionId);
+        if (set && ctx.messageId) {
+          set.delete(ctx.messageId);
+        }
+        if (!set || set.size === 0) {
+          activeTurnsBySession.delete(ctx.sessionId);
+          sessionGrants.delete(ctx.sessionId);
+        }
+      } else if (ctx.messageId) {
+        for (const [sid, set] of activeTurnsBySession.entries()) {
+          if (set.delete(ctx.messageId) && set.size === 0) {
+            activeTurnsBySession.delete(sid);
+            sessionGrants.delete(sid);
+          }
+        }
+      }
+      if (ctx.botId) {
+        const set = activeTurnsByBot.get(ctx.botId);
+        if (set && ctx.messageId) {
+          set.delete(ctx.messageId);
+        }
+        if (!set || set.size === 0) {
+          activeTurnsByBot.delete(ctx.botId);
+          botGrants.delete(ctx.botId);
+        }
+      } else if (ctx.messageId) {
+        for (const [bid, set] of activeTurnsByBot.entries()) {
+          if (set.delete(ctx.messageId) && set.size === 0) {
+            activeTurnsByBot.delete(bid);
+            botGrants.delete(bid);
+          }
+        }
+      }
+    },
+    clearAllGrants() {
+      sessionGrants.clear();
+      messageGrants.clear();
+      botGrants.clear();
+      activeTurnsBySession.clear();
+      activeTurnsByBot.clear();
     },
     getEffectiveGrant,
+    getActionForTool,
+    assertCanApproveTool,
     executeAction,
     buildTools() {
       const actions = opts.door.listActions().filter(isExposedToThermy);
       return actions.map((action) => ({
-        name: toToolName(action.name),
+        name: toThermyToolName(action.name),
         actionName: action.name,
         description: `[${action.name}] ${action.summary}`,
         inputSchema: toJsonSchema(action.input),
         idempotent: action.idempotent === true,
         safe: action.mcp?.readOnly === true,
-        execute: async (input, call) => {
-          const callerGrant = sessionGrants.get(call.session);
-          if (!callerGrant) {
-            throw new ThermiteError(
-              "FORBIDDEN",
-              `No active caller PolicyGrant bound for Thermy session "${call.session}".`,
-            );
-          }
-          return executeAction(action.name, input, callerGrant);
-        },
+        execute: async (input, call) =>
+          executeAction(action.name, input, {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          }),
       }));
     },
   };
