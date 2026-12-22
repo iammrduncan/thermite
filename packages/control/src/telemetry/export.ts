@@ -19,6 +19,7 @@ import {
   MAX_EXPORT_BYTES,
   MAX_EXPORT_ROWS,
   type ObservabilitySettings,
+  OSS_FREE_MAX_EXPORT_ROWS,
   parseLogQuery,
   resolveObservabilitySettings,
 } from "@thermite/core/telemetry";
@@ -46,6 +47,7 @@ export type ExplorerExportHandlerOptions = Readonly<{
   now?: () => number;
   maxBytes?: number;
   batchSize?: number;
+  allowBulkExport?: boolean;
 }>;
 
 type PayloadPair = Readonly<{
@@ -409,7 +411,16 @@ export async function handleExplorerExport(
       now,
     });
 
-  const effectiveMaxRows = Math.min(MAX_EXPORT_ROWS, Math.max(1, Math.floor(input.maxRows)));
+  const allowBulkExport = opts.allowBulkExport === true;
+  if (!allowBulkExport && input.includePayloads) {
+    throw new ThermiteError(
+      "FORBIDDEN",
+      "Exporting full LLM request/response payloads requires Thermite Pro (< $1M revenue) or Enterprise.",
+    );
+  }
+
+  const maxAllowedRows = allowBulkExport ? MAX_EXPORT_ROWS : OSS_FREE_MAX_EXPORT_ROWS;
+  const effectiveMaxRows = Math.min(maxAllowedRows, Math.max(1, Math.floor(input.maxRows)));
   const effectiveMaxBytes = Math.min(
     MAX_EXPORT_BYTES,
     Math.max(1, Math.floor(opts.maxBytes ?? MAX_EXPORT_BYTES)),

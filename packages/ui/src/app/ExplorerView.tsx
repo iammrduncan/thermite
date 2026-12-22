@@ -2108,6 +2108,7 @@ export function buildExportRequestPayload(opts: {
   filter: Api.LogsFilter;
   order: "desc" | "asc";
   includePayloads: boolean;
+  maxRows?: number;
 }): Api.ExportExplorerLogsInput {
   const { filter } = opts;
   return {
@@ -2131,6 +2132,7 @@ export function buildExportRequestPayload(opts: {
     ...(filter.toMs !== undefined ? { toMs: filter.toMs } : {}),
     order: opts.order,
     includePayloads: opts.includePayloads,
+    ...(opts.maxRows !== undefined ? { maxRows: opts.maxRows } : {}),
   };
 }
 
@@ -2155,6 +2157,7 @@ export function ExportLogsDialog({
   totalMatched,
   selectedRunId,
   baseUrl,
+  bulkExportEnabled = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -2164,10 +2167,13 @@ export function ExportLogsDialog({
   totalMatched?: number;
   selectedRunId?: string;
   baseUrl?: string;
+  bulkExportEnabled?: boolean;
 }) {
   const payloadsSwitchId = useId();
   const [format, setFormat] = useState<Api.ExportFormat>("jsonl");
   const [includePayloads, setIncludePayloads] = useState(false);
+  const effectiveIncludePayloads = bulkExportEnabled && includePayloads;
+  const effectiveRowCap = bulkExportEnabled ? 50_000 : 1_000;
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
@@ -2245,7 +2251,8 @@ export function ExportLogsDialog({
         format,
         filter: queryFilter,
         order: sortOrder === "asc" ? "asc" : "desc",
-        includePayloads,
+        includePayloads: effectiveIncludePayloads,
+        maxRows: effectiveRowCap,
       });
       const res = await Api.exportExplorerLogs(reqBody);
       const url = URL.createObjectURL(res.blob);
@@ -2288,7 +2295,11 @@ export function ExportLogsDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="Export logs & events"
-      description="Streams matched entries in JSONL or CSV (up to 50,000 rows / 100 MiB, scoped to your current grant)."
+      description={
+        bulkExportEnabled
+          ? "Streams matched entries in JSONL or CSV (up to 50,000 rows / 100 MiB, scoped to your current grant)."
+          : "Streams matched debugging logs in JSONL or CSV (up to 1,000 rows in Free OSS; bulk 50,000-row + LLM payload export available in Thermite Pro / Enterprise)."
+      }
     >
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2307,7 +2318,8 @@ export function ExportLogsDialog({
             ]}
           />
           <span className="font-mono text-xs text-quiet tabular-nums">
-            {fmtNum(matchedDisplayCount)} matched · cap 50,000 rows / 100 MiB
+            {fmtNum(matchedDisplayCount)} matched · cap {fmtNum(effectiveRowCap)} rows
+            {bulkExportEnabled ? " / 100 MiB" : " (OSS)"}
           </span>
         </div>
 
@@ -2320,15 +2332,19 @@ export function ExportLogsDialog({
               Include LLM payloads
             </label>
             <div className="text-[11px] text-quiet">
-              Attach scrubbed prompt and response bodies when payload capture is enabled.
+              {bulkExportEnabled
+                ? "Attach scrubbed prompt and response bodies when payload capture is enabled."
+                : "Full prompt/response payload export and 50,000-row bulk export require Thermite Pro (< $1M revenue) or Enterprise."}
             </div>
           </div>
           <P.Switch
             id={payloadsSwitchId}
             data-testid="export-include-llm-payloads"
             size="sm"
-            checked={includePayloads}
+            disabled={!bulkExportEnabled}
+            checked={effectiveIncludePayloads}
             onCheckedChange={(checked) => {
+              if (!bulkExportEnabled) return;
               setIncludePayloads(checked);
               setStatusMessage("");
               setExportError("");
@@ -2437,6 +2453,24 @@ export function ExplorerView({
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("open");
   const [liveAdded, setLiveAdded] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
+  const [bulkExportEnabled, setBulkExportEnabled] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    Api.listPlugins(client, {})
+      .then((res) => {
+        if (!active) return;
+        setBulkExportEnabled(
+          Boolean(res.plugins?.some((p) => p.enabled && p.name === "distill-sft")),
+        );
+      })
+      .catch(() => {
+        // Optional capability probe; OSS default caps export cleanly.
+      });
+    return () => {
+      active = false;
+    };
+  }, [client]);
 
   const [persistedViews, setPersistedViews] = useState<readonly Api.ExplorerView[]>([]);
   const [savedViewId, setSavedViewId] = useState<string>(
@@ -4047,6 +4081,7 @@ export function ExplorerView({
         sortOrder={sortOrder}
         totalMatched={totalMatched}
         selectedRunId={initialRunId}
+        bulkExportEnabled={bulkExportEnabled}
       />
 
       {/* Save View Dialog */}

@@ -552,6 +552,18 @@ export function createPluginHost(opts: PluginHostOptions) {
     getVerifiedJudge: (id: string) => okOf(reg.judges, id),
     getAuthProvider: (): AuthProvider | null => authProvider?.provider ?? null,
     hasMultiUserAuth: (): boolean => authProvider?.provider.supportsMultiUser === true,
+    hasProvidedCapability: (capability: string): boolean => {
+      for (const { manifest, api } of loaded.values()) {
+        const ext = manifest.extensions?.["com.usethermite"];
+        if (Array.isArray(ext?.provides) && ext.provides.includes(capability)) return true;
+        if (api && typeof api === "object") {
+          const rec = api as Record<string, unknown>;
+          if (rec[capability] === true) return true;
+          if (Array.isArray(rec.capabilities) && rec.capabilities.includes(capability)) return true;
+        }
+      }
+      return false;
+    },
     ...reg,
     campaigns: reg.campaigns as ReadonlyMap<string, T.CampaignPlugin>,
     runtimeArtifactProviders: reg.runtimeArtifactProviders as ReadonlyMap<

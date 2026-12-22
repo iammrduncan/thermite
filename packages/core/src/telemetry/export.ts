@@ -7,6 +7,7 @@ export const EXPORT_FORMATS = ["jsonl", "csv"] as const;
 export const ExportFormatSchema = z.enum(EXPORT_FORMATS);
 export type ExportFormat = z.output<typeof ExportFormatSchema>;
 
+export const OSS_FREE_MAX_EXPORT_ROWS = 1_000;
 export const MAX_EXPORT_ROWS = 50_000;
 export const MAX_EXPORT_BYTES = 100 * 1024 * 1024; // 100 MiB (104,857,600 B)
 export const EXPORT_BATCH_SIZE = 500;

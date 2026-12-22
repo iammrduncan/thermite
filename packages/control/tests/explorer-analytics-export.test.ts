@@ -6,6 +6,7 @@ import test from "node:test";
 import type { DoorAuth } from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
+import { createPluginHost } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
 import {
   MAX_LOG_CONTENT_PREVIEW_CHARS,
@@ -1073,10 +1074,17 @@ test("POST /v1/explorer/export: streaming 500-row batches, caps, JSONL trailer, 
   let obsSettings: ObservabilitySettings = resolveObservabilitySettings({
     captureLlmPayloads: "truncated",
   });
+  const pluginHost = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async () => {
+      throw new Error("unused in export test");
+    },
+  });
   const ctl = await createControlServer({
     sql,
     port: 0,
     noAuthLoopback: false,
+    pluginHost,
     getObservabilitySettings: () => obsSettings,
     gitPreflightCache: createMockGitPreflightCache(),
   });
@@ -1245,6 +1253,42 @@ test("POST /v1/explorer/export: streaming 500-row batches, caps, JSONL trailer, 
     assert.equal(ownerViewExport.status, 200);
     const viewExportLines = (await ownerViewExport.text()).trim().split("\n");
     assert.equal(viewExportLines.length, 3);
+
+    // 1b. OSS Free tier default: blocks includePayloads: true (403) and caps maxRows to 1,000.
+    const ossPayloadRes = await fetch(`${ctl.url}/v1/explorer/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: ownerCookie },
+      body: JSON.stringify({ format: "jsonl", includePayloads: true, maxRows: 5000 }),
+    });
+    assert.equal(ossPayloadRes.status, 403);
+
+    const ossCapRes = await fetch(`${ctl.url}/v1/explorer/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: ownerCookie },
+      body: JSON.stringify({ format: "jsonl", includePayloads: false, maxRows: 5000 }),
+    });
+    assert.equal(ossCapRes.status, 200);
+    assert.equal(ossCapRes.headers.get("x-thermite-export-max-rows"), "1000");
+    await ossCapRes.text();
+
+    // Load a synthetic plugin providing "explorer.bulk_export" to unlock 50k-row + full-payload export.
+    assert.ok(ctl.pluginHost, "expected pluginHost on control server");
+    await ctl.pluginHost.load({
+      manifest: {
+        name: "synthetic-bulk-export",
+        version: "1.0.0",
+        description: "Synthetic bulk export capability plugin",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            provides: ["explorer.bulk_export"],
+          },
+        },
+      },
+      setup: async (t) => {
+        t.provide({ capabilities: ["explorer.bulk_export"] });
+      },
+    });
 
     // 2. Multi-batch (> 500 rows) streaming JSONL with batch payload join & Plane 1 gitClonePath + commitRef.
     const streamRes = await fetch(`${ctl.url}/v1/explorer/export`, {

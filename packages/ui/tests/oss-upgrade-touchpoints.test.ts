@@ -6,6 +6,7 @@ import type { ThermiteClient } from "@thermite/core/client";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer, type ViteDevServer } from "vite";
+import type * as ExplorerViewMod from "../src/app/ExplorerView.tsx";
 import type * as RunViewMod from "../src/app/RunView.tsx";
 import type * as SetupViewMod from "../src/app/SetupView.tsx";
 
@@ -22,6 +23,7 @@ function readSrc(rel: string): string {
 
 describe("OSS UI Upgrade Touchpoints: Setup › User accounts & Results SFT/DPO export prompt", () => {
   let vite: ViteDevServer;
+  let explorerMod: typeof ExplorerViewMod;
   let setupMod: typeof SetupViewMod;
   let runMod: typeof RunViewMod;
 
@@ -33,6 +35,7 @@ describe("OSS UI Upgrade Touchpoints: Setup › User accounts & Results SFT/DPO 
       logLevel: "silent",
       optimizeDeps: { noDiscovery: true },
     });
+    explorerMod = (await vite.ssrLoadModule("/src/app/ExplorerView.tsx")) as typeof ExplorerViewMod;
     setupMod = (await vite.ssrLoadModule("/src/app/SetupView.tsx")) as typeof SetupViewMod;
     runMod = (await vite.ssrLoadModule("/src/app/RunView.tsx")) as typeof RunViewMod;
   });
@@ -185,5 +188,39 @@ describe("OSS UI Upgrade Touchpoints: Setup › User accounts & Results SFT/DPO 
     assert.match(runSrc, /redaction/i);
     assert.match(runSrc, /Thermite Pro/);
     assert.match(runSrc, /Enterprise/);
+  });
+
+  it("Explorer ExportLogsDialog enforces 1,000-row OSS cap and disables LLM payloads unless bulkExportEnabled is true", () => {
+    const { buildExportRequestPayload } = explorerMod;
+    assert.equal(typeof buildExportRequestPayload, "function");
+
+    const ossReq = buildExportRequestPayload({
+      format: "jsonl",
+      filter: {},
+      order: "desc",
+      includePayloads: false,
+      maxRows: 1_000,
+    });
+    assert.equal(ossReq.maxRows, 1_000);
+    assert.equal(ossReq.includePayloads, false);
+
+    const proReq = buildExportRequestPayload({
+      format: "jsonl",
+      filter: {},
+      order: "desc",
+      includePayloads: true,
+      maxRows: 50_000,
+    });
+    assert.equal(proReq.maxRows, 50_000);
+    assert.equal(proReq.includePayloads, true);
+
+    const explorerSrc = readSrc("src/app/ExplorerView.tsx");
+    assert.match(
+      explorerSrc,
+      /const effectiveIncludePayloads = bulkExportEnabled && includePayloads/,
+    );
+    assert.match(explorerSrc, /const effectiveRowCap = bulkExportEnabled \? 50_000 : 1_000/);
+    assert.match(explorerSrc, /disabled=\{!bulkExportEnabled\}/);
+    assert.match(explorerSrc, /Thermite Pro/);
   });
 });

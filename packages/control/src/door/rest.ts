@@ -1896,6 +1896,10 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       if (key === "POST /v1/explorer/export") {
         const rawBody = await readJson(req);
+        const allowBulkExport = Boolean(
+          pluginHost?.getPlugin("distill-sft") ||
+            pluginHost?.hasProvidedCapability("explorer.bulk_export"),
+        );
         return await handleExplorerExport(req, res, {
           sql,
           authOpts: authOpts(),
@@ -1904,6 +1908,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
           telemetryStore: opts.telemetryStore,
           getObservabilitySettings: opts.getObservabilitySettings,
           now,
+          allowBulkExport,
           ...(opts.exportMaxBytes !== undefined ? { maxBytes: opts.exportMaxBytes } : {}),
         });
       }
