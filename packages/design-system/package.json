@@ -41,6 +41,7 @@
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
     "@shadcn/react": "^0.3.1",
+    "@streamdown/mermaid": "^2.0.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.1",
     "get-nonce": "^1.0.1",
@@ -70,6 +71,9 @@
       "optional": true
     },
     "streamdown": {
+      "optional": true
+    },
+    "@streamdown/mermaid": {
       "optional": true
     },
     "qrcode-generator": {
@@ -110,6 +114,7 @@
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
     "@shadcn/react": "^0.3.1",
+    "@streamdown/mermaid": "^2.0.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

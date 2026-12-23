@@ -53,7 +53,8 @@ The Run Workspace `Live trace` `Agent | Events` view, single-lane CLI agent stre
 
 | Work | By | Licence | How Thermite v1 uses or draws on it |
 | --- | --- | --- | --- |
-| [`Streamdown`](https://github.com/vercel/streamdown) (`streamdown@^2.7.0`) | Vercel | Apache-2.0 | Streaming Markdown renderer (`@iammrduncan/magnesium/chat` `Markdown`) declared directly in `packages/ui/package.json` for live Agent view prose. |
+| [`Streamdown`](https://github.com/vercel/streamdown) (`streamdown@^2.7.0`, `@streamdown/mermaid@^2.0.0`) | Vercel | Apache-2.0 | Streaming Markdown renderer (`@iammrduncan/magnesium/chat` `Markdown`) and lazy Mermaid diagram plugin declared in `packages/ui/package.json` for Thermy chat and live Agent view prose. |
+| [`Mermaid`](https://github.com/mermaid-js/mermaid) (`mermaid@^12.2.0`) | Knut Sveidqvist and contributors | MIT | Client-side diagram renderer lazily loaded via `@streamdown/mermaid` when chat/trace Markdown contains fenced `mermaid` blocks. |
 | [`@shadcn/react`](https://github.com/shadcn-ui/ui) (`@shadcn/react@^0.3.1`) | shadcn | MIT | `MessageScroller` sticky tail-scroll primitive declared directly in `packages/ui/package.json` for Agent view and chronological Events view. |
 | [`Antigravity`](https://antigravity.google) (`agy`) | Google DeepMind | Proprietary (studied only; no code copied) | Studied for single-rail CLI agent stream ergonomics, compact 1-line tool rows, and bottom-docked steering composer UX (no code copied). |
 
@@ -509,7 +510,8 @@ The dashboard's app (`packages/ui/`) and shared design system `@iammrduncan/magn
 | [class-variance-authority](https://github.com/joe-bell/cva) 0.7.1 | Joe Bell | Apache-2.0 | A component's variants |
 | [cn](https://github.com/shadcn-ui/cn) 0.5.1, with [clsx](https://github.com/lukeed/clsx) | shadcn; Luke Edwards | MIT | Joins a component's class names |
 | [Lucide](https://github.com/lucide-icons/lucide): `lucide-react` 1.66.0 | The Lucide contributors | ISC, as its package states | The icons |
-| [Streamdown](https://github.com/vercel/streamdown): `streamdown` 2.7.1 | Vercel | Apache-2.0 | Streaming Markdown renderer (`@iammrduncan/magnesium/chat`, explicit dependency of `packages/ui` for Live trace Agent view) |
+| [Streamdown](https://github.com/vercel/streamdown): `streamdown` 2.8.1 and `@streamdown/mermaid` 2.0.0 | Vercel | Apache-2.0 | Streaming Markdown renderer and lazy Mermaid diagram plugin (`@iammrduncan/magnesium/chat`, explicit dependencies of `packages/ui` for Thermy chat and Live trace Agent view) |
+| [Mermaid](https://github.com/mermaid-js/mermaid): `mermaid` 12.x | Knut Sveidqvist and contributors | MIT | Diagram rendering lazily loaded by `@streamdown/mermaid` for fenced `mermaid` blocks |
 | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) 2.0.4 | Kazuhiko Arase | MIT | Optional client-side SVG QR code generation for device-code sign-in and pairing (`@iammrduncan/magnesium/providers`) |
 | [ProseMirror](https://prosemirror.net/): `prosemirror-commands`, `prosemirror-history`, `prosemirror-inputrules`, `prosemirror-keymap`, `prosemirror-model`, `prosemirror-schema-list`, `prosemirror-state`, `prosemirror-transform`, `prosemirror-view` | Marijn Haverbeke and contributors | MIT | Optional Input Markdown rich text composer (`@iammrduncan/magnesium/editor`) |
 | Provider logos bundle (`@iammrduncan/magnesium/provider-logos`, 183 lazy-loaded SVGs): [LobeHub Icons](https://github.com/lobehub/lobe-icons), [models.dev](https://github.com/anomalyco/models.dev), and [llama.cpp](https://github.com/ggml-org/llama.cpp) | LobeHub; the models.dev authors; Georgi Gerganov and contributors | MIT each | Lazy-loaded provider emblems in `ProviderMark` and `ProviderCatalog`. Each logo remains its owner's trademark and is used nominatively to identify the provider |

@@ -138,17 +138,14 @@ describe("Thermy bundled core plugin backend", () => {
     for (const allowed of [
       "permissions",
       "thermite-bridge",
-      "guard",
+      "thermite-web",
       "routines",
       "pages",
       "mermaid",
       "soul",
+      "vault",
       "dreams",
       "subagents",
-      "gateways",
-      "telegram",
-      "discord",
-      "console",
     ]) {
       assert.equal(isAllowedBotPlugin(allowed), true, `expected ${allowed} allowed`);
       assert.equal(
@@ -165,6 +162,11 @@ describe("Thermy bundled core plugin backend", () => {
       "chat-rooms",
       "messages",
       "web",
+      "guard",
+      "gateways",
+      "telegram",
+      "discord",
+      "console",
       "unknown-plugin",
       "arbitrary-code",
     ]) {
@@ -172,7 +174,7 @@ describe("Thermy bundled core plugin backend", () => {
     }
 
     // Even an allowlisted name from a non-official third-party repo must be blocked.
-    assert.equal(isAllowedBotPlugin("guard", { repo: "evil-org/fxbot-fork" }), false);
+    assert.equal(isAllowedBotPlugin("vault", { repo: "evil-org/fxbot-fork" }), false);
     assert.equal(
       isAllowedBotPlugin("routines", { repo: "https://github.com/other/routines.git" }),
       false,
@@ -483,10 +485,10 @@ describe("Thermy bundled core plugin backend", () => {
       // Bot plugins: allowlisted toggles work, blocked & core-disable fail closed
       const toggled = (await door.execute(
         "thermy.bot_plugins_set_enabled",
-        { pluginId: "guard", enabled: true },
+        { pluginId: "vault", enabled: true },
         auth,
       )) as { pluginId: string; enabled: boolean };
-      assert.equal(toggled.pluginId, "guard");
+      assert.equal(toggled.pluginId, "vault");
       assert.equal(toggled.enabled, true);
 
       await assert.rejects(
@@ -1325,8 +1327,28 @@ describe("Thermy bundled core plugin backend", () => {
     ];
     const merged = mergeFxbotPluginCatalog(installedList);
     assert.equal(merged.find((p) => p.name === "Thermite Bridge")?.installed, true);
-    assert.equal(merged.find((p) => p.id === "guard")?.installed, false);
-    assert.equal(merged.find((p) => p.id === "guard")?.status, "available");
+    assert.equal(merged.find((p) => p.id === "vault")?.installed, false);
+    assert.equal(merged.find((p) => p.id === "vault")?.status, "available");
+    assert.equal(
+      merged.find((p) => p.id === "guard"),
+      undefined,
+    );
+    assert.equal(
+      merged.find((p) => p.id === "console"),
+      undefined,
+    );
+    assert.equal(
+      merged.find((p) => p.id === "discord"),
+      undefined,
+    );
+    assert.equal(
+      merged.find((p) => p.id === "telegram"),
+      undefined,
+    );
+    assert.equal(
+      merged.find((p) => p.id === "gateways"),
+      undefined,
+    );
     assert.equal(merged.find((p) => p.id === "mcp_ok")?.kind, "mcp");
 
     const allowedMcp = await validateBotPluginToggle("mcp_ok", true, installedList, {
@@ -1506,21 +1528,21 @@ describe("Thermy bundled core plugin backend", () => {
       // StubThermyBackend tracks installed separately from enabled (disabling keeps installed: true)
       await door.execute(
         "thermy.bot_plugins_set_enabled",
-        { pluginId: "guard", enabled: true },
+        { pluginId: "vault", enabled: true },
         ownerAuth,
       );
       await door.execute(
         "thermy.bot_plugins_set_enabled",
-        { pluginId: "guard", enabled: false },
+        { pluginId: "vault", enabled: false },
         ownerAuth,
       );
       const pluginsRes = (await door.execute("thermy.bot_plugins_list", {}, ownerAuth)) as {
         plugins: Array<{ id: string; installed: boolean; enabled: boolean; status: string }>;
       };
-      const guard = pluginsRes.plugins.find((p) => p.id === "guard");
-      assert.equal(guard?.installed, true);
-      assert.equal(guard?.enabled, false);
-      assert.equal(guard?.status, "disabled");
+      const vault = pluginsRes.plugins.find((p) => p.id === "vault");
+      assert.equal(vault?.installed, true);
+      assert.equal(vault?.enabled, false);
+      assert.equal(vault?.status, "disabled");
 
       // session_owners enforces principal isolation + attachment upload & send roundtrip
       const sent = (await door.execute(

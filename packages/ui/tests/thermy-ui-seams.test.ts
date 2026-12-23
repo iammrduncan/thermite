@@ -1144,5 +1144,29 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     assert.match(clientSrc, /captureActiveScreenSnapshot/);
     assert.match(clientSrc, /screen_read:\s*\{/);
     assert.match(clientSrc, /web_search:\s*\{/);
+
+    // Magnesium Markdown wires lazy @streamdown/mermaid with Light/Dark theme support and renders Mermaid blocks cleanly.
+    const markdownSrc = readFileSync(
+      new URL("../../design-system/src/chat/markdown.tsx", import.meta.url),
+      "utf8",
+    );
+    assert.match(markdownSrc, /import\("@streamdown\/mermaid"\)/);
+    assert.match(markdownSrc, /lazyMermaidPlugin/);
+    assert.match(markdownSrc, /useDocumentDarkMode/);
+    const [{ Streamdown }, { mermaid }] = await Promise.all([
+      import("streamdown"),
+      import("@streamdown/mermaid"),
+    ]);
+    assert.equal(mermaid.name, "mermaid");
+    assert.equal(mermaid.type, "diagram");
+    const mdHtml = renderToStaticMarkup(
+      createElement(
+        Streamdown,
+        { mode: "static", plugins: { mermaid } },
+        "```mermaid\ngraph LR\n  A[Control] --> B[Runner]\n```",
+      ),
+    );
+    assert.doesNotMatch(mdHtml, /Mermaid plugin not available/);
+    assert.ok(mdHtml.length > 0);
   });
 });
