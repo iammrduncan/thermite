@@ -37,3 +37,9 @@ CREATE TABLE IF NOT EXISTS session_owners (
 
 CREATE INDEX IF NOT EXISTS idx_thermy_sessions_owner_updated
   ON session_owners (owner_principal_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS profile_owners (
+  profile_id TEXT PRIMARY KEY,
+  owner_principal_id TEXT NOT NULL UNIQUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

@@ -43,6 +43,11 @@ export function buildThermyProviderBaseUrl(providerId: string): string {
   return `${THERMY_LLM_BRIDGE_ORIGIN}/provider/${encodeURIComponent(providerId)}`;
 }
 
+export function extractThermyProviderIdFromBaseUrl(baseUrl?: string | null): string | undefined {
+  if (!baseUrl) return undefined;
+  return parseBridgeTarget(baseUrl)?.providerId;
+}
+
 export type ThermyLlmBridgeOptions = Readonly<{
   providerStore: ProviderStore;
   authCoordinator?: ProviderAuthCoordinator;
@@ -631,11 +636,9 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
     allowHttpLan: boolean,
   ): Promise<Response> => {
     const safeUrl = assertSafeProviderUrl(rawUrl, allowHttpLan);
-    if (!opts.baseFetch || opts.resolveHost) {
-      const dnsCheck = await verifySafeProviderHost(safeUrl, opts.resolveHost);
-      if (!dnsCheck.ok) {
-        throw new ThermiteError("INTERNAL", dnsCheck.error);
-      }
+    const dnsCheck = await verifySafeProviderHost(safeUrl, opts.resolveHost);
+    if (!dnsCheck.ok) {
+      throw new ThermiteError("INTERNAL", dnsCheck.error);
     }
     const res = await baseFetch(safeUrl, { ...reqInit, redirect: "manual" });
     return assertNoRedirectResponse(res);

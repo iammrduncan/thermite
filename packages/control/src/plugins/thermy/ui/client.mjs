@@ -1005,6 +1005,41 @@ export function createThermyStore(rt) {
           sessionDetails: { ...prev.sessionDetails, [sid]: { ...cur, turns } },
         };
       });
+      return;
+    }
+    if (eventName === "done" || eventName === "error") {
+      const sid = payload.sessionId ?? state.activeSessionId;
+      const turnId = payload.turnId ?? payload.messageId;
+      const errText =
+        eventName === "error" && typeof payload.error === "string" ? payload.error : "";
+      if (!sid) return;
+      update((prev) => {
+        const cur = prev.sessionDetails[sid];
+        if (!cur) {
+          return {
+            ...prev,
+            streamingSessionId: prev.streamingSessionId === sid ? "" : prev.streamingSessionId,
+            ...(errText ? { sendingError: errText } : {}),
+          };
+        }
+        const turns = [...(cur.turns ?? [])];
+        const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
+        if (idx >= 0) {
+          turns[idx] = {
+            ...turns[idx],
+            done: true,
+            ...(errText ? { error: errText } : {}),
+          };
+        }
+        return {
+          ...prev,
+          streamingSessionId: prev.streamingSessionId === sid ? "" : prev.streamingSessionId,
+          ...(errText ? { sendingError: errText } : {}),
+          sessionDetails: { ...prev.sessionDetails, [sid]: { ...cur, turns } },
+        };
+      });
+      void refreshSessions();
+      void refreshPermissions();
     }
   }
 
@@ -1018,7 +1053,16 @@ export function createThermyStore(rt) {
     try {
       const es = new EventSource(`/v1/plugins/thermy/stream${qs}`, { withCredentials: true });
       streamSource = es;
-      for (const ev of ["ready", "turn", "delta", "step", "permission", "status"]) {
+      for (const ev of [
+        "ready",
+        "turn",
+        "delta",
+        "step",
+        "permission",
+        "status",
+        "done",
+        "error",
+      ]) {
         es.addEventListener(ev, (msg) => {
           try {
             const data = msg.data ? JSON.parse(msg.data) : {};
@@ -4688,6 +4732,12 @@ function makeSetupSection(rt, store, ui) {
             .includes(pluginQuery.toLowerCase())),
     );
 
+    const withDefaultProviderPatch = (patch) => ({
+      ...(activeProviderId && !state.config?.providerId ? { providerId: activeProviderId } : {}),
+      ...patch,
+    });
+    const effectiveReviewerProviderId = reviewerProviderId || activeProviderId;
+
     return h(
       "div",
       { className: "flex flex-col gap-6" },
@@ -4767,7 +4817,9 @@ function makeSetupSection(rt, store, ui) {
                         id: "thermy-model",
                         value: currentModel,
                         onChange: async (e) => {
-                          const ok = await store.updateConfig({ model: e.target.value });
+                          const ok = await store.updateConfig(
+                            withDefaultProviderPatch({ model: e.target.value }),
+                          );
                           if (ok) notifySaved(`Updated model to ${e.target.value}.`);
                         },
                       },
@@ -4790,7 +4842,9 @@ function makeSetupSection(rt, store, ui) {
                       onBlur: async (e) => {
                         const next = e.target.value.trim();
                         if (next && next !== currentModel) {
-                          const ok = await store.updateConfig({ model: next });
+                          const ok = await store.updateConfig(
+                            withDefaultProviderPatch({ model: next }),
+                          );
                           if (ok) notifySaved(`Updated model to ${next}.`);
                         }
                       },
@@ -4810,7 +4864,7 @@ function makeSetupSection(rt, store, ui) {
                 options: EFFORT_OPTIONS,
                 chosen: state.config?.effort || "default",
                 onChoose: async (next) => {
-                  const ok = await store.updateConfig({ effort: next });
+                  const ok = await store.updateConfig(withDefaultProviderPatch({ effort: next }));
                   if (ok) notifySaved(`Thinking effort set to ${next}.`);
                 },
               }),
@@ -4844,7 +4898,9 @@ function makeSetupSection(rt, store, ui) {
                         type: "button",
                         size: "xs",
                         onClick: async () => {
-                          const ok = await store.updateConfig({ instructions: instructionsDraft });
+                          const ok = await store.updateConfig(
+                            withDefaultProviderPatch({ instructions: instructionsDraft }),
+                          );
                           if (ok) {
                             setInstructionsDirty(false);
                             notifySaved("Saved instructions.");
@@ -4908,7 +4964,16 @@ function makeSetupSection(rt, store, ui) {
                   options: PERMISSION_MODES.map((m) => ({ value: m.value, label: m.label })),
                   chosen: state.permissions?.mode || "ask",
                   onChoose: async (next) => {
-                    const ok = await store.setPermissionMode({ mode: next });
+                    const reviewerModel = currentReviewerModel || reviewerModelOptions[0] || "";
+                    const ok = await store.setPermissionMode({
+                      mode: next,
+                      ...(next === "auto" && effectiveReviewerProviderId && reviewerModel
+                        ? {
+                            reviewerProvider: effectiveReviewerProviderId,
+                            reviewerModel,
+                          }
+                        : {}),
+                    });
                     if (ok) notifySaved(`Permissions set to ${next}.`);
                   },
                 }),
@@ -4938,6 +5003,9 @@ function makeSetupSection(rt, store, ui) {
                             onChange: async (e) => {
                               const ok = await store.setPermissionMode({
                                 mode: "auto",
+                                ...(effectiveReviewerProviderId
+                                  ? { reviewerProvider: effectiveReviewerProviderId }
+                                  : {}),
                                 reviewerModel: e.target.value,
                               });
                               if (ok) notifySaved(`Reviewer model set to ${e.target.value}.`);
@@ -4963,6 +5031,9 @@ function makeSetupSection(rt, store, ui) {
                           if (next && next !== currentReviewerModel) {
                             const ok = await store.setPermissionMode({
                               mode: "auto",
+                              ...(effectiveReviewerProviderId
+                                ? { reviewerProvider: effectiveReviewerProviderId }
+                                : {}),
                               reviewerModel: next,
                             });
                             if (ok) notifySaved(`Reviewer model set to ${next}.`);

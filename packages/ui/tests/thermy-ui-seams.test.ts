@@ -1091,5 +1091,20 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       false,
       "L11: dead hardcoded corner suppression check removed from client.mjs",
     );
+    assert.match(
+      clientSrc,
+      /withDefaultProviderPatch/,
+      "H1: Setup › Thermy must include activeProviderId on single-provider config updates",
+    );
+    assert.match(
+      clientSrc,
+      /effectiveReviewerProviderId[\s\S]{0,120}reviewerProvider:\s*effectiveReviewerProviderId/,
+      "M2: Setup › Thermy must send reviewerProvider alongside reviewerModel for Auto mode",
+    );
+    assert.match(
+      clientSrc,
+      /"done",\s*"error"/,
+      "H2: Thermy SSE EventSource must listen to done and error events",
+    );
   });
 });

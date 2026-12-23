@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,7 @@ import { type ThermyDoorBridge, validateThermyMcpUrl } from "./door-bridge.ts";
 import {
   buildThermyProviderBaseUrl,
   createThermyLlmFetch,
+  extractThermyProviderIdFromBaseUrl,
   THERMY_MANAGED_SENTINEL_KEY,
   type ThermyLlmBridgeOptions,
 } from "./llm-bridge.ts";
@@ -107,7 +108,10 @@ export type FxbotInProcessBackendOptions = Readonly<{
   dataDir?: string;
   llmBridge: ThermyLlmBridgeOptions;
   doorBridge: ThermyDoorBridge;
-  onActiveOwner?: (ownerPrincipalId: string) => void;
+  profileOwners?: Readonly<{
+    list: () => Promise<Array<{ profileId: string; ownerPrincipalId: string }>>;
+    save: (profileId: string, ownerPrincipalId: string) => Promise<void>;
+  }>;
   onLog?: (msg: string) => void;
   now?: () => number;
 }>;
@@ -176,6 +180,12 @@ function mapPermissionState(raw: unknown): ThermyPermissionAsk["state"] {
   }
 }
 
+const THERMY_ROUTE_CONTEXT_PREFIX_RE = /^\[Context: path=[^\n\]]+\]\n/;
+
+export function stripThermyRouteContextPrefix(text: string): string {
+  return text.replace(THERMY_ROUTE_CONTEXT_PREFIX_RE, "");
+}
+
 export function mapFxbotTurnToThermyTurn(turn: FxClientTurn): ThermyChatTurn {
   const steps: ThermyChatStep[] = [];
   let reasoningIdx = 0;
@@ -203,9 +213,10 @@ export function mapFxbotTurnToThermyTurn(turn: FxClientTurn): ThermyChatTurn {
     typeof turn.note === "string" && turn.note.startsWith("Error:")
       ? turn.note.slice("Error:".length).trim()
       : undefined;
+  const userText = turn.text ? stripThermyRouteContextPrefix(turn.text) : undefined;
   return {
     id: turn.messageId,
-    ...(turn.text ? { userText: turn.text } : {}),
+    ...(userText ? { userText } : {}),
     ...(turn.files?.length ? { files: turn.files.map((f) => f.name) } : {}),
     ...(steps.length ? { steps } : {}),
     ...(turn.reply ? { reply: turn.reply } : {}),
@@ -347,7 +358,8 @@ export function createFxbotStreamLineTranslator(now: () => number) {
             )
             .filter((n): n is string => Boolean(n))
         : undefined;
-      const userText = typeof line.input === "string" ? line.input : undefined;
+      const userText =
+        typeof line.input === "string" ? stripThermyRouteContextPrefix(line.input) : undefined;
       const turn: ThermyChatTurn = {
         id: messageId,
         ...(userText !== undefined ? { userText } : {}),
@@ -523,8 +535,10 @@ type PendingSessionRecord = Readonly<{
 }>;
 
 type ActiveStreamPump = {
-  refCount: number;
+  ownerPrincipalId: string;
+  sessionId: string;
   abort: AbortController;
+  alive: boolean;
   promise: Promise<void>;
 };
 
@@ -661,8 +675,32 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     ownerPrincipalId: string;
     sessionId?: string;
     fn: (ev: ThermyStreamEvent) => void;
-    releasePump: (() => void) | null;
   }>();
+
+  const hasMatchingSubscriber = (ownerPrincipalId: string, sessionId: string): boolean => {
+    for (const sub of subscribers) {
+      if (sub.ownerPrincipalId !== ownerPrincipalId) continue;
+      if (!sub.sessionId || sub.sessionId === sessionId) return true;
+    }
+    return false;
+  };
+
+  const hasWildcardSubscriber = (ownerPrincipalId: string): boolean => {
+    for (const sub of subscribers) {
+      if (sub.ownerPrincipalId === ownerPrincipalId && !sub.sessionId) return true;
+    }
+    return false;
+  };
+
+  const reapUnusedPumps = () => {
+    for (const [key, pump] of activePumps) {
+      if (!hasMatchingSubscriber(pump.ownerPrincipalId, pump.sessionId)) {
+        pump.alive = false;
+        pump.abort.abort();
+        activePumps.delete(key);
+      }
+    }
+  };
 
   const emit = (ownerPrincipalId: string, sessionId: string | undefined, ev: ThermyStreamEvent) => {
     for (const sub of subscribers) {
@@ -818,6 +856,21 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           ownerProfileIds.set("owner", profile.id);
           profileOwnerIds.set(profile.id, "owner");
 
+          // Hydrate persisted profile -> owner mappings so post-restart permission SSE cards route accurately.
+          if (opts.profileOwners) {
+            const validProfileIds = new Set(profiles.map((p) => p.id));
+            validProfileIds.add(profile.id);
+            const savedOwners = await opts.profileOwners.list().catch(() => []);
+            for (const row of savedOwners) {
+              if (!validProfileIds.has(row.profileId)) continue;
+              ownerProfileIds.set(row.ownerPrincipalId, row.profileId);
+              profileOwnerIds.set(row.profileId, row.ownerPrincipalId);
+            }
+            await opts.profileOwners
+              .save(profile.id, "owner")
+              .catch((err) => log(`profile owner save warning: ${String(err)}`));
+          }
+
           await ensureAskDefaultMode(fx, profile.id);
           return fx;
         } finally {
@@ -839,7 +892,6 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     ownerPrincipalId: string,
   ): Promise<{ fx: Fxbot; profileId: string }> => {
     const { fx, defaultProfileId: defId } = await ensureFx();
-    opts.onActiveOwner?.(ownerPrincipalId);
     if (!ownerPrincipalId || ownerPrincipalId === "owner") {
       ownerProfileIds.set("owner", defId);
       profileOwnerIds.set(defId, "owner");
@@ -865,117 +917,150 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     }
     ownerProfileIds.set(ownerPrincipalId, profile.id);
     profileOwnerIds.set(profile.id, ownerPrincipalId);
+    await opts.profileOwners
+      ?.save(profile.id, ownerPrincipalId)
+      .catch((err) => log(`profile owner save warning: ${String(err)}`));
     await ensureAskDefaultMode(fx, profile.id);
     return { fx, profileId: profile.id };
   };
 
-  const ensureStreamPump = (
+  const ensureFxProvider = async (fx: Fxbot, thermiteProviderId: string): Promise<string> => {
+    const providers = await fx.providers.list();
+    const bridgeUrl = buildThermyProviderBaseUrl(thermiteProviderId);
+    const existing = providers.find((p) => p.baseUrl === bridgeUrl);
+    if (existing) return existing.id;
+    // Register a virtual custom provider with ZERO real secrets; llm-bridge intercepts /models and chat in-memory.
+    const created = await fx.providers.add({
+      kind: "custom",
+      name: `Thermite (${thermiteProviderId})`,
+      baseUrl: bridgeUrl,
+      apiKey: THERMY_MANAGED_SENTINEL_KEY,
+    });
+    return created.id;
+  };
+
+  const ensureLiveSessionPump = (
     ownerPrincipalId: string,
-    sessionId: string | undefined,
-  ): (() => void) => {
-    const key = `${ownerPrincipalId}:${sessionId ?? "*"}`;
+    targetSessionId: string,
+    initialCursor?: number,
+  ): void => {
+    if (closed || !fxInstance || !targetSessionId) return;
+    if (!hasMatchingSubscriber(ownerPrincipalId, targetSessionId)) return;
+    const key = `${ownerPrincipalId}:${targetSessionId}`;
     const existing = activePumps.get(key);
-    if (existing) {
-      existing.refCount += 1;
-      return () => {
-        existing.refCount -= 1;
-        if (existing.refCount <= 0) {
-          existing.abort.abort();
-          activePumps.delete(key);
-        }
-      };
+    if (existing?.alive && !existing.abort.signal.aborted) {
+      return;
     }
 
     const abort = new AbortController();
     const pump: ActiveStreamPump = {
-      refCount: 1,
+      ownerPrincipalId,
+      sessionId: targetSessionId,
       abort,
+      alive: true,
       promise: (async () => {
-        if (!fxInstance) return;
         const { fx, profileId } = await ensureProfile(ownerPrincipalId);
         const translate = createFxbotStreamLineTranslator(now);
-        let activeSession = sessionId;
-
-        while (!closed && !abort.signal.aborted) {
-          let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        try {
+          if (closed || abort.signal.aborted) return;
+          const profile = await fx.profiles.get(profileId);
+          const isOwn = profile.sessionId === targetSessionId;
+          const startCursor =
+            initialCursor !== undefined
+              ? initialCursor
+              : isOwn
+                ? await fx.streamEnd(profileId).catch(() => 0)
+                : await fx.sessionEnd(profileId, targetSessionId).catch(() => 0);
+          const stream = isOwn
+            ? await fx.stream(profileId, startCursor)
+            : await fx.sessionStream(profileId, targetSessionId, startCursor);
+          reader = stream.getReader();
+          const onAbort = () => {
+            void reader?.cancel().catch(() => undefined);
+          };
+          abort.signal.addEventListener("abort", onAbort, { once: true });
+          const decoder = new TextDecoder();
+          let rest = "";
+          let movedTo: string | null = null;
           try {
-            const profile = await fx.profiles.get(profileId);
-            const targetSession = activeSession ?? profile.sessionId ?? undefined;
-            if (!targetSession) break;
-            const isOwn = profile.sessionId === targetSession;
-            const startCursor = isOwn
-              ? await fx.streamEnd(profileId).catch(() => 0)
-              : await fx.sessionEnd(profileId, targetSession).catch(() => 0);
-            const stream = isOwn
-              ? await fx.stream(profileId, startCursor)
-              : await fx.sessionStream(profileId, targetSession, startCursor);
-            reader = stream.getReader();
-            const onAbort = () => {
-              void reader?.cancel().catch(() => undefined);
-            };
-            abort.signal.addEventListener("abort", onAbort, { once: true });
-            const decoder = new TextDecoder();
-            let rest = "";
-            let movedTo: string | null = null;
-            try {
-              for (;;) {
-                const { done, value } = await reader.read();
-                if (done || abort.signal.aborted) break;
-                const parts = (rest + decoder.decode(value, { stream: true })).split("\n");
-                rest = parts.pop() ?? "";
-                for (const raw of parts) {
-                  if (!raw.trim()) continue;
-                  let line: Record<string, unknown>;
-                  try {
-                    line = JSON.parse(raw) as Record<string, unknown>;
-                  } catch {
-                    continue;
-                  }
-                  if (line.type === "moved" && typeof line.sessionId === "string") {
-                    movedTo = line.sessionId;
-                    break;
-                  }
-                  const events = translate(targetSession, line);
-                  for (const ev of events) {
-                    emit(ownerPrincipalId, targetSession, ev);
-                  }
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done || abort.signal.aborted) break;
+              const parts = (rest + decoder.decode(value, { stream: true })).split("\n");
+              rest = parts.pop() ?? "";
+              for (const raw of parts) {
+                if (!raw.trim()) continue;
+                let line: Record<string, unknown>;
+                try {
+                  line = JSON.parse(raw) as Record<string, unknown>;
+                } catch {
+                  continue;
                 }
-                if (movedTo) break;
+                if (line.type === "moved" && typeof line.sessionId === "string") {
+                  movedTo = line.sessionId;
+                  break;
+                }
+                const events = translate(targetSessionId, line);
+                for (const ev of events) {
+                  emit(ownerPrincipalId, targetSessionId, ev);
+                }
               }
-            } finally {
-              abort.signal.removeEventListener("abort", onAbort);
-              await reader.cancel().catch(() => undefined);
-              reader.releaseLock();
+              if (movedTo) break;
             }
-            if (movedTo && !sessionId) {
-              activeSession = movedTo;
-              continue;
-            }
-            break;
-          } catch (err) {
-            if (!abort.signal.aborted) {
-              log(`fxbot stream pump error: ${err instanceof Error ? err.message : String(err)}`);
-            }
-            break;
+          } finally {
+            abort.signal.removeEventListener("abort", onAbort);
+            await reader.cancel().catch(() => undefined);
+            reader.releaseLock();
+          }
+          if (
+            movedTo &&
+            !closed &&
+            !abort.signal.aborted &&
+            hasWildcardSubscriber(ownerPrincipalId)
+          ) {
+            ensureLiveSessionPump(ownerPrincipalId, movedTo, 0);
+          }
+        } catch (err) {
+          if (!abort.signal.aborted) {
+            log(`fxbot stream pump error: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
       })().finally(() => {
+        pump.alive = false;
         if (activePumps.get(key) === pump) {
           activePumps.delete(key);
         }
       }),
     };
     activePumps.set(key, pump);
-    return () => {
-      pump.refCount -= 1;
-      if (pump.refCount <= 0) {
-        pump.abort.abort();
-        activePumps.delete(key);
-      }
-    };
   };
 
   const uploadsDir = opts.dataDir ? join(opts.dataDir, "uploads") : null;
+  let uploadsHydrated = false;
+
+  const hydratePendingUploadsFromDisk = async (): Promise<void> => {
+    if (uploadsHydrated || !uploadsDir) return;
+    uploadsHydrated = true;
+    try {
+      const files = await readdir(uploadsDir);
+      for (const file of files) {
+        if (!/^upl_[a-zA-Z0-9_-]+\.json$/.test(file)) continue;
+        const id = file.slice(0, -".json".length);
+        if (pendingUploads.has(id)) continue;
+        try {
+          const metaRaw = await readFile(join(uploadsDir, file), "utf8");
+          const meta = JSON.parse(metaRaw) as Omit<StoredPendingUpload, "data">;
+          const bytes = await readFile(join(uploadsDir, `${id}.bin`));
+          pendingUploads.set(id, { ...meta, data: new Uint8Array(bytes) });
+        } catch {
+          // Ignore incomplete or corrupt pending upload artifacts.
+        }
+      }
+    } catch {
+      // Directory does not exist yet.
+    }
+  };
 
   const loadPendingUpload = async (
     ownerPrincipalId: string,
@@ -1146,14 +1231,40 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       let sessionId: string | null = null;
       let isFxPluginSession = false;
 
-      if (profile.provider && bridgeHandle?.chats?.newSession) {
+      if (input?.inboxItemId) {
+        if (profile.provider && bridgeHandle?.chats?.newSession) {
+          try {
+            sessionId = await bridgeHandle.chats.newSession(profileId, {
+              label: title.slice(0, 80),
+            });
+            isFxPluginSession = true;
+          } catch (err) {
+            log(`newSession inbox fallback to local pending session: ${String(err)}`);
+          }
+        }
+      } else if (profile.provider) {
+        // Prefer native own-chat /fresh for top-level + New chat so steering works and fxbot does not inject pastNotes.plugin.
         try {
-          sessionId = await bridgeHandle.chats.newSession(profileId, {
-            label: title.slice(0, 80),
+          const res = await fx.send(profileId, {
+            text: "/fresh",
+            messageId: `msg_${randomUUID().slice(0, 12)}`,
           });
-          isFxPluginSession = true;
+          if ("sessionId" in res && typeof res.sessionId === "string" && res.sessionId) {
+            sessionId = res.sessionId;
+            isFxPluginSession = true;
+          }
         } catch (err) {
-          log(`newSession fallback to local pending session: ${String(err)}`);
+          log(`newSession /fresh fallback: ${String(err)}`);
+          if (bridgeHandle?.chats?.newSession) {
+            try {
+              sessionId = await bridgeHandle.chats.newSession(profileId, {
+                label: title.slice(0, 80),
+              });
+              isFxPluginSession = true;
+            } catch {
+              // Fall through to local pending placeholder.
+            }
+          }
         }
       }
       if (!sessionId) {
@@ -1202,13 +1313,15 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
 
       const profile = await fx.profiles.get(profileId);
       let fxTargetSession: string | undefined;
+      let isBrandNewTarget = false;
       if (input.sessionId) {
         if (pendingMeta && !pendingMeta.isFxPluginSession) {
           // Local placeholder session created before provider configuration: allocate a real fxbot session now.
-          if (profile.provider && bridgeHandle?.chats?.newSession) {
+          if (pendingMeta.inboxItemId && profile.provider && bridgeHandle?.chats?.newSession) {
             fxTargetSession = await bridgeHandle.chats.newSession(profileId, {
               label: pendingMeta.title.slice(0, 80),
             });
+            isBrandNewTarget = true;
             pendingSessions.delete(input.sessionId);
             pendingSessions.set(fxTargetSession, {
               ...pendingMeta,
@@ -1217,6 +1330,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               updatedAt: iso(),
             });
           } else {
+            pendingSessions.delete(input.sessionId);
             fxTargetSession = undefined;
           }
         } else if (profile.sessionId !== input.sessionId) {
@@ -1225,11 +1339,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       }
 
       const preBindSession = fxTargetSession ?? profile.sessionId ?? undefined;
-      // Attach live stream pumps to any subscribers waiting since before lazy fxbot boot.
-      for (const sub of subscribers) {
-        if (sub.ownerPrincipalId === input.ownerPrincipalId && !sub.releasePump) {
-          sub.releasePump = ensureStreamPump(sub.ownerPrincipalId, sub.sessionId ?? preBindSession);
-        }
+      // Capture stream cursor BEFORE fx.send so fast turn_start/delta/turn_end lines are never skipped.
+      const preSendCursor = fxTargetSession
+        ? isBrandNewTarget
+          ? 0
+          : await fx.sessionEnd(profileId, fxTargetSession).catch(() => 0)
+        : profile.sessionId
+          ? await fx.streamEnd(profileId).catch(() => 0)
+          : 0;
+      if (preBindSession) {
+        ensureLiveSessionPump(input.ownerPrincipalId, preBindSession, preSendCursor);
       }
       // Pre-bind caller grant BEFORE fx.send so even the first tool call before sessionId returns has exact grant enforcement.
       opts.doorBridge.bindTurnGrant(
@@ -1286,12 +1405,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         data: { sessionId, turn },
       });
 
-      // If a first-ever session was just claimed by fx.send, attach pumps to any still-unpumped subscribers.
-      for (const sub of subscribers) {
-        if (sub.ownerPrincipalId === input.ownerPrincipalId && !sub.releasePump) {
-          sub.releasePump = ensureStreamPump(sub.ownerPrincipalId, sub.sessionId ?? sessionId);
-        }
-      }
+      // Ensure a live stream pump for the resolved sessionId (covers first-ever session, newSession, and inbox_reply).
+      ensureLiveSessionPump(
+        input.ownerPrincipalId,
+        sessionId,
+        sessionId === preBindSession ? preSendCursor : 0,
+      );
 
       return {
         sessionId,
@@ -1393,9 +1512,19 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         addedAt: r.at ? String(r.at) : iso(),
       }));
 
+      let reviewerProvider = reviewer.provider || undefined;
+      if (reviewerProvider) {
+        const fxProviders = await fx.providers.list().catch(() => []);
+        const matched = fxProviders.find((p) => p.id === reviewerProvider);
+        const mappedThermiteId = extractThermyProviderIdFromBaseUrl(matched?.baseUrl);
+        if (mappedThermiteId) {
+          reviewerProvider = mappedThermiteId;
+        }
+      }
+
       return {
         mode: botData.mode ?? "ask",
-        ...(reviewer.provider ? { reviewerProvider: reviewer.provider } : {}),
+        ...(reviewerProvider ? { reviewerProvider } : {}),
         ...(reviewer.model ? { reviewerModel: reviewer.model } : {}),
         ...(thinking.effort ? { reviewerEffort: thinking.effort } : {}),
         asks: [...asksById.values()],
@@ -1482,9 +1611,20 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         });
       }
       if (input.reviewerProvider !== undefined || input.reviewerModel !== undefined) {
+        const model = input.reviewerModel?.trim() ?? "";
+        let fxProviderId = "";
+        if (model) {
+          const thermiteProviderId = input.reviewerProvider?.trim();
+          if (thermiteProviderId) {
+            fxProviderId = await ensureFxProvider(fx, thermiteProviderId);
+          } else {
+            const profile = await fx.profiles.get(profileId);
+            fxProviderId = profile.provider ?? "";
+          }
+        }
         await handlePermissions(fx, "PUT", "/reviewer", {
-          provider: input.reviewerProvider ?? "",
-          model: input.reviewerModel ?? "",
+          provider: fxProviderId,
+          model,
         });
       }
       if (input.reviewerEffort !== undefined) {
@@ -1513,24 +1653,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
 
     async syncConfig(ownerPrincipalId, config: ThermyConfig) {
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
-      let fxProviderId: string | undefined;
-      if (config.providerId) {
-        const providers = await fx.providers.list();
-        const bridgeUrl = buildThermyProviderBaseUrl(config.providerId);
-        const existing = providers.find((p) => p.baseUrl === bridgeUrl);
-        if (existing) {
-          fxProviderId = existing.id;
-        } else {
-          // Register a virtual custom provider with ZERO real secrets; llm-bridge intercepts /models and chat in-memory.
-          const created = await fx.providers.add({
-            kind: "custom",
-            name: `Thermite (${config.providerId})`,
-            baseUrl: bridgeUrl,
-            apiKey: THERMY_MANAGED_SENTINEL_KEY,
-          });
-          fxProviderId = created.id;
-        }
-      }
+      const fxProviderId = config.providerId
+        ? await ensureFxProvider(fx, config.providerId)
+        : undefined;
       await fx.profiles.update(profileId, {
         ...(fxProviderId ? { provider: fxProviderId } : {}),
         ...(config.model !== undefined ? { model: config.model } : {}),
@@ -1573,6 +1698,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     },
 
     async listLibrary(ownerPrincipalId, q) {
+      await hydratePendingUploadsFromDisk();
       const { fx, profileId } = await ensureProfile(ownerPrincipalId);
       const needle = q?.query?.trim().toLowerCase() ?? "";
       const limit = Math.max(1, Math.min(200, q?.limit ?? 50));
@@ -1742,19 +1868,50 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     async setBotPluginEnabled(pluginId, enabled) {
       const { fx } = await ensureFx();
       const list = await fx.plugins.list();
-      const target = await validateBotPluginToggle(
-        pluginId,
-        enabled,
-        list.map((p) => ({
-          id: p.id,
-          name: p.name,
-          kind: p.kind,
-          enabled: p.enabled,
-          status: p.status,
-          ...("url" in p && typeof p.url === "string" ? { url: p.url } : {}),
-        })),
-        { ...(opts.llmBridge.resolveHost ? { resolveHost: opts.llmBridge.resolveHost } : {}) },
+      const mappedList: FxbotListedPlugin[] = list.map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        enabled: p.enabled,
+        status: p.status,
+        ...("url" in p && typeof p.url === "string" ? { url: p.url } : {}),
+      }));
+      const existing = mappedList.find(
+        (p) =>
+          p.id === pluginId ||
+          p.name === pluginId ||
+          (pluginId === "thermite-bridge" && p.name === "thermite"),
       );
+      if (!existing && enabled) {
+        const slug = pluginId === "thermite" ? "thermite-bridge" : pluginId.trim().toLowerCase();
+        if (!isAllowedBotPlugin(slug)) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            `Bot plugin "${pluginId}" is not on Thermy's first-class plugin allowlist.`,
+          );
+        }
+        const ref = { repo: `iammrduncan/fxbot/plugins/${slug}`, from: "fxbot" as const };
+        const preview = await fx.plugins.preview(ref);
+        if ("error" in preview && preview.error) {
+          throw new ThermiteError("VALIDATION_ERROR", preview.error);
+        }
+        if ("needs" in preview && Array.isArray(preview.needs)) {
+          const missingNeeds = preview.needs
+            .filter((n) => !n.optional && !n.added)
+            .map((n) => n.name);
+          if (missingNeeds.length > 0) {
+            throw new ThermiteError(
+              "CONFLICT",
+              `Bot plugin "${slug}" requires ${missingNeeds.join(", ")} to be installed first.`,
+            );
+          }
+        }
+        const added = await fx.plugins.add(ref, preview.hash);
+        return { pluginId: added.id, enabled: added.enabled, status: added.status };
+      }
+      const target = await validateBotPluginToggle(pluginId, enabled, mappedList, {
+        ...(opts.llmBridge.resolveHost ? { resolveHost: opts.llmBridge.resolveHost } : {}),
+      });
       const updated = await fx.plugins.change(target.id, { enabled });
       return { pluginId: updated.id, enabled: updated.enabled, status: updated.status };
     },
@@ -1764,16 +1921,28 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         ownerPrincipalId,
         ...(sessionId ? { sessionId } : {}),
         fn: listener,
-        releasePump: fxInstance ? ensureStreamPump(ownerPrincipalId, sessionId) : null,
       };
       subscribers.add(entry);
       let cleaned = false;
+      if (fxInstance) {
+        if (sessionId) {
+          ensureLiveSessionPump(ownerPrincipalId, sessionId);
+        } else {
+          void ensureProfile(ownerPrincipalId)
+            .then(({ fx, profileId }) => fx.profiles.get(profileId))
+            .then((profile) => {
+              if (!cleaned && profile.sessionId) {
+                ensureLiveSessionPump(ownerPrincipalId, profile.sessionId);
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
       const cleanup = () => {
         if (cleaned) return;
         cleaned = true;
         subscribers.delete(entry);
-        entry.releasePump?.();
-        entry.releasePump = null;
+        reapUnusedPumps();
       };
       if (signal.aborted) {
         cleanup();

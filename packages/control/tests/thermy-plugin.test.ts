@@ -27,6 +27,7 @@ import {
   createThermyPlugin,
   defaultInboxActions,
   drainFxbotStreamToTurns,
+  extractThermyProviderIdFromBaseUrl,
   intersectPolicyGrants,
   isAllowedBotPlugin,
   isEnvTruthy,
@@ -34,6 +35,8 @@ import {
   mergeFxbotPluginCatalog,
   resolveBridgePluginDir,
   resolveProviderBaseUrl,
+  resolveThermyOwnerPrincipal,
+  stripThermyRouteContextPrefix,
   THERMY_AGENT_PRINCIPAL_ID,
   THERMY_MANAGED_SENTINEL_KEY,
   THERMY_PLUGIN_MANIFEST,
@@ -371,6 +374,7 @@ describe("Thermy bundled core plugin backend", () => {
     const llmFetch = createThermyLlmFetch({
       providerStore,
       llmStore,
+      resolveHost: async () => [publicIp],
       baseFetch: async (url, init) => {
         capturedUrl = String(url);
         capturedAuth = new Headers(init?.headers).get("authorization") ?? "";
@@ -1580,5 +1584,270 @@ describe("Thermy bundled core plugin backend", () => {
     } finally {
       await host.unload("thermy");
     }
+  });
+
+  it("auto-syncs default provider, canonicalizes owner principals, strips [Context:] prefix, maps reviewer providers, cleans stale placeholder sessions, and enforces DNS checks with baseFetch", async () => {
+    // 1. Canonical single-owner principal unification + multi-user isolation (#119 H3)
+    const ownerGrant = makeGrant({ principalKind: "owner_session", capabilities: ["*"] });
+    const operatorGrant = createGrantFromProfile({
+      id: "g-op",
+      label: "Op",
+      profile: "operator",
+      grantedBy: "owner",
+    });
+    assert.equal(resolveThermyOwnerPrincipal(undefined, ownerGrant), "owner");
+    assert.equal(resolveThermyOwnerPrincipal("owner", ownerGrant), "owner");
+    assert.equal(resolveThermyOwnerPrincipal("owner:admin", ownerGrant), "owner");
+    assert.equal(resolveThermyOwnerPrincipal("owner:loopback", ownerGrant), "owner");
+    assert.equal(resolveThermyOwnerPrincipal("token:cli-owner-1", ownerGrant), "owner");
+    assert.equal(resolveThermyOwnerPrincipal("token:op-1", operatorGrant), "token:op-1");
+    assert.equal(resolveThermyOwnerPrincipal("user:bob", ownerGrant), "user:bob");
+    assert.equal(resolveThermyOwnerPrincipal("operator:alice", operatorGrant), "operator:alice");
+
+    // 2. Reviewer provider virtual bridge URL round-trip (#120 M2)
+    const bridgeUrl = buildThermyProviderBaseUrl("prov/anthropic+1");
+    assert.equal(extractThermyProviderIdFromBaseUrl(bridgeUrl), "prov/anthropic+1");
+    assert.equal(extractThermyProviderIdFromBaseUrl("https://api.openai.com/v1"), undefined);
+
+    // 3. [Context: ...] prefix stripping + real fxbot StreamLine translation (#119 H2, L6)
+    const prefixedInput = "[Context: path=#/runs/run_1 runId=run_1]\nExplain this plateau";
+    assert.equal(stripThermyRouteContextPrefix(prefixedInput), "Explain this plateau");
+    let fakeNow = 1_700_000_500_000;
+    const translate = createFxbotStreamLineTranslator(() => fakeNow);
+    const evStart = translate("sess_real", {
+      type: "turn_start",
+      messageId: "msg_1",
+      input: prefixedInput,
+    });
+    assert.equal(evStart.length, 1);
+    assert.equal(evStart[0]?.event, "turn");
+    const startTurn = (evStart[0]?.data as { turn?: { id: string; userText?: string } } | undefined)
+      ?.turn;
+    assert.equal(startTurn?.id, "msg_1");
+    assert.equal(startTurn?.userText, "Explain this plateau");
+    const evReason = translate("sess_real", {
+      type: "reasoning_delta",
+      messageId: "msg_1",
+      delta: "Checking runs",
+    });
+    assert.equal(evReason[0]?.event, "step");
+    const evToolStart = translate("sess_real", {
+      type: "tool_start",
+      messageId: "msg_1",
+      id: "call_1",
+      name: "thermite_runs_list",
+      input: {},
+    });
+    assert.equal(evToolStart[0]?.event, "step");
+    fakeNow += 42;
+    const evToolEnd = translate("sess_real", {
+      type: "tool_end",
+      messageId: "msg_1",
+      id: "call_1",
+      name: "thermite_runs_list",
+      content: '{"runs":[]}',
+      isError: false,
+    });
+    assert.equal(evToolEnd[0]?.event, "step");
+    const endStep = (evToolEnd[0]?.data as { step?: { durationMs?: number } } | undefined)?.step;
+    assert.equal(endStep?.durationMs, 42);
+    const evDelta = translate("sess_real", {
+      type: "text_delta",
+      messageId: "msg_1",
+      delta: "All clear.",
+    });
+    assert.equal(evDelta[0]?.event, "delta");
+    const evEnd = translate("sess_real", {
+      type: "turn_end",
+      messageId: "msg_1",
+      stopReason: "end_turn",
+    });
+    assert.deepEqual(
+      evEnd.map((e) => e.event),
+      ["turn", "done"],
+    );
+    const mappedTurn = mapFxbotTurnToThermyTurn({
+      messageId: "msg_1",
+      text: prefixedInput,
+      reply: "All clear.",
+      done: true,
+    });
+    assert.equal(mappedTurn.userText, "Explain this plateau");
+
+    // 4. ensureBackendConfigSynced auto-syncs default provider before send/new_session/config_update + cleans superseded placeholder session_owners (#119 C1, M5, #120 H1)
+    const nowMs = 1_700_000_500_000;
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    const syncedConfigs: Array<{
+      owner: string;
+      providerId?: string;
+      model?: string;
+      effort?: string;
+    }> = [];
+    const baseStub = createStubThermyBackend({ now: () => nowMs });
+    const spyBackend = {
+      ...baseStub,
+      async syncConfig(
+        owner: string,
+        cfg: { providerId?: string; model?: string; effort?: string },
+      ) {
+        syncedConfigs.push({
+          owner,
+          ...(cfg.providerId ? { providerId: cfg.providerId } : {}),
+          ...(cfg.model ? { model: cfg.model } : {}),
+          ...(cfg.effort ? { effort: cfg.effort } : {}),
+        });
+        await baseStub.syncConfig(owner, cfg);
+      },
+      async newSession(owner: string, input?: { title?: string; inboxItemId?: string }) {
+        const res = await baseStub.newSession(owner, input);
+        return { ...res, sessionId: "sess_placeholder_1" };
+      },
+      async send(input: Parameters<typeof baseStub.send>[0]) {
+        const res = await baseStub.send({ ...input, sessionId: undefined });
+        return { ...res, sessionId: "sess_real_allocated" };
+      },
+    };
+    const singleProvider: ProviderRecord = {
+      id: "prov_single",
+      kind: "anthropic",
+      name: "Anthropic",
+      authKind: "api_key",
+      apiShape: "anthropic_messages",
+      baseUrl: "https://api.anthropic.com",
+      headers: {},
+      config: { defaultModel: "claude-sonnet-4-6" },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const providerStore = {
+      listProviders: async () => [singleProvider],
+      getProvider: async (id: string) => (id === singleProvider.id ? singleProvider : null),
+      getWorkspaceDefaultProviderId: async () => singleProvider.id,
+    } as unknown as ProviderStore;
+
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: makeSampleState,
+      providerStore,
+      backend: spyBackend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const browserOwner = { principalId: "owner:admin", grant: ownerGrant, nowMs };
+      const cliOwner = { principalId: "token:cli-owner", grant: ownerGrant, nowMs };
+
+      // Fresh send auto-syncs prov_single without requiring prior config_update!
+      const created = (await door.execute(
+        "thermy.new_session",
+        { title: "Fresh check" },
+        browserOwner,
+      )) as { sessionId: string };
+      assert.equal(created.sessionId, "sess_placeholder_1");
+      assert.equal(syncedConfigs.length, 1);
+      assert.equal(syncedConfigs[0]?.owner, "owner");
+      assert.equal(syncedConfigs[0]?.providerId, "prov_single");
+      assert.equal(syncedConfigs[0]?.model, "claude-sonnet-4-6");
+
+      // Send via CLI owner token shares canonical "owner" scope, dedupes identical sync, and cleans superseded placeholder row.
+      const sent = (await door.execute(
+        "thermy.send",
+        { sessionId: "sess_placeholder_1", text: "Hello" },
+        cliOwner,
+      )) as { sessionId: string };
+      assert.equal(sent.sessionId, "sess_real_allocated");
+      assert.equal(syncedConfigs.length, 1, "identical config sync should be deduped");
+
+      const ownerRows = await pluginSql<{ session_id: string; owner_principal_id: string }>`
+        SELECT session_id, owner_principal_id FROM session_owners
+      `;
+      assert.equal(
+        ownerRows.some((r) => r.session_id === "sess_placeholder_1"),
+        false,
+        "superseded placeholder session row must be deleted",
+      );
+      assert.equal(
+        ownerRows.some(
+          (r) => r.session_id === "sess_real_allocated" && r.owner_principal_id === "owner",
+        ),
+        true,
+      );
+
+      // config_update omitting providerId (1-provider install) still resolves & persists prov_single
+      const updatedCfg = (await door.execute(
+        "thermy.config_update",
+        { model: "claude-opus-4-6" },
+        browserOwner,
+      )) as { providerId?: string; model?: string };
+      assert.equal(updatedCfg.providerId, "prov_single");
+      assert.equal(updatedCfg.model, "claude-opus-4-6");
+      assert.equal(syncedConfigs.length, 2);
+      assert.equal(syncedConfigs[1]?.providerId, "prov_single");
+      assert.equal(syncedConfigs[1]?.model, "claude-opus-4-6");
+    } finally {
+      await host.unload("thermy");
+    }
+
+    // 5. safeProviderFetch enforces DNS verification even when baseFetch is supplied (#119 L6)
+    const privateProvider: ProviderRecord = {
+      id: "prov_ssrf",
+      kind: "openai",
+      name: "SSRF Test",
+      authKind: "api_key",
+      apiShape: "openai_chat",
+      baseUrl: "https://ssrf-private.example.test/v1",
+      headers: {},
+      config: { defaultModel: "gpt-5" },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const ssrfStore = {
+      getProvider: async () => privateProvider,
+      resolveCredentials: async () => ({ apiKey: "sk-test" }),
+    } as unknown as ProviderStore;
+    let baseFetchCalled = false;
+    const ssrfFetch = createThermyLlmFetch({
+      providerStore: ssrfStore,
+      baseFetch: async () => {
+        baseFetchCalled = true;
+        return new Response("ok", { status: 200 });
+      },
+      resolveHost: async () => ["169.254.169.254"],
+      now: () => nowMs,
+    });
+    await assert.rejects(
+      () =>
+        ssrfFetch(`${buildThermyProviderBaseUrl("prov_ssrf")}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "gpt-5", messages: [] }),
+        }),
+      (err) => isThermiteError(err),
+    );
+    assert.equal(
+      baseFetchCalled,
+      false,
+      "baseFetch must never execute when DNS resolves private IP",
+    );
   });
 });

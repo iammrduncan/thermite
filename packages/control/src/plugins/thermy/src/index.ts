@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
@@ -93,9 +94,22 @@ type ConfigRow = {
   reviewer_effort: string | null;
 };
 
-function ownerIdOf(principalId?: string): string {
-  const trimmed = principalId?.trim();
-  return trimmed ? trimmed : "owner";
+export function resolveThermyOwnerPrincipal(
+  principalId?: string,
+  grant?: { principalKind?: string; capabilities?: readonly string[] } | null,
+): string {
+  const trimmed = principalId?.trim() ?? "";
+  if (!trimmed || trimmed === "owner" || trimmed.startsWith("owner:")) {
+    return "owner";
+  }
+  if (
+    trimmed.startsWith("token:") &&
+    (grant?.principalKind === "owner_session" ||
+      (Array.isArray(grant?.capabilities) && grant.capabilities.includes("*")))
+  ) {
+    return "owner";
+  }
+  return trimmed;
 }
 
 function needKindLabel(kind: NeedState["kind"]): string {
@@ -407,7 +421,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       return doorBridge;
     };
 
-    let activeOwnerPrincipalId = "owner";
+    const ownerContext = new AsyncLocalStorage<string>();
+    const withOwnerContext = <T>(owner: string, fn: () => T): T => ownerContext.run(owner, fn);
+
+    type ProfileOwnerRow = { profile_id: string; owner_principal_id: string };
 
     const backend: ThermyBackend =
       opts.backend ??
@@ -423,9 +440,10 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               ...(opts.fetch ? { baseFetch: opts.fetch } : {}),
               ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
               getEffort: async () =>
-                (await loadConfigRow(activeOwnerPrincipalId))?.effort || undefined,
+                (await loadConfigRow(ownerContext.getStore() ?? "owner"))?.effort || undefined,
               getDailySpendCapUsd: async () =>
-                (await loadConfigRow(activeOwnerPrincipalId))?.daily_spend_cap_usd ?? null,
+                (await loadConfigRow(ownerContext.getStore() ?? "owner"))?.daily_spend_cap_usd ??
+                null,
               ...(opts.getDailySpendUsd ? { getDailySpendUsd: opts.getDailySpendUsd } : {}),
               now,
               onLog: (m) => t.log(m),
@@ -444,8 +462,25 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 },
                 now,
               }),
-            onActiveOwner: (owner) => {
-              activeOwnerPrincipalId = owner;
+            profileOwners: {
+              list: async () => {
+                const rows = await sql<ProfileOwnerRow>`
+                  SELECT profile_id, owner_principal_id FROM profile_owners
+                `;
+                return rows.map((r) => ({
+                  profileId: r.profile_id,
+                  ownerPrincipalId: r.owner_principal_id,
+                }));
+              },
+              save: async (profileId, ownerPrincipalId) => {
+                await sql`
+                  INSERT INTO profile_owners (profile_id, owner_principal_id, updated_at)
+                  VALUES (${profileId}, ${ownerPrincipalId}, NOW())
+                  ON CONFLICT (owner_principal_id) DO UPDATE SET
+                    profile_id = EXCLUDED.profile_id,
+                    updated_at = NOW()
+                `;
+              },
             },
             onLog: (m) => t.log(m),
             now,
@@ -454,6 +489,106 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             now,
             ...(ensureDoorBridge() ? { doorBridge: ensureDoorBridge() as ThermyDoorBridge } : {}),
           }));
+
+    const lastSyncedConfigSig = new Map<string, string>();
+
+    const resolveEffectiveProviderConfig = async (
+      owner: string,
+      explicit?: ThermyConfig,
+    ): Promise<{
+      hasEnabledProviders: boolean | null;
+      config: ThermyConfig;
+      degradedReason?: string;
+    }> => {
+      const [cfg, providers, workspaceDefaultId] = await Promise.all([
+        explicit ? Promise.resolve(null) : loadConfigRow(owner),
+        opts.providerStore ? opts.providerStore.listProviders() : Promise.resolve(null),
+        opts.providerStore?.getWorkspaceDefaultProviderId
+          ? opts.providerStore.getWorkspaceDefaultProviderId().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      let providerId = explicit?.providerId ?? cfg?.provider_id ?? undefined;
+      let model = explicit?.model ?? cfg?.model ?? undefined;
+      const effort = explicit?.effort ?? cfg?.effort ?? "medium";
+      const instructions = explicit?.instructions ?? cfg?.instructions ?? "";
+      const dailySpendCapUsd =
+        explicit?.dailySpendCapUsd !== undefined
+          ? explicit.dailySpendCapUsd
+          : (cfg?.daily_spend_cap_usd ?? null);
+
+      if (providers !== null) {
+        const enabledProviders = providers.filter((p) => p.enabled);
+        if (enabledProviders.length === 0) {
+          return {
+            hasEnabledProviders: false,
+            degradedReason: NO_PROVIDER_DEGRADED_REASON,
+            config: {
+              ...(providerId ? { providerId } : {}),
+              ...(model ? { model } : {}),
+              effort,
+              instructions,
+              dailySpendCapUsd,
+            },
+          };
+        }
+        const chosenProvider =
+          (providerId ? enabledProviders.find((p) => p.id === providerId) : undefined) ??
+          (workspaceDefaultId
+            ? enabledProviders.find((p) => p.id === workspaceDefaultId)
+            : undefined) ??
+          enabledProviders[0];
+        if (chosenProvider) {
+          if (!providerId || !enabledProviders.some((p) => p.id === providerId)) {
+            providerId = chosenProvider.id;
+          }
+          if (!model) {
+            model = readProviderDefaultModel(chosenProvider);
+          }
+        }
+        return {
+          hasEnabledProviders: true,
+          config: {
+            ...(providerId ? { providerId } : {}),
+            ...(model ? { model } : {}),
+            effort,
+            instructions,
+            dailySpendCapUsd,
+          },
+        };
+      }
+      return {
+        hasEnabledProviders: null,
+        config: {
+          ...(providerId ? { providerId } : {}),
+          ...(model ? { model } : {}),
+          effort,
+          instructions,
+          dailySpendCapUsd,
+        },
+      };
+    };
+
+    const ensureBackendConfigSynced = async (
+      owner: string,
+      explicit?: ThermyConfig,
+    ): Promise<ThermyConfig> => {
+      const resolved = await resolveEffectiveProviderConfig(owner, explicit);
+      const cfg = resolved.config;
+      const shouldSync = Boolean(cfg.providerId || explicit);
+      if (shouldSync && resolved.hasEnabledProviders !== false) {
+        const sig = JSON.stringify({
+          providerId: cfg.providerId ?? null,
+          model: cfg.model ?? null,
+          effort: cfg.effort ?? null,
+          instructions: cfg.instructions ?? null,
+        });
+        if (explicit || lastSyncedConfigSig.get(owner) !== sig) {
+          await withOwnerContext(owner, () => backend.syncConfig(owner, cfg));
+          lastSyncedConfigSig.set(owner, sig);
+        }
+      }
+      return cfg;
+    };
 
     // Cleanup returned from PluginSetup is invoked on plugin unload.
 
@@ -492,7 +627,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
           ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
         });
-        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
         const sessionId = req.query.sessionId?.trim() || undefined;
         const encoder = new TextEncoder();
 
@@ -559,7 +694,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
           ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
         });
-        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
         const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
           name?: unknown;
           contentType?: unknown;
@@ -613,7 +748,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
           ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
         });
-        const ownerPrincipalId = ownerIdOf(req.auth?.principalId);
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
         const id = req.params?.id?.trim() ?? "";
         if (!id) throw new ThermiteError("VALIDATION_ERROR", "Library file id is required.");
         const file = await backend.getLibraryFile(ownerPrincipalId, id);
@@ -636,68 +771,55 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     t.registerActions([
       definePluginAction(THERMY_PLUGIN_ACTIONS.status, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        activeOwnerPrincipalId = owner;
-        const [bStatus, cfg, perms, overlays, providers, workspaceDefaultId] = await Promise.all([
-          backend.status(owner),
-          loadConfigRow(owner),
-          backend.getPermissions(owner),
-          loadInboxOverlays(owner),
-          opts.providerStore ? opts.providerStore.listProviders() : Promise.resolve(null),
-          opts.providerStore?.getWorkspaceDefaultProviderId
-            ? opts.providerStore.getWorkspaceDefaultProviderId().catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
-        const unreadInboxCount = inboxItems.filter(
-          (i) => i.status === "open" && i.unread && !i.archived,
-        ).length;
-        const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          const [bStatus, resolved, perms, overlays] = await Promise.all([
+            backend.status(owner),
+            resolveEffectiveProviderConfig(owner),
+            backend.getPermissions(owner),
+            loadInboxOverlays(owner),
+          ]);
+          const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+          const unreadInboxCount = inboxItems.filter(
+            (i) => i.status === "open" && i.unread && !i.archived,
+          ).length;
+          const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
 
-        let ready = bStatus.ready;
-        let degradedReason = bStatus.degradedReason;
-        let providerId = cfg?.provider_id ?? undefined;
-        let model = cfg?.model ?? undefined;
+          const ready = resolved.hasEnabledProviders === false ? false : bStatus.ready;
+          const degradedReason =
+            resolved.hasEnabledProviders === false
+              ? resolved.degradedReason
+              : bStatus.degradedReason;
+          const providerId = resolved.config.providerId;
+          const model = resolved.config.model;
 
-        if (providers !== null) {
-          const enabledProviders = providers.filter((p) => p.enabled);
-          if (enabledProviders.length === 0) {
-            ready = false;
-            degradedReason = NO_PROVIDER_DEGRADED_REASON;
-          } else {
-            const chosenProvider =
-              (providerId ? enabledProviders.find((p) => p.id === providerId) : undefined) ??
-              (workspaceDefaultId
-                ? enabledProviders.find((p) => p.id === workspaceDefaultId)
-                : undefined) ??
-              enabledProviders[0];
-            if (!providerId && chosenProvider) {
-              providerId = chosenProvider.id;
-            }
-            if (!model) {
-              model = readProviderDefaultModel(chosenProvider);
-            }
+          if (ready && providerId) {
+            await ensureBackendConfigSynced(owner).catch((err) => {
+              t.log(
+                `thermy lazy syncConfig warning: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
           }
-        }
 
-        return {
-          enabled: true,
-          backend: bStatus.backend,
-          ready,
-          ...(degradedReason ? { degradedReason } : {}),
-          ...(model ? { model } : {}),
-          ...(providerId ? { providerId } : {}),
-          ...(cfg?.effort ? { effort: cfg.effort } : {}),
-          permissionMode: perms.mode,
-          pendingAsksCount,
-          unreadInboxCount,
-          ...(bStatus.activeSessionId ? { activeSessionId: bStatus.activeSessionId } : {}),
-        };
+          return {
+            enabled: true,
+            backend: bStatus.backend,
+            ready,
+            ...(degradedReason ? { degradedReason } : {}),
+            ...(model ? { model } : {}),
+            ...(providerId ? { providerId } : {}),
+            ...(resolved.config.effort ? { effort: resolved.config.effort } : {}),
+            permissionMode: perms.mode,
+            pendingAsksCount,
+            unreadInboxCount,
+            ...(bStatus.activeSessionId ? { activeSessionId: bStatus.activeSessionId } : {}),
+          };
+        });
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.briefing_get, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const [perms, overlays] = await Promise.all([
           backend.getPermissions(owner),
           loadInboxOverlays(owner),
@@ -712,7 +834,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.sessions_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const [res, owners] = await Promise.all([
           backend.listSessions(owner, {
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
@@ -738,7 +860,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.session_get, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const ownerRow = await assertSessionAccess(owner, input.sessionId);
         const session = await backend.getSession(owner, input.sessionId);
         return {
@@ -767,31 +889,40 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.send, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        activeOwnerPrincipalId = owner;
-        if (input.sessionId) {
-          await assertSessionAccess(owner, input.sessionId);
-        }
-        const res = await backend.send({
-          ownerPrincipalId: owner,
-          callerGrant: ctx.grant,
-          text: input.text,
-          ...(input.shown !== undefined ? { shown: input.shown } : {}),
-          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-          ...(input.files !== undefined ? { files: input.files } : {}),
-          ...(input.routeContext !== undefined ? { routeContext: input.routeContext } : {}),
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          const prevOwnerRow = input.sessionId
+            ? await assertSessionAccess(owner, input.sessionId)
+            : null;
+          await ensureBackendConfigSynced(owner);
+          const res = await backend.send({
+            ownerPrincipalId: owner,
+            callerGrant: ctx.grant,
+            text: input.text,
+            ...(input.shown !== undefined ? { shown: input.shown } : {}),
+            ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+            ...(input.files !== undefined ? { files: input.files } : {}),
+            ...(input.routeContext !== undefined ? { routeContext: input.routeContext } : {}),
+          });
+          if (input.sessionId && input.sessionId !== res.sessionId) {
+            await sql`
+              DELETE FROM session_owners
+              WHERE session_id = ${input.sessionId} AND owner_principal_id = ${owner}
+            `;
+          }
+          const title = prevOwnerRow?.title || (input.shown ?? input.text).slice(0, 64);
+          await sql`
+            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
+            VALUES (${res.sessionId}, ${owner}, ${title}, ${prevOwnerRow?.inbox_item_id ?? null}, NOW())
+            ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW()
+          `;
+          return res;
         });
-        await sql`
-          INSERT INTO session_owners (session_id, owner_principal_id, title, updated_at)
-          VALUES (${res.sessionId}, ${owner}, ${(input.shown ?? input.text).slice(0, 64)}, NOW())
-          ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW()
-        `;
-        return res;
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.stop, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         if (input.sessionId) {
           await assertSessionAccess(owner, input.sessionId);
         }
@@ -800,22 +931,25 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.new_session, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        const res = await backend.newSession(owner, {
-          ...(input.title !== undefined ? { title: input.title } : {}),
-          ...(input.inboxItemId !== undefined ? { inboxItemId: input.inboxItemId } : {}),
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          await ensureBackendConfigSynced(owner);
+          const res = await backend.newSession(owner, {
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.inboxItemId !== undefined ? { inboxItemId: input.inboxItemId } : {}),
+          });
+          await sql`
+            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
+            VALUES (${res.sessionId}, ${owner}, ${res.title}, ${input.inboxItemId ?? null}, NOW())
+            ON CONFLICT (session_id) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
+          `;
+          return res;
         });
-        await sql`
-          INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
-          VALUES (${res.sessionId}, ${owner}, ${res.title}, ${input.inboxItemId ?? null}, NOW())
-          ON CONFLICT (session_id) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
-        `;
-        return res;
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_get, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const snap = await backend.getPermissions(owner);
         return {
           mode: snap.mode,
@@ -829,50 +963,54 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_resolve, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        return backend.resolvePermission({
-          ownerPrincipalId: owner,
-          callerGrant: ctx.grant,
-          askId: input.askId,
-          answer: input.answer,
-          ...(input.note !== undefined ? { note: input.note } : {}),
-        });
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, () =>
+          backend.resolvePermission({
+            ownerPrincipalId: owner,
+            callerGrant: ctx.grant,
+            askId: input.askId,
+            answer: input.answer,
+            ...(input.note !== undefined ? { note: input.note } : {}),
+          }),
+        );
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_set_mode, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        const updated = await backend.setPermissionMode({
-          ownerPrincipalId: owner,
-          ...(input.mode !== undefined ? { mode: input.mode } : {}),
-          ...(input.reviewerProvider !== undefined
-            ? { reviewerProvider: input.reviewerProvider }
-            : {}),
-          ...(input.reviewerModel !== undefined ? { reviewerModel: input.reviewerModel } : {}),
-          ...(input.reviewerEffort !== undefined ? { reviewerEffort: input.reviewerEffort } : {}),
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          const updated = await backend.setPermissionMode({
+            ownerPrincipalId: owner,
+            ...(input.mode !== undefined ? { mode: input.mode } : {}),
+            ...(input.reviewerProvider !== undefined
+              ? { reviewerProvider: input.reviewerProvider }
+              : {}),
+            ...(input.reviewerModel !== undefined ? { reviewerModel: input.reviewerModel } : {}),
+            ...(input.reviewerEffort !== undefined ? { reviewerEffort: input.reviewerEffort } : {}),
+          });
+          await sql`
+            INSERT INTO config (owner_principal_id, permission_mode, reviewer_provider, reviewer_model, reviewer_effort, updated_at)
+            VALUES (${owner}, ${updated.mode}, ${updated.reviewerProvider ?? null}, ${updated.reviewerModel ?? null}, ${updated.reviewerEffort ?? null}, NOW())
+            ON CONFLICT (owner_principal_id) DO UPDATE SET
+              permission_mode = EXCLUDED.permission_mode,
+              reviewer_provider = EXCLUDED.reviewer_provider,
+              reviewer_model = EXCLUDED.reviewer_model,
+              reviewer_effort = EXCLUDED.reviewer_effort,
+              updated_at = NOW()
+          `;
+          return updated;
         });
-        await sql`
-          INSERT INTO config (owner_principal_id, permission_mode, reviewer_provider, reviewer_model, reviewer_effort, updated_at)
-          VALUES (${owner}, ${updated.mode}, ${updated.reviewerProvider ?? null}, ${updated.reviewerModel ?? null}, ${updated.reviewerEffort ?? null}, NOW())
-          ON CONFLICT (owner_principal_id) DO UPDATE SET
-            permission_mode = EXCLUDED.permission_mode,
-            reviewer_provider = EXCLUDED.reviewer_provider,
-            reviewer_model = EXCLUDED.reviewer_model,
-            reviewer_effort = EXCLUDED.reviewer_effort,
-            updated_at = NOW()
-        `;
-        return updated;
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.permissions_rule_delete, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return backend.deletePermissionRule(owner, input.ruleId);
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.config_get, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const row = await loadConfigRow(owner);
         if (!row) {
           return { effort: "medium", instructions: "", dailySpendCapUsd: null };
@@ -888,51 +1026,55 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.config_update, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        const existing = await loadConfigRow(owner);
-        const next: ThermyConfig = {
-          ...(input.providerId !== undefined
-            ? { providerId: input.providerId }
-            : existing?.provider_id
-              ? { providerId: existing.provider_id }
-              : {}),
-          ...(input.model !== undefined
-            ? { model: input.model }
-            : existing?.model
-              ? { model: existing.model }
-              : {}),
-          effort: input.effort ?? existing?.effort ?? "medium",
-          instructions: input.instructions ?? existing?.instructions ?? "",
-          dailySpendCapUsd:
-            input.dailySpendCapUsd !== undefined
-              ? input.dailySpendCapUsd
-              : (existing?.daily_spend_cap_usd ?? null),
-        };
-        activeOwnerPrincipalId = owner;
-        await sql`
-          INSERT INTO config (owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd, updated_at)
-          VALUES (${owner}, ${next.providerId ?? null}, ${next.model ?? null}, ${next.effort ?? "medium"}, ${next.instructions ?? ""}, ${next.dailySpendCapUsd ?? null}, NOW())
-          ON CONFLICT (owner_principal_id) DO UPDATE SET
-            provider_id = EXCLUDED.provider_id,
-            model = EXCLUDED.model,
-            effort = EXCLUDED.effort,
-            instructions = EXCLUDED.instructions,
-            daily_spend_cap_usd = EXCLUDED.daily_spend_cap_usd,
-            updated_at = NOW()
-        `;
-        await backend.syncConfig(owner, next);
-        return {
-          ...(next.providerId ? { providerId: next.providerId } : {}),
-          ...(next.model ? { model: next.model } : {}),
-          ...(next.effort ? { effort: next.effort } : {}),
-          ...(next.instructions !== undefined ? { instructions: next.instructions } : {}),
-          dailySpendCapUsd: next.dailySpendCapUsd ?? null,
-        };
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          const existing = await loadConfigRow(owner);
+          const draft: ThermyConfig = {
+            ...(input.providerId !== undefined
+              ? { providerId: input.providerId }
+              : existing?.provider_id
+                ? { providerId: existing.provider_id }
+                : {}),
+            ...(input.model !== undefined
+              ? { model: input.model }
+              : existing?.model
+                ? { model: existing.model }
+                : {}),
+            effort: input.effort ?? existing?.effort ?? "medium",
+            instructions: input.instructions ?? existing?.instructions ?? "",
+            dailySpendCapUsd:
+              input.dailySpendCapUsd !== undefined
+                ? input.dailySpendCapUsd
+                : (existing?.daily_spend_cap_usd ?? null),
+          };
+          lastSyncedConfigSig.delete(owner);
+          const resolved = await resolveEffectiveProviderConfig(owner, draft);
+          const next = resolved.config;
+          await sql`
+            INSERT INTO config (owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd, updated_at)
+            VALUES (${owner}, ${next.providerId ?? null}, ${next.model ?? null}, ${next.effort ?? "medium"}, ${next.instructions ?? ""}, ${next.dailySpendCapUsd ?? null}, NOW())
+            ON CONFLICT (owner_principal_id) DO UPDATE SET
+              provider_id = EXCLUDED.provider_id,
+              model = EXCLUDED.model,
+              effort = EXCLUDED.effort,
+              instructions = EXCLUDED.instructions,
+              daily_spend_cap_usd = EXCLUDED.daily_spend_cap_usd,
+              updated_at = NOW()
+          `;
+          await ensureBackendConfigSynced(owner, next);
+          return {
+            ...(next.providerId ? { providerId: next.providerId } : {}),
+            ...(next.model ? { model: next.model } : {}),
+            ...(next.effort ? { effort: next.effort } : {}),
+            ...(next.instructions !== undefined ? { instructions: next.instructions } : {}),
+            dailySpendCapUsd: next.dailySpendCapUsd ?? null,
+          };
+        });
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const overlays = await loadInboxOverlays(owner);
         const allItems = buildInboxItemsFromState(opts.getState?.(), overlays);
         const unreadCount = allItems.filter(
@@ -968,7 +1110,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_update, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const overlays = await loadInboxOverlays(owner);
         for (const itemId of input.ids) {
           const prev = overlays.get(itemId);
@@ -990,47 +1132,56 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_reply, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
-        const overlays = await loadInboxOverlays(owner);
-        const prev = overlays.get(input.itemId);
-        let sessionId = prev?.session_id ?? undefined;
-        if (!sessionId) {
-          const created = await backend.newSession(owner, {
-            title: `Inbox: ${input.itemId}`,
-            inboxItemId: input.itemId,
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return withOwnerContext(owner, async () => {
+          await ensureBackendConfigSynced(owner);
+          const overlays = await loadInboxOverlays(owner);
+          const prev = overlays.get(input.itemId);
+          let sessionId = prev?.session_id ?? undefined;
+          if (!sessionId) {
+            const created = await backend.newSession(owner, {
+              title: `Inbox: ${input.itemId}`,
+              inboxItemId: input.itemId,
+            });
+            sessionId = created.sessionId;
+          }
+          const sent = await backend.send({
+            ownerPrincipalId: owner,
+            callerGrant: ctx.grant,
+            sessionId,
+            text: input.text,
+            shown: input.text,
           });
-          sessionId = created.sessionId;
-        }
-        const sent = await backend.send({
-          ownerPrincipalId: owner,
-          callerGrant: ctx.grant,
-          sessionId,
-          text: input.text,
-          shown: input.text,
+          if (sessionId && sessionId !== sent.sessionId) {
+            await sql`
+              DELETE FROM session_owners
+              WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
+            `;
+          }
+          await sql`
+            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
+            VALUES (${sent.sessionId}, ${owner}, ${`Inbox: ${input.itemId}`}, ${input.itemId}, NOW())
+            ON CONFLICT (session_id) DO UPDATE SET inbox_item_id = EXCLUDED.inbox_item_id, updated_at = NOW()
+          `;
+          await sql`
+            INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
+            VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
+            ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
+              unread = FALSE,
+              session_id = EXCLUDED.session_id,
+              updated_at = NOW()
+          `;
+          return {
+            itemId: input.itemId,
+            sessionId: sent.sessionId,
+            messageId: sent.messageId,
+          };
         });
-        await sql`
-          INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
-          VALUES (${sent.sessionId}, ${owner}, ${`Inbox: ${input.itemId}`}, ${input.itemId}, NOW())
-          ON CONFLICT (session_id) DO UPDATE SET inbox_item_id = EXCLUDED.inbox_item_id, updated_at = NOW()
-        `;
-        await sql`
-          INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
-          VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
-          ON CONFLICT (owner_principal_id, item_id) DO UPDATE SET
-            unread = FALSE,
-            session_id = EXCLUDED.session_id,
-            updated_at = NOW()
-        `;
-        return {
-          itemId: input.itemId,
-          sessionId: sent.sessionId,
-          messageId: sent.messageId,
-        };
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.memories_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const memories = await backend.listMemories(owner, {
           ...(input.query !== undefined ? { query: input.query } : {}),
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
@@ -1040,20 +1191,20 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.memories_add, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const memory = await backend.addMemory(owner, input.text);
         return { memory };
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.memories_delete, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return backend.deleteMemory(owner, input.memoryId);
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.library_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const items = await backend.listLibrary(owner, {
           ...(input.query !== undefined ? { query: input.query } : {}),
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
@@ -1063,7 +1214,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.library_delete, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const owner = ownerIdOf(ctx.actor.principalId);
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return backend.deleteLibrary(owner, input.itemId);
       }),
 
