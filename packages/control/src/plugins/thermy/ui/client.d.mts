@@ -33,6 +33,14 @@ export type ThermyTraceStep =
       durationMs?: number;
     };
 
+export interface ThermyOverlayScope {
+  scopeKind: "general" | "campaign";
+  scopeId: string;
+  scopeKey: string;
+  runId?: string;
+  label: string;
+}
+
 export interface ThermyApiClient {
   status(): Promise<unknown>;
   briefingGet(): Promise<unknown>;
@@ -58,6 +66,8 @@ export interface ThermyApiClient {
   libraryUpload(input: Record<string, unknown>): Promise<unknown>;
   botPluginsList(): Promise<unknown>;
   botPluginsSetEnabled(pluginId: string, enabled: boolean): Promise<unknown>;
+  uiContextPush(input: Record<string, unknown>): Promise<unknown>;
+  uiCommandResult(input: Record<string, unknown>): Promise<unknown>;
   listProviders(): Promise<unknown[]>;
   listProviderModels(providerId: string): Promise<string[]>;
   resolveNeed(
@@ -69,6 +79,7 @@ export interface ThermyApiClient {
 
 export interface ThermyStore {
   api: ThermyApiClient;
+  clientId: string;
   getState(): Record<string, unknown>;
   subscribe(listener: () => void): () => void;
   update(patch: unknown): void;
@@ -85,6 +96,14 @@ export interface ThermyStore {
   refreshLibrary(): Promise<void>;
   refreshBotPlugins(): Promise<void>;
   selectSession(sessionId: string): Promise<void>;
+  syncOverlayScope(
+    scopeInput: unknown,
+    opts?: { force?: boolean },
+  ): Promise<{ pinned: boolean; sessionId: string }>;
+  applyPendingOverlayScope(): Promise<{ pinned: boolean; sessionId: string } | null>;
+  pushUiContextNow(opts?: { force?: boolean }): Promise<boolean>;
+  scheduleUiContextPush(delayMs?: number): void;
+  cancelUiContextPush(): void;
   startFreshThread(opts?: Record<string, unknown>): Promise<string | null>;
   sendMessage(rawText: string, opts?: Record<string, unknown>): Promise<unknown>;
   stopTurn(sessionId?: string): Promise<void>;
@@ -125,6 +144,15 @@ export declare function computeIsNoModel(
 ): boolean;
 export declare function lookupThermyToolLabel(name: unknown): ThermyToolLabelSpec | undefined;
 export declare function normalizeTraceStep(step: unknown, idx?: number): ThermyTraceStep | null;
+export declare function captureActiveScreenSnapshot(): {
+  activeTab: string | undefined;
+  screenSummary: string | undefined;
+};
+export declare function generateThermyClientId(): string;
+export declare function resolveOverlayScope(
+  routeContext?: Record<string, unknown> | null,
+  uiView?: unknown,
+): ThermyOverlayScope;
 export declare function createThermyApi(runtime: unknown): ThermyApiClient;
 export declare function createThermyStore(runtime: unknown): ThermyStore;
 export declare function registerThermyUi(runtime?: unknown): () => void;

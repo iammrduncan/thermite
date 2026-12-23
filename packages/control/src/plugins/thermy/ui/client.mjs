@@ -182,6 +182,42 @@ const BASE_THERMY_TOOL_LABELS = {
     failed: "Could not read screen",
     gist: () => "active view",
   },
+  screen_navigate: {
+    doing: "Switching view",
+    done: "Switched view",
+    failed: "Could not switch view",
+    gist: (i) => i?.tab ?? i?.kind,
+  },
+  docs_search: {
+    doing: "Searching Thermite docs",
+    done: "Searched Thermite docs",
+    failed: "Could not search docs",
+    gist: (i) => i?.query,
+  },
+  docs_read: {
+    doing: "Reading Thermite docs",
+    done: "Read Thermite docs",
+    failed: "Could not read docs",
+    gist: (i) => i?.slug,
+  },
+  kb_search: {
+    doing: "Searching knowledge base",
+    done: "Searched knowledge base",
+    failed: "Could not search knowledge base",
+    gist: (i) => i?.query,
+  },
+  kb_item_get: {
+    doing: "Reading knowledge doc",
+    done: "Read knowledge doc",
+    failed: "Could not read knowledge doc",
+    gist: (i) => i?.itemId ?? i?.path,
+  },
+  attempts_artifact_get: {
+    doing: "Reading attempt artifact",
+    done: "Read attempt artifact",
+    failed: "Could not read artifact",
+    gist: (i) => i?.path ?? i?.name,
+  },
   web_search: {
     doing: "Searching the web",
     done: "Searched the web",
@@ -260,7 +296,7 @@ export function normalizeTraceStep(step, idx = 0) {
   };
 }
 
-function captureActiveScreenSnapshot() {
+export function captureActiveScreenSnapshot() {
   if (typeof document === "undefined") return { activeTab: undefined, screenSummary: undefined };
   const main = document.querySelector("main") ?? document.body;
   if (!main) return { activeTab: undefined, screenSummary: undefined };
@@ -287,6 +323,51 @@ function captureActiveScreenSnapshot() {
   } catch {
     return { activeTab, screenSummary: undefined };
   }
+}
+
+export function generateThermyClientId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `tab_${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback when Web Crypto randomUUID is unavailable.
+  }
+  return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function resolveOverlayScope(routeContext, uiView) {
+  const viewRoute = uiView?.route;
+  const viewRun = uiView?.run;
+  const kind = routeContext?.kind ?? viewRoute?.kind ?? "";
+  const runId = routeContext?.runId ?? viewRun?.runId ?? viewRoute?.runId ?? "";
+  const campaignId = routeContext?.campaignId ?? viewRun?.campaignId ?? viewRoute?.campaignId ?? "";
+  const rawLabel = routeContext?.label ?? viewRoute?.label ?? "";
+  const campaignName =
+    routeContext?.campaignName ??
+    viewRun?.campaignName ??
+    viewRoute?.campaignName ??
+    (runId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : "");
+
+  if (kind === "run" || campaignId || runId) {
+    const scopeId = campaignId || (runId ? `run:${runId}` : "");
+    if (scopeId) {
+      return {
+        scopeKind: "campaign",
+        scopeId,
+        scopeKey: `campaign:${scopeId}`,
+        ...(runId ? { runId } : {}),
+        label: campaignName || rawLabel.split(" · ")[0]?.trim() || scopeId,
+      };
+    }
+  }
+
+  return {
+    scopeKind: "general",
+    scopeId: "",
+    scopeKey: "general:",
+    label: rawLabel.split(" · ")[0]?.trim() || "General",
+  };
 }
 
 function errMsg(e) {
@@ -445,6 +526,9 @@ export function createThermyApi(rt) {
         `/v1/plugins/thermy/bot-plugins/${encodeURIComponent(pluginId)}/enabled`,
         { pluginId, enabled },
       ),
+    uiContextPush: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/ui/context", input),
+    uiCommandResult: (input) =>
+      callThermy(rt, "POST", "/v1/plugins/thermy/ui/command-result", input),
     listProviders: async () => {
       if (typeof rt?.client?.call === "function") {
         const res = await rt.client.call("providers.list", {});
@@ -671,6 +755,17 @@ const ICONS = {
       ["M3 6h18", "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"],
       cls,
     ),
+  refreshCw: (h, cls = "size-3.5") =>
+    svgIcon(
+      h,
+      [
+        "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8",
+        "M21 3v5h-5",
+        "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16",
+        "M8 16H3v5",
+      ],
+      cls,
+    ),
 };
 
 // =============================================================================
@@ -679,13 +774,21 @@ const ICONS = {
 
 export function createThermyStore(rt) {
   const api = createThermyApi(rt);
+  const clientId = generateThermyClientId();
   const listeners = new Set();
+  const supersededSessionIds = new Set();
+  const movedTargetSessionIds = new Set();
   let streamSource = null;
   let streamSessionId = null;
+  let lastDesiredStreamSessionId = "";
   let reconnectTimer = null;
+  let uiContextTimer = null;
+  let lastUiContextHash = "";
+  let overlaySyncSeq = 0;
   let disposed = false;
 
   let state = {
+    clientId,
     booted: false,
     bootError: "",
     status: null,
@@ -693,6 +796,14 @@ export function createThermyStore(rt) {
     sessions: [],
     sessionDetails: {},
     activeSessionId: "",
+    overlayScopeKind: "general",
+    overlayScopeId: "",
+    overlayScopeLabel: "General",
+    overlayRunId: "",
+    overlaySessionId: "",
+    overlayLoadedScopeKey: "",
+    pendingOverlayScope: null,
+    compactedSessionIds: {},
     permissions: {
       mode: "ask",
       reviewerProvider: "",
@@ -707,6 +818,11 @@ export function createThermyStore(rt) {
       effort: "default",
       instructions: "",
       dailySpendCapUsd: null,
+      soulOverride: null,
+      defaultSoul: "",
+      effectiveSoulSource: "default",
+      idleCompactMinutes: 30,
+      idleCompactTokens: 30000,
     },
     providers: [],
     providerModelsById: {},
@@ -777,11 +893,16 @@ export function createThermyStore(rt) {
       const res = await api.sessionsList({ limit: 40 });
       const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
       update((prev) => {
-        const current = sessions.find((s) => s.current) ?? sessions[0];
-        const nextActive =
-          prev.activeSessionId && sessions.some((s) => s.id === prev.activeSessionId)
-            ? prev.activeSessionId
-            : (current?.id ?? prev.activeSessionId);
+        const current =
+          sessions.find((s) => s.current && !supersededSessionIds.has(s.id)) ??
+          sessions.find((s) => !supersededSessionIds.has(s.id)) ??
+          sessions[0];
+        const keepPrev =
+          Boolean(prev.activeSessionId) &&
+          (sessions.some((s) => s.id === prev.activeSessionId) ||
+            movedTargetSessionIds.has(prev.activeSessionId) ||
+            Boolean(prev.compactedSessionIds?.[prev.activeSessionId]));
+        const nextActive = keepPrev ? prev.activeSessionId : (current?.id ?? prev.activeSessionId);
         return { ...prev, sessions, activeSessionId: nextActive };
       });
       return sessions;
@@ -868,6 +989,19 @@ export function createThermyStore(rt) {
           effort: cfg?.effort ?? "default",
           instructions: cfg?.instructions ?? "",
           dailySpendCapUsd: cfg?.dailySpendCapUsd ?? null,
+          soulOverride: cfg?.soulOverride ?? null,
+          defaultSoul: typeof cfg?.defaultSoul === "string" ? cfg.defaultSoul : "",
+          effectiveSoulSource:
+            cfg?.effectiveSoulSource === "override" ||
+            cfg?.effectiveSoulSource === "external_plugin"
+              ? cfg.effectiveSoulSource
+              : cfg?.soulOverride && String(cfg.soulOverride).trim()
+                ? "override"
+                : "default",
+          idleCompactMinutes:
+            typeof cfg?.idleCompactMinutes === "number" ? cfg.idleCompactMinutes : 30,
+          idleCompactTokens:
+            typeof cfg?.idleCompactTokens === "number" ? cfg.idleCompactTokens : 30000,
         },
         providers,
       });
@@ -958,7 +1092,7 @@ export function createThermyStore(rt) {
 
   function closeStream() {
     if (reconnectTimer) {
-      window.clearTimeout(reconnectTimer);
+      clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
     if (streamSource) {
@@ -972,8 +1106,212 @@ export function createThermyStore(rt) {
     streamSessionId = null;
   }
 
+  async function waitForUiSettle(maxMs = 600) {
+    const nextFrame = () =>
+      new Promise((resolve) => {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => resolve());
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    await nextFrame();
+    await nextFrame();
+
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+      return;
+    }
+    const target = document.querySelector("main") ?? document.body;
+    if (!target) return;
+    const clampedMax = Math.min(800, Math.max(0, maxMs));
+    await new Promise((resolve) => {
+      let settled = false;
+      let quietTimer = null;
+      let maxTimer = null;
+      let observer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (quietTimer) clearTimeout(quietTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        try {
+          observer?.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+        resolve();
+      };
+      const bumpQuiet = () => {
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(finish, 120);
+      };
+      try {
+        observer = new MutationObserver(() => bumpQuiet());
+        observer.observe(target, { childList: true, subtree: true, characterData: true });
+      } catch {
+        finish();
+        return;
+      }
+      bumpQuiet();
+      maxTimer = setTimeout(finish, clampedMax);
+    });
+  }
+
+  async function handleUiCommand(payload) {
+    const commandId = typeof payload?.commandId === "string" ? payload.commandId.trim() : "";
+    if (!commandId) return;
+    if (payload.clientId && payload.clientId !== clientId) return;
+
+    let navResult;
+    if (typeof rt?.dispatchUiNavigation !== "function") {
+      navResult = {
+        ok: false,
+        error: "UI navigation bridge is unavailable.",
+        view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+      };
+    } else {
+      try {
+        navResult = rt.dispatchUiNavigation(payload.command);
+      } catch (err) {
+        navResult = {
+          ok: false,
+          error: errMsg(err),
+          view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+        };
+      }
+    }
+
+    if (navResult?.ok) {
+      await waitForUiSettle(600);
+    }
+
+    const latestView = typeof rt?.getUiView === "function" ? rt.getUiView() : navResult?.view;
+    const snap = captureActiveScreenSnapshot();
+    try {
+      await api.uiCommandResult({
+        commandId,
+        clientId,
+        ok: Boolean(navResult?.ok),
+        ...(navResult?.error ? { error: String(navResult.error) } : {}),
+        ...(latestView && typeof latestView === "object" ? { view: latestView } : {}),
+        ...(snap.screenSummary ? { visibleSummary: snap.screenSummary } : {}),
+      });
+    } catch {
+      // Ignore transport errors after command execution.
+    }
+  }
+
+  async function pushUiContextNow(opts) {
+    if (disposed || typeof rt?.getUiView !== "function") return false;
+    const view = rt.getUiView();
+    if (!view || typeof view !== "object") return false;
+    const snap = captureActiveScreenSnapshot();
+    const payload = {
+      clientId,
+      view,
+      ...(snap.screenSummary ? { visibleSummary: snap.screenSummary } : {}),
+    };
+    const hash = JSON.stringify(payload);
+    if (!opts?.force && hash === lastUiContextHash) return false;
+    lastUiContextHash = hash;
+    try {
+      await api.uiContextPush(payload);
+      return true;
+    } catch {
+      lastUiContextHash = "";
+      return false;
+    }
+  }
+
+  function scheduleUiContextPush(delayMs = 250) {
+    if (disposed) return;
+    if (uiContextTimer) clearTimeout(uiContextTimer);
+    uiContextTimer = setTimeout(() => {
+      uiContextTimer = null;
+      void pushUiContextNow();
+    }, delayMs);
+  }
+
+  function cancelUiContextPush() {
+    if (uiContextTimer) {
+      clearTimeout(uiContextTimer);
+      uiContextTimer = null;
+    }
+  }
+
+  function applySessionMoved(payload) {
+    const fromId = String(payload?.fromSessionId ?? payload?.oldSessionId ?? "").trim();
+    const toId = String(payload?.toSessionId ?? payload?.sessionId ?? "").trim();
+    if (!toId) return;
+    const scopeKind = payload?.scopeKind || "general";
+    const scopeId = payload?.scopeId || "";
+    const reason = String(payload?.reason || "compacted");
+    const isCompaction = reason !== "fresh";
+    const prevStreamSid = streamSessionId;
+    const prevActive = state.activeSessionId;
+    const prevOverlay = state.overlaySessionId;
+    if (fromId && fromId !== toId) {
+      supersededSessionIds.add(fromId);
+    }
+    movedTargetSessionIds.add(toId);
+
+    update((prev) => {
+      const matchesActive =
+        (fromId && prev.activeSessionId === fromId) ||
+        (!fromId && scopeKind === "general" && Boolean(prev.activeSessionId));
+      const matchesOverlay =
+        (fromId && prev.overlaySessionId === fromId) ||
+        (!fromId && prev.overlayScopeKind === scopeKind && prev.overlayScopeId === scopeId);
+      const nextDetails = { ...prev.sessionDetails };
+      if (!nextDetails[toId]) {
+        const oldDetail = fromId ? prev.sessionDetails[fromId] : null;
+        nextDetails[toId] = {
+          id: toId,
+          title: oldDetail?.title ?? "Current chat",
+          updatedAt: new Date().toISOString(),
+          current: true,
+          ...(scopeKind ? { scopeKind } : {}),
+          ...(scopeId ? { scopeId } : {}),
+          ...(fromId ? { compactedFrom: fromId } : {}),
+          turns: [],
+        };
+      }
+      return {
+        ...prev,
+        ...(matchesActive ? { activeSessionId: toId } : {}),
+        ...(matchesOverlay ? { overlaySessionId: toId } : {}),
+        ...(fromId && fromId !== toId && prev.streamingSessionId === fromId
+          ? { streamingSessionId: "" }
+          : {}),
+        ...(isCompaction
+          ? {
+              compactedSessionIds: {
+                ...prev.compactedSessionIds,
+                [toId]: { fromSessionId: fromId, reason, at: Date.now() },
+              },
+            }
+          : {}),
+        sessionDetails: nextDetails,
+      };
+    });
+
+    if (!fromId || prevStreamSid === fromId || prevActive === fromId || prevOverlay === fromId) {
+      connectStream(toId);
+    }
+    void refreshSessions();
+    void loadSession(toId);
+  }
+
   function handleStreamEvent(eventName, payload) {
     if (!payload || typeof payload !== "object") return;
+    if (eventName === "ui_command") {
+      void handleUiCommand(payload);
+      return;
+    }
+    if (eventName === "session_moved") {
+      applySessionMoved(payload);
+      return;
+    }
     if (eventName === "status") {
       update((prev) => ({
         ...prev,
@@ -1124,10 +1462,14 @@ export function createThermyStore(rt) {
   function connectStream(sessionId) {
     if (disposed || typeof EventSource === "undefined") return;
     const target = sessionId || "";
+    lastDesiredStreamSessionId = target;
     if (streamSource && streamSessionId === target) return;
     closeStream();
     streamSessionId = target;
-    const qs = target ? `?sessionId=${encodeURIComponent(target)}` : "";
+    const params = new URLSearchParams();
+    if (target) params.set("sessionId", target);
+    if (clientId) params.set("clientId", clientId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     try {
       const es = new EventSource(`/v1/plugins/thermy/stream${qs}`, { withCredentials: true });
       streamSource = es;
@@ -1140,6 +1482,8 @@ export function createThermyStore(rt) {
         "status",
         "done",
         "error",
+        "session_moved",
+        "ui_command",
       ]) {
         es.addEventListener(ev, (msg) => {
           try {
@@ -1153,8 +1497,10 @@ export function createThermyStore(rt) {
       es.onerror = () => {
         if (disposed) return;
         closeStream();
-        reconnectTimer = window.setTimeout(() => {
-          if (!disposed) connectStream(getState().activeSessionId);
+        reconnectTimer = setTimeout(() => {
+          if (!disposed) {
+            connectStream(lastDesiredStreamSessionId || getState().activeSessionId);
+          }
         }, 4000);
       };
     } catch {
@@ -1168,15 +1514,140 @@ export function createThermyStore(rt) {
     await loadSession(sessionId);
   }
 
+  async function syncOverlayScope(scopeInput, opts) {
+    const scope =
+      scopeInput && typeof scopeInput === "object" && scopeInput.scopeKind
+        ? {
+            scopeKind: scopeInput.scopeKind === "campaign" ? "campaign" : "general",
+            scopeId: scopeInput.scopeId ? String(scopeInput.scopeId) : "",
+            scopeKey:
+              scopeInput.scopeKey ||
+              `${scopeInput.scopeKind === "campaign" ? "campaign" : "general"}:${scopeInput.scopeId ? String(scopeInput.scopeId) : ""}`,
+            runId: scopeInput.runId ? String(scopeInput.runId) : "",
+            label: scopeInput.label ? String(scopeInput.label) : "General",
+          }
+        : resolveOverlayScope(
+            scopeInput,
+            typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+          );
+
+    const currentScopeKey = `${state.overlayScopeKind}:${state.overlayScopeId}`;
+    const overlayStreaming = Boolean(
+      state.streamingSessionId &&
+        (state.streamingSessionId === state.overlaySessionId ||
+          state.streamingSessionId === "__overlay_pending__"),
+    );
+
+    if (
+      !opts?.force &&
+      overlayStreaming &&
+      state.overlayLoadedScopeKey &&
+      scope.scopeKey !== currentScopeKey
+    ) {
+      update({ pendingOverlayScope: scope });
+      return { pinned: true, sessionId: state.overlaySessionId };
+    }
+
+    if (
+      !opts?.force &&
+      scope.scopeKey === currentScopeKey &&
+      state.overlayLoadedScopeKey === scope.scopeKey
+    ) {
+      if (state.pendingOverlayScope) update({ pendingOverlayScope: null });
+      return { pinned: false, sessionId: state.overlaySessionId };
+    }
+
+    const seq = ++overlaySyncSeq;
+    try {
+      const query =
+        scope.scopeKind === "campaign" && scope.scopeId
+          ? { scopeKind: "campaign", scopeId: scope.scopeId, limit: 10 }
+          : { scopeKind: "general", limit: 10 };
+      const res = await api.sessionsList(query);
+      if (disposed || seq !== overlaySyncSeq) {
+        return { pinned: false, sessionId: state.overlaySessionId };
+      }
+      const rawSessions = Array.isArray(res?.sessions) ? res.sessions : [];
+      const eligible = rawSessions.filter((s) => {
+        if (!s || typeof s !== "object") return false;
+        if (s.scopeKind && s.scopeKind !== scope.scopeKind) return false;
+        if (scope.scopeKind === "campaign" && s.scopeId && s.scopeId !== scope.scopeId) {
+          return false;
+        }
+        return true;
+      });
+      const active = eligible.find((s) => s.current) ?? eligible[0] ?? null;
+      const nextSessionId = active?.id ?? "";
+      update((prev) => ({
+        ...prev,
+        overlayScopeKind: scope.scopeKind,
+        overlayScopeId: scope.scopeId,
+        overlayScopeLabel: scope.label,
+        overlayRunId: scope.runId,
+        overlaySessionId: nextSessionId,
+        overlayLoadedScopeKey: scope.scopeKey,
+        pendingOverlayScope: null,
+        sendingError: "",
+      }));
+      if (nextSessionId) {
+        connectStream(nextSessionId);
+        await loadSession(nextSessionId);
+      } else {
+        connectStream("");
+      }
+      return { pinned: false, sessionId: nextSessionId };
+    } catch {
+      if (seq === overlaySyncSeq) {
+        update((prev) => ({
+          ...prev,
+          overlayScopeKind: scope.scopeKind,
+          overlayScopeId: scope.scopeId,
+          overlayScopeLabel: scope.label,
+          overlayRunId: scope.runId,
+          overlaySessionId: "",
+          overlayLoadedScopeKey: scope.scopeKey,
+          pendingOverlayScope: null,
+        }));
+      }
+      return { pinned: false, sessionId: "" };
+    }
+  }
+
+  async function applyPendingOverlayScope() {
+    const pending = state.pendingOverlayScope;
+    if (!pending) return null;
+    return syncOverlayScope(pending, { force: true });
+  }
+
   async function startFreshThread(opts) {
+    const isOverlay = opts?.target === "overlay";
+    const reqBody = {
+      ...(opts?.title ? { title: opts.title } : {}),
+      ...(opts?.inboxItemId ? { inboxItemId: opts.inboxItemId } : {}),
+      ...(opts?.scopeKind ? { scopeKind: opts.scopeKind } : {}),
+      ...(opts?.scopeId ? { scopeId: opts.scopeId } : {}),
+      ...(opts?.runId ? { runId: opts.runId } : {}),
+      ...(opts?.handoff ? { handoff: opts.handoff } : {}),
+    };
     update({ sendingError: "" });
     try {
-      const res = await api.newSession(opts ?? {});
+      const res = await api.newSession(reqBody);
       const sid = res?.sessionId;
       if (sid) {
         update((prev) => ({
           ...prev,
-          activeSessionId: sid,
+          ...(isOverlay
+            ? {
+                overlaySessionId: sid,
+                ...(opts?.scopeKind ? { overlayScopeKind: opts.scopeKind } : {}),
+                ...(opts?.scopeId !== undefined ? { overlayScopeId: opts.scopeId || "" } : {}),
+                ...(opts?.runId !== undefined ? { overlayRunId: opts.runId || "" } : {}),
+                ...(opts?.scopeKind
+                  ? { overlayLoadedScopeKey: `${opts.scopeKind}:${opts.scopeId || ""}` }
+                  : {}),
+                pendingOverlayScope: null,
+              }
+            : { activeSessionId: sid }),
           sessionDetails: {
             ...prev.sessionDetails,
             [sid]: {
@@ -1184,6 +1655,9 @@ export function createThermyStore(rt) {
               title: res?.title ?? "Current chat",
               updatedAt: new Date().toISOString(),
               current: true,
+              ...(opts?.scopeKind ? { scopeKind: opts.scopeKind } : {}),
+              ...(opts?.scopeId ? { scopeId: opts.scopeId } : {}),
+              ...(opts?.runId ? { runId: opts.runId } : {}),
               turns: [],
             },
           },
@@ -1204,28 +1678,46 @@ export function createThermyStore(rt) {
     const files = rawFiles.map(normalizeAttachment).filter(Boolean);
     const fileNames = files.map((f) => f.name);
     if (!text && files.length === 0) return null;
-    if (text === "/fresh") {
-      return startFreshThread();
-    }
-    update({ sendingError: "" });
-    const targetSessionId = opts?.sessionId ?? state.activeSessionId;
-    const optimisticId = `opt_${Date.now().toString(36)}`;
 
-    if (targetSessionId) {
+    const isOverlay = opts?.target === "overlay" || opts?.routeContext?.surface === "corner";
+    update({ sendingError: "" });
+    const targetSessionId =
+      opts?.sessionId !== undefined
+        ? opts.sessionId
+        : isOverlay
+          ? state.overlaySessionId
+          : state.activeSessionId;
+    const optimisticKey = targetSessionId || (isOverlay ? "__overlay_pending__" : "");
+    const optimisticId = `opt_${Date.now().toString(36)}`;
+    const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
+    const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
+
+    const existingSessionMeta = targetSessionId
+      ? (state.sessions.find((s) => s.id === targetSessionId) ??
+        state.sessionDetails[targetSessionId])
+      : null;
+    const resolvedScopeKind =
+      opts?.scopeKind ??
+      (isOverlay ? state.overlayScopeKind : existingSessionMeta?.scopeKind) ??
+      "general";
+    const resolvedScopeId =
+      opts?.scopeId ?? (isOverlay ? state.overlayScopeId : existingSessionMeta?.scopeId) ?? "";
+
+    if (optimisticKey && !isSlashFresh && !isSlashCompact) {
       update((prev) => {
-        const cur = prev.sessionDetails[targetSessionId] ?? {
-          id: targetSessionId,
-          title: "Current chat",
+        const cur = prev.sessionDetails[optimisticKey] ?? {
+          id: targetSessionId || "",
+          title: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
           updatedAt: new Date().toISOString(),
           current: true,
           turns: [],
         };
         return {
           ...prev,
-          streamingSessionId: targetSessionId,
+          streamingSessionId: optimisticKey,
           sessionDetails: {
             ...prev.sessionDetails,
-            [targetSessionId]: {
+            [optimisticKey]: {
               ...cur,
               turns: [
                 ...(cur.turns ?? []),
@@ -1240,21 +1732,31 @@ export function createThermyStore(rt) {
           },
         };
       });
+    } else if (optimisticKey) {
+      update({ streamingSessionId: optimisticKey });
     }
 
     try {
+      const liveView = typeof rt?.getUiView === "function" ? rt.getUiView() : undefined;
       const captured = opts?.routeContext ? captureActiveScreenSnapshot() : null;
       const rawLabel = opts?.routeContext?.label?.trim();
+      const viewObj = opts?.routeContext?.view ?? liveView;
+      const effectiveRunId =
+        opts?.routeContext?.runId ?? liveView?.run?.runId ?? liveView?.route?.runId;
+      const effectiveCampaignId =
+        opts?.routeContext?.campaignId ?? liveView?.run?.campaignId ?? liveView?.route?.campaignId;
       const inferredCampaignName =
         opts?.routeContext?.campaignName ||
-        (opts?.routeContext?.runId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : undefined);
+        liveView?.run?.campaignName ||
+        liveView?.route?.campaignName ||
+        (effectiveRunId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : undefined);
       const routeCtx = opts?.routeContext
         ? {
             path: opts.routeContext.hash || opts.routeContext.path || "#/",
             ...(rawLabel ? { label: rawLabel } : {}),
             ...(opts.routeContext.surface ? { surface: opts.routeContext.surface } : {}),
-            ...(opts.routeContext.runId ? { runId: opts.routeContext.runId } : {}),
-            ...(opts.routeContext.campaignId ? { campaignId: opts.routeContext.campaignId } : {}),
+            ...(effectiveRunId ? { runId: effectiveRunId } : {}),
+            ...(effectiveCampaignId ? { campaignId: effectiveCampaignId } : {}),
             ...(inferredCampaignName ? { campaignName: inferredCampaignName } : {}),
             ...(opts.routeContext.machineId ? { machineId: opts.routeContext.machineId } : {}),
             ...(opts.routeContext.activeTab || captured?.activeTab
@@ -1263,33 +1765,88 @@ export function createThermyStore(rt) {
             ...(opts.routeContext.screenSummary || captured?.screenSummary
               ? { screenSummary: opts.routeContext.screenSummary || captured?.screenSummary }
               : {}),
+            ...(viewObj && typeof viewObj === "object" ? { view: viewObj } : {}),
           }
         : undefined;
       const res = await api.send({
         text: text || `Attached ${fileNames.join(", ")}`,
         ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+        ...(resolvedScopeKind ? { scopeKind: resolvedScopeKind } : {}),
+        ...(resolvedScopeId ? { scopeId: resolvedScopeId } : {}),
+        ...(clientId ? { clientId } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(routeCtx ? { routeContext: routeCtx } : {}),
       });
       const sid = res?.sessionId ?? targetSessionId;
+      const movedFrom = res?.movedFromSessionId;
       if (sid) {
-        update({ activeSessionId: sid });
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (nextDetails.__overlay_pending__) {
+            delete nextDetails.__overlay_pending__;
+          }
+          return {
+            ...prev,
+            ...(isOverlay
+              ? {
+                  overlaySessionId: sid,
+                  ...(resolvedScopeKind
+                    ? { overlayLoadedScopeKey: `${resolvedScopeKind}:${resolvedScopeId}` }
+                    : {}),
+                }
+              : { activeSessionId: sid }),
+            ...(movedFrom && movedFrom !== sid && !isSlashFresh
+              ? {
+                  compactedSessionIds: {
+                    ...prev.compactedSessionIds,
+                    [sid]: { fromSessionId: movedFrom, reason: "compact", at: Date.now() },
+                  },
+                }
+              : {}),
+            sessionDetails: nextDetails,
+          };
+        });
         connectStream(sid);
-        await Promise.all([loadSession(sid), refreshSessions(), refreshPermissions()]);
+        const [loaded] = await Promise.all([
+          loadSession(sid),
+          refreshSessions(),
+          refreshPermissions(),
+        ]);
+        const stillStreaming =
+          Array.isArray(loaded?.turns) && loaded.turns.some((t) => t && !t.done);
+        update((prev) => ({
+          ...prev,
+          streamingSessionId: stillStreaming
+            ? sid
+            : prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
+              ? ""
+              : prev.streamingSessionId,
+        }));
+      } else {
+        update((prev) => ({
+          ...prev,
+          streamingSessionId:
+            prev.streamingSessionId === "__overlay_pending__" ? "" : prev.streamingSessionId,
+        }));
       }
-      update((prev) => ({
-        ...prev,
-        streamingSessionId: prev.streamingSessionId === sid ? "" : prev.streamingSessionId,
-      }));
       return res;
     } catch (e) {
-      update({ sendingError: errMsg(e), streamingSessionId: "" });
+      update((prev) => {
+        const nextDetails = { ...prev.sessionDetails };
+        if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
+        return {
+          ...prev,
+          sendingError: errMsg(e),
+          streamingSessionId: "",
+          sessionDetails: nextDetails,
+        };
+      });
       return null;
     }
   }
 
   async function stopTurn(sessionId) {
-    const sid = sessionId || state.activeSessionId;
+    const sid = sessionId !== undefined ? sessionId : state.activeSessionId;
     try {
       await api.stop(sid ? { sessionId: sid } : {});
     } catch {
@@ -1345,10 +1902,20 @@ export function createThermyStore(rt) {
   async function updateConfig(patch) {
     try {
       const res = await api.configUpdate(patch);
-      update((prev) => ({
-        ...prev,
-        config: { ...prev.config, ...patch, ...(res ?? {}) },
-      }));
+      update((prev) => {
+        const merged = { ...prev.config, ...patch, ...(res ?? {}) };
+        if (patch.soulOverride !== undefined && res?.effectiveSoulSource === undefined) {
+          const hasOverride =
+            typeof merged.soulOverride === "string" && merged.soulOverride.trim().length > 0;
+          merged.effectiveSoulSource =
+            prev.config?.effectiveSoulSource === "external_plugin"
+              ? "external_plugin"
+              : hasOverride
+                ? "override"
+                : "default";
+        }
+        return { ...prev, config: merged };
+      });
       await refreshStatus();
       return true;
     } catch (e) {
@@ -1492,12 +2059,14 @@ export function createThermyStore(rt) {
 
   function dispose() {
     disposed = true;
+    cancelUiContextPush();
     closeStream();
     listeners.clear();
   }
 
   return {
     api,
+    clientId,
     getState,
     subscribe,
     update,
@@ -1514,6 +2083,11 @@ export function createThermyStore(rt) {
     refreshLibrary,
     refreshBotPlugins,
     selectSession,
+    syncOverlayScope,
+    applyPendingOverlayScope,
+    pushUiContextNow,
+    scheduleUiContextPush,
+    cancelUiContextPush,
     startFreshThread,
     sendMessage,
     stopTurn,
@@ -2077,11 +2651,43 @@ function makeSharedUi(rt, store) {
     const enabledSkills = (state.botPlugins ?? []).filter(
       (p) => p.installed && p.enabled && p.kind === "skill",
     );
-    const skillMatch = /(?:^|\s)\$([a-z0-9-]*)$/i.exec(draft);
-    const skillQuery = skillMatch ? skillMatch[1].toLowerCase() : null;
-    const matchingSkills =
-      skillQuery !== null
-        ? enabledSkills.filter((s) => s.name.toLowerCase().includes(skillQuery))
+    const slashMatch = /^\/([a-z0-9-]*)$/i.exec(draft);
+    const dollarMatch = slashMatch ? null : /(?:^|\s)\$([a-z0-9-]*)$/i.exec(draft);
+    const builtinCommands = [
+      {
+        id: "cmd:compact",
+        token: "/compact",
+        name: "compact",
+        summary: "Summarize this thread and continue with a fresh context",
+      },
+      {
+        id: "cmd:fresh",
+        token: "/fresh",
+        name: "fresh",
+        summary: "Start a fresh thread on this scope (optional next message)",
+      },
+    ];
+    const autocompleteItems = slashMatch
+      ? [
+          ...builtinCommands.filter((c) => c.name.includes(slashMatch[1].toLowerCase())),
+          ...enabledSkills
+            .filter((s) => s.name.toLowerCase().includes(slashMatch[1].toLowerCase()))
+            .map((s) => ({
+              id: s.id,
+              token: `/${s.name}`,
+              name: s.name,
+              summary: s.summary,
+            })),
+        ]
+      : dollarMatch
+        ? enabledSkills
+            .filter((s) => s.name.toLowerCase().includes(dollarMatch[1].toLowerCase()))
+            .map((s) => ({
+              id: s.id,
+              token: `$${s.name}`,
+              name: s.name,
+              summary: s.summary,
+            }))
         : [];
 
     useLayoutEffect(() => {
@@ -2150,12 +2756,12 @@ function makeSharedUi(rt, store) {
           "aria-label": "Upload file to Thermy Library",
           onChange: (e) => void handleFileChange(e),
         }),
-      matchingSkills.length > 0 &&
+      autocompleteItems.length > 0 &&
         h(
           "div",
           {
             role: "listbox",
-            "aria-label": "Skills",
+            "aria-label": slashMatch ? "Commands and skills" : "Skills",
             "data-mg-surface": "popover",
             className:
               "absolute mb-1.5 overflow-hidden rounded-md border border-edge bg-popover p-1",
@@ -2167,21 +2773,25 @@ function makeSharedUi(rt, store) {
               boxShadow: "var(--elev-dialog)",
             },
           },
-          ...matchingSkills.map((skill) =>
+          ...autocompleteItems.map((item) =>
             h(
               "button",
               {
-                key: skill.id,
+                key: item.id,
                 type: "button",
                 onClick: () => {
-                  setDraft((cur) => cur.replace(/\$[a-z0-9-]*$/i, `$${skill.name} `));
+                  setDraft((cur) =>
+                    slashMatch
+                      ? cur.replace(/^\/[a-z0-9-]*$/i, `${item.token} `)
+                      : cur.replace(/\$[a-z0-9-]*$/i, `${item.token} `),
+                  );
                   boxRef.current?.focus();
                 },
                 className:
                   "flex w-full cursor-pointer items-baseline justify-between gap-3 rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-chosen",
               },
-              h("span", { className: "font-mono font-medium text-foreground" }, `$${skill.name}`),
-              h("span", { className: "truncate text-quiet" }, skill.summary),
+              h("span", { className: "font-mono font-medium text-foreground" }, item.token),
+              h("span", { className: "truncate text-quiet" }, item.summary),
             ),
           ),
         ),
@@ -2303,20 +2913,50 @@ function makeSharedUi(rt, store) {
     showAttach = false,
     composerKind = "inline",
     placeholder,
+    sessionMode = "workbench",
+    scopeKind,
+    scopeId,
+    scopeLabel,
+    pendingSwitchBanner = null,
   }) {
     const chatMod = useChatModule();
     const viewportRef = useRef(null);
+    const isOverlay = sessionMode === "overlay";
 
-    const activeMeta =
-      state.sessions.find((s) => s.id === state.activeSessionId) ?? state.sessions[0] ?? null;
-    const activeDetail = activeMeta
-      ? (state.sessionDetails[activeMeta.id] ?? { ...activeMeta, turns: [] })
-      : { id: "", title: "Current chat", current: true, turns: [] };
+    const activeMeta = isOverlay
+      ? state.overlaySessionId
+        ? (state.sessions.find((s) => s.id === state.overlaySessionId) ?? null)
+        : null
+      : (state.sessions.find((s) => s.id === state.activeSessionId) ?? state.sessions[0] ?? null);
+    const activeDetail = isOverlay
+      ? state.overlaySessionId
+        ? (state.sessionDetails[state.overlaySessionId] ??
+          (activeMeta
+            ? { ...activeMeta, turns: [] }
+            : {
+                id: state.overlaySessionId,
+                title: scopeLabel || state.overlayScopeLabel || "Current chat",
+                current: true,
+                turns: [],
+              }))
+        : (state.sessionDetails.__overlay_pending__ ?? {
+            id: "",
+            title: scopeLabel || state.overlayScopeLabel || "Current chat",
+            current: true,
+            turns: [],
+          })
+      : activeMeta
+        ? (state.sessionDetails[activeMeta.id] ?? { ...activeMeta, turns: [] })
+        : { id: "", title: "Current chat", current: true, turns: [] };
 
-    const viewingPast = Boolean(activeMeta && !activeMeta.current);
+    const viewingPast = !isOverlay && Boolean(activeMeta && !activeMeta.current);
     const isNoModel = computeIsNoModel(state.status);
     const turns = activeDetail.turns ?? [];
     const empty = turns.length === 0;
+    const isCompacted = Boolean(
+      activeDetail.id &&
+        (state.compactedSessionIds?.[activeDetail.id] || activeDetail.compactedFrom),
+    );
     const openAsks = (state.permissions?.asks ?? []).filter(
       (a) => a.state === "open" && (!activeDetail.id || a.sessionId === activeDetail.id),
     );
@@ -2324,14 +2964,17 @@ function makeSharedUi(rt, store) {
       (p) => p.installed && p.enabled && p.kind === "skill",
     );
     const isStreaming = Boolean(
-      state.streamingSessionId && state.streamingSessionId === activeDetail.id,
+      state.streamingSessionId &&
+        (state.streamingSessionId === activeDetail.id ||
+          (isOverlay && !activeDetail.id && state.streamingSessionId === "__overlay_pending__")),
     );
 
     useEffect(() => {
-      if (activeMeta?.id && !state.sessionDetails[activeMeta.id]) {
-        void store.loadSession(activeMeta.id);
+      const targetId = isOverlay ? state.overlaySessionId : activeMeta?.id;
+      if (targetId && !state.sessionDetails[targetId]) {
+        void store.loadSession(targetId);
       }
-    }, [activeMeta?.id]);
+    }, [isOverlay, state.overlaySessionId, activeMeta?.id]);
 
     const prevCountRef = useRef(turns.length);
     useEffect(() => {
@@ -2362,9 +3005,16 @@ function makeSharedUi(rt, store) {
               placeholder ?? (hasSkills ? "Message Thermy, or $ for a skill" : "Message Thermy"),
             onSend: (text, files) =>
               void store.sendMessage(text, {
+                target: isOverlay ? "overlay" : "workbench",
                 routeContext,
                 files,
                 sessionId: activeDetail.id || undefined,
+                ...(isOverlay
+                  ? {
+                      scopeKind: scopeKind || state.overlayScopeKind,
+                      scopeId: (scopeId ?? state.overlayScopeId) || undefined,
+                    }
+                  : {}),
               }),
           }),
         );
@@ -2385,17 +3035,40 @@ function makeSharedUi(rt, store) {
           )
         : null;
 
+    const compactedNotice = isCompacted
+      ? h(
+          "div",
+          {
+            "data-testid": "thermy-compacted-notice",
+            className:
+              "flex items-center justify-center rounded-sm border border-border bg-surface-header/60 px-3 py-1.5 text-xs text-quiet",
+          },
+          "Conversation compacted — continuing with summary",
+        )
+      : null;
+
     const threadContent = h(
       "div",
       {
         className: `mx-auto flex w-full ${maxW} flex-col gap-5 ${padX} ${compact ? "py-3" : "py-5"}`,
       },
+      compactedNotice,
       h(TurnsStream, { turns, chatMod }),
     );
+
+    const emptyHeading =
+      isOverlay && (scopeKind || state.overlayScopeKind) === "campaign"
+        ? scopeLabel || state.overlayScopeLabel || "Campaign thread"
+        : "Talk to Thermy";
+    const emptySubtext =
+      isOverlay && (scopeKind || state.overlayScopeKind) === "campaign"
+        ? "Dedicated thread for this campaign. Type /compact or $ for a skill."
+        : "";
 
     return h(
       "div",
       { className: "flex min-h-0 min-w-0 flex-1 flex-col bg-transparent" },
+      pendingSwitchBanner,
       viewingPast &&
         h(
           "div",
@@ -2486,13 +3159,15 @@ function makeSharedUi(rt, store) {
               },
               h(
                 "div",
-                { className: "flex flex-col items-center gap-3 text-center" },
+                { className: "flex flex-col items-center gap-3 px-4 text-center" },
                 h(ThermyAvatar, { size: compact ? "small" : "medium" }),
                 h(
                   "h2",
                   { className: "text-lg font-semibold tracking-tight text-foreground" },
-                  "Talk to Thermy",
+                  emptyHeading,
                 ),
+                emptySubtext && h("p", { className: "max-w-xs text-xs text-soft" }, emptySubtext),
+                compactedNotice,
               ),
               composer,
             )
@@ -4178,6 +4853,17 @@ function makeWorkbenchScreen(rt, store, ui) {
                               h("span", { "aria-hidden": "true" }, "·"),
                               h("span", null, "Inbox"),
                             ),
+                          s.scopeKind === "campaign" &&
+                            h(
+                              Fragment,
+                              null,
+                              h("span", { "aria-hidden": "true" }, "·"),
+                              h(
+                                "span",
+                                { className: "truncate" },
+                                `Campaign${s.campaignName ? ` · ${s.campaignName}` : ""}`,
+                              ),
+                            ),
                         ),
                       ),
                     ),
@@ -4546,8 +5232,8 @@ function makeWorkbenchScreen(rt, store, ui) {
 // Surface 4: Page-Aware Corner Popover (`shell.corner`, ⌘J)
 // =============================================================================
 
-function makeCornerSurface(rt, _store, ui) {
-  const { createElement: h } = rt.React;
+function makeCornerSurface(rt, store, ui) {
+  const { createElement: h, useState, useEffect } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
   const { useThermyState, useViewportWidth, ThermyNavGlyph, ThermyChatPane } = ui;
@@ -4559,6 +5245,36 @@ function makeCornerSurface(rt, _store, ui) {
     const route = slotCtx.routeContext;
     const open = Boolean(slotCtx.cornerOpen);
     const setOpen = slotCtx.onCornerOpenChange;
+    const [uiView, setUiView] = useState(() =>
+      typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+    );
+
+    const desiredScope = resolveOverlayScope(route, uiView);
+
+    useEffect(() => {
+      if (!open) {
+        store.cancelUiContextPush();
+        return undefined;
+      }
+      if (typeof rt?.getUiView === "function") {
+        setUiView(rt.getUiView());
+      }
+      void store.pushUiContextNow();
+      if (typeof rt?.subscribeUiView !== "function") return undefined;
+      const unsub = rt.subscribeUiView(() => {
+        setUiView(rt.getUiView?.());
+        store.scheduleUiContextPush(250);
+      });
+      return () => {
+        unsub?.();
+        store.cancelUiContextPush();
+      };
+    }, [open]);
+
+    useEffect(() => {
+      if (!open) return;
+      void store.syncOverlayScope(desiredScope);
+    }, [open, desiredScope.scopeKey, desiredScope.label, desiredScope.runId]);
 
     const pendingAsks = (state.permissions?.asks ?? []).filter((a) => a.state === "open").length;
     const toggleShortcut = formatModShortcut("J");
@@ -4595,7 +5311,50 @@ function makeCornerSurface(rt, _store, ui) {
       );
     }
 
-    const contextShort = route?.label?.split(" · ")[0] ?? "this page";
+    const isOverlayStreaming = Boolean(
+      state.streamingSessionId &&
+        (state.streamingSessionId === state.overlaySessionId ||
+          state.streamingSessionId === "__overlay_pending__"),
+    );
+    const effectiveScope = state.pendingOverlayScope
+      ? {
+          scopeKind: state.overlayScopeKind,
+          scopeId: state.overlayScopeId,
+          runId: state.overlayRunId || undefined,
+          label: state.overlayScopeLabel || desiredScope.label,
+        }
+      : desiredScope;
+    const contextShort = effectiveScope.label || route?.label?.split(" · ")[0] || "this page";
+
+    const pendingSwitchBanner = state.pendingOverlayScope
+      ? h(
+          "div",
+          {
+            "data-testid": "thermy-overlay-switch-banner",
+            className:
+              "flex flex-none items-center justify-between gap-2 border-b border-border bg-surface-header/60 px-3 py-1.5 text-xs",
+          },
+          h(
+            "span",
+            { className: "truncate text-soft" },
+            isOverlayStreaming
+              ? `Replying on ${state.overlayScopeLabel || "previous thread"}…`
+              : `Viewing ${state.overlayScopeLabel || "previous thread"}`,
+          ),
+          h(
+            P.Button,
+            {
+              type: "button",
+              variant: "outline",
+              size: "xs",
+              "data-testid": "thermy-overlay-switch-btn",
+              onClick: () => void store.applyPendingOverlayScope(),
+              className: "h-6 shrink-0 px-2 text-xs",
+            },
+            `Switch to ${state.pendingOverlayScope.label} thread`,
+          ),
+        )
+      : null;
 
     return h(
       "section",
@@ -4644,9 +5403,32 @@ function makeCornerSurface(rt, _store, ui) {
               type: "button",
               variant: "ghost",
               size: "icon-xs",
+              "data-testid": "thermy-corner-fresh-thread",
+              title: "Start fresh thread",
+              "aria-label": "Start fresh thread",
+              disabled: isOverlayStreaming,
+              onClick: () =>
+                void store.startFreshThread({
+                  target: "overlay",
+                  scopeKind: effectiveScope.scopeKind,
+                  ...(effectiveScope.scopeId ? { scopeId: effectiveScope.scopeId } : {}),
+                  ...(effectiveScope.runId ? { runId: effectiveScope.runId } : {}),
+                }),
+            },
+            ICONS.refreshCw(h, "size-3.5"),
+          ),
+          h(
+            P.Button,
+            {
+              type: "button",
+              variant: "ghost",
+              size: "icon-xs",
               title: "Open full screen",
               "aria-label": "Open full screen",
               onClick: () => {
+                if (state.overlaySessionId) {
+                  void store.selectSession(state.overlaySessionId);
+                }
                 setOpen?.(false);
                 slotCtx.navigate?.("#/plugins/thermy");
               },
@@ -4672,12 +5454,24 @@ function makeCornerSurface(rt, _store, ui) {
         { className: "flex min-h-0 flex-1 flex-col" },
         h(ThermyChatPane, {
           state,
+          sessionMode: "overlay",
+          scopeKind: effectiveScope.scopeKind,
+          scopeId: effectiveScope.scopeId,
+          scopeLabel: effectiveScope.label,
+          pendingSwitchBanner,
           routeContext: route
             ? {
                 ...route,
                 surface: "corner",
+                ...(uiView ? { view: uiView } : {}),
               }
-            : { hash: "#/", path: "#/", label: "Thermite", surface: "corner" },
+            : {
+                hash: "#/",
+                path: "#/",
+                label: "Thermite",
+                surface: "corner",
+                ...(uiView ? { view: uiView } : {}),
+              },
           navigate: (target) => {
             setOpen?.(false);
             slotCtx.navigate?.(target);
@@ -4708,8 +5502,19 @@ function makeSetupSection(rt, store, ui) {
     const [pluginView, setPluginView] = useState("installed");
     const [pluginQuery, setPluginQuery] = useState("");
     const [memDraft, setMemDraft] = useState("");
-    const [instructionsDraft, setInstructionsDraft] = useState("");
+    const [instructionsDraft, setInstructionsDraft] = useState(
+      () => state.config?.instructions ?? "",
+    );
     const [instructionsDirty, setInstructionsDirty] = useState(false);
+    const [soulDraft, setSoulDraft] = useState(() => state.config?.soulOverride ?? "");
+    const [soulDirty, setSoulDirty] = useState(false);
+    const [idleMinutesDraft, setIdleMinutesDraft] = useState(() =>
+      String(state.config?.idleCompactMinutes ?? 30),
+    );
+    const [idleTokensDraft, setIdleTokensDraft] = useState(() =>
+      String(state.config?.idleCompactTokens ?? 30000),
+    );
+    const [compactDirty, setCompactDirty] = useState(false);
     const [customModelDraft, setCustomModelDraft] = useState("");
     const [customReviewerDraft, setCustomReviewerDraft] = useState("");
     const [savedNotice, setSavedNotice] = useState("");
@@ -4726,6 +5531,19 @@ function makeSetupSection(rt, store, ui) {
         setInstructionsDraft(state.config?.instructions ?? "");
       }
     }, [state.config?.instructions, instructionsDirty]);
+
+    useEffect(() => {
+      if (!soulDirty) {
+        setSoulDraft(state.config?.soulOverride ?? "");
+      }
+    }, [state.config?.soulOverride, soulDirty]);
+
+    useEffect(() => {
+      if (!compactDirty) {
+        setIdleMinutesDraft(String(state.config?.idleCompactMinutes ?? 30));
+        setIdleTokensDraft(String(state.config?.idleCompactTokens ?? 30000));
+      }
+    }, [state.config?.idleCompactMinutes, state.config?.idleCompactTokens, compactDirty]);
 
     const notifySaved = (msg) => {
       setSavedNotice(msg);
@@ -4821,6 +5639,22 @@ function makeSetupSection(rt, store, ui) {
       ...patch,
     });
     const effectiveReviewerProviderId = reviewerProviderId || activeProviderId;
+    const effectiveSoulSource =
+      state.config?.effectiveSoulSource === "override" ||
+      state.config?.effectiveSoulSource === "external_plugin"
+        ? state.config.effectiveSoulSource
+        : state.config?.soulOverride && String(state.config.soulOverride).trim()
+          ? "override"
+          : "default";
+    const soulFoldTitle =
+      effectiveSoulSource === "override"
+        ? "Thermy Soul · Custom override"
+        : effectiveSoulSource === "external_plugin"
+          ? "Thermy Soul · External plugin"
+          : "Thermy Soul";
+    const defaultSoulPlaceholder =
+      state.config?.defaultSoul ||
+      "Using Thermite default Soul (auto-updates with releases). Enter custom persona text to override.";
 
     return h(
       "div",
@@ -5007,6 +5841,109 @@ function makeSetupSection(rt, store, ui) {
                       "Cancel",
                     ),
                   ),
+              ),
+            ),
+            h(
+              M.Fold,
+              { title: soulFoldTitle },
+              h(
+                "div",
+                { className: "flex flex-col gap-3", "data-testid": "thermy-soul-section" },
+                h(
+                  "div",
+                  { className: "flex flex-wrap items-center gap-2 text-xs text-soft" },
+                  effectiveSoulSource === "override" &&
+                    h(
+                      P.Badge,
+                      { variant: "outline", className: "text-[11px] text-soft" },
+                      "Custom override",
+                    ),
+                  effectiveSoulSource === "external_plugin" &&
+                    h(
+                      P.Badge,
+                      { variant: "outline", className: "text-[11px] text-soft" },
+                      "External plugin",
+                    ),
+                  h(
+                    "span",
+                    null,
+                    effectiveSoulSource === "override"
+                      ? "Custom Soul override is active and persists across upgrades."
+                      : effectiveSoulSource === "external_plugin"
+                        ? "Persona text is deferred to the owner-enabled external soul plugin."
+                        : "Using Thermite default Soul (auto-updates with Thermite releases).",
+                  ),
+                ),
+                h(M.TextArea, {
+                  id: "thermy-soul-override",
+                  "aria-label": "Thermy Soul override",
+                  rows: 5,
+                  value: soulDraft,
+                  placeholder: defaultSoulPlaceholder,
+                  onChange: (e) => {
+                    setSoulDraft(e.target.value);
+                    setSoulDirty(true);
+                  },
+                }),
+                h(
+                  "div",
+                  { className: "flex flex-wrap items-center gap-2" },
+                  h(
+                    P.Button,
+                    {
+                      type: "button",
+                      size: "xs",
+                      disabled: !soulDirty,
+                      onClick: async () => {
+                        const trimmed = soulDraft.trim();
+                        const ok = await store.updateConfig(
+                          withDefaultProviderPatch({ soulOverride: trimmed ? trimmed : null }),
+                        );
+                        if (ok) {
+                          setSoulDirty(false);
+                          notifySaved(
+                            trimmed ? "Saved custom Thermy Soul." : "Reset Thermy Soul to default.",
+                          );
+                        }
+                      },
+                    },
+                    "Save Soul",
+                  ),
+                  h(
+                    P.Button,
+                    {
+                      type: "button",
+                      size: "xs",
+                      variant: "outline",
+                      disabled: effectiveSoulSource !== "override" && !soulDraft.trim(),
+                      onClick: async () => {
+                        const ok = await store.updateConfig(
+                          withDefaultProviderPatch({ soulOverride: null }),
+                        );
+                        if (ok) {
+                          setSoulDraft("");
+                          setSoulDirty(false);
+                          notifySaved("Reset Thermy Soul to default.");
+                        }
+                      },
+                    },
+                    "Reset to default",
+                  ),
+                  soulDirty &&
+                    h(
+                      P.Button,
+                      {
+                        type: "button",
+                        size: "xs",
+                        variant: "ghost",
+                        onClick: () => {
+                          setSoulDraft(state.config?.soulOverride ?? "");
+                          setSoulDirty(false);
+                        },
+                      },
+                      "Cancel",
+                    ),
+                ),
               ),
             ),
             h(
@@ -5201,6 +6138,120 @@ function makeSetupSection(rt, store, ui) {
                     ),
                   ),
             ),
+          ),
+          h(
+            M.Group,
+            {
+              title: "Compaction",
+              about:
+                "Summarize idle threads automatically so long general and campaign chats stay within context limits.",
+            },
+            h(
+              "div",
+              {
+                className: "grid gap-4 sm:grid-cols-2",
+                style: { maxWidth: 480 },
+                "data-testid": "thermy-compaction-group",
+              },
+              h(
+                M.Field,
+                {
+                  label: "Idle timeout (min)",
+                  htmlFor: "thermy-idle-compact-minutes",
+                  help: "Minutes of inactivity before idle compaction runs. Default 30; set 0 to disable.",
+                },
+                h(M.TextInput, {
+                  id: "thermy-idle-compact-minutes",
+                  type: "number",
+                  min: 0,
+                  max: 10080,
+                  step: 1,
+                  value: idleMinutesDraft,
+                  onChange: (e) => {
+                    setIdleMinutesDraft(e.target.value);
+                    setCompactDirty(true);
+                  },
+                  className: "font-mono tabular-nums",
+                  style: { maxWidth: 160 },
+                }),
+              ),
+              h(
+                M.Field,
+                {
+                  label: "Min tokens",
+                  htmlFor: "thermy-idle-compact-tokens",
+                  help: "Minimum estimated tokens before idle compaction triggers. Default 30000; set 0 to disable.",
+                },
+                h(M.TextInput, {
+                  id: "thermy-idle-compact-tokens",
+                  type: "number",
+                  min: 0,
+                  max: 500000,
+                  step: 1000,
+                  value: idleTokensDraft,
+                  onChange: (e) => {
+                    setIdleTokensDraft(e.target.value);
+                    setCompactDirty(true);
+                  },
+                  className: "font-mono tabular-nums",
+                  style: { maxWidth: 160 },
+                }),
+              ),
+            ),
+            compactDirty &&
+              h(
+                "div",
+                { className: "flex items-center gap-2" },
+                h(
+                  P.Button,
+                  {
+                    type: "button",
+                    size: "xs",
+                    onClick: async () => {
+                      const mins = Number.parseInt(String(idleMinutesDraft).trim(), 10);
+                      const toks = Number.parseInt(String(idleTokensDraft).trim(), 10);
+                      if (!Number.isFinite(mins) || mins < 0 || mins > 10080) {
+                        store.update({
+                          sendingError: "Idle timeout must be between 0 and 10080 minutes.",
+                        });
+                        return;
+                      }
+                      if (!Number.isFinite(toks) || toks < 0 || toks > 500000) {
+                        store.update({
+                          sendingError: "Min tokens must be between 0 and 500000.",
+                        });
+                        return;
+                      }
+                      store.update({ sendingError: "" });
+                      const ok = await store.updateConfig(
+                        withDefaultProviderPatch({
+                          idleCompactMinutes: mins,
+                          idleCompactTokens: toks,
+                        }),
+                      );
+                      if (ok) {
+                        setCompactDirty(false);
+                        notifySaved("Saved compaction settings.");
+                      }
+                    },
+                  },
+                  "Save compaction",
+                ),
+                h(
+                  P.Button,
+                  {
+                    type: "button",
+                    size: "xs",
+                    variant: "ghost",
+                    onClick: () => {
+                      setIdleMinutesDraft(String(state.config?.idleCompactMinutes ?? 30));
+                      setIdleTokensDraft(String(state.config?.idleCompactTokens ?? 30000));
+                      setCompactDirty(false);
+                    },
+                  },
+                  "Cancel",
+                ),
+              ),
           ),
           h(
             M.Group,

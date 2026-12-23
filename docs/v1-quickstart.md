@@ -496,6 +496,25 @@ thermite notebooks snapshot-kb <notebookId> --collection-id <collectionId> --jso
 
 > **Upgrading older runners:** Existing runners continue executing campaign jobs normally and return `409 RUNNER_UPGRADE_REQUIRED` if targeted by a notebook kernel until updated with `join.sh --upgrade`. Opt-in filtered egress (`networkMode: "egress"`) is OFF by default and requires `"allowNotebookEgress": true` in the runner's config (still keeping `--network=none` via a runner-hosted SSRF-filtered Unix-socket HTTP proxy, and blocked over `viaWebPairing`).
 
+### Core Thermy Assistant (`$skills`, `/compact`, Per-Campaign `⌘J` Overlay & Offline Docs)
+
+Thermite ships **Thermy** as a bundled default-on core assistant (`packages/control/src/plugins/thermy/`, opt out with `setup.sh --no-thermy` / `THERMITE_DISABLE_THERMY=1`) running in-process on `@iammrduncan/fxbot-sdk` with Morning Desk Home, Gmail-style Inbox (`#/plugins/inbox`), full-screen Workbench (`#/plugins/thermy`), and a page-aware `⌘J` / `Ctrl+J` corner overlay:
+
+- **7 bundled zero-network `$skill` playbooks:** Invoke any playbook from the composer with `$<slug>` or leading `/<slug>` (with autocomplete), and enable or disable individual skills per owner in **Setup › Thermy › Bot plugins**:
+  - `$campaign-setup` — author, validate, and dry-run `thermite.yaml` campaigns
+  - `$inspect-run` — fast health and status briefing on active, paused, or finished runs
+  - `$goal-diagnosis` — triage stalled, build-looping, or non-converging `goal` runs
+  - `$experiment-review` — scientific audit of candidate diffs, A/A noise, guards, and Inbox holds
+  - `$compute-triage` — debug runner joins, wall proofs, GPU pools, P2P/overlay links, and quarantine
+  - `$template-guide` — choose campaign mode (`hill_climb`, `goal`, `research`) and adapt starter templates
+  - `$kb-research` — cross-collection Knowledge Base search, KB grants, and optional online web blending
+- **Per-campaign `⌘J` / `Ctrl+J` overlay & live read-only tab switching:** Opening `⌘J` on any run loads that campaign's dedicated overlay thread (`0` empty threads created while browsing; the thread is created on your first message). If you navigate to another campaign while Thermy is mid-reply, the active stream stays pinned until completion with an inline **Switch to `<campaign>` thread** button, and the header's **Start fresh thread** icon resets only the current overlay scope. Thermy inspects structured view state (`thermite_screen_read`) and can switch allowlisted read-only `RunView` tabs, toggle the Inspector, open Attempt diffs, adjust Attempts/Journal filters, and preview Config sections live (`thermite_screen_navigate`) — strictly read-only, with zero mutating DOM clicks.
+- **Compaction (`/compact`, `/fresh`) & Soul override (`Setup › Thermy › General`):**
+  - Type `/compact [keep]` to summarize the current thread into a fresh session (the UI rebinds automatically via `session_moved` SSE without snapping back to the old thread), or `/fresh [next]` to start a clean thread on the active scope (optionally sending `<next>` immediately).
+  - Idle compaction defaults to `30` minutes idle and `30,000` minimum tokens (`0` disables) for both general and campaign threads, editable under **Setup › Thermy › General › Compaction** (API/CLI `thermy.config_update` also accepts `compactProvider` and `compactModel`).
+  - Expand the collapsed **Thermy Soul** fold in **Setup › Thermy › General** to customize Thermy's persona (`soulOverride`, preserved across upgrades) or click **Reset to default** to return to the auto-updating Thermite default Soul.
+- **Offline-first bundled v1 docs (`thermite_docs_search` / `thermite_docs_read`):** Thermy searches and reads `35` canonical v1 documentation, package/plugin README, and starter template files directly from the running Control build (`0` network calls, full `offlineMode` support). When online and enabled in **Setup › Web**, `thermite_web_*` tools remain available as an optional fallback for external docs (`usethermite.com` and GitHub).
+
 ### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)
 
 **Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.

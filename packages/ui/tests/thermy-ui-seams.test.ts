@@ -301,6 +301,7 @@ interface RecordedPluginCall {
   method: string;
   path: string;
   body: unknown;
+  rawBody: unknown;
   actionName: string;
 }
 
@@ -339,6 +340,31 @@ function validateThermyPluginRequest(
     assert.equal(typeof rec.contentType, "string");
     assert.equal(typeof rec.contentBase64, "string");
     return { actionName: "thermy.library_upload", parsedInput: body };
+  }
+
+  if (method === "POST" && path === "/v1/plugins/thermy/ui/context") {
+    assert.ok(body && typeof body === "object", "ui/context requires JSON object body");
+    const rec = body as Record<string, unknown>;
+    assert.equal(typeof rec.clientId, "string");
+    assert.ok(String(rec.clientId).length > 0);
+    assert.ok(rec.view && typeof rec.view === "object");
+    if (rec.visibleSummary !== undefined) {
+      assert.equal(typeof rec.visibleSummary, "string");
+    }
+    return { actionName: "thermy.ui_context", parsedInput: body };
+  }
+
+  if (method === "POST" && path === "/v1/plugins/thermy/ui/command-result") {
+    assert.ok(body && typeof body === "object", "ui/command-result requires JSON object body");
+    const rec = body as Record<string, unknown>;
+    assert.equal(typeof rec.commandId, "string");
+    assert.ok(String(rec.commandId).length > 0);
+    assert.equal(typeof rec.ok, "boolean");
+    if (rec.clientId !== undefined) assert.equal(typeof rec.clientId, "string");
+    if (rec.error !== undefined) assert.equal(typeof rec.error, "string");
+    if (rec.view !== undefined) assert.ok(rec.view && typeof rec.view === "object");
+    if (rec.visibleSummary !== undefined) assert.equal(typeof rec.visibleSummary, "string");
+    return { actionName: "thermy.ui_command_result", parsedInput: body };
   }
 
   for (const def of Object.values(THERMY_PLUGIN_ACTIONS)) {
@@ -399,6 +425,17 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     providerModelsOverride?: Record<string, Array<{ id: string; name?: string }>>;
     inboxOverride?: Array<Record<string, unknown>>;
     turnsOverride?: Array<Record<string, unknown>>;
+    sessionsListHandler?: (
+      rawBody: Record<string, unknown> | undefined,
+    ) => Array<Record<string, unknown>>;
+    sessionGetHandler?: (sessionId: string) => Record<string, unknown> | null;
+    sendHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
+    newSessionHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
+    getUiView?: () => PluginBridgeMod.UiViewSnapshot;
+    subscribeUiView?: (listener: () => void) => () => void;
+    dispatchUiNavigation?: (
+      cmd: PluginBridgeMod.UiNavigationCommand,
+    ) => PluginBridgeMod.UiNavigationResult;
   }) {
     const pluginCalls: RecordedPluginCall[] = [];
     const coreCalls: RecordedCoreCall[] = [];
@@ -502,6 +539,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       },
       brand: { Thermy: thermyBrand },
       navigate: () => {},
+      ...(opts?.getUiView ? { getUiView: opts.getUiView } : {}),
+      ...(opts?.subscribeUiView ? { subscribeUiView: opts.subscribeUiView } : {}),
+      ...(opts?.dispatchUiNavigation ? { dispatchUiNavigation: opts.dispatchUiNavigation } : {}),
       registerTab(spec: PluginBridgeMod.PluginTabSpec) {
         tabs.set(spec.id, spec);
         return () => tabs.delete(spec.id);
@@ -537,7 +577,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         },
         async callPlugin(method: string, path: string, body?: unknown) {
           const { actionName, parsedInput } = validateThermyPluginRequest(method, path, body);
-          pluginCalls.push({ method, path, body: parsedInput, actionName });
+          pluginCalls.push({ method, path, body: parsedInput, rawBody: body, actionName });
+          const rawObj =
+            body && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
           switch (actionName) {
             case "thermy.status":
               return {
@@ -565,6 +607,9 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
                 highlights: [],
               };
             case "thermy.sessions_list":
+              if (opts?.sessionsListHandler) {
+                return { sessions: opts.sessionsListHandler(rawObj), next: null };
+              }
               return {
                 sessions: [
                   {
@@ -572,27 +617,47 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
                     title: "Morning check",
                     updatedAt: "2026-01-01T00:00:00.000Z",
                     current: true,
+                    scopeKind: "general",
                     turnCount: defaultTurns.length,
                   },
                 ],
                 next: null,
               };
-            case "thermy.session_get":
+            case "thermy.session_get": {
+              const sid = (parsedInput as { sessionId: string }).sessionId;
+              if (opts?.sessionGetHandler) {
+                const custom = opts.sessionGetHandler(sid);
+                if (custom) return { session: custom };
+              }
               return {
                 session: {
-                  id: "sess_1",
+                  id: sid,
                   title: "Morning check",
                   updatedAt: "2026-01-01T00:00:00.000Z",
                   current: true,
                   turns: defaultTurns,
                 },
               };
+            }
             case "thermy.send":
-              return { sessionId: "sess_1", messageId: "msg_1", handled: true };
+              if (opts?.sendHandler) return opts.sendHandler(rawObj);
+              return {
+                sessionId:
+                  typeof rawObj?.sessionId === "string" && rawObj.sessionId
+                    ? rawObj.sessionId
+                    : "sess_1",
+                messageId: "msg_1",
+                handled: true,
+              };
             case "thermy.stop":
               return { stopped: true, sessionId: "sess_1" };
             case "thermy.new_session":
+              if (opts?.newSessionHandler) return opts.newSessionHandler(rawObj);
               return { sessionId: "sess_2", title: "Fresh chat" };
+            case "thermy.ui_context":
+              return { ok: true };
+            case "thermy.ui_command_result":
+              return { ok: true };
             case "thermy.permissions_get":
               return {
                 mode: "ask",
@@ -616,6 +681,11 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
                 effort: "default",
                 instructions: "",
                 dailySpendCapUsd: null,
+                soulOverride: null,
+                defaultSoul: "You are Thermy (Blue Flame), Thermite Control's embedded AI partner.",
+                effectiveSoulSource: "default",
+                idleCompactMinutes: 30,
+                idleCompactTokens: 30000,
                 ...(opts?.configOverride ?? {}),
               };
             case "thermy.config_update":
@@ -1303,5 +1373,574 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     );
     assert.doesNotMatch(mdHtml, /Mermaid plugin not available/);
     assert.ok(mdHtml.length > 0);
+  });
+
+  it("handles per-tab clientId, ui_command SSE navigation + ACK, ui/context pushes, and session_moved SSE rebinding", async () => {
+    class MockEventSource {
+      static instances: MockEventSource[] = [];
+      url: string;
+      closed = false;
+      listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        MockEventSource.instances.push(this);
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, payload: unknown) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    let currentView: PluginBridgeMod.UiViewSnapshot = {
+      route: {
+        kind: "run",
+        path: "#/runs/run_42",
+        label: "matmul-cpu · run_42",
+        runId: "run_42",
+        campaignId: "cmp_matmul",
+        campaignName: "matmul-cpu",
+      },
+      run: {
+        runId: "run_42",
+        campaignId: "cmp_matmul",
+        campaignName: "matmul-cpu",
+        mode: "hill_climb",
+        status: "running",
+        activeTab: "summary",
+        availableTabs: ["summary", "live", "attempts", "results", "journal"],
+        inspectorOpen: false,
+        inspectorTab: "trace",
+        availableInspectorTabs: ["trace", "diff", "queue", "steer"],
+      },
+      updatedAtMs: 1000,
+    };
+    const dispatchedCommands: PluginBridgeMod.UiNavigationCommand[] = [];
+    const { rt, pluginCalls } = makeMockRuntime({
+      getUiView: () => currentView,
+      dispatchUiNavigation: (cmd) => {
+        dispatchedCommands.push(cmd);
+        if (cmd.kind === "run.select_tab") {
+          currentView = {
+            ...currentView,
+            run: currentView.run ? { ...currentView.run, activeTab: cmd.tab } : undefined,
+            updatedAtMs: 2000,
+          };
+          return { ok: true, view: currentView };
+        }
+        return { ok: false, error: "Unsupported in mock", view: currentView };
+      },
+      sessionGetHandler: (sid) => ({
+        id: sid,
+        title: sid === "sess_compacted" ? "Compacted thread" : "Morning check",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        current: true,
+        ...(sid === "sess_compacted" ? { compactedFrom: "sess_1" } : {}),
+        turns: [],
+      }),
+    });
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+
+      // 1. SSE connects with sessionId AND per-tab clientId
+      assert.ok(store.clientId.startsWith("tab_"));
+      assert.equal(MockEventSource.instances.length, 1);
+      const firstEs = MockEventSource.instances[0];
+      assert.ok(firstEs);
+      const url = new URL(firstEs.url, "http://127.0.0.1:8800");
+      assert.equal(url.pathname, "/v1/plugins/thermy/stream");
+      assert.equal(url.searchParams.get("sessionId"), "sess_1");
+      assert.equal(url.searchParams.get("clientId"), store.clientId);
+
+      // 2. ui/context push posts { clientId, view } and deduplicates identical view
+      const pushed1 = await store.pushUiContextNow();
+      assert.equal(pushed1, true);
+      const pushed2 = await store.pushUiContextNow();
+      assert.equal(pushed2, false, "identical view snapshot should be deduplicated");
+      const ctxCalls = pluginCalls.filter((c) => c.actionName === "thermy.ui_context");
+      assert.equal(ctxCalls.length, 1);
+      assert.deepEqual(ctxCalls[0]?.rawBody, { clientId: store.clientId, view: currentView });
+
+      // 3. ui_command for another clientId is ignored
+      firstEs.emit("ui_command", {
+        commandId: "cmd_other_tab",
+        clientId: "tab_other",
+        command: { kind: "run.select_tab", tab: "attempts" },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(dispatchedCommands.length, 0);
+
+      // 4. ui_command for this clientId dispatches rt.dispatchUiNavigation and POSTs command-result
+      firstEs.emit("ui_command", {
+        commandId: "cmd_1",
+        clientId: store.clientId,
+        command: { kind: "run.select_tab", tab: "attempts" },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(dispatchedCommands, [{ kind: "run.select_tab", tab: "attempts" }]);
+      const cmdResults = pluginCalls.filter((c) => c.actionName === "thermy.ui_command_result");
+      assert.equal(cmdResults.length, 1);
+      const cmdResultBody = cmdResults[0]?.rawBody as Record<string, unknown>;
+      assert.equal(cmdResultBody.commandId, "cmd_1");
+      assert.equal(cmdResultBody.clientId, store.clientId);
+      assert.equal(cmdResultBody.ok, true);
+      assert.equal(
+        (cmdResultBody.view as PluginBridgeMod.UiViewSnapshot)?.run?.activeTab,
+        "attempts",
+      );
+
+      // 5. session_moved SSE rebinds activeSessionId, marks compaction, reloads new session, and reconnects SSE
+      firstEs.emit("session_moved", {
+        fromSessionId: "sess_1",
+        toSessionId: "sess_compacted",
+        scopeKind: "general",
+        reason: "idle_compact",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(store.getState().activeSessionId, "sess_compacted");
+      assert.ok((store.getState().compactedSessionIds as Record<string, unknown>).sess_compacted);
+      assert.equal(firstEs.closed, true, "previous SSE stream must close on session_moved");
+      const secondEs = MockEventSource.instances[1];
+      assert.ok(secondEs, "new SSE stream must connect to toSessionId");
+      const url2 = new URL(secondEs.url, "http://127.0.0.1:8800");
+      assert.equal(url2.searchParams.get("sessionId"), "sess_compacted");
+      assert.equal(url2.searchParams.get("clientId"), store.clientId);
+      assert.ok(
+        pluginCalls.some(
+          (c) =>
+            c.actionName === "thermy.session_get" &&
+            (c.body as { sessionId?: string })?.sessionId === "sess_compacted",
+        ),
+        "session_moved must load the new compacted session detail",
+      );
+
+      // 6. session_moved on a campaign overlaySessionId rebinds overlaySessionId without touching activeSessionId
+      store.update({
+        overlayScopeKind: "campaign",
+        overlayScopeId: "cmp_matmul",
+        overlaySessionId: "sess_camp_1",
+      });
+      secondEs.emit("session_moved", {
+        fromSessionId: "sess_camp_1",
+        toSessionId: "sess_camp_2",
+        scopeKind: "campaign",
+        scopeId: "cmp_matmul",
+        reason: "compact",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(store.getState().overlaySessionId, "sess_camp_2");
+      assert.equal(
+        store.getState().activeSessionId,
+        "sess_compacted",
+        "campaign session_moved must not alter Workbench activeSessionId",
+      );
+      assert.ok((store.getState().compactedSessionIds as Record<string, unknown>).sess_camp_2);
+    } finally {
+      store.dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+  });
+
+  it("isolates per-campaign overlaySessionId, creates 0 sessions on browse, pins during streaming, and passes slash commands + view/scope/clientId on send", async () => {
+    const viewSnap: PluginBridgeMod.UiViewSnapshot = {
+      route: {
+        kind: "run",
+        path: "#/runs/run_a",
+        label: "camp-alpha · run_a",
+        runId: "run_a",
+        campaignId: "cmp_alpha",
+        campaignName: "camp-alpha",
+      },
+      run: {
+        runId: "run_a",
+        campaignId: "cmp_alpha",
+        campaignName: "camp-alpha",
+        mode: "goal",
+        status: "running",
+        activeTab: "attempts",
+        availableTabs: ["summary", "live", "attempts", "results", "journal"],
+        inspectorOpen: true,
+        inspectorTab: "diff",
+        availableInspectorTabs: ["trace", "diff", "queue", "steer"],
+        selectedAttemptId: "att_7",
+      },
+      updatedAtMs: 500,
+    };
+
+    const { rt, pluginCalls } = makeMockRuntime({
+      getUiView: () => viewSnap,
+      sessionsListHandler: (raw) => {
+        if (raw?.scopeKind === "campaign" && raw.scopeId === "cmp_alpha") {
+          return [
+            {
+              id: "sess_camp_alpha",
+              title: "camp-alpha",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+              current: true,
+              scopeKind: "campaign",
+              scopeId: "cmp_alpha",
+              turnCount: 1,
+            },
+          ];
+        }
+        if (raw?.scopeKind === "campaign" && raw.scopeId === "cmp_beta") {
+          return [];
+        }
+        return [
+          {
+            id: "sess_1",
+            title: "Morning check",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            current: true,
+            scopeKind: "general",
+            turnCount: 1,
+          },
+        ];
+      },
+      sendHandler: (raw) => {
+        if (raw?.scopeKind === "campaign" && raw.scopeId === "cmp_beta" && !raw.sessionId) {
+          return { sessionId: "sess_camp_beta_lazy", messageId: "msg_lazy", handled: true };
+        }
+        if (typeof raw?.text === "string" && raw.text.startsWith("/compact")) {
+          return {
+            sessionId: "sess_camp_alpha_v2",
+            movedFromSessionId: "sess_camp_alpha",
+            messageId: "msg_compact",
+            handled: true,
+          };
+        }
+        return {
+          sessionId: (raw?.sessionId as string) || "sess_1",
+          messageId: "msg_ok",
+          handled: true,
+        };
+      },
+    });
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+      assert.equal(store.getState().activeSessionId, "sess_1");
+
+      // 1. resolveOverlayScope maps campaign vs general routes
+      const scopeA = ThermyUiClient.resolveOverlayScope(
+        {
+          kind: "run",
+          hash: "#/runs/run_a",
+          label: "camp-alpha · run_a",
+          runId: "run_a",
+          campaignId: "cmp_alpha",
+          campaignName: "camp-alpha",
+        },
+        viewSnap,
+      );
+      assert.equal(scopeA.scopeKind, "campaign");
+      assert.equal(scopeA.scopeId, "cmp_alpha");
+      assert.equal(scopeA.label, "camp-alpha");
+
+      const scopeGeneral = ThermyUiClient.resolveOverlayScope({
+        kind: "compute",
+        hash: "#/compute",
+        label: "Compute",
+      });
+      assert.equal(scopeGeneral.scopeKind, "general");
+      assert.equal(scopeGeneral.scopeId, "");
+
+      // 2. Syncing Campaign A loads overlaySessionId without touching Workbench activeSessionId
+      await store.syncOverlayScope(scopeA);
+      assert.equal(store.getState().overlaySessionId, "sess_camp_alpha");
+      assert.equal(
+        store.getState().activeSessionId,
+        "sess_1",
+        "Workbench activeSessionId must stay untouched",
+      );
+
+      // 3. Streaming-turn pin: while streaming on Campaign A, navigating to Campaign B pins overlaySessionId
+      store.update({ streamingSessionId: "sess_camp_alpha" });
+      const scopeB = ThermyUiClient.resolveOverlayScope({
+        kind: "run",
+        hash: "#/runs/run_b",
+        label: "camp-beta · run_b",
+        runId: "run_b",
+        campaignId: "cmp_beta",
+        campaignName: "camp-beta",
+      });
+      const pinRes = await store.syncOverlayScope(scopeB);
+      assert.equal(pinRes.pinned, true);
+      assert.equal(store.getState().overlaySessionId, "sess_camp_alpha");
+      assert.equal(
+        (store.getState().pendingOverlayScope as { scopeId?: string } | null)?.scopeId,
+        "cmp_beta",
+      );
+
+      // 4. Applying pending switch loads Campaign B's empty virtual thread (0 new_session calls created!)
+      const newSessionCountBefore = pluginCalls.filter(
+        (c) => c.actionName === "thermy.new_session",
+      ).length;
+      store.update({ streamingSessionId: "" });
+      await store.applyPendingOverlayScope();
+      assert.equal(store.getState().overlaySessionId, "");
+      assert.equal(store.getState().overlayScopeId, "cmp_beta");
+      assert.equal(store.getState().pendingOverlayScope, null);
+      assert.equal(
+        pluginCalls.filter((c) => c.actionName === "thermy.new_session").length,
+        newSessionCountBefore,
+        "browsing an empty campaign must create 0 sessions",
+      );
+
+      // 5. First send in empty Campaign B overlay passes scopeKind/scopeId/clientId/routeContext.view and binds lazy session
+      await store.sendMessage("Inspect latest diff", {
+        target: "overlay",
+        scopeKind: "campaign",
+        scopeId: "cmp_beta",
+        routeContext: {
+          hash: "#/runs/run_b",
+          label: "camp-beta · run_b",
+          surface: "corner",
+          runId: "run_b",
+          campaignId: "cmp_beta",
+        },
+      });
+      assert.equal(store.getState().overlaySessionId, "sess_camp_beta_lazy");
+      assert.equal(store.getState().activeSessionId, "sess_1");
+      const sendB = pluginCalls.filter((c) => c.actionName === "thermy.send").at(-1);
+      const rawSendB = sendB?.rawBody as Record<string, unknown>;
+      assert.equal(rawSendB.scopeKind, "campaign");
+      assert.equal(rawSendB.scopeId, "cmp_beta");
+      assert.equal(rawSendB.clientId, store.clientId);
+      assert.deepEqual((rawSendB.routeContext as Record<string, unknown>)?.view, viewSnap);
+
+      // 6. Slash commands (/compact, /fresh <args>, /<skill>) flow straight to thermy.send (NOT intercepted client-side)
+      await store.sendMessage("/fresh start over on latency", {
+        target: "overlay",
+        sessionId: "sess_camp_alpha",
+        scopeKind: "campaign",
+        scopeId: "cmp_alpha",
+      });
+      await store.sendMessage("/compact keep frontier table", {
+        target: "overlay",
+        sessionId: "sess_camp_alpha",
+        scopeKind: "campaign",
+        scopeId: "cmp_alpha",
+      });
+      await store.sendMessage("/campaign-setup help draft goal run", {
+        target: "overlay",
+        sessionId: "sess_camp_alpha_v2",
+        scopeKind: "campaign",
+        scopeId: "cmp_alpha",
+      });
+      const sentTexts = pluginCalls
+        .filter((c) => c.actionName === "thermy.send")
+        .map((c) => (c.rawBody as { text?: string })?.text);
+      assert.ok(sentTexts.includes("/fresh start over on latency"));
+      assert.ok(sentTexts.includes("/compact keep frontier table"));
+      assert.ok(sentTexts.includes("/campaign-setup help draft goal run"));
+      assert.equal(
+        pluginCalls.filter((c) => c.actionName === "thermy.new_session").length,
+        newSessionCountBefore,
+        "client must pass /fresh straight to thermy.send rather than dropping args via new_session",
+      );
+      assert.equal(store.getState().overlaySessionId, "sess_camp_alpha_v2");
+      assert.ok(
+        (store.getState().compactedSessionIds as Record<string, unknown>).sess_camp_alpha_v2,
+      );
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("renders Option A trimmed Setup › Thermy Soul Fold + Compaction Group (ZERO 3rd model picker), Corner Fresh thread button, and docs/screen_navigate tool labels", async () => {
+    // 1. Verify new friendly tool labels work for both bare & thermite_-prefixed names in Magnesium TraceSteps
+    for (const [name, expectedDone] of [
+      ["docs_search", "Searched Thermite docs"],
+      ["thermite_docs_search", "Searched Thermite docs"],
+      ["docs_read", "Read Thermite docs"],
+      ["thermite_docs_read", "Read Thermite docs"],
+      ["screen_navigate", "Switched view"],
+      ["thermite_screen_navigate", "Switched view"],
+    ] as const) {
+      const label = ThermyUiClient.lookupThermyToolLabel(name);
+      assert.ok(label, `expected tool label for ${name}`);
+      assert.equal(label.done, expectedDone);
+      assert.equal(ThermyUiClient.THERMY_TOOL_LABELS[name]?.done, expectedDone);
+    }
+
+    const TraceSteps = mgChat.TraceSteps as React.ComponentType<{
+      steps: unknown[];
+      toolLabels: unknown;
+    }>;
+    const navStepsHtml = renderToStaticMarkup(
+      createElement(TraceSteps, {
+        steps: [
+          ThermyUiClient.normalizeTraceStep({
+            type: "tool",
+            id: "c_docs",
+            name: "thermite_docs_search",
+            input: { query: "Tier 3 judge epoch" },
+            output: '{"hits":[]}',
+            done: true,
+          }),
+          ThermyUiClient.normalizeTraceStep({
+            type: "tool",
+            id: "c_nav",
+            name: "thermite_screen_navigate",
+            input: { kind: "run.select_tab", tab: "attempts" },
+            output: '{"ok":true}',
+            done: true,
+          }),
+        ],
+        toolLabels: ThermyUiClient.THERMY_TOOL_LABELS,
+      }),
+    );
+    assert.match(navStepsHtml, /Searched Thermite docs/);
+    assert.match(navStepsHtml, /Switched view/);
+
+    // 2. Render Corner popover + Setup › Thermy › General (Option A trimmed) with default & customized Soul
+    const defaultCase = makeMockRuntime({
+      configOverride: {
+        soulOverride: null,
+        defaultSoul: "Default Thermy Soul text",
+        effectiveSoulSource: "default",
+        idleCompactMinutes: 30,
+        idleCompactTokens: 30000,
+      },
+    });
+    const disposeDefault = ThermyUiClient.registerThermyUi(defaultCase.rt);
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Corner header includes quiet "Start fresh thread" icon button
+      const cornerSlot = defaultCase.slots.get("thermy-corner");
+      assert.ok(cornerSlot);
+      const cornerHtml = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          cornerSlot.render({
+            client: MOCK_CLIENT,
+            pluginId: "thermy-corner",
+            cornerOpen: true,
+            onCornerOpenChange: () => {},
+            routeContext: {
+              kind: "run",
+              hash: "#/runs/run_42",
+              label: "matmul-cpu · run_42",
+              runId: "run_42",
+              campaignId: "cmp_matmul",
+              campaignName: "matmul-cpu",
+            },
+          }),
+        ),
+      );
+      assert.match(cornerHtml, /data-testid="thermy-corner-fresh-thread"/);
+      assert.match(cornerHtml, /aria-label="Start fresh thread"/);
+      assert.match(cornerHtml, /matmul-cpu/);
+
+      // Setup › Thermy › General renders collapsed Soul <M.Fold> + Compaction Idle timeout & Min tokens ONLY
+      const setupSlot = defaultCase.slots.get("thermy");
+      assert.ok(setupSlot);
+      const setupHtml = renderToStaticMarkup(
+        createElement("div", null, setupSlot.render({ client: MOCK_CLIENT, pluginId: "thermy" })),
+      );
+      assert.match(setupHtml, /<details[^>]*>[\s\S]*Thermy Soul/);
+      assert.doesNotMatch(
+        setupHtml,
+        /<details[^>]*\bopen\b[^>]*>[\s\S]*Thermy Soul/,
+        "Thermy Soul <M.Fold> must start collapsed by default",
+      );
+      assert.match(setupHtml, /id="thermy-soul-override"/);
+      assert.match(setupHtml, /Default Thermy Soul text/);
+      assert.match(setupHtml, /Reset to default/);
+      assert.match(setupHtml, /data-testid="thermy-compaction-group"/);
+      assert.match(setupHtml, /Idle timeout \(min\)/);
+      assert.match(setupHtml, /id="thermy-idle-compact-minutes"/);
+      assert.match(setupHtml, /Min tokens/);
+      assert.match(setupHtml, /id="thermy-idle-compact-tokens"/);
+      // Gate 5 Decision #1: ZERO 3rd provider/model picker in Compaction UI!
+      assert.doesNotMatch(
+        setupHtml,
+        /compactProvider|compactModel|Compaction model|Compaction provider/i,
+        "Gate 5 Decision #1: Compaction UI must NOT render a 3rd provider/model picker",
+      );
+    } finally {
+      disposeDefault();
+    }
+
+    // 3. Custom Soul override & external_plugin badges render quietly in Setup › Thermy › General
+    for (const [source, expectedBadge] of [
+      ["override", "Custom override"],
+      ["external_plugin", "External plugin"],
+    ] as const) {
+      const customCase = makeMockRuntime({
+        configOverride: {
+          soulOverride: source === "override" ? "Be terse and numeric." : null,
+          defaultSoul: "Default Thermy Soul text",
+          effectiveSoulSource: source,
+          idleCompactMinutes: 45,
+          idleCompactTokens: 25000,
+        },
+      });
+      const disposeCustom = ThermyUiClient.registerThermyUi(customCase.rt);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        const setupSlot = customCase.slots.get("thermy");
+        assert.ok(setupSlot);
+        const html = renderToStaticMarkup(
+          createElement("div", null, setupSlot.render({ client: MOCK_CLIENT, pluginId: "thermy" })),
+        );
+        assert.match(html, new RegExp(expectedBadge));
+        assert.match(html, /value="45"/);
+        assert.match(html, /value="25000"/);
+      } finally {
+        disposeCustom();
+      }
+    }
+
+    // 4. Static invariants on client.mjs for new features
+    const clientSrc = readFileSync(
+      resolve(UI_ROOT, "../control/src/plugins/thermy/ui/client.mjs"),
+      "utf8",
+    );
+    assert.match(clientSrc, /"session_moved"/);
+    assert.match(clientSrc, /"ui_command"/);
+    assert.match(clientSrc, /dispatchUiNavigation/);
+    assert.match(clientSrc, /subscribeUiView/);
+    assert.match(clientSrc, /\/v1\/plugins\/thermy\/ui\/context/);
+    assert.match(clientSrc, /\/v1\/plugins\/thermy\/ui\/command-result/);
+    assert.match(clientSrc, /overlaySessionId/);
+    assert.match(clientSrc, /pendingOverlayScope/);
+    assert.match(clientSrc, /"\/compact"/);
+    assert.match(clientSrc, /"\/fresh"/);
+    assert.doesNotMatch(
+      clientSrc,
+      /compactProvider|compactModel/,
+      "Decision #1: compactProvider/compactModel stay API/CLI-only, never rendered in client.mjs",
+    );
   });
 });
