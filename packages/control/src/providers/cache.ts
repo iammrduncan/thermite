@@ -43,6 +43,7 @@ export type ProviderModelCache = R<{
     resolveCredentials: (providerId: S) => Promise<ProviderCredentials>,
     opts?: GetProviderModelsOptions,
   ): Promise<ProviderModelsResult>;
+  peekModels(providerId: S): readonly ProviderModelInfo[] | undefined;
   invalidate(providerId: S): void;
   invalidateAll(): void;
 }>;
@@ -252,6 +253,10 @@ export function createProviderModelCache(
         if (curEpoch(p.id) === startEpoch) entries.set(p.id, next);
         return fallback(p, next, failAt, warning);
       }
+    },
+    peekModels(id) {
+      const live = entries.get(id)?.liveModels;
+      return live ? [...live] : undefined;
     },
     invalidate(id) {
       entries.delete(id);

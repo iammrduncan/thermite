@@ -54,6 +54,12 @@ COPY --from=builder /app/packages ./packages
 COPY --from=builder /tmp/notebooks-ui-dist ./packages/control/src/plugins/notebooks/jupyter-ui/dist
 COPY --from=builder /app/plugins ./plugins
 COPY --from=builder /app/examples ./examples
+COPY --from=builder /app/README.md ./README.md
+COPY --from=builder /app/agent-setup.txt ./agent-setup.txt
+COPY --from=builder /app/SECURITY.md ./SECURITY.md
+COPY --from=builder /app/docs/v1-quickstart.md ./docs/v1-quickstart.md
+COPY --from=builder /app/docs/reference ./docs/reference
+COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/
 
 USER thermite
 

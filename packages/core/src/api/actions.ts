@@ -1642,6 +1642,8 @@ const KbHit = o({
   score: z.number(),
   kind: s,
   path: opt,
+  headingPath: opt,
+  lanes: oss,
   virtual: ob,
   collectionKind: KbKind.optional(),
   runId: s.nullable().optional(),
@@ -1775,7 +1777,14 @@ const cI = o({
   readableCollectionIds: arr(id).optional(),
 });
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s, collectionId: opt });
-const rlI = o({ campaignId: opt, status: RunSt.optional(), archived: ob, limit: lim });
+const rlI = o({
+  campaignId: opt,
+  status: RunSt.optional(),
+  mode: Mode.optional(),
+  q: s.max(200).optional(),
+  archived: ob,
+  limit: lim,
+});
 const rO = Run.extend({
   config: rec,
   championAttemptId: opt,
@@ -2220,7 +2229,7 @@ const ksI = o({
   include_transcripts: b.default(false),
   limit: kbLim,
 });
-const ksO = o({ hits: arr(KbHit) });
+const ksO = o({ hits: arr(KbHit), suggestions: oss });
 const itemMeta = {
   kind: ItemKind,
   campaignId: opt,
@@ -2269,8 +2278,18 @@ const kupO = o({
   extractedChars: nnInt,
   pages: uInt,
 });
-const kgI = o({ itemId: id });
-const kgO = o({ item: KbItemDetail });
+const kgI = o({
+  itemId: id,
+  maxChars: z.number().int().min(200).max(5_000_000).optional(),
+  offset: z.number().int().min(0).optional(),
+  includeVersions: ob,
+});
+const kgO = o({
+  item: KbItemDetail,
+  truncated: ob,
+  totalChars: uInt,
+  nextOffset: z.number().int().nonnegative().nullable().optional(),
+});
 const kglI = o({ granteeCollection: opt, targetCollection: opt });
 const kglO = o({ grants: arr(KbGrant) });
 const kgcI = o({ granteeCollection: id, targetCollection: id });
@@ -2987,6 +3006,7 @@ const mk =
 
 const act = mk();
 const ro = mk({ idempotent: true, mcp: { readOnly: true } });
+const roScoped = mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true });
 const roNoStore = mk({
   idempotent: true,
   mcp: { readOnly: true },
@@ -3020,7 +3040,7 @@ const PP = "/plugins/:pluginName" as const;
 const PR = "/providers/:providerId" as const;
 
 export const CORE_ACTIONS = [
-  ro("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
+  roScoped("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
   ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
   ro("campaigns.dry_run", "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.", dI, dO),
   act("campaigns.create", "POST /campaigns|runs:write|Create a campaign.", cI, cO),
@@ -3085,8 +3105,13 @@ export const CORE_ACTIONS = [
     llmReqGetI,
     llmReqGetO,
   ),
-  ro("runs.list", "GET /runs|runs:read|List campaign runs.", rlI, o({ runs: arr(Run) })),
-  ro("runs.get", "GET /runs/:runId|runs:read|Get run details and config.", o({ runId: id }), rO),
+  roScoped("runs.list", "GET /runs|runs:read|List campaign runs.", rlI, o({ runs: arr(Run) })),
+  roScoped(
+    "runs.get",
+    "GET /runs/:runId|runs:read|Get run details and config.",
+    o({ runId: id }),
+    rO,
+  ),
   act("runs.start", `POST ${CP}/runs|runs:write|Start a campaign run.`, stI, stO),
   idem("runs.pause", "POST /runs/:runId/pause|runs:write|Pause an active run.", rWhy, rSt),
   idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
@@ -3104,7 +3129,7 @@ export const CORE_ACTIONS = [
     rArchO,
   ),
   idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
-  roNoStore(
+  roNoStoreScoped(
     "runs.get_campaign",
     "GET /runs/:runId/campaign|runs:read|Inspect run campaign manifest, mutability, and history.",
     rgcI,
@@ -3176,8 +3201,8 @@ export const CORE_ACTIONS = [
     o({ runId: id }),
     blO,
   ),
-  ro("attempts.list", "GET /runs/:runId/attempts|runs:read|List run attempts.", alI, alO),
-  ro(
+  roScoped("attempts.list", "GET /runs/:runId/attempts|runs:read|List run attempts.", alI, alO),
+  roScoped(
     "attempts.diff",
     `GET ${AP}/diff|runs:read|Inspect unified git diff for an attempt.`,
     adI,

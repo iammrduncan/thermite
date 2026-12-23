@@ -168,6 +168,7 @@ import {
 } from "../resources.ts";
 import type { SecretsStore } from "../secrets.ts";
 import {
+  assertRequestedScopeAllowed,
   buildEffectiveLlmCostSqlExpr,
   buildTelemetryScopeContext,
   createTelemetryQueryStore,
@@ -331,7 +332,24 @@ const toKbCol = ({
   itemCount,
   updatedAt,
 });
-const toKbItemDetail = (item: KbItemRecord, versions?: readonly KbVersionRecord[]) => ({
+const sliceKbContent = (content: S, offset?: number, maxChars?: number) => {
+  const totalChars = content.length;
+  const start = offset !== undefined ? Math.min(offset, totalChars) : 0;
+  const end = maxChars !== undefined ? Math.min(start + maxChars, totalChars) : totalChars;
+  const sliced = start === 0 && end === totalChars ? content : content.slice(start, end);
+  const truncated = end < totalChars;
+  return {
+    content: sliced,
+    totalChars,
+    truncated,
+    nextOffset: truncated ? end : null,
+  };
+};
+const toKbItemDetail = (
+  item: KbItemRecord,
+  versions?: readonly KbVersionRecord[],
+  contentOverride?: S,
+) => ({
   itemId: str(item.itemId),
   collectionId: item.collectionId,
   runId: item.runId,
@@ -345,7 +363,7 @@ const toKbItemDetail = (item: KbItemRecord, versions?: readonly KbVersionRecord[
   virtual: false,
   version: item.version,
   title: item.title,
-  content: item.content,
+  content: contentOverride ?? item.content,
   outcome: item.outcome,
   authority: item.authority,
   meta: { ...item.meta },
@@ -1452,6 +1470,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const at = Number(row.at);
       if (rid && Number.isFinite(at) && !runAt.has(rid)) runAt.set(rid, iso(at));
     }
+  };
+  const resolveRunCampaignName = (
+    r: M.RunState,
+    campaigns: ReadonlyMap<S, CampaignMeta>,
+  ): S | undefined => {
+    const cmp = campaigns.get(r.campaignId);
+    const runParsed = r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml) : undefined;
+    const manifest = runParsed?.manifest ?? cmp?.manifest;
+    return (
+      (r.campaignRevision && r.campaignRevision > 0 && runParsed?.manifest?.name) ||
+      cmp?.name ||
+      manifest?.name ||
+      undefined
+    );
   };
   const effManifest = (r: M.RunState, campaigns: ReadonlyMap<S, CampaignMeta>) =>
     (r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml).manifest : undefined) ??
@@ -2624,6 +2656,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     viaWebPairing?: boolean,
   ): TelemetryScopeContext =>
     buildTelemetryScopeContext(grant, st().runs, nowMs, callerKind, viaWebPairing);
+  const requireScopedRun = (
+    curState: M.ControlState,
+    runId: S,
+    grant: PolicyGrant,
+    actor: ActorRef,
+    callerKind: PrincipalKind | InternalPrincipalKind | undefined,
+    nowMs: number,
+  ): M.RunState => {
+    const scopeCtx = buildTelemetryScope(grant, nowMs, callerKind);
+    const run = curState.runs[runId];
+    if (!run) {
+      if (!scopeCtx.unrestricted) {
+        return fail("FORBIDDEN", `Run "${runId}" is outside grant scope.`);
+      }
+      return fail("NOT_FOUND", `Run "${runId}" not found.`);
+    }
+    const dec = evalRunPolicy(grant, actor, callerKind, "runs:read", run, nowMs);
+    if (!dec.ok) return fail(dec.code, dec.reason);
+    return run;
+  };
   const assertScopedRunAccess = (
     grant: PolicyGrant,
     actor: ActorRef,
@@ -3178,7 +3230,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   };
   let door!: DoorExecutor;
   const handlers: CoreActionHandlers = {
-    "campaigns.list": (_i, { grant }) => RD.listCampaigns(q, grant.scope?.campaignIds),
+    "campaigns.list": (_i, { grant, nowMs, auth }) => {
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      if (scopeCtx.unrestricted) return RD.listCampaigns(q);
+      const allowedCampaigns = resolveEffectiveCampaignScope(grant) ?? [];
+      return RD.listCampaigns(q, allowedCampaigns);
+    },
     "campaigns.validate": ({ yaml, repoUrl }) => {
       const parsed = parseCampaignYaml(yaml);
       const modeRequirements = modeReqsFor(parsed.mode);
@@ -3536,24 +3593,66 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       return res.data;
     },
-    "runs.list": async ({ campaignId: c, status: s, archived, limit }) => {
+    "runs.list": async (
+      { campaignId: c, status: s, mode, q: qText, archived, limit },
+      { grant, actor, auth, nowMs },
+    ) => {
       const curState = st();
-      const runs = filt(
+      const scopeCtx = buildTelemetryScope(grant, nowMs, auth.callerKind);
+      if (!scopeCtx.unrestricted && c) {
+        assertRequestedScopeAllowed(scopeCtx, { campaignIds: [c] }, curState.runs);
+      }
+      const matched = filt(
         curState.runs,
         (r) =>
           (!c || r.campaignId === c) &&
           (!s || r.status === s) &&
-          (archived === undefined || (r.archivedAt !== undefined) === archived),
-      ).slice(0, limit ?? 1e9);
+          (!mode || r.mode === mode) &&
+          (archived === undefined || (r.archivedAt !== undefined) === archived) &&
+          (scopeCtx.unrestricted ||
+            evalRunPolicy(grant, actor, auth.callerKind, "runs:read", r, nowMs).ok),
+      );
+      if (matched.length === 0) {
+        return { runs: [] };
+      }
+      const matchedRunIds = matched.map((r) => r.runId);
+      const [campaigns] = await Promise.all([
+        loadCampaignMeta(c),
+        hydrateRunCreatedAt(matchedRunIds),
+      ]);
+      const qNorm = qText?.trim().toLowerCase() ?? "";
+      const indexed = matched
+        .map((r, idx) => ({ r, idx }))
+        .filter(({ r }) => {
+          if (!qNorm) return true;
+          if (r.runId.toLowerCase().includes(qNorm)) return true;
+          if (r.campaignId.toLowerCase().includes(qNorm)) return true;
+          const name = resolveRunCampaignName(r, campaigns);
+          return name ? name.toLowerCase().includes(qNorm) : false;
+        });
+      const createdMs = (runId: S): number => {
+        const raw = runAt.get(runId);
+        if (!raw) return 0;
+        const ts = Date.parse(raw);
+        return Number.isFinite(ts) ? ts : 0;
+      };
+      indexed.sort(
+        (a, b) =>
+          createdMs(b.r.runId) - createdMs(a.r.runId) ||
+          b.idx - a.idx ||
+          b.r.runId.localeCompare(a.r.runId),
+      );
+      const runs = indexed.slice(0, limit ?? 1e9).map((x) => x.r);
+      if (runs.length === 0) {
+        return { runs: [] };
+      }
       const pricingSettings = await loadPricingSettings();
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
       const runIds = runs.map((r) => r.runId);
-      const [campaigns, machineNames, providersById, effectiveCostByRunId] = await Promise.all([
-        loadCampaignMeta(c),
+      const [machineNames, providersById, effectiveCostByRunId] = await Promise.all([
         loadMachineNames(),
         loadProvidersById(),
         loadEffectiveRunCostByRunId(runIds, modelSubCost),
-        hydrateRunCreatedAt(runIds),
       ]);
       const pluginProg = await Prog.resolvePluginProgressMap(
         runs,
@@ -3574,9 +3673,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         runs: runs.map((r) => toRun(r, { ...baseCtx, pluginProgress: pluginProg.get(r.runId) })),
       };
     },
-    "runs.get": async ({ runId }, { nowMs }) => {
+    "runs.get": async ({ runId }, { grant, actor, auth, nowMs }) => {
       const curState = st();
-      const r = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const r = requireScopedRun(curState, runId, grant, actor, auth.callerKind, nowMs);
       const pricingSettings = await loadPricingSettings();
       const modelSubCost = pricingSettings.modelSubscriptionCostWithApiPricing;
       const [campaigns, machineNames, providersById, effectiveCostByRunId, kbRows] =
@@ -4297,9 +4396,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "runs.get_campaign": async ({ runId, includeHistory }, { actor, auth, grant, nowMs }) => {
       const curState = st();
-      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const readDec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
-      if (!readDec.ok) fail(readDec.code, readDec.reason);
+      const run = requireScopedRun(curState, runId, grant, actor, auth.callerKind, nowMs);
       const cur = await resolveRunCampaign(run);
       const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
       const currentEpoch = cur.judgeEpoch;
@@ -5539,9 +5636,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       };
       return { idea: toIdeaOut(after) };
     },
-    "attempts.list": async ({ runId, limit, offset, order, status, epoch }) => {
+    "attempts.list": async (
+      { runId, limit, offset, order, status, epoch },
+      { grant, actor, auth, nowMs },
+    ) => {
       const curState = st();
-      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const run = requireScopedRun(curState, runId, grant, actor, auth.callerKind, nowMs);
       let list = filt(curState.attempts, (a) => a.runId === runId);
       if (status !== undefined) {
         list = list.filter((a) => a.status === status);
@@ -5749,7 +5849,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         }),
       };
     },
-    "attempts.diff": async ({ runId, attemptId, compareTo }) => {
+    "attempts.diff": async ({ runId, attemptId, compareTo }, { grant, actor, auth, nowMs }) => {
+      requireScopedRun(st(), runId, grant, actor, auth.callerKind, nowMs);
       const res = await RD.getAttemptDiff({
         sql: q,
         record,
@@ -6505,6 +6606,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           campaignByCollectionId,
           getAttemptLogSnippet: makeAttemptLogSnippetProvider(grant, nowMs, auth),
         },
+        suggest: true,
         limit,
       });
       return {
@@ -6516,6 +6618,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           score: h.score,
           kind: h.kind,
           ...(h.path ? { path: h.path } : {}),
+          ...(h.headingPath ? { headingPath: h.headingPath } : {}),
+          ...(h.lanes?.length ? { lanes: [...h.lanes] } : {}),
           ...(h.virtual ? { virtual: true } : {}),
           ...(h.collectionKind ? { collectionKind: h.collectionKind } : {}),
           runId: h.runId,
@@ -6523,6 +6627,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           outcome: h.outcome,
           authority: h.authority,
         })),
+        ...(res.suggestions.length > 0 ? { suggestions: [...res.suggestions] } : {}),
       };
     },
     "kb.item_write": async (
@@ -6581,7 +6686,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         version: res.version,
       };
     },
-    "kb.item_get": async ({ itemId }, { grant, auth, nowMs }) => {
+    "kb.item_get": async (
+      { itemId, maxChars, offset, includeVersions },
+      { grant, auth, nowMs },
+    ) => {
       if (isVirtualAttemptLogId(itemId)) {
         const parsed = parseVirtualAttemptLogId(itemId);
         const run = must(
@@ -6617,6 +6725,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           getAttemptLogSnippet: makeAttemptLogSnippetProvider(grant, nowMs, auth),
         });
         const v = must(vItem ?? undefined, `KB item "${itemId}" not found.`);
+        const sliced = sliceKbContent(v.content, offset, maxChars);
         return {
           item: {
             itemId: v.itemId,
@@ -6629,12 +6738,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             virtual: true,
             version: 1,
             title: v.title,
-            content: v.content,
+            content: sliced.content,
             outcome: v.outcome,
             authority: v.authority,
             meta: { ...v.meta },
             updatedAt: v.updatedAt,
           },
+          truncated: sliced.truncated,
+          totalChars: sliced.totalChars,
+          nextOffset: sliced.nextOffset,
         };
       }
       const numId = Number(itemId);
@@ -6657,8 +6769,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       if (gRuns && item.runId !== null) {
         check(gRuns.includes(item.runId), "FORBIDDEN", `KB item "${itemId}" is outside run scope.`);
       }
-      const versions = await kb.listVersions(numId);
-      return { item: toKbItemDetail(item, versions) };
+      const versions = includeVersions === false ? undefined : await kb.listVersions(numId);
+      const sliced = sliceKbContent(item.content, offset, maxChars);
+      return {
+        item: toKbItemDetail(item, versions, sliced.content),
+        truncated: sliced.truncated,
+        totalChars: sliced.totalChars,
+        nextOffset: sliced.nextOffset,
+      };
     },
     "kb.item_update": async (
       { itemId, title, content, path, kind, tags, expectedVersion },
