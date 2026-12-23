@@ -4,6 +4,8 @@ import { z } from "zod";
 export const ThermyPermissionModeSchema = z.enum(["ask", "auto", "yolo"]);
 export const ThermyPermissionAnswerSchema = z.enum(["once", "always", "deny", "dismiss"]);
 export const ThermyInboxFilterSchema = z.enum(["inbox", "starred", "done", "all"]);
+export const ThermyScopeKindSchema = z.enum(["general", "campaign", "inbox"]);
+export const ThermySoulSourceSchema = z.enum(["default", "override", "external_plugin"]);
 
 export const ThermyRouteContextSchema = z.object({
   path: z.string().min(1).max(512),
@@ -15,6 +17,8 @@ export const ThermyRouteContextSchema = z.object({
   machineId: z.string().max(128).optional(),
   activeTab: z.string().max(80).optional(),
   screenSummary: z.string().max(4500).optional(),
+  clientId: z.string().max(128).optional(),
+  view: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const ThermyChatStepSchema = z.discriminatedUnion("type", [
@@ -53,6 +57,11 @@ export const ThermySessionSummarySchema = z.object({
   updatedAt: z.string(),
   current: z.boolean(),
   inboxItemId: z.string().optional(),
+  scopeKind: ThermyScopeKindSchema.optional(),
+  scopeId: z.string().optional(),
+  campaignName: z.string().optional(),
+  runId: z.string().optional(),
+  compactedFrom: z.string().optional(),
   turnCount: z.number().int().nonnegative(),
   lastPreview: z.string().optional(),
 });
@@ -63,6 +72,11 @@ export const ThermySessionDetailSchema = z.object({
   updatedAt: z.string(),
   current: z.boolean(),
   inboxItemId: z.string().optional(),
+  scopeKind: ThermyScopeKindSchema.optional(),
+  scopeId: z.string().optional(),
+  campaignName: z.string().optional(),
+  runId: z.string().optional(),
+  compactedFrom: z.string().optional(),
   turns: z.array(ThermyChatTurnSchema),
 });
 
@@ -89,6 +103,19 @@ export const ThermyConfigSchema = z.object({
   effort: z.string().max(64).optional(),
   instructions: z.string().max(16_000).optional(),
   dailySpendCapUsd: z.number().nonnegative().nullable().optional(),
+  soulOverride: z.string().max(16_000).nullable().optional(),
+  idleCompactMinutes: z.number().int().min(0).max(10_080).optional(),
+  idleCompactTokens: z.number().int().min(0).max(500_000).optional(),
+  compactProvider: z.string().max(128).nullable().optional(),
+  compactModel: z.string().max(256).nullable().optional(),
+});
+
+export const ThermyConfigGetOutputSchema = ThermyConfigSchema.extend({
+  defaultSoul: z.string().optional(),
+  effectiveSoulSource: ThermySoulSourceSchema.optional(),
+  soulCustomized: z.boolean().optional(),
+  bundledSkillsCount: z.number().int().nonnegative().optional(),
+  docsCount: z.number().int().nonnegative().optional(),
 });
 
 export const ThermyInboxResolutionSchema = z.enum([
@@ -225,6 +252,9 @@ export const THERMY_PLUGIN_ACTIONS = {
     input: z.object({
       limit: z.coerce.number().int().min(1).max(100).optional(),
       before: z.string().min(1).max(128).optional(),
+      scopeKind: ThermyScopeKindSchema.optional(),
+      scopeId: z.string().max(160).optional(),
+      includeSuperseded: z.boolean().optional(),
     }),
     output: z.object({
       sessions: z.array(ThermySessionSummarySchema),
@@ -264,6 +294,9 @@ export const THERMY_PLUGIN_ACTIONS = {
       text: z.string().min(1).max(64_000),
       shown: z.string().max(64_000).optional(),
       sessionId: z.string().min(1).max(128).optional(),
+      scopeKind: ThermyScopeKindSchema.optional(),
+      scopeId: z.string().max(160).optional(),
+      clientId: z.string().max(128).optional(),
       files: z
         .array(
           z.object({
@@ -280,6 +313,7 @@ export const THERMY_PLUGIN_ACTIONS = {
       sessionId: z.string(),
       messageId: z.string(),
       handled: z.boolean().optional(),
+      movedFromSessionId: z.string().optional(),
     }),
   }),
 
@@ -310,6 +344,10 @@ export const THERMY_PLUGIN_ACTIONS = {
     input: z.object({
       title: z.string().max(160).optional(),
       inboxItemId: z.string().max(128).optional(),
+      scopeKind: ThermyScopeKindSchema.optional(),
+      scopeId: z.string().max(160).optional(),
+      runId: z.string().max(128).optional(),
+      handoff: z.string().max(16_000).optional(),
     }),
     output: z.object({
       sessionId: z.string(),
@@ -411,7 +449,8 @@ export const THERMY_PLUGIN_ACTIONS = {
 
   config_get: defineAction({
     name: "thermy.config_get",
-    summary: "Get Thermy model, thinking effort, instructions, and daily spend cap.",
+    summary:
+      "Get Thermy model, thinking effort, instructions, soul, compaction, and daily spend cap.",
     capability: "thermy:read",
     idempotent: true,
     deferScopeToHandler: true,
@@ -419,19 +458,20 @@ export const THERMY_PLUGIN_ACTIONS = {
     mcp: { readOnly: true },
     cli: { path: "thermite plugin thermy config" },
     input: EmptyInput,
-    output: ThermyConfigSchema,
+    output: ThermyConfigGetOutputSchema,
   }),
 
   config_update: defineAction({
     name: "thermy.config_update",
-    summary: "Update Thermy model, thinking effort, instructions, or daily spend cap.",
+    summary:
+      "Update Thermy model, thinking effort, instructions, soul, compaction, or daily spend cap.",
     capability: "thermy:manage",
     idempotent: true,
     deferScopeToHandler: true,
     http: { method: "PATCH", path: "/v1/plugins/thermy/config", cacheControl: "no-store" },
     cli: { path: "thermite plugin thermy config-update" },
     input: ThermyConfigSchema,
-    output: ThermyConfigSchema,
+    output: ThermyConfigGetOutputSchema,
   }),
 
   inbox_list: defineAction({

@@ -2,9 +2,16 @@ import { randomUUID } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PolicyGrant } from "@thermite/core/policy";
 import type { ThermyDoorBridge } from "./door-bridge.ts";
+import {
+  listThermySkillPluginItems,
+  parseThermySkillPluginId,
+  toThermySkillPluginId,
+} from "./skills.ts";
 
 export type ThermyPermissionMode = "ask" | "auto" | "yolo";
 export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
+export type ThermyScopeKind = "general" | "campaign" | "inbox";
+export type ThermySoulSource = "default" | "override" | "external_plugin";
 
 /**
  * Locked first-class fxbot plugin allowlist (`docs/plan/v1/phases/thermy.md` §1.2).
@@ -31,7 +38,6 @@ export const THERMY_DEFAULT_ENABLED_BOT_PLUGINS: readonly string[] = [
   "routines",
   "pages",
   "mermaid",
-  "soul",
 ] as const;
 
 export const THERMY_BLOCKED_BOT_PLUGINS: ReadonlySet<string> = new Set([
@@ -72,6 +78,8 @@ export type ThermyRouteContext = Readonly<{
   machineId?: string;
   activeTab?: string;
   screenSummary?: string;
+  clientId?: string;
+  view?: Readonly<Record<string, unknown>>;
 }>;
 
 export type ThermyChatStep =
@@ -109,6 +117,11 @@ export type ThermySessionSummary = Readonly<{
   updatedAt: string;
   current: boolean;
   inboxItemId?: string;
+  scopeKind?: ThermyScopeKind;
+  scopeId?: string;
+  campaignName?: string;
+  runId?: string;
+  compactedFrom?: string;
   turnCount: number;
   lastPreview?: string;
 }>;
@@ -119,6 +132,11 @@ export type ThermySessionDetail = Readonly<{
   updatedAt: string;
   current: boolean;
   inboxItemId?: string;
+  scopeKind?: ThermyScopeKind;
+  scopeId?: string;
+  campaignName?: string;
+  runId?: string;
+  compactedFrom?: string;
   turns: readonly ThermyChatTurn[];
 }>;
 
@@ -154,6 +172,11 @@ export type ThermyConfig = Readonly<{
   effort?: string;
   instructions?: string;
   dailySpendCapUsd?: number | null;
+  soulOverride?: string | null;
+  idleCompactMinutes?: number;
+  idleCompactTokens?: number;
+  compactProvider?: string | null;
+  compactModel?: string | null;
 }>;
 
 export type ThermyMemoryItem = Readonly<{
@@ -193,7 +216,18 @@ export type ThermyBotPluginItem = Readonly<{
 }>;
 
 export type ThermyStreamEvent = Readonly<{
-  event: "ready" | "turn" | "delta" | "step" | "permission" | "status" | "done" | "error" | "ping";
+  event:
+    | "ready"
+    | "turn"
+    | "delta"
+    | "step"
+    | "permission"
+    | "status"
+    | "done"
+    | "error"
+    | "ping"
+    | "session_moved"
+    | "ui_command";
   data: Readonly<Record<string, unknown>>;
 }>;
 
@@ -203,6 +237,10 @@ export type ThermySendInput = Readonly<{
   text: string;
   shown?: string;
   sessionId?: string;
+  scopeKind?: ThermyScopeKind;
+  scopeId?: string;
+  runId?: string;
+  clientId?: string;
   files?: readonly { id?: string; name: string; type?: string }[];
   routeContext?: ThermyRouteContext;
 }>;
@@ -219,16 +257,32 @@ export type ThermyBackend = Readonly<{
   status(ownerPrincipalId: string): Promise<ThermyBackendStatus>;
   listSessions(
     ownerPrincipalId: string,
-    opts?: { limit?: number; before?: string },
+    opts?: {
+      limit?: number;
+      before?: string;
+      scopeKind?: ThermyScopeKind;
+      scopeId?: string;
+      includeSuperseded?: boolean;
+    },
   ): Promise<{ sessions: ThermySessionSummary[]; next: string | null }>;
   getSession(ownerPrincipalId: string, sessionId: string): Promise<ThermySessionDetail>;
   newSession(
     ownerPrincipalId: string,
-    opts?: { title?: string; inboxItemId?: string },
+    opts?: {
+      title?: string;
+      inboxItemId?: string;
+      scopeKind?: ThermyScopeKind;
+      scopeId?: string;
+      runId?: string;
+      handoff?: string;
+    },
   ): Promise<{ sessionId: string; title: string }>;
-  send(
-    input: ThermySendInput,
-  ): Promise<{ sessionId: string; messageId: string; handled?: boolean }>;
+  send(input: ThermySendInput): Promise<{
+    sessionId: string;
+    messageId: string;
+    handled?: boolean;
+    movedFromSessionId?: string;
+  }>;
   stop(
     ownerPrincipalId: string,
     sessionId?: string,
@@ -280,16 +334,25 @@ export type ThermyBackend = Readonly<{
     ownerPrincipalId: string,
     itemId: string,
   ): Promise<{ deleted: true; itemId: string }>;
-  listBotPlugins(): Promise<ThermyBotPluginItem[]>;
+  listBotPlugins(ownerPrincipalId?: string): Promise<ThermyBotPluginItem[]>;
   setBotPluginEnabled(
     pluginId: string,
     enabled: boolean,
+    ownerPrincipalId?: string,
   ): Promise<{ pluginId: string; enabled: boolean; status: string }>;
+  isExternalSoulEnabled?(): Promise<boolean>;
+  emitUiCommand?(
+    ownerPrincipalId: string,
+    clientId: string,
+    commandId: string,
+    command: Readonly<Record<string, unknown>>,
+  ): boolean;
   subscribe(
     ownerPrincipalId: string,
     sessionId: string | undefined,
     listener: (ev: ThermyStreamEvent) => void,
     signal: AbortSignal,
+    clientId?: string,
   ): () => void;
   close(opts?: { timeoutMs?: number }): Promise<void>;
 }>;
@@ -404,6 +467,11 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
     title: string;
     updatedAt: string;
     inboxItemId?: string;
+    scopeKind: ThermyScopeKind;
+    scopeId: string;
+    runId?: string;
+    compactedFrom?: string;
+    supersededAt?: string;
     turns: ThermyChatTurn[];
   };
   type StoredLibrary = ThermyLibraryItem & {
@@ -418,6 +486,7 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
   const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
   const library = new Map<string, StoredLibrary>();
+  const disabledSkillsByOwner = new Map<string, Set<string>>();
   const pluginInstalled = new Set<string>([
     "permissions",
     "thermite-bridge",
@@ -433,6 +502,7 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const listeners = new Set<{
     ownerPrincipalId: string;
     sessionId?: string;
+    clientId?: string;
     fn: (ev: ThermyStreamEvent) => void;
   }>();
 
@@ -453,7 +523,41 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
     }
   };
 
-  const ensureSession = (ownerPrincipalId: string, sessionId?: string): StoredSession => {
+  const findActiveScopedSession = (
+    ownerPrincipalId: string,
+    scopeKind: ThermyScopeKind,
+    scopeId: string,
+  ): StoredSession | undefined => {
+    for (const s of sessions.values()) {
+      if (
+        s.ownerPrincipalId === ownerPrincipalId &&
+        s.scopeKind === scopeKind &&
+        s.scopeId === scopeId &&
+        !s.supersededAt
+      ) {
+        return s;
+      }
+    }
+    return undefined;
+  };
+
+  const supersedeScope = (
+    ownerPrincipalId: string,
+    scopeKind: ThermyScopeKind,
+    scopeId: string,
+  ): StoredSession | undefined => {
+    const active = findActiveScopedSession(ownerPrincipalId, scopeKind, scopeId);
+    if (active) {
+      active.supersededAt = iso();
+    }
+    return active;
+  };
+
+  const ensureSession = (
+    ownerPrincipalId: string,
+    sessionId?: string,
+    scope?: { scopeKind?: ThermyScopeKind; scopeId?: string; runId?: string; title?: string },
+  ): StoredSession => {
     if (sessionId) {
       const existing = sessions.get(sessionId);
       if (!existing || existing.ownerPrincipalId !== ownerPrincipalId) {
@@ -461,10 +565,30 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       }
       return existing;
     }
+    const scopeKind = scope?.scopeKind ?? "general";
+    const scopeId = scope?.scopeId ?? "";
+    if (scopeKind === "campaign" || scopeKind === "inbox") {
+      const existingScoped = findActiveScopedSession(ownerPrincipalId, scopeKind, scopeId);
+      if (existingScoped) return existingScoped;
+      const id = `sess_${randomUUID().slice(0, 12)}`;
+      const created: StoredSession = {
+        id,
+        ownerPrincipalId,
+        title: scope?.title || (scopeKind === "campaign" ? `Campaign: ${scopeId}` : "Inbox thread"),
+        updatedAt: iso(),
+        scopeKind,
+        scopeId,
+        ...(scopeKind === "inbox" && scopeId ? { inboxItemId: scopeId } : {}),
+        ...(scope?.runId ? { runId: scope.runId } : {}),
+        turns: [],
+      };
+      sessions.set(id, created);
+      return created;
+    }
     const currentId = activeByOwner.get(ownerPrincipalId);
     if (currentId) {
       const current = sessions.get(currentId);
-      if (current) return current;
+      if (current && !current.supersededAt) return current;
     }
     const id = `sess_${randomUUID().slice(0, 12)}`;
     const created: StoredSession = {
@@ -472,6 +596,8 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       ownerPrincipalId,
       title: "New conversation",
       updatedAt: iso(),
+      scopeKind: "general",
+      scopeId: "",
       turns: [],
     };
     sessions.set(id, created);
@@ -497,6 +623,9 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       const activeId = activeByOwner.get(ownerPrincipalId);
       const owned = [...sessions.values()]
         .filter((s) => s.ownerPrincipalId === ownerPrincipalId)
+        .filter((s) => (q?.includeSuperseded ? true : !s.supersededAt))
+        .filter((s) => (q?.scopeKind ? s.scopeKind === q.scopeKind : true))
+        .filter((s) => (q?.scopeId !== undefined ? s.scopeId === q.scopeId : true))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, limit);
       return {
@@ -507,8 +636,12 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
             id: s.id,
             title: s.title,
             updatedAt: s.updatedAt,
-            current: s.id === activeId,
+            current: s.scopeKind === "general" ? s.id === activeId : !s.supersededAt,
             ...(s.inboxItemId ? { inboxItemId: s.inboxItemId } : {}),
+            scopeKind: s.scopeKind,
+            ...(s.scopeId ? { scopeId: s.scopeId } : {}),
+            ...(s.runId ? { runId: s.runId } : {}),
+            ...(s.compactedFrom ? { compactedFrom: s.compactedFrom } : {}),
             turnCount: s.turns.length,
             ...(preview ? { lastPreview: preview.slice(0, 140) } : {}),
           };
@@ -526,30 +659,141 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         id: s.id,
         title: s.title,
         updatedAt: s.updatedAt,
-        current: activeByOwner.get(ownerPrincipalId) === s.id,
+        current:
+          s.scopeKind === "general"
+            ? activeByOwner.get(ownerPrincipalId) === s.id
+            : !s.supersededAt,
         ...(s.inboxItemId ? { inboxItemId: s.inboxItemId } : {}),
+        scopeKind: s.scopeKind,
+        ...(s.scopeId ? { scopeId: s.scopeId } : {}),
+        ...(s.runId ? { runId: s.runId } : {}),
+        ...(s.compactedFrom ? { compactedFrom: s.compactedFrom } : {}),
         turns: [...s.turns],
       };
     },
 
     async newSession(ownerPrincipalId, input) {
       const id = `sess_${randomUUID().slice(0, 12)}`;
+      const scopeKind: ThermyScopeKind =
+        input?.scopeKind ?? (input?.inboxItemId ? "inbox" : "general");
+      const scopeId = input?.scopeId ?? input?.inboxItemId ?? "";
       const title = input?.title?.trim() || "New conversation";
+      let compactedFrom: string | undefined;
+      if (scopeKind === "campaign" || scopeKind === "inbox") {
+        const prev = supersedeScope(ownerPrincipalId, scopeKind, scopeId);
+        if (prev) compactedFrom = prev.id;
+      }
       const created: StoredSession = {
         id,
         ownerPrincipalId,
         title,
         updatedAt: iso(),
         ...(input?.inboxItemId ? { inboxItemId: input.inboxItemId } : {}),
+        scopeKind,
+        scopeId,
+        ...(input?.runId ? { runId: input.runId } : {}),
+        ...(compactedFrom ? { compactedFrom } : {}),
         turns: [],
       };
       sessions.set(id, created);
-      activeByOwner.set(ownerPrincipalId, id);
+      if (scopeKind === "general") {
+        const prevGeneral = activeByOwner.get(ownerPrincipalId);
+        activeByOwner.set(ownerPrincipalId, id);
+        if (prevGeneral && prevGeneral !== id) {
+          emit(ownerPrincipalId, prevGeneral, {
+            event: "session_moved",
+            data: {
+              fromSessionId: prevGeneral,
+              toSessionId: id,
+              scopeKind: "general",
+              reason: "fresh",
+            },
+          });
+        }
+      } else if (compactedFrom) {
+        emit(ownerPrincipalId, compactedFrom, {
+          event: "session_moved",
+          data: {
+            fromSessionId: compactedFrom,
+            toSessionId: id,
+            scopeKind,
+            ...(scopeId ? { scopeId } : {}),
+            reason: "fresh",
+          },
+        });
+      }
       return { sessionId: id, title };
     },
 
     async send(input) {
-      const s = ensureSession(input.ownerPrincipalId, input.sessionId);
+      const rawText = input.text.trim();
+      const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(rawText);
+      const freshMatch = /^\/fresh(?:\s+([\s\S]*))?$/i.exec(rawText);
+      const scopeKind: ThermyScopeKind = input.scopeKind ?? "general";
+      const scopeId = input.scopeId ?? "";
+
+      if (compactMatch || freshMatch) {
+        const existing = ensureSession(input.ownerPrincipalId, input.sessionId, {
+          scopeKind,
+          scopeId,
+          ...(input.runId ? { runId: input.runId } : {}),
+        });
+        if (compactMatch && existing.turns.length === 0) {
+          throw new ThermiteError("VALIDATION_ERROR", "There's nothing to compact yet.");
+        }
+        const messageId = `msg_${randomUUID().slice(0, 12)}`;
+        const nextId = `sess_${randomUUID().slice(0, 12)}`;
+        existing.supersededAt = iso();
+        const created: StoredSession = {
+          id: nextId,
+          ownerPrincipalId: input.ownerPrincipalId,
+          title: existing.title,
+          updatedAt: iso(),
+          ...(existing.inboxItemId ? { inboxItemId: existing.inboxItemId } : {}),
+          scopeKind: existing.scopeKind,
+          scopeId: existing.scopeId,
+          ...(existing.runId ? { runId: existing.runId } : {}),
+          compactedFrom: existing.id,
+          turns: [],
+        };
+        sessions.set(nextId, created);
+        if (existing.scopeKind === "general") {
+          activeByOwner.set(input.ownerPrincipalId, nextId);
+        }
+        emit(input.ownerPrincipalId, existing.id, {
+          event: "session_moved",
+          data: {
+            fromSessionId: existing.id,
+            toSessionId: nextId,
+            scopeKind: existing.scopeKind,
+            ...(existing.scopeId ? { scopeId: existing.scopeId } : {}),
+            reason: compactMatch ? "manual_compact" : "fresh",
+          },
+        });
+        const nextPrompt = freshMatch?.[1]?.trim() ?? "";
+        if (nextPrompt) {
+          const followRes = await this.send({
+            ...input,
+            sessionId: nextId,
+            text: nextPrompt,
+            shown: nextPrompt,
+          });
+          return { ...followRes, movedFromSessionId: existing.id };
+        }
+        return {
+          sessionId: nextId,
+          messageId,
+          handled: true,
+          movedFromSessionId: existing.id,
+        };
+      }
+
+      const s = ensureSession(input.ownerPrincipalId, input.sessionId, {
+        scopeKind,
+        scopeId,
+        ...(input.runId ? { runId: input.runId } : {}),
+        ...(input.routeContext?.campaignName ? { title: input.routeContext.campaignName } : {}),
+      });
       const messageId = `msg_${randomUUID().slice(0, 12)}`;
       const shown = (input.shown ?? input.text).trim();
       if (s.turns.length === 0 && s.title === "New conversation" && shown) {
@@ -568,7 +812,9 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       };
       s.turns.push(turn);
       s.updatedAt = iso();
-      activeByOwner.set(input.ownerPrincipalId, s.id);
+      if (s.scopeKind === "general") {
+        activeByOwner.set(input.ownerPrincipalId, s.id);
+      }
       emit(input.ownerPrincipalId, s.id, {
         event: "turn",
         data: { sessionId: s.id, turn },
@@ -758,8 +1004,9 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       return { deleted: true, itemId };
     },
 
-    async listBotPlugins() {
-      return DEFAULT_ALLOWLISTED_PLUGIN_CATALOG.map((p) => {
+    async listBotPlugins(ownerPrincipalId = "owner") {
+      const disabled = disabledSkillsByOwner.get(ownerPrincipalId);
+      const base = DEFAULT_ALLOWLISTED_PLUGIN_CATALOG.map((p) => {
         const installed = p.core || pluginInstalled.has(p.id);
         const enabled = p.core ? true : Boolean(pluginEnabled.get(p.id));
         return {
@@ -769,9 +1016,25 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
           status: enabled ? "running" : installed ? "disabled" : "available",
         };
       });
+      return [...base, ...listThermySkillPluginItems(disabled)];
     },
 
-    async setBotPluginEnabled(pluginId, enabled) {
+    async setBotPluginEnabled(pluginId, enabled, ownerPrincipalId = "owner") {
+      const skillSlug = parseThermySkillPluginId(pluginId);
+      if (skillSlug) {
+        let disabled = disabledSkillsByOwner.get(ownerPrincipalId);
+        if (!disabled) {
+          disabled = new Set();
+          disabledSkillsByOwner.set(ownerPrincipalId, disabled);
+        }
+        if (enabled) disabled.delete(skillSlug);
+        else disabled.add(skillSlug);
+        return {
+          pluginId: toThermySkillPluginId(skillSlug),
+          enabled,
+          status: enabled ? "running" : "disabled",
+        };
+      }
       const normalized = pluginId.trim().toLowerCase();
       if (!isAllowedBotPlugin(normalized)) {
         throw new ThermiteError(
@@ -792,8 +1055,35 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       return { pluginId: normalized, enabled, status: enabled ? "running" : "disabled" };
     },
 
-    subscribe(ownerPrincipalId, sessionId, listener, signal) {
-      const entry = { ownerPrincipalId, ...(sessionId ? { sessionId } : {}), fn: listener };
+    async isExternalSoulEnabled() {
+      return Boolean(pluginEnabled.get("soul"));
+    },
+
+    emitUiCommand(ownerPrincipalId, clientId, commandId, command) {
+      let delivered = false;
+      for (const sub of listeners) {
+        if (sub.ownerPrincipalId !== ownerPrincipalId) continue;
+        if (sub.clientId !== clientId) continue;
+        try {
+          sub.fn({
+            event: "ui_command",
+            data: { commandId, clientId, command },
+          });
+          delivered = true;
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
+      return delivered;
+    },
+
+    subscribe(ownerPrincipalId, sessionId, listener, signal, clientId) {
+      const entry = {
+        ownerPrincipalId,
+        ...(sessionId ? { sessionId } : {}),
+        ...(clientId ? { clientId } : {}),
+        fn: listener,
+      };
       listeners.add(entry);
       const cleanup = () => {
         listeners.delete(entry);

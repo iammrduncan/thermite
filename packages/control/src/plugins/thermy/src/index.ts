@@ -6,6 +6,7 @@ import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import type { ControlState, NeedResolution, NeedState, RunState } from "@thermite/core/machine";
 import * as P from "@thermite/core/plugin";
+import type { ProviderModelCache } from "../../../providers/cache.ts";
 import { getProviderCatalogEntry } from "../../../providers/catalog.ts";
 import type { ProviderAuthCoordinator } from "../../../providers/refresh.ts";
 import type { ResolveProviderHost } from "../../../providers/ssrf.ts";
@@ -18,27 +19,42 @@ import {
   type ThermyBackend,
   type ThermyConfig,
   type ThermyPermissionMode,
+  type ThermyScopeKind,
+  type ThermySoulSource,
 } from "./backend.ts";
+import { THERMY_DOCS_MANIFEST } from "./docs-index.ts";
 import {
   assertNotThermyOrInternalActor,
   createThermyDoorBridge,
   type ThermyDoorBridge,
 } from "./door-bridge.ts";
-import { createFxbotInProcessBackend } from "./fxbot-backend.ts";
+import { createFxbotInProcessBackend, type FxbotSessionMetaRecord } from "./fxbot-backend.ts";
+import { BUNDLED_THERMY_SKILL_SLUGS } from "./skills.ts";
+import { DEFAULT_THERMY_SOUL } from "./soul.ts";
 
 export * from "./actions.ts";
 export * from "./backend.ts";
+export * from "./docs-index.ts";
 export * from "./door-bridge.ts";
 export * from "./fxbot-backend.ts";
 export * from "./llm-bridge.ts";
+export * from "./skills.ts";
+export * from "./soul.ts";
 
 export const THERMY_PLUGIN_MANIFEST: P.PluginManifest = P.parsePluginManifest(
   JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")),
 );
 
 const INIT_SQL = readFileSync(new URL("../migrations/001_init.sql", import.meta.url), "utf8");
+const OVERLAY_SQL = readFileSync(
+  new URL("../migrations/002_context_overlay.sql", import.meta.url),
+  "utf8",
+);
 const UI_CLIENT_URL = new URL("../ui/client.mjs", import.meta.url);
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_UI_CALLBACK_BYTES = 16_384;
+const DEFAULT_IDLE_COMPACT_MINUTES = 30;
+const DEFAULT_IDLE_COMPACT_TOKENS = 30_000;
 const NO_PROVIDER_DEGRADED_REASON =
   "Connect a model provider in Setup › Providers to start chatting.";
 
@@ -56,6 +72,7 @@ export type ThermyPluginOptions = Readonly<{
   getCampaignNames?: () => Promise<ReadonlyMap<string, string>>;
   getDoor?: () => DoorExecutor | null;
   providerStore?: ProviderStore;
+  providerModelCache?: ProviderModelCache;
   authCoordinator?: ProviderAuthCoordinator;
   llmStore?: LlmExchangeStore;
   getDailySpendUsd?: (dayStartMs: number) => Promise<number>;
@@ -94,6 +111,12 @@ type ConfigRow = {
   reviewer_provider: string | null;
   reviewer_model: string | null;
   reviewer_effort: string | null;
+  soul_override: string | null;
+  idle_compact_minutes: number | null;
+  idle_compact_tokens: number | null;
+  compact_provider_id: string | null;
+  compact_model: string | null;
+  meta_json: Record<string, unknown> | string | null;
 };
 
 export function resolveThermyOwnerPrincipal(
@@ -380,20 +403,46 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     const sql = t.sql;
 
     if (sql.unsafe) {
-      for (const stmt of INIT_SQL.split(/;\s*\n/)) {
-        const trimmed = stmt.trim();
-        if (trimmed) await sql.unsafe(trimmed);
+      for (const migrationSql of [INIT_SQL, OVERLAY_SQL]) {
+        for (const stmt of migrationSql.split(/;\s*\n/)) {
+          const trimmed = stmt.trim();
+          if (trimmed) await sql.unsafe(trimmed);
+        }
       }
     }
+
+    let offlineModeCached = await t.isOfflineMode().catch(() => false);
+    const isOfflineMode = () => offlineModeCached;
+    const refreshOfflineMode = async (): Promise<boolean> => {
+      offlineModeCached = await t.isOfflineMode().catch(() => offlineModeCached);
+      return offlineModeCached;
+    };
 
     const loadConfigRow = async (ownerPrincipalId: string): Promise<ConfigRow | null> => {
       const [row] = await sql<ConfigRow>`
         SELECT owner_principal_id, provider_id, model, effort, instructions,
-               daily_spend_cap_usd, permission_mode, reviewer_provider, reviewer_model, reviewer_effort
+               daily_spend_cap_usd, permission_mode, reviewer_provider, reviewer_model, reviewer_effort,
+               soul_override, idle_compact_minutes, idle_compact_tokens,
+               compact_provider_id, compact_model, meta_json
         FROM config
         WHERE owner_principal_id = ${ownerPrincipalId}
       `;
       return row ?? null;
+    };
+
+    const parseMetaJson = (raw: ConfigRow["meta_json"]): Record<string, unknown> => {
+      if (!raw) return {};
+      if (typeof raw === "string") {
+        try {
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : {};
+        } catch {
+          return {};
+        }
+      }
+      return typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
     };
 
     const loadInboxOverlays = async (
@@ -412,11 +461,44 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       owner_principal_id: string;
       title: string;
       inbox_item_id: string | null;
+      scope_kind: ThermyScopeKind;
+      scope_id: string;
+      run_id: string | null;
+      superseded_at: string | Date | null;
+      compacted_from: string | null;
+      last_turn_at: string | Date | null;
+      approx_text_bytes: number;
+      created_at: string | Date | null;
+      updated_at: string | Date | null;
     };
+
+    const toIsoOpt = (v: string | Date | null | undefined): string | null => {
+      if (!v) return null;
+      if (v instanceof Date) return v.toISOString();
+      return String(v);
+    };
+
+    const toSessionMetaRecord = (row: SessionOwnerRow): FxbotSessionMetaRecord => ({
+      sessionId: row.session_id,
+      ownerPrincipalId: row.owner_principal_id,
+      title: row.title,
+      inboxItemId: row.inbox_item_id,
+      scopeKind: row.scope_kind ?? "general",
+      scopeId: row.scope_id ?? "",
+      runId: row.run_id,
+      supersededAt: toIsoOpt(row.superseded_at),
+      compactedFrom: row.compacted_from,
+      lastTurnAt: toIsoOpt(row.last_turn_at),
+      approxTextBytes: Number(row.approx_text_bytes ?? 0) || 0,
+      createdAt: toIsoOpt(row.created_at),
+      updatedAt: toIsoOpt(row.updated_at),
+    });
 
     const loadSessionOwnerRow = async (sessionId: string): Promise<SessionOwnerRow | null> => {
       const [row] = await sql<SessionOwnerRow>`
-        SELECT session_id, owner_principal_id, title, inbox_item_id
+        SELECT session_id, owner_principal_id, title, inbox_item_id,
+               scope_kind, scope_id, run_id, superseded_at, compacted_from,
+               last_turn_at, approx_text_bytes, created_at, updated_at
         FROM session_owners
         WHERE session_id = ${sessionId}
       `;
@@ -425,10 +507,57 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
     const loadAllSessionOwners = async (): Promise<Map<string, SessionOwnerRow>> => {
       const rows = await sql<SessionOwnerRow>`
-        SELECT session_id, owner_principal_id, title, inbox_item_id
+        SELECT session_id, owner_principal_id, title, inbox_item_id,
+               scope_kind, scope_id, run_id, superseded_at, compacted_from,
+               last_turn_at, approx_text_bytes, created_at, updated_at
         FROM session_owners
       `;
       return new Map(rows.map((r) => [r.session_id, r]));
+    };
+
+    const upsertSessionOwnerRow = async (params: {
+      sessionId: string;
+      ownerPrincipalId: string;
+      title: string;
+      inboxItemId?: string | null;
+      scopeKind: ThermyScopeKind;
+      scopeId: string;
+      runId?: string | null;
+      compactedFrom?: string | null;
+      supersedeExistingActive?: boolean;
+    }): Promise<void> => {
+      if (
+        params.supersedeExistingActive &&
+        (params.scopeKind === "campaign" || params.scopeKind === "inbox")
+      ) {
+        await sql`
+          UPDATE session_owners
+          SET superseded_at = NOW(), updated_at = NOW()
+          WHERE owner_principal_id = ${params.ownerPrincipalId}
+            AND scope_kind = ${params.scopeKind}
+            AND scope_id = ${params.scopeId}
+            AND superseded_at IS NULL
+            AND session_id <> ${params.sessionId}
+        `;
+      }
+      await sql`
+        INSERT INTO session_owners (
+          session_id, owner_principal_id, title, inbox_item_id,
+          scope_kind, scope_id, run_id, compacted_from, superseded_at, updated_at
+        )
+        VALUES (
+          ${params.sessionId}, ${params.ownerPrincipalId}, ${params.title}, ${params.inboxItemId ?? null},
+          ${params.scopeKind}, ${params.scopeId}, ${params.runId ?? null}, ${params.compactedFrom ?? null}, NULL, NOW()
+        )
+        ON CONFLICT (session_id) DO UPDATE SET
+          title = COALESCE(NULLIF(EXCLUDED.title, ''), session_owners.title),
+          inbox_item_id = COALESCE(EXCLUDED.inbox_item_id, session_owners.inbox_item_id),
+          scope_kind = EXCLUDED.scope_kind,
+          scope_id = EXCLUDED.scope_id,
+          run_id = COALESCE(EXCLUDED.run_id, session_owners.run_id),
+          compacted_from = COALESCE(EXCLUDED.compacted_from, session_owners.compacted_from),
+          updated_at = NOW()
+      `;
     };
 
     const assertSessionAccess = async (
@@ -447,7 +576,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       if (doorBridge) return doorBridge;
       const door = opts.getDoor?.();
       if (!door) return null;
-      doorBridge = createThermyDoorBridge({ door, now });
+      doorBridge = createThermyDoorBridge({ door, now, isOfflineMode });
       return doorBridge;
     };
 
@@ -456,6 +585,134 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
     type ProfileOwnerRow = { profile_id: string; owner_principal_id: string };
 
+    const sessionStoreAdapter = {
+      getActiveScopedSession: async (
+        ownerPrincipalId: string,
+        scopeKind: ThermyScopeKind,
+        scopeId: string,
+      ): Promise<FxbotSessionMetaRecord | null> => {
+        const [row] = await sql<SessionOwnerRow>`
+          SELECT session_id, owner_principal_id, title, inbox_item_id,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 last_turn_at, approx_text_bytes, created_at, updated_at
+          FROM session_owners
+          WHERE owner_principal_id = ${ownerPrincipalId}
+            AND scope_kind = ${scopeKind}
+            AND scope_id = ${scopeId}
+            AND superseded_at IS NULL
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `;
+        return row ? toSessionMetaRecord(row) : null;
+      },
+      getSessionMeta: async (sessionId: string): Promise<FxbotSessionMetaRecord | null> => {
+        const row = await loadSessionOwnerRow(sessionId);
+        return row ? toSessionMetaRecord(row) : null;
+      },
+      listSessionMetas: async (
+        ownerPrincipalId: string,
+        q?: { scopeKind?: ThermyScopeKind; scopeId?: string; includeSuperseded?: boolean },
+      ): Promise<FxbotSessionMetaRecord[]> => {
+        const rows = await sql<SessionOwnerRow>`
+          SELECT session_id, owner_principal_id, title, inbox_item_id,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 last_turn_at, approx_text_bytes, created_at, updated_at
+          FROM session_owners
+          WHERE owner_principal_id = ${ownerPrincipalId}
+          ORDER BY updated_at DESC
+        `;
+        return rows
+          .filter((r) => (q?.includeSuperseded ? true : !r.superseded_at))
+          .filter((r) => (q?.scopeKind ? (r.scope_kind ?? "general") === q.scopeKind : true))
+          .filter((r) => (q?.scopeId !== undefined ? (r.scope_id ?? "") === q.scopeId : true))
+          .map(toSessionMetaRecord);
+      },
+      upsertSessionMeta: upsertSessionOwnerRow,
+      supersedeSession: async (sessionId: string, ownerPrincipalId: string): Promise<void> => {
+        await sql`
+          UPDATE session_owners
+          SET superseded_at = NOW(), updated_at = NOW()
+          WHERE session_id = ${sessionId} AND owner_principal_id = ${ownerPrincipalId}
+        `;
+      },
+      recordTurnStats: async (sessionId: string, addedTextBytes: number): Promise<void> => {
+        const bytes = Math.max(0, Math.floor(addedTextBytes));
+        await sql`
+          UPDATE session_owners
+          SET last_turn_at = NOW(),
+              approx_text_bytes = COALESCE(approx_text_bytes, 0) + ${bytes},
+              updated_at = NOW()
+          WHERE session_id = ${sessionId}
+        `;
+      },
+      listIdleCampaignSessions: async (
+        idleCutoffIso: string,
+        minTextBytes: number,
+      ): Promise<FxbotSessionMetaRecord[]> => {
+        const rows = await sql<SessionOwnerRow>`
+          SELECT session_id, owner_principal_id, title, inbox_item_id,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 last_turn_at, approx_text_bytes, created_at, updated_at
+          FROM session_owners
+          WHERE scope_kind = 'campaign'
+            AND superseded_at IS NULL
+            AND last_turn_at IS NOT NULL
+            AND last_turn_at < ${idleCutoffIso}::timestamptz
+            AND approx_text_bytes >= ${minTextBytes}
+          ORDER BY last_turn_at ASC
+        `;
+        return rows.map(toSessionMetaRecord);
+      },
+    };
+
+    const skillOverridesAdapter = {
+      listDisabled: async (ownerPrincipalId: string): Promise<readonly string[]> => {
+        const rows = await sql<{ slug: string }>`
+          SELECT slug FROM skill_overrides
+          WHERE owner_principal_id = ${ownerPrincipalId} AND enabled = FALSE
+        `;
+        return rows.map((r) => r.slug);
+      },
+      setEnabled: async (
+        ownerPrincipalId: string,
+        slug: string,
+        enabled: boolean,
+      ): Promise<void> => {
+        await sql`
+          INSERT INTO skill_overrides (owner_principal_id, slug, enabled, updated_at)
+          VALUES (${ownerPrincipalId}, ${slug}, ${enabled}, NOW())
+          ON CONFLICT (owner_principal_id, slug) DO UPDATE SET
+            enabled = EXCLUDED.enabled,
+            updated_at = NOW()
+        `;
+      },
+    };
+
+    const configMetaAdapter = {
+      getSoulOverride: async (ownerPrincipalId: string): Promise<string | null> => {
+        const row = await loadConfigRow(ownerPrincipalId);
+        return row?.soul_override ?? null;
+      },
+      getMetaJson: async (ownerPrincipalId: string): Promise<Record<string, unknown>> => {
+        const row = await loadConfigRow(ownerPrincipalId);
+        return parseMetaJson(row?.meta_json ?? null);
+      },
+      setMetaJsonKey: async (
+        ownerPrincipalId: string,
+        key: string,
+        value: unknown,
+      ): Promise<void> => {
+        const patch = JSON.stringify({ [key]: value });
+        await sql`
+          INSERT INTO config (owner_principal_id, meta_json, updated_at)
+          VALUES (${ownerPrincipalId}, ${patch}::jsonb, NOW())
+          ON CONFLICT (owner_principal_id) DO UPDATE SET
+            meta_json = COALESCE(config.meta_json, '{}'::jsonb) || ${patch}::jsonb,
+            updated_at = NOW()
+        `;
+      },
+    };
+
     const backend: ThermyBackend =
       opts.backend ??
       (opts.thermyDatabaseUrl && opts.secrets && opts.providerStore
@@ -463,12 +720,16 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             databaseUrl: opts.thermyDatabaseUrl,
             secrets: opts.secrets,
             ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
+            isOfflineMode,
+            refreshOfflineMode,
             llmBridge: {
               providerStore: opts.providerStore,
+              ...(opts.providerModelCache ? { providerModelCache: opts.providerModelCache } : {}),
               ...(opts.authCoordinator ? { authCoordinator: opts.authCoordinator } : {}),
               ...(opts.llmStore ? { llmStore: opts.llmStore } : {}),
               ...(opts.fetch ? { baseFetch: opts.fetch } : {}),
               ...(opts.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+              isOfflineMode: refreshOfflineMode,
               getEffort: async () =>
                 (await loadConfigRow(ownerContext.getStore() ?? "owner"))?.effort || undefined,
               getDailySpendCapUsd: async () =>
@@ -491,6 +752,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                   },
                 },
                 now,
+                isOfflineMode,
               }),
             profileOwners: {
               list: async () => {
@@ -537,6 +799,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 `;
               },
             },
+            skillOverrides: skillOverridesAdapter,
+            configMeta: configMetaAdapter,
+            sessionStore: sessionStoreAdapter,
             onLog: (m) => t.log(m),
             now,
           })
@@ -544,6 +809,13 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             now,
             ...(ensureDoorBridge() ? { doorBridge: ensureDoorBridge() as ThermyDoorBridge } : {}),
           }));
+
+    const activeDoorBridge = ensureDoorBridge();
+    if (activeDoorBridge && backend.emitUiCommand) {
+      activeDoorBridge.setUiCommandDispatcher((owner, clientId, commandId, command) =>
+        backend.emitUiCommand ? backend.emitUiCommand(owner, clientId, commandId, command) : false,
+      );
+    }
 
     const lastSyncedConfigSig = new Map<string, string>();
 
@@ -570,6 +842,33 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         explicit?.dailySpendCapUsd !== undefined
           ? explicit.dailySpendCapUsd
           : (cfg?.daily_spend_cap_usd ?? null);
+      const soulOverride =
+        explicit?.soulOverride !== undefined ? explicit.soulOverride : (cfg?.soul_override ?? null);
+      const idleCompactMinutes =
+        explicit?.idleCompactMinutes !== undefined
+          ? explicit.idleCompactMinutes
+          : (cfg?.idle_compact_minutes ?? DEFAULT_IDLE_COMPACT_MINUTES);
+      const idleCompactTokens =
+        explicit?.idleCompactTokens !== undefined
+          ? explicit.idleCompactTokens
+          : (cfg?.idle_compact_tokens ?? DEFAULT_IDLE_COMPACT_TOKENS);
+      const compactProvider =
+        explicit?.compactProvider !== undefined
+          ? explicit.compactProvider
+          : (cfg?.compact_provider_id ?? null);
+      const compactModel =
+        explicit?.compactModel !== undefined ? explicit.compactModel : (cfg?.compact_model ?? null);
+
+      const commonFields = {
+        effort,
+        instructions,
+        dailySpendCapUsd,
+        soulOverride,
+        idleCompactMinutes,
+        idleCompactTokens,
+        compactProvider,
+        compactModel,
+      };
 
       if (providers !== null) {
         const enabledProviders = providers.filter((p) => p.enabled);
@@ -580,9 +879,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             config: {
               ...(providerId ? { providerId } : {}),
               ...(model ? { model } : {}),
-              effort,
-              instructions,
-              dailySpendCapUsd,
+              ...commonFields,
             },
           };
         }
@@ -605,9 +902,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           config: {
             ...(providerId ? { providerId } : {}),
             ...(model ? { model } : {}),
-            effort,
-            instructions,
-            dailySpendCapUsd,
+            ...commonFields,
           },
         };
       }
@@ -616,9 +911,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         config: {
           ...(providerId ? { providerId } : {}),
           ...(model ? { model } : {}),
-          effort,
-          instructions,
-          dailySpendCapUsd,
+          ...commonFields,
         },
       };
     };
@@ -636,6 +929,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           model: cfg.model ?? null,
           effort: cfg.effort ?? null,
           instructions: cfg.instructions ?? null,
+          soulOverride: cfg.soulOverride ?? null,
+          idleCompactMinutes: cfg.idleCompactMinutes ?? null,
+          idleCompactTokens: cfg.idleCompactTokens ?? null,
+          compactProvider: cfg.compactProvider ?? null,
+          compactModel: cfg.compactModel ?? null,
         });
         if (explicit || lastSyncedConfigSig.get(owner) !== sig) {
           await withOwnerContext(owner, () => backend.syncConfig(owner, cfg));
@@ -643,6 +941,138 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         }
       }
       return cfg;
+    };
+
+    const buildConfigOutput = async (cfg: ThermyConfig) => {
+      const externalSoulEnabled =
+        (await backend.isExternalSoulEnabled?.().catch(() => false)) ?? false;
+      const trimmedOverride =
+        typeof cfg.soulOverride === "string" && cfg.soulOverride.trim()
+          ? cfg.soulOverride.trim()
+          : null;
+      const soulCustomized = trimmedOverride !== null;
+      const effectiveSoulSource: ThermySoulSource = externalSoulEnabled
+        ? "external_plugin"
+        : soulCustomized
+          ? "override"
+          : "default";
+      return {
+        ...(cfg.providerId ? { providerId: cfg.providerId } : {}),
+        ...(cfg.model ? { model: cfg.model } : {}),
+        effort: cfg.effort ?? "medium",
+        instructions: cfg.instructions ?? "",
+        dailySpendCapUsd: cfg.dailySpendCapUsd ?? null,
+        soulOverride: trimmedOverride,
+        idleCompactMinutes: cfg.idleCompactMinutes ?? DEFAULT_IDLE_COMPACT_MINUTES,
+        idleCompactTokens: cfg.idleCompactTokens ?? DEFAULT_IDLE_COMPACT_TOKENS,
+        compactProvider: cfg.compactProvider ?? null,
+        compactModel: cfg.compactModel ?? null,
+        defaultSoul: DEFAULT_THERMY_SOUL,
+        effectiveSoulSource,
+        soulCustomized,
+        bundledSkillsCount: BUNDLED_THERMY_SKILL_SLUGS.length,
+        docsCount: THERMY_DOCS_MANIFEST.length,
+      };
+    };
+
+    const resolveCanonicalScope = (params: {
+      scopeKind?: ThermyScopeKind;
+      scopeId?: string;
+      runId?: string;
+      inboxItemId?: string;
+      sessionId?: string;
+      routeContext?: {
+        surface?: string;
+        runId?: string;
+        campaignId?: string;
+        view?: Record<string, unknown>;
+      };
+      prevOwnerRow?: SessionOwnerRow | null;
+    }): { scopeKind: ThermyScopeKind; scopeId: string; runId?: string } => {
+      const view =
+        params.routeContext?.view && typeof params.routeContext.view === "object"
+          ? params.routeContext.view
+          : null;
+      const viewRun =
+        view?.run && typeof view.run === "object" ? (view.run as Record<string, unknown>) : null;
+      const viewRoute =
+        view?.route && typeof view.route === "object"
+          ? (view.route as Record<string, unknown>)
+          : null;
+      const str = (v: unknown): string | undefined =>
+        typeof v === "string" && v.trim() ? v.trim() : undefined;
+
+      const scopeIdRunId =
+        params.scopeKind === "campaign" && params.scopeId?.trim().startsWith("run:")
+          ? params.scopeId.trim().slice(4) || undefined
+          : undefined;
+      const resolvedRunId =
+        params.runId?.trim() ||
+        params.routeContext?.runId?.trim() ||
+        str(viewRun?.runId) ||
+        str(viewRoute?.runId) ||
+        scopeIdRunId ||
+        params.prevOwnerRow?.run_id ||
+        undefined;
+
+      if (
+        params.scopeKind === "inbox" ||
+        params.inboxItemId?.trim() ||
+        (!params.scopeKind && params.prevOwnerRow?.scope_kind === "inbox")
+      ) {
+        const sid =
+          params.scopeId?.trim() ||
+          params.inboxItemId?.trim() ||
+          params.prevOwnerRow?.scope_id ||
+          params.prevOwnerRow?.inbox_item_id ||
+          "";
+        return {
+          scopeKind: "inbox",
+          scopeId: sid,
+          ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+        };
+      }
+
+      const routeCampaignId =
+        params.routeContext?.campaignId?.trim() ||
+        str(viewRun?.campaignId) ||
+        str(viewRoute?.campaignId) ||
+        undefined;
+      const stateCampaignId = resolvedRunId
+        ? opts.getState?.()?.runs[resolvedRunId]?.campaignId
+        : undefined;
+
+      const wantsCampaign =
+        params.scopeKind === "campaign" ||
+        (!params.scopeKind && params.prevOwnerRow?.scope_kind === "campaign") ||
+        (!params.scopeKind &&
+          !params.sessionId &&
+          params.routeContext?.surface === "corner" &&
+          Boolean(resolvedRunId || routeCampaignId));
+
+      if (wantsCampaign) {
+        const canonicalCampaignId =
+          stateCampaignId ||
+          params.scopeId?.trim() ||
+          routeCampaignId ||
+          (params.prevOwnerRow?.scope_kind === "campaign"
+            ? params.prevOwnerRow.scope_id
+            : undefined) ||
+          (resolvedRunId ? `run:${resolvedRunId}` : undefined);
+        if (canonicalCampaignId) {
+          return {
+            scopeKind: "campaign",
+            scopeId: canonicalCampaignId,
+            ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+          };
+        }
+      }
+
+      return {
+        scopeKind: params.scopeKind ?? params.prevOwnerRow?.scope_kind ?? "general",
+        scopeId: params.scopeId?.trim() ?? params.prevOwnerRow?.scope_id ?? "",
+        ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+      };
     };
 
     // Cleanup returned from PluginSetup is invoked on plugin unload.
@@ -673,7 +1103,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       { auth: "public" },
     );
 
-    // 2. Bounded live SSE stream route (chat events + permission cards)
+    // 2. Bounded live SSE stream route (chat events + permission cards + session_moved + ui_command)
     t.route(
       "GET",
       "/stream",
@@ -684,6 +1114,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         });
         const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
         const sessionId = req.query.sessionId?.trim() || undefined;
+        const clientId = req.query.clientId?.trim() || undefined;
         const encoder = new TextEncoder();
 
         const stream = new ReadableStream<Uint8Array>({
@@ -701,6 +1132,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             writeEvent("ready", {
               backend: backend.kind,
               ...(sessionId ? { sessionId } : {}),
+              ...(clientId ? { clientId } : {}),
               at: new Date(now()).toISOString(),
             });
 
@@ -709,6 +1141,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               sessionId,
               (ev) => writeEvent(ev.event, ev.data as Record<string, unknown>),
               req.signal,
+              clientId,
             );
 
             req.signal.addEventListener(
@@ -738,6 +1171,123 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         };
       },
       { auth: { capability: "thermy:read" } },
+    );
+
+    // 2b. Bounded UI live view-context push route (paired with SSE stream clientId)
+    t.route(
+      "POST",
+      "/ui/context",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const rawBody = req.body;
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          throw new ThermiteError("VALIDATION_ERROR", "Request body must be a JSON object.");
+        }
+        if (Buffer.byteLength(JSON.stringify(rawBody), "utf8") > MAX_UI_CALLBACK_BYTES) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `UI context payload exceeds ${MAX_UI_CALLBACK_BYTES} bytes.`,
+          );
+        }
+        const body = rawBody as {
+          clientId?: unknown;
+          view?: unknown;
+          visibleSummary?: unknown;
+        };
+        const clientId = typeof body.clientId === "string" ? body.clientId.trim() : "";
+        if (!clientId || clientId.length > 128) {
+          throw new ThermiteError("VALIDATION_ERROR", "Valid clientId (1..128 chars) is required.");
+        }
+        if (!body.view || typeof body.view !== "object" || Array.isArray(body.view)) {
+          throw new ThermiteError("VALIDATION_ERROR", "view object is required.");
+        }
+        const visibleSummary =
+          typeof body.visibleSummary === "string" ? body.visibleSummary.slice(0, 4500) : undefined;
+        ensureDoorBridge()?.setClientContext(ownerPrincipalId, clientId, {
+          view: body.view as Record<string, unknown>,
+          ...(visibleSummary !== undefined ? { visibleSummary } : {}),
+        });
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: { ok: true },
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    // 2c. Bounded UI navigation command ACK route (single-use commandId + owner match)
+    t.route(
+      "POST",
+      "/ui/command-result",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const rawBody = req.body;
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          throw new ThermiteError("VALIDATION_ERROR", "Request body must be a JSON object.");
+        }
+        if (Buffer.byteLength(JSON.stringify(rawBody), "utf8") > MAX_UI_CALLBACK_BYTES) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `UI command result exceeds ${MAX_UI_CALLBACK_BYTES} bytes.`,
+          );
+        }
+        const body = rawBody as {
+          commandId?: unknown;
+          clientId?: unknown;
+          ok?: unknown;
+          error?: unknown;
+          view?: unknown;
+          visibleSummary?: unknown;
+        };
+        const commandId = typeof body.commandId === "string" ? body.commandId.trim() : "";
+        if (!commandId || commandId.length > 128) {
+          throw new ThermiteError("VALIDATION_ERROR", "Valid commandId is required.");
+        }
+        if (typeof body.ok !== "boolean") {
+          throw new ThermiteError("VALIDATION_ERROR", "ok boolean is required.");
+        }
+        const clientId =
+          typeof body.clientId === "string" && body.clientId.trim()
+            ? body.clientId.trim().slice(0, 128)
+            : undefined;
+        const error =
+          typeof body.error === "string" && body.error.trim()
+            ? body.error.trim().slice(0, 1000)
+            : undefined;
+        const view =
+          body.view && typeof body.view === "object" && !Array.isArray(body.view)
+            ? (body.view as Record<string, unknown>)
+            : undefined;
+        const visibleSummary =
+          typeof body.visibleSummary === "string" ? body.visibleSummary.slice(0, 4500) : undefined;
+        const bridge = ensureDoorBridge();
+        if (!bridge) {
+          throw new ThermiteError("NOT_FOUND", `Pending UI command "${commandId}" not found.`);
+        }
+        bridge.resolveUiCommandResult(ownerPrincipalId, {
+          commandId,
+          ...(clientId ? { clientId } : {}),
+          ok: body.ok,
+          ...(error ? { error } : {}),
+          ...(view ? { view } : {}),
+          ...(visibleSummary !== undefined ? { visibleSummary } : {}),
+        });
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: { ok: true },
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
     );
 
     // 3. Bounded Library binary upload route
@@ -826,6 +1376,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     t.registerActions([
       definePluginAction(THERMY_PLUGIN_ACTIONS.status, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
+        await refreshOfflineMode();
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
           const [bStatus, resolved, perms, overlays] = await Promise.all([
@@ -897,24 +1448,60 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.sessions_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [res, owners] = await Promise.all([
+        const state = opts.getState?.();
+        const canonicalQueryScopeId =
+          input.scopeKind === "campaign" && input.scopeId?.trim().startsWith("run:")
+            ? (state?.runs[input.scopeId.trim().slice(4)]?.campaignId ?? input.scopeId.trim())
+            : input.scopeId;
+        const [res, owners, campaignNames] = await Promise.all([
           backend.listSessions(owner, {
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
             ...(input.before !== undefined ? { before: input.before } : {}),
+            ...(input.scopeKind !== undefined ? { scopeKind: input.scopeKind } : {}),
+            ...(canonicalQueryScopeId !== undefined ? { scopeId: canonicalQueryScopeId } : {}),
+            ...(input.includeSuperseded !== undefined
+              ? { includeSuperseded: input.includeSuperseded }
+              : {}),
           }),
           loadAllSessionOwners(),
+          opts.getCampaignNames?.().catch(() => undefined),
         ]);
         const sessions = res.sessions
           .filter((s) => {
             const row = owners.get(s.id);
-            return !row || row.owner_principal_id === owner;
+            if (row && row.owner_principal_id !== owner) return false;
+            const scopeKind = row?.scope_kind ?? s.scopeKind ?? "general";
+            const scopeId = row?.scope_id ?? s.scopeId ?? "";
+            if (!input.includeSuperseded && row?.superseded_at) return false;
+            if (input.scopeKind && scopeKind !== input.scopeKind) return false;
+            if (canonicalQueryScopeId !== undefined && scopeId !== canonicalQueryScopeId) {
+              return false;
+            }
+            return true;
           })
           .map((s) => {
             const row = owners.get(s.id);
+            const scopeKind = row?.scope_kind ?? s.scopeKind ?? "general";
+            const scopeId = row?.scope_id || s.scopeId || "";
+            const runId = row?.run_id || s.runId || undefined;
+            const compactedFrom = row?.compacted_from || s.compactedFrom || undefined;
+            const campaignName =
+              s.campaignName ||
+              (scopeKind === "campaign" && scopeId
+                ? (campaignNames?.get(scopeId) ??
+                  (runId
+                    ? resolveRunCampaignName(state?.runs[runId], scopeId, campaignNames)
+                    : undefined))
+                : undefined);
             return {
               ...s,
               ...(row?.title && s.title === "Conversation" ? { title: row.title } : {}),
               ...(row?.inbox_item_id && !s.inboxItemId ? { inboxItemId: row.inbox_item_id } : {}),
+              scopeKind,
+              ...(scopeId ? { scopeId } : {}),
+              ...(campaignName ? { campaignName } : {}),
+              ...(runId ? { runId } : {}),
+              ...(compactedFrom ? { compactedFrom } : {}),
             };
           });
         return { sessions, next: res.next };
@@ -923,8 +1510,24 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.session_get, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const ownerRow = await assertSessionAccess(owner, input.sessionId);
-        const session = await backend.getSession(owner, input.sessionId);
+        const [ownerRow, session, campaignNames] = await Promise.all([
+          assertSessionAccess(owner, input.sessionId),
+          backend.getSession(owner, input.sessionId),
+          opts.getCampaignNames?.().catch(() => undefined),
+        ]);
+        const state = opts.getState?.();
+        const scopeKind = ownerRow?.scope_kind ?? session.scopeKind ?? "general";
+        const scopeId = ownerRow?.scope_id || session.scopeId || "";
+        const runId = ownerRow?.run_id || session.runId || undefined;
+        const compactedFrom = ownerRow?.compacted_from || session.compactedFrom || undefined;
+        const campaignName =
+          session.campaignName ||
+          (scopeKind === "campaign" && scopeId
+            ? (campaignNames?.get(scopeId) ??
+              (runId
+                ? resolveRunCampaignName(state?.runs[runId], scopeId, campaignNames)
+                : undefined))
+            : undefined);
         return {
           session: {
             id: session.id,
@@ -935,6 +1538,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             ...(session.inboxItemId || ownerRow?.inbox_item_id
               ? { inboxItemId: session.inboxItemId ?? ownerRow?.inbox_item_id ?? undefined }
               : {}),
+            scopeKind,
+            ...(scopeId ? { scopeId } : {}),
+            ...(campaignName ? { campaignName } : {}),
+            ...(runId ? { runId } : {}),
+            ...(compactedFrom ? { compactedFrom } : {}),
             turns: session.turns.map((turn) => ({
               id: turn.id,
               ...(turn.userText !== undefined ? { userText: turn.userText } : {}),
@@ -951,33 +1559,84 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.send, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
+        await refreshOfflineMode();
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
           const prevOwnerRow = input.sessionId
             ? await assertSessionAccess(owner, input.sessionId)
             : null;
           await ensureBackendConfigSynced(owner);
+          const scope = resolveCanonicalScope({
+            ...(input.scopeKind !== undefined ? { scopeKind: input.scopeKind } : {}),
+            ...(input.scopeId !== undefined ? { scopeId: input.scopeId } : {}),
+            ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+            ...(input.routeContext !== undefined ? { routeContext: input.routeContext } : {}),
+            prevOwnerRow,
+          });
+          const clientId = input.clientId ?? input.routeContext?.clientId;
           const res = await backend.send({
             ownerPrincipalId: owner,
             callerGrant: ctx.grant,
             text: input.text,
             ...(input.shown !== undefined ? { shown: input.shown } : {}),
             ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+            scopeKind: scope.scopeKind,
+            ...(scope.scopeId ? { scopeId: scope.scopeId } : {}),
+            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(clientId ? { clientId } : {}),
             ...(input.files !== undefined ? { files: input.files } : {}),
             ...(input.routeContext !== undefined ? { routeContext: input.routeContext } : {}),
           });
-          if (input.sessionId && input.sessionId !== res.sessionId) {
+
+          const bridge = ensureDoorBridge();
+          if (bridge) {
+            if (clientId) {
+              bridge.bindTurnClient(
+                { sessionId: res.sessionId, messageId: res.messageId },
+                owner,
+                clientId,
+              );
+            }
+            if (input.routeContext) {
+              bridge.setScreenContext(
+                { sessionId: res.sessionId, messageId: res.messageId },
+                { ...input.routeContext, ...(clientId ? { clientId } : {}) },
+              );
+            }
+          }
+
+          if (input.sessionId && input.sessionId !== res.sessionId && !res.movedFromSessionId) {
             await sql`
               DELETE FROM session_owners
               WHERE session_id = ${input.sessionId} AND owner_principal_id = ${owner}
             `;
           }
-          const title = prevOwnerRow?.title || (input.shown ?? input.text).slice(0, 64);
-          await sql`
-            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
-            VALUES (${res.sessionId}, ${owner}, ${title}, ${prevOwnerRow?.inbox_item_id ?? null}, NOW())
-            ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW()
-          `;
+          if (res.movedFromSessionId && res.movedFromSessionId !== res.sessionId) {
+            await sessionStoreAdapter.supersedeSession(res.movedFromSessionId, owner);
+          }
+          const title =
+            prevOwnerRow?.title ||
+            (scope.scopeKind === "campaign" && input.routeContext?.campaignName
+              ? input.routeContext.campaignName
+              : (input.shown ?? input.text).slice(0, 64));
+          await upsertSessionOwnerRow({
+            sessionId: res.sessionId,
+            ownerPrincipalId: owner,
+            title,
+            inboxItemId:
+              prevOwnerRow?.inbox_item_id ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+            runId: scope.runId ?? prevOwnerRow?.run_id ?? null,
+            compactedFrom: res.movedFromSessionId ?? null,
+            supersedeExistingActive: scope.scopeKind !== "general",
+          });
+          if (!res.handled) {
+            await sessionStoreAdapter.recordTurnStats(
+              res.sessionId,
+              Buffer.byteLength(input.text, "utf8"),
+            );
+          }
           return res;
         });
       }),
@@ -996,15 +1655,30 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
           await ensureBackendConfigSynced(owner);
+          const scope = resolveCanonicalScope({
+            ...(input.scopeKind !== undefined ? { scopeKind: input.scopeKind } : {}),
+            ...(input.scopeId !== undefined ? { scopeId: input.scopeId } : {}),
+            ...(input.runId !== undefined ? { runId: input.runId } : {}),
+            ...(input.inboxItemId !== undefined ? { inboxItemId: input.inboxItemId } : {}),
+          });
           const res = await backend.newSession(owner, {
             ...(input.title !== undefined ? { title: input.title } : {}),
             ...(input.inboxItemId !== undefined ? { inboxItemId: input.inboxItemId } : {}),
+            scopeKind: scope.scopeKind,
+            ...(scope.scopeId ? { scopeId: scope.scopeId } : {}),
+            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(input.handoff !== undefined ? { handoff: input.handoff } : {}),
           });
-          await sql`
-            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
-            VALUES (${res.sessionId}, ${owner}, ${res.title}, ${input.inboxItemId ?? null}, NOW())
-            ON CONFLICT (session_id) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()
-          `;
+          await upsertSessionOwnerRow({
+            sessionId: res.sessionId,
+            ownerPrincipalId: owner,
+            title: res.title,
+            inboxItemId: input.inboxItemId ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+            runId: scope.runId ?? null,
+            supersedeExistingActive: scope.scopeKind !== "general",
+          });
           return res;
         });
       }),
@@ -1074,16 +1748,30 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         const row = await loadConfigRow(owner);
-        if (!row) {
-          return { effort: "medium", instructions: "", dailySpendCapUsd: null };
-        }
-        return {
-          ...(row.provider_id ? { providerId: row.provider_id } : {}),
-          ...(row.model ? { model: row.model } : {}),
-          effort: row.effort,
-          instructions: row.instructions,
-          dailySpendCapUsd: row.daily_spend_cap_usd,
-        };
+        const cfg: ThermyConfig = !row
+          ? {
+              effort: "medium",
+              instructions: "",
+              dailySpendCapUsd: null,
+              soulOverride: null,
+              idleCompactMinutes: DEFAULT_IDLE_COMPACT_MINUTES,
+              idleCompactTokens: DEFAULT_IDLE_COMPACT_TOKENS,
+              compactProvider: null,
+              compactModel: null,
+            }
+          : {
+              ...(row.provider_id ? { providerId: row.provider_id } : {}),
+              ...(row.model ? { model: row.model } : {}),
+              effort: row.effort,
+              instructions: row.instructions,
+              dailySpendCapUsd: row.daily_spend_cap_usd,
+              soulOverride: row.soul_override ?? null,
+              idleCompactMinutes: row.idle_compact_minutes ?? DEFAULT_IDLE_COMPACT_MINUTES,
+              idleCompactTokens: row.idle_compact_tokens ?? DEFAULT_IDLE_COMPACT_TOKENS,
+              compactProvider: row.compact_provider_id ?? null,
+              compactModel: row.compact_model ?? null,
+            };
+        return buildConfigOutput(cfg);
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.config_update, async (input, ctx) => {
@@ -1091,6 +1779,25 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
           const existing = await loadConfigRow(owner);
+          const nextSoulOverride =
+            input.soulOverride !== undefined
+              ? input.soulOverride?.trim()
+                ? input.soulOverride.trim()
+                : null
+              : (existing?.soul_override ?? null);
+          const nextCompactProvider =
+            input.compactProvider !== undefined
+              ? input.compactProvider?.trim()
+                ? input.compactProvider.trim()
+                : null
+              : (existing?.compact_provider_id ?? null);
+          const nextCompactModel =
+            input.compactModel !== undefined
+              ? input.compactModel?.trim()
+                ? input.compactModel.trim()
+                : null
+              : (existing?.compact_model ?? null);
+
           const draft: ThermyConfig = {
             ...(input.providerId !== undefined
               ? { providerId: input.providerId }
@@ -1108,29 +1815,50 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               input.dailySpendCapUsd !== undefined
                 ? input.dailySpendCapUsd
                 : (existing?.daily_spend_cap_usd ?? null),
+            soulOverride: nextSoulOverride,
+            idleCompactMinutes:
+              input.idleCompactMinutes ??
+              existing?.idle_compact_minutes ??
+              DEFAULT_IDLE_COMPACT_MINUTES,
+            idleCompactTokens:
+              input.idleCompactTokens ??
+              existing?.idle_compact_tokens ??
+              DEFAULT_IDLE_COMPACT_TOKENS,
+            compactProvider: nextCompactProvider,
+            compactModel: nextCompactModel,
           };
           lastSyncedConfigSig.delete(owner);
           const resolved = await resolveEffectiveProviderConfig(owner, draft);
           const next = resolved.config;
           await sql`
-            INSERT INTO config (owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd, updated_at)
-            VALUES (${owner}, ${next.providerId ?? null}, ${next.model ?? null}, ${next.effort ?? "medium"}, ${next.instructions ?? ""}, ${next.dailySpendCapUsd ?? null}, NOW())
+            INSERT INTO config (
+              owner_principal_id, provider_id, model, effort, instructions, daily_spend_cap_usd,
+              soul_override, idle_compact_minutes, idle_compact_tokens,
+              compact_provider_id, compact_model, updated_at
+            )
+            VALUES (
+              ${owner}, ${next.providerId ?? null}, ${next.model ?? null},
+              ${next.effort ?? "medium"}, ${next.instructions ?? ""}, ${next.dailySpendCapUsd ?? null},
+              ${next.soulOverride ?? null},
+              ${next.idleCompactMinutes ?? DEFAULT_IDLE_COMPACT_MINUTES},
+              ${next.idleCompactTokens ?? DEFAULT_IDLE_COMPACT_TOKENS},
+              ${next.compactProvider ?? null}, ${next.compactModel ?? null}, NOW()
+            )
             ON CONFLICT (owner_principal_id) DO UPDATE SET
               provider_id = EXCLUDED.provider_id,
               model = EXCLUDED.model,
               effort = EXCLUDED.effort,
               instructions = EXCLUDED.instructions,
               daily_spend_cap_usd = EXCLUDED.daily_spend_cap_usd,
+              soul_override = EXCLUDED.soul_override,
+              idle_compact_minutes = EXCLUDED.idle_compact_minutes,
+              idle_compact_tokens = EXCLUDED.idle_compact_tokens,
+              compact_provider_id = EXCLUDED.compact_provider_id,
+              compact_model = EXCLUDED.compact_model,
               updated_at = NOW()
           `;
           await ensureBackendConfigSynced(owner, next);
-          return {
-            ...(next.providerId ? { providerId: next.providerId } : {}),
-            ...(next.model ? { model: next.model } : {}),
-            ...(next.effort ? { effort: next.effort } : {}),
-            ...(next.instructions !== undefined ? { instructions: next.instructions } : {}),
-            dailySpendCapUsd: next.dailySpendCapUsd ?? null,
-          };
+          return buildConfigOutput(next);
         });
       }),
 
@@ -1207,6 +1935,8 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             const created = await backend.newSession(owner, {
               title: `Inbox: ${input.itemId}`,
               inboxItemId: input.itemId,
+              scopeKind: "inbox",
+              scopeId: input.itemId,
             });
             sessionId = created.sessionId;
           }
@@ -1214,20 +1944,27 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             ownerPrincipalId: owner,
             callerGrant: ctx.grant,
             sessionId,
+            scopeKind: "inbox",
+            scopeId: input.itemId,
             text: input.text,
             shown: input.text,
           });
-          if (sessionId && sessionId !== sent.sessionId) {
+          if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
             await sql`
               DELETE FROM session_owners
               WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
             `;
           }
-          await sql`
-            INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, updated_at)
-            VALUES (${sent.sessionId}, ${owner}, ${`Inbox: ${input.itemId}`}, ${input.itemId}, NOW())
-            ON CONFLICT (session_id) DO UPDATE SET inbox_item_id = EXCLUDED.inbox_item_id, updated_at = NOW()
-          `;
+          await upsertSessionOwnerRow({
+            sessionId: sent.sessionId,
+            ownerPrincipalId: owner,
+            title: `Inbox: ${input.itemId}`,
+            inboxItemId: input.itemId,
+            scopeKind: "inbox",
+            scopeId: input.itemId,
+            compactedFrom: sent.movedFromSessionId ?? null,
+            supersedeExistingActive: true,
+          });
           await sql`
             INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
             VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())
@@ -1285,13 +2022,17 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.bot_plugins_list, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        const plugins = await backend.listBotPlugins();
+        await refreshOfflineMode();
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        const plugins = await backend.listBotPlugins(owner);
         return { plugins };
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.bot_plugins_set_enabled, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
-        return backend.setBotPluginEnabled(input.pluginId, input.enabled);
+        await refreshOfflineMode();
+        const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
+        return backend.setBotPluginEnabled(input.pluginId, input.enabled, owner);
       }),
     ]);
 

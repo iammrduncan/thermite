@@ -9338,6 +9338,7 @@ export async function bootControlRuntime(
             },
             getDoor: () => doorRef,
             providerStore,
+            providerModelCache,
             ...(server?.providerAuthCoordinator
               ? { authCoordinator: server.providerAuthCoordinator }
               : {}),

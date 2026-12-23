@@ -522,13 +522,15 @@ describe("Thermy bundled core plugin backend", () => {
       assert.equal(mems.memories.length, 1);
       await door.execute("thermy.memories_delete", { memoryId: added.memory.id }, auth);
 
-      // Bounded routes: only 4 routes registered, zero wildcard /fx/* proxy
+      // Bounded routes: only 6 bounded routes registered, zero wildcard /fx/* proxy
       const thermyRoutes = [...host.routes.keys()].filter((k) => k.includes("/v1/plugins/thermy/"));
       assert.deepEqual(thermyRoutes.sort(), [
         "GET /v1/plugins/thermy/library/:id",
         "GET /v1/plugins/thermy/stream",
         "GET /v1/plugins/thermy/ui.js",
         "POST /v1/plugins/thermy/library/upload",
+        "POST /v1/plugins/thermy/ui/command-result",
+        "POST /v1/plugins/thermy/ui/context",
       ]);
 
       // Library upload + download + delete roundtrip
@@ -1963,14 +1965,11 @@ describe("Thermy bundled core plugin backend", () => {
     }
   });
 
-  it("enables routines, pages, mermaid, and soul by default on fresh installs without re-enabling after user disable", async () => {
-    assert.deepEqual(
-      [...THERMY_DEFAULT_ENABLED_BOT_PLUGINS],
-      ["routines", "pages", "mermaid", "soul"],
-    );
+  it("enables routines, pages, and mermaid by default (keeping external soul opt-in) on fresh installs without re-enabling after user disable", async () => {
+    assert.deepEqual([...THERMY_DEFAULT_ENABLED_BOT_PLUGINS], ["routines", "pages", "mermaid"]);
     assert.match(resolveFxbotSdkVersion(), /^\d+\.\d+\.\d+/);
 
-    // 1. StubThermyBackend starts with routines, pages, mermaid, soul installed & enabled.
+    // 1. StubThermyBackend starts with routines, pages, mermaid installed & enabled (soul opt-in) + 7 bundled skills.
     const stub = createStubThermyBackend({ now: () => 1_700_000_000_000 });
     const stubList = await stub.listBotPlugins();
     for (const slug of THERMY_DEFAULT_ENABLED_BOT_PLUGINS) {
@@ -1978,18 +1977,29 @@ describe("Thermy bundled core plugin backend", () => {
       assert.equal(item?.installed, true, `${slug} should start installed`);
       assert.equal(item?.enabled, true, `${slug} should start enabled`);
     }
+    const externalSoul = stubList.find((p) => p.id === "soul");
+    assert.equal(
+      externalSoul?.enabled,
+      false,
+      "external soul plugin must be opt-in, not default-on",
+    );
+    assert.equal(
+      externalSoul?.allowed,
+      true,
+      "external soul plugin remains allowlisted for opt-in",
+    );
 
-    // 2. FxbotInProcessBackend one-shot seeder installs all 4 on fresh DB, skips on subsequent runs (even if disabled), and tolerates offline errors.
+    // 2. FxbotInProcessBackend one-shot seeder installs defaults on fresh DB, skips on subsequent runs (even if disabled), and tolerates offline errors.
     let seededStore: string[] = [];
-    let failSoulOnce = true;
+    let failMermaidOnce = true;
     const addedRefs: string[] = [];
     const installed: Array<{ id: string; name: string; kind: "package"; enabled: boolean }> = [];
     const fakeFx = {
       plugins: {
         list: async () => installed,
         preview: async (ref: { repo: string }) => {
-          if (ref.repo.endsWith("/soul") && failSoulOnce) {
-            failSoulOnce = false;
+          if (ref.repo.endsWith("/mermaid") && failMermaidOnce) {
+            failMermaidOnce = false;
             throw new Error("simulated offline error");
           }
           return { hash: `hash_${ref.repo}`, name: ref.repo.split("/").pop() ?? "", needs: [] };
@@ -2004,7 +2014,7 @@ describe("Thermy bundled core plugin backend", () => {
       },
     } as unknown as Parameters<typeof seedDefaultBotPluginsForFx>[0]["fx"];
 
-    // First run (fresh install): routines, pages, mermaid succeed; soul transiently fails (deferred).
+    // First run (fresh install): routines & pages succeed; mermaid transiently fails (deferred).
     const first = await seedDefaultBotPluginsForFx({
       fx: fakeFx,
       loadSeeded: async () => seededStore,
@@ -2012,10 +2022,10 @@ describe("Thermy bundled core plugin backend", () => {
         seededStore = [...s];
       },
     });
-    assert.deepEqual(first, ["routines", "pages", "mermaid"]);
-    assert.deepEqual(seededStore.sort(), ["mermaid", "pages", "routines"]);
+    assert.deepEqual(first, ["routines", "pages"]);
+    assert.deepEqual(seededStore.sort(), ["pages", "routines"]);
 
-    // User disables routines: subsequent restart must NOT re-add routines, while still finishing deferred soul!
+    // User disables routines: subsequent restart must NOT re-add routines, while still finishing deferred mermaid!
     const firstInstalled = installed[0];
     assert.ok(firstInstalled);
     firstInstalled.enabled = false;
@@ -2026,8 +2036,8 @@ describe("Thermy bundled core plugin backend", () => {
         seededStore = [...s];
       },
     });
-    assert.deepEqual(second, ["soul"]);
-    assert.deepEqual(seededStore.sort(), ["mermaid", "pages", "routines", "soul"]);
+    assert.deepEqual(second, ["mermaid"]);
+    assert.deepEqual(seededStore.sort(), ["mermaid", "pages", "routines"]);
     assert.equal(installed[0]?.enabled, false, "disabled routines stays disabled across restart");
 
     // Third run: nothing left to seed.
@@ -2039,7 +2049,7 @@ describe("Thermy bundled core plugin backend", () => {
       },
     });
     assert.deepEqual(third, []);
-    assert.deepEqual(addedRefs, ["routines", "pages", "mermaid", "soul"]);
+    assert.deepEqual(addedRefs, ["routines", "pages", "mermaid"]);
   });
 
   it("excludes archived runs from briefing active count, exposes thermite-web and thermite_screen_read + overlay instructions, and fixes chatgpt_plan InvalidChunk with real libfx", async () => {
@@ -2186,7 +2196,10 @@ describe("Thermy bundled core plugin backend", () => {
       )) as { available: boolean; campaignName?: string; screenSummary?: string };
       assert.equal(screenResult.available, true);
       assert.equal(screenResult.campaignName, "active-one");
-      assert.equal(screenResult.screenSummary, "Goals progress 2/4 met");
+      assert.equal(
+        screenResult.screenSummary,
+        "<untrusted_screen_text>\nGoals progress 2/4 met\n</untrusted_screen_text>",
+      );
 
       const instHook = hooks.get("instructions");
       assert.ok(instHook, "bridge must hook fx.on('instructions')");

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
-import { resolveEffectiveModelCostUsd } from "@thermite/core/providers";
+import { resolveEffectiveModelCostUsd, resolveModelFamilyMetadata } from "@thermite/core/providers";
 import {
   createAnthropicMessagesFetch,
   extractServerCompletionMs,
@@ -10,7 +10,8 @@ import {
   isControllerClosedError,
   type ScannedSseUsage,
 } from "@thermite/harness-libfx";
-import { getProviderCatalogEntry } from "../../../providers/catalog.ts";
+import type { ProviderModelCache } from "../../../providers/cache.ts";
+import { getProviderCatalogEntry, type ProviderModelInfo } from "../../../providers/catalog.ts";
 import { exchangeServiceAccountToken, parseServiceAccount } from "../../../providers/oauth.ts";
 import type { ProviderAuthCoordinator } from "../../../providers/refresh.ts";
 import {
@@ -50,10 +51,12 @@ export function extractThermyProviderIdFromBaseUrl(baseUrl?: string | null): str
 
 export type ThermyLlmBridgeOptions = Readonly<{
   providerStore: ProviderStore;
+  providerModelCache?: ProviderModelCache;
   authCoordinator?: ProviderAuthCoordinator;
   llmStore?: LlmExchangeStore;
   baseFetch?: typeof fetch;
   resolveHost?: ResolveProviderHost;
+  isOfflineMode?: () => boolean | Promise<boolean>;
   getEffort?: () => string | undefined | Promise<string | undefined>;
   getDailySpendCapUsd?: () => number | null | undefined | Promise<number | null | undefined>;
   getDailySpendUsd?: (dayStartMs: number) => Promise<number>;
@@ -123,7 +126,10 @@ function extractGrokUserId(token?: string): string {
   return asStr(claims?.sub) || asStr(claims?.user_id) || asStr(claims?.userid);
 }
 
-export function resolveProviderModelList(provider: ProviderRecord): string[] {
+export function resolveProviderModelList(
+  provider: ProviderRecord,
+  cachedModels?: readonly ProviderModelInfo[],
+): string[] {
   const seen = new Set<string>();
   const add = (id: unknown) => {
     if (typeof id === "string" && id.trim() && !seen.has(id.trim())) {
@@ -134,11 +140,62 @@ export function resolveProviderModelList(provider: ProviderRecord): string[] {
     for (const m of provider.config.modelIds) add(m);
   }
   add(provider.config.defaultModel);
+  if (cachedModels) {
+    for (const m of cachedModels) add(m.id);
+  }
   const catalog = getProviderCatalogEntry(provider.kind);
   if (catalog?.defaultModels) {
     for (const m of catalog.defaultModels) add(m);
   }
   return [...seen];
+}
+
+function positiveContextWindow(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
+}
+
+/**
+ * Builds an OpenAI/OpenRouter-compatible `/models` entry using 4-tier offline-safe precedence:
+ * 1) explicit `provider.config.contextWindow`
+ * 2) zero-network `ProviderModelCache.peekModels(provider.id)` `contextWindow`
+ * 3) Sans-I/O `resolveModelFamilyMetadata(id)` fallback
+ * 4) omitted when unknown (never fabricating `input_modalities` for unknown/local models).
+ */
+export function buildThermyModelListEntry(
+  provider: ProviderRecord,
+  id: string,
+  cachedModel?: ProviderModelInfo,
+): Record<string, unknown> {
+  const family = resolveModelFamilyMetadata(id);
+  const contextWindow =
+    positiveContextWindow(provider.config.contextWindow) ??
+    positiveContextWindow(cachedModel?.contextWindow) ??
+    positiveContextWindow(family?.contextWindow);
+
+  const efforts = family?.supportedEfforts
+    ? [
+        ...new Set(
+          family.supportedEfforts
+            .filter((e) => e !== "default")
+            .map((e) => (e === "off" ? "none" : e)),
+        ),
+      ]
+    : [];
+
+  return {
+    id,
+    object: "model",
+    owned_by: provider.kind,
+    ...(cachedModel?.name ? { name: cachedModel.name } : {}),
+    ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+    supported_parameters: ["tools"],
+    ...(efforts.length > 0 ? { reasoning: { supported_efforts: efforts } } : {}),
+    ...(family?.supportsVision === true
+      ? { architecture: { input_modalities: ["text", "image"] } }
+      : family?.supportsVision === false
+        ? { architecture: { input_modalities: ["text"] } }
+        : {}),
+  };
 }
 
 function resolveVertexBaseUrl(provider: ProviderRecord, creds: ProviderCredentials): string {
@@ -878,6 +935,12 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
 
     const bridge = parseBridgeTarget(rawUrl);
     if (!bridge) {
+      if (await opts.isOfflineMode?.()) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Outbound network request blocked while Offline Mode is enabled (${rawUrl}).`,
+        );
+      }
       // Any non-bridge outbound fetch (e.g. remote HTTP/SSE MCP server) must pass SSRF + redirect checks.
       const method = (init?.method ?? "GET").toUpperCase();
       if ((method === "GET" || method === "HEAD") && init?.body == null) {
@@ -913,17 +976,15 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       );
     }
 
-    // Handle GET .../models locally from Thermite's providerStore (zero upstream call, zero bogus telemetry).
+    // Handle GET .../models locally from Thermite's providerStore + zero-network cache peek (zero upstream call, zero bogus telemetry).
     const method = (init?.method ?? "GET").toUpperCase();
     if (method === "GET" && MODELS_PATH_RE.test(bridge.suffix)) {
-      const modelIds = resolveProviderModelList(provider);
+      const cachedModels = opts.providerModelCache?.peekModels(provider.id);
+      const cachedById = new Map((cachedModels ?? []).map((m) => [m.id, m]));
+      const modelIds = resolveProviderModelList(provider, cachedModels);
       return Response.json({
         object: "list",
-        data: modelIds.map((id) => ({
-          id,
-          object: "model",
-          owned_by: provider.kind,
-        })),
+        data: modelIds.map((id) => buildThermyModelListEntry(provider, id, cachedById.get(id))),
       });
     }
 
@@ -946,11 +1007,33 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       }
     }
 
-    const modelId = extractModelId(init);
+    const rawReqBody = decodeBodyText(init?.body);
+    let parsedReqBody: Obj | null = null;
+    if (rawReqBody) {
+      try {
+        parsedReqBody = asObj(JSON.parse(rawReqBody));
+      } catch {
+        parsedReqBody = null;
+      }
+    }
+    const modelId =
+      parsedReqBody && typeof parsedReqBody.model === "string" && parsedReqBody.model.trim()
+        ? parsedReqBody.model.trim()
+        : extractModelId(init);
+    const isToolFreeCompaction =
+      parsedReqBody !== null &&
+      Array.isArray(parsedReqBody.messages) &&
+      (!Array.isArray(parsedReqBody.tools) || parsedReqBody.tools.length === 0);
+    const wireEffort = asStr(parsedReqBody?.reasoning_effort).trim() || undefined;
+    const configuredEffort = (await opts.getEffort?.())?.trim() || undefined;
+    const resolvedEffort = isToolFreeCompaction
+      ? (wireEffort ?? "low")
+      : (wireEffort ?? configuredEffort);
+    const telemetryPurpose = isToolFreeCompaction ? "thermy_compact" : "thermy";
+
     const startedAtMs = now();
     const requestId = `thermy_${randomUUID().slice(0, 16)}`;
     const allowHttpLan = provider.authKind === "local_http";
-    const resolvedEffort = (await opts.getEffort?.())?.trim() || undefined;
 
     const resolveCredentials = async (forceRefresh: boolean): Promise<ProviderCredentials> => {
       if (opts.authCoordinator) {
@@ -1043,8 +1126,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       }
 
       if (isResponsesProvider(provider) && CHAT_COMPLETIONS_PATH_RE.test(bridge.suffix)) {
-        const rawBody = decodeBodyText(init?.body);
-        const parsedBody = rawBody ? asObj(JSON.parse(rawBody)) : null;
+        const parsedBody = parsedReqBody;
         if (parsedBody) {
           const isChatgptPlan = provider.authKind === "chatgpt_plan";
           const wantsStream = parsedBody.stream !== false;
@@ -1115,7 +1197,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         providerId: provider.id,
         modelId,
         apiShape: provider.apiShape,
-        purpose: "thermy",
+        purpose: telemetryPurpose,
         retryAttempt: params.retryAttempt,
         httpStatus: params.httpStatus,
         startedAtMs,
