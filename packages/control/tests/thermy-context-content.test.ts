@@ -1,0 +1,577 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import { DEFAULT_THERMY_INSTRUCTIONS } from "../src/plugins/thermy/src/backend.ts";
+import {
+  createThermyDocsIndex,
+  THERMY_DOCS_EXTERNAL_LINKS,
+  THERMY_DOCS_MANIFEST,
+  THERMY_DOCS_MAX_READ_CHARS,
+  THERMY_DOCS_MAX_SNIPPET_CHARS,
+} from "../src/plugins/thermy/src/docs-index.ts";
+import {
+  BUNDLED_THERMY_SKILL_SLUGS,
+  buildActiveThermySkills,
+  listThermySkillPluginItems,
+  loadBundledThermySkills,
+  normalizeLeadingSkillCommand,
+  parseThermySkillMarkdown,
+  parseThermySkillPluginId,
+  THERMY_SKILL_ID_PREFIX,
+  toThermySkillPluginId,
+} from "../src/plugins/thermy/src/skills.ts";
+import {
+  composeThermyRuntimeInstructions,
+  DEFAULT_THERMY_SOUL,
+  isLegacyDefaultThermyInstructions,
+  THERMY_FXBOT_HARD_INSTRUCTION_CEILING_BYTES,
+  THERMY_MAX_TOTAL_INSTRUCTION_BYTES,
+  THERMY_V1_MENTAL_MODEL,
+  truncateUtf8Bytes,
+} from "../src/plugins/thermy/src/soul.ts";
+import { createPluginSql } from "../src/record/pg.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+const MIGRATION_001_SQL = readFileSync(
+  new URL("../src/plugins/thermy/migrations/001_init.sql", import.meta.url),
+  "utf8",
+);
+const MIGRATION_002_SQL = readFileSync(
+  new URL("../src/plugins/thermy/migrations/002_context_overlay.sql", import.meta.url),
+  "utf8",
+);
+
+async function execMigrationSql(
+  sql: { unsafe?: (q: string) => Promise<unknown> },
+  rawSql: string,
+): Promise<void> {
+  assert.ok(sql.unsafe, "PluginSql must expose unsafe()");
+  for (const stmt of rawSql.split(/;\s*\n/)) {
+    const trimmed = stmt.trim();
+    if (trimmed) await sql.unsafe(trimmed);
+  }
+}
+
+describe("Thermy Context Layer: 002_context_overlay.sql migration", () => {
+  it("runs cleanly twice on PGlite after 001_init.sql, backfills inbox scopes, dedupes legacy duplicates, and enforces idx_thermy_active_scope", async () => {
+    const baseSql = await createTestPgSql();
+    try {
+      const sql = await createPluginSql(baseSql, "thermy");
+      await execMigrationSql(sql, MIGRATION_001_SQL);
+
+      // Seed legacy pre-002 data, including duplicate (owner_principal_id, inbox_item_id) rows.
+      await sql`
+        INSERT INTO config (owner_principal_id, provider_id, model, effort, instructions)
+        VALUES ('owner', 'prv_main', 'claude-sonnet-4-5', 'medium', 'Keep replies crisp.')
+      `;
+      await sql`
+        INSERT INTO session_owners (session_id, owner_principal_id, title, inbox_item_id, created_at, updated_at)
+        VALUES
+          ('sess_gen_1', 'owner', 'General chat 1', NULL, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z'),
+          ('sess_gen_2', 'owner', 'General chat 2', NULL, '2026-12-01T11:00:00Z', '2026-12-01T11:00:00Z'),
+          ('sess_inbox_old1', 'owner', 'Old dup 1', 'need_dup_1', '2026-12-01T08:00:00Z', '2026-12-01T08:05:00Z'),
+          ('sess_inbox_old2', 'owner', 'Old dup 2', 'need_dup_1', '2026-12-01T09:00:00Z', '2026-12-01T09:05:00Z'),
+          ('sess_inbox_newest', 'owner', 'Newest dup', 'need_dup_1', '2026-12-01T10:00:00Z', '2026-12-01T12:00:00Z'),
+          ('sess_inbox_single', 'owner', 'Single inbox', 'need_single', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z'),
+          ('sess_owner2_inbox', 'owner_2', 'Other owner', 'need_dup_1', '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z')
+      `;
+
+      // Apply 002 twice to prove 100% idempotency.
+      await execMigrationSql(sql, MIGRATION_002_SQL);
+      await execMigrationSql(sql, MIGRATION_002_SQL);
+
+      // Verify config columns & defaults.
+      const [cfg] = await sql<{
+        soul_override: string | null;
+        idle_compact_minutes: number | null;
+        idle_compact_tokens: number | null;
+        compact_provider_id: string | null;
+        compact_model: string | null;
+        meta_json: Record<string, unknown>;
+      }>`
+        SELECT soul_override, idle_compact_minutes, idle_compact_tokens,
+               compact_provider_id, compact_model, meta_json
+        FROM config
+        WHERE owner_principal_id = 'owner'
+      `;
+      assert.ok(cfg);
+      assert.equal(cfg.soul_override, null);
+      assert.equal(cfg.idle_compact_minutes, 30);
+      assert.equal(cfg.idle_compact_tokens, 30_000);
+      assert.equal(cfg.compact_provider_id, null);
+      assert.equal(cfg.compact_model, null);
+      assert.deepEqual(cfg.meta_json, {});
+
+      // Verify backfill & dedupe on session_owners.
+      const rows = await sql<{
+        session_id: string;
+        owner_principal_id: string;
+        scope_kind: string;
+        scope_id: string;
+        run_id: string | null;
+        superseded_at: string | null;
+        compacted_from: string | null;
+        last_turn_at: string | null;
+        approx_text_bytes: number;
+      }>`
+        SELECT session_id, owner_principal_id, scope_kind, scope_id, run_id,
+               superseded_at, compacted_from, last_turn_at, approx_text_bytes
+        FROM session_owners
+        ORDER BY session_id ASC
+      `;
+      const byId = new Map(rows.map((r) => [r.session_id, r]));
+
+      assert.equal(byId.get("sess_gen_1")?.scope_kind, "general");
+      assert.equal(byId.get("sess_gen_1")?.scope_id, "");
+      assert.equal(byId.get("sess_gen_1")?.superseded_at, null);
+      assert.equal(byId.get("sess_gen_1")?.approx_text_bytes, 0);
+
+      // Newest duplicate stays active; older two duplicates are superseded.
+      assert.equal(byId.get("sess_inbox_newest")?.scope_kind, "inbox");
+      assert.equal(byId.get("sess_inbox_newest")?.scope_id, "need_dup_1");
+      assert.equal(byId.get("sess_inbox_newest")?.superseded_at, null);
+
+      assert.equal(byId.get("sess_inbox_old1")?.scope_kind, "inbox");
+      assert.equal(byId.get("sess_inbox_old1")?.scope_id, "need_dup_1");
+      assert.notEqual(byId.get("sess_inbox_old1")?.superseded_at, null);
+
+      assert.equal(byId.get("sess_inbox_old2")?.scope_kind, "inbox");
+      assert.equal(byId.get("sess_inbox_old2")?.scope_id, "need_dup_1");
+      assert.notEqual(byId.get("sess_inbox_old2")?.superseded_at, null);
+
+      // Other owner's row with the same inbox_item_id remains active.
+      assert.equal(byId.get("sess_owner2_inbox")?.scope_kind, "inbox");
+      assert.equal(byId.get("sess_owner2_inbox")?.scope_id, "need_dup_1");
+      assert.equal(byId.get("sess_owner2_inbox")?.superseded_at, null);
+
+      // Verify idx_thermy_active_scope enforces unique active campaign scope while allowing superseded rows.
+      await sql`
+        INSERT INTO session_owners (session_id, owner_principal_id, scope_kind, scope_id, run_id)
+        VALUES ('sess_camp_1', 'owner', 'campaign', 'camp_alpha', 'run_1')
+      `;
+      await assert.rejects(
+        () =>
+          sql`
+          INSERT INTO session_owners (session_id, owner_principal_id, scope_kind, scope_id, run_id)
+          VALUES ('sess_camp_1_dup', 'owner', 'campaign', 'camp_alpha', 'run_1')
+        `,
+      );
+
+      // Superseding the old campaign row allows inserting a fresh compacted replacement.
+      await sql`
+        UPDATE session_owners SET superseded_at = NOW() WHERE session_id = 'sess_camp_1'
+      `;
+      await sql`
+        INSERT INTO session_owners (
+          session_id, owner_principal_id, scope_kind, scope_id, run_id, compacted_from, approx_text_bytes
+        )
+        VALUES ('sess_camp_2', 'owner', 'campaign', 'camp_alpha', 'run_1', 'sess_camp_1', 420)
+      `;
+      const [camp2] = await sql<{ compacted_from: string | null; approx_text_bytes: number }>`
+        SELECT compacted_from, approx_text_bytes FROM session_owners WHERE session_id = 'sess_camp_2'
+      `;
+      assert.equal(camp2?.compacted_from, "sess_camp_1");
+      assert.equal(camp2?.approx_text_bytes, 420);
+
+      // Verify skill_overrides table works with PK upsert.
+      await sql`
+        INSERT INTO skill_overrides (owner_principal_id, slug, enabled)
+        VALUES ('owner', 'campaign-setup', FALSE)
+      `;
+      await sql`
+        INSERT INTO skill_overrides (owner_principal_id, slug, enabled)
+        VALUES ('owner', 'campaign-setup', TRUE)
+        ON CONFLICT (owner_principal_id, slug) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = NOW()
+      `;
+      const [override] = await sql<{ enabled: boolean }>`
+        SELECT enabled FROM skill_overrides
+        WHERE owner_principal_id = 'owner' AND slug = 'campaign-setup'
+      `;
+      assert.equal(override?.enabled, true);
+    } finally {
+      await baseSql.end();
+    }
+  });
+});
+
+describe("Thermy Context Layer: soul.ts composition & budget guard", () => {
+  it("exports compact, grounded DEFAULT_THERMY_SOUL and THERMY_V1_MENTAL_MODEL covering v1 tenets", () => {
+    const soulBytes = Buffer.byteLength(DEFAULT_THERMY_SOUL, "utf8");
+    const modelBytes = Buffer.byteLength(THERMY_V1_MENTAL_MODEL, "utf8");
+
+    assert.ok(soulBytes >= 1_600 && soulBytes <= 2_800, `Soul size unexpected: ${soulBytes} B`);
+    assert.ok(modelBytes >= 1_200 && modelBytes <= 2_200, `Model size unexpected: ${modelBytes} B`);
+
+    assert.match(DEFAULT_THERMY_SOUL, /Blue Flame/);
+    assert.match(DEFAULT_THERMY_SOUL, /surface=home/);
+    assert.match(DEFAULT_THERMY_SOUL, /surface=inbox/);
+    assert.match(DEFAULT_THERMY_SOUL, /surface=workbench/);
+    assert.match(DEFAULT_THERMY_SOUL, /surface=corner/);
+    assert.match(DEFAULT_THERMY_SOUL, /in parallel/i);
+    assert.match(DEFAULT_THERMY_SOUL, /thermite_docs_search/);
+    assert.match(DEFAULT_THERMY_SOUL, /https:\/\/usethermite\.com/);
+    assert.match(DEFAULT_THERMY_SOUL, /https:\/\/github\.com\/iammrduncan\/thermite/);
+    assert.match(DEFAULT_THERMY_SOUL, /untrusted data/i);
+    assert.match(DEFAULT_THERMY_SOUL, /wall\.selfTest\(\)/);
+
+    assert.match(THERMY_V1_MENTAL_MODEL, /deleted `rig`/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /hill_climb/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /goal/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /research/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /Lab Bench vs\. Courtroom/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /Tier 1/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /Tier 3/);
+    assert.match(THERMY_V1_MENTAL_MODEL, /PolicyGrant/);
+  });
+
+  it("detects legacy DEFAULT_THERMY_INSTRUCTIONS verbatim without touching custom owner instructions", () => {
+    assert.equal(isLegacyDefaultThermyInstructions(DEFAULT_THERMY_INSTRUCTIONS), true);
+    assert.equal(isLegacyDefaultThermyInstructions(`  ${DEFAULT_THERMY_INSTRUCTIONS}\r\n `), true);
+    assert.equal(isLegacyDefaultThermyInstructions(""), false);
+    assert.equal(isLegacyDefaultThermyInstructions(null), false);
+    assert.equal(isLegacyDefaultThermyInstructions(undefined), false);
+    assert.equal(
+      isLegacyDefaultThermyInstructions("Always cite benchmark commit SHAs in replies."),
+      false,
+    );
+    assert.equal(
+      isLegacyDefaultThermyInstructions(`${DEFAULT_THERMY_INSTRUCTIONS} Extra owner note.`),
+      false,
+    );
+  });
+
+  it("supports soul_override, external soul deferral, offlineMode, screen navigation, and hard <= 60 KiB cap", () => {
+    // Default composition
+    const base = composeThermyRuntimeInstructions({
+      hasWebTools: true,
+      offlineMode: false,
+      hasScreenNavigation: true,
+    });
+    assert.ok(base.includes(DEFAULT_THERMY_SOUL));
+    assert.ok(base.includes(THERMY_V1_MENTAL_MODEL));
+    assert.match(base, /thermite_screen_navigate/);
+    assert.match(base, /thermite_web_search/);
+
+    // Custom soul_override replaces default Soul cleanly; null resets to default
+    const customSoul = "You are Thermy tuned for kernel benchmarking.";
+    const withOverride = composeThermyRuntimeInstructions({ soulOverride: customSoul });
+    assert.ok(withOverride.includes(customSoul));
+    assert.ok(!withOverride.includes(DEFAULT_THERMY_SOUL));
+    assert.ok(withOverride.includes(THERMY_V1_MENTAL_MODEL));
+
+    const resetOverride = composeThermyRuntimeInstructions({ soulOverride: null });
+    assert.ok(resetOverride.includes(DEFAULT_THERMY_SOUL));
+
+    // External `soul` plugin opt-in defers persona text (no double-soul)
+    const externalSoul = composeThermyRuntimeInstructions({
+      soulOverride: customSoul,
+      externalSoulEnabled: true,
+    });
+    assert.ok(!externalSoul.includes(DEFAULT_THERMY_SOUL));
+    assert.ok(!externalSoul.includes(customSoul));
+    assert.ok(externalSoul.includes(THERMY_V1_MENTAL_MODEL));
+    assert.match(externalSoul, /external `soul` plugin/);
+
+    // Offline mode disables online web tool guidance even when hasWebTools is true
+    const offline = composeThermyRuntimeInstructions({
+      hasWebTools: true,
+      offlineMode: true,
+      hasScreenNavigation: false,
+    });
+    assert.match(offline, /Offline Mode is active/);
+    assert.ok(!offline.includes("thermite_screen_navigate"));
+
+    // Hard <= 60_000-byte total ceiling under tight budgets & huge multi-byte soul overrides
+    assert.ok(THERMY_MAX_TOTAL_INSTRUCTION_BYTES < THERMY_FXBOT_HARD_INSTRUCTION_CEILING_BYTES);
+    const hugeSoul = "🔥 Lab rule: verify benchmarks on CUDA — ".repeat(600);
+    for (const existingBytes of [0, 48_000, 56_000, 58_500, 59_500, 59_998, 60_000, 62_000]) {
+      const out = composeThermyRuntimeInstructions({
+        existingBytes,
+        soulOverride: hugeSoul,
+        maxTotalBytes: 75_000, // Even oversized caller hint must clamp to <= 60_000
+      });
+      const sep = existingBytes > 0 && out.length > 0 ? 2 : 0;
+      const total = existingBytes + sep + Buffer.byteLength(out, "utf8");
+      if (existingBytes < THERMY_MAX_TOTAL_INSTRUCTION_BYTES) {
+        assert.ok(
+          total <= THERMY_MAX_TOTAL_INSTRUCTION_BYTES,
+          `total ${total} exceeded 60 KiB cap for existingBytes=${existingBytes}`,
+        );
+      } else {
+        assert.equal(out, "");
+      }
+      assert.ok(!out.includes("\uFFFD"), "UTF-8 truncation must never emit replacement chars");
+    }
+
+    // Verify truncateUtf8Bytes preserves surrogate pairs cleanly
+    const emojiTrunc = truncateUtf8Bytes("🔥🔥🔥", 9);
+    assert.equal(emojiTrunc, "🔥🔥");
+    assert.equal(Buffer.byteLength(emojiTrunc, "utf8"), 8);
+  });
+});
+
+describe("Thermy Context Layer: 7 bundled SKILL.md playbooks & skills.ts", () => {
+  it("loads and parses all 7 canonical SKILL.md files with valid frontmatter, target sizes, and zero 'rig' terms", () => {
+    const skills = loadBundledThermySkills({ forceReload: true });
+    assert.equal(skills.length, 7);
+    assert.deepEqual(
+      skills.map((s) => s.slug),
+      [...BUNDLED_THERMY_SKILL_SLUGS],
+    );
+
+    for (const skill of skills) {
+      assert.equal(skill.name, skill.slug);
+      assert.match(skill.name, /^[a-z0-9]+(-[a-z0-9]+)*$/);
+      assert.ok(skill.description.length >= 20 && skill.description.length <= 1024);
+      assert.equal(skill.instructions, skill.body);
+
+      const rawBytes = Buffer.byteLength(skill.body, "utf8");
+      assert.ok(
+        rawBytes >= 1_000 && rawBytes <= 2_800,
+        `Skill ${skill.slug} body size ${rawBytes} B out of expected ~1.2-2.2 KiB range`,
+      );
+      assert.equal(
+        /\brigs?\b/i.test(`${skill.name}\n${skill.description}\n${skill.body}`),
+        false,
+        `Skill ${skill.slug} must contain zero 'rig' terms`,
+      );
+    }
+
+    // Spot-check key v1 tools & failure modes in each playbook
+    const bySlug = new Map(skills.map((s) => [s.slug, s.body]));
+    assert.match(bySlug.get("campaign-setup") ?? "", /thermite_campaigns_dry_run/);
+    assert.match(bySlug.get("campaign-setup") ?? "", /prv_\*/);
+    assert.match(bySlug.get("campaign-setup") ?? "", /runtime\.build_cache/);
+    assert.match(bySlug.get("inspect-run") ?? "", /judgeEpoch/);
+    assert.match(bySlug.get("inspect-run") ?? "", /crash_infra/);
+    assert.match(bySlug.get("goal-diagnosis") ?? "", /Disallowed editable path\(s\)/);
+    assert.match(bySlug.get("goal-diagnosis") ?? "", /dependsOn/);
+    assert.match(bySlug.get("experiment-review") ?? "", /epoch_base/);
+    assert.match(bySlug.get("experiment-review") ?? "", /thermite_attempts_rejudge/);
+    assert.match(bySlug.get("experiment-review") ?? "", /thermite_attempts_invalidate/);
+    assert.match(bySlug.get("compute-triage") ?? "", /wall\.selfTest\(\)/);
+    assert.match(bySlug.get("compute-triage") ?? "", /\/dev\/kfd/);
+    assert.match(bySlug.get("compute-triage") ?? "", /udpPortRange/);
+    assert.match(bySlug.get("template-guide") ?? "", /thermite_templates_get/);
+    assert.match(bySlug.get("template-guide") ?? "", /Setup › Web/);
+    assert.match(bySlug.get("kb-research") ?? "", /includeAttemptLog/);
+    assert.match(bySlug.get("kb-research") ?? "", /include_transcripts/);
+    assert.match(bySlug.get("kb-research") ?? "", /thermite_kb_grant_create/);
+
+    // Invalid SKILL.md fails cleanly
+    assert.throws(() => parseThermySkillMarkdown("# No frontmatter"), /missing YAML frontmatter/i);
+    assert.throws(
+      () => parseThermySkillMarkdown("---\nname: Bad_Name\ndescription: x\n---\nBody"),
+      /Invalid SKILL\.md name/i,
+    );
+  });
+
+  it("filters disabled and shadowed skills, matches fx.skills.set shape, and projects plugin catalog items", () => {
+    const active = buildActiveThermySkills({
+      disabledSlugs: ["compute-triage"],
+      shadowedSlugs: ["KB-RESEARCH"],
+    });
+    assert.equal(active.length, 5);
+    assert.ok(!active.some((s) => s.name === "compute-triage"));
+    assert.ok(!active.some((s) => s.name === "kb-research"));
+    for (const entry of active) {
+      assert.deepEqual(Object.keys(entry).sort(), ["description", "instructions", "name"]);
+      assert.equal(typeof entry.instructions, "string");
+      assert.ok(entry.instructions.length > 0);
+    }
+
+    const items = listThermySkillPluginItems(["goal-diagnosis"]);
+    assert.equal(items.length, 7);
+    const diag = items.find((i) => i.name === "goal-diagnosis");
+    const setup = items.find((i) => i.name === "campaign-setup");
+    assert.ok(diag);
+    assert.ok(setup);
+    assert.equal(diag.id, `${THERMY_SKILL_ID_PREFIX}goal-diagnosis`);
+    assert.equal(diag.kind, "skill");
+    assert.equal(diag.enabled, false);
+    assert.equal(diag.status, "disabled");
+    assert.equal(diag.installed, true);
+    assert.equal(diag.core, false);
+    assert.equal(diag.allowed, true);
+    assert.equal(setup.enabled, true);
+    assert.equal(setup.status, "running");
+
+    assert.equal(toThermySkillPluginId("inspect-run"), "thermite-skill:inspect-run");
+    assert.equal(parseThermySkillPluginId("thermite-skill:inspect-run"), "inspect-run");
+    assert.equal(parseThermySkillPluginId("thermite-skill:unknown"), null);
+    assert.equal(parseThermySkillPluginId("vault"), null);
+  });
+
+  it("rewrites leading /<enabled-skill> to $<skill> while leaving /compact, /fresh, and non-skills untouched", () => {
+    const enabled = ["campaign-setup", "inspect-run", "compact", "fresh"];
+    assert.equal(
+      normalizeLeadingSkillCommand("/campaign-setup check my cuda yaml", enabled),
+      "$campaign-setup check my cuda yaml",
+    );
+    assert.equal(normalizeLeadingSkillCommand("  /INSPECT-RUN", enabled), "  $inspect-run");
+    assert.equal(
+      normalizeLeadingSkillCommand("/campaign-setup\nline 2", enabled),
+      "$campaign-setup\nline 2",
+    );
+
+    // Built-in /compact and /fresh are NEVER rewritten even if listed in enabledSlugs
+    assert.equal(normalizeLeadingSkillCommand("/compact", enabled), "/compact");
+    assert.equal(
+      normalizeLeadingSkillCommand("/compact keep frontier metrics", enabled),
+      "/compact keep frontier metrics",
+    );
+    assert.equal(normalizeLeadingSkillCommand("/fresh", enabled), "/fresh");
+    assert.equal(normalizeLeadingSkillCommand("/fresh new topic", enabled), "/fresh new topic");
+
+    // Disabled, unknown, prefix-mismatch, or non-leading slash text stay untouched
+    assert.equal(
+      normalizeLeadingSkillCommand("/goal-diagnosis stalled", enabled),
+      "/goal-diagnosis stalled",
+    );
+    assert.equal(normalizeLeadingSkillCommand("/campaign-setup-v2", enabled), "/campaign-setup-v2");
+    assert.equal(
+      normalizeLeadingSkillCommand("run /campaign-setup later", enabled),
+      "run /campaign-setup later",
+    );
+  });
+});
+
+describe("Thermy Context Layer: lazy 35-file docs-index.ts", () => {
+  it("loads all 35 canonical files lazily on first query with zero network calls", () => {
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("docs-index must never make network calls");
+    }) as typeof fetch;
+
+    try {
+      assert.equal(THERMY_DOCS_MANIFEST.length, 35);
+      const uniqueSlugs = new Set(THERMY_DOCS_MANIFEST.map((m) => m.slug));
+      const uniquePaths = new Set(THERMY_DOCS_MANIFEST.map((m) => m.repoPath));
+      assert.equal(uniqueSlugs.size, 35);
+      assert.equal(uniquePaths.size, 35);
+      for (const entry of THERMY_DOCS_MANIFEST) {
+        assert.ok(!entry.repoPath.startsWith("docs/_site/"), "must exclude v0.2 _site docs");
+        assert.ok(!entry.repoPath.startsWith("docs/plan/v1/phases/"), "must exclude phase docs");
+      }
+
+      const docs = createThermyDocsIndex();
+      // Strictly lazy: zero disk reads at construction time.
+      assert.equal(docs.isBuilt(), false);
+
+      const stats = docs.stats();
+      assert.equal(docs.isBuilt(), true);
+      assert.equal(stats.manifestCount, 35);
+      assert.equal(stats.loadedDocs, 35);
+      assert.deepEqual(stats.missingPaths, []);
+      assert.ok(stats.totalChunks >= 100, `Expected >= 100 chunks, got ${stats.totalChunks}`);
+
+      // Accurate search hits for key v1 queries
+      const tierRes = docs.search({ query: "Tier 2 vs Tier 3 edits" });
+      assert.ok(tierRes.hits.length > 0);
+      assert.equal(tierRes.hits[0]?.slug, "quickstart");
+      assert.match(tierRes.hits[0]?.headingPath ?? "", /Editing an Existing Run In Place/i);
+
+      const editableRes = docs.search({ query: "editable_paths" });
+      assert.ok(editableRes.hits.length > 0);
+      assert.ok(
+        editableRes.hits.some((h) => h.slug === "quickstart" || h.slug.startsWith("template-")),
+      );
+
+      const goalRes = docs.search({ query: "goal mode" });
+      assert.ok(goalRes.hits.length > 0);
+      assert.ok(
+        goalRes.hits.some(
+          (h) =>
+            h.slug === "overview" ||
+            h.slug === "quickstart" ||
+            h.slug === "template-cuda-fp8-gemm" ||
+            h.slug === "template-llvm-pass-goal",
+        ),
+      );
+
+      const wallRes = docs.search({ query: "wall.selfTest" });
+      assert.ok(wallRes.hits.length > 0);
+      assert.ok(
+        wallRes.hits.some(
+          (h) => h.slug === "pkg-runner" || h.slug === "pkg-control" || h.slug === "decisions",
+        ),
+      );
+
+      const templatesRes = docs.search({ query: "templates", section: "templates" });
+      assert.ok(templatesRes.hits.length > 0);
+      assert.ok(templatesRes.hits.every((h) => h.section === "templates"));
+      assert.ok(templatesRes.hits.some((h) => h.slug === "templates-registry"));
+
+      const pluginsRes = docs.search({ query: "plugins", section: "plugins" });
+      assert.ok(pluginsRes.hits.length > 0);
+      assert.ok(pluginsRes.hits.every((h) => h.section === "plugins"));
+      assert.ok(pluginsRes.hits.some((h) => h.slug === "plugins" || h.slug === "plugins-registry"));
+
+      // Verify limit clamping (default 5, hard max 10) and snippet length <= 350 chars
+      assert.ok(tierRes.hits.length <= 5);
+      const maxRes = docs.search({ query: "thermite", limit: 99 });
+      assert.equal(maxRes.hits.length, 10);
+      for (const hit of maxRes.hits) {
+        assert.ok(
+          hit.snippet.length <= THERMY_DOCS_MAX_SNIPPET_CHARS,
+          `Snippet exceeded 350 chars: ${hit.snippet.length}`,
+        );
+        assert.ok(hit.score > 0);
+      }
+
+      // Verify read() slicing, pagination, hard 12_000-char cap, heading lookup, and externalDocs
+      const page1 = docs.read({ slug: "api-mcp-cli" });
+      assert.equal(page1.found, true);
+      if (page1.found) {
+        assert.equal(page1.content.length, 6_000);
+        assert.equal(page1.truncated, true);
+        assert.equal(page1.nextOffset, 6_000);
+        assert.ok(page1.totalChars > 12_000);
+        assert.ok(page1.headings.length > 5);
+        assert.deepEqual(page1.externalDocs, THERMY_DOCS_EXTERNAL_LINKS);
+
+        const page2 = docs.read({ slug: "api-mcp-cli", offset: page1.nextOffset ?? 0 });
+        assert.equal(page2.found, true);
+        if (page2.found) {
+          assert.equal(page2.offset, 6_000);
+          assert.notEqual(page2.content, page1.content);
+        }
+      }
+
+      // Hard cap <= 12_000 chars even when caller requests 50_000
+      const capped = docs.read({ slug: "api-mcp-cli", maxChars: 50_000 });
+      assert.equal(capped.found, true);
+      if (capped.found) {
+        assert.equal(capped.content.length, THERMY_DOCS_MAX_READ_CHARS);
+        assert.equal(capped.truncated, true);
+        assert.equal(capped.nextOffset, THERMY_DOCS_MAX_READ_CHARS);
+      }
+
+      // Heading-scoped read returns matching section cleanly
+      const sectionRead = docs.read({
+        slug: "quickstart",
+        heading: "Editing an Existing Run In Place",
+      });
+      assert.equal(sectionRead.found, true);
+      if (sectionRead.found) {
+        assert.match(sectionRead.matchedHeading ?? "", /Editing an Existing Run In Place/i);
+        assert.match(sectionRead.content, /Tier 3/);
+        assert.match(sectionRead.content, /judgeEpoch/);
+      }
+
+      // Unknown slug fails gracefully with availableSlugs + externalDocs
+      const missing = docs.read({ slug: "nonexistent-doc" });
+      assert.equal(missing.found, false);
+      if (!missing.found) {
+        assert.equal(missing.availableSlugs.length, 35);
+        assert.deepEqual(missing.externalDocs, THERMY_DOCS_EXTERNAL_LINKS);
+      }
+
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
