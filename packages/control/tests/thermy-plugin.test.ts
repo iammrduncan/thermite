@@ -1851,4 +1851,89 @@ describe("Thermy bundled core plugin backend", () => {
       "baseFetch must never execute when DNS resolves private IP",
     );
   });
+
+  it("briefing_get and inbox_list display human campaign names instead of raw campaignId", async () => {
+    const nowMs = 1_700_000_001_000;
+    const sql = await createTestPgSql();
+    await migrateControlDb(sql);
+    const pluginSql = await createPluginSql(sql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+    const state = {
+      runs: {
+        run_a: {
+          runId: "run_a",
+          campaignId: "cmp_aaa111",
+          status: "running",
+          mode: "metric",
+          config: {},
+        },
+        run_b: {
+          runId: "run_b",
+          campaignId: "cmp_bbb222",
+          campaignRevision: 2,
+          campaignYaml: "name: inline-yaml-campaign\nmode: goal\n",
+          status: "running",
+          mode: "goal",
+          config: {},
+        },
+      },
+      needs: {
+        need_a: {
+          needId: "need_a",
+          runId: "run_a",
+          kind: "approval",
+          status: "open",
+          summary: "Approve candidate #4",
+          openedAt: 1_700_000_000_000,
+        },
+      },
+    } as unknown as ControlState;
+
+    const plugin = createThermyPlugin({
+      getState: () => state,
+      getCampaignNames: async () => new Map([["cmp_aaa111", "matmul-fp8-bench"]]),
+      getDoor: () => door,
+      now: () => nowMs,
+    });
+    await host.load({
+      manifest: plugin.manifest,
+      setup: plugin.setup,
+      sql: pluginSql,
+    });
+    try {
+      const ownerCtx = {
+        principalId: "owner:admin",
+        grant: makeGrant(),
+        nowMs,
+      };
+      const briefing = (await door.execute("thermy.briefing_get", {}, ownerCtx)) as {
+        highlights: Array<{ kind: string; id: string; title: string; detail: string }>;
+      };
+      const runA = briefing.highlights.find((h) => h.kind === "run" && h.id === "run_a");
+      const runB = briefing.highlights.find((h) => h.kind === "run" && h.id === "run_b");
+      const needA = briefing.highlights.find((h) => h.id === "need_a");
+      assert.equal(runA?.title, "matmul-fp8-bench");
+      assert.equal(runB?.title, "inline-yaml-campaign");
+      assert.equal(needA?.detail, "matmul-fp8-bench · Approval");
+
+      const inbox = (await door.execute("thermy.inbox_list", { filter: "inbox" }, ownerCtx)) as {
+        items: Array<{ id: string; campaignName: string; footnote: string }>;
+      };
+      assert.equal(inbox.items[0]?.campaignName, "matmul-fp8-bench");
+      assert.ok(inbox.items[0]?.footnote.startsWith("matmul-fp8-bench · "));
+    } finally {
+      await host.unload("thermy");
+    }
+  });
 });

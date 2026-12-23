@@ -9330,6 +9330,12 @@ export async function bootControlRuntime(
               }
               return recordRef.getState();
             },
+            getCampaignNames: async () => {
+              const rows = await sql<{ campaign_id: string; name: string }>`
+                SELECT campaign_id, name FROM thermite_campaigns
+              `;
+              return new Map(rows.map((r) => [r.campaign_id, r.name]));
+            },
             getDoor: () => doorRef,
             providerStore,
             ...(server?.providerAuthCoordinator

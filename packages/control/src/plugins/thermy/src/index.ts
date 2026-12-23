@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import type { ControlState, NeedResolution, NeedState, RunState } from "@thermite/core/machine";
 import * as P from "@thermite/core/plugin";
@@ -52,6 +53,7 @@ export function isEnvTruthy(value: string | undefined): boolean {
 
 export type ThermyPluginOptions = Readonly<{
   getState?: () => ControlState;
+  getCampaignNames?: () => Promise<ReadonlyMap<string, string>>;
   getDoor?: () => DoorExecutor | null;
   providerStore?: ProviderStore;
   authCoordinator?: ProviderAuthCoordinator;
@@ -196,9 +198,29 @@ function readProviderDefaultModel(provider: ProviderRecord | undefined): string 
   return typeof catFirst === "string" && catFirst.trim() ? catFirst.trim() : undefined;
 }
 
+function resolveRunCampaignName(
+  run: RunState | undefined,
+  fallbackId: string,
+  campaignNames?: ReadonlyMap<string, string>,
+): string {
+  if (run) {
+    const runParsed =
+      run.campaignYaml !== undefined ? parseCampaignYaml(run.campaignYaml) : undefined;
+    if (run.campaignRevision && run.campaignRevision > 0 && runParsed?.manifest?.name) {
+      return runParsed.manifest.name;
+    }
+    const fromTable = campaignNames?.get(run.campaignId);
+    if (fromTable?.trim()) return fromTable.trim();
+    if (runParsed?.manifest?.name) return runParsed.manifest.name;
+    if (run.campaignId) return run.campaignId;
+  }
+  return fallbackId;
+}
+
 function buildInboxItemsFromState(
   state: ControlState | undefined,
   overlays: ReadonlyMap<string, InboxStateRow>,
+  campaignNames?: ReadonlyMap<string, string>,
 ) {
   if (!state) return [];
   const items: Array<{
@@ -225,7 +247,7 @@ function buildInboxItemsFromState(
 
   for (const need of Object.values(state.needs)) {
     const run = state.runs[need.runId];
-    const campaignName = run?.campaignId ?? need.runId;
+    const campaignName = resolveRunCampaignName(run, need.runId, campaignNames);
     const id = need.needId;
     const ov = overlays.get(id);
     const isResolved = need.status !== "open";
@@ -262,6 +284,7 @@ function buildBriefing(
   unreadInboxCount: number,
   pendingAsksCount: number,
   nowMs: number,
+  campaignNames?: ReadonlyMap<string, string>,
 ) {
   const runs: RunState[] = state ? Object.values(state.runs) : [];
   const activeRuns = runs.filter(
@@ -281,6 +304,7 @@ function buildBriefing(
 
   for (const need of openNeeds.slice(0, 4)) {
     const run = state?.runs[need.runId];
+    const campaignName = resolveRunCampaignName(run, need.runId, campaignNames);
     const kind =
       need.kind === "approval" || need.kind === "audit_hold"
         ? "promotion"
@@ -290,16 +314,17 @@ function buildBriefing(
     highlights.push({
       kind,
       id: need.needId,
-      title: need.summary || `${needKindLabel(need.kind)} on ${need.runId}`,
-      detail: `${run?.campaignId ?? need.runId} · ${needKindLabel(need.kind)}`,
+      title: need.summary || `${needKindLabel(need.kind)} on ${campaignName}`,
+      detail: `${campaignName} · ${needKindLabel(need.kind)}`,
       href: "#/plugins/inbox",
     });
   }
   for (const run of activeRuns.slice(0, 3)) {
+    const campaignName = resolveRunCampaignName(run, run.runId, campaignNames);
     highlights.push({
       kind: "run",
       id: run.runId,
-      title: run.campaignId || run.runId,
+      title: campaignName,
       detail: `Status: ${run.status}`,
       href: `#/runs/${encodeURIComponent(run.runId)}`,
     });
@@ -820,16 +845,23 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.briefing_get, async (_input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const [perms, overlays] = await Promise.all([
+        const [perms, overlays, campaignNames] = await Promise.all([
           backend.getPermissions(owner),
           loadInboxOverlays(owner),
+          opts.getCampaignNames?.().catch(() => undefined),
         ]);
-        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+        const inboxItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
         const unreadInboxCount = inboxItems.filter(
           (i) => i.status === "open" && i.unread && !i.archived,
         ).length;
         const pendingAsksCount = perms.asks.filter((a) => a.state === "open").length;
-        return buildBriefing(opts.getState?.(), unreadInboxCount, pendingAsksCount, now());
+        return buildBriefing(
+          opts.getState?.(),
+          unreadInboxCount,
+          pendingAsksCount,
+          now(),
+          campaignNames,
+        );
       }),
 
       definePluginAction(THERMY_PLUGIN_ACTIONS.sessions_list, async (input, ctx) => {
@@ -1075,8 +1107,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       definePluginAction(THERMY_PLUGIN_ACTIONS.inbox_list, async (input, ctx) => {
         assertNotThermyOrInternalActor(ctx.actor);
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
-        const overlays = await loadInboxOverlays(owner);
-        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays);
+        const [overlays, campaignNames] = await Promise.all([
+          loadInboxOverlays(owner),
+          opts.getCampaignNames?.().catch(() => undefined),
+        ]);
+        const allItems = buildInboxItemsFromState(opts.getState?.(), overlays, campaignNames);
         const unreadCount = allItems.filter(
           (i) => i.status === "open" && i.unread && !i.archived,
         ).length;

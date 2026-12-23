@@ -747,6 +747,10 @@ const loadDevThermyPlugin = async () => {
   const thermyDatabaseUrl = process.env.THERMITE_THERMY_DATABASE_URL?.trim() || undefined;
   const thermyPlugin = createThermyPlugin({
     getState: () => ctl.record.getState(),
+    getCampaignNames: async () => {
+      const rows = await sql`SELECT campaign_id, name FROM thermite_campaigns`;
+      return new Map(rows.map((r) => [String(r.campaign_id), String(r.name)]));
+    },
     getDoor: () => doorRef,
     ...(providerStoreRef ? { providerStore: providerStoreRef } : {}),
     ...(providerAuthCoordRef ? { authCoordinator: providerAuthCoordRef } : {}),
