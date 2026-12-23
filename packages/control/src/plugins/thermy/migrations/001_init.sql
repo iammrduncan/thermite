@@ -43,3 +43,9 @@ CREATE TABLE IF NOT EXISTS profile_owners (
   owner_principal_id TEXT NOT NULL UNIQUE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

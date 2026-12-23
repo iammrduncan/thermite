@@ -507,6 +507,31 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 `;
               },
             },
+            defaultBotPluginsSeed: {
+              load: async () => {
+                const [row] = await sql<{ value: string }>`
+                  SELECT value FROM meta WHERE key = 'seeded_default_bot_plugins' LIMIT 1
+                `;
+                if (!row?.value) return [];
+                try {
+                  const parsed = JSON.parse(row.value);
+                  return Array.isArray(parsed)
+                    ? parsed.filter((s): s is string => typeof s === "string")
+                    : [];
+                } catch {
+                  return [];
+                }
+              },
+              save: async (slugs) => {
+                await sql`
+                  INSERT INTO meta (key, value, updated_at)
+                  VALUES ('seeded_default_bot_plugins', ${JSON.stringify(slugs)}, NOW())
+                  ON CONFLICT (key) DO UPDATE SET
+                    value = EXCLUDED.value,
+                    updated_at = NOW()
+                `;
+              },
+            },
             onLog: (m) => t.log(m),
             now,
           })

@@ -982,8 +982,19 @@ export function App() {
   }
 
   const visiblePluginTabs = pluginTabs.filter(isPluginTabVisibleInNav);
-  const primaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection === "primary");
-  const secondaryPluginTabs = visiblePluginTabs.filter((t) => t.navSection !== "primary");
+  const sortByNavOrder = (tabs: readonly PluginTabSpec[]) =>
+    [...tabs].sort((a, b) => (a.navOrder ?? 100) - (b.navOrder ?? 100));
+  const primaryPluginTabs = sortByNavOrder(
+    visiblePluginTabs.filter((t) => t.navSection === "primary"),
+  );
+  const beforeExplorerPluginTabs = sortByNavOrder(
+    visiblePluginTabs.filter((t) => t.navSection === "before-explorer"),
+  );
+  const secondaryPluginTabs = sortByNavOrder(
+    visiblePluginTabs.filter(
+      (t) => t.navSection !== "primary" && t.navSection !== "before-explorer",
+    ),
+  );
   const hidesHomeNeedsBadge = visiblePluginTabs.some((t) => t.hidesHomeNeedsBadge === true);
 
   return (
@@ -1020,6 +1031,13 @@ export function App() {
             label="Knowledge"
             chosen={route.kind === "knowledge"}
           />
+          {beforeExplorerPluginTabs.map((t) => (
+            <PluginNavLine
+              key={`p-${t.id}`}
+              tab={t}
+              chosen={route.kind === "plugin" && route.pluginId === t.id}
+            />
+          ))}
           <M.NavLine
             href="#/explorer"
             icon={ActivityIcon}

@@ -34,10 +34,13 @@ import {
   mapFxbotTurnToThermyTurn,
   mergeFxbotPluginCatalog,
   resolveBridgePluginDir,
+  resolveFxbotSdkVersion,
   resolveProviderBaseUrl,
   resolveThermyOwnerPrincipal,
+  seedDefaultBotPluginsForFx,
   stripThermyRouteContextPrefix,
   THERMY_AGENT_PRINCIPAL_ID,
+  THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   THERMY_MANAGED_SENTINEL_KEY,
   THERMY_PLUGIN_MANIFEST,
   ThermyChatStepSchema,
@@ -1935,5 +1938,84 @@ describe("Thermy bundled core plugin backend", () => {
     } finally {
       await host.unload("thermy");
     }
+  });
+
+  it("enables routines, pages, mermaid, and soul by default on fresh installs without re-enabling after user disable", async () => {
+    assert.deepEqual(
+      [...THERMY_DEFAULT_ENABLED_BOT_PLUGINS],
+      ["routines", "pages", "mermaid", "soul"],
+    );
+    assert.match(resolveFxbotSdkVersion(), /^\d+\.\d+\.\d+/);
+
+    // 1. StubThermyBackend starts with routines, pages, mermaid, soul installed & enabled.
+    const stub = createStubThermyBackend({ now: () => 1_700_000_000_000 });
+    const stubList = await stub.listBotPlugins();
+    for (const slug of THERMY_DEFAULT_ENABLED_BOT_PLUGINS) {
+      const item = stubList.find((p) => p.id === slug);
+      assert.equal(item?.installed, true, `${slug} should start installed`);
+      assert.equal(item?.enabled, true, `${slug} should start enabled`);
+    }
+
+    // 2. FxbotInProcessBackend one-shot seeder installs all 4 on fresh DB, skips on subsequent runs (even if disabled), and tolerates offline errors.
+    let seededStore: string[] = [];
+    let failSoulOnce = true;
+    const addedRefs: string[] = [];
+    const installed: Array<{ id: string; name: string; kind: "package"; enabled: boolean }> = [];
+    const fakeFx = {
+      plugins: {
+        list: async () => installed,
+        preview: async (ref: { repo: string }) => {
+          if (ref.repo.endsWith("/soul") && failSoulOnce) {
+            failSoulOnce = false;
+            throw new Error("simulated offline error");
+          }
+          return { hash: `hash_${ref.repo}`, name: ref.repo.split("/").pop() ?? "", needs: [] };
+        },
+        add: async (ref: { repo: string }, hash: string) => {
+          assert.equal(hash, `hash_${ref.repo}`);
+          const slug = ref.repo.split("/").pop() ?? "";
+          addedRefs.push(slug);
+          installed.push({ id: `id_${slug}`, name: slug, kind: "package", enabled: true });
+          return { id: `id_${slug}`, name: slug, enabled: true, status: "running" };
+        },
+      },
+    } as unknown as Parameters<typeof seedDefaultBotPluginsForFx>[0]["fx"];
+
+    // First run (fresh install): routines, pages, mermaid succeed; soul transiently fails (deferred).
+    const first = await seedDefaultBotPluginsForFx({
+      fx: fakeFx,
+      loadSeeded: async () => seededStore,
+      saveSeeded: async (s) => {
+        seededStore = [...s];
+      },
+    });
+    assert.deepEqual(first, ["routines", "pages", "mermaid"]);
+    assert.deepEqual(seededStore.sort(), ["mermaid", "pages", "routines"]);
+
+    // User disables routines: subsequent restart must NOT re-add routines, while still finishing deferred soul!
+    const firstInstalled = installed[0];
+    assert.ok(firstInstalled);
+    firstInstalled.enabled = false;
+    const second = await seedDefaultBotPluginsForFx({
+      fx: fakeFx,
+      loadSeeded: async () => seededStore,
+      saveSeeded: async (s) => {
+        seededStore = [...s];
+      },
+    });
+    assert.deepEqual(second, ["soul"]);
+    assert.deepEqual(seededStore.sort(), ["mermaid", "pages", "routines", "soul"]);
+    assert.equal(installed[0]?.enabled, false, "disabled routines stays disabled across restart");
+
+    // Third run: nothing left to seed.
+    const third = await seedDefaultBotPluginsForFx({
+      fx: fakeFx,
+      loadSeeded: async () => seededStore,
+      saveSeeded: async (s) => {
+        seededStore = [...s];
+      },
+    });
+    assert.deepEqual(third, []);
+    assert.deepEqual(addedRefs, ["routines", "pages", "mermaid", "soul"]);
   });
 });

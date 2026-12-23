@@ -27,6 +27,13 @@ export const THERMY_ALLOWED_BOT_PLUGINS: ReadonlySet<string> = new Set([
   "console",
 ]);
 
+export const THERMY_DEFAULT_ENABLED_BOT_PLUGINS: readonly string[] = [
+  "routines",
+  "pages",
+  "mermaid",
+  "soul",
+] as const;
+
 export const THERMY_BLOCKED_BOT_PLUGINS: ReadonlySet<string> = new Set([
   "web-pairing",
   "computer",
@@ -428,10 +435,15 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
   const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
   const library = new Map<string, StoredLibrary>();
-  const pluginInstalled = new Set<string>(["permissions", "thermite-bridge"]);
+  const pluginInstalled = new Set<string>([
+    "permissions",
+    "thermite-bridge",
+    ...THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
+  ]);
   const pluginEnabled = new Map<string, boolean>([
     ["permissions", true],
     ["thermite-bridge", true],
+    ...THERMY_DEFAULT_ENABLED_BOT_PLUGINS.map((slug): [string, boolean] => [slug, true]),
   ]);
   const listeners = new Set<{
     ownerPrincipalId: string;

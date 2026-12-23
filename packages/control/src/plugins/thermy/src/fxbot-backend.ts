@@ -10,6 +10,7 @@ import type { SecretsStore } from "../../../secrets.ts";
 import {
   DEFAULT_ALLOWLISTED_PLUGIN_CATALOG,
   isAllowedBotPlugin,
+  THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   type ThermyBackend,
   type ThermyBotPluginItem,
   type ThermyChatStep,
@@ -112,9 +113,98 @@ export type FxbotInProcessBackendOptions = Readonly<{
     list: () => Promise<Array<{ profileId: string; ownerPrincipalId: string }>>;
     save: (profileId: string, ownerPrincipalId: string) => Promise<void>;
   }>;
+  defaultBotPluginsSeed?: Readonly<{
+    load: () => Promise<readonly string[]>;
+    save: (slugs: readonly string[]) => Promise<void>;
+    slugs?: readonly string[];
+  }>;
   onLog?: (msg: string) => void;
   now?: () => number;
 }>;
+
+export function resolveFxbotSdkVersion(): string {
+  try {
+    const pkg = requireFromHere("@iammrduncan/fxbot-sdk/package.json") as { version?: unknown };
+    if (typeof pkg?.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version.trim())) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fall back to the pinned SDK minor version when package.json cannot be resolved.
+  }
+  return "0.18.0";
+}
+
+export async function seedDefaultBotPluginsForFx(params: {
+  fx: Pick<Fxbot, "plugins">;
+  slugs?: readonly string[];
+  loadSeeded?: () => Promise<readonly string[]>;
+  saveSeeded?: (slugs: readonly string[]) => Promise<void>;
+  isClosed?: () => boolean;
+  onLog?: (msg: string) => void;
+}): Promise<string[]> {
+  const desired = (params.slugs ?? THERMY_DEFAULT_ENABLED_BOT_PLUGINS)
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && isAllowedBotPlugin(s));
+  if (desired.length === 0 || params.isClosed?.()) return [];
+
+  const seeded = new Set<string>(
+    (await params.loadSeeded?.().catch(() => [] as readonly string[])) ?? [],
+  );
+  const missing = desired.filter((slug) => !seeded.has(slug));
+  if (missing.length === 0) return [];
+
+  const installedNames = new Set(
+    (await params.fx.plugins.list().catch(() => []))
+      .filter((p) => p.kind === "package")
+      .map((p) => p.name.trim().toLowerCase()),
+  );
+
+  const newlyInstalled: string[] = [];
+  let changed = false;
+
+  for (const slug of missing) {
+    if (params.isClosed?.()) break;
+    if (installedNames.has(slug)) {
+      seeded.add(slug);
+      changed = true;
+      continue;
+    }
+    try {
+      const ref = { repo: `iammrduncan/fxbot/plugins/${slug}`, from: "fxbot" as const };
+      const preview = await params.fx.plugins.preview(ref);
+      if ("error" in preview && preview.error) {
+        params.onLog?.(`default bot plugin "${slug}" skipped: ${preview.error}`);
+        continue;
+      }
+      if ("needs" in preview && Array.isArray(preview.needs)) {
+        const missingNeeds = preview.needs
+          .filter((n) => !n.optional && !n.added)
+          .map((n) => n.name);
+        if (missingNeeds.length > 0) {
+          params.onLog?.(
+            `default bot plugin "${slug}" skipped: missing required plugins ${missingNeeds.join(", ")}`,
+          );
+          continue;
+        }
+      }
+      await params.fx.plugins.add(ref, preview.hash);
+      seeded.add(slug);
+      newlyInstalled.push(slug);
+      changed = true;
+    } catch (err) {
+      params.onLog?.(
+        `default bot plugin "${slug}" auto-install deferred: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  if (changed) {
+    await params
+      .saveSeeded?.([...seeded])
+      .catch((err) => params.onLog?.(`default bot plugins seed save warning: ${String(err)}`));
+  }
+  return newlyInstalled;
+}
 
 export function resolvePermissionsPluginDir(): string[] {
   try {
@@ -662,6 +752,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
   let fxInstance: Fxbot | null = null;
   let defaultProfileId: string | null = null;
   let bridgeHandle: FxbotBridgeHandle | null = null;
+  let seedDefaultPluginsPromise: Promise<void> | null = null;
   let closed = false;
 
   const ownerProfileIds = new Map<string, string>();
@@ -816,6 +907,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           const fx = await createFxbot({
             databaseUrl: opts.databaseUrl,
             secretKey: derivedKey,
+            version: resolveFxbotSdkVersion(),
             ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
             backupBeforeMigrate: false,
             watchPluginDirs: false,
@@ -872,6 +964,20 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           }
 
           await ensureAskDefaultMode(fx, profile.id);
+          if (!seedDefaultPluginsPromise && opts.defaultBotPluginsSeed) {
+            seedDefaultPluginsPromise = seedDefaultBotPluginsForFx({
+              fx,
+              ...(opts.defaultBotPluginsSeed.slugs
+                ? { slugs: opts.defaultBotPluginsSeed.slugs }
+                : {}),
+              loadSeeded: opts.defaultBotPluginsSeed.load,
+              saveSeeded: opts.defaultBotPluginsSeed.save,
+              isClosed: () => closed,
+              onLog: log,
+            })
+              .then(() => undefined)
+              .catch((err) => log(`default bot plugins seed warning: ${String(err)}`));
+          }
           return fx;
         } finally {
           delete g[BRIDGE_GLOBAL_SYMBOL];
@@ -1849,6 +1955,18 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
 
     async listBotPlugins(): Promise<ThermyBotPluginItem[]> {
       const { fx } = await ensureFx();
+      if (seedDefaultPluginsPromise) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          seedDefaultPluginsPromise,
+          new Promise<void>((r) => {
+            timer = setTimeout(r, 8_000);
+            timer.unref?.();
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      }
       const installed = await fx.plugins.list();
       return mergeFxbotPluginCatalog(
         installed.map((p) => ({
@@ -1913,6 +2031,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         ...(opts.llmBridge.resolveHost ? { resolveHost: opts.llmBridge.resolveHost } : {}),
       });
       const updated = await fx.plugins.change(target.id, { enabled });
+      if (!enabled && opts.defaultBotPluginsSeed && target.kind === "package") {
+        const slug = target.name.trim().toLowerCase();
+        void opts.defaultBotPluginsSeed
+          .load()
+          .then((existingSlugs) => {
+            if (existingSlugs.includes(slug)) return;
+            return opts.defaultBotPluginsSeed?.save([...existingSlugs, slug]);
+          })
+          .catch(() => undefined);
+      }
       return { pluginId: updated.id, enabled: updated.enabled, status: updated.status };
     },
 

@@ -1106,5 +1106,31 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       /"done",\s*"error"/,
       "H2: Thermy SSE EventSource must listen to done and error events",
     );
+
+    // Sidebar ordering: Inbox (10) -> Thermy (20) -> Notebooks (30) above Compute; Dashboards (10) above Explorer.
+    const notebooksSrc = readFileSync(
+      new URL("../../control/src/plugins/notebooks/ui/client.mjs", import.meta.url),
+      "utf8",
+    );
+    const dashboardsSrc = readFileSync(
+      new URL("../../control/src/plugins/dashboards/ui/client.mjs", import.meta.url),
+      "utf8",
+    );
+    assert.match(
+      clientSrc,
+      /id:\s*"inbox"[\s\S]{0,200}navSection:\s*"primary"[\s\S]{0,60}navOrder:\s*10/,
+    );
+    assert.match(
+      clientSrc,
+      /id:\s*"thermy"[\s\S]{0,200}navSection:\s*"primary"[\s\S]{0,60}navOrder:\s*20/,
+    );
+    assert.match(
+      notebooksSrc,
+      /id:\s*TAB_ID[\s\S]{0,200}navSection:\s*"primary"[\s\S]{0,60}navOrder:\s*30/,
+    );
+    assert.match(
+      dashboardsSrc,
+      /id:\s*TAB_ID[\s\S]{0,200}navSection:\s*"before-explorer"[\s\S]{0,60}navOrder:\s*10/,
+    );
   });
 });

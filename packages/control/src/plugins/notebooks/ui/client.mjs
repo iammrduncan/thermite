@@ -3953,6 +3953,8 @@ export function registerNotebooksUi(runtime) {
       label: "Notebooks",
       pluginName: PLUGIN_NAME,
       icon: icons.NotebookPen,
+      navSection: "primary",
+      navOrder: 30,
       layout: "workbench",
       showInNav: true,
       render: (ctx) => h(Workbench, ctx),

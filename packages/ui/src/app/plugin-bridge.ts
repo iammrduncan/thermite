@@ -31,7 +31,8 @@ export type PluginTabSpec = {
   icon?: ComponentType<{ className?: string }>;
   iconNode?: ReactNode;
   endComponent?: ComponentType;
-  navSection?: "primary" | "plugins";
+  navSection?: "primary" | "before-explorer" | "plugins";
+  navOrder?: number;
   suppressesCorner?: boolean;
   hidesHomeNeedsBadge?: boolean;
   composerSelector?: string;

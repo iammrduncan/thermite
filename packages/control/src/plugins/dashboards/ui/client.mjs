@@ -3394,6 +3394,8 @@ export function registerDashboardsUi(runtime) {
     label: "Dashboards",
     pluginName: PLUGIN_NAME,
     icon: icons.LayoutDashboard,
+    navSection: "before-explorer",
+    navOrder: 10,
     layout: "workbench",
     showInNav: true,
     render: (ctx) => rt.React.createElement(Workbench, ctx),
