@@ -1937,10 +1937,146 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     assert.match(clientSrc, /pendingOverlayScope/);
     assert.match(clientSrc, /"\/compact"/);
     assert.match(clientSrc, /"\/fresh"/);
+    assert.match(clientSrc, /"\/clear"/);
+    assert.match(clientSrc, /"\/new"/);
+    assert.match(clientSrc, /"\/stop"/);
+    assert.match(clientSrc, /ArrowDown/);
+    assert.match(clientSrc, /ArrowUp/);
     assert.doesNotMatch(
       clientSrc,
       /compactProvider|compactModel/,
       "Decision #1: compactProvider/compactModel stay API/CLI-only, never rendered in client.mjs",
     );
+    assert.doesNotMatch(
+      clientSrc,
+      /Minimum estimated tokens before idle compaction triggers\. Default 30000; set 0 to disable/,
+      "Min tokens must match fxbot-sdk 1000..1000000 (never claim 0 disables)",
+    );
+  });
+
+  it("handles resolveAsk overlay reload, async fxbot streamingSessionId retention, cold run:<id> matching, clean /clear & /fresh notices, and Home slash commands", async () => {
+    const loadedSessionIds: string[] = [];
+    let asyncRaceSessionTurns: Array<Record<string, unknown>> = [];
+
+    const { rt, pluginCalls } = makeMockRuntime({
+      sessionsListHandler: (rawBody) => {
+        const scopeKind = (rawBody as { scopeKind?: string } | undefined)?.scopeKind;
+        if (scopeKind === "campaign") {
+          return [
+            {
+              id: "sess_canon_camp",
+              title: "Canonical Camp",
+              updatedAt: "2026-12-23T00:00:00Z",
+              current: true,
+              scopeKind: "campaign",
+              scopeId: "cmp_canonical_1",
+              runId: "run_deep_1",
+              turnCount: 2,
+            },
+          ];
+        }
+        return [];
+      },
+      sessionGetHandler: (sid) => {
+        loadedSessionIds.push(sid);
+        return {
+          id: sid,
+          title: "Session",
+          updatedAt: "2026-12-23T00:00:00Z",
+          current: true,
+          turns: sid === "sess_async_fxbot" ? asyncRaceSessionTurns : [],
+        };
+      },
+      sendHandler: (rawBody) => {
+        const text = String((rawBody as { text?: string } | undefined)?.text ?? "");
+        if (text.startsWith("/clear")) {
+          return {
+            sessionId: "sess_cleared_2",
+            messageId: "msg_clr",
+            handled: true,
+            movedFromSessionId: "sess_1",
+          };
+        }
+        return { sessionId: "sess_async_fxbot", messageId: "msg_async_1" };
+      },
+    });
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      // 1. Cold deep-link with scopeId = "run:run_deep_1" matches canonicalized session via runId
+      const coldScope = ThermyUiClient.resolveOverlayScope({
+        kind: "run",
+        hash: "#/runs/run_deep_1",
+        label: "run_deep_1",
+        runId: "run_deep_1",
+      });
+      assert.equal(coldScope.scopeId, "run:run_deep_1");
+      await store.syncOverlayScope(coldScope);
+      assert.equal(
+        store.getState().overlaySessionId,
+        "sess_canon_camp",
+        "cold deep-link must match canonicalized campaign session via runId",
+      );
+
+      // 2. Async fxbot send where GET /sessions/:id races ahead of turn_start (turns: [])
+      // MUST preserve streamingSessionId AND optimistic turn instead of clearing Stop / overlay pin
+      asyncRaceSessionTurns = [];
+      await store.sendMessage("Analyze frontier variance", { target: "workbench" });
+      assert.equal(
+        store.getState().streamingSessionId,
+        "sess_async_fxbot",
+        "streamingSessionId must remain set when loadSession races ahead of async fxbot turn_start",
+      );
+      const asyncDetail = (
+        store.getState().sessionDetails as Record<string, { turns?: Array<{ id: string }> }>
+      ).sess_async_fxbot;
+      assert.ok(
+        asyncDetail?.turns?.some((t) => t.id === "msg_async_1"),
+        "optimistic turn must be preserved when loadSession returns [] before turn_start",
+      );
+
+      // 3. resolveAsk reloads BOTH activeSessionId and overlaySessionId (and ask.sessionId)
+      loadedSessionIds.length = 0;
+      store.update({
+        activeSessionId: "sess_wb_active",
+        overlaySessionId: "sess_overlay_active",
+        permissions: {
+          mode: "ask",
+          asks: [
+            {
+              id: "ask_ov_1",
+              sessionId: "sess_overlay_active",
+              tool: "thermite_runs_pause",
+              input: {},
+              state: "open",
+            },
+          ],
+          rules: [],
+        },
+      });
+      await store.resolveAsk("ask_ov_1", "once");
+      assert.ok(loadedSessionIds.includes("sess_wb_active"));
+      assert.ok(
+        loadedSessionIds.includes("sess_overlay_active"),
+        "resolveAsk must reload overlaySessionId too",
+      );
+
+      // 4. Clean /clear must NOT stamp compactedSessionIds
+      await store.sendMessage("/clear", { target: "workbench", sessionId: "sess_1" });
+      const compactedMap = store.getState().compactedSessionIds as Record<string, unknown>;
+      assert.equal(
+        compactedMap.sess_cleared_2,
+        undefined,
+        "/clear must not mark session as compacted",
+      );
+      assert.ok(
+        pluginCalls.some(
+          (c) =>
+            c.actionName === "thermy.send" && (c.rawBody as { text?: string })?.text === "/clear",
+        ),
+      );
+    } finally {
+      store.dispose();
+    }
   });
 });

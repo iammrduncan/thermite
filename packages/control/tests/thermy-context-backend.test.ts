@@ -15,6 +15,7 @@ import {
   buildCampaignCompactionTranscript,
   buildThermyProviderBaseUrl,
   composeThermyRuntimeInstructions,
+  createFxbotInProcessBackend,
   createStubThermyBackend,
   createThermyDocsIndex,
   createThermyDoorBridge,
@@ -22,23 +23,30 @@ import {
   createThermyPlugin,
   DEFAULT_THERMY_SOUL,
   extractUlidTimestampMs,
+  type FxbotSessionMetaRecord,
   formatThermyRouteContextPrefix,
   isStaleEmptyPluginSession,
   parseThermySlashCommand,
   resolveBridgePluginDir,
+  safeUtf16Slice,
   seedDefaultBotPluginsForFx,
+  shapeThermyToolOutput,
   stripThermyRouteContextPrefix,
+  summarizeThermyToolSchema,
   THERMY_AGENT_PRINCIPAL_ID,
   THERMY_DOCS_MANIFEST,
   THERMY_EXCLUDED_ACTIONS,
+  THERMY_PLUGIN_ACTIONS,
   THERMY_TOOL_OUTPUT_MAX_BYTES,
   THERMY_UNTRUSTED_DATA_NOTICE,
+  type ThermyStreamEvent,
   validateUiNavigationCommand,
 } from "../src/plugins/thermy/src/index.ts";
 import { createWebPlugin } from "../src/plugins/web/src/index.ts";
 import { createProviderModelCache } from "../src/providers/cache.ts";
 import type { ProviderRecord, ProviderStore } from "../src/providers/store.ts";
 import { createPluginSql } from "../src/record/pg.ts";
+import type { SecretsStore } from "../src/secrets.ts";
 import type { LlmExchangeStore } from "../src/telemetry/llm-store.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -1505,5 +1513,884 @@ describe("Thermy Context Backend: 002 migration, Soul/Compaction config, Skills,
     });
     assert.deepEqual(seededOffline, []);
     assert.equal(previewCalled, false);
+
+    // 6. Slash command parser covers /compact, /fresh, /clear, /new, and /stop
+    assert.deepEqual(parseThermySlashCommand("/clear"), { kind: "clear", next: "" });
+    assert.deepEqual(parseThermySlashCommand("/clear   check run_a "), {
+      kind: "clear",
+      next: "check run_a",
+    });
+    assert.deepEqual(parseThermySlashCommand("/new start fresh topic"), {
+      kind: "clear",
+      next: "start fresh topic",
+    });
+    assert.deepEqual(parseThermySlashCommand("/stop"), { kind: "stop" });
+  });
+});
+
+describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, preflight, UTF-16 & direct FxbotInProcessBackend", () => {
+  it("preserves nullable types on all 5 summarized runs.* schemas, enforces screen_read & preflight scope/offline, bounds clientScreens, handles pre-abort/sync dispatch, and slices UTF-16 safely", async () => {
+    // 1. Nullable Zod v4 scalar arrays & nullable object branches on summarized runs.* actions
+    const updateCampAction = CORE_ACTIONS.find((a) => a.name === "runs.update_campaign");
+    const updateCfgAction = CORE_ACTIONS.find((a) => a.name === "runs.update_config");
+    const confirmBootAction = CORE_ACTIONS.find((a) => a.name === "runs.confirm_bootstrap");
+    assert.ok(updateCampAction && updateCfgAction && confirmBootAction);
+
+    const campSchema = summarizeThermyToolSchema("runs.update_campaign", updateCampAction.input);
+    const campPatchProps = ((campSchema.properties as Record<string, Record<string, unknown>>).patch
+      ?.properties ?? {}) as Record<string, Record<string, unknown>>;
+    assert.deepEqual(
+      campPatchProps.reviewPanel?.type,
+      ["boolean", "null"],
+      "Zod v4 boolean|null must stay ['boolean', 'null'] (never 'object')",
+    );
+    assert.deepEqual(campPatchProps.requireRemotePush?.type, ["boolean", "null"]);
+    assert.deepEqual(campPatchProps.objective?.type, ["string", "null"]);
+    assert.deepEqual(campPatchProps.limits?.type, ["object", "null"]);
+
+    const bootSchema = summarizeThermyToolSchema("runs.confirm_bootstrap", confirmBootAction.input);
+    const bootProps = bootSchema.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(bootProps.runtime?.type, ["object", "null"]);
+
+    const cfgSchema = summarizeThermyToolSchema("runs.update_config", updateCfgAction.input);
+    const cfgPatchProps = ((cfgSchema.properties as Record<string, Record<string, unknown>>).patch
+      ?.properties ?? {}) as Record<string, Record<string, unknown>>;
+    assert.deepEqual(cfgPatchProps.goalWipRepairLimit?.type, ["integer", "null"]);
+
+    // 2. UTF-16 lone high surrogate protection across safeUtf16Slice & diff/artifact/budget truncation
+    const prefix = "a".repeat(10);
+    const emoji = "\uD83D\uDE80"; // 🚀 surrogate pair
+    const sliced = safeUtf16Slice(`${prefix}${emoji}tail`, 11);
+    assert.equal(sliced, prefix, "must strip trailing unpaired high surrogate");
+    assert.equal(safeUtf16Slice(`${prefix}${emoji}tail`, 12), `${prefix}${emoji}`);
+    const bigDiff = `${"x".repeat(16_383)}${emoji}end`;
+    const shapedDiff = shapeThermyToolOutput("attempts.diff", {
+      diffText: bigDiff,
+      files: ["a.ts"],
+    }) as { diffText: string; truncated?: boolean };
+    assert.equal(shapedDiff.truncated, true);
+    const lastChar = shapedDiff.diffText.charCodeAt(shapedDiff.diffText.length - 1);
+    assert.ok(
+      lastChar < 0xd800 || lastChar > 0xdbff,
+      "diffText must not end on unpaired surrogate",
+    );
+
+    // 3. screen_read PolicyGrant + PolicyScope, preflight deferScopeToHandler + offlineMode, clientScreens LRU + eviction, pre-abort & sync dispatch
+    let offline = false;
+    const webSearchAction = defineAction({
+      name: "web.search",
+      summary: "Web search",
+      capability: "web:search",
+      idempotent: true,
+      http: { method: "POST", path: "/v1/plugins/web/search" },
+      input: z.object({ query: z.string() }),
+      output: z.object({ results: z.array(z.unknown()) }),
+    });
+    const door = createDoorExecutor({
+      actions: [...Object.values(CORE_ACTIONS), webSearchAction],
+      handlers: {},
+      installedPluginPrefixes: ["web", "thermy"],
+    });
+
+    const bridge = createThermyDoorBridge({ door, isOfflineMode: () => offline });
+    const scopedCampA = createGrantFromProfile({
+      profile: "operator",
+      id: "g-scoped-a",
+      label: "Scoped A",
+      grantedBy: "owner",
+      scope: { campaignIds: ["camp_alpha"], collectionIds: ["col_alpha"] },
+    });
+    const noRunsGrant = createGrantFromProfile({
+      profile: "viewer",
+      id: "g-no-runs",
+      label: "No runs:read",
+      grantedBy: "owner",
+    });
+    const noRunsRestricted: PolicyGrant = {
+      ...noRunsGrant,
+      excludedCapabilities: ["runs:read"],
+    };
+
+    // Screen read authz
+    bridge.setScreenContext(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      { path: "#/runs/run_beta", campaignId: "camp_beta", runId: "run_beta", surface: "corner" },
+    );
+    assert.equal(
+      bridge.authorizeScreenRead({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }).ok,
+      false,
+      "unbound screen_read must fail closed",
+    );
+    bridge.bindTurnGrant({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }, noRunsRestricted);
+    assert.equal(
+      bridge.authorizeScreenRead({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }).ok,
+      false,
+      "screen_read must require runs:read",
+    );
+    bridge.bindTurnGrant({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }, scopedCampA);
+    assert.equal(
+      bridge.authorizeScreenRead({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }).ok,
+      false,
+      "screen_read must reject out-of-scope campaignId",
+    );
+    bridge.setScreenContext(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      { path: "#/runs/run_a", campaignId: "camp_alpha", runId: "run_a", surface: "corner" },
+    );
+    assert.equal(
+      bridge.authorizeScreenRead({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }).ok,
+      true,
+      "screen_read succeeds for in-scope campaignId",
+    );
+
+    // preflightTool enforces deferScopeToHandler scope IDs (campaignIds on runs.list & collectionIds on kb.item_write) & offlineMode on web.*
+    const runOutOfScope = bridge.preflightTool(
+      "thermite_runs_list",
+      { campaignId: "camp_beta" },
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+    );
+    assert.equal(runOutOfScope.ok, false);
+    assert.match(runOutOfScope.ok ? "" : runOutOfScope.block, /Policy scope denied/i);
+
+    const colOnlyGrant = createGrantFromProfile({
+      profile: "operator",
+      id: "g-col-only",
+      label: "Col Only",
+      grantedBy: "owner",
+      scope: { collectionIds: ["col_alpha"] },
+    });
+    bridge.bindTurnGrant({ sessionId: "s_col", messageId: "m_col", botId: "b_col" }, colOnlyGrant);
+    const kbOutOfScope = bridge.preflightTool(
+      "thermite_kb_item_write",
+      { collectionId: "col_other", path: "notes/x.md", title: "X", content: "hi" },
+      { sessionId: "s_col", messageId: "m_col", botId: "b_col" },
+    );
+    assert.equal(kbOutOfScope.ok, false);
+    assert.match(kbOutOfScope.ok ? "" : kbOutOfScope.block, /Policy scope denied/i);
+
+    offline = true;
+    const webOffline = bridge.preflightTool(
+      "thermite_web_search",
+      { query: "thermite" },
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+    );
+    assert.equal(webOffline.ok, false);
+    assert.match(webOffline.ok ? "" : webOffline.block, /Offline Mode/i);
+    offline = false;
+
+    // clientScreens LRU cap (128) & evictClientContext
+    for (let i = 0; i < 140; i += 1) {
+      bridge.setClientContext("owner", `tab_${i}`, { view: { route: { path: `#/${i}` } } });
+    }
+    assert.equal(bridge.getClientContext("owner", "tab_0"), null, "oldest LRU entry evicted");
+    assert.ok(bridge.getClientContext("owner", "tab_139"), "newest entry retained");
+    bridge.evictClientContext("owner", "tab_139");
+    assert.equal(bridge.getClientContext("owner", "tab_139"), null, "explicit eviction works");
+
+    // dispatchUiCommand: pre-aborted signal never invokes dispatcher; synchronous ACK resolves cleanly
+    bridge.bindTurnClient(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      "owner",
+      "tab_1",
+    );
+    let dispatchCount = 0;
+    bridge.setUiCommandDispatcher((owner, clientId, commandId) => {
+      dispatchCount += 1;
+      // Synchronous ACK right inside dispatcher
+      bridge.resolveUiCommandResult(owner, {
+        commandId,
+        clientId,
+        ok: true,
+        view: { route: { kind: "run", runId: "run_a" }, run: { activeTab: "attempts" } },
+      });
+      return true;
+    });
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedRes = await bridge.dispatchUiCommand(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      { kind: "run.select_tab", tab: "attempts" },
+      { signal: preAborted.signal },
+    );
+    assert.equal(abortedRes.ok, false);
+    assert.equal(dispatchCount, 0, "pre-aborted signal must not dispatch");
+
+    const syncRes = await bridge.dispatchUiCommand(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      { kind: "run.select_tab", tab: "attempts" },
+    );
+    assert.equal(syncRes.ok, true, "synchronous dispatcher ACK must resolve cleanly");
+    assert.equal(dispatchCount, 1);
+
+    // 4. Compaction config bounds validation matches @iammrduncan/fxbot-sdk@0.18.0
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactMinutes: 0 }).success,
+      true,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactMinutes: 5 }).success,
+      true,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactMinutes: 1440 }).success,
+      true,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactMinutes: 3 }).success,
+      false,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactMinutes: 2000 }).success,
+      false,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactTokens: 0 }).success,
+      false,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactTokens: 999 }).success,
+      false,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactTokens: 1000 }).success,
+      true,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ idleCompactTokens: 1_000_000 }).success,
+      true,
+    );
+    assert.equal(
+      THERMY_PLUGIN_ACTIONS.config_update.input.safeParse({ compactModel: "a".repeat(201) })
+        .success,
+      false,
+    );
+  });
+
+  it("directly exercises createFxbotInProcessBackend: syncConfig bounds, persistent handoff across restart & ULID rollover, idle sweep, fx.stream 3rd arg, /clear /new /stop /compact /fresh & dynamic commands", async () => {
+    const BRIDGE_SYMBOL = Symbol.for("thermite.thermy.bridge");
+    let nowMs = 1_760_000_000_000;
+    let sessionCounter = 0;
+
+    const encodeUlidAt = (ms: number, seq: number): string => {
+      const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      let n = ms;
+      let ts = "";
+      for (let i = 0; i < 10; i += 1) {
+        ts = alphabet[n % 32] + ts;
+        n = Math.floor(n / 32);
+      }
+      return `wrun_${ts}${String(seq).padStart(16, "0")}`;
+    };
+
+    // Persistent session store shared across simulated Control restart
+    const persistedSessions = new Map<string, FxbotSessionMetaRecord>();
+    const sessionStore = {
+      getActiveScopedSession: async (
+        ownerPrincipalId: string,
+        scopeKind: "general" | "campaign" | "inbox",
+        scopeId: string,
+      ) => {
+        for (const row of persistedSessions.values()) {
+          if (
+            row.ownerPrincipalId === ownerPrincipalId &&
+            row.scopeKind === scopeKind &&
+            row.scopeId === scopeId &&
+            !row.supersededAt
+          ) {
+            return row;
+          }
+        }
+        return null;
+      },
+      getSessionMeta: async (sessionId: string) => persistedSessions.get(sessionId) ?? null,
+      listSessionMetas: async (
+        ownerPrincipalId: string,
+        q?: {
+          scopeKind?: "general" | "campaign" | "inbox";
+          scopeId?: string;
+          includeSuperseded?: boolean;
+        },
+      ) =>
+        [...persistedSessions.values()].filter((r) => {
+          if (r.ownerPrincipalId !== ownerPrincipalId) return false;
+          if (!q?.includeSuperseded && r.supersededAt) return false;
+          if (q?.scopeKind && r.scopeKind !== q.scopeKind) return false;
+          if (q?.scopeId !== undefined && r.scopeId !== q.scopeId) return false;
+          return true;
+        }),
+      upsertSessionMeta: async (row: {
+        sessionId: string;
+        ownerPrincipalId: string;
+        title: string;
+        inboxItemId?: string | null;
+        scopeKind: "general" | "campaign" | "inbox";
+        scopeId: string;
+        runId?: string | null;
+        compactedFrom?: string | null;
+        handoff?: string | null;
+        supersedeExistingActive?: boolean;
+      }) => {
+        const nowIso = new Date(nowMs).toISOString();
+        const prev = persistedSessions.get(row.sessionId);
+        if (!prev?.supersededAt && row.supersedeExistingActive && row.scopeKind !== "general") {
+          for (const existing of persistedSessions.values()) {
+            if (
+              existing.ownerPrincipalId === row.ownerPrincipalId &&
+              existing.scopeKind === row.scopeKind &&
+              existing.scopeId === row.scopeId &&
+              existing.sessionId !== row.sessionId &&
+              !existing.supersededAt
+            ) {
+              persistedSessions.set(existing.sessionId, { ...existing, supersededAt: nowIso });
+            }
+          }
+        }
+        persistedSessions.set(row.sessionId, {
+          sessionId: row.sessionId,
+          ownerPrincipalId: row.ownerPrincipalId,
+          title:
+            prev?.scopeKind && prev.scopeKind !== "general" && prev.title ? prev.title : row.title,
+          inboxItemId: row.inboxItemId ?? prev?.inboxItemId ?? null,
+          scopeKind: row.scopeKind,
+          scopeId: row.scopeId,
+          runId: row.runId ?? prev?.runId ?? null,
+          supersededAt: prev?.supersededAt ?? null,
+          compactedFrom:
+            row.compactedFrom !== undefined ? row.compactedFrom : (prev?.compactedFrom ?? null),
+          handoff: row.handoff !== undefined ? row.handoff : (prev?.handoff ?? null),
+          lastTurnAt: prev?.lastTurnAt ?? null,
+          approxTextBytes: prev?.approxTextBytes ?? 0,
+          createdAt: prev?.createdAt ?? nowIso,
+          updatedAt: nowIso,
+        });
+      },
+      clearSessionHandoff: async (sessionId: string) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) persistedSessions.set(sessionId, { ...prev, handoff: null });
+      },
+      supersedeSession: async (sessionId: string, ownerPrincipalId: string) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev && prev.ownerPrincipalId === ownerPrincipalId) {
+          persistedSessions.set(sessionId, {
+            ...prev,
+            supersededAt: new Date(nowMs).toISOString(),
+          });
+        }
+      },
+      recordTurnStats: async (sessionId: string, addedTextBytes: number) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) {
+          persistedSessions.set(sessionId, {
+            ...prev,
+            approxTextBytes: prev.approxTextBytes + addedTextBytes,
+            lastTurnAt: new Date(nowMs).toISOString(),
+          });
+        }
+      },
+      listIdleCampaignSessions: async (idleCutoffIso: string, minTextBytes: number) =>
+        [...persistedSessions.values()].filter(
+          (r) =>
+            r.scopeKind === "campaign" &&
+            !r.supersededAt &&
+            Boolean(r.lastTurnAt) &&
+            (r.lastTurnAt as string) < idleCutoffIso &&
+            r.approxTextBytes >= minTextBytes,
+        ),
+    };
+
+    const settingsUpdates: Array<Record<string, unknown>> = [];
+    const generalSends: Array<{ text: string; session?: string }> = [];
+    const scopedSends: Array<{ session: string; text: string }> = [];
+    const streamCalls: Array<{ profileId: string; cursor: number; targetSession?: string }> = [];
+    const cancelledScoped: string[] = [];
+    const stoppedGeneral: Array<string | undefined> = [];
+    const askCalls: Array<{ text: string }> = [];
+    let currentGeneralSession = "sess_gen_live_1";
+    const fxProviders: Array<{ id: string; name: string; baseUrl: string }> = [];
+    const scopedTurnsBySession = new Map<
+      string,
+      Array<{ messageId: string; text: string; reply: string }>
+    >();
+
+    const providers: Record<string, ProviderRecord> = {
+      "prov-main": {
+        id: "prov-main",
+        name: "Main",
+        kind: "openai",
+        apiShape: "openai_chat",
+        authKind: "api_key",
+        baseUrl: "https://api.openai.com/v1",
+        headers: {},
+        config: { defaultModel: "gpt-4o-mini", modelIds: ["gpt-4o-mini"] },
+        enabled: true,
+        hasSecret: true,
+        createdAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+      "prov-nomodel": {
+        id: "prov-nomodel",
+        name: "NoModel",
+        kind: "openai",
+        apiShape: "openai_chat",
+        authKind: "api_key",
+        baseUrl: "https://api.openai.com/v1",
+        headers: {},
+        config: {},
+        enabled: true,
+        hasSecret: true,
+        createdAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+    };
+    const providerStore = {
+      listProviders: async () => Object.values(providers),
+      getProvider: async (id: string) => providers[id] ?? null,
+      resolveCredentials: async () => ({ apiKey: "sk-test" }),
+    } as unknown as ProviderStore;
+
+    const secrets = {
+      deriveSubkey: () => Buffer.alloc(32, 7),
+    } as unknown as SecretsStore;
+
+    const door = createDoorExecutor({ actions: [], handlers: {} });
+    const doorBridge = createThermyDoorBridge({ door });
+
+    const makeFakeFxbot = () => async () => {
+      const handoff = (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL] as {
+        onAttached?: (h: Record<string, unknown>) => void;
+        onTurnEnd?: (ev: {
+          bot?: string;
+          session?: string;
+          messageId?: string;
+          reply?: string;
+        }) => void;
+      };
+      handoff?.onAttached?.({
+        ensurePermissionsListener: () => undefined,
+        getPermissionsApi: () => null,
+        skills: { set: () => undefined },
+        compaction: async () => ({
+          idleMinutes: 30,
+          minTokens: 1_000,
+          provider: "",
+          model: "",
+        }),
+        models: {
+          ask: async (_bot: string, req: { text: string }) => {
+            askCalls.push({ text: req.text });
+            return "Persisted campaign handoff summary";
+          },
+        },
+        chats: {
+          newSession: async () => {
+            sessionCounter += 1;
+            return encodeUlidAt(nowMs, sessionCounter);
+          },
+          send: async (
+            _bot: string,
+            opts: { session: string; text: string; messageId?: string },
+          ) => {
+            scopedSends.push({ session: opts.session, text: opts.text });
+            const arr = scopedTurnsBySession.get(opts.session) ?? [];
+            arr.push({
+              messageId: opts.messageId ?? `m_${arr.length}`,
+              text: opts.text,
+              reply: "Scoped reply",
+            });
+            scopedTurnsBySession.set(opts.session, arr);
+            handoff?.onTurnEnd?.({
+              bot: _bot,
+              session: opts.session,
+              ...(opts.messageId ? { messageId: opts.messageId } : {}),
+              reply: "Scoped reply",
+            });
+            return { sessionId: opts.session, handled: false };
+          },
+          end: async (_bot: string, sid: string) => scopedTurnsBySession.get(sid)?.length ?? 0,
+          stream: async (_bot: string, sid: string) => {
+            const items = scopedTurnsBySession.get(sid) ?? [];
+            const lines = items
+              .flatMap((t) => [
+                JSON.stringify({ type: "turn_start", messageId: t.messageId, text: t.text }),
+                JSON.stringify({ type: "text_delta", messageId: t.messageId, delta: t.reply }),
+                JSON.stringify({ type: "turn_end", messageId: t.messageId }),
+              ])
+              .join("\n");
+            return new ReadableStream<Uint8Array>({
+              start(controller) {
+                if (lines) controller.enqueue(new TextEncoder().encode(`${lines}\n`));
+                controller.close();
+              },
+            });
+          },
+          cancel: async (_bot: string, sid: string) => {
+            cancelledScoped.push(sid);
+          },
+        },
+      });
+
+      return {
+        settings: {
+          get: async () => ({
+            idleCompactMinutes: 30,
+            idleCompactTokens: 1_000,
+            compactProvider: "",
+            compactModel: "",
+          }),
+          update: async (patch: Record<string, unknown>) => {
+            settingsUpdates.push(patch);
+            return patch;
+          },
+        },
+        providers: {
+          list: async () => fxProviders,
+          add: async (p: { name: string; baseUrl: string }) => {
+            const created = {
+              id: `fxp_${fxProviders.length + 1}`,
+              name: p.name,
+              baseUrl: p.baseUrl,
+            };
+            fxProviders.push(created);
+            return created;
+          },
+          update: async () => ({}),
+          models: async () => [{ id: "gpt-4o-mini", contextWindow: 128_000 }],
+        },
+        plugins: {
+          list: async () => [],
+          preview: async () => ({}),
+          add: async () => ({}),
+        },
+        profiles: {
+          list: async () => [
+            {
+              id: "prof_1",
+              name: "Thermy",
+              isDefault: true,
+              provider: fxProviders[0]?.id ?? "",
+              model: "gpt-4o-mini",
+              effort: "medium",
+              instructions: "",
+              sessionId: currentGeneralSession,
+            },
+          ],
+          get: async () => ({
+            id: "prof_1",
+            name: "Thermy",
+            isDefault: true,
+            provider: fxProviders[0]?.id ?? "",
+            model: "gpt-4o-mini",
+            effort: "medium",
+            instructions: "",
+            sessionId: currentGeneralSession,
+          }),
+          create: async () => ({ id: "prof_1", name: "Thermy", sessionId: currentGeneralSession }),
+          update: async () => ({ id: "prof_1", name: "Thermy", sessionId: currentGeneralSession }),
+          stop: async (_id: string, session?: string) => {
+            stoppedGeneral.push(session);
+          },
+          sessions: async () => ({ sessions: [], next: null }),
+          skills: async () => [
+            { name: "fresh", description: "Start over", command: true as const },
+            { name: "compact", description: "Compact", command: true as const },
+            { name: "dream", description: "Run nightly dream review", command: true as const },
+            { name: "inspect-run", description: "Skill" },
+          ],
+        },
+        send: async (
+          _id: string,
+          payload: { text: string; messageId?: string },
+          sendOpts?: { session?: string },
+        ) => {
+          generalSends.push({
+            text: payload.text,
+            ...(sendOpts?.session ? { session: sendOpts.session } : {}),
+          });
+          if (/^\/compact\b/.test(payload.text)) {
+            currentGeneralSession = `sess_gen_live_${++sessionCounter}`;
+            // Matches fxbot-sdk/dist/index.js:1414-1418: /compact [keep] always returns handled: true.
+            return { sessionId: currentGeneralSession, handled: true };
+          }
+          if (/^\/fresh\b/.test(payload.text)) {
+            currentGeneralSession = `sess_gen_live_${++sessionCounter}`;
+            const rest = payload.text.replace(/^\/fresh\s*/, "").trim();
+            return { sessionId: currentGeneralSession, handled: rest.length === 0 };
+          }
+          return { sessionId: sendOpts?.session ?? currentGeneralSession, handled: false };
+        },
+        streamEnd: async () => 0,
+        sessionEnd: async () => 0,
+        stream: async (profileId: string, cursor: number, targetSession?: string) => {
+          streamCalls.push({ profileId, cursor, ...(targetSession ? { targetSession } : {}) });
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (targetSession === "sess_gen_live_1") {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    `${JSON.stringify({ type: "moved", sessionId: "sess_gen_moved_from_stream" })}\n`,
+                  ),
+                );
+              }
+              controller.close();
+            },
+          });
+        },
+        sessionStream: async () =>
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+        close: async () => undefined,
+      } as unknown as Awaited<
+        ReturnType<NonNullable<Parameters<typeof createFxbotInProcessBackend>[0]["fxbotFactory"]>>
+      >;
+    };
+
+    const ownerGrant = makeGrant();
+    const backend1 = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      llmBridge: { providerStore },
+      doorBridge,
+      sessionStore,
+      fxbotFactory: makeFakeFxbot(),
+      campaignIdleSweepIntervalMs: 30,
+      now: () => nowMs,
+    });
+
+    try {
+      // 1. status() surfaces dynamic plugin commands (`dream`) from fx.profiles.skills()
+      const st = await backend1.status("owner");
+      assert.equal(st.ready, true);
+      assert.ok(st.commands?.some((c) => c.name === "dream"));
+
+      // 2. syncConfig: clamps legacy values, resolves compactProvider default model, rejects provider with no model
+      await backend1.syncConfig("owner", {
+        providerId: "prov-main",
+        model: "gpt-4o-mini",
+        idleCompactMinutes: 2,
+        idleCompactTokens: 500,
+        compactProvider: "prov-main",
+        compactModel: null,
+      });
+      const lastSettings = settingsUpdates.at(-1);
+      assert.equal(lastSettings?.idleCompactMinutes, 5);
+      assert.equal(lastSettings?.idleCompactTokens, 1_000);
+      assert.equal(lastSettings?.compactModel, "gpt-4o-mini");
+
+      await assert.rejects(
+        () =>
+          backend1.syncConfig("owner", {
+            providerId: "prov-main",
+            model: "gpt-4o-mini",
+            compactProvider: "prov-nomodel",
+            compactModel: null,
+          }),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+
+      // 3. ensureLiveSessionPump passes 3rd targetSessionId arg to fx.stream & emits session_moved on NDJSON `moved`
+      const events: ThermyStreamEvent[] = [];
+      const ac = new AbortController();
+      const unsub = backend1.subscribe(
+        "owner",
+        "sess_gen_live_1",
+        (ev) => events.push(ev),
+        ac.signal,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(
+        streamCalls.some((c) => c.targetSession === "sess_gen_live_1"),
+        "fx.stream MUST receive 3rd targetSessionId argument",
+      );
+      assert.ok(
+        events.some(
+          (e) => e.event === "session_moved" && e.data.toSessionId === "sess_gen_moved_from_stream",
+        ),
+      );
+      unsub();
+
+      // 4. General chat slash commands with STALE input.sessionId do NOT send literal text to old session & emit ZERO phantom turn on handled:true
+      const genEvents: ThermyStreamEvent[] = [];
+      const unsubGen = backend1.subscribe(
+        "owner",
+        undefined,
+        (ev) => genEvents.push(ev),
+        ac.signal,
+      );
+      currentGeneralSession = "sess_gen_rotated_now";
+      const compactGen = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        sessionId: "sess_gen_stale_old",
+        text: "/compact keep goals",
+        routeContext: { path: "#/plugins/thermy", surface: "workbench" },
+      });
+      assert.equal(compactGen.handled, true);
+      assert.equal(generalSends.at(-1)?.text, "/compact keep goals");
+      assert.equal(
+        generalSends.at(-1)?.session,
+        undefined,
+        "must target live own-chat, never stale session",
+      );
+      assert.equal(
+        genEvents.filter((e) => e.event === "turn").length,
+        0,
+        "handled /compact must NOT emit a phantom user turn",
+      );
+      assert.equal(
+        persistedSessions.get(compactGen.sessionId)?.compactedFrom,
+        "sess_gen_rotated_now",
+      );
+
+      // General /clear omits compactedFrom and maps cleanly without failing on empty sessions
+      const clearGen = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        sessionId: "sess_gen_stale_old",
+        text: "/clear",
+      });
+      assert.equal(clearGen.handled, true);
+      assert.equal(persistedSessions.get(clearGen.sessionId)?.compactedFrom ?? null, null);
+
+      // General /stop invokes fx.profiles.stop and returns handled:true
+      const stopGen = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        text: "/stop",
+      });
+      assert.equal(stopGen.handled, true);
+      assert.ok(stoppedGeneral.length >= 1);
+      unsubGen();
+
+      // 5. Campaign session -> /compact persists handoff in sessionStore -> simulate Control restart -> >12h ULID rollover carries handoff -> first send injects & clears handoff
+      const campTurn1 = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        scopeKind: "campaign",
+        scopeId: "camp_restart",
+        runId: "run_r1",
+        text: "Investigate OOM on lane 2",
+        routeContext: {
+          path: "#/runs/run_r1",
+          surface: "corner",
+          runId: "run_r1",
+          campaignId: "camp_restart",
+          campaignName: "Restart Camp",
+        },
+      });
+      const campCompacted = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        sessionId: campTurn1.sessionId,
+        scopeKind: "campaign",
+        scopeId: "camp_restart",
+        runId: "run_r1",
+        text: "/compact keep OOM findings",
+      });
+      assert.equal(campCompacted.handled, true);
+      assert.equal(campCompacted.movedFromSessionId, campTurn1.sessionId);
+      const savedAfterCompact = persistedSessions.get(campCompacted.sessionId);
+      assert.ok(
+        savedAfterCompact?.handoff?.includes("Persisted campaign handoff summary"),
+        "handoff MUST be persisted in sessionStore",
+      );
+      assert.equal(savedAfterCompact?.compactedFrom, campTurn1.sessionId);
+
+      // /clear on campaign is zero-handoff clean slate and omits compactedFrom
+      const campStop = await backend1.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        sessionId: campCompacted.sessionId,
+        scopeKind: "campaign",
+        scopeId: "camp_restart",
+        text: "/stop",
+      });
+      assert.equal(campStop.handled, true);
+      assert.ok(cancelledScoped.includes(campCompacted.sessionId));
+
+      ac.abort();
+    } finally {
+      await backend1.close();
+    }
+
+    // Simulate Control restart (fresh backend2 instance with empty RAM maps, reading persistedSessions) + >13h elapsed (ULID rollover!)
+    nowMs += 13 * 60 * 60_000;
+    const backend2 = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      llmBridge: { providerStore },
+      doorBridge,
+      sessionStore,
+      fxbotFactory: makeFakeFxbot(),
+      campaignIdleSweepIntervalMs: 30,
+      now: () => nowMs,
+    });
+    try {
+      const afterRestartSend = await backend2.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        scopeKind: "campaign",
+        scopeId: "camp_restart",
+        runId: "run_r1",
+        text: "Continue after weekend restart",
+      });
+      assert.ok(afterRestartSend.movedFromSessionId, "expected >12h empty ULID rollover");
+      const sentAfterRestart = scopedSends.at(-1)?.text ?? "";
+      assert.ok(
+        sentAfterRestart.includes("[Prior thread summary]") &&
+          sentAfterRestart.includes("Persisted campaign handoff summary"),
+        "persisted handoff MUST survive Control restart and >12h ULID rollover",
+      );
+      assert.equal(
+        persistedSessions.get(afterRestartSend.sessionId)?.handoff ?? null,
+        null,
+        "persisted handoff MUST be cleared after consumption",
+      );
+
+      // Campaign /clear creates clean zero-handoff session and omits compactedFrom
+      const clearedCamp = await backend2.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        sessionId: afterRestartSend.sessionId,
+        scopeKind: "campaign",
+        scopeId: "camp_restart",
+        text: "/clear",
+      });
+      assert.equal(clearedCamp.handled, true);
+      assert.equal(persistedSessions.get(clearedCamp.sessionId)?.compactedFrom ?? null, null);
+      assert.equal(persistedSessions.get(clearedCamp.sessionId)?.handoff ?? null, null);
+
+      // Idle campaign sweep compacts an idle campaign session once lastTurnAt is > 30m ago & bytes >= 4000
+      const idleTurn = await backend2.send({
+        ownerPrincipalId: "owner",
+        callerGrant: ownerGrant,
+        scopeKind: "campaign",
+        scopeId: "camp_idle",
+        runId: "run_idle",
+        text: "X".repeat(4_200),
+      });
+      const idleRow = persistedSessions.get(idleTurn.sessionId);
+      assert.ok(idleRow);
+      persistedSessions.set(idleTurn.sessionId, {
+        ...idleRow,
+        lastTurnAt: new Date(nowMs - 45 * 60_000).toISOString(),
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      const afterSweepActive = await sessionStore.getActiveScopedSession(
+        "owner",
+        "campaign",
+        "camp_idle",
+      );
+      assert.ok(
+        afterSweepActive && afterSweepActive.sessionId !== idleTurn.sessionId,
+        "idle campaign sweep must rotate idle campaign session",
+      );
+      assert.equal(afterSweepActive.compactedFrom, idleTurn.sessionId);
+      assert.ok(afterSweepActive.handoff?.includes("Persisted campaign handoff summary"));
+    } finally {
+      await backend2.close();
+    }
   });
 });

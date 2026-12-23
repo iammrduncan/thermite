@@ -58,14 +58,19 @@ export const THERMY_EMPTY_PLUGIN_SESSION_RENEW_MS = 12 * 60 * 60_000;
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const COMPACT_SLASH_RE = /^\s*\/compact(?:\s+([\s\S]*))?$/i;
 const FRESH_SLASH_RE = /^\s*\/fresh(?:\s+([\s\S]*))?$/i;
+const CLEAR_SLASH_RE = /^\s*\/(?:clear|new)(?:\s+([\s\S]*))?$/i;
+const STOP_SLASH_RE = /^\s*\/stop(?:\s+[\s\S]*)?$/i;
 
 export type ThermySlashCommand =
   | Readonly<{ kind: "compact"; keep: string }>
-  | Readonly<{ kind: "fresh"; next: string }>;
+  | Readonly<{ kind: "fresh"; next: string }>
+  | Readonly<{ kind: "clear"; next: string }>
+  | Readonly<{ kind: "stop" }>;
 
 /**
- * Parses leading `/compact [keep]` or `/fresh [next]` on raw user text BEFORE `[Context: ...]\n`
- * is prepended so slash commands work consistently in both Workbench and Corner overlay.
+ * Parses leading `/compact [keep]`, `/fresh [next]`, `/clear [next]`, `/new [next]`, or `/stop`
+ * on raw user text BEFORE `[Context: ...]\n` is prepended so slash commands work consistently
+ * across Workbench, Morning Desk Home, and Corner overlay.
  */
 export function parseThermySlashCommand(text: string): ThermySlashCommand | null {
   if (!text) return null;
@@ -76,6 +81,13 @@ export function parseThermySlashCommand(text: string): ThermySlashCommand | null
   const fm = FRESH_SLASH_RE.exec(text);
   if (fm) {
     return { kind: "fresh", next: (fm[1] ?? "").trim() };
+  }
+  const clm = CLEAR_SLASH_RE.exec(text);
+  if (clm) {
+    return { kind: "clear", next: (clm[1] ?? "").trim() };
+  }
+  if (STOP_SLASH_RE.test(text)) {
+    return { kind: "stop" };
   }
   return null;
 }
@@ -273,6 +285,7 @@ export type FxbotSessionMetaRecord = Readonly<{
   runId?: string | null;
   supersededAt?: string | null;
   compactedFrom?: string | null;
+  handoff?: string | null;
   lastTurnAt?: string | null;
   approxTextBytes: number;
   createdAt?: string | null;
@@ -288,6 +301,10 @@ export type FxbotInProcessBackendOptions = Readonly<{
   isOfflineMode?: () => boolean;
   refreshOfflineMode?: () => Promise<boolean>;
   docsIndex?: ThermyDocsIndex;
+  /** Optional test injection hook replacing `@iammrduncan/fxbot-sdk`'s `createFxbot`. */
+  fxbotFactory?: (createOpts: Parameters<typeof createFxbot>[0]) => Promise<Fxbot>;
+  /** Optional override for the idle campaign sweep interval (defaults to 60s). */
+  campaignIdleSweepIntervalMs?: number;
   profileOwners?: Readonly<{
     list: () => Promise<Array<{ profileId: string; ownerPrincipalId: string }>>;
     save: (profileId: string, ownerPrincipalId: string) => Promise<void>;
@@ -326,8 +343,10 @@ export type FxbotInProcessBackendOptions = Readonly<{
       scopeId: string;
       runId?: string | null;
       compactedFrom?: string | null;
+      handoff?: string | null;
       supersedeExistingActive?: boolean;
     }) => Promise<void>;
+    clearSessionHandoff?: (sessionId: string) => Promise<void>;
     supersedeSession: (sessionId: string, ownerPrincipalId: string) => Promise<void>;
     recordTurnStats: (sessionId: string, addedTextBytes: number) => Promise<void>;
     listIdleCampaignSessions: (
@@ -1367,7 +1386,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     ownerPrincipalId: string;
     scopeKind: ThermyScopeKind;
     scopeId: string;
-    reason: "manual_compact" | "idle_compact" | "fresh" | "provider_switch";
+    reason: "manual_compact" | "idle_compact" | "fresh" | "clear" | "provider_switch";
     customFocus?: string;
     title?: string;
     runId?: string | null;
@@ -1392,8 +1411,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       await dismissSessionBackgroundCards(fx, params.ownerPrincipalId, profileId, oldSessionId);
     }
 
+    const isCleanReset = params.reason === "clear";
     let turns: FxClientTurn[] = [];
-    if (oldSessionId) {
+    if (oldSessionId && !isCleanReset) {
       try {
         const endCursor = bridgeHandle?.chats?.end
           ? await bridgeHandle.chats.end(profileId, oldSessionId).catch(() => 0)
@@ -1420,8 +1440,11 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     }
 
     let handoff: string | undefined;
-    const priorHandoff = oldSessionId ? pendingSessionHandoffs.get(oldSessionId) : undefined;
+    const priorHandoff = oldSessionId
+      ? (pendingSessionHandoffs.get(oldSessionId) ?? active?.handoff ?? undefined)
+      : undefined;
     if (
+      !isCleanReset &&
       turns.length > 0 &&
       bridgeHandle?.models?.ask &&
       (params.reason !== "fresh" || Boolean(params.customFocus))
@@ -1470,7 +1493,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         ];
         handoff = parts.join("\n\n").slice(0, CAMPAIGN_COMPACT_MAX_HANDOFF_CHARS);
       }
-    } else if (priorHandoff && params.reason !== "fresh") {
+    } else if (!isCleanReset && priorHandoff && params.reason !== "fresh") {
       handoff = priorHandoff;
     }
 
@@ -1483,6 +1506,10 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       params.inboxItemId !== undefined
         ? params.inboxItemId
         : (active?.inboxItemId ?? (params.scopeKind === "inbox" ? params.scopeId : null));
+    const isCompactionRollover =
+      params.reason === "manual_compact" ||
+      params.reason === "idle_compact" ||
+      params.reason === "provider_switch";
 
     if (opts.sessionStore) {
       if (oldSessionId) {
@@ -1496,7 +1523,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         scopeKind: params.scopeKind,
         scopeId: params.scopeId,
         runId: nextRunId,
-        compactedFrom: oldSessionId || null,
+        compactedFrom: isCompactionRollover && oldSessionId ? oldSessionId : null,
+        handoff: handoff ?? null,
         supersedeExistingActive: true,
       });
     }
@@ -1510,7 +1538,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       scopeKind: params.scopeKind,
       scopeId: params.scopeId,
       ...(nextRunId ? { runId: nextRunId } : {}),
-      ...(oldSessionId ? { compactedFrom: oldSessionId } : {}),
+      ...(isCompactionRollover && oldSessionId ? { compactedFrom: oldSessionId } : {}),
       createdAtMs: now(),
       approxTextBytes: 0,
       isFxPluginSession: true,
@@ -1548,7 +1576,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const target = await resolveCompactTarget(fxInstance);
       if (!target.idleMinutes || target.idleMinutes <= 0) return;
       if (await isDailySpendCapReached()) return;
-      const minTextBytes = Math.max(1, target.minTokens * 4);
+      const minTextBytes = Math.max(4_000, Math.max(1_000, target.minTokens) * 4);
       const cutoffIso = new Date(now() - target.idleMinutes * 60_000).toISOString();
       const candidates = await opts.sessionStore
         .listIdleCampaignSessions(cutoffIso, minTextBytes)
@@ -1652,7 +1680,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           },
         };
         try {
-          const fx = await createFxbot({
+          const factory = opts.fxbotFactory ?? createFxbot;
+          const fx = await factory({
             databaseUrl: opts.databaseUrl,
             secretKey: derivedKey,
             version: resolveFxbotSdkVersion(),
@@ -1751,7 +1780,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               void sweepIdleCampaignSessions().catch((err) =>
                 log(`campaign idle sweep error: ${String(err)}`),
               );
-            }, CAMPAIGN_IDLE_SWEEP_INTERVAL_MS);
+            }, opts.campaignIdleSweepIntervalMs ?? CAMPAIGN_IDLE_SWEEP_INTERVAL_MS);
             campaignIdleTimer.unref?.();
           }
 
@@ -1887,7 +1916,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                       .catch(() => fx.sessionEnd(profileId, targetSessionId).catch(() => 0))
                   : await fx.sessionEnd(profileId, targetSessionId).catch(() => 0);
           const stream = isOwn
-            ? await fx.stream(profileId, startCursor)
+            ? await fx.stream(profileId, startCursor, targetSessionId)
             : bridgeHandle?.chats?.stream
               ? await bridgeHandle.chats
                   .stream(profileId, targetSessionId, startCursor)
@@ -2038,11 +2067,24 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     async status(ownerPrincipalId) {
       try {
         const { fx, profileId } = await ensureProfile(ownerPrincipalId);
-        const profile = await fx.profiles.get(profileId);
+        const [profile, rawSkills] = await Promise.all([
+          fx.profiles.get(profileId),
+          typeof fx.profiles.skills === "function"
+            ? fx.profiles.skills(profileId).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+        const commands = rawSkills
+          .filter((item) => Boolean(item && item.command === true && item.name))
+          .map((item) => ({
+            name: String(item.name).trim(),
+            description: String(item.description ?? "").trim(),
+          }))
+          .filter((c) => c.name.length > 0);
         return {
           backend: "fxbot",
           ready: true,
           ...(profile.sessionId ? { activeSessionId: profile.sessionId } : {}),
+          ...(commands.length > 0 ? { commands } : {}),
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2379,8 +2421,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         if (!sessionId) {
           sessionId = `sess_${randomUUID().slice(0, 12)}`;
         }
-        if (input?.handoff?.trim()) {
-          pendingSessionHandoffs.set(sessionId, input.handoff.trim());
+        const normalizedHandoff = input?.handoff?.trim() || null;
+        if (normalizedHandoff) {
+          pendingSessionHandoffs.set(sessionId, normalizedHandoff);
         }
         if (opts.sessionStore) {
           if (previousSessionId && scopeKind !== "general") {
@@ -2397,7 +2440,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               scopeKind,
               scopeId,
               runId: input?.runId ?? null,
-              compactedFrom: previousSessionId ?? null,
+              compactedFrom: null,
+              handoff: normalizedHandoff,
               supersedeExistingActive: scopeKind !== "general",
             })
             .catch(() => undefined);
@@ -2411,7 +2455,6 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           scopeKind,
           scopeId,
           ...(input?.runId ? { runId: input.runId } : {}),
-          ...(previousSessionId ? { compactedFrom: previousSessionId } : {}),
           createdAtMs: now(),
           approxTextBytes: 0,
           isFxPluginSession,
@@ -2475,8 +2518,26 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         pendingMeta?.runId ??
         undefined;
 
-      // Parse /compact [keep] and /fresh [next] BEFORE prepending [Context: ...]
+      // Parse /compact [keep], /fresh [next], /clear [next], /new [next], /stop BEFORE prepending [Context: ...]
       const slash = parseThermySlashCommand(input.text);
+      if (slash?.kind === "stop") {
+        const activeScoped =
+          (scopeKind === "campaign" || scopeKind === "inbox") &&
+          opts.sessionStore &&
+          !input.sessionId
+            ? await opts.sessionStore
+                .getActiveScopedSession(input.ownerPrincipalId, scopeKind, scopeId)
+                .catch(() => null)
+            : null;
+        const stopTarget = input.sessionId ?? activeScoped?.sessionId;
+        const stopped = await this.stop(input.ownerPrincipalId, stopTarget);
+        const profile = await fx.profiles.get(profileId).catch(() => null);
+        return {
+          sessionId: stopped.sessionId ?? stopTarget ?? profile?.sessionId ?? messageId,
+          messageId,
+          handled: true,
+        };
+      }
       const disabledSlugs = new Set(
         (await opts.skillOverrides?.listDisabled(input.ownerPrincipalId).catch(() => [])) ?? [],
       );
@@ -2511,13 +2572,13 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           let targetMeta: FxbotSessionMetaRecord | null = null;
           let isBrandNewTarget = false;
 
-          if (slash?.kind === "fresh") {
+          if (slash?.kind === "fresh" || slash?.kind === "clear") {
             const rolled = await rolloverScopedSession({
               ownerPrincipalId: input.ownerPrincipalId,
               scopeKind,
               scopeId,
-              reason: "fresh",
-              ...(slash.next ? { customFocus: slash.next } : {}),
+              reason: slash.kind === "clear" ? "clear" : "fresh",
+              ...(slash.kind === "fresh" && slash.next ? { customFocus: slash.next } : {}),
               ...(input.routeContext?.campaignName
                 ? { title: input.routeContext.campaignName }
                 : {}),
@@ -2572,7 +2633,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                 throw new ThermiteError("INTERNAL", "Thermy campaign session bridge unavailable.");
               }
               const staleId = targetSessionId;
-              const carryHandoff = pendingSessionHandoffs.get(staleId);
+              const carryHandoff =
+                pendingSessionHandoffs.get(staleId) ?? targetMeta?.handoff ?? undefined;
               const label = (
                 targetMeta?.title ||
                 input.routeContext?.campaignName ||
@@ -2597,7 +2659,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                     scopeKind,
                     scopeId,
                     runId: runId ?? targetMeta?.runId ?? null,
-                    compactedFrom: targetMeta?.compactedFrom ?? staleId,
+                    compactedFrom: targetMeta?.compactedFrom ?? null,
+                    handoff: carryHandoff ?? null,
                     supersedeExistingActive: true,
                   })
                   .catch(() => undefined);
@@ -2614,7 +2677,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                 ...(runId || targetMeta?.runId
                   ? { runId: (runId ?? targetMeta?.runId) as string }
                   : {}),
-                compactedFrom: targetMeta?.compactedFrom ?? staleId,
+                ...(targetMeta?.compactedFrom ? { compactedFrom: targetMeta.compactedFrom } : {}),
                 createdAtMs: now(),
                 approxTextBytes: 0,
                 isFxPluginSession: true,
@@ -2629,6 +2692,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               );
               movedFromSessionId = staleId;
               targetSessionId = freshId;
+              targetMeta = targetMeta
+                ? { ...targetMeta, sessionId: freshId, handoff: carryHandoff ?? null }
+                : null;
               isBrandNewTarget = true;
             }
 
@@ -2652,6 +2718,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                     scopeKind,
                     scopeId,
                     runId: runId ?? null,
+                    compactedFrom: null,
+                    handoff: null,
                     supersedeExistingActive: true,
                   })
                   .catch(() => undefined);
@@ -2679,9 +2747,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             targetSessionId,
           );
 
-          const effectiveUserText = slash?.kind === "fresh" ? slash.next : input.text;
+          const effectiveUserText =
+            slash?.kind === "fresh" || slash?.kind === "clear" ? slash.next : input.text;
           const normalizedText = normalizeLeadingSkillCommand(effectiveUserText, enabledSkillSlugs);
-          const handoffPrefix = pendingSessionHandoffs.get(targetSessionId);
+          const handoffPrefix =
+            pendingSessionHandoffs.get(targetSessionId) ??
+            targetMeta?.handoff ??
+            (opts.sessionStore
+              ? ((await opts.sessionStore.getSessionMeta(targetSessionId).catch(() => null))
+                  ?.handoff ?? undefined)
+              : undefined);
           const bodyWithContext = `${contextPrefix}${normalizedText}`;
           const sendText = handoffPrefix
             ? `[Prior thread summary]\n${handoffPrefix}\n\n${bodyWithContext}`
@@ -2786,6 +2861,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           }
 
           pendingSessionHandoffs.delete(targetSessionId);
+          if (handoffPrefix && opts.sessionStore?.clearSessionHandoff) {
+            await opts.sessionStore.clearSessionHandoff(targetSessionId).catch(() => undefined);
+          }
           const resolvedSessionId =
             typeof sendRes.sessionId === "string" && sendRes.sessionId
               ? sendRes.sessionId
@@ -2847,7 +2925,9 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const oldGeneralSessionId = profile.sessionId ?? undefined;
       let fxTargetSession: string | undefined;
       const isBrandNewTarget = false;
-      if (input.sessionId) {
+      // Context slash commands (/compact, /fresh, /clear, /new) ALWAYS target the live own-chat session,
+      // never a stale background-rotated input.sessionId (which would otherwise run earlier:true as raw text).
+      if (input.sessionId && !slash) {
         if (pendingMeta && !pendingMeta.isFxPluginSession) {
           pendingSessions.delete(input.sessionId);
           fxTargetSession = undefined;
@@ -2858,10 +2938,10 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
 
       let fullText: string;
       let displayUserText = input.shown ?? input.text;
-      if (slash?.kind === "compact" && !fxTargetSession) {
+      if (slash?.kind === "compact") {
         // Pass raw /compact [keep] without [Context: ...] prefix so fxbot's native compactCommand matches.
         fullText = slash.keep ? `/compact ${slash.keep}` : "/compact";
-      } else if (slash?.kind === "fresh" && !fxTargetSession) {
+      } else if (slash?.kind === "fresh" || slash?.kind === "clear") {
         if (slash.next) {
           const normalizedNext = normalizeLeadingSkillCommand(slash.next, enabledSkillSlugs);
           fullText = `/fresh ${contextPrefix}${normalizedNext}`;
@@ -2963,7 +3043,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         );
       }
 
-      if ("handled" in res && res.handled) {
+      const wasHandled = Boolean("handled" in res && res.handled);
+      if (wasHandled) {
         opts.doorBridge.clearTurnGrant({ sessionId, messageId, botId: profileId });
       }
 
@@ -2971,6 +3052,44 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         oldGeneralSessionId && !fxTargetSession && oldGeneralSessionId !== sessionId
           ? oldGeneralSessionId
           : undefined;
+      const moveReason =
+        slash?.kind === "compact"
+          ? "manual_compact"
+          : slash?.kind === "clear"
+            ? "clear"
+            : slash?.kind === "fresh"
+              ? "fresh"
+              : "compacted";
+      const isCompactionMove = moveReason === "manual_compact" || moveReason === "compacted";
+
+      if (opts.sessionStore) {
+        const existingTitle = existingStoredMeta?.title || "Current conversation";
+        const generalTitle =
+          existingTitle && existingTitle !== "Current conversation"
+            ? existingTitle
+            : displayUserText.trim() && !wasHandled
+              ? displayUserText.trim().slice(0, 64)
+              : existingTitle;
+        await opts.sessionStore
+          .upsertSessionMeta({
+            sessionId,
+            ownerPrincipalId: input.ownerPrincipalId,
+            title: generalTitle,
+            inboxItemId: null,
+            scopeKind: "general",
+            scopeId: "",
+            runId: null,
+            compactedFrom: isCompactionMove && movedFromSessionId ? movedFromSessionId : null,
+            supersedeExistingActive: false,
+          })
+          .catch(() => undefined);
+        if (!wasHandled) {
+          await opts.sessionStore
+            .recordTurnStats(sessionId, Buffer.byteLength(displayUserText, "utf8"))
+            .catch(() => undefined);
+        }
+      }
+
       if (movedFromSessionId) {
         emitSessionMovedOnce(
           input.ownerPrincipalId,
@@ -2978,27 +3097,25 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           sessionId,
           "general",
           undefined,
-          slash?.kind === "compact"
-            ? "manual_compact"
-            : slash?.kind === "fresh"
-              ? "fresh"
-              : "compacted",
+          moveReason,
         );
       }
 
-      const turn: ThermyChatTurn = {
-        id: messageId,
-        userText: displayUserText,
-        ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
-        steps: [],
-        reply: "",
-        done: Boolean("handled" in res && res.handled),
-        createdAt: iso(),
-      };
-      emit(input.ownerPrincipalId, sessionId, {
-        event: "turn",
-        data: { sessionId, turn },
-      });
+      if (!wasHandled) {
+        const turn: ThermyChatTurn = {
+          id: messageId,
+          userText: displayUserText,
+          ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
+          steps: [],
+          reply: "",
+          done: false,
+          createdAt: iso(),
+        };
+        emit(input.ownerPrincipalId, sessionId, {
+          event: "turn",
+          data: { sessionId, turn },
+        });
+      }
 
       // Ensure a live stream pump for the resolved sessionId (covers first-ever session, newSession, and rotated sessions).
       ensureLiveSessionPump(
@@ -3010,7 +3127,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       return {
         sessionId,
         messageId,
-        ...("handled" in res && res.handled ? { handled: true } : {}),
+        ...(wasHandled ? { handled: true } : {}),
         ...(movedFromSessionId ? { movedFromSessionId } : {}),
       };
     },
@@ -3292,6 +3409,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       });
 
       // Sync compaction settings + Thermite -> fxbot compactProvider ID translation.
+      // Matches @iammrduncan/fxbot-sdk@0.18.0 strict bounds:
+      // idleCompactMinutes: 0 | 5..1440; idleCompactTokens: 1000..1_000_000; compactModel: <= 200.
       const settingsPatch: {
         idleCompactMinutes?: number;
         idleCompactTokens?: number;
@@ -3299,14 +3418,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         compactModel?: string;
       } = {};
       if (config.idleCompactMinutes !== undefined) {
-        settingsPatch.idleCompactMinutes = config.idleCompactMinutes;
+        const mins = Math.trunc(config.idleCompactMinutes);
+        settingsPatch.idleCompactMinutes = mins === 0 ? 0 : Math.min(1_440, Math.max(5, mins));
       }
       if (config.idleCompactTokens !== undefined) {
-        settingsPatch.idleCompactTokens = config.idleCompactTokens;
+        const toks = Math.trunc(config.idleCompactTokens);
+        settingsPatch.idleCompactTokens = Math.min(1_000_000, Math.max(1_000, toks));
       }
       if (config.compactProvider !== undefined || config.compactModel !== undefined) {
         const rawCompactProvider = config.compactProvider?.trim() || "";
-        const rawCompactModel = config.compactModel?.trim() || "";
+        const rawCompactModel = (config.compactModel?.trim() || "").slice(0, 200);
         if (!rawCompactProvider) {
           settingsPatch.compactProvider = "";
           settingsPatch.compactModel = rawCompactModel;
@@ -3315,8 +3436,21 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             .getProvider(rawCompactProvider)
             .catch(() => null);
           if (thermiteProv?.enabled) {
+            const cfg = thermiteProv.config as Record<string, unknown> | undefined;
+            const defaultModel =
+              (typeof cfg?.defaultModel === "string" && cfg.defaultModel.trim()) ||
+              (Array.isArray(cfg?.modelIds) && typeof cfg.modelIds[0] === "string"
+                ? cfg.modelIds[0].trim()
+                : "");
+            const resolvedCompactModel = (rawCompactModel || defaultModel).slice(0, 200);
+            if (!resolvedCompactModel) {
+              throw new ThermiteError(
+                "VALIDATION_ERROR",
+                `compactModel is required when compactProvider "${rawCompactProvider}" has no default model.`,
+              );
+            }
             settingsPatch.compactProvider = await ensureFxProvider(fx, rawCompactProvider);
-            settingsPatch.compactModel = rawCompactModel;
+            settingsPatch.compactModel = resolvedCompactModel;
           } else {
             // Gracefully fall back to the bot's active provider when the chosen compactProvider was deleted/disabled.
             settingsPatch.compactProvider = "";

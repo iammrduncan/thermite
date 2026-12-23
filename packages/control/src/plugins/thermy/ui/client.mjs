@@ -1246,7 +1246,7 @@ export function createThermyStore(rt) {
     const scopeKind = payload?.scopeKind || "general";
     const scopeId = payload?.scopeId || "";
     const reason = String(payload?.reason || "compacted");
-    const isCompaction = reason !== "fresh";
+    const isCompaction = reason !== "fresh" && reason !== "clear" && reason !== "ulid_renew";
     const prevStreamSid = streamSessionId;
     const prevActive = state.activeSessionId;
     const prevOverlay = state.overlaySessionId;
@@ -1272,7 +1272,7 @@ export function createThermyStore(rt) {
           current: true,
           ...(scopeKind ? { scopeKind } : {}),
           ...(scopeId ? { scopeId } : {}),
-          ...(fromId ? { compactedFrom: fromId } : {}),
+          ...(fromId && isCompaction ? { compactedFrom: fromId } : {}),
           turns: [],
         };
       }
@@ -1571,7 +1571,12 @@ export function createThermyStore(rt) {
       const eligible = rawSessions.filter((s) => {
         if (!s || typeof s !== "object") return false;
         if (s.scopeKind && s.scopeKind !== scope.scopeKind) return false;
-        if (scope.scopeKind === "campaign" && s.scopeId && s.scopeId !== scope.scopeId) {
+        if (
+          scope.scopeKind === "campaign" &&
+          s.scopeId &&
+          s.scopeId !== scope.scopeId &&
+          !(scope.runId && s.runId === scope.runId)
+        ) {
           return false;
         }
         return true;
@@ -1691,6 +1696,9 @@ export function createThermyStore(rt) {
     const optimisticId = `opt_${Date.now().toString(36)}`;
     const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
     const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
+    const isSlashClear = /^\/(?:clear|new)(?:\s|$)/i.test(text);
+    const isSlashStop = /^\/stop(?:\s|$)/i.test(text);
+    const isSlashContextCmd = isSlashFresh || isSlashCompact || isSlashClear || isSlashStop;
 
     const existingSessionMeta = targetSessionId
       ? (state.sessions.find((s) => s.id === targetSessionId) ??
@@ -1703,7 +1711,14 @@ export function createThermyStore(rt) {
     const resolvedScopeId =
       opts?.scopeId ?? (isOverlay ? state.overlayScopeId : existingSessionMeta?.scopeId) ?? "";
 
-    if (optimisticKey && !isSlashFresh && !isSlashCompact) {
+    const optimisticTurn = {
+      id: optimisticId,
+      userText: text || `Attached ${fileNames.join(", ")}`,
+      ...(fileNames.length > 0 ? { files: fileNames } : {}),
+      done: false,
+    };
+
+    if (optimisticKey && !isSlashContextCmd) {
       update((prev) => {
         const cur = prev.sessionDetails[optimisticKey] ?? {
           id: targetSessionId || "",
@@ -1719,20 +1734,12 @@ export function createThermyStore(rt) {
             ...prev.sessionDetails,
             [optimisticKey]: {
               ...cur,
-              turns: [
-                ...(cur.turns ?? []),
-                {
-                  id: optimisticId,
-                  userText: text || `Attached ${fileNames.join(", ")}`,
-                  ...(fileNames.length > 0 ? { files: fileNames } : {}),
-                  done: false,
-                },
-              ],
+              turns: [...(cur.turns ?? []), optimisticTurn],
             },
           },
         };
       });
-    } else if (optimisticKey) {
+    } else if (optimisticKey && !isSlashStop) {
       update({ streamingSessionId: optimisticKey });
     }
 
@@ -1779,6 +1786,7 @@ export function createThermyStore(rt) {
       });
       const sid = res?.sessionId ?? targetSessionId;
       const movedFrom = res?.movedFromSessionId;
+      const wasHandled = Boolean(res?.handled);
       if (sid) {
         update((prev) => {
           const nextDetails = { ...prev.sessionDetails };
@@ -1795,7 +1803,7 @@ export function createThermyStore(rt) {
                     : {}),
                 }
               : { activeSessionId: sid }),
-            ...(movedFrom && movedFrom !== sid && !isSlashFresh
+            ...(movedFrom && movedFrom !== sid && isSlashCompact
               ? {
                   compactedSessionIds: {
                     ...prev.compactedSessionIds,
@@ -1803,6 +1811,11 @@ export function createThermyStore(rt) {
                   },
                 }
               : {}),
+            streamingSessionId: wasHandled
+              ? prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
+                ? ""
+                : prev.streamingSessionId
+              : sid,
             sessionDetails: nextDetails,
           };
         });
@@ -1812,16 +1825,48 @@ export function createThermyStore(rt) {
           refreshSessions(),
           refreshPermissions(),
         ]);
+        const loadedTurns = Array.isArray(loaded?.turns) ? loaded.turns : [];
+        const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
+        const matchedTurn = sentMsgId
+          ? loadedTurns.find((t) => t && t.id === sentMsgId)
+          : undefined;
+        const anyPendingInLoaded = loadedTurns.some((t) => t && !t.done);
+        // On real async fxbot turns, GET /sessions/:id can race ahead of turn_start and return
+        // turns without res.messageId yet — keep streamingSessionId active and preserve optimistic
+        // turn until SSE turn/delta/done arrives instead of prematurely clearing Stop & overlay pin.
         const stillStreaming =
-          Array.isArray(loaded?.turns) && loaded.turns.some((t) => t && !t.done);
-        update((prev) => ({
-          ...prev,
-          streamingSessionId: stillStreaming
-            ? sid
-            : prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
-              ? ""
-              : prev.streamingSessionId,
-        }));
+          !wasHandled &&
+          (anyPendingInLoaded ||
+            (Boolean(sentMsgId) && !matchedTurn) ||
+            Boolean(matchedTurn && !matchedTurn.done));
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (stillStreaming && !isSlashContextCmd && sentMsgId && !matchedTurn) {
+            const cur = nextDetails[sid] ?? {
+              id: sid,
+              title: isOverlay ? prev.overlayScopeLabel || "Current chat" : "Current chat",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              turns: [],
+            };
+            const curTurns = Array.isArray(cur.turns) ? cur.turns : [];
+            if (!curTurns.some((t) => t && t.id === sentMsgId)) {
+              nextDetails[sid] = {
+                ...cur,
+                turns: [...curTurns, { ...optimisticTurn, id: sentMsgId }],
+              };
+            }
+          }
+          return {
+            ...prev,
+            streamingSessionId: stillStreaming
+              ? sid
+              : prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
+                ? ""
+                : prev.streamingSessionId,
+            sessionDetails: nextDetails,
+          };
+        });
       } else {
         update((prev) => ({
           ...prev,
@@ -1857,10 +1902,18 @@ export function createThermyStore(rt) {
 
   async function resolveAsk(askId, answer, note) {
     try {
+      const targetAsk = (state.permissions?.asks ?? []).find((a) => a && a.id === askId);
+      const sessionsToReload = [
+        ...new Set(
+          [state.activeSessionId, state.overlaySessionId, targetAsk?.sessionId].filter(
+            (id) => typeof id === "string" && id.length > 0,
+          ),
+        ),
+      ];
       await api.permissionsResolve(askId, answer, note);
       await Promise.all([
         refreshPermissions(),
-        state.activeSessionId ? loadSession(state.activeSessionId) : Promise.resolve(),
+        ...sessionsToReload.map((sid) => loadSession(sid)),
         refreshInbox(),
       ]);
     } catch (e) {
@@ -2645,6 +2698,9 @@ function makeSharedUi(rt, store) {
     const [draft, setDraft] = useState("");
     const [attached, setAttached] = useState([]);
     const [uploading, setUploading] = useState(false);
+    const [activeIdx, setActiveIdx] = useState(0);
+    const [dismissedDraft, setDismissedDraft] = useState(null);
+    const navigatedRef = useRef(false);
     const boxRef = useRef(null);
     const fileInputRef = useRef(null);
 
@@ -2655,21 +2711,53 @@ function makeSharedUi(rt, store) {
     const dollarMatch = slashMatch ? null : /(?:^|\s)\$([a-z0-9-]*)$/i.exec(draft);
     const builtinCommands = [
       {
-        id: "cmd:compact",
-        token: "/compact",
-        name: "compact",
-        summary: "Summarize this thread and continue with a fresh context",
+        id: "cmd:clear",
+        token: "/clear",
+        name: "clear",
+        summary: "Start a clean thread with no prior summary (optional next message)",
       },
       {
         id: "cmd:fresh",
         token: "/fresh",
         name: "fresh",
-        summary: "Start a fresh thread on this scope (optional next message)",
+        summary: "Start the thread over from a targeted summary (optional next message)",
+      },
+      {
+        id: "cmd:compact",
+        token: "/compact",
+        name: "compact",
+        summary: "Summarize this thread and continue from the summary (optional focus)",
+      },
+      {
+        id: "cmd:new",
+        token: "/new",
+        name: "new",
+        summary: "Alias for /clear — start a clean thread (optional next message)",
+      },
+      {
+        id: "cmd:stop",
+        token: "/stop",
+        name: "stop",
+        summary: "Stop the active Thermy turn on this thread",
       },
     ];
-    const autocompleteItems = slashMatch
+    const builtinNames = new Set(builtinCommands.map((c) => c.name));
+    const dynamicPluginCommands = (
+      Array.isArray(state.status?.commands) ? state.status.commands : []
+    )
+      .filter((c) => c && typeof c.name === "string" && c.name.trim())
+      .map((c) => ({
+        id: `plugin-cmd:${c.name.trim().toLowerCase()}`,
+        token: `/${c.name.trim().toLowerCase()}`,
+        name: c.name.trim().toLowerCase(),
+        summary: String(c.description ?? "").trim() || "Plugin slash command",
+      }))
+      .filter((c) => !builtinNames.has(c.name));
+    const allSlashCommands = [...builtinCommands, ...dynamicPluginCommands];
+
+    const rawAutocompleteItems = slashMatch
       ? [
-          ...builtinCommands.filter((c) => c.name.includes(slashMatch[1].toLowerCase())),
+          ...allSlashCommands.filter((c) => c.name.includes(slashMatch[1].toLowerCase())),
           ...enabledSkills
             .filter((s) => s.name.toLowerCase().includes(slashMatch[1].toLowerCase()))
             .map((s) => ({
@@ -2689,6 +2777,17 @@ function makeSharedUi(rt, store) {
               summary: s.summary,
             }))
         : [];
+    const autocompleteItems = dismissedDraft === draft ? [] : rawAutocompleteItems;
+    const clampedIdx =
+      autocompleteItems.length > 0 ? Math.min(activeIdx, autocompleteItems.length - 1) : 0;
+
+    useEffect(() => {
+      setActiveIdx(0);
+      navigatedRef.current = false;
+      if (dismissedDraft !== null && dismissedDraft !== draft) {
+        setDismissedDraft(null);
+      }
+    }, [draft]);
 
     useLayoutEffect(() => {
       const el = boxRef.current;
@@ -2697,16 +2796,63 @@ function makeSharedUi(rt, store) {
       el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
     }, [draft]);
 
+    const applyAutocomplete = (item) => {
+      if (!item) return;
+      setDraft((cur) =>
+        slashMatch
+          ? cur.replace(/^\/[a-z0-9-]*$/i, `${item.token} `)
+          : cur.replace(/\$[a-z0-9-]*$/i, `${item.token} `),
+      );
+      setActiveIdx(0);
+      navigatedRef.current = false;
+      boxRef.current?.focus();
+    };
+
     const submit = () => {
       if (!draft.trim() && attached.length === 0) return;
       const text = draft;
       const files = attached;
       setDraft("");
       setAttached([]);
+      setDismissedDraft(null);
       onSend(text, files);
     };
 
     const handleKeyDown = (e) => {
+      if (autocompleteItems.length > 0 && !e.nativeEvent?.isComposing) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          navigatedRef.current = true;
+          setActiveIdx((cur) => (cur + 1) % autocompleteItems.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          navigatedRef.current = true;
+          setActiveIdx((cur) => (cur - 1 + autocompleteItems.length) % autocompleteItems.length);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setDismissedDraft(draft);
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          applyAutocomplete(autocompleteItems[clampedIdx]);
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          const exactTokenMatch = autocompleteItems.some(
+            (item) => item.token.toLowerCase() === draft.trim().toLowerCase(),
+          );
+          if (navigatedRef.current || !exactTokenMatch) {
+            e.preventDefault();
+            applyAutocomplete(autocompleteItems[clampedIdx]);
+            return;
+          }
+        }
+      }
       if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent?.isComposing) {
         e.preventDefault();
         submit();
@@ -2773,22 +2919,19 @@ function makeSharedUi(rt, store) {
               boxShadow: "var(--elev-dialog)",
             },
           },
-          ...autocompleteItems.map((item) =>
+          ...autocompleteItems.map((item, idx) =>
             h(
               "button",
               {
                 key: item.id,
                 type: "button",
-                onClick: () => {
-                  setDraft((cur) =>
-                    slashMatch
-                      ? cur.replace(/^\/[a-z0-9-]*$/i, `${item.token} `)
-                      : cur.replace(/\$[a-z0-9-]*$/i, `${item.token} `),
-                  );
-                  boxRef.current?.focus();
-                },
-                className:
-                  "flex w-full cursor-pointer items-baseline justify-between gap-3 rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-chosen",
+                role: "option",
+                "aria-selected": idx === clampedIdx ? "true" : "false",
+                onMouseEnter: () => setActiveIdx(idx),
+                onClick: () => applyAutocomplete(item),
+                className: `flex w-full cursor-pointer items-baseline justify-between gap-3 rounded-sm px-2.5 py-1.5 text-left text-xs ${
+                  idx === clampedIdx ? "bg-chosen" : "hover:bg-chosen"
+                }`,
               },
               h("span", { className: "font-mono font-medium text-foreground" }, item.token),
               h("span", { className: "truncate text-quiet" }, item.summary),
@@ -3002,7 +3145,10 @@ function makeSharedUi(rt, store) {
             streaming: isStreaming,
             onStop: () => void store.stopTurn(activeDetail.id),
             placeholder:
-              placeholder ?? (hasSkills ? "Message Thermy, or $ for a skill" : "Message Thermy"),
+              placeholder ??
+              (hasSkills
+                ? "Message Thermy, / for commands, $ for skills"
+                : "Message Thermy, or / for commands"),
             onSend: (text, files) =>
               void store.sendMessage(text, {
                 target: isOverlay ? "overlay" : "workbench",
@@ -3062,7 +3208,7 @@ function makeSharedUi(rt, store) {
         : "Talk to Thermy";
     const emptySubtext =
       isOverlay && (scopeKind || state.overlayScopeKind) === "campaign"
-        ? "Dedicated thread for this campaign. Type /compact or $ for a skill."
+        ? "Dedicated thread for this campaign. Type /clear, /fresh, /compact or $ for a skill."
         : "";
 
     return h(
@@ -3313,7 +3459,9 @@ function makeHomeSurface(rt, store, ui) {
     };
 
     const liftToThermyWithPrompt = async (text, files) => {
-      const sid = await store.startFreshThread();
+      const trimmed = String(text ?? "").trim();
+      const isContextCommand = /^\/(?:compact|fresh|clear|new|stop)(?:\s|$)/i.test(trimmed);
+      const sid = isContextCommand ? state.activeSessionId || "" : await store.startFreshThread();
       if (slotCtx.navigate) slotCtx.navigate("#/plugins/thermy");
       else window.location.hash = "#/plugins/thermy";
       void store.sendMessage(text, { files, sessionId: sid || undefined });
@@ -3457,7 +3605,7 @@ function makeHomeSurface(rt, store, ui) {
                     composerKind: "inline",
                     showAttach: true,
                     placeholder: hasSkills
-                      ? "Ask Thermy, or $ for a skill"
+                      ? "Ask Thermy, / for commands, $ for skills"
                       : "Ask Thermy anything about your lab…",
                     onSend: (text, files) => void liftToThermyWithPrompt(text, files),
                   }),
@@ -6158,13 +6306,13 @@ function makeSetupSection(rt, store, ui) {
                 {
                   label: "Idle timeout (min)",
                   htmlFor: "thermy-idle-compact-minutes",
-                  help: "Minutes of inactivity before idle compaction runs. Default 30; set 0 to disable.",
+                  help: "Minutes of inactivity before idle compaction runs (5–1440; default 30; set 0 to disable).",
                 },
                 h(M.TextInput, {
                   id: "thermy-idle-compact-minutes",
                   type: "number",
                   min: 0,
-                  max: 10080,
+                  max: 1440,
                   step: 1,
                   value: idleMinutesDraft,
                   onChange: (e) => {
@@ -6180,13 +6328,13 @@ function makeSetupSection(rt, store, ui) {
                 {
                   label: "Min tokens",
                   htmlFor: "thermy-idle-compact-tokens",
-                  help: "Minimum estimated tokens before idle compaction triggers. Default 30000; set 0 to disable.",
+                  help: "Minimum estimated tokens before idle compaction triggers (1,000–1,000,000; default 30000).",
                 },
                 h(M.TextInput, {
                   id: "thermy-idle-compact-tokens",
                   type: "number",
-                  min: 0,
-                  max: 500000,
+                  min: 1000,
+                  max: 1000000,
                   step: 1000,
                   value: idleTokensDraft,
                   onChange: (e) => {
@@ -6210,15 +6358,16 @@ function makeSetupSection(rt, store, ui) {
                     onClick: async () => {
                       const mins = Number.parseInt(String(idleMinutesDraft).trim(), 10);
                       const toks = Number.parseInt(String(idleTokensDraft).trim(), 10);
-                      if (!Number.isFinite(mins) || mins < 0 || mins > 10080) {
+                      if (!Number.isFinite(mins) || (mins !== 0 && (mins < 5 || mins > 1440))) {
                         store.update({
-                          sendingError: "Idle timeout must be between 0 and 10080 minutes.",
+                          sendingError:
+                            "Idle timeout must be 0 (off) or between 5 and 1440 minutes.",
                         });
                         return;
                       }
-                      if (!Number.isFinite(toks) || toks < 0 || toks > 500000) {
+                      if (!Number.isFinite(toks) || toks < 1000 || toks > 1000000) {
                         store.update({
-                          sendingError: "Min tokens must be between 0 and 500000.",
+                          sendingError: "Min tokens must be between 1000 and 1000000.",
                         });
                         return;
                       }

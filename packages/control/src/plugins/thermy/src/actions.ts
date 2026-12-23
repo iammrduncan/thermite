@@ -104,10 +104,16 @@ export const ThermyConfigSchema = z.object({
   instructions: z.string().max(16_000).optional(),
   dailySpendCapUsd: z.number().nonnegative().nullable().optional(),
   soulOverride: z.string().max(16_000).nullable().optional(),
-  idleCompactMinutes: z.number().int().min(0).max(10_080).optional(),
-  idleCompactTokens: z.number().int().min(0).max(500_000).optional(),
+  idleCompactMinutes: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 5 && v <= 1_440), {
+      message: "Idle compaction timeout must be 0 (off) or between 5 and 1440 minutes.",
+    })
+    .optional(),
+  idleCompactTokens: z.number().int().min(1_000).max(1_000_000).optional(),
   compactProvider: z.string().max(128).nullable().optional(),
-  compactModel: z.string().max(256).nullable().optional(),
+  compactModel: z.string().max(200).nullable().optional(),
 });
 
 export const ThermyConfigGetOutputSchema = ThermyConfigSchema.extend({
@@ -192,6 +198,11 @@ export const ThermyBriefingHighlightSchema = z.object({
 
 const EmptyInput = z.object({});
 
+export const ThermySlashCommandDefSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+});
+
 export const THERMY_PLUGIN_ACTIONS = {
   status: defineAction({
     name: "thermy.status",
@@ -215,6 +226,7 @@ export const THERMY_PLUGIN_ACTIONS = {
       pendingAsksCount: z.number().int().nonnegative(),
       unreadInboxCount: z.number().int().nonnegative(),
       activeSessionId: z.string().optional(),
+      commands: z.array(ThermySlashCommandDefSchema).optional(),
     }),
   }),
 

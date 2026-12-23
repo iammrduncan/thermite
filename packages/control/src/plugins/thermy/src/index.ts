@@ -466,6 +466,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       run_id: string | null;
       superseded_at: string | Date | null;
       compacted_from: string | null;
+      handoff: string | null;
       last_turn_at: string | Date | null;
       approx_text_bytes: number;
       created_at: string | Date | null;
@@ -488,6 +489,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       runId: row.run_id,
       supersededAt: toIsoOpt(row.superseded_at),
       compactedFrom: row.compacted_from,
+      handoff: row.handoff ?? null,
       lastTurnAt: toIsoOpt(row.last_turn_at),
       approxTextBytes: Number(row.approx_text_bytes ?? 0) || 0,
       createdAt: toIsoOpt(row.created_at),
@@ -497,7 +499,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     const loadSessionOwnerRow = async (sessionId: string): Promise<SessionOwnerRow | null> => {
       const [row] = await sql<SessionOwnerRow>`
         SELECT session_id, owner_principal_id, title, inbox_item_id,
-               scope_kind, scope_id, run_id, superseded_at, compacted_from,
+               scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                last_turn_at, approx_text_bytes, created_at, updated_at
         FROM session_owners
         WHERE session_id = ${sessionId}
@@ -508,7 +510,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     const loadAllSessionOwners = async (): Promise<Map<string, SessionOwnerRow>> => {
       const rows = await sql<SessionOwnerRow>`
         SELECT session_id, owner_principal_id, title, inbox_item_id,
-               scope_kind, scope_id, run_id, superseded_at, compacted_from,
+               scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                last_turn_at, approx_text_bytes, created_at, updated_at
         FROM session_owners
       `;
@@ -524,9 +526,13 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       scopeId: string;
       runId?: string | null;
       compactedFrom?: string | null;
+      handoff?: string | null;
       supersedeExistingActive?: boolean;
     }): Promise<void> => {
+      const existingRow = await loadSessionOwnerRow(params.sessionId);
+      const isAlreadySuperseded = Boolean(existingRow?.superseded_at);
       if (
+        !isAlreadySuperseded &&
         params.supersedeExistingActive &&
         (params.scopeKind === "campaign" || params.scopeKind === "inbox")
       ) {
@@ -540,22 +546,33 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             AND session_id <> ${params.sessionId}
         `;
       }
+      const hasHandoffUpdate = params.handoff !== undefined;
+      const handoffVal = params.handoff ?? null;
       await sql`
         INSERT INTO session_owners (
           session_id, owner_principal_id, title, inbox_item_id,
-          scope_kind, scope_id, run_id, compacted_from, superseded_at, updated_at
+          scope_kind, scope_id, run_id, compacted_from, handoff, superseded_at, updated_at
         )
         VALUES (
           ${params.sessionId}, ${params.ownerPrincipalId}, ${params.title}, ${params.inboxItemId ?? null},
-          ${params.scopeKind}, ${params.scopeId}, ${params.runId ?? null}, ${params.compactedFrom ?? null}, NULL, NOW()
+          ${params.scopeKind}, ${params.scopeId}, ${params.runId ?? null}, ${params.compactedFrom ?? null},
+          ${handoffVal}, NULL, NOW()
         )
         ON CONFLICT (session_id) DO UPDATE SET
-          title = COALESCE(NULLIF(EXCLUDED.title, ''), session_owners.title),
+          title = CASE
+            WHEN session_owners.scope_kind IN ('campaign', 'inbox')
+                 AND session_owners.title IS NOT NULL
+                 AND session_owners.title <> ''
+                 AND session_owners.title NOT IN ('New conversation', 'Current conversation', 'Conversation')
+            THEN session_owners.title
+            ELSE COALESCE(NULLIF(EXCLUDED.title, ''), session_owners.title)
+          END,
           inbox_item_id = COALESCE(EXCLUDED.inbox_item_id, session_owners.inbox_item_id),
           scope_kind = EXCLUDED.scope_kind,
           scope_id = EXCLUDED.scope_id,
           run_id = COALESCE(EXCLUDED.run_id, session_owners.run_id),
           compacted_from = COALESCE(EXCLUDED.compacted_from, session_owners.compacted_from),
+          handoff = CASE WHEN ${hasHandoffUpdate} THEN EXCLUDED.handoff ELSE session_owners.handoff END,
           updated_at = NOW()
       `;
     };
@@ -593,7 +610,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       ): Promise<FxbotSessionMetaRecord | null> => {
         const [row] = await sql<SessionOwnerRow>`
           SELECT session_id, owner_principal_id, title, inbox_item_id,
-                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                  last_turn_at, approx_text_bytes, created_at, updated_at
           FROM session_owners
           WHERE owner_principal_id = ${ownerPrincipalId}
@@ -615,7 +632,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       ): Promise<FxbotSessionMetaRecord[]> => {
         const rows = await sql<SessionOwnerRow>`
           SELECT session_id, owner_principal_id, title, inbox_item_id,
-                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                  last_turn_at, approx_text_bytes, created_at, updated_at
           FROM session_owners
           WHERE owner_principal_id = ${ownerPrincipalId}
@@ -628,6 +645,13 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           .map(toSessionMetaRecord);
       },
       upsertSessionMeta: upsertSessionOwnerRow,
+      clearSessionHandoff: async (sessionId: string): Promise<void> => {
+        await sql`
+          UPDATE session_owners
+          SET handoff = NULL, updated_at = NOW()
+          WHERE session_id = ${sessionId}
+        `;
+      },
       supersedeSession: async (sessionId: string, ownerPrincipalId: string): Promise<void> => {
         await sql`
           UPDATE session_owners
@@ -651,7 +675,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       ): Promise<FxbotSessionMetaRecord[]> => {
         const rows = await sql<SessionOwnerRow>`
           SELECT session_id, owner_principal_id, title, inbox_item_id,
-                 scope_kind, scope_id, run_id, superseded_at, compacted_from,
+                 scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                  last_turn_at, approx_text_bytes, created_at, updated_at
           FROM session_owners
           WHERE scope_kind = 'campaign'
@@ -1148,6 +1172,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               "abort",
               () => {
                 unsub();
+                if (clientId) {
+                  ensureDoorBridge()?.evictClientContext(ownerPrincipalId, clientId);
+                }
                 try {
                   controller.close();
                 } catch {
@@ -1419,6 +1446,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             pendingAsksCount,
             unreadInboxCount,
             ...(bStatus.activeSessionId ? { activeSessionId: bStatus.activeSessionId } : {}),
+            ...(bStatus.commands?.length ? { commands: [...bStatus.commands] } : {}),
           };
         });
       }),
@@ -1605,37 +1633,40 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             }
           }
 
-          if (input.sessionId && input.sessionId !== res.sessionId && !res.movedFromSessionId) {
-            await sql`
-              DELETE FROM session_owners
-              WHERE session_id = ${input.sessionId} AND owner_principal_id = ${owner}
-            `;
-          }
-          if (res.movedFromSessionId && res.movedFromSessionId !== res.sessionId) {
-            await sessionStoreAdapter.supersedeSession(res.movedFromSessionId, owner);
-          }
-          const title =
-            prevOwnerRow?.title ||
-            (scope.scopeKind === "campaign" && input.routeContext?.campaignName
-              ? input.routeContext.campaignName
-              : (input.shown ?? input.text).slice(0, 64));
-          await upsertSessionOwnerRow({
-            sessionId: res.sessionId,
-            ownerPrincipalId: owner,
-            title,
-            inboxItemId:
-              prevOwnerRow?.inbox_item_id ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-            runId: scope.runId ?? prevOwnerRow?.run_id ?? null,
-            compactedFrom: res.movedFromSessionId ?? null,
-            supersedeExistingActive: scope.scopeKind !== "general",
-          });
-          if (!res.handled) {
-            await sessionStoreAdapter.recordTurnStats(
-              res.sessionId,
-              Buffer.byteLength(input.text, "utf8"),
-            );
+          if (backend.kind === "stub") {
+            if (input.sessionId && input.sessionId !== res.sessionId && !res.movedFromSessionId) {
+              await sql`
+                DELETE FROM session_owners
+                WHERE session_id = ${input.sessionId} AND owner_principal_id = ${owner}
+              `;
+            }
+            if (res.movedFromSessionId && res.movedFromSessionId !== res.sessionId) {
+              await sessionStoreAdapter.supersedeSession(res.movedFromSessionId, owner);
+            }
+            const isStubCompaction = /^\s*\/compact(?:\s|$)/i.test(input.text);
+            const title =
+              prevOwnerRow?.title ||
+              (scope.scopeKind === "campaign" && input.routeContext?.campaignName
+                ? input.routeContext.campaignName
+                : (input.shown ?? input.text).slice(0, 64));
+            await upsertSessionOwnerRow({
+              sessionId: res.sessionId,
+              ownerPrincipalId: owner,
+              title,
+              inboxItemId:
+                prevOwnerRow?.inbox_item_id ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
+              scopeKind: scope.scopeKind,
+              scopeId: scope.scopeId,
+              runId: scope.runId ?? prevOwnerRow?.run_id ?? null,
+              compactedFrom: isStubCompaction ? (res.movedFromSessionId ?? null) : null,
+              supersedeExistingActive: scope.scopeKind !== "general",
+            });
+            if (!res.handled) {
+              await sessionStoreAdapter.recordTurnStats(
+                res.sessionId,
+                Buffer.byteLength(input.text, "utf8"),
+              );
+            }
           }
           return res;
         });
@@ -1669,16 +1700,20 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             ...(scope.runId ? { runId: scope.runId } : {}),
             ...(input.handoff !== undefined ? { handoff: input.handoff } : {}),
           });
-          await upsertSessionOwnerRow({
-            sessionId: res.sessionId,
-            ownerPrincipalId: owner,
-            title: res.title,
-            inboxItemId: input.inboxItemId ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-            runId: scope.runId ?? null,
-            supersedeExistingActive: scope.scopeKind !== "general",
-          });
+          if (backend.kind === "stub") {
+            await upsertSessionOwnerRow({
+              sessionId: res.sessionId,
+              ownerPrincipalId: owner,
+              title: res.title,
+              inboxItemId:
+                input.inboxItemId ?? (scope.scopeKind === "inbox" ? scope.scopeId : null),
+              scopeKind: scope.scopeKind,
+              scopeId: scope.scopeId,
+              runId: scope.runId ?? null,
+              handoff: input.handoff?.trim() || null,
+              supersedeExistingActive: scope.scopeKind !== "general",
+            });
+          }
           return res;
         });
       }),
@@ -1791,12 +1826,29 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                 ? input.compactProvider.trim()
                 : null
               : (existing?.compact_provider_id ?? null);
-          const nextCompactModel =
+          let nextCompactModel =
             input.compactModel !== undefined
               ? input.compactModel?.trim()
                 ? input.compactModel.trim()
                 : null
               : (existing?.compact_model ?? null);
+
+          if (nextCompactProvider && !nextCompactModel && opts.providerStore) {
+            const compactProv = await opts.providerStore
+              .getProvider(nextCompactProvider)
+              .catch(() => null);
+            const fallbackModel = compactProv?.enabled
+              ? readProviderDefaultModel(compactProv)
+              : undefined;
+            if (fallbackModel) {
+              nextCompactModel = fallbackModel.slice(0, 200);
+            } else {
+              throw new ThermiteError(
+                "VALIDATION_ERROR",
+                `compactModel is required when compactProvider "${nextCompactProvider}" has no enabled default model.`,
+              );
+            }
+          }
 
           const draft: ThermyConfig = {
             ...(input.providerId !== undefined
@@ -1949,22 +2001,24 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             text: input.text,
             shown: input.text,
           });
-          if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
-            await sql`
-              DELETE FROM session_owners
-              WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
-            `;
+          if (backend.kind === "stub") {
+            if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
+              await sql`
+                DELETE FROM session_owners
+                WHERE session_id = ${sessionId} AND owner_principal_id = ${owner}
+              `;
+            }
+            await upsertSessionOwnerRow({
+              sessionId: sent.sessionId,
+              ownerPrincipalId: owner,
+              title: `Inbox: ${input.itemId}`,
+              inboxItemId: input.itemId,
+              scopeKind: "inbox",
+              scopeId: input.itemId,
+              compactedFrom: null,
+              supersedeExistingActive: true,
+            });
           }
-          await upsertSessionOwnerRow({
-            sessionId: sent.sessionId,
-            ownerPrincipalId: owner,
-            title: `Inbox: ${input.itemId}`,
-            inboxItemId: input.itemId,
-            scopeKind: "inbox",
-            scopeId: input.itemId,
-            compactedFrom: sent.movedFromSessionId ?? null,
-            supersedeExistingActive: true,
-          });
           await sql`
             INSERT INTO inbox_state (item_id, owner_principal_id, unread, starred, archived, session_id, updated_at)
             VALUES (${input.itemId}, ${owner}, FALSE, ${prev?.starred ?? false}, ${prev?.archived ?? false}, ${sent.sessionId}, NOW())

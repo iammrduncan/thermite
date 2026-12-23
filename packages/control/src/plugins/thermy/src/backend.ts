@@ -245,11 +245,17 @@ export type ThermySendInput = Readonly<{
   routeContext?: ThermyRouteContext;
 }>;
 
+export type ThermySlashCommandDef = Readonly<{
+  name: string;
+  description: string;
+}>;
+
 export type ThermyBackendStatus = Readonly<{
   backend: "fxbot" | "stub";
   ready: boolean;
   degradedReason?: string;
   activeSessionId?: string;
+  commands?: readonly ThermySlashCommandDef[];
 }>;
 
 export type ThermyBackend = Readonly<{
@@ -678,10 +684,10 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         input?.scopeKind ?? (input?.inboxItemId ? "inbox" : "general");
       const scopeId = input?.scopeId ?? input?.inboxItemId ?? "";
       const title = input?.title?.trim() || "New conversation";
-      let compactedFrom: string | undefined;
+      let prevSessionId: string | undefined;
       if (scopeKind === "campaign" || scopeKind === "inbox") {
         const prev = supersedeScope(ownerPrincipalId, scopeKind, scopeId);
-        if (prev) compactedFrom = prev.id;
+        if (prev) prevSessionId = prev.id;
       }
       const created: StoredSession = {
         id,
@@ -692,7 +698,6 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         scopeKind,
         scopeId,
         ...(input?.runId ? { runId: input.runId } : {}),
-        ...(compactedFrom ? { compactedFrom } : {}),
         turns: [],
       };
       sessions.set(id, created);
@@ -710,11 +715,11 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
             },
           });
         }
-      } else if (compactedFrom) {
-        emit(ownerPrincipalId, compactedFrom, {
+      } else if (prevSessionId) {
+        emit(ownerPrincipalId, prevSessionId, {
           event: "session_moved",
           data: {
-            fromSessionId: compactedFrom,
+            fromSessionId: prevSessionId,
             toSessionId: id,
             scopeKind,
             ...(scopeId ? { scopeId } : {}),
@@ -729,10 +734,26 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       const rawText = input.text.trim();
       const compactMatch = /^\/compact(?:\s+([\s\S]*))?$/i.exec(rawText);
       const freshMatch = /^\/fresh(?:\s+([\s\S]*))?$/i.exec(rawText);
+      const clearMatch = /^\/(?:clear|new)(?:\s+([\s\S]*))?$/i.exec(rawText);
+      const stopMatch = /^\/stop(?:\s+[\s\S]*)?$/i.exec(rawText);
       const scopeKind: ThermyScopeKind = input.scopeKind ?? "general";
       const scopeId = input.scopeId ?? "";
 
-      if (compactMatch || freshMatch) {
+      if (stopMatch) {
+        const stopped = await this.stop(input.ownerPrincipalId, input.sessionId);
+        const sid =
+          stopped.sessionId ??
+          input.sessionId ??
+          activeByOwner.get(input.ownerPrincipalId) ??
+          `sess_${randomUUID().slice(0, 12)}`;
+        return {
+          sessionId: sid,
+          messageId: `msg_${randomUUID().slice(0, 12)}`,
+          handled: true,
+        };
+      }
+
+      if (compactMatch || freshMatch || clearMatch) {
         const existing = ensureSession(input.ownerPrincipalId, input.sessionId, {
           scopeKind,
           scopeId,
@@ -744,6 +765,8 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         const messageId = `msg_${randomUUID().slice(0, 12)}`;
         const nextId = `sess_${randomUUID().slice(0, 12)}`;
         existing.supersededAt = iso();
+        const isCompaction = Boolean(compactMatch);
+        const reason = compactMatch ? "manual_compact" : clearMatch ? "clear" : "fresh";
         const created: StoredSession = {
           id: nextId,
           ownerPrincipalId: input.ownerPrincipalId,
@@ -753,7 +776,7 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
           scopeKind: existing.scopeKind,
           scopeId: existing.scopeId,
           ...(existing.runId ? { runId: existing.runId } : {}),
-          compactedFrom: existing.id,
+          ...(isCompaction ? { compactedFrom: existing.id } : {}),
           turns: [],
         };
         sessions.set(nextId, created);
@@ -767,10 +790,10 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
             toSessionId: nextId,
             scopeKind: existing.scopeKind,
             ...(existing.scopeId ? { scopeId: existing.scopeId } : {}),
-            reason: compactMatch ? "manual_compact" : "fresh",
+            reason,
           },
         });
-        const nextPrompt = freshMatch?.[1]?.trim() ?? "";
+        const nextPrompt = (freshMatch?.[1] ?? clearMatch?.[1] ?? "").trim();
         if (nextPrompt) {
           const followRes = await this.send({
             ...input,

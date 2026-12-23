@@ -2190,6 +2190,22 @@ describe("Thermy bundled core plugin backend", () => {
           screenSummary: "Goals progress 2/4 met",
         },
       );
+      const deniedScreen = (await screenTool.execute(
+        {},
+        { session: "sess_overlay", messageId: "m1", bot: "bot_1" },
+      )) as { available: boolean; error?: string };
+      assert.equal(deniedScreen.available, false);
+      assert.match(deniedScreen.error ?? "", /PolicyGrant/i);
+
+      bridge.bindTurnGrant(
+        { sessionId: "sess_overlay", messageId: "m1", botId: "bot_1" },
+        createGrantFromProfile({
+          profile: "owner",
+          id: "g-screen-test",
+          label: "Owner",
+          grantedBy: "owner",
+        }),
+      );
       const screenResult = (await screenTool.execute(
         {},
         { session: "sess_overlay", messageId: "m1", bot: "bot_1" },

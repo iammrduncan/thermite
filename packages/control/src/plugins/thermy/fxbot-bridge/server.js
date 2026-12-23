@@ -192,11 +192,24 @@ export default async function setup(fx) {
       idempotent: true,
       safe: true,
       execute: async (_input, call) => {
-        const snap = handoff.doorBridge.getScreenContext({
+        const ctx = {
           sessionId: call.session,
           messageId: call.messageId,
           botId: call.bot,
-        });
+        };
+        let snap = null;
+        if (typeof handoff.doorBridge.authorizeScreenRead === "function") {
+          const authz = handoff.doorBridge.authorizeScreenRead(ctx);
+          if (!authz.ok) {
+            return {
+              available: false,
+              error: authz.error,
+            };
+          }
+          snap = authz.snapshot;
+        } else {
+          snap = handoff.doorBridge.getScreenContext(ctx);
+        }
         if (!snap) {
           return {
             available: false,

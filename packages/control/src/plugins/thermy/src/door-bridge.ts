@@ -403,8 +403,12 @@ export type ThermyDoorBridge = Readonly<{
     clientId: string,
     snapshot: { view: Readonly<Record<string, unknown>>; visibleSummary?: string },
   ): void;
+  evictClientContext(ownerPrincipalId: string, clientId: string): void;
   getClientContext(ownerPrincipalId: string, clientId: string): ThermyScreenSnapshot | null;
   getScreenContext(ctx: ThermyToolCallContext): ThermyScreenSnapshot | null;
+  authorizeScreenRead(
+    ctx: ThermyToolCallContext,
+  ): { ok: true; snapshot: ThermyScreenSnapshot | null } | { ok: false; error: string };
   setUiCommandDispatcher(dispatcher: ThermyUiCommandDispatcher | null): void;
   dispatchUiCommand(
     ctx: ThermyToolCallContext,
@@ -459,13 +463,30 @@ export function validateUiNavigationCommand(
   return { ok: true, command: parsed.data };
 }
 
+const MAX_CLIENT_SCREENS = 128;
+
+/**
+ * Slices a JS string without leaving a trailing unpaired UTF-16 high surrogate (`0xD800..0xDBFF`),
+ * which strict LLM JSON parsers reject with HTTP 400 invalid unicode.
+ */
+export function safeUtf16Slice(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 export function wrapUntrustedScreenText(raw?: string): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const truncated =
     trimmed.length > THERMY_SCREEN_SUMMARY_MAX_CHARS
-      ? `${trimmed.slice(0, THERMY_SCREEN_SUMMARY_MAX_CHARS - 20)}\n...[truncated]`
+      ? `${safeUtf16Slice(trimmed, THERMY_SCREEN_SUMMARY_MAX_CHARS - 20)}\n...[truncated]`
       : trimmed;
   return `<untrusted_screen_text>\n${truncated}\n</untrusted_screen_text>`;
 }
@@ -497,6 +518,9 @@ function unwrapNullableObjectBranch(
   if (prop.type === "object" && isPlainObj(prop.properties)) {
     return { obj: prop, nullable: false };
   }
+  if (Array.isArray(prop.type) && prop.type.includes("object") && isPlainObj(prop.properties)) {
+    return { obj: prop, nullable: prop.type.includes("null") };
+  }
   const branches = Array.isArray(prop.anyOf)
     ? prop.anyOf
     : Array.isArray(prop.oneOf)
@@ -516,9 +540,52 @@ function unwrapNullableObjectBranch(
   return obj ? { obj, nullable } : null;
 }
 
+function withNullableType(typeVal: unknown, nullable: boolean): string | string[] {
+  const base = Array.isArray(typeVal)
+    ? typeVal.filter((x): x is string => typeof x === "string" && x !== "null")
+    : typeof typeVal === "string" && typeVal !== "null"
+      ? [typeVal]
+      : ["object"];
+  const deduped = [...new Set(base.length > 0 ? base : ["object"])];
+  if (nullable) {
+    return [...deduped, "null"];
+  }
+  return deduped.length === 1 ? (deduped[0] as string) : deduped;
+}
+
 function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record<string, unknown> {
   const desc = typeof prop.description === "string" ? prop.description : undefined;
   const t = prop.type;
+
+  // Handle Zod v4 array types such as `["boolean", "null"]` or `["string", "null"]` directly.
+  if (Array.isArray(t)) {
+    const rawTypes = t.filter((x): x is string => typeof x === "string");
+    const hasNull = rawTypes.includes("null");
+    const nonNull = rawTypes.filter((x) => x !== "null");
+    if (nonNull.length === 1 && nonNull[0]) {
+      const summarized = summarizeLeafSchema(key, { ...prop, type: nonNull[0] });
+      if (hasNull) {
+        summarized.type = withNullableType(summarized.type, true);
+        const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
+        summarized.description = prevDesc
+          ? `${prevDesc} (nullable)`
+          : `${key} value or null to clear.`;
+      }
+      return summarized;
+    }
+    if (nonNull.length > 1) {
+      return {
+        type: withNullableType(nonNull, hasNull),
+        description:
+          desc ??
+          `${key} (${nonNull.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
+      };
+    }
+    if (hasNull) {
+      return { type: "null", ...(desc ? { description: desc } : {}) };
+    }
+  }
+
   if (t === "string" || t === "number" || t === "integer" || t === "boolean") {
     const compact: Record<string, unknown> = { type: t };
     if (Array.isArray(prop.enum) && prop.enum.length <= 12) compact.enum = prop.enum;
@@ -565,6 +632,7 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
     if (nonNull.length === 1 && first) {
       const summarized = summarizeLeafSchema(key, first);
       if (hasNull) {
+        summarized.type = withNullableType(summarized.type, true);
         const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
         summarized.description = prevDesc
           ? `${prevDesc} (nullable)`
@@ -573,8 +641,13 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
       return summarized;
     }
     const types = [...new Set(nonNull.map((b) => String(b.type ?? "object")))];
+    const primary = types.includes("object")
+      ? "object"
+      : types.includes("array")
+        ? "array"
+        : (types[0] ?? "string");
     return {
-      type: types.includes("object") ? "object" : types.includes("array") ? "array" : "string",
+      type: withNullableType(primary, hasNull),
       description:
         desc ?? `${key} (${types.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
     };
@@ -601,7 +674,7 @@ function summarizeOneLevelObject(
       ? obj.description
       : `Top-level ${propName} keys (nested fields validated server-side).`;
   return {
-    type: "object",
+    type: nullable ? ["object", "null"] : "object",
     description: nullable ? `${baseDesc} Pass null to clear.` : baseDesc,
     properties: summarizedProps,
   };
@@ -752,7 +825,7 @@ function shapeArtifactGetOutput(raw: unknown): unknown {
 
   const text = decodedBuf.toString("utf8");
   const truncated = text.length > THERMY_ARTIFACT_TEXT_MAX_CHARS;
-  const content = truncated ? text.slice(0, THERMY_ARTIFACT_TEXT_MAX_CHARS) : text;
+  const content = truncated ? safeUtf16Slice(text, THERMY_ARTIFACT_TEXT_MAX_CHARS) : text;
   return {
     _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE,
     runId: raw.runId,
@@ -796,7 +869,7 @@ function shapeAttemptsDiffOutput(raw: unknown): unknown {
   return {
     _untrustedDataNotice: THERMY_UNTRUSTED_DATA_NOTICE,
     ...raw,
-    diffText: truncated ? diffText.slice(0, THERMY_DIFF_MAX_CHARS) : diffText,
+    diffText: truncated ? safeUtf16Slice(diffText, THERMY_DIFF_MAX_CHARS) : diffText,
     ...(truncated
       ? {
           truncated: true,
@@ -836,7 +909,7 @@ function trimObjectToBudget(
       const overhead = Buffer.byteLength(JSON.stringify({ ...copy, [key]: "" }), "utf8");
       const room = Math.max(512, maxBytes - overhead - 512);
       if (val.length > room) {
-        copy[key] = val.slice(0, room);
+        copy[key] = safeUtf16Slice(val, room);
         copy.truncated = true;
         copy.totalChars = Math.max(
           typeof copy.totalChars === "number" ? copy.totalChars : 0,
@@ -867,7 +940,7 @@ function trimObjectToBudget(
       "utf8",
     );
     const room = Math.max(512, maxBytes - overhead - 512);
-    itemCopy.content = rawItemContent.slice(0, room);
+    itemCopy.content = safeUtf16Slice(rawItemContent, room);
     copy.item = itemCopy;
     copy.truncated = true;
     copy.totalChars = Math.max(typeof copy.totalChars === "number" ? copy.totalChars : 0, origLen);
@@ -929,13 +1002,13 @@ function trimObjectToBudget(
   const envelopeBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), "utf8");
   const previewBudget = Math.max(256, maxBytes - envelopeBytes - 64);
   let sliceLen = Math.min(initialJson.length, previewBudget);
-  let preview = initialJson.slice(0, sliceLen);
+  let preview = safeUtf16Slice(initialJson, sliceLen);
   while (
     sliceLen > 64 &&
     Buffer.byteLength(JSON.stringify({ ...baseEnvelope, preview }), "utf8") > maxBytes
   ) {
     sliceLen = Math.floor(sliceLen * 0.8);
-    preview = initialJson.slice(0, sliceLen);
+    preview = safeUtf16Slice(initialJson, sliceLen);
   }
   return { ...baseEnvelope, preview };
 }
@@ -1123,6 +1196,12 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     if (!action) {
       return { ok: true };
     }
+    if (action.name.startsWith("web.") && opts.isOfflineMode?.()) {
+      return {
+        ok: false,
+        block: "Web tools are unavailable while Offline Mode is enabled.",
+      };
+    }
     if (!isExposed(action)) {
       return {
         ok: false,
@@ -1161,24 +1240,47 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       };
     }
 
-    if (!action.deferScopeToHandler) {
-      const scope = action.extractScope?.(parsed.data) ?? {};
-      const decision = evaluatePolicy(
-        effectiveGrant,
-        {
-          principalId: THERMY_AGENT_PRINCIPAL_ID,
-          capability: action.capability,
-          ...scope,
-        },
-        nowMs,
-        mOpts,
-      );
-      if (!decision.ok) {
-        return {
-          ok: false,
-          block: `Policy scope denied "${action.name}": ${decision.reason}`,
-        };
-      }
+    const scope = action.extractScope?.(parsed.data) ?? {};
+    const isKbCap = action.capability.startsWith("kb:");
+    const hasRunOrCampScope =
+      effectiveGrant.scope?.campaignIds !== undefined || effectiveGrant.scope?.runIds !== undefined;
+    const grantForPreflight: PolicyGrant = action.deferScopeToHandler
+      ? {
+          ...effectiveGrant,
+          ...(effectiveGrant.scope
+            ? {
+                scope: {
+                  ...(scope.campaignId !== undefined && effectiveGrant.scope.campaignIds
+                    ? { campaignIds: effectiveGrant.scope.campaignIds }
+                    : {}),
+                  ...(scope.runId !== undefined && effectiveGrant.scope.runIds
+                    ? { runIds: effectiveGrant.scope.runIds }
+                    : {}),
+                  ...(!hasRunOrCampScope &&
+                  (!isKbCap || scope.collectionId !== undefined) &&
+                  effectiveGrant.scope.collectionIds
+                    ? { collectionIds: effectiveGrant.scope.collectionIds }
+                    : {}),
+                },
+              }
+            : {}),
+        }
+      : effectiveGrant;
+    const decision = evaluatePolicy(
+      grantForPreflight,
+      {
+        principalId: THERMY_AGENT_PRINCIPAL_ID,
+        capability: action.capability,
+        ...scope,
+      },
+      nowMs,
+      mOpts,
+    );
+    if (!decision.ok) {
+      return {
+        ok: false,
+        block: `Policy scope denied "${action.name}": ${decision.reason}`,
+      };
     }
 
     return { ok: true };
@@ -1388,8 +1490,11 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     setClientContext(ownerPrincipalId, clientId, snapshot) {
       const trimmed = clientId.trim();
       if (!trimmed) return;
+      const key = `${ownerPrincipalId}:${trimmed}`;
       const viewMeta = extractScreenIdsFromView(snapshot.view);
-      clientScreens.set(`${ownerPrincipalId}:${trimmed}`, {
+      // Refresh LRU insertion order and enforce bounded map size.
+      clientScreens.delete(key);
+      clientScreens.set(key, {
         ownerPrincipalId,
         clientId: trimmed,
         path: viewMeta.path ?? "#/",
@@ -1403,6 +1508,16 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         view: snapshot.view,
         capturedAt: new Date(now()).toISOString(),
       });
+      while (clientScreens.size > MAX_CLIENT_SCREENS) {
+        const oldestKey = clientScreens.keys().next().value;
+        if (!oldestKey) break;
+        clientScreens.delete(oldestKey);
+      }
+    },
+    evictClientContext(ownerPrincipalId, clientId) {
+      const trimmed = clientId.trim();
+      if (!trimmed) return;
+      clientScreens.delete(`${ownerPrincipalId}:${trimmed}`);
     },
     getClientContext(ownerPrincipalId, clientId) {
       const entry = clientScreens.get(`${ownerPrincipalId}:${clientId.trim()}`);
@@ -1411,6 +1526,44 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       return rest;
     },
     getScreenContext,
+    authorizeScreenRead(ctx) {
+      const callerGrant = resolveBoundGrant(ctx);
+      if (!callerGrant) {
+        return { ok: false, error: "No active caller PolicyGrant bound for screen read." };
+      }
+      const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+      const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
+      const effectiveGrant = getEffectiveGrant(callerGrant);
+      const nowMs = now();
+      const capCheck = checkPolicyAccess(effectiveGrant, "runs:read", nowMs, mOpts);
+      if (!capCheck.ok) {
+        return {
+          ok: false,
+          error: `Screen read denied (runs:read required): ${capCheck.reason}`,
+        };
+      }
+      const snap = getScreenContext(ctx);
+      if (snap && effectiveGrant.scope && (snap.runId || snap.campaignId)) {
+        const scopeDecision = evaluatePolicy(
+          effectiveGrant,
+          {
+            principalId: THERMY_AGENT_PRINCIPAL_ID,
+            capability: "runs:read",
+            ...(snap.runId ? { runId: snap.runId } : {}),
+            ...(snap.campaignId ? { campaignId: snap.campaignId } : {}),
+          },
+          nowMs,
+          mOpts,
+        );
+        if (!scopeDecision.ok) {
+          return {
+            ok: false,
+            error: `Screen read denied by PolicyScope: ${scopeDecision.reason}`,
+          };
+        }
+      }
+      return { ok: true, snapshot: snap };
+    },
     setUiCommandDispatcher(dispatcher) {
       uiCommandDispatcher = dispatcher;
     },
@@ -1453,6 +1606,10 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         }
       }
 
+      if (dispatchOpts?.signal?.aborted) {
+        return { ok: false, error: "Navigation aborted." };
+      }
+
       const clientBinding = resolveTurnClient(ctx);
       if (!clientBinding || !uiCommandDispatcher) {
         return {
@@ -1464,22 +1621,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       }
 
       const commandId = `uicmd_${randomUUID().slice(0, 12)}`;
-      const delivered = uiCommandDispatcher(
-        clientBinding.ownerPrincipalId,
-        clientBinding.clientId,
-        commandId,
-        validated.command as Record<string, unknown>,
-      );
-      if (!delivered) {
-        return {
-          ok: false,
-          offline: true,
-          reason:
-            "No live Thermite browser tab is listening for this clientId. Use read-only thermite_* tools directly.",
-        };
-      }
-
       const timeoutMs = dispatchOpts?.timeoutMs ?? THERMY_UI_COMMAND_TIMEOUT_MS;
+      const dispatcher = uiCommandDispatcher;
+
       return new Promise<ThermyUiCommandDispatchResult>((resolvePromise) => {
         const settle = (res: ThermyUiCommandDispatchResult) => {
           const entry = pendingUiCommands.get(commandId);
@@ -1503,15 +1647,11 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           const onAbort = () => {
             settle({ ok: false, error: "Navigation aborted." });
           };
-          if (dispatchOpts.signal.aborted) {
-            clearTimeout(timer);
-            resolvePromise({ ok: false, error: "Navigation aborted." });
-            return;
-          }
           dispatchOpts.signal.addEventListener("abort", onAbort, { once: true });
           cleanupAbort = () => dispatchOpts.signal?.removeEventListener("abort", onAbort);
         }
 
+        // Register pending entry BEFORE invoking dispatcher so synchronous ACKs resolve cleanly.
         pendingUiCommands.set(commandId, {
           ownerPrincipalId: clientBinding.ownerPrincipalId,
           clientId: clientBinding.clientId,
@@ -1519,6 +1659,30 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           timer,
           ...(cleanupAbort ? { cleanupAbort } : {}),
         });
+
+        let delivered = false;
+        try {
+          delivered = dispatcher(
+            clientBinding.ownerPrincipalId,
+            clientBinding.clientId,
+            commandId,
+            validated.command as Record<string, unknown>,
+          );
+        } catch (err) {
+          settle({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+        if (!delivered) {
+          settle({
+            ok: false,
+            offline: true,
+            reason:
+              "No live Thermite browser tab is listening for this clientId. Use read-only thermite_* tools directly.",
+          });
+        }
       });
     },
     resolveUiCommandResult(ownerPrincipalId, result) {
