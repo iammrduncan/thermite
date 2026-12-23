@@ -209,12 +209,31 @@ export type ThermyDoorBridgeOptions = Readonly<{
   resolveInstalledPluginPrefixes?: () => readonly string[];
 }>;
 
+export type ThermyScreenSnapshot = Readonly<{
+  path: string;
+  label?: string;
+  surface?: "corner" | "workbench" | "home" | "inbox";
+  runId?: string;
+  campaignId?: string;
+  campaignName?: string;
+  machineId?: string;
+  activeTab?: string;
+  screenSummary?: string;
+  capturedAt: string;
+}>;
+
 export type ThermyDoorBridge = Readonly<{
   bindSessionGrant(sessionId: string, callerGrant: PolicyGrant): void;
   clearSessionGrant(sessionId: string): void;
   bindTurnGrant(ctx: ThermyToolCallContext, callerGrant: PolicyGrant): void;
   clearTurnGrant(ctx: ThermyToolCallContext): void;
   clearAllGrants(): void;
+  setScreenContext(
+    ctx: ThermyToolCallContext,
+    snapshot: Omit<ThermyScreenSnapshot, "capturedAt">,
+  ): void;
+  getScreenContext(ctx: ThermyToolCallContext): ThermyScreenSnapshot | null;
+  hasWebTools(): boolean;
   getEffectiveGrant(callerGrant: PolicyGrant): PolicyGrant;
   getActionForTool(toolName: string): ActionDef | null;
   assertCanApproveTool(toolName: string, callerGrant: PolicyGrant, nowMs?: number): void;
@@ -278,6 +297,9 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
   const sessionGrants = new Map<string, PolicyGrant>();
   const messageGrants = new Map<string, PolicyGrant>();
   const botGrants = new Map<string, PolicyGrant>();
+  const sessionScreens = new Map<string, ThermyScreenSnapshot>();
+  const messageScreens = new Map<string, ThermyScreenSnapshot>();
+  const botScreens = new Map<string, ThermyScreenSnapshot>();
   const activeTurnsBySession = new Map<string, Set<string>>();
   const activeTurnsByBot = new Map<string, Set<string>>();
 
@@ -467,8 +489,42 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
       sessionGrants.clear();
       messageGrants.clear();
       botGrants.clear();
+      sessionScreens.clear();
+      messageScreens.clear();
+      botScreens.clear();
       activeTurnsBySession.clear();
       activeTurnsByBot.clear();
+    },
+    setScreenContext(ctx, snapshot) {
+      const stored: ThermyScreenSnapshot = {
+        ...snapshot,
+        capturedAt: new Date(now()).toISOString(),
+      };
+      if (ctx.messageId) messageScreens.set(ctx.messageId, stored);
+      if (ctx.sessionId) sessionScreens.set(ctx.sessionId, stored);
+      if (ctx.botId) botScreens.set(ctx.botId, stored);
+    },
+    getScreenContext(ctx) {
+      if (ctx.messageId) {
+        const byMsg = messageScreens.get(ctx.messageId);
+        if (byMsg) return byMsg;
+      }
+      if (ctx.sessionId) {
+        const bySession = sessionScreens.get(ctx.sessionId);
+        if (bySession) return bySession;
+      }
+      if (ctx.botId) {
+        const byBot = botScreens.get(ctx.botId);
+        if (byBot) return byBot;
+      }
+      return null;
+    },
+    hasWebTools() {
+      return opts.door
+        .listActions()
+        .some(
+          (a) => a.name === "web.search" || a.name === "web.fetch" || a.name === "web.research",
+        );
     },
     getEffectiveGrant,
     getActionForTool,

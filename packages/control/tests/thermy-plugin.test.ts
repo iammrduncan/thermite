@@ -28,6 +28,7 @@ import {
   defaultInboxActions,
   drainFxbotStreamToTurns,
   extractThermyProviderIdFromBaseUrl,
+  formatThermyRouteContextPrefix,
   intersectPolicyGrants,
   isAllowedBotPlugin,
   isEnvTruthy,
@@ -2017,5 +2018,254 @@ describe("Thermy bundled core plugin backend", () => {
     });
     assert.deepEqual(third, []);
     assert.deepEqual(addedRefs, ["routines", "pages", "mermaid", "soul"]);
+  });
+
+  it("excludes archived runs from briefing active count, exposes thermite-web and thermite_screen_read + overlay instructions, and fixes chatgpt_plan InvalidChunk with real libfx", async () => {
+    const nowMs = 1_700_000_999_000;
+
+    // 1. Archived paused run must NOT be counted as active in briefing_get.
+    const sql = await createTestPgSql();
+    await migrateControlDb(sql);
+    const pluginSql = await createPluginSql(sql, "thermy");
+    const webSearchAction = defineAction({
+      name: "web.search",
+      summary: "Search the web via Setup › Web providers.",
+      capability: "web:search",
+      idempotent: true,
+      http: { method: "POST", path: "/v1/plugins/web/search", cacheControl: "no-store" },
+      mcp: { readOnly: true },
+      cli: { path: "thermite plugin web search" },
+      input: z.object({ query: z.string() }),
+      output: z.object({ results: z.array(z.string()) }),
+    });
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy", "web"],
+    });
+    door.registerPluginActions("web", [
+      { def: webSearchAction, handler: async () => ({ results: ["hit-1"] }) },
+    ]);
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+    const state = {
+      runs: {
+        run_live_1: {
+          runId: "run_live_1",
+          campaignId: "cmp_1",
+          status: "running",
+          mode: "metric",
+          config: {},
+        },
+        run_live_2: {
+          runId: "run_live_2",
+          campaignId: "cmp_2",
+          status: "running",
+          mode: "goal",
+          config: {},
+        },
+        run_archived_paused: {
+          runId: "run_archived_paused",
+          campaignId: "cmp_3",
+          status: "paused",
+          archivedAt: "2026-12-22T04:59:32.814Z",
+          mode: "goal",
+          config: {},
+        },
+      },
+      needs: {},
+    } as unknown as ControlState;
+
+    const plugin = createThermyPlugin({
+      getState: () => state,
+      getCampaignNames: async () =>
+        new Map([
+          ["cmp_1", "active-one"],
+          ["cmp_2", "active-two"],
+          ["cmp_3", "archived-three"],
+        ]),
+      getDoor: () => door,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql: pluginSql });
+    try {
+      const ownerCtx = { principalId: "owner:admin", grant: makeGrant(), nowMs };
+      const briefing = (await door.execute("thermy.briefing_get", {}, ownerCtx)) as {
+        headline: string;
+        summary: string;
+        highlights: Array<{ kind: string; id: string; title: string }>;
+      };
+      assert.match(briefing.headline, /^2 active runs/);
+      assert.match(briefing.summary, /^2 campaigns are active\./);
+      assert.deepEqual(
+        briefing.highlights.filter((h) => h.kind === "run").map((h) => h.title),
+        ["active-one", "active-two"],
+      );
+    } finally {
+      await host.unload("thermy");
+    }
+
+    // 2. Thermite Bridge exposes web.search + screen_read + dynamic Thermite instructions hook + thermite-web catalog entry.
+    const bridge = createThermyDoorBridge({ door, now: () => nowMs });
+    assert.equal(bridge.hasWebTools(), true);
+    const catalog = mergeFxbotPluginCatalog([], { hasWebTools: true });
+    const webEntry = catalog.find((p) => p.id === "thermite-web");
+    assert.equal(webEntry?.installed, true);
+    assert.equal(webEntry?.enabled, true);
+    assert.equal(webEntry?.core, true);
+
+    const bridgeDir = resolveBridgePluginDir();
+    const serverMod = (await import(`file://${bridgeDir}/server.js`)) as {
+      default: (fx: unknown) => Promise<() => void>;
+    };
+    const registeredTools: Array<{
+      name: string;
+      safe: boolean;
+      execute: (input: unknown, call: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
+    const hooks = new Map<string, (ev: unknown) => void>();
+    const BRIDGE_SYMBOL = Symbol.for("thermite.thermy.bridge");
+    (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL] = { doorBridge: bridge };
+    let cleanupBridge: (() => void) | undefined;
+    try {
+      cleanupBridge = await serverMod.default({
+        tool: (t: (typeof registeredTools)[number]) => registeredTools.push(t),
+        on: (ev: string, fn: (e: unknown) => void) => hooks.set(ev, fn),
+        need: () => null,
+      });
+    } finally {
+      delete (globalThis as Record<PropertyKey, unknown>)[BRIDGE_SYMBOL];
+    }
+    try {
+      assert.ok(registeredTools.some((t) => t.name === "web_search" && t.safe === true));
+      const screenTool = registeredTools.find((t) => t.name === "screen_read");
+      assert.ok(screenTool && screenTool.safe === true, "screen_read must be registered as safe");
+
+      bridge.setScreenContext(
+        { sessionId: "sess_overlay", botId: "bot_1" },
+        {
+          path: "#/runs/run_live_1",
+          label: "active-one",
+          surface: "corner",
+          runId: "run_live_1",
+          campaignName: "active-one",
+          activeTab: "Summary",
+          screenSummary: "Goals progress 2/4 met",
+        },
+      );
+      const screenResult = (await screenTool.execute(
+        {},
+        { session: "sess_overlay", messageId: "m1", bot: "bot_1" },
+      )) as { available: boolean; campaignName?: string; screenSummary?: string };
+      assert.equal(screenResult.available, true);
+      assert.equal(screenResult.campaignName, "active-one");
+      assert.equal(screenResult.screenSummary, "Goals progress 2/4 met");
+
+      const instHook = hooks.get("instructions");
+      assert.ok(instHook, "bridge must hook fx.on('instructions')");
+      const instArr: string[] = [];
+      instHook({ instructions: instArr });
+      assert.match(instArr.join("\n"), /thermite_screen_read/);
+      assert.match(instArr.join("\n"), /thermite_web_search/);
+      assert.match(instArr.join("\n"), /overlay on a Thermite campaign/);
+
+      const prefix = formatThermyRouteContextPrefix({
+        path: "#/runs/run_live_1",
+        surface: "corner",
+        runId: "run_live_1",
+        campaignName: "active-one",
+        screenSummary: "visible text",
+      });
+      assert.equal(
+        stripThermyRouteContextPrefix(`${prefix}Why did it stall?`),
+        "Why did it stall?",
+      );
+    } finally {
+      cleanupBridge?.();
+    }
+
+    // 3. Real libfx createFxEngine against chatgpt_plan Responses SSE (even with text/plain CT or JSON body on streaming request) — zero InvalidChunk!
+    const { createFxEngine } = await import("libfx");
+    const chatgptProvider: ProviderRecord = {
+      id: "prv_chatgpt",
+      kind: "openai-chatgpt",
+      name: "ChatGPT Plan",
+      authKind: "chatgpt_plan",
+      apiShape: "plan",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      headers: {},
+      config: { defaultModel: "gpt-5.2-codex", modelIds: ["gpt-5.2-codex"] },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const sseBody = [
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.2-codex"}}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Active runs look healthy."}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.2-codex","usage":{"input_tokens":14,"output_tokens":6}}}\n\n',
+    ].join("");
+    const jsonBody = JSON.stringify({
+      id: "resp_json",
+      model: "gpt-5.2-codex",
+      output: [{ type: "message", content: [{ type: "output_text", text: "JSON fallback ok" }] }],
+      usage: { input_tokens: 10, output_tokens: 4 },
+    });
+
+    for (const [label, body, ct] of [
+      ["text_plain_sse", sseBody, "text/plain; charset=utf-8"],
+      ["json_on_stream_req", jsonBody, "application/json"],
+      ["json_in_text_plain_on_stream_req", jsonBody, "text/plain; charset=utf-8"],
+    ] as const) {
+      const captured: { headers: Headers | null; body: Record<string, unknown> | null } = {
+        headers: null,
+        body: null,
+      };
+      const bridgeFetch = createThermyLlmFetch({
+        providerStore: {
+          getProvider: async () => chatgptProvider,
+          resolveCredentials: async () => ({
+            accessToken:
+              "eyJ.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF8xIn19.sig",
+          }),
+        } as unknown as ProviderStore,
+        resolveHost: async () => [[93, 184, 216, 34].join(".")],
+        baseFetch: async (_url, init) => {
+          captured.headers = new Headers(init?.headers);
+          captured.body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": ct, "content-encoding": "gzip" },
+          });
+        },
+        now: () => nowMs,
+      });
+      const engine = await createFxEngine({
+        provider: { name: "custom", baseUrl: buildThermyProviderBaseUrl("prv_chatgpt") },
+        apiKey: THERMY_MANAGED_SENTINEL_KEY,
+        model: "gpt-5.2-codex",
+        fetch: bridgeFetch,
+      });
+      try {
+        const turnRes = await engine.prompt("How are our active campaigns going?").result;
+        assert.equal(
+          turnRes.stopReason,
+          "end_turn",
+          `${label} must complete cleanly without InvalidChunk`,
+        );
+      } finally {
+        await engine.close();
+      }
+      assert.equal(captured.headers?.get("openai-beta"), "responses=experimental");
+      assert.equal(captured.headers?.get("originator"), "codex_cli_rs");
+      assert.equal(captured.headers?.get("chatgpt-account-id"), "acct_1");
+      assert.equal(typeof captured.body?.instructions, "string");
+      assert.equal(captured.body?.max_output_tokens, undefined);
+    }
   });
 });

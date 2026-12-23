@@ -210,7 +210,11 @@ function textOfContent(content: unknown): string {
     .join("");
 }
 
-function translateChatToResponsesReq(body: Obj, effort?: string): Obj {
+function translateChatToResponsesReq(
+  body: Obj,
+  effort?: string,
+  opts?: { isChatgptPlan?: boolean },
+): Obj {
   const instructions: string[] = [];
   const input: Obj[] = [];
   const rawMessages = Array.isArray(body.messages) ? body.messages : [];
@@ -311,10 +315,19 @@ function translateChatToResponsesReq(body: Obj, effort?: string): Obj {
     stream: body.stream !== false,
     store: false,
   };
-  if (instructions.length) req.instructions = instructions.join("\n\n");
-  if (tools.length) req.tools = tools;
+  const joinedInstructions = instructions.join("\n\n").trim();
+  if (joinedInstructions) {
+    req.instructions = joinedInstructions;
+  } else if (opts?.isChatgptPlan) {
+    req.instructions = "You are a helpful assistant.";
+  }
+  if (tools.length) {
+    req.tools = tools;
+    req.tool_choice = "auto";
+    req.parallel_tool_calls = true;
+  }
   if (activeEffort) req.reasoning = { effort: activeEffort };
-  if (maxOutput !== undefined) req.max_output_tokens = maxOutput;
+  if (maxOutput !== undefined && !opts?.isChatgptPlan) req.max_output_tokens = maxOutput;
   return req;
 }
 
@@ -337,145 +350,10 @@ function responsesUsageToChatUsage(rawUsage: Obj | null): Obj | undefined {
   };
 }
 
-function translateResponsesSseToChatSse(res: Response, reqModel: string): Response {
-  if (!res.body) return res;
-  const enc = new TextEncoder();
-  const state = {
-    id: `chatcmpl-resp-${randomUUID().slice(0, 8)}`,
-    model: reqModel,
-    sentRole: false,
-    toolCount: 0,
-    finished: false,
-  };
-  const callIndexByKey = new Map<string, number>();
-  let ctrlRef!: TransformStreamDefaultController<Uint8Array>;
-
-  const emitChunk = (choices: Obj[], usage?: Obj) => {
-    const payload: Obj = {
-      id: state.id,
-      object: "chat.completion.chunk",
-      model: state.model,
-      choices,
-    };
-    if (usage) payload.usage = usage;
-    ctrlRef.enqueue(enc.encode(`data: ${JSON.stringify(payload)}\n\n`));
-  };
-
-  const emitDelta = (delta: Obj) => {
-    const d = state.sentRole ? delta : { role: "assistant", ...delta };
-    state.sentRole = true;
-    emitChunk([{ index: 0, delta: d, finish_reason: null }]);
-  };
-
-  const sse = feedSseLines((ev) => {
-    const type = asStr(ev.type);
-    if (type === "response.created") {
-      const r = asObj(ev.response);
-      if (asStr(r?.id)) state.id = asStr(r?.id);
-      if (asStr(r?.model)) state.model = asStr(r?.model);
-      return;
-    }
-    if (type === "response.output_text.delta" && asStr(ev.delta)) {
-      emitDelta({ content: asStr(ev.delta) });
-      return;
-    }
-    if (
-      (type === "response.reasoning_summary_text.delta" ||
-        type === "response.reasoning_text.delta") &&
-      asStr(ev.delta)
-    ) {
-      emitDelta({ reasoning_content: asStr(ev.delta) });
-      return;
-    }
-    if (type === "response.output_item.added") {
-      const item = asObj(ev.item);
-      if (item?.type === "function_call") {
-        const idx = state.toolCount++;
-        const callId = asStr(item.call_id) || asStr(item.id) || `call_${idx}`;
-        const itemId = asStr(item.id);
-        callIndexByKey.set(callId, idx);
-        if (itemId) callIndexByKey.set(itemId, idx);
-        if (typeof ev.output_index === "number") callIndexByKey.set(`idx:${ev.output_index}`, idx);
-        emitDelta({
-          tool_calls: [
-            {
-              index: idx,
-              id: callId,
-              type: "function",
-              function: {
-                name: asStr(item.name),
-                arguments: typeof item.arguments === "string" ? item.arguments : "",
-              },
-            },
-          ],
-        });
-      }
-      return;
-    }
-    if (type === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
-      const key =
-        asStr(ev.call_id) ||
-        asStr(ev.item_id) ||
-        (typeof ev.output_index === "number" ? `idx:${ev.output_index}` : "");
-      const idx = callIndexByKey.get(key) ?? Math.max(0, state.toolCount - 1);
-      emitDelta({
-        tool_calls: [{ index: idx, function: { arguments: ev.delta } }],
-      });
-      return;
-    }
-    if (type === "response.completed" || type === "response.done") {
-      state.finished = true;
-      const respObj = asObj(ev.response);
-      const usage = responsesUsageToChatUsage(asObj(respObj?.usage) ?? asObj(ev.usage));
-      const finishReason = state.toolCount > 0 ? "tool_calls" : "stop";
-      emitChunk([{ index: 0, delta: {}, finish_reason: finishReason }]);
-      if (usage) emitChunk([], usage);
-      ctrlRef.enqueue(enc.encode("data: [DONE]\n\n"));
-      return;
-    }
-    if (type === "response.failed" || type === "error") {
-      const errObj = asObj(asObj(ev.response)?.error) ?? asObj(ev.error);
-      const msg = asStr(errObj?.message) || asStr(ev.message) || "Upstream Responses API error.";
-      ctrlRef.error(new Error(msg));
-    }
-  });
-
-  const xform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, ctrl) {
-      ctrlRef = ctrl;
-      sse.push(chunk);
-    },
-    flush(ctrl) {
-      ctrlRef = ctrl;
-      sse.flush();
-      if (!state.finished) {
-        emitChunk([
-          { index: 0, delta: {}, finish_reason: state.toolCount > 0 ? "tool_calls" : "stop" },
-        ]);
-        ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
-      }
-    },
-  });
-
-  const headers = new Headers(res.headers);
-  headers.set("content-type", "text/event-stream; charset=utf-8");
-  return new Response(res.body.pipeThrough(xform), { status: res.status, headers });
-}
-
-async function translateResponsesJsonToChatJson(
-  res: Response,
-  reqModel: string,
-): Promise<Response> {
-  const rawText = await res.text();
-  let parsed: Obj | null = null;
-  try {
-    parsed = asObj(JSON.parse(rawText));
-  } catch {
-    return new Response(rawText, { status: res.status, headers: res.headers });
-  }
-  if (!parsed || Array.isArray(parsed.choices)) {
-    return new Response(rawText, { status: res.status, headers: res.headers });
-  }
+function extractResponsesOutputParts(parsed: Obj): {
+  content: string;
+  toolCalls: Obj[];
+} {
   let content = asStr(parsed.output_text);
   const toolCalls: Obj[] = [];
   const outputs = Array.isArray(parsed.output) ? parsed.output : [];
@@ -503,6 +381,354 @@ async function translateResponsesJsonToChatJson(
       });
     }
   }
+  return { content, toolCalls };
+}
+
+function translateResponsesSseToChatSse(
+  res: Response,
+  reqModel: string,
+  now: () => number = () => Date.now(),
+): Response {
+  if (!res.body) return res;
+  const enc = new TextEncoder();
+  const created = Math.floor(now() / 1000);
+  const state = {
+    id: `chatcmpl-resp-${randomUUID().slice(0, 8)}`,
+    model: reqModel,
+    sentRole: false,
+    emittedText: false,
+    toolCount: 0,
+    finished: false,
+  };
+  const callIndexByKey = new Map<string, number>();
+  const toolArgsSent = new Set<number>();
+  const rawDec = new TextDecoder();
+  let rawFallbackBuf = "";
+  let sawAnySseEvent = false;
+  let ctrlRef!: TransformStreamDefaultController<Uint8Array>;
+
+  const emitChunk = (choices: Obj[], usage?: Obj) => {
+    const payload: Obj = {
+      id: state.id,
+      object: "chat.completion.chunk",
+      created,
+      model: state.model,
+      choices,
+    };
+    if (usage) payload.usage = usage;
+    ctrlRef.enqueue(enc.encode(`data: ${JSON.stringify(payload)}\n\n`));
+  };
+
+  const emitDelta = (delta: Obj) => {
+    const d = state.sentRole ? delta : { role: "assistant", ...delta };
+    state.sentRole = true;
+    emitChunk([{ index: 0, delta: d, finish_reason: null }]);
+  };
+
+  const emitExtractedParts = (respObj: Obj) => {
+    const extracted = extractResponsesOutputParts(respObj);
+    if (extracted.content) {
+      state.emittedText = true;
+      emitDelta({ content: extracted.content });
+    }
+    for (const tc of extracted.toolCalls) {
+      const fn = asObj(tc.function);
+      const idx = state.toolCount++;
+      emitDelta({
+        tool_calls: [
+          {
+            index: idx,
+            id: asStr(tc.id) || `call_${idx}`,
+            type: "function",
+            function: { name: asStr(fn?.name), arguments: asStr(fn?.arguments) },
+          },
+        ],
+      });
+    }
+  };
+
+  const sse = feedSseLines((ev) => {
+    sawAnySseEvent = true;
+    const type = asStr(ev.type);
+    if (type === "response.created") {
+      const r = asObj(ev.response);
+      if (asStr(r?.id)) state.id = asStr(r?.id);
+      if (asStr(r?.model)) state.model = asStr(r?.model);
+      return;
+    }
+    if (type === "response.output_text.delta" && asStr(ev.delta)) {
+      state.emittedText = true;
+      emitDelta({ content: asStr(ev.delta) });
+      return;
+    }
+    if (
+      (type === "response.reasoning_summary_text.delta" ||
+        type === "response.reasoning_text.delta") &&
+      asStr(ev.delta)
+    ) {
+      emitDelta({ reasoning_content: asStr(ev.delta) });
+      return;
+    }
+    if (type === "response.output_item.added") {
+      const item = asObj(ev.item);
+      if (item?.type === "function_call") {
+        const idx = state.toolCount++;
+        const callId = asStr(item.call_id) || asStr(item.id) || `call_${idx}`;
+        const itemId = asStr(item.id);
+        callIndexByKey.set(callId, idx);
+        if (itemId) callIndexByKey.set(itemId, idx);
+        if (typeof ev.output_index === "number") callIndexByKey.set(`idx:${ev.output_index}`, idx);
+        const initialArgs = typeof item.arguments === "string" ? item.arguments : "";
+        if (initialArgs) toolArgsSent.add(idx);
+        emitDelta({
+          tool_calls: [
+            {
+              index: idx,
+              id: callId,
+              type: "function",
+              function: {
+                name: asStr(item.name),
+                arguments: initialArgs,
+              },
+            },
+          ],
+        });
+      }
+      return;
+    }
+    if (type === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
+      if (state.toolCount === 0) return;
+      const key =
+        asStr(ev.call_id) ||
+        asStr(ev.item_id) ||
+        (typeof ev.output_index === "number" ? `idx:${ev.output_index}` : "");
+      const idx = callIndexByKey.get(key) ?? Math.max(0, state.toolCount - 1);
+      if (ev.delta.length > 0) toolArgsSent.add(idx);
+      emitDelta({
+        tool_calls: [{ index: idx, function: { arguments: ev.delta } }],
+      });
+      return;
+    }
+    if (
+      type === "response.function_call_arguments.done" &&
+      typeof ev.arguments === "string" &&
+      ev.arguments.length > 0 &&
+      state.toolCount > 0
+    ) {
+      const key =
+        asStr(ev.call_id) ||
+        asStr(ev.item_id) ||
+        (typeof ev.output_index === "number" ? `idx:${ev.output_index}` : "");
+      const idx = callIndexByKey.get(key) ?? Math.max(0, state.toolCount - 1);
+      if (!toolArgsSent.has(idx)) {
+        toolArgsSent.add(idx);
+        emitDelta({
+          tool_calls: [{ index: idx, function: { arguments: ev.arguments } }],
+        });
+      }
+      return;
+    }
+    if (
+      type === "response.completed" ||
+      type === "response.done" ||
+      type === "response.incomplete"
+    ) {
+      state.finished = true;
+      const respObj = asObj(ev.response);
+      if (respObj && !state.emittedText && state.toolCount === 0) {
+        emitExtractedParts(respObj);
+      }
+      const usage = responsesUsageToChatUsage(asObj(respObj?.usage) ?? asObj(ev.usage));
+      const finishReason =
+        type === "response.incomplete" ? "length" : state.toolCount > 0 ? "tool_calls" : "stop";
+      emitChunk([{ index: 0, delta: {}, finish_reason: finishReason }]);
+      if (usage) emitChunk([], usage);
+      ctrlRef.enqueue(enc.encode("data: [DONE]\n\n"));
+      return;
+    }
+    if (type === "response.failed" || type === "error") {
+      const errObj = asObj(asObj(ev.response)?.error) ?? asObj(ev.error);
+      const msg = asStr(errObj?.message) || asStr(ev.message) || "Upstream Responses API error.";
+      ctrlRef.error(new Error(msg));
+    }
+  });
+
+  const xform = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctrl) {
+      ctrlRef = ctrl;
+      if (!sawAnySseEvent && rawFallbackBuf.length < 262_144) {
+        rawFallbackBuf += rawDec.decode(chunk, { stream: true });
+      }
+      sse.push(chunk);
+    },
+    flush(ctrl) {
+      ctrlRef = ctrl;
+      sse.flush();
+      if (!state.finished) {
+        let fallbackUsage: Obj | undefined;
+        if (!sawAnySseEvent) {
+          rawFallbackBuf += rawDec.decode();
+          const trimmed = rawFallbackBuf.trim();
+          if (trimmed.startsWith("{")) {
+            try {
+              const parsed = asObj(JSON.parse(trimmed));
+              if (parsed) {
+                if (asStr(parsed.id)) state.id = asStr(parsed.id);
+                if (asStr(parsed.model)) state.model = asStr(parsed.model);
+                emitExtractedParts(parsed);
+                fallbackUsage = responsesUsageToChatUsage(asObj(parsed.usage));
+              }
+            } catch {
+              // Ignore non-JSON trailing text.
+            }
+          }
+        }
+        emitChunk([
+          { index: 0, delta: {}, finish_reason: state.toolCount > 0 ? "tool_calls" : "stop" },
+        ]);
+        if (fallbackUsage) emitChunk([], fallbackUsage);
+        ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+      }
+    },
+  });
+
+  const headers = new Headers(res.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.set("content-type", "text/event-stream; charset=utf-8");
+  return new Response(res.body.pipeThrough(xform), { status: res.status, headers });
+}
+
+async function translateResponsesJsonToChatSse(
+  res: Response,
+  reqModel: string,
+  now: () => number = () => Date.now(),
+): Promise<Response> {
+  const rawText = await res.text();
+  const trimmed = rawText.trimStart();
+  // Some Responses endpoints emit SSE frames even without a text/event-stream content-type header.
+  if (trimmed.startsWith("event:") || trimmed.startsWith("data:")) {
+    return translateResponsesSseToChatSse(
+      new Response(rawText, { status: res.status, headers: res.headers }),
+      reqModel,
+      now,
+    );
+  }
+  const created = Math.floor(now() / 1000);
+  let parsed: Obj | null = null;
+  try {
+    parsed = asObj(JSON.parse(rawText));
+  } catch {
+    const headers = new Headers(res.headers);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    return new Response(rawText, { status: res.status, headers });
+  }
+  const id = asStr(parsed?.id) || `chatcmpl-resp-${randomUUID().slice(0, 8)}`;
+  const model = asStr(parsed?.model) || reqModel;
+  const extracted = parsed ? extractResponsesOutputParts(parsed) : { content: "", toolCalls: [] };
+  const usage = responsesUsageToChatUsage(asObj(parsed?.usage));
+  const frames: string[] = [];
+  let sentRole = false;
+  if (extracted.content) {
+    sentRole = true;
+    frames.push(
+      `data: ${JSON.stringify({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant", content: extracted.content },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+    );
+  }
+  extracted.toolCalls.forEach((tc, idx) => {
+    const fn = asObj(tc.function);
+    const delta: Obj = {
+      ...(!sentRole ? { role: "assistant" } : {}),
+      tool_calls: [
+        {
+          index: idx,
+          id: asStr(tc.id) || `call_${idx}`,
+          type: "function",
+          function: { name: asStr(fn?.name), arguments: asStr(fn?.arguments) },
+        },
+      ],
+    };
+    sentRole = true;
+    frames.push(
+      `data: ${JSON.stringify({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta, finish_reason: null }],
+      })}\n\n`,
+    );
+  });
+  frames.push(
+    `data: ${JSON.stringify({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {},
+          finish_reason: extracted.toolCalls.length > 0 ? "tool_calls" : "stop",
+        },
+      ],
+    })}\n\n`,
+  );
+  if (usage) {
+    frames.push(
+      `data: ${JSON.stringify({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [],
+        usage,
+      })}\n\n`,
+    );
+  }
+  frames.push("data: [DONE]\n\n");
+  const headers = new Headers(res.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.set("content-type", "text/event-stream; charset=utf-8");
+  return new Response(frames.join(""), { status: res.status, headers });
+}
+
+async function translateResponsesJsonToChatJson(
+  res: Response,
+  reqModel: string,
+): Promise<Response> {
+  const rawText = await res.text();
+  const trimmed = rawText.trimStart();
+  if (trimmed.startsWith("event:") || trimmed.startsWith("data:")) {
+    return translateResponsesSseToChatSse(
+      new Response(rawText, { status: res.status, headers: res.headers }),
+      reqModel,
+    );
+  }
+  let parsed: Obj | null = null;
+  try {
+    parsed = asObj(JSON.parse(rawText));
+  } catch {
+    return new Response(rawText, { status: res.status, headers: res.headers });
+  }
+  if (!parsed || Array.isArray(parsed.choices)) {
+    return new Response(rawText, { status: res.status, headers: res.headers });
+  }
+  const { content, toolCalls } = extractResponsesOutputParts(parsed);
   const usage = responsesUsageToChatUsage(asObj(parsed.usage));
   const chatBody: Obj = {
     id: asStr(parsed.id) || `chatcmpl-resp-${randomUUID().slice(0, 8)}`,
@@ -522,6 +748,8 @@ async function translateResponsesJsonToChatJson(
     ...(usage ? { usage } : {}),
   };
   const headers = new Headers(res.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
   headers.set("content-type", "application/json; charset=utf-8");
   return new Response(JSON.stringify(chatBody), { status: res.status, headers });
 }
@@ -771,6 +999,8 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           if (token) headers.set("authorization", `Bearer ${token}`);
           const acct = creds.accountId?.trim() || extractChatgptAccountId(token);
           if (acct) headers.set("chatgpt-account-id", acct);
+          if (!headers.has("openai-beta")) headers.set("OpenAI-Beta", "responses=experimental");
+          if (!headers.has("originator")) headers.set("originator", "codex_cli_rs");
         } else if (provider.authKind === "grok_plan") {
           if (token) headers.set("authorization", `Bearer ${token}`);
           const uid = creds.accountId?.trim() || extractGrokUserId(token);
@@ -816,9 +1046,15 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         const rawBody = decodeBodyText(init?.body);
         const parsedBody = rawBody ? asObj(JSON.parse(rawBody)) : null;
         if (parsedBody) {
-          const translatedBody = translateChatToResponsesReq(parsedBody, resolvedEffort);
+          const isChatgptPlan = provider.authKind === "chatgpt_plan";
+          const wantsStream = parsedBody.stream !== false;
+          const translatedBody = translateChatToResponsesReq(parsedBody, resolvedEffort, {
+            isChatgptPlan,
+          });
           const headers = buildBaseHeaders(true);
+          headers.delete("content-length");
           headers.set("content-type", "application/json");
+          if (wantsStream) headers.set("accept", "text/event-stream");
           const respUrl = `${realBase}/responses`;
           const upstream = await safeProviderFetch(
             respUrl,
@@ -827,8 +1063,14 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           );
           if (!upstream.ok) return upstream;
           const ct = upstream.headers.get("content-type") ?? "";
+          if (wantsStream) {
+            if (/application\/json/i.test(ct)) {
+              return translateResponsesJsonToChatSse(upstream, modelId, now);
+            }
+            return translateResponsesSseToChatSse(upstream, modelId, now);
+          }
           if (/text\/event-stream/i.test(ct)) {
-            return translateResponsesSseToChatSse(upstream, modelId);
+            return translateResponsesSseToChatSse(upstream, modelId, now);
           }
           return translateResponsesJsonToChatJson(upstream, modelId);
         }

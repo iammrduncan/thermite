@@ -9,6 +9,7 @@ import { ThermiteError } from "@thermite/core/errors";
 import type { SecretsStore } from "../../../secrets.ts";
 import {
   DEFAULT_ALLOWLISTED_PLUGIN_CATALOG,
+  DEFAULT_THERMY_INSTRUCTIONS,
   isAllowedBotPlugin,
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   type ThermyBackend,
@@ -270,7 +271,43 @@ function mapPermissionState(raw: unknown): ThermyPermissionAsk["state"] {
   }
 }
 
-const THERMY_ROUTE_CONTEXT_PREFIX_RE = /^\[Context: path=[^\n\]]+\]\n/;
+const THERMY_ROUTE_CONTEXT_PREFIX_RE = /^\[Context: [^\n]+\]\n/;
+
+export function formatThermyRouteContextPrefix(routeContext?: {
+  path: string;
+  label?: string;
+  surface?: "corner" | "workbench" | "home" | "inbox";
+  runId?: string;
+  campaignId?: string;
+  campaignName?: string;
+  machineId?: string;
+  activeTab?: string;
+  screenSummary?: string;
+}): string {
+  if (!routeContext) return "";
+  const parts: string[] = [`path=${routeContext.path}`];
+  if (routeContext.surface) parts.push(`surface=${routeContext.surface}`);
+  if (routeContext.campaignName)
+    parts.push(`campaign=${JSON.stringify(routeContext.campaignName)}`);
+  if (routeContext.runId) parts.push(`runId=${routeContext.runId}`);
+  if (routeContext.campaignId) parts.push(`campaignId=${routeContext.campaignId}`);
+  if (routeContext.machineId) parts.push(`machineId=${routeContext.machineId}`);
+  if (routeContext.activeTab) parts.push(`tab=${JSON.stringify(routeContext.activeTab)}`);
+  if (routeContext.label && !routeContext.campaignName) {
+    parts.push(`page=${JSON.stringify(routeContext.label)}`);
+  }
+  const hints: string[] = [];
+  if (routeContext.surface === "corner" || routeContext.runId) {
+    hints.push(
+      "user is chatting from the Thermy overlay on this Thermite page; questions likely refer to this campaign/view",
+    );
+  }
+  if (routeContext.screenSummary) {
+    hints.push("call thermite_screen_read to read what is currently displayed on screen");
+  }
+  const suffix = hints.length > 0 ? ` — ${hints.join("; ")}` : "";
+  return `[Context: ${parts.join(" ")}${suffix}]\n`;
+}
 
 export function stripThermyRouteContextPrefix(text: string): string {
   return text.replace(THERMY_ROUTE_CONTEXT_PREFIX_RE, "");
@@ -644,6 +681,7 @@ export type FxbotListedPlugin = Readonly<{
 
 export function mergeFxbotPluginCatalog(
   installed: readonly FxbotListedPlugin[],
+  opts?: { hasWebTools?: boolean },
 ): ThermyBotPluginItem[] {
   const installedPackages = new Map<string, FxbotListedPlugin>();
   const extras: ThermyBotPluginItem[] = [];
@@ -670,6 +708,15 @@ export function mergeFxbotPluginCatalog(
   }
 
   const merged: ThermyBotPluginItem[] = DEFAULT_ALLOWLISTED_PLUGIN_CATALOG.map((entry) => {
+    if (entry.id === "thermite-web") {
+      const webEnabled = opts?.hasWebTools !== false;
+      return {
+        ...entry,
+        enabled: webEnabled,
+        installed: true,
+        status: webEnabled ? "running" : "disabled",
+      };
+    }
     const inst = installedPackages.get(entry.id);
     if (!inst) {
       return {
@@ -728,8 +775,16 @@ export async function validateBotPluginToggle(
       `Bot plugin "${rawSlug}" is not on Thermy's first-class plugin allowlist.`,
     );
   }
-  if ((slug === "permissions" || slug === "thermite-bridge") && !enabled) {
-    throw new ThermiteError("FORBIDDEN", `Core Thermy bot plugin "${slug}" cannot be disabled.`);
+  if (
+    (slug === "permissions" || slug === "thermite-bridge" || slug === "thermite-web") &&
+    !enabled
+  ) {
+    throw new ThermiteError(
+      "FORBIDDEN",
+      slug === "thermite-web"
+        ? "Web (Thermite) is managed via Setup › Web and Setup › Plugins."
+        : `Core Thermy bot plugin "${slug}" cannot be disabled.`,
+    );
   }
   if (!target) {
     throw new ThermiteError("NOT_FOUND", `Bot plugin "${pluginId}" is not installed.`);
@@ -939,8 +994,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           if (!profile) {
             profile = await fx.profiles.create({
               name: "Thermy",
-              instructions:
-                "You are Thermy, Thermite's research copilot. Help inspect campaigns, runs, results, and compute safely.",
+              instructions: DEFAULT_THERMY_INSTRUCTIONS,
               effort: "medium",
             });
           }
@@ -1390,9 +1444,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     async send(input) {
       const { fx, profileId } = await ensureProfile(input.ownerPrincipalId);
       const messageId = `msg_${randomUUID().slice(0, 12)}`;
-      const contextPrefix = input.routeContext
-        ? `[Context: path=${input.routeContext.path}${input.routeContext.runId ? ` runId=${input.routeContext.runId}` : ""}${input.routeContext.campaignId ? ` campaignId=${input.routeContext.campaignId}` : ""}]\n`
-        : "";
+      const contextPrefix = formatThermyRouteContextPrefix(input.routeContext);
       const fullText = `${contextPrefix}${input.text}`;
 
       // Resolve real file bytes for any referenced library attachments.
@@ -1465,6 +1517,16 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         },
         input.callerGrant,
       );
+      if (input.routeContext) {
+        opts.doorBridge.setScreenContext(
+          {
+            ...(preBindSession ? { sessionId: preBindSession } : {}),
+            messageId,
+            botId: profileId,
+          },
+          input.routeContext,
+        );
+      }
 
       let res: Awaited<ReturnType<Fxbot["send"]>>;
       try {
@@ -1492,6 +1554,12 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           : (preBindSession ?? messageId);
 
       opts.doorBridge.bindTurnGrant({ sessionId, messageId, botId: profileId }, input.callerGrant);
+      if (input.routeContext) {
+        opts.doorBridge.setScreenContext(
+          { sessionId, messageId, botId: profileId },
+          input.routeContext,
+        );
+      }
 
       if ("handled" in res && res.handled) {
         opts.doorBridge.clearTurnGrant({ sessionId, messageId, botId: profileId });
@@ -1980,10 +2048,25 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             : {}),
           ...("url" in p && typeof p.url === "string" ? { url: p.url } : {}),
         })),
+        { hasWebTools: opts.doorBridge.hasWebTools() },
       );
     },
 
     async setBotPluginEnabled(pluginId, enabled) {
+      if (pluginId.trim().toLowerCase() === "thermite-web") {
+        if (!enabled) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "Web (Thermite) is managed via Setup › Web and Setup › Plugins.",
+          );
+        }
+        const hasWeb = opts.doorBridge.hasWebTools();
+        return {
+          pluginId: "thermite-web",
+          enabled: hasWeb,
+          status: hasWeb ? "running" : "disabled",
+        };
+      }
       const { fx } = await ensureFx();
       const list = await fx.plugins.list();
       const mappedList: FxbotListedPlugin[] = list.map((p) => ({

@@ -161,6 +161,40 @@ const BASE_THERMY_TOOL_LABELS = {
     failed: "Could not pause run",
     gist: (i) => i?.runId,
   },
+  screen_read: {
+    doing: "Reading current screen",
+    done: "Read current screen",
+    failed: "Could not read screen",
+    gist: () => "active view",
+  },
+  web_search: {
+    doing: "Searching the web",
+    done: "Searched the web",
+    failed: "Web search failed",
+    gist: (i) => i?.query,
+  },
+  web_fetch: {
+    doing: "Reading web page",
+    done: "Read web page",
+    failed: "Could not read web page",
+    gist: (i) => i?.url,
+  },
+  web_research: {
+    doing: "Researching the web",
+    done: "Completed web research",
+    failed: "Web research failed",
+    gist: (i) => i?.question,
+  },
+  web_status: {
+    doing: "Checking web providers",
+    done: "Checked web providers",
+    failed: "Could not check web providers",
+  },
+  web_providers_list: {
+    doing: "Listing web providers",
+    done: "Listed web providers",
+    failed: "Could not list web providers",
+  },
 };
 
 export const THERMY_TOOL_LABELS = Object.fromEntries(
@@ -209,6 +243,35 @@ export function normalizeTraceStep(step, idx = 0) {
       : {}),
     ...(step.detail !== undefined ? { output: String(step.detail) } : {}),
   };
+}
+
+function captureActiveScreenSnapshot() {
+  if (typeof document === "undefined") return { activeTab: undefined, screenSummary: undefined };
+  const main = document.querySelector("main") ?? document.body;
+  if (!main) return { activeTab: undefined, screenSummary: undefined };
+  let activeTab;
+  try {
+    const tabEl = main.querySelector('[role="tab"][aria-selected="true"]');
+    const t = tabEl?.textContent?.trim().replace(/\s+/g, " ");
+    if (t) activeTab = t.slice(0, 80);
+  } catch {
+    // Ignore DOM query errors in non-browser test environments.
+  }
+  try {
+    const clone = main.cloneNode(true);
+    if (clone && typeof clone.querySelectorAll === "function") {
+      for (const el of clone.querySelectorAll(
+        '[data-thermy-overlay], script, style, noscript, svg, input[type="password"], [data-secret], textarea, input',
+      )) {
+        el.remove();
+      }
+    }
+    const raw = (clone?.textContent ?? "").replace(/\s+/g, " ").trim();
+    const screenSummary = raw ? raw.slice(0, 3500) : undefined;
+    return { activeTab, screenSummary };
+  } catch {
+    return { activeTab, screenSummary: undefined };
+  }
 }
 
 function errMsg(e) {
@@ -1165,12 +1228,26 @@ export function createThermyStore(rt) {
     }
 
     try {
+      const captured = opts?.routeContext ? captureActiveScreenSnapshot() : null;
+      const rawLabel = opts?.routeContext?.label?.trim();
+      const inferredCampaignName =
+        opts?.routeContext?.campaignName ||
+        (opts?.routeContext?.runId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : undefined);
       const routeCtx = opts?.routeContext
         ? {
-            path: opts.routeContext.hash || "#/",
-            label: opts.routeContext.label,
+            path: opts.routeContext.hash || opts.routeContext.path || "#/",
+            ...(rawLabel ? { label: rawLabel } : {}),
+            ...(opts.routeContext.surface ? { surface: opts.routeContext.surface } : {}),
             ...(opts.routeContext.runId ? { runId: opts.routeContext.runId } : {}),
+            ...(opts.routeContext.campaignId ? { campaignId: opts.routeContext.campaignId } : {}),
+            ...(inferredCampaignName ? { campaignName: inferredCampaignName } : {}),
             ...(opts.routeContext.machineId ? { machineId: opts.routeContext.machineId } : {}),
+            ...(opts.routeContext.activeTab || captured?.activeTab
+              ? { activeTab: opts.routeContext.activeTab || captured?.activeTab }
+              : {}),
+            ...(opts.routeContext.screenSummary || captured?.screenSummary
+              ? { screenSummary: opts.routeContext.screenSummary || captured?.screenSummary }
+              : {}),
           }
         : undefined;
       const res = await api.send({
@@ -4337,7 +4414,7 @@ function makeWorkbenchScreen(rt, store, ui) {
     const state = useThermyState();
     const vw = useViewportWidth();
     const isMd = vw >= 768;
-    const [panelOpen, setPanelOpen] = useState(() => vw >= 768);
+    const [panelOpen, setPanelOpen] = useState(false);
     const closeBtnRef = useRef(null);
     const toggleBtnRef = useRef(null);
 
@@ -4493,7 +4570,11 @@ function makeCornerSurface(rt, _store, ui) {
       if (route?.kind === "setup" && route.setupSection === "thermy") return null;
       return h(
         "div",
-        { className: "fixed z-40", style: { right: 16, bottom: 16 } },
+        {
+          "data-thermy-overlay": "true",
+          className: "fixed z-40",
+          style: { right: 16, bottom: 16 },
+        },
         h(
           "button",
           {
@@ -4524,6 +4605,7 @@ function makeCornerSurface(rt, _store, ui) {
       {
         "aria-label": "Thermy assistant",
         "data-testid": "thermy-corner-popover",
+        "data-thermy-overlay": "true",
         "data-mg-surface": "popover",
         className:
           "fixed z-40 flex flex-col overflow-hidden rounded-md border border-edge bg-popover",
@@ -4593,7 +4675,12 @@ function makeCornerSurface(rt, _store, ui) {
         { className: "flex min-h-0 flex-1 flex-col" },
         h(ThermyChatPane, {
           state,
-          routeContext: route,
+          routeContext: route
+            ? {
+                ...route,
+                surface: "corner",
+              }
+            : { hash: "#/", path: "#/", label: "Thermite", surface: "corner" },
           navigate: (target) => {
             setOpen?.(false);
             slotCtx.navigate?.(target);
@@ -5207,7 +5294,17 @@ function makeSetupSection(rt, store, ui) {
                       "div",
                       { className: "flex shrink-0 items-center gap-2" },
                       plugin.core
-                        ? h("span", { className: "font-mono text-[11px] text-quiet" }, "Core")
+                        ? h(
+                            "div",
+                            { className: "flex items-center gap-2" },
+                            plugin.id === "thermite-web" &&
+                              h(
+                                M.TextLink,
+                                { href: "#/setup/web", className: "text-xs" },
+                                "Setup › Web",
+                              ),
+                            h("span", { className: "font-mono text-[11px] text-quiet" }, "Core"),
+                          )
                         : h(P.Switch, {
                             "aria-label": `Toggle ${plugin.name}`,
                             checked: Boolean(plugin.enabled),

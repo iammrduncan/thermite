@@ -8,9 +8,13 @@ export const ThermyInboxFilterSchema = z.enum(["inbox", "starred", "done", "all"
 export const ThermyRouteContextSchema = z.object({
   path: z.string().min(1).max(512),
   label: z.string().max(160).optional(),
+  surface: z.enum(["corner", "workbench", "home", "inbox"]).optional(),
   runId: z.string().max(128).optional(),
   campaignId: z.string().max(128).optional(),
+  campaignName: z.string().max(160).optional(),
   machineId: z.string().max(128).optional(),
+  activeTab: z.string().max(80).optional(),
+  screenSummary: z.string().max(4500).optional(),
 });
 
 export const ThermyChatStepSchema = z.discriminatedUnion("type", [

@@ -14,6 +14,7 @@ export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
 export const THERMY_ALLOWED_BOT_PLUGINS: ReadonlySet<string> = new Set([
   "permissions",
   "thermite-bridge",
+  "thermite-web",
   "guard",
   "routines",
   "pages",
@@ -26,6 +27,9 @@ export const THERMY_ALLOWED_BOT_PLUGINS: ReadonlySet<string> = new Set([
   "discord",
   "console",
 ]);
+
+export const DEFAULT_THERMY_INSTRUCTIONS =
+  "You are Thermy, Thermite's embedded AI research copilot. You run directly inside Thermite Control with in-process tools (`thermite_*`) to inspect and steer campaigns, runs, attempts, diffs, logs, metrics, needs, compute machines, knowledge collections, dashboards, and notebooks; web research tools (`thermite_web_search`, `thermite_web_fetch`, `thermite_web_research`) powered by the user's configured Thermite Setup › Web providers; and `thermite_screen_read` to read the exact Thermite screen you and the user are viewing together. When a message comes from the overlay on a Thermite campaign or run page, treat contextual questions as referring to that page/campaign and inspect live data with your tools before answering.";
 
 export const THERMY_DEFAULT_ENABLED_BOT_PLUGINS: readonly string[] = [
   "routines",
@@ -65,9 +69,13 @@ export function isAllowedBotPlugin(
 export type ThermyRouteContext = Readonly<{
   path: string;
   label?: string;
+  surface?: "corner" | "workbench" | "home" | "inbox";
   runId?: string;
   campaignId?: string;
+  campaignName?: string;
   machineId?: string;
+  activeTab?: string;
+  screenSummary?: string;
 }>;
 
 export type ThermyChatStep =
@@ -306,7 +314,17 @@ export const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
     id: "thermite-bridge",
     name: "Thermite Bridge",
     kind: "code",
-    summary: "In-process Door tool bridge for runs, campaigns, needs, and compute.",
+    summary:
+      "In-process Door tool bridge for runs, campaigns, needs, compute, and live screen context.",
+    core: true,
+    allowed: true,
+  },
+  {
+    id: "thermite-web",
+    name: "Web (Thermite)",
+    kind: "code",
+    summary:
+      "Web search, page fetch, and cited research backed by the providers configured in Setup › Web.",
     core: true,
     allowed: true,
   },
@@ -438,11 +456,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const pluginInstalled = new Set<string>([
     "permissions",
     "thermite-bridge",
+    "thermite-web",
     ...THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   ]);
   const pluginEnabled = new Map<string, boolean>([
     ["permissions", true],
     ["thermite-bridge", true],
+    ["thermite-web", true],
     ...THERMY_DEFAULT_ENABLED_BOT_PLUGINS.map((slug): [string, boolean] => [slug, true]),
   ]);
   const listeners = new Set<{

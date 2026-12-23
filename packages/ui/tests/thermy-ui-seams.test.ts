@@ -961,7 +961,7 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       assert.match(inboxHtml, /aria-label="Mark read"/);
       assert.match(inboxHtml, /data-inbox-row-actions/);
 
-      // 4. Workbench: pane surface, sidebar surface, H3 CollapsedTrace, C2 attachment display names
+      // 4. Workbench: pane surface, Details sidebar closed by default, H3 CollapsedTrace, C2 attachment display names
       const workbenchTab = tabs.get("thermy");
       assert.ok(workbenchTab);
       const workbenchHtml = renderToStaticMarkup(
@@ -972,11 +972,16 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         ),
       );
       assert.match(workbenchHtml, /data-mg-surface="pane"/);
-      assert.match(workbenchHtml, /data-mg-surface="sidebar"/);
+      assert.doesNotMatch(
+        workbenchHtml,
+        /data-mg-surface="sidebar"/,
+        "Details right panel must start closed by default",
+      );
+      assert.match(workbenchHtml, /aria-label="Details, library and memories"/);
+      assert.match(workbenchHtml, /aria-expanded="false"/);
       assert.match(workbenchHtml, /Thought and used 1 tool/);
       assert.match(workbenchHtml, /notes\.txt/);
       assert.match(workbenchHtml, /bench\.csv/);
-      assert.match(workbenchHtml, /Anthropic/);
 
       // 5. Corner popover: popover surface, var(--elev-dialog), no dead hardcoded suppression check
       const cornerSlot = slots.get("thermy-corner");
@@ -1132,5 +1137,12 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       dashboardsSrc,
       /id:\s*TAB_ID[\s\S]{0,200}navSection:\s*"before-explorer"[\s\S]{0,60}navOrder:\s*10/,
     );
+    // Details panel starts closed by default, overlay tags data-thermy-overlay + corner surface + screen snapshot + web/screen tool labels.
+    assert.match(clientSrc, /useState\(false\)/);
+    assert.equal(clientSrc.includes("useState(() => vw >= 768)"), false);
+    assert.match(clientSrc, /data-thermy-overlay/);
+    assert.match(clientSrc, /captureActiveScreenSnapshot/);
+    assert.match(clientSrc, /screen_read:\s*\{/);
+    assert.match(clientSrc, /web_search:\s*\{/);
   });
 });

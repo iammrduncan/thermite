@@ -288,7 +288,12 @@ function buildBriefing(
 ) {
   const runs: RunState[] = state ? Object.values(state.runs) : [];
   const activeRuns = runs.filter(
-    (r) => r.status === "running" || r.status === "bootstrapping" || r.status === "paused",
+    (r) =>
+      !r.archivedAt &&
+      (r.status === "running" ||
+        r.status === "bootstrapping" ||
+        r.status === "awaiting_confirmation" ||
+        r.status === "paused"),
   );
   const openNeeds: NeedState[] = state
     ? Object.values(state.needs).filter((n) => n.status === "open")
