@@ -720,7 +720,14 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     const scopedCmpRes = await fetch(`${ctl.url}/v1/campaigns`, {
       headers: { authorization: `Bearer ${scopedCampTok.token}` },
     });
-    assert.equal(scopedCmpRes.status, 403);
+    assert.equal(scopedCmpRes.status, 200);
+    const scopedCmpBody = (await scopedCmpRes.json()) as {
+      campaigns: Array<{ campaignId: string }>;
+    };
+    assert.deepEqual(
+      scopedCmpBody.campaigns.map((c) => c.campaignId),
+      [cmp1.campaignId],
+    );
 
     // 4. GET /v1/events (DESC default, ASC with sinceSeq, filters, clamping, validation, scope)
     assert.equal((await fetch(`${ctl.url}/v1/events`)).status, 401);
