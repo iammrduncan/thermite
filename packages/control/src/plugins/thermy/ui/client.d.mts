@@ -107,6 +107,12 @@ export interface ThermyStore {
   dispose(): void;
 }
 
+export declare function isApplePlatform(nav?: {
+  userAgentData?: { platform?: string };
+  platform?: string;
+  userAgent?: string;
+}): boolean;
+export declare function formatModShortcut(key: string, apple?: boolean): string;
 export declare const THERMY_TOOL_LABELS: Readonly<Record<string, ThermyToolLabelSpec>>;
 export declare function normalizeNeedResolution(raw: unknown): NeedResolution;
 export declare function normalizeInboxActions(actions: unknown): ThermyInboxAction[];

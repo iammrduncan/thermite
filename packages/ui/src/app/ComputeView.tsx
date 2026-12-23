@@ -596,6 +596,7 @@ export function summarizeMachineDevicesInline(
       groups.push(entry);
     }
   }
+  groups.sort((a, b) => Number(a.kind === "CPU") - Number(b.kind === "CPU"));
   return groups;
 }
 
@@ -1542,7 +1543,7 @@ export function ComputeView({
                 <div data-testid="compute-machine-table" data-mg-surface="pane">
                   <div
                     aria-hidden="true"
-                    className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
+                    className="hidden border-b bg-surface-header px-5 py-2.5 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,1.95fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1.55fr)_minmax(136px,auto)] lg:items-center lg:gap-6"
                   >
                     <span>Machine &amp; hardware</span>
                     <span>Capacity</span>
@@ -1638,13 +1639,45 @@ export function ComputeView({
                         });
                       }
 
+                      const nonDefaultSliceBadges = sliceLedger.badges.filter(
+                        (b) => b.mode !== "exclusive",
+                      );
+                      const capacityTooltipParts = [
+                        capacity.primary,
+                        capacity.secondary,
+                        sliceLedger.badges.length > 0
+                          ? `Mode: ${sliceLedger.badges.map((b) => b.label).join(", ")}`
+                          : "",
+                        sliceLedger.totalMilli > 0 && sliceLedger.allocatedMilli > 0
+                          ? `Allocated: ${sliceLedger.allocatedMilli}/${sliceLedger.totalMilli}m${
+                              sliceLedger.activeSlots > 0
+                                ? ` (${sliceLedger.activeSlots} ${sliceLedger.activeSlots === 1 ? "slot" : "slots"})`
+                                : ""
+                            }`
+                          : "",
+                        sliceLedger.freeBytes > 0
+                          ? `${Api.formatBytes(sliceLedger.freeBytes)} free`
+                          : "",
+                      ].filter(Boolean);
+                      const capacityTooltip =
+                        capacityTooltipParts.length > 0
+                          ? capacityTooltipParts.join(" · ")
+                          : undefined;
+                      const runtimeTooltip = [
+                        m.wallPlugin,
+                        runtimeSubline,
+                        runnerVersion ? `runner v${runnerVersion}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+
                       return (
                         <div
                           key={m.machineId}
                           data-testid={`machine-row-${m.machineId}`}
                           className="bg-background"
                         >
-                          <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-4 py-3 transition-colors hover:bg-muted/60 focus-within:bg-muted/40 md:px-5 lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4">
+                          <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 px-4 py-3.5 transition-colors hover:bg-muted/60 focus-within:bg-muted/40 md:px-5 lg:grid-cols-[minmax(0,1.95fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1.55fr)_minmax(136px,auto)] lg:items-center lg:gap-6">
                             {/* Col 1: Machine & hardware */}
                             <div className="min-w-0">
                               <div className="flex min-w-0 items-center gap-2">
@@ -1681,16 +1714,24 @@ export function ComputeView({
                                   </span>
                                 )}
                               </div>
-                              <div className="truncate pl-3.5 text-xs text-quiet">
+                              <div
+                                title={hardwareSummary || undefined}
+                                className="mt-0.5 truncate pl-3.5 text-xs text-quiet"
+                              >
                                 {hardwareSummary || "No hardware devices reported yet"}
                               </div>
                             </div>
 
                             {/* Col 2: Capacity */}
-                            <div className="col-span-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                            <div
+                              className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-stretch lg:gap-1 lg:pl-0"
+                              title={capacityTooltip}
+                            >
                               <span
                                 className={
-                                  capacity.primary ? "text-foreground lg:text-xs" : "text-quiet"
+                                  capacity.primary
+                                    ? "truncate text-foreground lg:text-xs"
+                                    : "truncate text-quiet"
                                 }
                               >
                                 {capacity.primary || "Awaiting report"}
@@ -1700,17 +1741,17 @@ export function ComputeView({
                                   <span aria-hidden="true" className="lg:hidden">
                                     ·
                                   </span>
-                                  <span className="text-[11px] text-quiet">
+                                  <span className="truncate text-[11.5px] text-quiet">
                                     {capacity.secondary}
                                   </span>
                                 </>
                               )}
-                              {sliceLedger.hasSliceInfo && (
+                              {nonDefaultSliceBadges.length > 0 && (
                                 <div
                                   data-testid={`machine-slice-ledger-${m.machineId}`}
-                                  className="flex min-w-0 flex-wrap items-center gap-1 pt-0.5 text-[10.5px]"
+                                  className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px]"
                                 >
-                                  {sliceLedger.badges.map((badge) => (
+                                  {nonDefaultSliceBadges.map((badge) => (
                                     <P.Badge
                                       key={badge.label}
                                       variant="outline"
@@ -1720,19 +1761,9 @@ export function ComputeView({
                                       {badge.label}
                                     </P.Badge>
                                   ))}
-                                  {(sliceLedger.allocatedMilli > 0 ||
-                                    sliceLedger.activeSlots > 0 ||
-                                    sliceLedger.totalMilli > 0) && (
+                                  {sliceLedger.allocatedMilli > 0 && sliceLedger.totalMilli > 0 && (
                                     <span className="font-mono text-soft tabular-nums">
-                                      {sliceLedger.allocatedMilli}/{sliceLedger.totalMilli || 1000}m
-                                      {sliceLedger.activeSlots > 0
-                                        ? ` · ${sliceLedger.activeSlots} ${sliceLedger.activeSlots === 1 ? "slot" : "slots"}`
-                                        : ""}
-                                    </span>
-                                  )}
-                                  {sliceLedger.freeBytes > 0 && (
-                                    <span className="font-mono text-quiet tabular-nums">
-                                      · {Api.formatBytes(sliceLedger.freeBytes)} free
+                                      {sliceLedger.allocatedMilli}/{sliceLedger.totalMilli}m
                                     </span>
                                   )}
                                 </div>
@@ -1740,8 +1771,11 @@ export function ComputeView({
                             </div>
 
                             {/* Col 3: Wall & runtime */}
-                            <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
-                              <div className="flex min-w-0 max-w-full items-center gap-1 text-foreground lg:text-xs">
+                            <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet lg:col-span-1 lg:flex-col lg:items-stretch lg:gap-1 lg:pl-0">
+                              <div
+                                title={runtimeTooltip || undefined}
+                                className="flex min-w-0 max-w-full items-center gap-1 text-foreground lg:-ml-1 lg:text-xs"
+                              >
                                 <span className="relative z-10 inline-flex shrink-0">
                                   <WallStatusPopover
                                     machine={m}
@@ -1756,36 +1790,33 @@ export function ComputeView({
                                   <span aria-hidden="true" className="lg:hidden">
                                     ·
                                   </span>
-                                  <span className="max-w-full truncate text-[11px] text-quiet lg:pl-7">
+                                  <span
+                                    title={runtimeTooltip || undefined}
+                                    className="max-w-full truncate text-[11.5px] text-quiet"
+                                  >
                                     {runtimeSubline}
                                   </span>
                                 </>
                               )}
-                              {(runnerVersion || isRunnerDrifted) && (
+                              {isRunnerDrifted && (
                                 <>
                                   <span aria-hidden="true" className="lg:hidden">
                                     ·
                                   </span>
                                   <span
                                     data-testid={`machine-runner-version-${m.machineId}`}
-                                    className="inline-flex flex-wrap items-center gap-1.5 text-[11px] lg:pl-6"
+                                    className="inline-flex min-w-0 items-center gap-1.5 text-[11px] whitespace-nowrap"
                                   >
+                                    <M.Status
+                                      tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
+                                      className="font-sans text-[11px]"
+                                    >
+                                      {runnerStatus === "incompatible"
+                                        ? "Incompatible"
+                                        : "Outdated"}
+                                    </M.Status>
                                     {runnerVersion && (
-                                      <span
-                                        className={isRunnerDrifted ? "text-soft" : "text-quiet"}
-                                      >
-                                        runner v{runnerVersion}
-                                      </span>
-                                    )}
-                                    {isRunnerDrifted && (
-                                      <M.Status
-                                        tone={runnerStatus === "incompatible" ? "wrong" : "needs"}
-                                        className="font-sans text-[11px]"
-                                      >
-                                        {runnerStatus === "incompatible"
-                                          ? "Incompatible"
-                                          : "Outdated"}
-                                      </M.Status>
+                                      <span className="truncate text-quiet">v{runnerVersion}</span>
                                     )}
                                   </span>
                                 </>
@@ -1802,11 +1833,16 @@ export function ComputeView({
                                     ? "Container volumes"
                                     : "";
                               return (
-                                <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                                <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:flex-col lg:items-stretch lg:gap-1 lg:pl-0">
                                   {storageLabel ? (
-                                    <div className="truncate text-foreground">{storageLabel}</div>
+                                    <div
+                                      title={storageLabel}
+                                      className="max-w-full truncate text-foreground lg:text-xs"
+                                    >
+                                      {storageLabel}
+                                    </div>
                                   ) : (
-                                    <div className="hidden truncate text-foreground lg:block">
+                                    <div className="hidden truncate text-foreground lg:block lg:text-xs">
                                       —
                                     </div>
                                   )}
@@ -1819,10 +1855,13 @@ export function ComputeView({
                                       )}
                                       <div
                                         data-testid={`machine-plugin-summary-${m.machineId}`}
-                                        className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
+                                        className="min-w-0 max-w-full overflow-hidden font-mono text-[11.5px] text-quiet tabular-nums lg:w-full"
                                       >
                                         {summarySlots.map((slot) => (
-                                          <div key={slot.id} className="min-w-0 truncate">
+                                          <div
+                                            key={slot.id}
+                                            className="min-w-0 max-w-full truncate"
+                                          >
                                             <PluginErrorBoundary pluginName={slot.pluginName}>
                                               {slot.render({
                                                 client,
@@ -1844,7 +1883,7 @@ export function ComputeView({
                                         </span>
                                       )}
                                       <div
-                                        className="truncate text-quiet"
+                                        className="max-w-full truncate text-quiet"
                                         title={
                                           availableArtifacts.length > 0
                                             ? availableArtifacts.map((a) => a.name).join(", ")

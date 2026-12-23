@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { EditorView } from "prosemirror-view";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { isApplePlatform } from "../lib/utils.ts";
 import { InputGroupButton } from "../primitives/input-group.tsx";
 import * as formatting from "./formatting.ts";
 
@@ -56,12 +57,10 @@ function useFormatBarOpen(storageKey: string): boolean {
   );
 }
 
-const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|[oa]d)/.test(navigator.platform);
-
 function shortcutLabel(keys: string): string {
   const parts = keys.split("-");
   const last = (parts.pop() ?? "").toUpperCase();
-  const names: Record<string, string> = isMac
+  const names: Record<string, string> = isApplePlatform()
     ? { Mod: "⌘", Alt: "⌥", Shift: "⇧" }
     : { Mod: "Ctrl+", Alt: "Alt+", Shift: "Shift+" };
   return parts.map((part) => names[part] ?? part).join("") + last;

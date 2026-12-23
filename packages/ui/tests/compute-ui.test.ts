@@ -143,11 +143,18 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     });
   });
 
-  it("formats hardware summary without 'Devices:' prefix, tabular capacity lines, and runtime subline", () => {
+  it("formats hardware summary without 'Devices:' prefix, prioritizes GPUs before CPU, tabular capacity lines, and runtime subline", () => {
     const gpuMachine = makeMachine();
     const hw = computeMod.formatHardwareSummary(gpuMachine.devices, 1, 32);
     assert.equal(hw, "2× NVIDIA GeForce RTX 4090 (CUDA) · AMD EPYC 7543P (CPU)");
     assert.doesNotMatch(hw, /^Devices:/);
+
+    // Even when a runner reports CPU before GPUs, GPU devices lead the inline hardware summary
+    const cpuFirstDevices = [...gpuMachine.devices].reverse();
+    assert.equal(
+      computeMod.formatHardwareSummary(cpuFirstDevices, 1, 32),
+      "2× NVIDIA GeForce RTX 4090 (CUDA) · AMD EPYC 7543P (CPU)",
+    );
 
     const cap = computeMod.formatMachineCapacityLines({
       cpuCores: 32,
@@ -244,6 +251,11 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
     assert.match(computeSrc, /data-testid="local-limits-trigger"/);
     assert.match(computeSrc, /<M\.Menu\b/);
     assert.match(computeSrc, /data-testid=\{`machine-plugin-summary-\$\{m\.machineId\}`\}/);
+    // Machine table keeps rows compact: filters out default exclusive badge, surfaces only drifted runner versions, and constrains storage column
+    assert.match(computeSrc, /b\.mode !== "exclusive"/);
+    assert.match(computeSrc, /\{isRunnerDrifted && \(/);
+    assert.match(computeSrc, /lg:items-stretch/);
+    assert.doesNotMatch(computeSrc, /lg:pl-7/);
 
     // MachineDetailView: flat KpiStrip + 4 borderless editorial sections, zero card wrappers or redundant blue callout
     assert.match(detailSrc, /<M\.KpiStrip\s+columns=\{4\}/);

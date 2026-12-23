@@ -1631,7 +1631,7 @@ function makeMachineSummarySlot(rt) {
           ? formatBytes(used)
           : "";
     const label = `${n} ${n === 1 ? "ML model" : "ML models"}${usage ? ` · ${usage}` : ""}`;
-    return h("span", { className: "block truncate" }, label);
+    return h("span", { className: "block truncate", title: label }, label);
   };
 }
 

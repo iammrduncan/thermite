@@ -1,3 +1,4 @@
+import { formatModShortcut } from "@iammrduncan/magnesium";
 import {
   Act,
   copyText,
@@ -334,7 +335,9 @@ export function TryItPanel({
               {spec.jsonError ? (
                 <p className="text-xs text-wrong">{spec.jsonError}</p>
               ) : (
-                <p className="text-[11px] text-quiet">Press Ctrl+Enter (or ⌘+Enter) to send.</p>
+                <p className="text-[11px] text-quiet">
+                  {`Press ${formatModShortcut("Enter")} to send.`}
+                </p>
               )}
             </div>
           )}

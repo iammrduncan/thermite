@@ -203,7 +203,97 @@ describe("Core UI additive seams for home.main, shell.corner, and plugin bridge"
     assert.equal(homeSrc.includes("thermy"), false);
     assert.equal(homeSrc.includes("inbox"), false);
 
+    // Compute nav item must not render an inline machine-count badge
+    assert.doesNotMatch(
+      appSrc,
+      /label="Compute"[\s\S]{0,160}end=/,
+      "Compute sidebar nav item should omit machine count badge",
+    );
+
     assert.equal(typeof pluginBridgeMod.loadChat, "function");
+  });
+
+  it("renders Magnesium Frame with a desktop sidebar collapse toggle and collapses to an icon rail", async () => {
+    const magnesium = (await vite.ssrLoadModule(
+      "@iammrduncan/magnesium",
+    )) as typeof import("@iammrduncan/magnesium");
+    const icons = await import("lucide-react");
+
+    const buildTree = (defaultOpen: boolean) =>
+      createElement(
+        magnesium.Frame,
+        {
+          name: "Thermite",
+          home: "#/home",
+          defaultOpen,
+          nav: createElement(
+            React.Fragment,
+            null,
+            createElement(magnesium.NavLine, {
+              href: "#/home",
+              icon: icons.HomeIcon,
+              label: "Home",
+              chosen: true,
+            }),
+            createElement(magnesium.NavLine, {
+              href: "#/compute",
+              icon: icons.CpuIcon,
+              label: "Compute",
+            }),
+            createElement(
+              magnesium.NavList,
+              null,
+              createElement(magnesium.NavItem, {
+                href: "#/runs/run_1",
+                tone: "working",
+                label: "demo-campaign",
+              }),
+            ),
+          ),
+          foot: createElement(magnesium.NavAccount, {
+            name: "Operator",
+            version: "v1.0",
+            href: "#/profile",
+            onSignOut: () => {},
+          }),
+        },
+        createElement("div", null, "Screen body"),
+      );
+
+    const expandedHtml = renderToStaticMarkup(buildTree(true));
+    assert.match(expandedHtml, /data-testid="sidebar-collapse-toggle"/);
+    assert.match(expandedHtml, /aria-label="Collapse sidebar"/);
+    assert.match(expandedHtml, /aria-expanded="true"/);
+    assert.match(expandedHtml, /data-state="expanded"/);
+    assert.match(expandedHtml, /demo-campaign/);
+
+    const collapsedHtml = renderToStaticMarkup(buildTree(false));
+    assert.match(collapsedHtml, /data-testid="sidebar-collapse-toggle"/);
+    assert.match(collapsedHtml, /aria-label="Expand sidebar"/);
+    assert.match(collapsedHtml, /aria-expanded="false"/);
+    assert.match(collapsedHtml, /data-state="collapsed"/);
+    assert.match(collapsedHtml, /data-collapsible="icon"/);
+    assert.match(collapsedHtml, /aria-label="Compute"/);
+    assert.doesNotMatch(
+      collapsedHtml,
+      /demo-campaign/,
+      "Nested NavList items should hide while desktop sidebar is collapsed to icon rail",
+    );
+
+    // Platform-adaptive modifier shortcut formatting (Windows/Linux -> Ctrl+, Apple -> ⌘)
+    assert.equal(magnesium.isApplePlatform({ platform: "Win32" }), false);
+    assert.equal(magnesium.isApplePlatform({ userAgentData: { platform: "Windows" } }), false);
+    assert.equal(magnesium.isApplePlatform({ platform: "Linux x86_64" }), false);
+    assert.equal(magnesium.isApplePlatform({ platform: "MacIntel" }), true);
+    assert.equal(magnesium.isApplePlatform({ userAgentData: { platform: "macOS" } }), true);
+    assert.equal(
+      magnesium.isApplePlatform({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X)" }),
+      true,
+    );
+    assert.equal(magnesium.formatModShortcut("b", false), "Ctrl+B");
+    assert.equal(magnesium.formatModShortcut("b", true), "⌘B");
+    assert.equal(magnesium.formatModShortcut("Enter", false), "Ctrl+Enter");
+    assert.equal(magnesium.formatModShortcut("Enter", true), "⌘Enter");
   });
 });
 
@@ -894,6 +984,17 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         /text-base sm:text-sm/,
         "M8: FxbotComposer textarea must keep >= 16px mobile floor",
       );
+      const barMatch = homeHtml.match(/<header\b[^>]*>[\s\S]*?<\/header>/);
+      assert.ok(barMatch, "Morning Desk Home must render WorkbenchBar header");
+      const barText = barMatch[0]
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      assert.equal(
+        barText,
+        "Home New campaign",
+        "Morning Desk Home header must not repeat active run or machine counts",
+      );
 
       // 2. Morning Desk Home H5: 0 enabled providers renders locked No Provider state
       const noProviderHomeHtml = renderToStaticMarkup(
@@ -1011,6 +1112,40 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       );
       assert.match(cornerHtml, /data-mg-surface="popover"/);
       assert.match(cornerHtml, /var\(--elev-dialog\)/);
+      assert.match(cornerHtml, /title="Close \(Ctrl\+J\)"/);
+
+      // Closed corner button adapts shortcut hint to viewer platform (Windows/Linux -> Ctrl+J, macOS -> ⌘J)
+      const closedCornerHtml = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          cornerSlot.render({
+            client: MOCK_CLIENT,
+            pluginId: "thermy-corner",
+            cornerOpen: false,
+            onCornerOpenChange: () => {},
+            routeContext: {
+              kind: "compute",
+              hash: "#/compute",
+              label: "Compute",
+            },
+          }),
+        ),
+      );
+      assert.match(closedCornerHtml, /aria-label="Open Thermy \(Ctrl\+J\)"/);
+      assert.match(closedCornerHtml, />Ctrl\+J<\/kbd>/);
+      assert.doesNotMatch(closedCornerHtml, /⌘J/);
+
+      assert.equal(ThermyUiClient.isApplePlatform({ platform: "Win32" }), false);
+      assert.equal(
+        ThermyUiClient.isApplePlatform({ userAgentData: { platform: "Windows" } }),
+        false,
+      );
+      assert.equal(ThermyUiClient.isApplePlatform({ platform: "Linux x86_64" }), false);
+      assert.equal(ThermyUiClient.isApplePlatform({ platform: "MacIntel" }), true);
+      assert.equal(ThermyUiClient.isApplePlatform({ userAgentData: { platform: "macOS" } }), true);
+      assert.equal(ThermyUiClient.formatModShortcut("J", false), "Ctrl+J");
+      assert.equal(ThermyUiClient.formatModShortcut("J", true), "⌘J");
 
       // 6. Setup › Thermy: H4 modelIds + live providers.models populate both Model and Reviewer Model selects
       const setupSlot = slots.get("thermy");

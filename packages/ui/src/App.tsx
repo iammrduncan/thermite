@@ -447,7 +447,6 @@ export function App() {
   const [onboarding, setOnboarding] = useState<Api.OnboardingState>({});
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
-  const [onlineMachines, setOnlineMachines] = useState(0);
   const [recentRuns, setRecentRuns] = useState<Api.RunSummary[]>([]);
 
   const activePluginUi = useRef(new Map<string, string>());
@@ -519,16 +518,12 @@ export function App() {
     const seq = ++sidebarSyncSeq.current;
     void Promise.all([
       Api.listRuns(client, { archived: false }).catch(() => null),
-      client.call("machines.list", {}).catch(() => null),
       client.call("needs.list", { status: "open" }).catch(() => null),
-    ]).then(([runsRes, machinesRes, needsRes]) => {
+    ]).then(([runsRes, needsRes]) => {
       if (seq !== sidebarSyncSeq.current) return;
       if (runsRes) {
         const visible = runsRes.runs.filter((r) => !r.archivedAt);
         setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
-      }
-      if (machinesRes) {
-        setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
       }
       if (needsRes) setOpenNeeds(needsRes.needs.length);
     });
@@ -536,7 +531,6 @@ export function App() {
 
   const applySidebarSnapshot = useCallback((snap: SidebarSnapshot) => {
     setOpenNeeds(snap.openNeeds);
-    setOnlineMachines(snap.onlineMachines);
     const visible = snap.runs.filter((r) => !r.archivedAt);
     setRecentRuns(sortRunsActiveFirst(visible).slice(0, 8));
   }, []);
@@ -852,21 +846,19 @@ export function App() {
           setOnboarding({});
           return;
         }
-        const [meRes, setRes, needsRes, runsRes, machinesRes, providersRes] = await Promise.all([
+        const [meRes, setRes, needsRes, runsRes, providersRes] = await Promise.all([
           Api.getAuthMe().catch(() => null),
           client
             .call("settings.get", { section: "onboarding" })
             .catch(() => ({ settings: {} as Record<string, unknown> })),
           client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
           client.call("runs.list", {}).catch(() => ({ runs: [] })),
-          client.call("machines.list", {}).catch(() => ({ machines: [] })),
           client.call("providers.list", {}).catch(() => ({ providers: [] })),
         ]);
         setAuthMe(meRes);
         const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
         setOnboarding(ob);
         setOpenNeeds(needsRes.needs.length);
-        setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
         setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
         const nextRoute = resolvePostAuthRoute({
           auth: status,
@@ -1023,7 +1015,6 @@ export function App() {
             icon={CpuIcon}
             label="Compute"
             chosen={route.kind === "compute" || route.kind === "machine"}
-            end={onlineMachines > 0 ? <M.Count tone="none">{onlineMachines}</M.Count> : undefined}
           />
           <M.NavLine
             href="#/knowledge"

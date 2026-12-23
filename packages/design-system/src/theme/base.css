@@ -1421,6 +1421,11 @@ html[data-resizing] iframe {
     border-right-width: 0;
     border-left-width: 0;
   }
+  :root[data-ui-style="glass"]
+    [data-collapsible="icon"]
+    :is([data-slot="sidebar-gap"], [data-slot="sidebar-container"]) {
+    width: calc(var(--sidebar-width-icon) + 12px);
+  }
   :root[data-ui-style="glass"] [data-slot="sidebar-inner"] {
     border-radius: 24px;
     border: 1px solid var(--surface-edge);

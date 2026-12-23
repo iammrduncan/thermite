@@ -1,6 +1,13 @@
-import { ArrowUpRightIcon, LogOutIcon, type LucideIcon, MenuIcon } from "lucide-react";
+import {
+  ArrowUpRightIcon,
+  LogOutIcon,
+  type LucideIcon,
+  MenuIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+} from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
-import { cn } from "../lib/utils.ts";
+import { cn, formatModShortcut } from "../lib/utils.ts";
 import { ContextMenu, ContextMenuTrigger } from "../primitives/context-menu.tsx";
 import {
   Sidebar,
@@ -9,15 +16,21 @@ import {
   SidebarHeader,
   SidebarInset,
   SidebarProvider,
+  useOptionalSidebar,
   useSidebar,
 } from "../primitives/sidebar.tsx";
-import { TooltipProvider } from "../primitives/tooltip.tsx";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../primitives/tooltip.tsx";
 import { Dot } from "./chip.tsx";
 import { type Tone, toneText } from "./tone.ts";
 
 /**
- * The frame every screen of an app sits in: a sidebar on desktop (collapsing into a menu drawer
- * under a top bar on mobile) and a scrolling screen beside it.
+ * The frame every screen of an app sits in: a collapsible sidebar on desktop (icon rail when
+ * collapsed, menu drawer under a top bar on mobile) and a scrolling screen beside it.
  *
  * Brand assets are injected via the optional `brand` prop so the design system stays product-neutral.
  */
@@ -29,6 +42,8 @@ export function Frame({
   nav,
   foot,
   notice,
+  collapsible = "icon",
+  defaultOpen,
   children,
 }: {
   /** Optional product mark rendered beside the app's name in the sidebar and mobile bar. */
@@ -44,38 +59,40 @@ export function Frame({
   foot?: ReactNode;
   /** Optional status banner above the screen. */
   notice?: string;
-  children: ReactNode;
+  /** Desktop sidebar collapse behavior: `"icon"` collapses to an icon rail; `"none"` locks it open. */
+  collapsible?: "icon" | "none";
+  /** Initial desktop sidebar open state when no persisted preference exists. */
+  defaultOpen?: boolean;
+  children?: ReactNode;
 }) {
   return (
     <TooltipProvider>
-      <SidebarProvider>
-        <Sidebar>
-          <SidebarHeader className="border-b border-sidebar-border px-3 py-2.5">
-            <Closing>
-              <a
-                href={home}
-                onClick={onHome}
-                className="flex items-center gap-2.5 rounded-sm px-1 py-0.5 text-[15.5px] font-semibold tracking-[-0.015em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {brand}
-                {name}
-              </a>
-            </Closing>
-          </SidebarHeader>
+      <SidebarProvider defaultOpen={defaultOpen}>
+        <Sidebar collapsible={collapsible}>
+          <FrameSidebarHeader
+            brand={brand}
+            name={name}
+            home={home}
+            onHome={onHome}
+            collapsible={collapsible}
+          />
           <SidebarContent className="px-2 py-2">
-            <nav aria-label="Main" className="flex flex-col gap-0.5">
+            <nav
+              aria-label="Main"
+              className="flex flex-col gap-0.5 group-data-[collapsible=icon]:items-center"
+            >
               {nav}
             </nav>
           </SidebarContent>
           {foot && (
-            <SidebarFooter className="gap-0.5 border-t border-sidebar-border p-2">
+            <SidebarFooter className="gap-0.5 border-t border-sidebar-border p-2 group-data-[collapsible=icon]:items-center">
               {foot}
             </SidebarFooter>
           )}
         </Sidebar>
         <SidebarInset
           data-mg-surface="canvas"
-          className="h-dvh min-w-0 overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:peer-data-[state=expanded]:pl-0"
+          className="h-dvh min-w-0 overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:peer-data-[state=expanded]:pl-0 md:peer-data-[collapsible=icon]:pl-0"
         >
           <PhoneBar brand={brand} name={name} home={home} onHome={onHome} />
           {notice && (
@@ -90,13 +107,107 @@ export function Frame({
   );
 }
 
+/** Sidebar header with brand link and desktop collapse/expand toggle. */
+function FrameSidebarHeader({
+  brand,
+  name,
+  home,
+  onHome,
+  collapsible,
+}: {
+  brand?: ReactNode;
+  name: string;
+  home: string;
+  onHome?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  collapsible: "icon" | "none";
+}) {
+  const { state, isMobile, toggleSidebar } = useSidebar();
+  const collapsed = collapsible === "icon" && !isMobile && state === "collapsed";
+  const sidebarShortcut = formatModShortcut("B");
+
+  if (collapsed) {
+    return (
+      <SidebarHeader className="flex flex-col items-center gap-1.5 border-b border-sidebar-border px-2 py-2.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <a
+              href={home}
+              onClick={onHome}
+              aria-label={name}
+              className="inline-flex size-8.5 items-center justify-center rounded-sm outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {brand ?? (
+                <span className="font-mono text-xs font-semibold text-foreground">
+                  {(name.trim().slice(0, 1) || "?").toUpperCase()}
+                </span>
+              )}
+            </a>
+          </TooltipTrigger>
+          <TooltipContent side="right">{name}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              data-sidebar="trigger"
+              data-testid="sidebar-collapse-toggle"
+              aria-label="Expand sidebar"
+              aria-expanded={false}
+              onClick={toggleSidebar}
+              className="inline-flex size-8 items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <PanelLeftOpenIcon className="size-4" aria-hidden="true" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right">{`Expand sidebar (${sidebarShortcut})`}</TooltipContent>
+        </Tooltip>
+      </SidebarHeader>
+    );
+  }
+
+  return (
+    <SidebarHeader className="border-b border-sidebar-border px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <Closing>
+          <a
+            href={home}
+            onClick={onHome}
+            className="flex min-w-0 items-center gap-2.5 rounded-sm px-1 py-0.5 text-[15.5px] font-semibold tracking-[-0.015em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="inline-flex shrink-0 items-center justify-center">{brand}</span>
+            <span className="truncate">{name}</span>
+          </a>
+        </Closing>
+        {collapsible === "icon" && !isMobile && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                data-sidebar="trigger"
+                data-testid="sidebar-collapse-toggle"
+                aria-label="Collapse sidebar"
+                aria-expanded={true}
+                onClick={toggleSidebar}
+                className="hidden size-7 shrink-0 items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring md:inline-flex"
+              >
+                <PanelLeftCloseIcon className="size-4" aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{`Collapse sidebar (${sidebarShortcut})`}</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+    </SidebarHeader>
+  );
+}
+
 /** A click inside closes the mobile drawer so the destination screen is immediately visible. */
 function Closing({ children }: { children: ReactNode }) {
-  const { setOpenMobile } = useSidebar();
+  const sidebar = useOptionalSidebar();
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: listens only to clicks bubbling from links inside
     // biome-ignore lint/a11y/useKeyWithClickEvents: link key presses fire click events
-    <div className="contents" onClick={() => setOpenMobile(false)}>
+    <div className="contents" onClick={() => sidebar?.setOpenMobile(false)}>
       {children}
     </div>
   );
@@ -148,7 +259,7 @@ const CHOSEN = "bg-chosen font-semibold text-foreground hover:bg-chosen";
 
 /** Hairline divider separating sidebar navigation groups. */
 export function NavDivider({ className }: { className?: string }) {
-  return <hr className={cn("my-2 border-0 border-t border-sidebar-border", className)} />;
+  return <hr className={cn("my-2 w-full border-0 border-t border-sidebar-border", className)} />;
 }
 
 interface Leads {
@@ -188,15 +299,62 @@ export function NavLine({
     end?: ReactNode;
     beside?: Leads & { icon: LucideIcon; label: string };
   }) {
+  const sidebar = useOptionalSidebar();
+  const collapsed = Boolean(sidebar && !sidebar.isMobile && sidebar.state === "collapsed");
+
+  const iconEl = (
+    <span className="inline-flex w-4 flex-none justify-center">
+      {Icon ? (
+        <Icon className={cn("size-4", chosen ? "text-brand-accent" : "text-quiet")} />
+      ) : (
+        iconNode
+      )}
+    </span>
+  );
+
+  if (collapsed) {
+    const collapsedControl =
+      target.href !== undefined ? (
+        <a
+          href={target.href}
+          onClick={target.onClick}
+          aria-label={label}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, "size-8.5 justify-center gap-0 px-0", chosen && CHOSEN)}
+        >
+          {iconEl}
+        </a>
+      ) : (
+        <button
+          type="button"
+          onClick={target.onClick}
+          aria-label={label}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, "size-8.5 justify-center gap-0 px-0", chosen && CHOSEN)}
+        >
+          {iconEl}
+        </button>
+      );
+    const collapsedRow = (
+      <Closing>
+        <Tooltip>
+          <TooltipTrigger asChild>{collapsedControl}</TooltipTrigger>
+          <TooltipContent side="right">{label}</TooltipContent>
+        </Tooltip>
+      </Closing>
+    );
+    if (!divider) return collapsedRow;
+    return (
+      <>
+        <NavDivider />
+        {collapsedRow}
+      </>
+    );
+  }
+
   const content = (
     <>
-      <span className="inline-flex w-4 flex-none justify-center">
-        {Icon ? (
-          <Icon className={cn("size-4", chosen ? "text-brand-accent" : "text-quiet")} />
-        ) : (
-          iconNode
-        )}
-      </span>
+      {iconEl}
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {end}
       {out && <ArrowUpRightIcon className="size-3.5 flex-none text-quiet" />}
@@ -254,8 +412,12 @@ export function NavLine({
   );
 }
 
-/** Nested list under a sidebar section. */
+/** Nested list under a sidebar section (hidden while desktop sidebar is collapsed to icons). */
 export function NavList({ children }: { children: ReactNode }) {
+  const sidebar = useOptionalSidebar();
+  if (sidebar && !sidebar.isMobile && sidebar.state === "collapsed") {
+    return null;
+  }
   return <ul className="mt-0.5 ml-3.5 flex flex-col gap-0.5 border-l pl-2">{children}</ul>;
 }
 
@@ -332,19 +494,84 @@ export function NavAccount({
   chosen?: boolean;
   onSignOut: () => void;
 }) {
+  const sidebar = useOptionalSidebar();
+  const collapsed = Boolean(sidebar && !sidebar.isMobile && sidebar.state === "collapsed");
   const avatar = avatarUrl?.trim() || "";
   const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
+  const avatarEl = (
+    <span className="inline-flex w-5 flex-none justify-center">
+      {avatar ? (
+        <img src={avatar} alt="" className="size-5 rounded-full object-cover" />
+      ) : (
+        <span className="inline-flex size-5 items-center justify-center rounded-full bg-foreground font-mono text-[11px] font-semibold text-background">
+          {initial}
+        </span>
+      )}
+    </span>
+  );
+
+  if (collapsed) {
+    const profileLabel = version ? `${name} · ${version}` : name;
+    const collapsedAccount =
+      href !== undefined ? (
+        <a
+          href={href}
+          onClick={onProfile}
+          aria-label={`Account & profile (${name})`}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, "size-8.5 justify-center gap-0 px-0", chosen && CHOSEN)}
+        >
+          {avatarEl}
+        </a>
+      ) : onProfile !== undefined ? (
+        <button
+          type="button"
+          onClick={onProfile}
+          aria-label={`Account & profile (${name})`}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, "size-8.5 justify-center gap-0 px-0", chosen && CHOSEN)}
+        >
+          {avatarEl}
+        </button>
+      ) : (
+        <div
+          className={cn(
+            "flex size-8.5 items-center justify-center rounded-sm text-soft",
+            chosen && CHOSEN,
+          )}
+        >
+          {avatarEl}
+        </div>
+      );
+
+    return (
+      <div className="flex flex-col items-center gap-1">
+        <Closing>
+          <Tooltip>
+            <TooltipTrigger asChild>{collapsedAccount}</TooltipTrigger>
+            <TooltipContent side="right">{profileLabel}</TooltipContent>
+          </Tooltip>
+        </Closing>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={onSignOut}
+              aria-label="Sign out"
+              className="inline-flex size-8 flex-none items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <LogOutIcon className="size-4" aria-hidden="true" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right">Sign out</TooltipContent>
+        </Tooltip>
+      </div>
+    );
+  }
+
   const content = (
     <>
-      <span className="inline-flex w-5 flex-none justify-center">
-        {avatar ? (
-          <img src={avatar} alt="" className="size-5 rounded-full object-cover" />
-        ) : (
-          <span className="inline-flex size-5 items-center justify-center rounded-full bg-foreground font-mono text-[11px] font-semibold text-background">
-            {initial}
-          </span>
-        )}
-      </span>
+      {avatarEl}
       <span className="min-w-0 flex-1 truncate">{name}</span>
       {version && (
         <span className="flex-none font-mono text-[11px] font-normal text-quiet tabular-nums">

@@ -4,6 +4,21 @@
 
 const PLUGIN_NAME = "thermy";
 
+export function isApplePlatform(nav) {
+  const target = nav ?? (typeof navigator !== "undefined" ? navigator : undefined);
+  if (!target) return false;
+  const platform = target.userAgentData?.platform || target.platform || "";
+  if (platform) {
+    return /mac|iphone|ipad|ipod/i.test(platform);
+  }
+  return /mac os x|macintosh|iphone|ipad|ipod/i.test(target.userAgent || "");
+}
+
+export function formatModShortcut(key, apple = isApplePlatform()) {
+  const k = key.length === 1 ? key.toUpperCase() : key;
+  return apple ? `⌘${k}` : `Ctrl+${k}`;
+}
+
 const PERMISSION_MODES = [
   {
     value: "ask",
@@ -2635,25 +2650,6 @@ function makeHomeSurface(rt, store, ui) {
       else window.location.hash = "#/plugins/thermy";
     };
 
-    const barMeta = h(
-      "span",
-      { className: "flex flex-wrap items-center gap-x-1.5 gap-y-0.5" },
-      h("span", { className: "whitespace-nowrap" }, `${home.activeRuns.length} active`),
-      h("span", { "aria-hidden": "true" }, "·"),
-      h(
-        "span",
-        { className: "whitespace-nowrap" },
-        `${home.onlineCount} ${home.onlineCount === 1 ? "machine" : "machines"}`,
-      ),
-      unreadCount > 0 &&
-        h(
-          Fragment,
-          null,
-          h("span", { "aria-hidden": "true" }, "·"),
-          h("span", { className: "whitespace-nowrap" }, `${unreadCount} unread`),
-        ),
-    );
-
     const newCampaignBtn = h(
       M.Act,
       { href: "#/campaigns/new", className: "h-8 gap-1.5 px-3 text-xs" },
@@ -2674,7 +2670,7 @@ function makeHomeSurface(rt, store, ui) {
     return h(
       M.Workbench,
       null,
-      h(M.WorkbenchBar, { title: "Home", meta: barMeta, actions: newCampaignBtn }),
+      h(M.WorkbenchBar, { title: "Home", actions: newCampaignBtn }),
       h(
         "main",
         {
@@ -4565,6 +4561,7 @@ function makeCornerSurface(rt, _store, ui) {
     const setOpen = slotCtx.onCornerOpenChange;
 
     const pendingAsks = (state.permissions?.asks ?? []).filter((a) => a.state === "open").length;
+    const toggleShortcut = formatModShortcut("J");
 
     if (!open) {
       if (route?.kind === "setup" && route.setupSection === "thermy") return null;
@@ -4580,7 +4577,7 @@ function makeCornerSurface(rt, _store, ui) {
           {
             type: "button",
             onClick: () => setOpen?.(true),
-            "aria-label": "Open Thermy (⌘J)",
+            "aria-label": `Open Thermy (${toggleShortcut})`,
             "data-mg-surface": "popover",
             className:
               "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
@@ -4592,7 +4589,7 @@ function makeCornerSurface(rt, _store, ui) {
           h(
             "kbd",
             { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
-            "⌘J",
+            toggleShortcut,
           ),
         ),
       );
@@ -4662,7 +4659,7 @@ function makeCornerSurface(rt, _store, ui) {
               type: "button",
               variant: "ghost",
               size: "icon-xs",
-              title: "Close (⌘J)",
+              title: `Close (${toggleShortcut})`,
               "aria-label": "Close Thermy",
               onClick: () => setOpen?.(false),
             },
