@@ -113,7 +113,8 @@ export function goalDist(g: GoalProgress): { pct?: number; text: string } {
     !g.op ||
     NON_NUMERIC_GOAL_STATUS.has(g.status)
   ) {
-    const detail = g.detail?.trim();
+    const rawDetail = g.detail?.trim();
+    const detail = rawDetail && rawDetail !== "Not targeted in this attempt" ? rawDetail : "";
     return { text: detail || GOAL_ST[g.status][3] };
   }
   const [diff, met, max] = [
@@ -1045,6 +1046,8 @@ export function GoalSummaryMain({
       unmetDeps.length > 0 &&
       (g.status === "unmeasured" || g.status === "skipped");
 
+    const isChecksPassedAwaitingReview =
+      isGoalMetStatus(g.status) && Boolean(g.reviewRequired) && g.reviewStatus === "skipped";
     const baseStatus = GOAL_ST[g.status];
     const [tone, label, fbActual, shortState, ink]: readonly [
       M.Tone,
@@ -1060,9 +1063,13 @@ export function GoalSummaryMain({
           ? ["working", `Active · ${focusedLane.laneId}`, "In progress", "Active", "text-working"]
           : isWaitingDeps
             ? ["none", "Waiting", "Not run", "Waiting", "text-quiet"]
-            : baseStatus;
+            : isChecksPassedAwaitingReview
+              ? ["good", "Checks passed", "Passed", "Awaiting review", "text-good"]
+              : baseStatus;
     const [dist, seq] = [goalDist(g), g.lastAttemptId ? seqById.get(g.lastAttemptId) : undefined];
-    const cleanDetail = g.detail?.trim() || undefined;
+    const rawDetail = g.detail?.trim();
+    const cleanDetail =
+      rawDetail && rawDetail !== "Not targeted in this attempt" ? rawDetail : undefined;
     const isErrDetail = g.status === "failing" || g.status === "blocked_by_build";
     const gExtra = g as GoalProgress & { kind?: Api.GoalKind; hidden?: boolean; judgeId?: string };
     const cfgMeta = goalConfigById.get(g.id);

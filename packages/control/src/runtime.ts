@@ -6163,9 +6163,16 @@ export async function bootControlRuntime(
                 await recordGoalBaselineFailure(detail);
                 return;
               }
-              const baselineReviewSet = new Set(evalRes.reviewGoalIds);
+              const baselineReviewOnlySet = new Set(
+                goals
+                  .filter(
+                    (g) =>
+                      !g.run.trim() && (Boolean(g.review) || Boolean(epochManifest.reviewPanel)),
+                  )
+                  .map((g) => g.id),
+              );
               const baselinePassedGoalIds = evalRes.passedGoalIds.filter(
-                (gid) => !baselineReviewSet.has(gid),
+                (gid) => !baselineReviewOnlySet.has(gid),
               );
               await rec.dispatch({
                 type: "run.epoch_baseline_recorded",

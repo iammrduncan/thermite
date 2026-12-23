@@ -896,7 +896,11 @@ function buildRunSummaryContext(
         for (const c of visibleChecks.slice(0, 30)) {
           if (!isObj(c)) continue;
           const gid = str(c.goalId) || "goal";
-          const passed = c.passed === true ? "PASS" : "FAIL";
+          const isNotTargeted =
+            c.notTargeted === true ||
+            c.jobOutcome === "skipped" ||
+            str(c.detail).trim() === "Not targeted in this attempt";
+          const passed = c.passed === true ? "PASS" : isNotTargeted ? "NOT_TARGETED" : "FAIL";
           const statusNote = c.carriedForward === true ? " (carried_forward)" : "";
           const det = str(c.detail) ? ` — ${str(c.detail).slice(0, 180)}` : "";
           lines.push(`- ${gid}: ${passed}${statusNote}${det}`);

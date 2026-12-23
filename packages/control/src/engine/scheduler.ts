@@ -1128,6 +1128,15 @@ function filterPassedGoalIdsForReview(
     return M.canonicalizeGoalMask([...passedIds, ...reviewOnlyPassed]);
   }
   const reviewSet = new Set(reviewGoalIds);
+  if (reviewStatus === "skipped") {
+    // When review is skipped because other deterministic goals remain unmet, keep deterministic+review
+    // goals (non-empty `run`) whose automated check passed so they advance the frontier and unlock
+    // downstream `depends_on` goals. Empty-run review-only goals stay excluded until review passes.
+    const detCmdGoalIds = new Set(goals.filter((g) => g.run.trim().length > 0).map((g) => g.id));
+    return M.canonicalizeGoalMask(
+      passedIds.filter((id) => !reviewSet.has(id) || detCmdGoalIds.has(id)),
+    );
+  }
   return M.canonicalizeGoalMask(passedIds.filter((id) => !reviewSet.has(id)));
 }
 function extractManifestTimeoutMs(campaignYaml: string | undefined): number | undefined {
@@ -6556,6 +6565,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ? req.goals.map((g) => g.id)
           : req.goals.filter((g) => g.review).map((g) => g.id);
         const allReviewGoalIdSet = new Set(allReviewGoalIds);
+        const reviewOnlyGoalIdSet = new Set(req.goals.filter(isReviewOnlyGoal).map((g) => g.id));
 
         const preState = st();
         const preRun = preState.runs[runId];
@@ -6626,6 +6636,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 ? (baseAtt.verdict.details as Record<string, unknown>)
                 : {};
             const baseReviewPassed = baseDetails.reviewStatus === "passed";
+            const baseReviewFailedOrPending =
+              baseDetails.reviewStatus === "failed" || baseDetails.reviewStatus === "pending";
             const rawChecks = Array.isArray(baseDetails.goalChecks)
               ? (baseDetails.goalChecks as ReadonlyArray<Record<string, unknown>>)
               : [];
@@ -6642,7 +6654,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             const verifiedMet: string[] = [];
             const sourceIds = new Set<string>();
             for (const gid of baseVec.metGoalIds) {
-              if (!baseReviewPassed && allReviewGoalIdSet.has(gid)) continue;
+              if (!baseReviewPassed) {
+                if (reviewOnlyGoalIdSet.has(gid)) continue;
+                if (baseReviewFailedOrPending && allReviewGoalIdSet.has(gid)) continue;
+              }
               const ancId = carriedFromByGoal.get(gid);
               if (ancId) {
                 const ancAtt = preState.attempts[ancId];
@@ -6667,7 +6682,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               preRun.epochBaseline.baseCommitRef === effectiveBaseCommit)
           ) {
             baseMetMask = (preRun.epochBaseline.passedGoalIds ?? []).filter(
-              (gid) => !allReviewGoalIdSet.has(gid),
+              (gid) => !reviewOnlyGoalIdSet.has(gid),
             );
             if (baseMetMask.length > 0) diffBaseCommits.add(effectiveBaseCommit);
           }
@@ -6689,6 +6704,31 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             effectiveChangedFiles = crossHopDiffUnknown ? undefined : [...cumulative];
           }
 
+          // When repairing a WIP attempt that regressed a frontier-met goal, always include
+          // regressed frontier goals as explicit targets so the Judge re-verifies recovery
+          // instead of marking them "Not targeted in this attempt". (Clean branches from HEAD
+          // with no baseAtt intentionally keep baseMetMask empty without forcing unrelated frontier goals.)
+          const baseMetSet = new Set(baseMetMask);
+          const isWipRepairBase = Boolean(
+            baseAtt &&
+              (baseAtt.attemptId === preRun.wipHeadAttemptId ||
+                baseAtt.attemptId === preRun.lanes[laneId]?.wipHeadAttemptId ||
+                (preRun.frontierAttemptId !== undefined &&
+                  baseAtt.attemptId !== preRun.frontierAttemptId)),
+          );
+          const regressedFrontierIds = isWipRepairBase
+            ? M.canonicalizeGoalMask([
+                ...(preRun.frontierMetMask ?? []),
+                ...(preRun.lanes[laneId]?.frontierMetMask ?? []),
+              ]).filter((gid) => !baseMetSet.has(gid) && !reviewOnlyGoalIdSet.has(gid))
+            : [];
+          const selectionTargetGoalIds =
+            effectiveTargetGoalIds && effectiveTargetGoalIds.length > 0
+              ? regressedFrontierIds.length > 0
+                ? M.canonicalizeGoalMask([...effectiveTargetGoalIds, ...regressedFrontierIds])
+                : effectiveTargetGoalIds
+              : effectiveTargetGoalIds;
+
           const selection = selectGoalsForAttempt(
             {
               build: buildCmd || undefined,
@@ -6709,7 +6749,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 : {}),
             },
             baseMetMask,
-            effectiveTargetGoalIds,
+            selectionTargetGoalIds,
             effectiveChangedFiles,
             preRun.goalFootprints,
             {
@@ -6758,6 +6798,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             laneId,
             deviceIds: req.deviceIds ?? [],
             ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
+            ...(goalsToRun.length ? { goalIds: goalsToRun.map((g) => g.id) } : {}),
           };
           const j = {
             ...j1,
@@ -6857,8 +6898,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               return {
                 goalId: g.id,
                 command: g.run.slice(0, 200),
-                jobOutcome: "invalid" as const,
+                jobOutcome: "skipped" as const,
                 passed: false,
+                notTargeted: true,
                 ...(g.metric ? { metric: g.metric } : {}),
                 ...(g.op ? { op: g.op } : {}),
                 ...(g.value !== undefined ? { target: g.value } : {}),
@@ -6914,6 +6956,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   laneId,
                   deviceIds: req.deviceIds ?? [],
                   ...(crSingle ? { goalId: crSingle.id } : {}),
+                  ...(publicGoals.length ? { goalIds: publicGoals.map((g) => g.id) } : {}),
                   kind: "experiment",
                   commitRef: commit.commitRef,
                   executionRole: "clean_room",

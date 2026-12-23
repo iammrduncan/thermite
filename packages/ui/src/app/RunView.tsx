@@ -359,10 +359,33 @@ function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
   };
 }
 
+export function isGoalCheckNotTargeted(
+  c: Readonly<{ notTargeted?: boolean; detail?: string }>,
+): boolean {
+  return c.notTargeted === true || c.detail?.trim() === "Not targeted in this attempt";
+}
+
+export function isGoalTargetPassedAttempt(
+  a: Pick<Api.AttemptSummary, "goalChecks" | "frontierStage" | "stepResults">,
+): boolean {
+  if (!a.goalChecks || a.goalChecks.length === 0) return false;
+  const isBuildOrCheckFail =
+    a.frontierStage === "build_fail" ||
+    a.frontierStage === "build_ok_check_fail" ||
+    Boolean(
+      a.stepResults?.some((s) => (s.kind === "build" || s.kind === "check") && s.outcome !== "ok"),
+    );
+  if (isBuildOrCheckFail) return false;
+  const evaluated = a.goalChecks.filter((c) => !isGoalCheckNotTargeted(c));
+  const notTargetedCount = a.goalChecks.length - evaluated.length;
+  return notTargetedCount > 0 && evaluated.length > 0 && evaluated.every((c) => c.passed);
+}
+
 export function attemptVisual(
   a: Api.AttemptSummary,
   championAttemptId?: string,
   mode?: string,
+  frontierAttemptId?: string,
 ): { tone: M.Tone; label: string; chartStatus: M.StepChartStatus } {
   const isHill = !mode || mode === "hill_climb";
   if (isHill && championAttemptId && a.attemptId === championAttemptId) {
@@ -399,10 +422,19 @@ export function attemptVisual(
     return { tone: "none", label: "Aborted", chartStatus: "neutral" };
   }
   if (mode === "goal") {
+    const isFrontierAtt = Boolean(
+      a.isFrontier || (frontierAttemptId && a.attemptId === frontierAttemptId),
+    );
     if (a.promoted || a.status === "promoted" || a.verdictOutcome === "pass") {
       return { tone: "good", label: "Passed", chartStatus: "promoted" };
     }
+    if (isFrontierAtt && a.verdictOutcome !== "invalid") {
+      return { tone: "good", label: "Frontier", chartStatus: "promoted" };
+    }
     if (a.verdictOutcome === "fail") {
+      if (isGoalTargetPassedAttempt(a)) {
+        return { tone: "good", label: "Target passed", chartStatus: "promoted" };
+      }
       return { tone: "wrong", label: "Failed", chartStatus: "regressed" };
     }
   }
@@ -512,6 +544,7 @@ export function filterAttemptsByStatus<T extends Api.AttemptSummary>(
     if (filter === "held") return a.status === "held";
     if (filter === "aborted") return a.status === "aborted";
     if (filter === "partial") {
+      if (isGoalTargetPassedAttempt(a)) return true;
       if (
         a.frontierStage === "check_ok_partial_goals" ||
         a.frontierStage === "build_ok_check_fail"
@@ -529,9 +562,9 @@ export function filterAttemptsByStatus<T extends Api.AttemptSummary>(
       return deltaTone(a.metricDelta) === "wrong";
     }
     if (filter === "failed") {
+      if (a.status === "invalidated" || a.status === "declined") return true;
+      if (isFrontier || isPromoted || isGoalTargetPassedAttempt(a)) return false;
       return (
-        a.status === "invalidated" ||
-        a.status === "declined" ||
         a.verdictOutcome === "fail" ||
         a.verdictOutcome === "invalid" ||
         a.frontierStage === "build_fail"
@@ -671,7 +704,7 @@ export function AttemptsGridCard({
 
           <div className="divide-y">
             {visibleAttempts.map((a, idx) => {
-              const vis = attemptVisual(a, championAttemptId, mode);
+              const vis = attemptVisual(a, championAttemptId, mode, frontierAttemptId);
               const selected = a.attemptId === selectedAttemptId;
               const isFrontier = Boolean(
                 a.isFrontier || (frontierAttemptId && a.attemptId === frontierAttemptId),
@@ -1958,7 +1991,12 @@ export function AttemptDiffPanel({
       </M.Nothing>
     );
   }
-  const vis = attemptVisual(attempt, run.championAttemptId, run.mode);
+  const vis = attemptVisual(
+    attempt,
+    run.championAttemptId,
+    run.mode,
+    run.goalFrontier?.frontierAttemptId,
+  );
   const canPromote = canManuallyPromoteAttempt(run, attempt, busy);
   const frontierElig = getSetFrontierEligibility(run, attempt, busy);
   const diff = diffEntry?.data;
@@ -2058,7 +2096,7 @@ export function AttemptDiffPanel({
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono text-sm text-foreground tabular-nums">#{attempt.seq}</strong>
           <M.Status tone={vis.tone}>{vis.label}</M.Status>
-          {isFrontier && (
+          {isFrontier && vis.label !== "Frontier" && (
             <span
               data-testid="attempt-detail-frontier"
               className="inline-flex h-5 flex-none items-center rounded-sm border border-border bg-brand-accent-tint px-1.5 font-mono text-[10.5px] font-semibold text-brand-accent"
@@ -2160,8 +2198,22 @@ export function AttemptDiffPanel({
       {(attempt.verdictSummary || attempt.verdictOutcome || attempt.judgePlugin) && (
         <M.Callout tone="neutral" className="px-3 py-2">
           <span className="text-xs">
-            <strong className="text-foreground">Judge verdict:</strong>{" "}
-            {attempt.verdictSummary || capitalizeStatus(attempt.verdictOutcome ?? "")}
+            <strong className="text-foreground">Judge verdict:</strong> {(() => {
+              if (
+                run.mode === "goal" &&
+                attempt.goalChecks &&
+                isGoalTargetPassedAttempt(attempt) &&
+                (!attempt.verdictSummary ||
+                  attempt.verdictSummary.startsWith("Goal checks failed:"))
+              ) {
+                const passedCount = attempt.goalChecks.filter((c) => c.passed).length;
+                const notTargetedCount = attempt.goalChecks.filter((c) =>
+                  isGoalCheckNotTargeted(c),
+                ).length;
+                return `Targeted goals passed (${passedCount}/${attempt.goalChecks.length} met; ${notTargetedCount} not targeted in this attempt)`;
+              }
+              return attempt.verdictSummary || capitalizeStatus(attempt.verdictOutcome ?? "");
+            })()}
             {attempt.judgePlugin ? (
               <span className="ml-1 font-mono text-[11px] text-quiet">({attempt.judgePlugin})</span>
             ) : null}
@@ -2263,46 +2315,76 @@ export function AttemptDiffPanel({
         </div>
       )}
 
-      {attempt.goalChecks && attempt.goalChecks.length > 0 && (
-        <div
-          data-testid="attempt-goal-checks"
-          className="divide-y overflow-hidden rounded-md border bg-card"
-        >
-          <div className="bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-quiet">
-            Goal checks ({attempt.goalChecks.filter((c) => c.passed).length}/
-            {attempt.goalChecks.length} passed)
-          </div>
-          {attempt.goalChecks.map((gc) => (
-            <div key={gc.goalId} className="flex flex-col gap-1.5 px-3 py-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="min-w-0 truncate font-mono text-foreground" title={gc.command}>
-                  {gc.goalId}
-                </span>
-                <span className="flex shrink-0 items-center gap-2 font-mono text-[11.5px] tabular-nums">
-                  {gc.actual !== undefined && gc.target !== undefined && gc.op ? (
-                    <span className="text-quiet">
-                      {formatNumber(gc.actual)} {gc.op} {formatNumber(gc.target)}
-                    </span>
-                  ) : null}
-                  <M.Status tone={gc.passed ? "good" : "wrong"}>
-                    {gc.passed ? "Pass" : "Fail"}
-                  </M.Status>
-                </span>
+      {attempt.goalChecks &&
+        attempt.goalChecks.length > 0 &&
+        (() => {
+          const evaluatedChecks = attempt.goalChecks.filter((c) => !isGoalCheckNotTargeted(c));
+          const notTargetedCount = attempt.goalChecks.length - evaluatedChecks.length;
+          const passedEvaluated = evaluatedChecks.filter((c) => c.passed).length;
+          const totalPassed = attempt.goalChecks.filter((c) => c.passed).length;
+          return (
+            <div
+              data-testid="attempt-goal-checks"
+              className="divide-y overflow-hidden rounded-md border bg-card"
+            >
+              <div className="bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-quiet">
+                {notTargetedCount > 0
+                  ? `Goal checks (${passedEvaluated}/${evaluatedChecks.length} checked passed · ${notTargetedCount} not targeted)`
+                  : `Goal checks (${totalPassed}/${attempt.goalChecks.length} passed)`}
               </div>
-              {gc.detail && (
-                <pre
-                  data-testid={`goal-check-detail-${gc.goalId}`}
-                  className={`m-0 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-sm border bg-sidebar px-2.5 py-1.5 font-mono text-[11px] leading-relaxed ${
-                    gc.passed ? "border-border text-soft" : "border-wrong-edge text-wrong"
-                  }`}
-                >
-                  {gc.detail}
-                </pre>
-              )}
+              {attempt.goalChecks.map((gc) => {
+                const notTargeted = isGoalCheckNotTargeted(gc);
+                const carried = Boolean(
+                  gc.carriedForward || gc.detail?.trim() === "Carried forward (unaffected by diff)",
+                );
+                const statusTone: M.Tone = gc.passed ? "good" : notTargeted ? "none" : "wrong";
+                const statusLabel = gc.passed
+                  ? carried
+                    ? "Carried"
+                    : "Pass"
+                  : notTargeted
+                    ? "Not targeted"
+                    : "Fail";
+                const showDetail = Boolean(
+                  gc.detail &&
+                    !(notTargeted && gc.detail.trim() === "Not targeted in this attempt"),
+                );
+                return (
+                  <div key={gc.goalId} className="flex flex-col gap-1.5 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="min-w-0 truncate font-mono text-foreground"
+                        title={gc.command}
+                      >
+                        {gc.goalId}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono text-[11.5px] tabular-nums">
+                        {gc.actual !== undefined && gc.target !== undefined && gc.op ? (
+                          <span className="text-quiet">
+                            {formatNumber(gc.actual)} {gc.op} {formatNumber(gc.target)}
+                          </span>
+                        ) : null}
+                        <M.Status tone={statusTone}>{statusLabel}</M.Status>
+                      </span>
+                    </div>
+                    {showDetail && (
+                      <pre
+                        data-testid={`goal-check-detail-${gc.goalId}`}
+                        className={`m-0 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-sm border bg-sidebar px-2.5 py-1.5 font-mono text-[11px] leading-relaxed ${
+                          gc.passed || notTargeted
+                            ? "border-border text-soft"
+                            : "border-wrong-edge text-wrong"
+                        }`}
+                      >
+                        {gc.detail}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          ))}
-        </div>
-      )}
+          );
+        })()}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <M.Segmented

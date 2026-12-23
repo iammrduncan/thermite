@@ -311,7 +311,9 @@ describe("Campaign Run Home (Control + CLI)", () => {
       assert.equal(after1.goals?.find((g) => g.id === "tests")?.status, "met");
       assert.equal(after1.goals?.find((g) => g.id === "speed")?.status, "failing");
       assert.equal(after1.goals?.find((g) => g.id === "speed")?.actual, 95);
-      assert.equal(after1.goals?.find((g) => g.id === "review_doc")?.status, "skipped");
+      // review_doc has a deterministic command ("check-doc") that passed while review was skipped:
+      // status is "met" (deterministic checks passed, awaiting final review) and reviewPending stays false.
+      assert.equal(after1.goals?.find((g) => g.id === "review_doc")?.status, "met");
       assert.equal(after1.goals?.find((g) => g.id === "review_doc")?.reviewStatus, "skipped");
       assert.equal(after1.goalSummary?.reviewPending, false);
       const att1 = (await env.client.call("attempts.list", { runId })).attempts[0];

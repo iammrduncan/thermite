@@ -620,6 +620,7 @@ type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string 
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
 type Job3 = {
   goalId?: string;
+  goalIds?: Strs;
   rejudgeOf?: string;
   reason?: string;
   executionRole?: ExecutionRole;

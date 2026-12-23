@@ -42,8 +42,9 @@ type O4 = {
 export type GoalCheckOutcome = R<{
   goalId: string;
   command: string;
-  jobOutcome: JobOutcome;
+  jobOutcome: JobOutcome | "skipped";
   passed: boolean;
+  notTargeted?: boolean;
   metric?: string;
   op?: GuardOp;
   target?: number;
@@ -496,14 +497,34 @@ function evalGoal(
     ...(ctx.cleanRoomVerified !== undefined ? { cleanRoomVerified: +ctx.cleanRoomVerified } : {}),
     ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: +ctx.hiddenPassed } : {}),
   };
+  const cs = ctx.goalChecks?.slice(0, 50);
+  const evalChecks = (cs ?? []).filter(
+    (c) =>
+      c.notTargeted !== true &&
+      c.jobOutcome !== "skipped" &&
+      c.detail?.trim() !== "Not targeted in this attempt",
+  );
+  const notTargetedCount = (cs?.length ?? 0) - evalChecks.length;
+  const evalFailedIds = evalChecks.filter((c) => !c.passed).map((c) => c.goalId);
+  const passedCount = (cs ?? []).filter((c) => c.passed).length;
   const summary = ok
     ? "All goal checks passed"
     : !gOk && guardViolations.length > 0
       ? `Goal guards violated: ${guardViolations.map((v) => v.reason).join("; ")}`
       : ctx.hiddenPassed === false && ctx.hiddenFeedbackSummary
         ? ctx.hiddenFeedbackSummary
-        : `Goal checks failed: ${failed.join(", ")}`;
-  const cs = ctx.goalChecks?.slice(0, 50);
+        : ctx.cleanRoomDiverged === true
+          ? "Goal checks failed: clean_room"
+          : ctx.blockedByBuild === true || ctx.buildPassed === false
+            ? "Build failed"
+            : ctx.checkPassed === false
+              ? "Check gate failed"
+              : notTargetedCount > 0 &&
+                  evalChecks.length > 0 &&
+                  evalFailedIds.length === 0 &&
+                  ctx.reviewStatus !== "failed"
+                ? `Targeted goals passed (${passedCount}/${cs?.length ?? 0} met; ${notTargetedCount} not yet targeted)`
+                : `Goal checks failed: ${failed.join(", ")}`;
   const details =
     cs || guardViolations.length > 0
       ? {

@@ -99,9 +99,9 @@ function submitAndJudge(
   );
 }
 
-describe("Track 1 F1 (Core): exclude unreviewed review:true goals from metGoalIds and frontierMetMask", () => {
-  it("excludes reviewGoalIds when reviewStatus is skipped, failed, or pending, and includes them only when reviewStatus is passed", () => {
-    for (const reviewStatus of ["skipped", "failed", "pending"] as const) {
+describe("Track 1 F1 (Core): review:true frontier gating — exclude review-only & review-failed, allow deterministic+review incremental progress on skipped", () => {
+  it("excludes review-only goals until review passes, excludes all review goals on failed/pending, and allows passing deterministic+review goals to advance frontier when review is skipped", () => {
+    for (const reviewStatus of ["failed", "pending"] as const) {
       const vec = extractGoalProgressVector({
         outcome: "fail",
         score: 0,
@@ -112,21 +112,68 @@ describe("Track 1 F1 (Core): exclude unreviewed review:true goals from metGoalId
           reviewGoalIds: ["rev-only", "rev-cmd"],
           reviewStatus,
           goalChecks: [
-            { goalId: "det-a", passed: true },
-            { goalId: "det-b", passed: false },
-            { goalId: "rev-only", passed: true },
-            { goalId: "rev-cmd", passed: true },
+            { goalId: "det-a", command: "./a", passed: true },
+            { goalId: "det-b", command: "./b", passed: false },
+            { goalId: "rev-only", command: "", passed: true },
+            { goalId: "rev-cmd", command: "./check-doc", passed: true },
           ],
         },
       });
       assert.deepEqual(
         vec.metGoalIds,
         ["det-a"],
-        `reviewStatus="${reviewStatus}" must exclude unreviewed reviewGoalIds from metGoalIds`,
+        `reviewStatus="${reviewStatus}" must exclude ALL reviewGoalIds from metGoalIds`,
       );
     }
 
-    // Fallback path when passedGoalIds is absent and goalChecks is used directly
+    // When reviewStatus === "skipped" (other deterministic goals remain unmet):
+    // - empty-run review-only goal stays excluded
+    // - deterministic+review goal with passing non-empty command enters metGoalIds so frontier advances & unlocks depends_on
+    const vecSkipped = extractGoalProgressVector({
+      outcome: "fail",
+      score: 0,
+      details: {
+        goalStage: "check_ok_partial_goals",
+        passedGoalIds: ["det-a", "rev-only", "rev-cmd"],
+        reviewRequired: true,
+        reviewGoalIds: ["rev-only", "rev-cmd"],
+        reviewStatus: "skipped",
+        goalChecks: [
+          { goalId: "det-a", command: "./a", passed: true },
+          { goalId: "det-b", command: "./b", passed: false, notTargeted: true },
+          { goalId: "rev-only", command: "", passed: true },
+          { goalId: "rev-cmd", command: "./check-doc", passed: true },
+        ],
+      },
+    });
+    assert.deepEqual(vecSkipped.metGoalIds, ["det-a", "rev-cmd"]);
+
+    // Historical replay recovery: even if legacy passedGoalIds omitted rev-cmd, passing deterministic goalCheck heals frontier on replay
+    const vecLegacyReplay = extractGoalProgressVector({
+      outcome: "fail",
+      score: 0,
+      details: {
+        goalStage: "check_ok_partial_goals",
+        passedGoalIds: ["det-a"],
+        reviewRequired: true,
+        reviewGoalIds: ["rev-only", "rev-cmd"],
+        reviewStatus: "skipped",
+        goalChecks: [
+          { goalId: "det-a", command: "./a", passed: true },
+          { goalId: "rev-only", command: "", passed: true },
+          { goalId: "rev-cmd", command: "./check-doc", passed: true },
+          {
+            goalId: "downstream",
+            command: "./down",
+            passed: false,
+            detail: "Not targeted in this attempt",
+          },
+        ],
+      },
+    });
+    assert.deepEqual(vecLegacyReplay.metGoalIds, ["det-a", "rev-cmd"]);
+
+    // Fallback path when passedGoalIds is absent and goalChecks is used directly (empty-run review-only excluded)
     const vecFromChecks = extractGoalProgressVector({
       outcome: "fail",
       score: 0,
@@ -136,8 +183,8 @@ describe("Track 1 F1 (Core): exclude unreviewed review:true goals from metGoalId
         reviewGoalIds: ["rev-only"],
         reviewStatus: "skipped",
         goalChecks: [
-          { goalId: "det-a", passed: true },
-          { goalId: "rev-only", passed: true },
+          { goalId: "det-a", command: "./a", passed: true },
+          { goalId: "rev-only", command: "", passed: true },
         ],
       },
     });
@@ -157,7 +204,7 @@ describe("Track 1 F1 (Core): exclude unreviewed review:true goals from metGoalId
     });
     assert.deepEqual(vecPassed.metGoalIds, ["det-a", "rev-only"]);
 
-    // Reducer frontierMetMask also excludes unreviewed review goals even if legacy passedGoalIds included them
+    // Reducer frontierMetMask excludes empty-run review-only goals even if legacy passedGoalIds included them
     let s = setupGoalRun();
     s = submitAndJudge(s, {
       attemptId: "att-unrev",

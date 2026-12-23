@@ -1342,7 +1342,13 @@ export const GoalProgressSchema = o({
   waitingOnGoalIds: arr(s).max(64).readonly().optional(),
   blockedByNeedId: opt,
 });
-export const GoalCheckSummarySchema = o({ goalId: s, passed: b, ...gShared });
+export const GoalCheckSummarySchema = o({
+  goalId: s,
+  passed: b,
+  notTargeted: ob,
+  carriedForward: ob,
+  ...gShared,
+});
 const rh1 = { hypothesisId: s, status: e(["active", "stalled", "settled"]), roundsCount: nnInt };
 const rh2 = { latestDecision: opt, latestCertainty: opt, latestSummary: opt, oscillating: ob };
 const ResEvS = o({

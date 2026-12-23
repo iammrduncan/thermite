@@ -25,6 +25,8 @@ type ListCtx = BaseCtx &
 const OPS = new Set<M.GuardOp>(["<", "<=", ">", ">=", "=="]);
 const P_STATES = new Set<P.CampaignProgressState>(["met", "failing", "running", "pending", "info"]);
 const REV_STATES = new Set<RevSt>(["passed", "failed", "pending", "skipped"]);
+const NOT_TARGETED_DETAIL = "Not targeted in this attempt";
+const CARRIED_FORWARD_DETAIL = "Carried forward (unaffected by diff)";
 const asObj = (v: unknown): Obj =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {};
 const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -61,16 +63,22 @@ export function extractAttemptGoalChecks(a: M.AttemptState): Api.GoalCheckSummar
     if (out.length >= 50 || !goalId || typeof o.passed !== "boolean") continue;
     const op = OPS.has(o.op as M.GuardOp) ? (o.op as M.GuardOp) : undefined;
     const command = typeof o.command === "string" ? o.command.slice(0, 200) : "";
+    const detail = clip(o.detail, 200);
+    const notTargeted =
+      o.notTargeted === true || o.jobOutcome === "skipped" || detail === NOT_TARGETED_DETAIL;
+    const carriedForward = o.carriedForward === true || detail === CARRIED_FORWARD_DETAIL;
     out.push(
       clean({
         goalId,
         command,
         passed: o.passed,
+        notTargeted: notTargeted ? true : undefined,
+        carriedForward: carriedForward ? true : undefined,
         metric: clip(o.metric, 128),
         op,
         target: fin(o.target),
         actual: fin(o.actual),
-        detail: clip(o.detail, 200),
+        detail,
       }),
     );
   }
@@ -191,9 +199,38 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
   for (const j of activeRunJobs) if (j.goalId) jobByGoal.set(j.goalId, j);
   const activeMultiStepJob =
     jobByGoal.size === 0 ? activeRunJobs.find((j) => j.kind === "experiment") : undefined;
+  const activeJobAtt = activeMultiStepJob?.attemptId
+    ? state.attempts[activeMultiStepJob.attemptId]
+    : undefined;
+  const activeTargetSet =
+    activeMultiStepJob?.cleanRoom === true
+      ? undefined
+      : activeMultiStepJob?.goalIds && activeMultiStepJob.goalIds.length > 0
+        ? new Set(activeMultiStepJob.goalIds)
+        : mf?.goalValidation !== "all" &&
+            activeJobAtt?.targetGoalIds &&
+            activeJobAtt.targetGoalIds.length > 0
+          ? new Set(activeJobAtt.targetGoalIds)
+          : undefined;
 
   const curEpoch = run.judgeEpoch ?? 1;
   const epochAttempts = epAtts(run, attsOf(state, run.runId));
+  const priorEvaluatedByGoal = new Map<
+    string,
+    Readonly<{ attempt: M.AttemptState; check: Api.GoalCheckSummary }>
+  >();
+  for (let i = epochAttempts.length - 1; i >= 0; i -= 1) {
+    const att = epochAttempts[i];
+    if (!att?.verdict || att.status === "aborted" || att.status === "invalidated") continue;
+    const attDet = asObj(att.verdict.details);
+    if (attDet.blockedByBuild === true || attDet.buildPassed === false) continue;
+    for (const c of extractAttemptGoalChecks(att) ?? []) {
+      if (c.notTargeted) continue;
+      if (!priorEvaluatedByGoal.has(c.goalId)) {
+        priorEvaluatedByGoal.set(c.goalId, { attempt: att, check: c });
+      }
+    }
+  }
   const latest = [...epochAttempts]
     .reverse()
     .find((a) => a.verdict && a.status !== "aborted" && a.status !== "invalidated");
@@ -351,9 +388,12 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
             : "failed"
           : "pending";
     const revSt: RevSt | undefined = revReq && latest ? (detRs ?? exRs) : undefined;
+    const hasDetCmd = Boolean((g.run ?? "").trim());
+    const cleanChk = (c?: Api.GoalCheckSummary) => (c && !c.notTargeted ? c : undefined);
     const isFrontierMet =
       frontierMetSet.has(g.id) &&
-      (!revReq || (revSt !== "failed" && revSt !== "pending" && revSt !== "skipped"));
+      (!revReq ||
+        (revSt !== "failed" && revSt !== "pending" && (revSt !== "skipped" || hasDetCmd)));
     const frontierMetUsable =
       isFrontierMet &&
       !frontierPending &&
@@ -361,47 +401,54 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
 
     const settleLatest = (ok: boolean): Api.GoalProgressStatus => {
       if (!ok || (revReq && revSt === "failed")) return "failing";
-      if (revReq && revSt === "skipped") return "skipped";
+      if (revReq && revSt === "skipped") return hasDetCmd ? "met" : "skipped";
       if ((revReq && revSt === "pending") || latestPending) return "pending_validation";
       return "met";
     };
 
     let status: Api.GoalProgressStatus = "unmeasured";
-    let displayChk = chk;
+    let displayChk: Api.GoalCheckSummary | undefined = cleanChk(chk);
     let lastAttemptId: string | undefined;
 
     if (goalJob) {
       status = "measuring";
+      displayChk = undefined;
       lastAttemptId = goalJob.attemptId;
-    } else if (activeMultiStepJob) {
+    } else if (
+      activeMultiStepJob &&
+      (frontierMetUsable || !activeTargetSet || activeTargetSet.has(g.id))
+    ) {
       if (frontierMetUsable) {
         status = "met";
-        displayChk = fChk ?? chk;
+        displayChk = cleanChk(fChk) ?? cleanChk(chk);
         lastAttemptId = frontierAtt?.attemptId ?? latest?.attemptId;
       } else {
         status = activeStageStatus;
+        displayChk = undefined;
         lastAttemptId = activeMultiStepJob.attemptId;
       }
     } else if (carriedForwardSet.has(g.id) && !latestPending) {
       status = "carried_forward";
-      displayChk = fChk ?? chk;
+      displayChk = cleanChk(fChk) ?? cleanChk(chk);
       lastAttemptId = frontierAtt?.attemptId ?? latest?.attemptId;
     } else if (latestBlockedByBuild) {
       if (frontierMetUsable) {
         status = "met";
-        displayChk = fChk ?? chk;
+        displayChk = cleanChk(fChk) ?? cleanChk(chk);
         lastAttemptId = frontierAtt?.attemptId;
       } else {
         status = "blocked_by_build";
+        displayChk = cleanChk(chk);
         lastAttemptId = latest?.attemptId;
       }
     } else if (latestCheckFailed) {
       if (frontierMetUsable) {
         status = "met";
-        displayChk = fChk ?? chk;
+        displayChk = cleanChk(fChk) ?? cleanChk(chk);
         lastAttemptId = frontierAtt?.attemptId;
       } else {
         status = "skipped";
+        displayChk = cleanChk(chk);
         lastAttemptId = latest?.attemptId;
       }
     } else if (latest) {
@@ -413,13 +460,14 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       if (step?.outcome === "skipped") {
         if (frontierMetUsable) {
           status = "met";
-          displayChk = fChk ?? chk;
+          displayChk = cleanChk(fChk) ?? cleanChk(chk);
           lastAttemptId = frontierAtt?.attemptId;
         } else {
           status = "skipped";
+          displayChk = cleanChk(chk);
           lastAttemptId = latest.attemptId;
         }
-      } else if (chk) {
+      } else if (chk && !chk.notTargeted) {
         const sLatest = settleLatest(chk.passed);
         if (
           sLatest === "failing" &&
@@ -427,22 +475,33 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
           frontierAtt?.attemptId !== latest.attemptId
         ) {
           status = "met";
-          displayChk = fChk ?? chk;
+          displayChk = cleanChk(fChk) ?? cleanChk(chk);
           lastAttemptId = frontierAtt?.attemptId;
         } else {
           status = sLatest;
+          displayChk = chk;
           lastAttemptId = latest.attemptId;
         }
-      } else if (latestChecks.length) {
+      } else if (chk?.notTargeted || latestChecks.length) {
         if (champ || latestPending) {
           status = "pending_validation";
+          displayChk = undefined;
           lastAttemptId = latest.attemptId;
         } else if (frontierMetUsable) {
           status = "met";
-          displayChk = fChk;
+          displayChk = cleanChk(fChk);
           lastAttemptId = frontierAtt?.attemptId;
         } else {
-          status = "unmeasured";
+          const prior = priorEvaluatedByGoal.get(g.id);
+          if (prior && !prior.check.passed) {
+            status = "failing";
+            displayChk = prior.check;
+            lastAttemptId = prior.attempt.attemptId;
+          } else {
+            status = "unmeasured";
+            displayChk = undefined;
+            lastAttemptId = undefined;
+          }
         }
       } else if (hasAgg) {
         status = settleLatest(
@@ -484,7 +543,7 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       reviewRequired: revReq || undefined,
       reviewStatus: revSt,
       lastAttemptId,
-      detail: displayChk?.detail,
+      detail: displayChk?.notTargeted ? undefined : displayChk?.detail,
       dependsOn,
       activeLaneId,
       blockedByNeedId,

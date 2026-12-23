@@ -2124,9 +2124,11 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
       false,
       "reviewStatus='skipped' must NOT set reviewPending=true",
     );
-    assert.equal(sum1.goalSummary?.met, 1);
+    // g1 and g3 (deterministic + review whose ./g3 command passed) both count as met deterministically
+    // while reviewStatus='skipped' keeps reviewPending=false until g2 also passes.
+    assert.equal(sum1.goalSummary?.met, 2);
 
-    // 3. Active build job for Attempt 2 preserves g1='met' from frontier while g2/g3 show 'building'
+    // 3. Active build job for Attempt 2 preserves g1/g3='met' from frontier while g2 shows 'building'
     apply({
       type: "job.dispatched",
       jobId: "job-build-2",
@@ -2143,13 +2145,13 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
     const detBuilding = await buildRunDetailProgress({ run: runBuilding, state, manifest });
     assert.deepEqual(
       detBuilding.goals?.map((g) => g.status),
-      ["met", "building", "building"],
-      "frontier met goal g1 must stay 'met' while remaining goals show 'building'",
+      ["met", "building", "met"],
+      "frontier met goals g1 & g3 must stay 'met' while remaining unmet goal g2 shows 'building'",
     );
     const sumBuilding = summarizeRunForList({ run: runBuilding, state, manifest });
     assert.match(sumBuilding.progressSummary, /building/);
 
-    // 4. Attempt 2 build fails -> g1 stays 'met' (frontier), g2/g3 become 'blocked_by_build' (NOT 'failing'!)
+    // 4. Attempt 2 build fails -> g1 & g3 stay 'met' (frontier), g2 becomes 'blocked_by_build' (NOT 'failing'!)
     apply({
       type: "job.finished",
       jobId: "job-build-2",
@@ -2206,12 +2208,12 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
     const detBlocked = await buildRunDetailProgress({ run: runBlocked, state, manifest });
     assert.deepEqual(
       detBlocked.goals?.map((g) => g.status),
-      ["met", "blocked_by_build", "blocked_by_build"],
-      "build failure must mark non-frontier goals 'blocked_by_build' while preserving frontier 'met' goals",
+      ["met", "blocked_by_build", "met"],
+      "build failure must mark non-frontier goal g2 'blocked_by_build' while preserving frontier 'met' goals",
     );
     assert.equal(detBlocked.goalFrontier?.frontierAttemptId, "att-p1");
     assert.equal(detBlocked.goalFrontier?.frontierStage, "check_ok_partial_goals");
-    assert.deepEqual(detBlocked.goalFrontier?.frontierMetMask, ["g1"]);
+    assert.deepEqual(detBlocked.goalFrontier?.frontierMetMask, ["g1", "g3"]);
     assert.equal(detBlocked.goalFrontier?.wipHeadAttemptId, "att-p2");
     assert.equal(detBlocked.goalFrontier?.wipStreak, 1);
 

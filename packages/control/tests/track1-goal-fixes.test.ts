@@ -296,7 +296,7 @@ async function enrollMockRunner(
 }
 
 describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
-  test("F1: empty-run review:true and deterministic review:true goals stay out of passedGoalIds and frontierMetMask when reviewStatus !== 'passed'", async () => {
+  test("F1: empty-run review:true stays out on skipped, deterministic review:true advances incremental frontier on skipped without promoting, and review failure blocks both", async () => {
     // Direct evaluateGoalSteps check for empty-run review-only goal
     const stepEval = evaluateGoalSteps(
       {
@@ -336,22 +336,25 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       });
 
       let passDet = false;
+      let passReview = true;
+      let attemptIdx = 0;
       const engine = createCampaignEngine({
         record: env.srv.record,
         pluginHost: env.pluginHost,
         harness: makeHarness(async (spec) => {
+          attemptIdx += 1;
           const wr = spec.tools.find((t) => t.name === "write_file");
           await wr?.execute(
             {
               path: "src/matmul.mjs",
-              content: `// f1 passDet=${passDet}\nexport const v = ${passDet ? 2 : 1};\n`,
+              content: `// f1 idx=${attemptIdx} passDet=${passDet}\nexport const v = ${attemptIdx};\n`,
             },
-            { callId: "w-f1", signal: new AbortController().signal },
+            { callId: `w-f1-${attemptIdx}`, signal: new AbortController().signal },
           );
           await submitWorkerTools(spec.tools, {
             goalId: passDet ? "det-fail" : "det-ok",
-            summary: `f1 passDet=${passDet}`,
-            callIdPrefix: `f1-${passDet ? "2" : "1"}`,
+            summary: `f1 idx=${attemptIdx} passDet=${passDet}`,
+            callIdPrefix: `f1-${attemptIdx}`,
           });
           return { text: "edited" };
         }),
@@ -361,7 +364,13 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         modelConfig: () => ({ config: MODEL_CFG, provenance: { providerId: "p", modelId: "m" } }),
         onAdvisor: async (ef) => {
           if (ef.role === "reviewer") {
-            return { finding: { kind: "clean", severity: "low", summary: "Review passed" } };
+            return {
+              finding: {
+                kind: passReview ? "clean" : "defect",
+                severity: passReview ? "low" : "high",
+                summary: passReview ? "Review passed" : "Review found defect",
+              },
+            };
           }
           return { finding: { kind: "clean", severity: "low", summary: "Audit clean" } };
         },
@@ -388,7 +397,8 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         { id: "rev-only", run: "", review: true },
       ];
 
-      // Attempt 1: det-fail fails -> reviewStatus="skipped" -> neither rev-only nor rev-cmd may enter passedGoalIds or frontierMetMask!
+      // Attempt 1: det-fail fails -> reviewStatus="skipped" -> rev-only stays OUT, while
+      // deterministic rev-cmd (which passed ./check-doc) advances frontier without promoting!
       const r1 = await engine.runGoalAttempt({
         runId,
         attemptId: "att-f1-1",
@@ -404,6 +414,8 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
         instructions: "Work",
         prompt: "Work",
       });
+      assert.equal(r1.verdict?.outcome, "fail");
+      assert.equal(r1.promoted, false);
       const det1 = ((r1.verdict as M.Verdict | undefined)?.details ?? {}) as Record<
         string,
         unknown
@@ -411,17 +423,51 @@ describe("Track 1 Goal & Telemetry Prerequisite Fixes (F1-F6)", () => {
       assert.equal(det1.reviewStatus, "skipped");
       assert.deepEqual(
         det1.passedGoalIds,
-        ["det-ok"],
-        "unreviewed review:true goals must NOT appear in verdict.details.passedGoalIds",
+        ["det-ok", "rev-cmd"],
+        "empty-run rev-only must stay out while deterministic rev-cmd advances incremental frontier",
       );
       assert.deepEqual(
         env.srv.record.getState().runs[runId]?.frontierMetMask,
-        ["det-ok"],
-        "unreviewed review:true goals must NOT enter RunState.frontierMetMask",
+        ["det-ok", "rev-cmd"],
+        "frontierMetMask must admit passing deterministic rev-cmd without empty-run rev-only",
       );
 
-      // Attempt 2: all deterministic goals pass + reviewer passes -> review goals ARE included and attempt promotes!
+      // Attempt 2: all deterministic goals pass, but reviewer REJECTS -> reviewStatus="failed" ->
+      // NEITHER rev-cmd NOR rev-only may appear in passedGoalIds, and attempt MUST NOT promote!
       passDet = true;
+      passReview = false;
+      const rFailRev = await engine.runGoalAttempt({
+        runId,
+        attemptId: "att-f1-revfail",
+        laneId: "lane-1",
+        repoId,
+        parentId: "att-f1-1",
+        baseRef: r1.commitRef,
+        editablePaths: ["src/**"],
+        machineId: "m-t1",
+        deviceIds: ["cpu-0"],
+        snapshotDir: env.snapshotDir,
+        build: "make",
+        goals,
+        goalValidation: "all",
+        instructions: "Work",
+        prompt: "Work",
+      });
+      assert.equal(rFailRev.verdict?.outcome, "fail");
+      assert.equal(rFailRev.promoted, false);
+      const detRevFail = ((rFailRev.verdict as M.Verdict | undefined)?.details ?? {}) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(detRevFail.reviewStatus, "failed");
+      assert.deepEqual(
+        detRevFail.passedGoalIds,
+        ["det-fail", "det-ok"],
+        "reviewStatus='failed' must exclude ALL review goals from passedGoalIds",
+      );
+
+      // Attempt 3: all deterministic goals pass + reviewer passes -> all 4 goals included and attempt promotes!
+      passReview = true;
       const r2 = await engine.runGoalAttempt({
         runId,
         attemptId: "att-f1-2",

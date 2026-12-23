@@ -846,4 +846,212 @@ describe("RunView P3 state-machine hardening UI contracts (HIGH-04, HIGH-05, MED
     );
     assert.match(parentPanelHtml, /Parent #1: 1111aaaa22\.\.3333cccc44/);
   });
+
+  it("renders incremental Goal progress honestly: Frontier & Target passed instead of Failed, Checks passed for review-skipped met goals, and Not targeted neutral checks", () => {
+    const frontierAtt = {
+      attemptId: "att-fr",
+      runId: "r-inc",
+      laneId: "lane-1",
+      commitRef: "aaaa1111bbbb",
+      summary: "pass medium goal",
+      status: "judged",
+      promoted: false,
+      isFrontier: true,
+      frontierStage: "check_ok_partial_goals",
+      verdictOutcome: "fail",
+      verdictSummary: "Goal checks failed: verifiers, review",
+      goalChecks: [
+        { goalId: "g-build", command: "./build", passed: true },
+        { goalId: "g-short", command: "./short", passed: true, carriedForward: true },
+        { goalId: "g-med", command: "./med", passed: true },
+        {
+          goalId: "g-long",
+          command: "./long",
+          passed: false,
+          notTargeted: true,
+          detail: "Not targeted in this attempt",
+        },
+      ],
+      seq: 2,
+    } as unknown as Api.AttemptSummary & { seq: number };
+
+    const priorTargetPassAtt = {
+      attemptId: "att-prev",
+      runId: "r-inc",
+      laneId: "lane-1",
+      commitRef: "00001111aaaa",
+      summary: "pass short goal",
+      status: "judged",
+      promoted: false,
+      isFrontier: false,
+      frontierStage: "check_ok_partial_goals",
+      verdictOutcome: "fail",
+      verdictSummary: "Goal checks failed: verifiers, review",
+      goalChecks: [
+        { goalId: "g-build", command: "./build", passed: true },
+        { goalId: "g-short", command: "./short", passed: true },
+        {
+          goalId: "g-med",
+          command: "./med",
+          passed: false,
+          detail: "Not targeted in this attempt",
+        },
+        {
+          goalId: "g-long",
+          command: "./long",
+          passed: false,
+          detail: "Not targeted in this attempt",
+        },
+      ],
+      seq: 1,
+    } as unknown as Api.AttemptSummary & { seq: number };
+
+    const realFailAtt = {
+      attemptId: "att-real-fail",
+      runId: "r-inc",
+      laneId: "lane-1",
+      commitRef: "9999deadbeef",
+      summary: "regressed short goal",
+      status: "judged",
+      promoted: false,
+      isFrontier: false,
+      frontierStage: "check_ok_partial_goals",
+      verdictOutcome: "fail",
+      verdictSummary: "Goal checks failed: verifiers",
+      goalChecks: [
+        { goalId: "g-build", command: "./build", passed: true },
+        { goalId: "g-short", command: "./short", passed: false, detail: "exit 1" },
+        {
+          goalId: "g-long",
+          command: "./long",
+          passed: false,
+          notTargeted: true,
+          detail: "Not targeted in this attempt",
+        },
+      ],
+      seq: 3,
+    } as unknown as Api.AttemptSummary & { seq: number };
+
+    // attemptVisual must show green Frontier and green Target passed, NOT red Failed!
+    assert.deepEqual(runViewMod.attemptVisual(frontierAtt, undefined, "goal", "att-fr"), {
+      tone: "good",
+      label: "Frontier",
+      chartStatus: "promoted",
+    });
+    assert.deepEqual(runViewMod.attemptVisual(priorTargetPassAtt, undefined, "goal", "att-fr"), {
+      tone: "good",
+      label: "Target passed",
+      chartStatus: "promoted",
+    });
+    assert.deepEqual(runViewMod.attemptVisual(realFailAtt, undefined, "goal", "att-fr"), {
+      tone: "wrong",
+      label: "Failed",
+      chartStatus: "regressed",
+    });
+
+    // Failed filter must exclude Frontier and Target passed attempts, keeping only genuine failures
+    const allAtts = [realFailAtt, frontierAtt, priorTargetPassAtt];
+    assert.deepEqual(
+      runViewMod
+        .filterAttemptsByStatus(allAtts, "failed", { frontierAttemptId: "att-fr" })
+        .map((a) => a.attemptId),
+      ["att-real-fail"],
+    );
+
+    const run = {
+      runId: "r-inc",
+      campaignId: "cmp-inc",
+      mode: "goal",
+      status: "running",
+      live: true,
+      createdAt: "2026-12-22T00:00:00.000Z",
+      attemptsCount: 3,
+      promotedCount: 0,
+      heldCount: 0,
+      invalidCount: 0,
+      openNeedsCount: 0,
+      campaignRevision: 1,
+      judgeEpoch: 1,
+      hasRepository: true,
+      config: {},
+      infraCrashStreak: 0,
+      goals: [
+        {
+          id: "g-ram",
+          status: "met",
+          command: "./ram",
+          reviewRequired: true,
+          reviewStatus: "skipped",
+          lastAttemptId: "att-fr",
+        },
+        {
+          id: "g-next",
+          status: "unmeasured",
+          command: "./next",
+          dependsOn: ["g-ram"],
+        },
+        {
+          id: "g-wait",
+          status: "unmeasured",
+          command: "./wait",
+          dependsOn: ["g-next"],
+          waitingOnGoalIds: ["g-next"],
+        },
+      ],
+      goalSummary: { met: 1, total: 3, failing: 0, measuring: 0, reviewPending: false },
+      goalFrontier: {
+        frontierAttemptId: "att-fr",
+        frontierStage: "check_ok_partial_goals",
+        frontierMetMask: ["g-ram"],
+        frontierGeneration: 2,
+      },
+    } as unknown as Api.RunDetail;
+
+    const summaryHtml = renderToStaticMarkup(
+      createElement(runSummaryMod.GoalSummaryMain, {
+        ctx: {
+          run,
+          attempts: [priorTargetPassAtt, frontierAtt],
+          openNeeds: [],
+          onSelectAttempt: () => {},
+          onRefresh: () => {},
+        },
+      }),
+    );
+    assert.match(summaryHtml, /Checks passed/);
+    assert.match(summaryHtml, /Awaiting review/);
+    assert.match(summaryHtml, /Pending/);
+    assert.match(summaryHtml, /Waiting/);
+    assert.doesNotMatch(summaryHtml, /Not targeted in this attempt/);
+    assert.doesNotMatch(summaryHtml, />Failing</);
+
+    // AttemptDiffPanel renders neutral Not targeted check and honest verdict summary
+    const seqById = new Map<string, number>([
+      ["att-prev", 1],
+      ["att-fr", 2],
+      ["att-real-fail", 3],
+    ]);
+    const diffPanelHtml = renderToStaticMarkup(
+      createElement(runViewMod.AttemptDiffPanel, {
+        attempt: frontierAtt,
+        run,
+        seqById,
+        compareTo: "parent",
+        onChangeCompareTo: () => {},
+        diffEntry: { loading: false },
+        busy: false,
+        onRejudge: () => {},
+        onInvalidate: () => {},
+        onPromote: () => {},
+      }),
+    );
+    assert.match(
+      diffPanelHtml,
+      /Targeted goals passed \(3\/4 met; 1 not targeted in this attempt\)/,
+    );
+    assert.match(diffPanelHtml, /Goal checks \(3\/3 checked passed · 1 not targeted\)/);
+    assert.match(diffPanelHtml, />Not targeted</);
+    assert.match(diffPanelHtml, />Carried</);
+    assert.doesNotMatch(diffPanelHtml, /data-testid="goal-check-detail-g-long"/);
+  });
 });

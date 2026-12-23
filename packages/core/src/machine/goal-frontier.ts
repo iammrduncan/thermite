@@ -46,7 +46,10 @@ export type GoalFrontierStepResult = Readonly<{
 
 export type GoalCheckVectorInput = Readonly<{
   goalId?: string;
+  command?: string;
   passed?: boolean;
+  notTargeted?: boolean;
+  detail?: string;
   metric?: string;
   op?: T.GuardOp;
   target?: number;
@@ -128,6 +131,12 @@ export function computeGoalThresholdProximity(
   return Math.round(sum * 1e6) / 1e6;
 }
 
+const NOT_TARGETED_DETAIL = "Not targeted in this attempt";
+
+function isCheckNotTargeted(check: GoalCheckVectorInput): boolean {
+  return check.notTargeted === true || check.detail?.trim() === NOT_TARGETED_DETAIL;
+}
+
 function asGoalChecks(raw: unknown): readonly GoalCheckVectorInput[] {
   if (!Array.isArray(raw)) return [];
   const out: GoalCheckVectorInput[] = [];
@@ -135,7 +144,10 @@ function asGoalChecks(raw: unknown): readonly GoalCheckVectorInput[] {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     const goalId = typeof obj.goalId === "string" ? obj.goalId : undefined;
+    const command = typeof obj.command === "string" ? obj.command : undefined;
     const passed = typeof obj.passed === "boolean" ? obj.passed : undefined;
+    const notTargeted = obj.notTargeted === true || obj.jobOutcome === "skipped" ? true : undefined;
+    const detail = typeof obj.detail === "string" ? obj.detail : undefined;
     const metric = typeof obj.metric === "string" ? obj.metric : undefined;
     const op =
       obj.op === "<" || obj.op === "<=" || obj.op === ">" || obj.op === ">=" || obj.op === "=="
@@ -146,7 +158,10 @@ function asGoalChecks(raw: unknown): readonly GoalCheckVectorInput[] {
     const actual = typeof obj.actual === "number" ? obj.actual : undefined;
     out.push({
       ...(goalId !== undefined ? { goalId } : {}),
+      ...(command !== undefined ? { command } : {}),
       ...(passed !== undefined ? { passed } : {}),
+      ...(notTargeted !== undefined ? { notTargeted } : {}),
+      ...(detail !== undefined ? { detail } : {}),
       ...(metric !== undefined ? { metric } : {}),
       ...(op !== undefined ? { op } : {}),
       ...(target !== undefined ? { target } : {}),
@@ -163,6 +178,34 @@ export function extractGoalProgressVector(
 ): GoalProgressVector {
   const details = verdict.details ?? {};
   const checks = asGoalChecks(details.goalChecks);
+  const explicitStage = details.goalStage ?? details.frontierStage ?? details.stage;
+  const buildStep = stepResults?.find((sr) => sr.kind === "build");
+  const checkStep = stepResults?.find((sr) => sr.kind === "check");
+  const buildFailed =
+    explicitStage === "build_fail" ||
+    details.buildPassed === false ||
+    details.blockedByBuild === true ||
+    (buildStep !== undefined && buildStep.outcome !== "ok");
+  const checkFailed =
+    !buildFailed &&
+    (explicitStage === "build_ok_check_fail" ||
+      details.checkPassed === false ||
+      (checkStep !== undefined && checkStep.outcome !== "ok"));
+  const preGateFailed = buildFailed || checkFailed;
+
+  const detPassedCmdIds = new Set<string>();
+  for (const c of checks) {
+    if (
+      c.goalId &&
+      c.passed === true &&
+      !isCheckNotTargeted(c) &&
+      typeof c.command === "string" &&
+      c.command.trim().length > 0
+    ) {
+      detPassedCmdIds.add(c.goalId);
+    }
+  }
+
   const reviewStatus = typeof details.reviewStatus === "string" ? details.reviewStatus : undefined;
   const reviewGoalIds = Array.isArray(details.reviewGoalIds)
     ? new Set(details.reviewGoalIds.filter((x): x is string => typeof x === "string"))
@@ -173,17 +216,34 @@ export function extractGoalProgressVector(
       (details.reviewPassed === true || verdict.metrics?.extra?.reviewPassed === 1));
   const includeGoalId = (id: string): boolean => {
     if (reviewPassed) return true;
+    if (reviewStatus === "skipped" && !preGateFailed) {
+      if (reviewGoalIds && reviewGoalIds.size > 0) {
+        return !reviewGoalIds.has(id) || detPassedCmdIds.has(id);
+      }
+      if (details.reviewRequired === true) {
+        return detPassedCmdIds.has(id);
+      }
+      return true;
+    }
     if (reviewGoalIds && reviewGoalIds.size > 0) return !reviewGoalIds.has(id);
     if (details.reviewRequired === true && reviewStatus !== undefined) return false;
     return true;
   };
-  const rawPassedIds = (
-    Array.isArray(details.passedGoalIds)
-      ? details.passedGoalIds.filter((x): x is string => typeof x === "string")
-      : checks
-          .filter((c) => c.passed === true && typeof c.goalId === "string")
-          .map((c) => c.goalId as string)
-  ).filter(includeGoalId);
+  const basePassedIds = Array.isArray(details.passedGoalIds)
+    ? details.passedGoalIds.filter((x): x is string => typeof x === "string")
+    : checks
+        .filter((c) => c.passed === true && !isCheckNotTargeted(c) && typeof c.goalId === "string")
+        .map((c) => c.goalId as string);
+  const candidatePassedIds =
+    reviewStatus === "skipped" && !preGateFailed && detPassedCmdIds.size > 0
+      ? [
+          ...basePassedIds,
+          ...[...detPassedCmdIds].filter(
+            (gid) => Boolean(reviewGoalIds?.has(gid)) || details.reviewRequired === true,
+          ),
+        ]
+      : basePassedIds;
+  const rawPassedIds = candidatePassedIds.filter(includeGoalId);
   const metGoalIds = canonicalizeGoalMask(rawPassedIds);
 
   const thresholdProximity =
@@ -195,24 +255,15 @@ export function extractGoalProgressVector(
     return { stage: "pass", metGoalIds, thresholdProximity };
   }
 
-  const explicitStage = details.goalStage ?? details.frontierStage ?? details.stage;
   if (isGoalFrontierStage(explicitStage)) {
     const clamped: T.GoalFrontierStage = explicitStage === "pass" ? "all_det_pass" : explicitStage;
     return { stage: clamped, metGoalIds, thresholdProximity };
   }
 
-  const buildStep = stepResults?.find((sr) => sr.kind === "build");
-  const checkStep = stepResults?.find((sr) => sr.kind === "check");
-  const buildFailed =
-    details.buildPassed === false ||
-    details.blockedByBuild === true ||
-    (buildStep !== undefined && buildStep.outcome !== "ok");
   if (buildFailed) {
     return { stage: "build_fail", metGoalIds: [], thresholdProximity: 0 };
   }
 
-  const checkFailed =
-    details.checkPassed === false || (checkStep !== undefined && checkStep.outcome !== "ok");
   if (checkFailed) {
     return { stage: "build_ok_check_fail", metGoalIds: [], thresholdProximity: 0 };
   }
