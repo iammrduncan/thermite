@@ -57,9 +57,106 @@ export type PluginRouteContext = Readonly<{
   hash: string;
   label: string;
   runId?: string;
+  campaignId?: string;
+  campaignName?: string;
   machineId?: string;
   pluginId?: string;
   setupSection?: string;
+}>;
+
+export const UI_RUN_TABS = ["summary", "live", "attempts", "results", "journal"] as const;
+export type UiRunTab = (typeof UI_RUN_TABS)[number];
+export const UI_INSPECTOR_TABS = ["trace", "diff", "queue", "steer"] as const;
+export type UiInspectorTab = (typeof UI_INSPECTOR_TABS)[number];
+export const UI_DIFF_COMPARE_VALUES = ["parent", "base", "epoch_base"] as const;
+export type UiDiffCompareTo = (typeof UI_DIFF_COMPARE_VALUES)[number];
+export const UI_RUN_FILTER_SURFACES = ["attempts", "journal"] as const;
+export type UiRunFilterSurface = (typeof UI_RUN_FILTER_SURFACES)[number];
+
+const UI_SETS = {
+  runTab: new Set<string>(UI_RUN_TABS),
+  inspectorTab: new Set<string>(UI_INSPECTOR_TABS),
+  compareTo: new Set<string>(UI_DIFF_COMPARE_VALUES),
+  filterSurface: new Set<string>(UI_RUN_FILTER_SURFACES),
+  attemptsFilter: new Set<string>([
+    "all",
+    "frontier",
+    "partial",
+    "failed",
+    "aborted",
+    "promoted",
+    "held",
+    "regressed",
+  ]),
+  journalFilter: new Set<string>(["all", "records", "workers", "advisors", "research"]),
+  configSection: new Set<string>([
+    "paths",
+    "commands",
+    "runtime",
+    "limits",
+    "yaml",
+    "history",
+    "compute",
+    "git",
+  ]),
+} as const;
+
+export type UiRouteSnapshot = Readonly<{
+  kind: string;
+  path: string;
+  label?: string;
+  runId?: string;
+  campaignId?: string;
+  campaignName?: string;
+  machineId?: string;
+  pluginId?: string;
+  setupSection?: string;
+}>;
+export type UiRunViewFilters = Readonly<{ attempts?: string; journal?: string }>;
+export type UiRunViewSnapshot = Readonly<{
+  runId: string;
+  campaignId?: string;
+  campaignName?: string;
+  mode?: string;
+  status?: string;
+  activeTab: UiRunTab;
+  availableTabs: readonly UiRunTab[];
+  inspectorOpen: boolean;
+  inspectorTab: UiInspectorTab;
+  availableInspectorTabs: readonly UiInspectorTab[];
+  selectedAttemptId?: string;
+  selectedAttemptSeq?: number;
+  diffCompareTo?: UiDiffCompareTo;
+  configOpen?: boolean;
+  configSection?: string;
+  filters?: UiRunViewFilters;
+}>;
+export type UiViewSnapshot = Readonly<{
+  route: UiRouteSnapshot;
+  run?: UiRunViewSnapshot;
+  updatedAtMs: number;
+}>;
+export type UiNavigationCommand =
+  | Readonly<{ kind: "run.select_tab"; tab: UiRunTab }>
+  | Readonly<{ kind: "run.set_inspector"; open: boolean; tab?: UiInspectorTab }>
+  | Readonly<{
+      kind: "run.select_attempt";
+      attemptId?: string;
+      seq?: number;
+      openDiff?: boolean;
+      compareTo?: UiDiffCompareTo;
+    }>
+  | Readonly<{ kind: "run.set_filter"; surface: UiRunFilterSurface; filter: string }>
+  | Readonly<{ kind: "run.open_config_preview"; open: boolean; section?: string }>;
+export type UiNavigationResult = Readonly<{ ok: boolean; error?: string; view: UiViewSnapshot }>;
+export type RunViewControllerOutcome = Readonly<{
+  ok: boolean;
+  error?: string;
+  nextRun?: UiRunViewSnapshot;
+}>;
+export type RunViewController = Readonly<{
+  snapshot: UiRunViewSnapshot;
+  dispatch: (command: UiNavigationCommand) => RunViewControllerOutcome;
 }>;
 export type PluginHomeSlotContext = Readonly<{
   loading: boolean;
@@ -247,6 +344,9 @@ export interface ThermitePluginRuntime {
   usePluginSlots(slot: PluginSlotName): readonly PluginSlotSpec[];
   subscribe(listener: () => void): () => void;
   loadModule(url: string): Promise<unknown>;
+  getUiView(): UiViewSnapshot;
+  subscribeUiView(listener: () => void): () => void;
+  dispatchUiNavigation(command: UiNavigationCommand): UiNavigationResult;
 }
 
 declare global {
@@ -263,6 +363,255 @@ const emptySlots: readonly PluginSlotSpec[] = Object.freeze([]);
 let snapshot: readonly PluginTabSpec[] = Object.freeze([]);
 let slotSnaps: Record<string, readonly PluginSlotSpec[]> = { "": emptySlots };
 const nextSetup: string[] = [];
+
+let activeRouteSnapshot: UiRouteSnapshot = Object.freeze({ kind: "home", path: "#/" });
+let activeRunSnapshot: UiRunViewSnapshot | undefined;
+let activeRunController: {
+  token: symbol;
+  dispatch: (command: UiNavigationCommand) => RunViewControllerOutcome;
+} | null = null;
+const uiViewListeners = new Set<() => void>();
+let uiViewSnapshot: UiViewSnapshot = Object.freeze({
+  route: activeRouteSnapshot,
+  updatedAtMs: 0,
+});
+
+function freezeDefined<T extends Record<string, unknown>>(rec: T): Readonly<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (v !== undefined) out[k] = Array.isArray(v) ? Object.freeze([...v]) : v;
+  }
+  return Object.freeze(out) as Readonly<T>;
+}
+
+function freezeRunSnapshot(run: UiRunViewSnapshot): UiRunViewSnapshot {
+  const filters = run.filters ? freezeDefined(run.filters) : undefined;
+  return freezeDefined({ ...run, filters });
+}
+
+const sameSnapshot = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+function emitUiView(): void {
+  const mergedRoute: UiRouteSnapshot =
+    activeRunSnapshot &&
+    activeRouteSnapshot.kind === "run" &&
+    activeRouteSnapshot.runId === activeRunSnapshot.runId
+      ? freezeDefined({
+          ...activeRouteSnapshot,
+          ...(activeRunSnapshot.campaignId ? { campaignId: activeRunSnapshot.campaignId } : {}),
+          ...(activeRunSnapshot.campaignName
+            ? { campaignName: activeRunSnapshot.campaignName }
+            : {}),
+        })
+      : activeRouteSnapshot;
+  if (
+    sameSnapshot(uiViewSnapshot.route, mergedRoute) &&
+    sameSnapshot(uiViewSnapshot.run, activeRunSnapshot)
+  ) {
+    return;
+  }
+  uiViewSnapshot = Object.freeze({
+    route: mergedRoute,
+    ...(activeRunSnapshot ? { run: activeRunSnapshot } : {}),
+    updatedAtMs: Date.now(),
+  });
+  for (const fn of [...uiViewListeners]) fn();
+}
+
+export function publishRouteView(route: UiRouteSnapshot): void {
+  const next = freezeDefined(route);
+  if (sameSnapshot(activeRouteSnapshot, next)) return;
+  activeRouteSnapshot = next;
+  emitUiView();
+}
+
+export function registerRunViewController(controller: RunViewController): () => void {
+  const token = Symbol("run-view-controller");
+  activeRunController = { token, dispatch: controller.dispatch };
+  activeRunSnapshot = freezeRunSnapshot(controller.snapshot);
+  emitUiView();
+  return () => {
+    if (activeRunController?.token !== token) return;
+    activeRunController = null;
+    activeRunSnapshot = undefined;
+    emitUiView();
+  };
+}
+
+export function updateRunViewSnapshot(nextSnapshot: UiRunViewSnapshot): void {
+  if (!activeRunController) return;
+  const next = freezeRunSnapshot(nextSnapshot);
+  if (sameSnapshot(activeRunSnapshot, next)) return;
+  activeRunSnapshot = next;
+  emitUiView();
+}
+
+export const getUiView = (): UiViewSnapshot => uiViewSnapshot;
+export function subscribeUiView(listener: () => void): () => void {
+  uiViewListeners.add(listener);
+  return () => void uiViewListeners.delete(listener);
+}
+export const useUiView = (): UiViewSnapshot =>
+  useSyncExternalStore(subscribeUiView, getUiView, getUiView);
+
+const NAV_ALLOWED_KEYS: Readonly<Record<UiNavigationCommand["kind"], ReadonlySet<string>>> = {
+  "run.select_tab": new Set(["kind", "tab"]),
+  "run.set_inspector": new Set(["kind", "open", "tab"]),
+  "run.select_attempt": new Set(["kind", "attemptId", "seq", "openDiff", "compareTo"]),
+  "run.set_filter": new Set(["kind", "surface", "filter"]),
+  "run.open_config_preview": new Set(["kind", "open", "section"]),
+};
+
+function validateUiNavigationCommand(
+  raw: unknown,
+): { ok: true; command: UiNavigationCommand } | { ok: false; error: string } {
+  const err = (error: string) => ({ ok: false as const, error });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return err("Navigation command must be an object.");
+  }
+  const rec = raw as Record<string, unknown>;
+  const kind = typeof rec.kind === "string" ? rec.kind : "";
+  const allowedKeys = Object.hasOwn(NAV_ALLOWED_KEYS, kind)
+    ? NAV_ALLOWED_KEYS[kind as UiNavigationCommand["kind"]]
+    : undefined;
+  if (!allowedKeys) return err(`Unsupported navigation command "${kind}".`);
+  for (const key of Object.keys(rec)) {
+    if (rec[key] !== undefined && !allowedKeys.has(key)) {
+      return err(`Unexpected property "${key}" on navigation command.`);
+    }
+  }
+
+  switch (kind as UiNavigationCommand["kind"]) {
+    case "run.select_tab":
+      if (typeof rec.tab !== "string" || !UI_SETS.runTab.has(rec.tab)) {
+        return err(`Invalid run tab "${String(rec.tab ?? "")}".`);
+      }
+      return { ok: true, command: { kind: "run.select_tab", tab: rec.tab as UiRunTab } };
+    case "run.set_inspector":
+      if (typeof rec.open !== "boolean") {
+        return err("run.set_inspector requires a boolean open flag.");
+      }
+      if (
+        rec.tab !== undefined &&
+        (typeof rec.tab !== "string" || !UI_SETS.inspectorTab.has(rec.tab))
+      ) {
+        return err(`Invalid inspector tab "${String(rec.tab)}".`);
+      }
+      return {
+        ok: true,
+        command: {
+          kind: "run.set_inspector",
+          open: rec.open,
+          ...(rec.tab !== undefined ? { tab: rec.tab as UiInspectorTab } : {}),
+        },
+      };
+    case "run.select_attempt": {
+      const attemptId =
+        rec.attemptId === undefined
+          ? undefined
+          : typeof rec.attemptId === "string" && rec.attemptId.trim()
+            ? rec.attemptId.trim()
+            : null;
+      if (attemptId === null) return err("attemptId must be a non-empty string.");
+      const seq =
+        rec.seq === undefined
+          ? undefined
+          : typeof rec.seq === "number" && Number.isSafeInteger(rec.seq) && rec.seq >= 1
+            ? rec.seq
+            : null;
+      if (seq === null) return err("seq must be a positive integer.");
+      if (attemptId === undefined && seq === undefined) {
+        return err("run.select_attempt requires attemptId or seq.");
+      }
+      if (rec.openDiff !== undefined && typeof rec.openDiff !== "boolean") {
+        return err("openDiff must be a boolean.");
+      }
+      if (
+        rec.compareTo !== undefined &&
+        (typeof rec.compareTo !== "string" || !UI_SETS.compareTo.has(rec.compareTo))
+      ) {
+        return err(`Invalid compareTo value "${String(rec.compareTo)}".`);
+      }
+      return {
+        ok: true,
+        command: {
+          kind: "run.select_attempt",
+          ...(attemptId !== undefined ? { attemptId } : {}),
+          ...(seq !== undefined ? { seq } : {}),
+          ...(rec.openDiff !== undefined ? { openDiff: rec.openDiff } : {}),
+          ...(rec.compareTo !== undefined ? { compareTo: rec.compareTo as UiDiffCompareTo } : {}),
+        },
+      };
+    }
+    case "run.set_filter": {
+      if (typeof rec.surface !== "string" || !UI_SETS.filterSurface.has(rec.surface)) {
+        return err(`Invalid filter surface "${String(rec.surface ?? "")}".`);
+      }
+      const filter = typeof rec.filter === "string" ? rec.filter.trim() : "";
+      const set = rec.surface === "attempts" ? UI_SETS.attemptsFilter : UI_SETS.journalFilter;
+      if (!filter || !set.has(filter)) {
+        return err(`Invalid ${rec.surface} filter "${String(rec.filter ?? "")}".`);
+      }
+      return {
+        ok: true,
+        command: { kind: "run.set_filter", surface: rec.surface as UiRunFilterSurface, filter },
+      };
+    }
+    case "run.open_config_preview":
+      if (typeof rec.open !== "boolean") {
+        return err("run.open_config_preview requires a boolean open flag.");
+      }
+      if (
+        rec.section !== undefined &&
+        (typeof rec.section !== "string" || !UI_SETS.configSection.has(rec.section))
+      ) {
+        return err(`Invalid config section "${String(rec.section)}".`);
+      }
+      return {
+        ok: true,
+        command: {
+          kind: "run.open_config_preview",
+          open: rec.open,
+          ...(rec.section !== undefined ? { section: rec.section } : {}),
+        },
+      };
+  }
+}
+
+export function dispatchUiNavigation(command: UiNavigationCommand): UiNavigationResult {
+  const validated = validateUiNavigationCommand(command);
+  if (!validated.ok) return Object.freeze({ ok: false, error: validated.error, view: getUiView() });
+  const controller = activeRunController;
+  if (!controller) {
+    return Object.freeze({
+      ok: false,
+      error: "No active run view is currently mounted.",
+      view: getUiView(),
+    });
+  }
+  let outcome: RunViewControllerOutcome;
+  try {
+    outcome = controller.dispatch(validated.command);
+  } catch (err) {
+    return Object.freeze({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      view: getUiView(),
+    });
+  }
+  if (!outcome.ok) {
+    return Object.freeze({
+      ok: false,
+      error: outcome.error || "Navigation command rejected.",
+      view: getUiView(),
+    });
+  }
+  if (outcome.nextRun) {
+    activeRunSnapshot = freezeRunSnapshot(outcome.nextRun);
+    emitUiView();
+  }
+  return Object.freeze({ ok: true, view: getUiView() });
+}
 const emit = () => {
   snapshot = Object.freeze([...tabMap.values()]);
   const all = Object.freeze(
@@ -521,6 +870,9 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     usePluginSlots,
     subscribe,
     loadModule,
+    getUiView,
+    subscribeUiView,
+    dispatchUiNavigation,
   });
   Object.defineProperty(window, "__THERMITE_PLUGIN_RUNTIME__", {
     value: runtime,

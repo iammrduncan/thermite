@@ -59,6 +59,14 @@ import {
   PluginErrorBoundary,
   type PluginRunSlotContext,
   type PluginSlotSpec,
+  type RunViewControllerOutcome,
+  registerRunViewController,
+  type UiDiffCompareTo,
+  type UiInspectorTab,
+  type UiNavigationCommand,
+  type UiRunTab,
+  type UiRunViewSnapshot,
+  updateRunViewSnapshot,
   usePluginSlots,
 } from "./plugin-bridge.ts";
 import { type RunConfigFocusSection, RunConfigSheet } from "./RunConfigSheet.tsx";
@@ -574,6 +582,239 @@ export function filterAttemptsByStatus<T extends Api.AttemptSummary>(
   });
 }
 
+export const RUN_CONFIG_PREVIEW_SECTIONS: readonly RunConfigFocusSection[] = [
+  "paths",
+  "commands",
+  "runtime",
+  "limits",
+  "yaml",
+  "history",
+  "compute",
+  "git",
+];
+
+export function allowedAttemptFiltersForMode(mode?: string): readonly AttemptStatusFilter[] {
+  return (mode === "goal" ? GOAL_ATTEMPT_FILTERS : HILL_ATTEMPT_FILTERS).map((opt) => opt.value);
+}
+
+export interface RunViewNavigationState {
+  readonly runId: string;
+  readonly campaignId?: string;
+  readonly campaignName?: string;
+  readonly mode?: string;
+  readonly status?: string;
+  readonly hasRepository: boolean;
+  readonly isBootstrapMode: boolean;
+  readonly runLoaded: boolean;
+  readonly activeTab: RunTab;
+  readonly availableTabs: readonly UiRunTab[];
+  readonly inspectorOpen: boolean;
+  readonly activeInspectorTab: InspectorTab;
+  readonly availableInspectorTabs: readonly UiInspectorTab[];
+  readonly attempts: readonly { readonly attemptId: string; readonly seq: number }[];
+  readonly selectedAttemptId?: string;
+  readonly selectedAttemptSeq?: number;
+  readonly diffCompareTo: Api.AttemptDiffCompareTo;
+  readonly configOpen: boolean;
+  readonly configSection: RunConfigFocusSection | null;
+  readonly attemptsFilter: AttemptStatusFilter;
+  readonly journalFilter: JournalFilter;
+}
+
+export interface RunViewReadOnlySetters {
+  readonly setTab: (tab: RunTab) => void;
+  readonly setInspectorOpen: (open: boolean) => void;
+  readonly setInspectorTab: (tab: InspectorTab) => void;
+  readonly setSelectedAttemptId: (attemptId: string) => void;
+  readonly setDiffCompareTo: (compareTo: Api.AttemptDiffCompareTo) => void;
+  readonly loadDiff: (attemptId: string, compareTo: Api.AttemptDiffCompareTo) => void;
+  readonly setAttemptsFilter: (filter: AttemptStatusFilter) => void;
+  readonly setJournalFilter: (filter: JournalFilter) => void;
+  readonly setConfigOpen: (open: boolean) => void;
+  readonly setConfigFocusSection: (section: RunConfigFocusSection | null) => void;
+}
+
+const normalizeDiffCompareTo = (compareTo: UiDiffCompareTo): Api.AttemptDiffCompareTo =>
+  compareTo === "base" || compareTo === "epoch_base" ? "epoch_base" : "parent";
+
+export function buildRunViewSnapshot(state: RunViewNavigationState): UiRunViewSnapshot {
+  return {
+    runId: state.runId,
+    ...(state.campaignId ? { campaignId: state.campaignId } : {}),
+    ...(state.campaignName ? { campaignName: state.campaignName } : {}),
+    ...(state.mode ? { mode: state.mode } : {}),
+    ...(state.status ? { status: state.status } : {}),
+    activeTab: state.activeTab,
+    availableTabs: [...state.availableTabs],
+    inspectorOpen: state.inspectorOpen,
+    inspectorTab: state.activeInspectorTab,
+    availableInspectorTabs: [...state.availableInspectorTabs],
+    ...(state.selectedAttemptId ? { selectedAttemptId: state.selectedAttemptId } : {}),
+    ...(state.selectedAttemptSeq !== undefined
+      ? { selectedAttemptSeq: state.selectedAttemptSeq }
+      : {}),
+    diffCompareTo: state.diffCompareTo,
+    configOpen: state.configOpen,
+    ...(state.configOpen && state.configSection ? { configSection: state.configSection } : {}),
+    filters: {
+      ...(state.hasRepository ? { attempts: state.attemptsFilter } : {}),
+      journal: state.journalFilter,
+    },
+  };
+}
+
+/**
+ * Pure read-only intra-RunView navigation dispatcher.
+ * Structurally isolated at module scope so it can never close over mutating run callbacks.
+ */
+export function dispatchRunViewNavigation(
+  state: RunViewNavigationState,
+  setters: RunViewReadOnlySetters,
+  command: UiNavigationCommand,
+): RunViewControllerOutcome {
+  const fail = (error: string): RunViewControllerOutcome => ({ ok: false, error });
+  const ok = (patch: Partial<RunViewNavigationState>): RunViewControllerOutcome => ({
+    ok: true,
+    nextRun: buildRunViewSnapshot({ ...state, ...patch }),
+  });
+
+  switch (command.kind) {
+    case "run.select_tab": {
+      if (!state.availableTabs.includes(command.tab)) {
+        return fail(`Tab "${command.tab}" is not available for this run.`);
+      }
+      setters.setTab(command.tab);
+      const nextInspectorTabs: UiInspectorTab[] =
+        command.tab === "live" ? ["diff", "queue", "steer"] : ["trace", "diff", "queue", "steer"];
+      const nextInspectorTab: InspectorTab =
+        command.tab === "live" && state.activeInspectorTab === "trace"
+          ? "diff"
+          : state.activeInspectorTab;
+      if (nextInspectorTab !== state.activeInspectorTab) setters.setInspectorTab(nextInspectorTab);
+      return ok({
+        activeTab: command.tab,
+        activeInspectorTab: nextInspectorTab,
+        availableInspectorTabs: nextInspectorTabs,
+      });
+    }
+    case "run.set_inspector": {
+      if (command.tab !== undefined) {
+        if (!state.availableInspectorTabs.includes(command.tab)) {
+          return fail(
+            `Inspector tab "${command.tab}" is not available on the "${state.activeTab}" tab.`,
+          );
+        }
+        setters.setInspectorTab(command.tab);
+      }
+      setters.setInspectorOpen(command.open);
+      const nextTab = command.tab ?? state.activeInspectorTab;
+      if (command.open && nextTab === "diff" && state.selectedAttemptId && state.hasRepository) {
+        setters.loadDiff(state.selectedAttemptId, state.diffCompareTo);
+      }
+      return ok({ inspectorOpen: command.open, activeInspectorTab: nextTab });
+    }
+    case "run.select_attempt": {
+      if (!state.hasRepository)
+        return fail("Attempts are not available for runs without a repository.");
+      const trimmedId = command.attemptId?.trim();
+      const byId = trimmedId
+        ? (state.attempts.find((a) => a.attemptId === trimmedId) ??
+          (() => {
+            const m = state.attempts.filter((a) => a.attemptId.startsWith(trimmedId));
+            return m.length === 1 ? m[0] : undefined;
+          })())
+        : undefined;
+      const bySeq =
+        command.seq !== undefined ? state.attempts.find((a) => a.seq === command.seq) : undefined;
+      if (
+        trimmedId &&
+        command.seq !== undefined &&
+        (!byId || !bySeq || byId.attemptId !== bySeq.attemptId)
+      ) {
+        return fail(`Attempt "${trimmedId}" (#${command.seq}) was not found or mismatched.`);
+      }
+      const target = trimmedId ? byId : bySeq;
+      if (!target) {
+        return fail(
+          trimmedId
+            ? `Attempt "${trimmedId}" was not found in this run.`
+            : `Attempt #${command.seq} was not found in this run.`,
+        );
+      }
+      const nextCompareTo =
+        command.compareTo !== undefined
+          ? normalizeDiffCompareTo(command.compareTo)
+          : state.diffCompareTo;
+      setters.setSelectedAttemptId(target.attemptId);
+      if (command.compareTo !== undefined) setters.setDiffCompareTo(nextCompareTo);
+      const openDiff = command.openDiff === true;
+      if (openDiff) {
+        setters.setInspectorTab("diff");
+        setters.setInspectorOpen(true);
+        setters.loadDiff(target.attemptId, nextCompareTo);
+      } else if (state.inspectorOpen && state.activeInspectorTab === "diff") {
+        setters.loadDiff(target.attemptId, nextCompareTo);
+      }
+      return ok({
+        selectedAttemptId: target.attemptId,
+        selectedAttemptSeq: target.seq,
+        diffCompareTo: nextCompareTo,
+        inspectorOpen: openDiff ? true : state.inspectorOpen,
+        activeInspectorTab: openDiff ? "diff" : state.activeInspectorTab,
+      });
+    }
+    case "run.set_filter": {
+      if (command.surface === "attempts") {
+        if (!state.hasRepository) {
+          return fail("Attempts filter is not available for runs without a repository.");
+        }
+        const allowed = allowedAttemptFiltersForMode(state.mode);
+        if (!allowed.includes(command.filter as AttemptStatusFilter)) {
+          return fail(
+            `Invalid attempts filter "${command.filter}". Allowed: ${allowed.join(", ")}.`,
+          );
+        }
+        const nextFilter = command.filter as AttemptStatusFilter;
+        setters.setAttemptsFilter(nextFilter);
+        return ok({ attemptsFilter: nextFilter });
+      }
+      const allowedJournal = JOURNAL_FILTERS.map((f) => f.id);
+      if (!allowedJournal.includes(command.filter as JournalFilter)) {
+        return fail(
+          `Invalid journal filter "${command.filter}". Allowed: ${allowedJournal.join(", ")}.`,
+        );
+      }
+      const nextJournal = command.filter as JournalFilter;
+      setters.setJournalFilter(nextJournal);
+      return ok({ journalFilter: nextJournal });
+    }
+    case "run.open_config_preview": {
+      if (
+        command.section !== undefined &&
+        !RUN_CONFIG_PREVIEW_SECTIONS.includes(command.section as RunConfigFocusSection)
+      ) {
+        return fail(
+          `Invalid config section "${command.section}". Allowed: ${RUN_CONFIG_PREVIEW_SECTIONS.join(", ")}.`,
+        );
+      }
+      if (command.open) {
+        if (!state.runLoaded || state.isBootstrapMode) {
+          return fail(
+            "Configuration preview is not available while the run is loading or bootstrapping.",
+          );
+        }
+        const nextSection = (command.section as RunConfigFocusSection | undefined) ?? null;
+        setters.setConfigFocusSection(nextSection);
+        setters.setConfigOpen(true);
+        return ok({ configOpen: true, configSection: nextSection });
+      }
+      setters.setConfigOpen(false);
+      setters.setConfigFocusSection(null);
+      return ok({ configOpen: false, configSection: null });
+    }
+  }
+}
+
 export function AttemptsGridCard({
   attempts,
   selectedAttemptId,
@@ -590,6 +831,8 @@ export function AttemptsGridCard({
   title = "Champion lineage & recent attempts",
   hint = "Select row to inspect diff & verdict",
   scrollable = false,
+  statusFilter: controlledStatusFilter,
+  onStatusFilterChange,
 }: {
   attempts: readonly IndexedAttempt[];
   selectedAttemptId?: string;
@@ -606,8 +849,12 @@ export function AttemptsGridCard({
   title?: string;
   hint?: string;
   scrollable?: boolean;
+  statusFilter?: AttemptStatusFilter;
+  onStatusFilterChange?: (next: AttemptStatusFilter) => void;
 }) {
-  const [statusFilter, setStatusFilter] = useState<AttemptStatusFilter>("all");
+  const [localStatusFilter, setLocalStatusFilter] = useState<AttemptStatusFilter>("all");
+  const statusFilter = controlledStatusFilter ?? localStatusFilter;
+  const setStatusFilter = onStatusFilterChange ?? setLocalStatusFilter;
   const resolvedSeqById = useMemo(
     () => seqById ?? new Map(attempts.map((a) => [a.attemptId, a.seq])),
     [attempts, seqById],
@@ -3296,8 +3543,20 @@ export function SteerPanel({
   );
 }
 
-function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClient }) {
-  const [filter, setFilter] = useState<JournalFilter>("all");
+function RunJournalTab({
+  runId,
+  client,
+  filter: controlledFilter,
+  onFilterChange,
+}: {
+  runId: string;
+  client: ThermiteClient;
+  filter?: JournalFilter;
+  onFilterChange?: (next: JournalFilter) => void;
+}) {
+  const [localFilter, setLocalFilter] = useState<JournalFilter>("all");
+  const filter = controlledFilter ?? localFilter;
+  const setFilter = onFilterChange ?? setLocalFilter;
   const [selectedId, setSelectedId] = useState("");
   const [itemCache, setItemCache] = useState<
     Record<string, { loading: boolean; data?: Api.KbItemDetail; error?: string }>
@@ -4224,6 +4483,8 @@ export function RunView({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
   const [diffCompareTo, setDiffCompareTo] = useState<Api.AttemptDiffCompareTo>("parent");
+  const [attemptsFilter, setAttemptsFilter] = useState<AttemptStatusFilter>("all");
+  const [journalFilter, setJournalFilter] = useState<JournalFilter>("all");
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
@@ -4386,6 +4647,8 @@ export function RunView({
     setNeedNotes({});
     setSelectedAttemptId("");
     setDiffCompareTo("parent");
+    setAttemptsFilter("all");
+    setJournalFilter("all");
     setDiffs({});
     setSessionSteers([]);
     setSteerLane("");
@@ -4945,6 +5208,90 @@ export function RunView({
       }),
     [activeIdeasCount, selectedAttempt?.seq, tab],
   );
+  const availableRunTabs = useMemo<readonly UiRunTab[]>(
+    () => visibleRunTabs.map((t) => t.id as UiRunTab),
+    [visibleRunTabs],
+  );
+  const availableInspectorTabs = useMemo<readonly UiInspectorTab[]>(
+    () => inspectorTabs.map((t) => t.id as UiInspectorTab),
+    [inspectorTabs],
+  );
+
+  const loadedRun = run?.runId === runId ? run : null;
+  const runNavState = useMemo<RunViewNavigationState>(
+    () => ({
+      runId,
+      ...(loadedRun?.campaignId ? { campaignId: loadedRun.campaignId } : {}),
+      ...(loadedRun?.campaignName ? { campaignName: loadedRun.campaignName } : {}),
+      ...(loadedRun?.mode ? { mode: loadedRun.mode } : {}),
+      ...(loadedRun?.status ? { status: loadedRun.status } : {}),
+      hasRepository,
+      isBootstrapMode,
+      runLoaded: Boolean(loadedRun),
+      activeTab: effectiveTab,
+      availableTabs: availableRunTabs,
+      inspectorOpen,
+      activeInspectorTab,
+      availableInspectorTabs,
+      attempts: loadedRun ? chronologicalAttempts : [],
+      ...(loadedRun && selectedAttempt ? { selectedAttemptId: selectedAttempt.attemptId } : {}),
+      ...(loadedRun && selectedAttempt ? { selectedAttemptSeq: selectedAttempt.seq } : {}),
+      diffCompareTo,
+      configOpen,
+      configSection: configFocusSection,
+      attemptsFilter,
+      journalFilter,
+    }),
+    [
+      activeInspectorTab,
+      attemptsFilter,
+      availableInspectorTabs,
+      availableRunTabs,
+      chronologicalAttempts,
+      configFocusSection,
+      configOpen,
+      diffCompareTo,
+      effectiveTab,
+      hasRepository,
+      inspectorOpen,
+      isBootstrapMode,
+      journalFilter,
+      loadedRun,
+      runId,
+      selectedAttempt,
+    ],
+  );
+  const runViewSnapshot = useMemo(() => buildRunViewSnapshot(runNavState), [runNavState]);
+  const readOnlySetters: RunViewReadOnlySetters = {
+    setTab,
+    setInspectorOpen,
+    setInspectorTab,
+    setSelectedAttemptId,
+    setDiffCompareTo,
+    loadDiff,
+    setAttemptsFilter,
+    setJournalFilter,
+    setConfigOpen,
+    setConfigFocusSection,
+  };
+  const navBridgeRef = useRef({ runNavState, runViewSnapshot, readOnlySetters });
+  navBridgeRef.current = { runNavState, runViewSnapshot, readOnlySetters };
+
+  useEffect(() => {
+    return registerRunViewController({
+      snapshot: navBridgeRef.current.runViewSnapshot,
+      dispatch: (command) =>
+        dispatchRunViewNavigation(
+          navBridgeRef.current.runNavState,
+          navBridgeRef.current.readOnlySetters,
+          command,
+        ),
+    });
+  }, []);
+
+  useEffect(() => {
+    updateRunViewSnapshot(runViewSnapshot);
+  }, [runViewSnapshot]);
 
   const steeringDraft = useMemo<SteeringDraftProps>(
     () => ({
@@ -6340,6 +6687,8 @@ export function RunView({
                     maxEpoch={maxEpoch}
                     maxVisible={run.mode === "goal" ? 5 : undefined}
                     onViewAll={run.mode === "goal" ? () => setTab("attempts") : undefined}
+                    statusFilter={run.mode === "goal" ? undefined : attemptsFilter}
+                    onStatusFilterChange={run.mode === "goal" ? undefined : setAttemptsFilter}
                     onSelect={selectAttemptForDiff}
                   />
                 )}
@@ -6383,6 +6732,8 @@ export function RunView({
                 totalGoals={run.goals?.length ?? run.goalSummary?.total}
                 maxEpoch={maxEpoch}
                 scrollable
+                statusFilter={attemptsFilter}
+                onStatusFilterChange={setAttemptsFilter}
                 onSelect={selectAttemptForDiff}
               />
             </div>
@@ -6640,7 +6991,14 @@ export function RunView({
             </div>
           )}
 
-          {effectiveTab === "journal" && <RunJournalTab runId={runId} client={client} />}
+          {effectiveTab === "journal" && (
+            <RunJournalTab
+              runId={runId}
+              client={client}
+              filter={journalFilter}
+              onFilterChange={setJournalFilter}
+            />
+          )}
         </M.BesideHost>
       )}
 
@@ -6651,7 +7009,10 @@ export function RunView({
       {run && !isBootstrapMode && (
         <RunConfigSheet
           open={configOpen}
-          onOpenChange={setConfigOpen}
+          onOpenChange={(open) => {
+            setConfigOpen(open);
+            if (!open) setConfigFocusSection(null);
+          }}
           runId={runId}
           run={run}
           client={client}

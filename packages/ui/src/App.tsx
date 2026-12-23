@@ -14,7 +14,7 @@ import {
   PlusIcon,
   SettingsIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import * as Api from "./app/api.ts";
 import { CampaignsView } from "./app/CampaignsView.tsx";
 import { ComputeView } from "./app/ComputeView.tsx";
@@ -25,6 +25,7 @@ import { MachineDetailView } from "./app/MachineDetailView.tsx";
 import { Onboarding } from "./app/Onboarding.tsx";
 import { ProfileView } from "./app/ProfileView.tsx";
 import {
+  getUiView,
   installPluginRuntimeBridge,
   isPluginTabVisibleInNav,
   loadModule,
@@ -32,6 +33,10 @@ import {
   type PluginRouteContext,
   type PluginSlotSpec,
   type PluginTabSpec,
+  publishRouteView,
+  subscribeUiView,
+  type UiRouteSnapshot,
+  type UiRunViewSnapshot,
   unregisterPlugin,
   usePluginSlots,
   usePluginTabs,
@@ -432,6 +437,80 @@ export function PluginTabHost({
       </PluginErrorBoundary>
     </M.Screen>
   );
+}
+
+export function buildPluginRouteContext(params: {
+  route: Route;
+  hash: string;
+  recentRuns: readonly Api.RunSummary[];
+  pluginTabs: readonly PluginTabSpec[];
+  activeRun?: Pick<UiRunViewSnapshot, "runId" | "campaignId" | "campaignName">;
+}): PluginRouteContext {
+  const { route, hash, recentRuns, pluginTabs, activeRun } = params;
+  const resolvedHash = hash || "#/";
+  if (route.kind === "run") {
+    const matched = recentRuns.find((r) => r.runId === route.runId);
+    const liveRun = activeRun?.runId === route.runId ? activeRun : undefined;
+    const campaignId = liveRun?.campaignId ?? matched?.campaignId;
+    const campaignName = liveRun?.campaignName ?? matched?.campaignName;
+    const label = campaignName ? `${campaignName} · ${route.runId}` : route.runId;
+    return {
+      kind: "run",
+      hash: resolvedHash,
+      label,
+      runId: route.runId,
+      ...(campaignId ? { campaignId } : {}),
+      ...(campaignName ? { campaignName } : {}),
+    };
+  }
+  if (route.kind === "machine") {
+    return {
+      kind: "machine",
+      hash: resolvedHash,
+      label: route.machineId,
+      machineId: route.machineId,
+    };
+  }
+  if (route.kind === "plugin") {
+    const tab = pluginTabs.find((t) => t.id === route.pluginId);
+    return {
+      kind: "plugin",
+      hash: resolvedHash,
+      label: tab?.label ?? route.pluginId,
+      pluginId: route.pluginId,
+    };
+  }
+  if (route.kind === "setup") {
+    return {
+      kind: "setup",
+      hash: resolvedHash,
+      label: route.section ? `Setup › ${route.section}` : "Setup",
+      ...(route.section ? { setupSection: route.section } : {}),
+    };
+  }
+  const labels: Record<string, string> = {
+    home: "Home",
+    compute: "Compute",
+    knowledge: "Knowledge",
+    explorer: "Explorer",
+    campaigns: route.kind === "campaigns" && route.isNew ? "New campaign" : "Campaigns",
+    profile: "Profile",
+  };
+  return { kind: route.kind, hash: resolvedHash, label: labels[route.kind] ?? route.kind };
+}
+
+export function toUiRouteSnapshot(ctx: PluginRouteContext): UiRouteSnapshot {
+  return {
+    kind: ctx.kind,
+    path: ctx.hash,
+    label: ctx.label,
+    ...(ctx.runId ? { runId: ctx.runId } : {}),
+    ...(ctx.campaignId ? { campaignId: ctx.campaignId } : {}),
+    ...(ctx.campaignName ? { campaignName: ctx.campaignName } : {}),
+    ...(ctx.machineId ? { machineId: ctx.machineId } : {}),
+    ...(ctx.pluginId ? { pluginId: ctx.pluginId } : {}),
+    ...(ctx.setupSection ? { setupSection: ctx.setupSection } : {}),
+  };
 }
 
 export function App() {
@@ -908,45 +987,46 @@ export function App() {
     });
   }, []);
 
+  const activeRunIdentity = useSyncExternalStore(
+    subscribeUiView,
+    () => {
+      const r = getUiView().run;
+      return r ? `${r.runId}\0${r.campaignId ?? ""}\0${r.campaignName ?? ""}` : "";
+    },
+    () => "",
+  );
+
+  const baseRouteContext: PluginRouteContext = useMemo(
+    () =>
+      buildPluginRouteContext({
+        route,
+        hash: typeof window !== "undefined" ? window.location.hash || "#/" : "#/",
+        recentRuns,
+        pluginTabs,
+      }),
+    [pluginTabs, recentRuns, route],
+  );
+
+  useEffect(() => {
+    publishRouteView(toUiRouteSnapshot(baseRouteContext));
+  }, [baseRouteContext]);
+
   const routeContext: PluginRouteContext = useMemo(() => {
-    const hash = window.location.hash || "#/";
-    if (route.kind === "run") {
-      const matched = recentRuns.find((r) => r.runId === route.runId);
-      const label = matched?.campaignName
-        ? `${matched.campaignName} · ${route.runId}`
-        : route.runId;
-      return { kind: "run", hash, label, runId: route.runId };
-    }
-    if (route.kind === "machine") {
-      return { kind: "machine", hash, label: route.machineId, machineId: route.machineId };
-    }
-    if (route.kind === "plugin") {
-      const tab = pluginTabs.find((t) => t.id === route.pluginId);
-      return {
-        kind: "plugin",
-        hash,
-        label: tab?.label ?? route.pluginId,
-        pluginId: route.pluginId,
-      };
-    }
-    if (route.kind === "setup") {
-      return {
-        kind: "setup",
-        hash,
-        label: route.section ? `Setup › ${route.section}` : "Setup",
-        ...(route.section ? { setupSection: route.section } : {}),
-      };
-    }
-    const labels: Record<string, string> = {
-      home: "Home",
-      compute: "Compute",
-      knowledge: "Knowledge",
-      explorer: "Explorer",
-      campaigns: route.kind === "campaigns" && route.isNew ? "New campaign" : "Campaigns",
-      profile: "Profile",
-    };
-    return { kind: route.kind, hash, label: labels[route.kind] ?? route.kind };
-  }, [pluginTabs, recentRuns, route]);
+    if (!activeRunIdentity || route.kind !== "run") return baseRouteContext;
+    const [liveRunId, liveCampaignId, liveCampaignName] = activeRunIdentity.split("\0");
+    if (liveRunId !== route.runId) return baseRouteContext;
+    return buildPluginRouteContext({
+      route,
+      hash: baseRouteContext.hash,
+      recentRuns,
+      pluginTabs,
+      activeRun: {
+        runId: liveRunId,
+        ...(liveCampaignId ? { campaignId: liveCampaignId } : {}),
+        ...(liveCampaignName ? { campaignName: liveCampaignName } : {}),
+      },
+    });
+  }, [activeRunIdentity, baseRouteContext, pluginTabs, recentRuns, route]);
 
   if (bootErr)
     return (
