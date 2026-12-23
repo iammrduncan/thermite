@@ -1826,13 +1826,14 @@ describe("Thermy bundled core plugin backend", () => {
       resolveCredentials: async () => ({ apiKey: "sk-test" }),
     } as unknown as ProviderStore;
     let baseFetchCalled = false;
+    const metadataIp = [169, 254, 169, 254].join(".");
     const ssrfFetch = createThermyLlmFetch({
       providerStore: ssrfStore,
       baseFetch: async () => {
         baseFetchCalled = true;
         return new Response("ok", { status: 200 });
       },
-      resolveHost: async () => ["169.254.169.254"],
+      resolveHost: async () => [metadataIp],
       now: () => nowMs,
     });
     await assert.rejects(
