@@ -1543,7 +1543,7 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         };
       }
       const snap = getScreenContext(ctx);
-      if (snap && effectiveGrant.scope && (snap.runId || snap.campaignId)) {
+      if (snap && effectiveGrant.scope) {
         const scopeDecision = evaluatePolicy(
           effectiveGrant,
           {

@@ -2714,7 +2714,7 @@ function makeSharedUi(rt, store) {
         id: "cmd:clear",
         token: "/clear",
         name: "clear",
-        summary: "Start a clean thread with no prior summary (optional next message)",
+        summary: "Start a new thread (no summary on campaign/inbox; fresh chat on general)",
       },
       {
         id: "cmd:fresh",
@@ -2732,7 +2732,7 @@ function makeSharedUi(rt, store) {
         id: "cmd:new",
         token: "/new",
         name: "new",
-        summary: "Alias for /clear — start a clean thread (optional next message)",
+        summary: "Alias for /clear — start a new thread (optional next message)",
       },
       {
         id: "cmd:stop",

@@ -2868,21 +2868,6 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
             typeof sendRes.sessionId === "string" && sendRes.sessionId
               ? sendRes.sessionId
               : targetSessionId;
-          const addedBytes = Buffer.byteLength(effectiveUserText, "utf8");
-          if (opts.sessionStore) {
-            await opts.sessionStore
-              .recordTurnStats(resolvedSessionId, addedBytes)
-              .catch(() => undefined);
-          }
-          const pm = pendingSessions.get(resolvedSessionId);
-          if (pm) {
-            pendingSessions.set(resolvedSessionId, {
-              ...pm,
-              approxTextBytes: pm.approxTextBytes + addedBytes,
-              updatedAt: iso(),
-            });
-          }
-
           if (sendRes.handled) {
             activeScopedTurns.delete(resolvedSessionId);
             opts.doorBridge.clearTurnGrant({
@@ -2890,21 +2875,36 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               messageId,
               botId: profileId,
             });
-          }
+          } else {
+            const addedBytes = Buffer.byteLength(effectiveUserText, "utf8");
+            if (opts.sessionStore) {
+              await opts.sessionStore
+                .recordTurnStats(resolvedSessionId, addedBytes)
+                .catch(() => undefined);
+            }
+            const pm = pendingSessions.get(resolvedSessionId);
+            if (pm) {
+              pendingSessions.set(resolvedSessionId, {
+                ...pm,
+                approxTextBytes: pm.approxTextBytes + addedBytes,
+                updatedAt: iso(),
+              });
+            }
 
-          const turn: ThermyChatTurn = {
-            id: messageId,
-            userText: input.shown ?? effectiveUserText,
-            ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
-            steps: [],
-            reply: "",
-            done: Boolean(sendRes.handled),
-            createdAt: iso(),
-          };
-          emit(input.ownerPrincipalId, resolvedSessionId, {
-            event: "turn",
-            data: { sessionId: resolvedSessionId, turn },
-          });
+            const turn: ThermyChatTurn = {
+              id: messageId,
+              userText: input.shown ?? effectiveUserText,
+              ...(input.files?.length ? { files: input.files.map((f) => f.name) } : {}),
+              steps: [],
+              reply: "",
+              done: false,
+              createdAt: iso(),
+            };
+            emit(input.ownerPrincipalId, resolvedSessionId, {
+              event: "turn",
+              data: { sessionId: resolvedSessionId, turn },
+            });
+          }
           ensureLiveSessionPump(
             input.ownerPrincipalId,
             resolvedSessionId,

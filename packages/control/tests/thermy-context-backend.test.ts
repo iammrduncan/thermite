@@ -1635,6 +1635,15 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
     );
     bridge.setScreenContext(
       { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
+      { path: "#/", surface: "home", screenSummary: "Global home screen" },
+    );
+    assert.equal(
+      bridge.authorizeScreenRead({ sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" }).ok,
+      false,
+      "screen_read must enforce PolicyScope on global non-run routes too",
+    );
+    bridge.setScreenContext(
+      { sessionId: "s_sr", messageId: "m_sr", botId: "b_sr" },
       { path: "#/runs/run_a", campaignId: "camp_alpha", runId: "run_a", surface: "corner" },
     );
     assert.equal(
