@@ -4,7 +4,7 @@
 
 [Open the page map](http://127.0.0.1:5175/phase/v1-website/#map) · [Offline HTML](../mockups/v1-website.html#map) · [Owner decisions](#5-open-questions-and-owner-sign-off-gate-5) · [Goal 8](../roadmap.md#goal-8--one-command-install-setupsh-docs--v100-cutover)
 
-**Recommendation** — Position Thermite as open-source software for autonomous research in science and engineering. Lead with **“Autonomous research on your hardware.”** Show how a reader sets the question and acceptance criteria, what the agents can change and what the judge can reject. Use “autoresearch harness” in the developer introduction to explain how the system works.
+**Recommendation** — Position Thermite as open-source software for autonomous research in science and engineering. Lead with **“Autonomous research on any hardware.”** Show how a reader sets the question and acceptance criteria, what the agents can change and what the judge can reject. Use “autoresearch harness” in the developer introduction to explain how the system works.
 
 **Decided by the owner** — Use fxbot’s documentation system across projects, including full-text search, Markdown and LLM exports. The remaining decisions concern Thermite’s layout, public topics and first example.
 
@@ -67,7 +67,7 @@ Review of the [v0.2.4 homepage](https://usethermite.com/) and [use cases](https:
 | The [GPU study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) reports a real result. Its hero number depends on the baseline. The detailed study also records a missed 32K prose quality goal. | Retain the study and URL. Show 7.74 → 30.06 tokens/s beside Q3Floor’s 26.30 on the same card. Round to 3.9× against the start and 1.14× against Q3Floor. Show the missed goal and missing final quality run in the same view. No v1 performance claim or used-hardware price. |
 | The replay explains discarded attempts, but its color key, repeated headline and full ledger compete with the first-run path. | Start with a readable verdict on the homepage. Put the baseline comparison in a compact figure. Keep the ledger and methodology with the historical study. |
 | The menu offers 35 use cases across nine fields. A domain label alone tells readers little about the required data or which checks they need to supply. | Route by task and show seven audience examples. Preserve a path inventory for all 35 prior pages. Carry forward useful material, link a verified replacement or retain a clearly versioned archive. |
-| The current install flow and agent instructions belong to the earlier release. A product claim about running locally also leaves model-provider boundaries unclear. | One versioned CPU tutorial. State where Control runs, where work executes and when a hosted model or rented device can cost money. Avoid claims that all data always stays local. |
+| The current install flow and agent instructions belong to the earlier release. A product claim about running locally also leaves model-provider boundaries unclear. | One versioned CPU tutorial. Pair “any hardware” with the [supported hosts](../../../../README.md#install-in-one-command) and [built-in devices](../../../../packages/runner/README.md) beside setup. Explain when a hosted model or rented device can cost money. Avoid claims that all data always stays local. |
 
 ### What to call Thermite
 
@@ -75,9 +75,9 @@ Review of the [v0.2.4 homepage](https://usethermite.com/) and [use cases](https:
 
 | Headline to test | Who may recognize it | What to listen for |
 | --- | --- | --- |
-| **Autonomous research on your hardware.** Recommended | Labs, engineers, local AI users and data teams | Can readers name a question, an optimization or a verification task and describe what they would supply? |
+| **Autonomous research on any hardware.** Recommended | Labs, engineers, local AI users and data teams | Can readers name a question, an optimization or a verification task and describe what they would supply? |
 | **Your autonomous scientist.** | Researchers and thesis authors | Do they expect automatic novel discoveries, a finished thesis or proof of a causal claim? Keep it as a test until the scope is clear. |
-| **Autoresearch on your hardware.** | Developers already using agent harnesses | Do they assume only code optimization is supported? Keep the technical category in the README and docs. |
+| **Autoresearch on any hardware.** | Developers already using agent harnesses | Do they assume only code optimization is supported? Keep the technical category in the README and docs. |
 
 Use the same product name, blue mark, illustration, layout and calls to action in all three previews. The headline and supporting sentence change together. Ask a reader to describe one input, what runs unattended, the reason a candidate can lose and the decision still left to them. Record misunderstandings before selecting a lead.
 
@@ -269,7 +269,7 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 
 ## 5. Open questions and owner sign-off (Gate 5)
 
-1. **Which lead should ship?** Recommend “Autonomous research on your hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
+1. **Which lead should ship?** Recommend “Autonomous research on any hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
 2. **Which examples deserve full write-ups?** Start with the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
 3. **What can the pricing page promise?** Review the proposed feature split, Pro eligibility, paid rates or quote path, availability and sales destination. Keep Community as the only setup action during review.
 4. **Where should Get started land?** Recommend the versioned CPU tutorial. Defer the agent-led path until it reproduces the same sample.
