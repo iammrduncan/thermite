@@ -17,7 +17,7 @@
 | [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → Explore plans below → What Pro adds → What Enterprise adds | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
 | [GPU study](http://127.0.0.1:5175/phase/v1-website/#study) → Q3Floor | How does changing the baseline change your reading of the claim? |
 | [Home](http://127.0.0.1:5175/phase/v1-website/#home) → See an example → Verdict | Does the app explain the difference between proposing a change and judging it? |
-| [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → Hill climb → Matrix Multiply (CPU) | Can readers distinguish a C template from the bundled JavaScript sample? |
+| [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → With YAML → Matrix Multiply (CPU) | Does the brief identify the C files and checks to bring? Compare **Copy brief** with **View YAML** and the bundled JavaScript tutorial. |
 | [Plugins](http://127.0.0.1:5175/phase/v1-website/#plugins) → Optional → Theme → theme-cobalt | Is availability clear? Switch themes to compare the same app view. |
 | [Docs](http://127.0.0.1:5175/phase/v1-website/#docs) → Your first CPU benchmark → Open → View in Markdown | Try **Copy Markdown**, **Copy all docs** and the mobile **Browse docs** menu. |
 | [Search](http://127.0.0.1:5175/phase/v1-website/#search) → enter `max_abs_err` or `runs.list` | Can a body match and an exact action name each lead to a useful page? |
@@ -102,7 +102,7 @@ Use the same product name, blue mark, illustration, layout and calls to action i
 | Destination | Reader intent and content order | Next action |
 | --- | --- | --- |
 | [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead and three task links, CPU verdict, optional YAML, audience selector, measured study, then a one-machine setup diagram. | Start the tutorial, explore an example or compare plans. |
-| `/examples/` and `/examples/<id>/` | Filter by mode and by brief or YAML template. Search audience and task names. | Inspect checks or copy an existing manifest. |
+| `/examples/` and `/examples/<id>/` | Filter briefs by mode and YAML availability. Search by audience, task or setup detail. | Copy the brief as Markdown or jump to the YAML where available. |
 | `/studies/qwen3-8-27b-on-a-p100/` | Review the earlier run with both comparators, a failed check and limitations. | Read the preserved study or design a new experiment. |
 | `/pricing/` | Compare the three plans and filter the feature table to just the additions at either paid tier. | Get started with Community or contact sales for a paid plan. |
 | `/plugins/` and `/plugins/<name>/` | Filter by category or bundled status. Check version and preview the UI where available. | Check installation state in Control. |
@@ -117,7 +117,23 @@ Use one release per build. These paths are relative to the release base. Pin old
 
 ### Audience and experiment plan
 
-The [examples page](http://127.0.0.1:5175/phase/v1-website/#examples) separates **nine project briefs** from **seven registry templates**. A brief states the inputs a reader must bring, the test, a failure condition and the artifact to keep. A template has YAML and still needs its project files. A measured study must name its source, baseline, hardware, failed checks and limitations. The home screenshot uses simulated data and has its own label.
+Every example has a brief. The [examples page](http://127.0.0.1:5175/phase/v1-website/#examples) includes **16 briefs**, seven with a matching [registry template](../../../../examples/registry.json). The **Brief only** filter shows the other nine. The **With YAML** filter shows the seven that include a configuration file.
+
+Start each brief with the question and what the reader must supply. Give concrete setup steps, explain the decision and show how to interpret a plausible outcome. End with the records worth keeping. Label worked examples as illustrations. Reserve measured results for studies that identify the source, baseline, hardware, failed checks and limits.
+
+**Copy brief** includes the whole brief and any associated YAML as Markdown. **View YAML** jumps to the separately copyable manifest and its repository source. Keep example Markdown separate from the Docs and API text collections. During the release build, require a brief for every registry ID and check each manifest against the tagged source.
+
+| Brief with YAML | What the reader prepares | What the example teaches |
+| --- | --- | --- |
+| [Matrix Multiply (CPU)](http://127.0.0.1:5175/phase/v1-website/#examples/matmul-cpu) | C source, verification mode and a benchmark | A faster candidate can still exceed the absolute error limit. |
+| [Rust JSON parser](http://127.0.0.1:5175/phase/v1-website/#examples/rust-json-parser) | Cargo project, benchmark binary and mixed JSON corpus | A parser that accepts malformed input should fail the release tests. |
+| [FP8 CUDA GEMM](http://127.0.0.1:5175/phase/v1-website/#examples/cuda-fp8-gemm) | CUDA runner, configured CMake build and test programs | The same kernel must satisfy the accuracy and throughput targets. |
+| [Triton FlashAttention](http://127.0.0.1:5175/phase/v1-website/#examples/triton-flash-attn) | Reference implementation, pytest cases and GPU timing script | Check gradients at a partial block before accepting lower latency. |
+| [LLVM loop vectorizer](http://127.0.0.1:5175/phase/v1-website/#examples/llvm-pass-goal) | Compiler checkout, baseline binary and benchmark fixtures | An aggregate gain cannot override a failed regression test. |
+| [KV cache survey](http://127.0.0.1:5175/phase/v1-website/#examples/kv-cache-survey) | Long-context evaluations with comparable configurations | Perplexity and recall require distinct evidence. |
+| [Retrieval reranking](http://127.0.0.1:5175/phase/v1-website/#examples/rag-eval-synthesis) | Matched retrieval baselines and latency measurements | Assess ranking quality and end-to-end latency independently. |
+
+The homepage links to seven briefs by audience.
 
 | Audience | Lead project | What an evaluator should see |
 | --- | --- | --- |
@@ -191,7 +207,7 @@ The prototype has a draft layout for each row. Write the first complete path onl
 | Launch · Reference / REST, MCP & CLI | Find the action, capability, inputs and equivalent commands. | Derive the pages from the release catalog. Verify search for an action name, a route and a field in the body. |
 | Launch · How-to guides / Add a runner and Back up or restore | Two separate tasks with explicit success and recovery checks. | Quickstart §§2 and 4, [runner guide](../../../../packages/runner/README.md) and [lifecycle script](../../../../deploy/thermite). Test commands for the release. |
 | Launch · Explanation and reference | Choose a campaign mode, look up manifest keys and find compatible extensions. | Split mode explanations from the schema reference and [plugin index](../../../../plugins/README.md). Distinguish available plugins from what is installed. |
-| Launch · Examples | Distinguish a project brief from an adaptable template. | Use the [example registry](../../../../examples/registry.json) and matching YAML. Label configured targets. Publish results only with reproduction steps and evidence. |
+| Launch · Examples | Prepare the work from a brief and identify any additional files needed to use its YAML. | Verify each setup against the release. Publish results only with reproduction steps and evidence. |
 | Launch · Pricing | Know when to stay on Community and what a paid tier adds. | Verify the catalog and commercial terms against the release. |
 | Launch · Historical study | Compare two baselines and locate the missed check. | Preserve original figures and attribution. Review the redirect and archive with the release owner. |
 | Launch · Plugins | Tell what ships with Thermite and what can be added. | Use the [plugin registry](../../../../plugins/registry.json) at the release revision. Show bundled and installable entries only. Confirm version compatibility and prerequisites. |
@@ -219,7 +235,8 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 
 | Check | Observed result |
 | --- | --- |
-| Chromium · page map and every review route | Checked 251 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
+| Chromium · page map and every review route | Checked 267 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
+| Example briefs | Checked the 16 brief pages, Markdown copies and seven YAML jumps in both themes at 1440 and 390 px. The YAML copies match the source files and pass the campaign parser. No campaign ran. |
 | Interactions · 1440 and 390 px in both themes | Keyboard search and Escape, article navigation, copy page, copy all, blocked clipboard fallback, download contents for all five files, filters, theme changes, Back and reload passed. |
 | Pricing, branding and experiments | Switched all three headlines, seven audience examples, two study comparisons and three pricing filters. Verified brief and template counts, budget arithmetic, invalid results, timeouts and search on desktop and phone. |
 | Isolated fxbot stack test | Built three temporary pages with the versions above. The link validator passed. Chromium found a body-only term through Pagefind and copied Markdown using the plugin. Verified the three Markdown files, the five text files and separation of Docs and API. No dependencies added to this repository. |
@@ -270,7 +287,7 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 ## 5. Open questions and owner sign-off (Gate 5)
 
 1. **Which lead should ship?** Recommend “Autonomous research on any hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
-2. **Which examples deserve full write-ups?** Start with the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
+2. **Which briefs should become measured studies?** Start by validating the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
 3. **What can the pricing page promise?** Confirm the proposed feature split and release availability. Clarify how the Pro revenue limit applies to labs and noncommercial institutions.
 4. **Where should Get started land?** Recommend the versioned CPU tutorial. Defer the agent-led path until it reproduces the same sample.
 5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins, Pricing and Changelog. Keep the study accessible from Home and the footer.
