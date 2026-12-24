@@ -18,3 +18,8 @@ dist-mockup/
 
 # Pinned Jupyter Notebook 7 static frontend bundle extracted at build time
 packages/control/src/plugins/notebooks/jupyter-ui/dist/
+
+# Cloudflare Pages and the generated Starlight collection
+/out/
+/packages/website/.astro/
+/packages/website/src/content/docs/api/

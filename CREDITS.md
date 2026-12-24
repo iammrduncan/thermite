@@ -242,6 +242,28 @@ The bundled default-on `web` plugin (`packages/control/src/plugins/web/`, `REQ-1
 
 Existing credited specifications and works above also informed this phase (zero code copied): **`fxbot`** (Apache-2.0, 3-tool `web_search`/`web_fetch`/`web_research` plugin pattern and ordered multi-provider fallback chains), **`MCP` & `JSON-RPC 2.0`** (Streamable HTTP MCP client for opt-in keyless Parallel Free MCP), and public HTTP APIs for Keiro Labs, Exa, Firecrawl Cloud, Tavily, Brave Search, Perplexity, Parallel AI, Jina AI, Linkup, Serper, SerpApi, You.com, Kagi, and Valyu (cleanroom Node 22 `fetch` adapters; each provider's name remains its owner's trademark).
 
+### Thermite v1 public website and documentation
+
+The [website phase](docs/plan/v1/phases/v1-website.md) compares public product and documentation flows. Licences below describe the projects. The production site and offline concept embed the GitHub mark, the previously credited tensorless logo, Geist and Thermite’s own app artwork.
+
+| Work | By | Licence | What informed the plan |
+| --- | --- | --- | --- |
+| [Primer Octicons · GitHub mark](https://github.com/primer/octicons/blob/main/icons/mark-github-16.svg) | GitHub, Inc. | [MIT](https://github.com/primer/octicons/blob/main/LICENSE), notice in the mockup and the public site’s NOTICE.txt | Repository links in the review header and footer. |
+| [Langfuse](https://langfuse.com/docs/demo) | ClickHouse, Inc. and contributors | [MIT core](https://github.com/langfuse/langfuse/blob/main/LICENSE), [enterprise licence](https://github.com/langfuse/langfuse/blob/main/ee/LICENSE) for specified code | Follow one example from its input to inspectable evidence. |
+| [Promptfoo](https://www.promptfoo.dev/docs/getting-started/) | Promptfoo and contributors | [MIT](https://github.com/promptfoo/promptfoo/blob/main/LICENSE) for the public project, [separate enterprise offering](https://www.promptfoo.dev/pricing/) | Let a reader run a bundled example and interpret the result before writing configuration. |
+| [Dify](https://docs.dify.ai/en/home) | LangGenius, Inc. and contributors | [Modified Apache-2.0 with additional conditions](https://github.com/langgenius/dify/blob/main/LICENSE) | Give the first task priority in the docs and show self-hosting requirements early. |
+| [Flowise](https://flowiseai.com/) | FlowiseAI, Inc. and contributors | [Apache-2.0 with commercial exceptions](https://github.com/FlowiseAI/Flowise/blob/main/LICENSE.md) | Historical comparison for source access and [project lifecycle notices](https://flowiseai.com/sunset) beside the getting-started path. |
+| [fxbot documentation system](https://github.com/iammrduncan/fxbot/tree/e9fc231590bb2451b4cd651c6ff60b2c38b11527/packages/website) | The maintainers and fxbot contributors | Apache-2.0 | Shared navigation, reading layout, copy actions and documentation exports. |
+| [Astro](https://github.com/withastro/astro), [Starlight](https://github.com/withastro/starlight) and [Pagefind](https://github.com/Pagefind/pagefind) | The Astro, Starlight and Pagefind contributors | MIT | Tested static pages with local full-text search in an isolated build. |
+| [parse5](https://github.com/inikulin/parse5) | Ivan Nikulin and contributors | MIT | Parse the generated HTML to verify internal links, assets and fragment targets. |
+| [Starlight Sidebar Topics](https://github.com/HiDeoo/starlight-sidebar-topics) and [Starlight Links Validator](https://github.com/HiDeoo/starlight-links-validator) | HiDeoo and contributors | MIT | Docs and API topic switcher and build-time link checks. |
+| [Starlight Page Actions](https://github.com/dlcastillop/starlight-page-actions) | Daniel Castillo and contributors | MIT | Markdown per page, clipboard behavior and reader-initiated AI actions. |
+| [Starlight llms.txt](https://github.com/delucis/starlight-llms-txt) | Chris Swithinbank and contributors | MIT | Index, abridged and full text, and separate topic collections. |
+| [AI co-scientist](https://research.google/blog/accelerating-scientific-breakthroughs-with-an-ai-co-scientist/) | Google Research and collaborators | © Google, article referenced only | Consider what readers expect from a system described as a scientific collaborator. |
+| [The AI Scientist](https://github.com/SakanaAI/AI-Scientist) | Sakana AI and collaborators | [The AI Scientist Source Code License](https://github.com/SakanaAI/AI-Scientist/blob/main/LICENSE) | Compare the scope of open-ended discovery with verifying a specific result. |
+| [Apache Spark SQL performance tuning](https://spark.apache.org/docs/latest/sql-performance-tuning.html) | Apache Software Foundation and contributors | [Apache-2.0](https://github.com/apache/spark/blob/master/LICENSE) | Shuffle and adaptive execution settings for the illustrative compute-cost comparison. No Spark job was run. |
+| [Thermite and tensorless study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) | Thermite and tensorless maintainers | [Thermite repository, Apache-2.0](https://github.com/iammrduncan/thermite/blob/main/LICENSE) | Reported decode rates, comparator, quality check and limits used in the historical example. |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

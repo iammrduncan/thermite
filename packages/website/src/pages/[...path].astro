@@ -1,0 +1,44 @@
+---
+import Avatar from "../components/Avatar.astro";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import { pages, render } from "../render.mjs";
+import "@fontsource-variable/geist";
+import "../styles/website.css";
+
+export function getStaticPaths() {
+  return pages.map((p) => ({ params: { path: p.path.slice(1, -1) || undefined }, props: { p } }));
+}
+const { p } = Astro.props;
+const title = `${p.title} · Thermite`;
+const canonical = new URL(p.path, Astro.site);
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href="/favicon.svg" />
+    <meta name="description" content={p.lead} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={p.lead} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content={new URL("/media/desktop-light.png",Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <a href="#main" class="skip">Skip to content</a>
+    <Header />
+    <main id="main" tabindex="-1" data-section={p.key} data-pagefind-body>
+      <Fragment set:html={render(p)} />
+    </main>
+    <Footer />
+    <Avatar />
+    <script>
+      import "../site.js"
+    </script>
+  </body>
+</html>

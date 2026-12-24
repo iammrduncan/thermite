@@ -29,7 +29,7 @@ jobs:
       - run: echo "Approved; starting Thermite v1 CI jobs."
 
   checks:
-    name: checks (Node 22.22)
+    name: checks (Node 22.23.4)
     needs: approval
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -37,12 +37,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22.22"
+          node-version: "22.23.4"
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Prepare pinned Notebook assets for the clean-checkout tests
+        run: npm run build:notebooks-ui
       - name: Full workspace check pipeline
         run: npm run check -- --all
+      - name: Build and verify the Cloudflare Pages artifact
+        run: npm run build:website
       - name: Verify generated API/MCP/CLI reference is up to date
         run: node --experimental-strip-types scripts/generate-api-docs.mjs --check
       - name: Verify public system registries are up to date
@@ -84,7 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22.22"
+          node-version: "22.23.4"
           cache: npm
       - name: Install dependencies
         run: npm ci

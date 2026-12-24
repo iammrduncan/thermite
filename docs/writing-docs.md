@@ -1,6 +1,10 @@
 # Writing Thermite's documentation
 
-Thermite's documentation is a website built with [Astro Starlight](https://starlight.astro.build/) from `docs/_site/`. This page says how the site is put together, how to write a page, and how to check it. The plans in [plan/](plan/README.md) and this folder's other files are repository documents, not part of the site.
+For **v1**, edit [the public website and documentation](../packages/website/README.md) and run `npm run build:website` at the repository root. Use `packages/website/src/content/docs/docs/` for guides. The build generates API pages from Control.
+
+## Earlier releases
+
+The following instructions apply to the v0.x site. That documentation was built with [Astro Starlight](https://starlight.astro.build/) from `docs/_site/`. This page says how the site is put together, how to write a page, and how to check it. The plans in [plan/](plan/README.md) and this folder's other files are repository documents, not part of the site.
 
 ## Build and check
 

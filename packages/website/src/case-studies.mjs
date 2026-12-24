@@ -1,0 +1,188 @@
+// One record per published case. Values and promotion times come from the archived study.
+const study = {
+  key: "study",
+  path: "/studies/qwen3-8-27b-on-a-p100/",
+  partner: "tensorless",
+  logo: "/media/tensorless.svg",
+  site: "https://tensorless.dev",
+  title: "How Qwen3.8-27B reached 30 tokens a second on a Tesla P100",
+  lead: "Four campaigns took a new 3-bit format from a working prototype to a released inference engine. One quality target stayed out of reach.",
+  dates: "October – November 2026",
+  field: "Local AI",
+  metric: "3.9×",
+  label: "the initial decode speed",
+  facts: [
+    ["7.74 → 30.06", "Tokens per second on the code prompt"],
+    ["1.14×", "The speed of Q3Floor on the same GPU"],
+    ["28 of 131", "Confirmed wins in five days"],
+    ["11 of 12", "Quality goals met before tuning"],
+  ],
+  challenge: "A 27B model on a 16 GB GPU",
+  background: [
+    "The Tesla P100 dates to 2016. It has room for a 3-bit model and a long context, but it lacks the integer dot-product instruction many newer kernels use. Unpacking each weight had become a bottleneck. Earlier tuning of standard llama.cpp formats reached about 26 tokens per second with Q3Floor, Unsloth’s 3-bit model with no tensors below three bits.",
+    "Tensorless designed PN so each GPU lane can unpack a 32-bit word in its own registers. Its Qwen3.8-27B-PN3 model weighs 12.1 GiB. Thermite’s agents changed the engine. A separate judge built and measured the candidates. Each campaign started with the best version from the last one.",
+  ],
+  benchmark: {
+    label: "Decode speed · tokens per second",
+    final: 30.06,
+    caption: "Final code",
+    bases: [
+      ["Original code", 7.74, "the starting speed on the same card.", 1],
+      ["Q3Floor", 26.3, "the speed of Q3Floor in the same runs.", 2],
+    ],
+  },
+  comparison:
+    "On the same P100 PCIe card, the new format started well behind Q3Floor. The larger multiplier compares the engine to its first working build. The smaller one compares the tuned build to a working alternative.",
+  stages: [
+    {
+      date: "15–22 Oct",
+      mode: "Goal",
+      title: "Make the format work",
+      result: "9 of 9 goals",
+      paragraphs: [
+        "Four runs produced an engine that built for the P100 and decoded all 400 PN tensors and test blocks bit for bit on CPU and GPU. For every matrix shape, products had to stay within 0.005 of an exact sum.",
+        "The judge required 65,536 tokens of context with 512 MiB to spare. On unseen inputs, KL divergence from the exact FP32 reference could reach at most 0.002593 and top tokens had to agree at least 98% of the time. It also checked perplexity, fallback speed and Q3Floor output. Two confirmations established the first working baseline at 7.74 tokens per second.",
+        "One lesson changed the rest of the study. The first evaluator built its perplexity tool from candidate code. From the next campaign onward, the team pinned the measurement tools to a fixed commit outside the paths the agents could edit.",
+      ],
+    },
+    {
+      date: "22–23 Oct",
+      mode: "Goal",
+      title: "Put quality to the test",
+      result: "11 of 12 goals",
+      paragraphs: [
+        "Both formats ran on the same build and card. The new format passed the short-context and code checks. At 32K, its prose perplexity was 7.5% higher than Q3Floor’s. The allowed increase was 0.5%. Lower perplexity is better.",
+      ],
+      matrix: [
+        ["Selected check", "PN format", "Q3Floor", "Rule", "Outcome"],
+        ["Perplexity · 2,048 tokens", "2.5494", "2.5682", "≤ 1.005×", "Met"],
+        ["Code · 32K", "1.38147", "1.37773", "≤ 1.005×", "Met"],
+        ["Prose · 32K", "6.07793", "5.65357", "≤ 1.005×", "Missed"],
+        ["Needle recall · 32K and 65K", "8 of 8", "Exact", "Exact", "Met"],
+        ["Task screen · 26 cases", "23", "23", "At most 1 fewer", "Met"],
+      ],
+      note: "In a separate development test, the format’s own FP32 path scored 6.07572 on the same text. That points to quantization as the source of nearly all the gap. The owner chose to continue. The failed verdict stayed on the record.",
+    },
+    {
+      date: "24–29 Oct",
+      mode: "Hill climb",
+      title: "Get to 30 tokens a second",
+      result: "27 promotions",
+      paragraphs: [
+        "The judge timed 256 greedy tokens after a cold prompt of roughly 600 tokens, once for code and once for prose. An external clock and short prompts let the team test changes in minutes. A cold 32K prompt could take an hour.",
+        "Two workers each had a development GPU and a copy of the code. Two additional P100s judged changes. Each timing comparison used one card, alternating the candidate and previous best. Daily self-comparisons measured 0.05% to 0.36% noise per block.",
+        "The biggest gains came from the matrix-vector kernels. Agents staged activations in shared memory, reused them across rows, widened loads and simplified unpacking. They fitted the work to 56 multiprocessors and fused normalization steps.",
+      ],
+      plot: true,
+      breakdown: [
+        ["Confirmed wins", 28],
+        ["Slower", 48],
+        ["No clear gain", 39],
+        ["Failed a guard", 12],
+        ["Inconclusive", 4],
+      ],
+      note: "The owner declined one confirmed win because the numerical evidence was missing. The change returned with a full check and became the third champion. At 30.06 tokens per second on code and 30.18 on prose, the owner paused the run.",
+      extra: [
+        [
+          "How the judge confirmed a win",
+          [
+            "A candidate needed at least a 1% gain, confirmed in three fresh blocks. On an unseen prose prompt it could slow down by at most 1%. Gains above 15% triggered a separate model audit for shortcuts.",
+            "Over 128 forced prose tokens, KL divergence could reach 0.002593, top tokens had to agree at least 95% of the time and decode perplexity had to stay within 0.25% of the starting build. Q3Floor greedy output had to remain bit-identical in every block.",
+            "The judge verified test blocks and a real tensor from each PN class on CPU and GPU. All weights and a 65,536-token context still had to fit with 512 MiB free. Measurement tools remained pinned.",
+          ],
+        ],
+        [
+          "Who proposed the changes and what they used",
+          [
+            "A planner drew from a shared queue. Teachers read results and proposed ideas. Workers used locally served DeepSeek V4.1 Flash (32 trials, 8 wins), then Claude Haiku 5.5 (247 trials, 20 wins). The report counts worker trials and judged submissions separately.",
+            "GPT 6.1 Sol and then Claude Sonnet 5.5 planned the work. GPT 6.1 Sol and Claude Opus 5.5 supplied ideas that Claude Sonnet 5.5 merged. The auditor switched from GPT 6.1 Sol to Claude Opus 5.5.",
+            "The study recorded 18,776 calls, 1.61 billion input tokens with 90% served from caches, and 24.7 million output tokens. The team used two subscriptions and local inference. It reported no separate per-token bill. Hardware and subscriptions still carry costs.",
+          ],
+        ],
+      ],
+    },
+    {
+      date: "From 2 Nov",
+      mode: "Hill climb",
+      title: "Read the prompt faster",
+      result: "+16.1% at the snapshot",
+      paragraphs: [
+        "The next campaign read a cold prompt of roughly 4,100 tokens. It inherited the best engine, the earlier checks and permission to read the preceding campaign’s notes. A 2,350-token prompt now preceded the numerical check. Decode speed had to stay within 1%.",
+        "At 17:46 UTC on 3 November 2026, four of 24 changes had won. Prompt processing rose from 120.5 to 139.2 tokens per second. Decode held at 29.9. The campaign was still in progress at that snapshot.",
+      ],
+    },
+  ],
+  climb: {
+    name: "Decode speed",
+    unit: "tokens/s",
+    series: "PN format",
+    comparator: "Q3Floor",
+    note: "The line compounds the gains over the previous best, starting from the geometric mean of code and prose. The headline reports the code prompt alone.",
+    start: 7.7344,
+    reference: 26.3,
+    until: "2026-10-29T04:49Z",
+    steps: [
+      ["2026-10-24T02:50Z", 0],
+      ["2026-10-24T22:28Z", 48.97],
+      ["2026-10-25T11:43Z", 15.65],
+      ["2026-10-25T13:35Z", 9.11],
+      ["2026-10-25T16:03Z", 10.26],
+      ["2026-10-25T18:50Z", 2.46],
+      ["2026-10-25T20:09Z", 6.16],
+      ["2026-10-26T00:01Z", 3.32],
+      ["2026-10-26T04:42Z", 1.8],
+      ["2026-10-26T06:26Z", 4.15],
+      ["2026-10-26T08:25Z", 8.94],
+      ["2026-10-26T11:45Z", 2.14],
+      ["2026-10-26T13:49Z", 5.41],
+      ["2026-10-26T16:10Z", 1.45],
+      ["2026-10-26T18:07Z", 6.02],
+      ["2026-10-26T20:49Z", 1.54],
+      ["2026-10-26T23:12Z", 1.32],
+      ["2026-10-27T01:27Z", 1.06],
+      ["2026-10-27T03:27Z", 2.48],
+      ["2026-10-27T07:17Z", 2.73],
+      ["2026-10-27T10:45Z", 1.29],
+      ["2026-10-27T20:14Z", 1.05],
+      ["2026-10-27T21:37Z", 1.58],
+      ["2026-10-28T00:27Z", 4.02],
+      ["2026-10-28T03:03Z", 1.34],
+      ["2026-10-28T05:49Z", 1.27],
+      ["2026-10-28T10:44Z", 1.46],
+      ["2026-10-29T02:36Z", 1.21],
+    ],
+  },
+  limits: [
+    [
+      "Long contexts",
+      "The final version was never timed at 32K or 65K in this study. The first build reached about 7.5 tokens per second there against Q3Floor’s 24.5. Allocating context and timing it answer different questions.",
+    ],
+    [
+      "Final quality",
+      "The speed checks guarded the starting version’s outputs. The team did not repeat the full quality campaign on the released code. The earlier prose miss still matters.",
+    ],
+    [
+      "Speculative decoding",
+      "The team did not test it with Qwen3.8-27B-PN3. These measurements cover ordinary greedy decoding on a P100.",
+    ],
+  ],
+  shipped: "From a winning commit to a release",
+  delivery:
+    "Tensorless took the third campaign’s winning commit into engine-v0.1.0, removing six comment lines. It published a P100 image and a recipe that pins the model, image and settings. Its separate bench of that image measured 30.03 tokens per second. On a Linux P100 system the release served an OpenAI-compatible API with the full context on the GPU.",
+  command: "tensorless run iamMrDuncan/Qwen3.8-27B-PN3-GGUF",
+  links: [
+    ["First model tutorial", "https://tensorless.dev/docs/tutorials/first-model/"],
+    ["Measurement records", "https://tensorless.dev/docs/reference/receipts/"],
+    ["PN format", "https://tensorless.dev/docs/explanation/pn-format/"],
+    ["Engine history", "https://tensorless.dev/docs/explanation/the-engine/"],
+    ["Known limits", "https://tensorless.dev/docs/project/known-limits/"],
+    ["Model files", "https://huggingface.co/collections/iamMrDuncan/tensorless"],
+  ],
+  takeaway:
+    "Start with a goal that checks correctness. Keep measurement tools outside editable paths, protect a second workload and time a short case often. Carry the winning commit and notes into the next campaign. Reserve a separate run for long inputs and leave failed targets visible.",
+  next: "examples/local",
+  nextLabel: "Plan a local GPU experiment",
+};
+const cases = [study];
+
+export { cases, study };

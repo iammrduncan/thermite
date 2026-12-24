@@ -11,6 +11,7 @@
       "!node_modules",
       "!packages/*/dist",
       "!packages/*/node_modules",
+      "!!packages/website/.astro",
       "!!packages/control/src/plugins/notebooks/jupyter-ui/dist",
       "!plugins/*/dist",
       "!plugins/*/node_modules",
@@ -23,6 +24,12 @@
       "!!.dev"
     ]
   },
+  "overrides": [
+    {
+      "includes": ["packages/website/**/*.astro"],
+      "html": { "experimentalFullSupportEnabled": true }
+    }
+  ],
   "formatter": {
     "enabled": true,
     "indentStyle": "space",
