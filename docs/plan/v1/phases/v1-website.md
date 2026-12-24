@@ -81,11 +81,89 @@ Review of the [v0.2.4 homepage](https://usethermite.com/) and [use cases](https:
 
 Use the same product name, blue mark, illustration, layout and calls to action in all three previews. The headline and supporting sentence change together. Ask a reader to describe one input, what runs unattended, the reason a candidate can lose and the decision still left to them. Record misunderstandings before selecting a lead.
 
+### First impressions of the preview
+
+**Model role-play, 24 December 2026.** These are directional impressions. Only [people seeing the site for the first time](#4-checklist-gate-6) can validate them. Six independent readers each saw one surface from `f93d644f`, in reading order, without the review bar, product background, tools or browsing. We excluded one extra reading that accidentally exposed hidden mobile menu items and repeated it with a fresh reader. The offline concept has no share card to test.
+
+The desktop reader saw the headline, paragraph, calls to action, three modes, the top of the simulated run and its caption. The phone reader saw the shorter first screen followed by “Start with one machine.” Other readers saw the pricing cards, the first examples grid, the CPU brief through the dry run or the phone tutorial through Pause. Check their answers against [the setup guide](../../../v1-quickstart.md), [runner support](../../../../packages/runner/README.md), [the C template](../../../../examples/cpu-systems/matmul-cpu/thermite.yaml) and the [proposed plan split](#plans-and-reasons-to-upgrade). H, M and L are the reader’s high, medium and low confidence.
+
+| Question | Desktop home | Phone home | Assessment |
+| --- | --- | --- | --- |
+| What is it? | “an open-source tool that lets AI agents run experiments and checks their results” H | “runs AI research and checks the results” H | Both understood the check. |
+| What would you give it? | Matrix multiplication code, same answers in less time H | A program and a 20% runtime target M | Plausible tasks. Neither volunteered a literature question. |
+| Where does it run? | “on my own hardware” M | “starting with Linux” H | The setup section supplied the missing detail. |
+| What do you need? | Thermite and model access L | Linux, Control, CPU runner, model H | Second answer fits the tutorial. |
+| Which models? | “I can’t tell” L | Local or hosted, specifics unknown M | Both routes exist. Specifics missing. |
+| Phone access? | Control in a browser L | Monitor in browser L | Plausible if Control is reachable. No connection instructions. |
+| What does the phrase mean? | Hill climb means repeated improvements for less cost M | “I initially assumed any computer” H | The second reading overstates host support until setup. |
+| Who can reject a candidate? | Separate judge, incorrect or slower H | Judge, missed target or broken rule M | Fits the demonstrated modes. |
+| What remains yours? | Criteria and budget M | Model, hardware, plan and cost H | Reasonable decisions. |
+| What performance did the screenshot establish? | “I can’t tell whether anything got faster” H | Screenshot outside this reading | Correct. The fixture illustrates a decision. |
+
+<details>
+<summary>Four task pages and what all six readers asked back</summary>
+
+| Question | Pricing | Examples | CPU brief | Phone tutorial |
+| --- | --- | --- | --- | --- |
+| What is it? | AI experiment management M | Automated experiments M | Code optimization M | Benchmark AI changes M |
+| A task? | Compare machines M | Tune GPU speed H | Faster, accurate products H | Benchmark multiplication H |
+| Where? | Own machines H | Own or cloud L | CPU runner, Control unclear M | Linux CPU H |
+| What to bring? | Compute, model, paid quote H | Installation and compute L | C project, compiler, runner, checks, CLI H | Control, runner, provider, missing installer H |
+| Models? | Unspecified L | Unspecified L | Unspecified L | “I can't tell which models work” H |
+| Phone? | Dashboard L | Monitor L | Dashboard L | Monitor L |
+
+All four tasks fit. Their phone guesses depend on reaching Control. The directory gave no install path in the first screen, and the tutorial intentionally omits the release command.
+
+| Task-specific questions | Answer and assessment |
+| --- | --- |
+| What is a Thermy history? One owner with three machines? Accounts at $800K and $1M? How to buy or install? | “I’m guessing Thermy is a chatbot” L. Community H. Pro then Enterprise M. Get started or contact sales M. Correct choices, unclear paid availability. |
+| How do modes differ? What comes with each format? Can you run it now? | Goal targets an outcome, Hill climb improves a metric, Research investigates M. A brief explains setup and YAML adds configuration H. “I’d filter by With YAML” M. Correctly expected more setup. |
+| What comes with YAML? No code? Faster but less accurate? Final command? | Walkthrough and configuration H. Bundled JavaScript H. “I’d keep the original because the faster candidate exceeds the error limit” H. Dry run checks configuration H. All match. |
+| How to take a page or manual? What starts and pauses work? When are you done? | “look under Open for the whole manual” L. Launch, Pause and potential charges H. Find baseline and confirm Pause H. Correct, with weak discovery of the full export. |
+
+| Surface | Questions back, in the reader’s words |
+| --- | --- |
+| Desktop | “Can I run it on my laptop, which AI subscriptions work, and what would one experiment cost?” |
+| Phone | “Does it work with my model, can I control it from my phone, and what does Community include?” |
+| Pricing | “What’s an example experiment? Can I use my existing model subscription? How much does Pro cost?” |
+| Examples | “How do I install it, will it run on my laptop, and what does a run cost?” |
+| CPU | “Does it write the code for me, can I run everything on my laptop, and what does it cost?” |
+| Tutorial | “How do I install it, which models can I use, and how do I limit spending?” |
+
+</details>
+
+### Six audience perspectives
+
+Six more independent model readers saw the same paragraph beginning “Give AI agents a question” under “Thermite — ___”. They described each label, what they would supply and receive, and whether the label implied an independent scientific conclusion. They ranked the three headlines in isolation. The table records presentation order for both lists. **R** means research, **S** scientist and **H** harness. Each order ran twice. All reported high confidence. These choices indicate wording preferences only.
+
+| Role and tools | Order | Clearest label | Clearest headline | Would try | Question back, condensed |
+| --- | --- | --- | --- | --- | --- |
+| Enterprise platform lead, 41 · Spark, Kubernetes, Grafana | RSH | R | R | H | Can we enforce namespace quotas? |
+| AI lab scientist, 32 · PyTorch, W&B, Slurm | SHR | H | H | H | Can I keep my evaluation scripts and tracking? |
+| Independent lab founder, 27 · RunPod, Hugging Face, GitHub Actions | HRS | H | H | R | How do you prevent gaming my evaluation? |
+| Local AI user, 36 · Ollama, llama.cpp, LM Studio | RSH | R | R | H | Can I use my existing endpoint on one GPU? |
+| Data scientist, 30 · Jupyter, pandas, scikit-learn, SQL | SHR | R | R | H | Can I protect my validation code and held-out data? |
+| Engineer, 34 · VS Code, Claude Code, Rust, Criterion | HRS | H | R | H | Can passing my tests be mandatory? |
+
+| Headline | Clearest | Would try | Reader’s words |
+| --- | ---: | ---: | --- |
+| Autonomous research on any hardware. (current) | 4 | 1 | “I understand the general purpose without needing to know what ‘autoresearch’ means in developer circles.” |
+| Autoresearch on any hardware. | 2 | 5 | “I could point at a slow Rust crate this afternoon.” |
+| Your autonomous scientist. | 0 | 0 | “A personal AI researcher that handles the whole scientific process for me.” |
+
+| Label | Input and expected result | Establishes a conclusion on its own? | Verdict |
+| --- | --- | --- | --- |
+| Autonomous research software | Question and resources → “a report with evidence, experiment results and open questions” | 6 unsure | Clearest for enterprise, local AI and data science |
+| Autoresearch harness | Repo and benchmark → “Tested patches, scores, experiment history” | 6 no | Clearest for both labs and engineering |
+| Autonomous scientist | Problem and data → “A defensible answer with supporting experiments and caveats” | 6 yes | All six found this most misleading. The AI lab reader expected “recognizing confounders”. |
+
 ## 2. Key takeaways
 
 1. **Show a decision.** The verdict matters more than a headline percentage. Give the candidate, comparison, correctness check and outcome a readable home. A future example should include a faster candidate that failed a check.
 2. **Make the first run the spine of the docs.** The first result is a baseline a reader can inspect. A research win is never a prerequisite for finishing the tutorial.
 3. **Let the product supply the detail.** Use a quiet frame, a theme-matched image and a caption that still works with the image hidden. Leave the dense data and status colors inside the app.
+4. **Keep the broad lead.** Pair “Autonomous research” with a concrete example of an autoresearch harness for readers who already have a benchmark. Leave scientific interpretation to the researcher.
+5. **Explain the first machine early.** Show the Linux starting point beside Get started. Name local and hosted options and say what can cost money before launch.
 
 ## 3. Contract, UX and implementation
 
@@ -263,6 +341,12 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 
 ## 4. Checklist (Gate 6)
 
+**First impressions · pass criteria for the next preview**
+
+- [ ] Repeat the four affected readings with fresh readers and the same questions. Count only medium or high confidence. Both homepage readers should name Linux, a CPU and a choice of local or hosted models, and distinguish agents from the judge. The desktop reader should recognize a simulation. The phone reader should qualify “any hardware” on the first screen.
+- [ ] The pricing reader should pick Community for three machines, Pro for team accounts at $800K and Enterprise for those accounts at $1M. They should understand what each person gets separately and where to confirm paid availability.
+- [ ] The phone tutorial reader should recognize a local and a hosted option, the cost risk, the baseline and Pause. With menus closed they should find how to copy one page and the full manual. Record misses in [What the build changed](#what-the-build-changed).
+
 **M1. Agree on the skeleton**
 - [ ] Settle the decisions below. Reconcile the public intake and proposed requirement ID in the ledger.
 - [ ] Review the production shell with one example and one docs page before expanding the writing queue.
@@ -277,6 +361,7 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 - [ ] After human verification, archive this phase and its HTML together and update links.
 
 **Human checks**
+- [ ] Only a person can sign off on comprehension. Send the preview without the review bar to three people new to Thermite, including a researcher and an engineer. Ask “What would you give it? What runs where? Who decides whether a change wins? What would you still check?” Have them try the phone tutorial and choose a plan without prompting.
 - [ ] A first-time reader can explain who measures the change and why this candidate passed without assuming the example is a promised result.
 - [ ] A phone user can read the verdict, find prerequisites and see how to pause before opting into a live run.
 - [ ] A reader can find a phrase from a paragraph, copy just that page, then find the full and topic-specific exports on a phone.
@@ -297,3 +382,16 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 ## What the build changed
 
 No production build yet. This review adds a phase brief, prior-art credits and an offline concept. Implementation differences, actual line count and outstanding tests belong here at Gate 6.
+
+### Preview retest before the navigation revision
+
+Four fresh model readers repeated the questions on changed surfaces against the [criteria set in advance](#4-checklist-gate-6). This is directional role-play. The human check remains open.
+
+| Surface and change | Answer | Result |
+| --- | --- | --- |
+| Desktop · Linux, CPU and model line beside Get started | Linux and CPU M, local or hosted H, independent judge H. “The simulated example shows how performance is checked, but establishes no actual speedup.” H | Pass. Specific models and cost remain questions. |
+| Phone · same line plus setup | Linux and CPU H, judge M. “Local and hosted models work, but I don’t know which ones.” L. “At first I assumed any computer would work” H. | **Miss.** The reader asked about Windows. Try separating the Linux host requirement from runner choices with people. |
+| Pricing · per-user chat history and feature availability | “Each team member gets their own saved chat conversations.” M. Community H, Pro then Enterprise M, check availability with sales H. | Pass against proposed terms. |
+| Phone tutorial · named provider examples and visible full copy at 390 px | Ollama and Anthropic H, charges and Pause H, baseline H. “I’d tap Copy Markdown for this tutorial and Copy all docs for the manual” H. | Pass. Keep the full copy inside Open on screens below 375 px. |
+
+All four still had low confidence about access from a phone. Verify how to reach Control before adding remote access instructions. The browser check also found a duplicate Pricing link in the footer. Removed it and verified one link at 320, 375, 390, 768 and 1440 px.
