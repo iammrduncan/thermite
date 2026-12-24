@@ -58,6 +58,7 @@ const PAGE_SCOPE_SQL = readFileSync(
 const UI_CLIENT_URL = new URL("../ui/client.mjs", import.meta.url);
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const MAX_UI_CALLBACK_BYTES = 16_384;
+const PAGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_IDLE_COMPACT_MINUTES = 30;
 const DEFAULT_IDLE_COMPACT_TOKENS = 30_000;
 const NO_PROVIDER_DEGRADED_REASON =
@@ -1452,6 +1453,261 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         };
       },
       { auth: { capability: "thermy:read" } },
+    );
+
+    const parsePageIdParam = (raw: string | undefined): string => {
+      const id = (raw ?? "").trim();
+      if (!id || !PAGE_ID_RE.test(id)) {
+        throw new ThermiteError("VALIDATION_ERROR", "Valid page id is required.");
+      }
+      return id;
+    };
+
+    const parsePageVersionNum = (raw: unknown, field = "version"): number => {
+      const n = typeof raw === "number" ? raw : Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 100_000) {
+        throw new ThermiteError("VALIDATION_ERROR", `Valid positive integer ${field} is required.`);
+      }
+      return n;
+    };
+
+    // 5. Bounded owner-scoped Thermy Pages routes (Markdown + sandboxed HTML, zero wildcard /fx/*)
+    t.route(
+      "GET",
+      "/pages/:id",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const rawVer = req.query.version?.trim();
+        const version = rawVer ? parsePageVersionNum(rawVer, "version") : undefined;
+        const page = await backend.getPage(
+          ownerPrincipalId,
+          id,
+          version !== undefined ? { version } : undefined,
+        );
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: { page },
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    t.route(
+      "GET",
+      "/pages/:id/versions/:n/shell",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const n = parsePageVersionNum(req.params?.n, "n");
+        const asset = await backend.getPageHtmlAsset(ownerPrincipalId, id, n, "shell");
+        return {
+          status: asset.status,
+          headers: { ...asset.headers },
+          body: asset.body,
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    t.route(
+      "GET",
+      "/pages/:id/versions/:n/frame",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const n = parsePageVersionNum(req.params?.n, "n");
+        const asset = await backend.getPageHtmlAsset(ownerPrincipalId, id, n, "frame");
+        return {
+          status: asset.status,
+          headers: { ...asset.headers },
+          body: asset.body,
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    t.route(
+      "GET",
+      "/pages/:id/data",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const n = parsePageVersionNum(req.query.n, "n");
+        const snapshot = await backend.getPageData(ownerPrincipalId, id, n);
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: snapshot,
+        };
+      },
+      { auth: { capability: "thermy:read" } },
+    );
+
+    t.route(
+      "POST",
+      "/pages/:id/allow",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as { n?: unknown };
+        const n = parsePageVersionNum(body.n, "n");
+        const out = await backend.allowPageData(ownerPrincipalId, id, n);
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: out,
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    t.route(
+      "POST",
+      "/pages/:id/tick",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+          n?: unknown;
+          line?: unknown;
+          done?: unknown;
+        };
+        const n = parsePageVersionNum(body.n, "n");
+        const line = typeof body.line === "number" ? body.line : Number(body.line);
+        if (!Number.isInteger(line) || line < 0 || line > 100_000) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Valid non-negative integer line is required.",
+          );
+        }
+        if (typeof body.done !== "boolean") {
+          throw new ThermiteError("VALIDATION_ERROR", "done boolean is required.");
+        }
+        const out = await backend.tickPageTask(ownerPrincipalId, id, { n, line, done: body.done });
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: out,
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    t.route(
+      "POST",
+      "/pages/:id/restore",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as { n?: unknown };
+        const n = parsePageVersionNum(body.n, "n");
+        const out = await backend.restorePageVersion(ownerPrincipalId, id, n);
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: out,
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    t.route(
+      "POST",
+      "/pages/:id/saved",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const id = parsePageIdParam(req.params?.id);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+          op?: unknown;
+          key?: unknown;
+          value?: unknown;
+        };
+        const op = body.op;
+        if (op !== "get" && op !== "set" && op !== "del" && op !== "list") {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Valid saved op (get|set|del|list) is required.",
+          );
+        }
+        if (typeof body.key !== "string") {
+          throw new ThermiteError("VALIDATION_ERROR", "key string is required.");
+        }
+        const out = await backend.savedPageOp(ownerPrincipalId, id, {
+          op,
+          key: body.key,
+          ...(typeof body.value === "string" ? { value: body.value } : {}),
+        });
+        return {
+          status: 200,
+          headers: { "cache-control": "no-store" },
+          body: out,
+        };
+      },
+      { auth: { capability: "thermy:chat" } },
+    );
+
+    t.route(
+      "POST",
+      "/pages/:id/say",
+      async (req) => {
+        assertNotThermyOrInternalActor({
+          ...(req.auth?.principalId ? { principalId: req.auth.principalId } : {}),
+          ...(req.grant?.principalKind ? { principalKind: req.grant.principalKind } : {}),
+        });
+        const ownerPrincipalId = resolveThermyOwnerPrincipal(req.auth?.principalId, req.grant);
+        const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+          text?: unknown;
+        };
+        const id = parsePageIdParam(req.params?.id);
+        const text = typeof body.text === "string" ? body.text : "";
+        if (!text.trim() || text.length > 4000 || text.trimStart().startsWith("/")) {
+          throw new ThermiteError("VALIDATION_ERROR", "A page cannot send that message.");
+        }
+        return withOwnerContext(ownerPrincipalId, async () => {
+          await ensureBackendConfigSynced(ownerPrincipalId);
+          const out = await backend.sayFromPage(ownerPrincipalId, id, text, req.grant);
+          return {
+            status: 200,
+            headers: { "cache-control": "no-store" },
+            body: out,
+          };
+        });
+      },
+      { auth: { capability: "thermy:chat" } },
     );
 
     // Register all 23 explicit thermy.* actions (ZERO wildcard proxies!)

@@ -64,6 +64,13 @@ export interface ThermyApiClient {
   libraryList(params?: Record<string, unknown>): Promise<unknown>;
   libraryDelete(itemId: string): Promise<unknown>;
   libraryUpload(input: Record<string, unknown>): Promise<unknown>;
+  pageGet(pageId: string, opts?: { version?: number }): Promise<unknown>;
+  pageData(pageId: string, n: number): Promise<unknown>;
+  pageAllow(pageId: string, n: number): Promise<unknown>;
+  pageTick(pageId: string, input: { n: number; line: number; done: boolean }): Promise<unknown>;
+  pageRestore(pageId: string, n: number): Promise<unknown>;
+  pageSaved(pageId: string, input: Record<string, unknown>): Promise<unknown>;
+  pageSay(pageId: string, text: string): Promise<unknown>;
   botPluginsList(): Promise<unknown>;
   botPluginsSetEnabled(pluginId: string, enabled: boolean): Promise<unknown>;
   uiContextPush(input: Record<string, unknown>): Promise<unknown>;
@@ -126,6 +133,12 @@ export interface ThermyStore {
   uploadFile(file: File): Promise<ThermyAttachment>;
   deleteLibraryItem(itemId: string): Promise<boolean>;
   toggleBotPlugin(pluginId: string, enabled: boolean): Promise<boolean>;
+  openPage(pageId: string, version?: number): Promise<unknown>;
+  closePage(): void;
+  tickPageTask(pageId: string, input: { n: number; line: number; done: boolean }): Promise<boolean>;
+  restorePageVersion(pageId: string, version: number): Promise<boolean>;
+  allowPageData(pageId: string, version: number): Promise<unknown>;
+  sayFromPage(pageId: string, text: string): Promise<boolean>;
   dispose(): void;
 }
 
@@ -147,6 +160,16 @@ export declare function computeIsNoModel(
 ): boolean;
 export declare function lookupThermyToolLabel(name: unknown): ThermyToolLabelSpec | undefined;
 export declare function normalizeTraceStep(step: unknown, idx?: number): ThermyTraceStep | null;
+export declare function parseThermyInternalLink(
+  href: unknown,
+  origin?: string,
+): { kind: "page"; id: string; version?: number } | { kind: "route"; hash: string } | null;
+export declare function normalizeThermyMarkdownLinks(text: unknown, origin?: string): string;
+export declare function extractSavedPagesFromSteps(
+  steps: unknown,
+): Array<{ id: string; title: string; version: number; isHtml: boolean }>;
+export declare function isLikelyPageLibraryItem(item: unknown): boolean;
+export declare function findMarkdownTaskLines(text: unknown): number[];
 export declare function captureActiveScreenSnapshot(): {
   activeTab: string | undefined;
   screenSummary: string | undefined;

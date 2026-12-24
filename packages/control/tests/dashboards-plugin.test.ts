@@ -771,6 +771,10 @@ describe("Core bundled dashboards plugin", () => {
       assert.ok(door.getAction(DASHBOARDS_PLUGIN_ACTIONS.list.name));
       assert.ok(door.getAction(DASHBOARDS_PLUGIN_ACTIONS.save.name));
       assert.ok(door.getAction(DASHBOARDS_PLUGIN_ACTIONS.delete.name));
+
+      const uiMod = await import("../src/plugins/dashboards/ui/client.mjs");
+      assert.equal(uiMod.formatDimensionValue("run_id", "thermy", {}), "Thermy");
+      assert.equal(uiMod.formatDimensionValue("role", "thermy", {}), "Thermy");
     } finally {
       await pluginHost.unload("dashboards");
       await baseSql.end();

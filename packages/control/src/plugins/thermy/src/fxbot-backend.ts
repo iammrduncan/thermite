@@ -6,11 +6,15 @@ import { fileURLToPath } from "node:url";
 import { createFxbot, type Fxbot } from "@iammrduncan/fxbot-sdk";
 import { applyLine, type Turn as FxClientTurn } from "@iammrduncan/fxbot-sdk/client";
 import { ThermiteError } from "@thermite/core/errors";
+import type { PolicyGrant } from "@thermite/core/policy";
 import type { SecretsStore } from "../../../secrets.ts";
 import {
   DEFAULT_ALLOWLISTED_PLUGIN_CATALOG,
   isAllowedBotPlugin,
   isIsolatedOverlayScope,
+  libraryFileToPageDetail,
+  PAGE_FRAME_DEFAULT_CSP,
+  PAGE_SHELL_DEFAULT_CSP,
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   type ThermyBackend,
   type ThermyBotPluginItem,
@@ -20,6 +24,10 @@ import {
   type ThermyLibraryFile,
   type ThermyLibraryItem,
   type ThermyMemoryItem,
+  type ThermyPageDataSnapshot,
+  type ThermyPageDetail,
+  type ThermyPageHtmlAsset,
+  type ThermyPageSavedOpInput,
   type ThermyPermissionAsk,
   type ThermyPermissionMode,
   type ThermyPermissionRule,
@@ -1388,6 +1396,54 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         : {}),
     };
     return fx.plugins.handle("permissions", new Request(url, init), url.pathname);
+  };
+
+  const handlePages = async (
+    fx: Fxbot,
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<Response> => {
+    const url = new URL(`http://local${path}`);
+    const init: RequestInit = {
+      method,
+      ...(body !== undefined
+        ? {
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }
+        : {}),
+    };
+    try {
+      return await fx.plugins.handle("pages", new Request(url, init), url.pathname);
+    } catch {
+      return new Response(JSON.stringify({ error: "Pages plugin unavailable." }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }
+  };
+
+  type FxbotPageMeta = {
+    id?: string;
+    bot?: string;
+    title?: string;
+    at?: string;
+    versions?: Array<{ n?: number; title?: string; at?: string }>;
+  };
+
+  const assertPageOwned = async (
+    fx: Fxbot,
+    profileId: string,
+    pageId: string,
+  ): Promise<FxbotPageMeta | null> => {
+    const res = await handlePages(fx, "GET", `/${encodeURIComponent(pageId)}`);
+    if (!res.ok) return null;
+    const meta = await parseJsonSafe<FxbotPageMeta>(res, {});
+    if (meta.bot !== profileId) {
+      throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+    }
+    return meta;
   };
 
   const ensureAskDefaultMode = async (fx: Fxbot, profileId: string) => {
@@ -3815,6 +3871,227 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       }
       await fx.library.remove(itemId);
       return { deleted: true, itemId };
+    },
+
+    async getPage(ownerPrincipalId, pageId, q): Promise<ThermyPageDetail> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (meta) {
+        const versions = (meta.versions ?? [])
+          .filter((v): v is { n: number; title?: string; at?: string } => typeof v.n === "number")
+          .map((v) => ({
+            n: v.n,
+            title: String(v.title ?? meta.title ?? "Untitled page"),
+            at: String(v.at ?? meta.at ?? iso()),
+          }));
+        const targetVersion = q?.version ?? versions[0]?.n;
+        if (!targetVersion) {
+          throw new ThermiteError("NOT_FOUND", `Page "${pageId}" has no versions.`);
+        }
+        const verRes = await handlePages(
+          fx,
+          "GET",
+          `/${encodeURIComponent(pageId)}/versions/${encodeURIComponent(String(targetVersion))}`,
+        );
+        if (!verRes.ok) {
+          throw new ThermiteError(
+            "NOT_FOUND",
+            `Page "${pageId}" version ${targetVersion} not found.`,
+          );
+        }
+        const ver = await parseJsonSafe<{
+          n?: number;
+          title?: string;
+          type?: string;
+          text?: string;
+          at?: string;
+        }>(verRes, {});
+        return {
+          id: meta.id || pageId,
+          title: String(ver.title ?? meta.title ?? "Untitled page"),
+          type: String(ver.type ?? "text/markdown"),
+          text: String(ver.text ?? ""),
+          n: typeof ver.n === "number" ? ver.n : targetVersion,
+          at: String(ver.at ?? meta.at ?? iso()),
+          versions,
+          source: "pages",
+        };
+      }
+
+      if (q?.version !== undefined) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const file = await this.getLibraryFile(ownerPrincipalId, pageId);
+      const fallback = libraryFileToPageDetail(file, iso());
+      if (!fallback) {
+        throw new ThermiteError("NOT_FOUND", `Library file "${pageId}" is not a readable page.`);
+      }
+      return fallback;
+    },
+
+    async getPageHtmlAsset(ownerPrincipalId, pageId, version, part): Promise<ThermyPageHtmlAsset> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(
+        fx,
+        "GET",
+        `/${encodeURIComponent(pageId)}/versions/${encodeURIComponent(String(version))}/${part}`,
+      );
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", `HTML page "${pageId}" version ${version} not found.`);
+      }
+      const defaultCsp = part === "shell" ? PAGE_SHELL_DEFAULT_CSP : PAGE_FRAME_DEFAULT_CSP;
+      return {
+        status: res.status,
+        headers: {
+          "content-type": res.headers.get("content-type") ?? "text/html; charset=utf-8",
+          "content-security-policy": res.headers.get("content-security-policy") ?? defaultCsp,
+          "x-content-type-options": res.headers.get("x-content-type-options") ?? "nosniff",
+          "cache-control": res.headers.get("cache-control") ?? "no-store",
+        },
+        body: await res.text(),
+      };
+    },
+
+    async getPageData(ownerPrincipalId, pageId, version): Promise<ThermyPageDataSnapshot> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(
+        fx,
+        "GET",
+        `/${encodeURIComponent(pageId)}/data?n=${encodeURIComponent(String(version))}`,
+      );
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version ${version} not found.`);
+      }
+      const body = await parseJsonSafe<{
+        data?: unknown;
+        at?: string | null;
+        waiting?: boolean;
+      }>(res, {});
+      return {
+        data: body.data ?? null,
+        at: body.at ? String(body.at) : null,
+        waiting: Boolean(body.waiting),
+      };
+    },
+
+    async allowPageData(ownerPrincipalId, pageId, version): Promise<{ ok: true }> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(fx, "POST", `/${encodeURIComponent(pageId)}/allow`, {
+        n: version,
+      });
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version ${version} not found.`);
+      }
+      return { ok: true };
+    },
+
+    async tickPageTask(ownerPrincipalId, pageId, input): Promise<{ n: number }> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(fx, "POST", `/${encodeURIComponent(pageId)}/tick`, {
+        n: input.n,
+        line: input.line,
+        done: input.done,
+      });
+      const body = await parseJsonSafe<{ n?: number; error?: string }>(res, {});
+      if (res.status === 409) {
+        throw new ThermiteError("CONFLICT", body.error || "This page changed.");
+      }
+      if (!res.ok || typeof body.n !== "number") {
+        throw new ThermiteError("NOT_FOUND", body.error || `Page "${pageId}" not found.`);
+      }
+      return { n: body.n };
+    },
+
+    async restorePageVersion(ownerPrincipalId, pageId, version): Promise<{ ok: true }> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(fx, "POST", `/${encodeURIComponent(pageId)}/restore`, {
+        n: version,
+      });
+      const body = await parseJsonSafe<{ ok?: boolean; error?: string }>(res, {});
+      if (res.status === 409) {
+        throw new ThermiteError("CONFLICT", body.error || "Could not restore page version.");
+      }
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", body.error || `Page "${pageId}" not found.`);
+      }
+      return { ok: true };
+    },
+
+    async savedPageOp(
+      ownerPrincipalId,
+      pageId,
+      input: ThermyPageSavedOpInput,
+    ): Promise<{ value: unknown }> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const res = await handlePages(fx, "POST", `/${encodeURIComponent(pageId)}/saved`, {
+        op: input.op,
+        key: input.key,
+        ...(input.value !== undefined ? { value: input.value } : {}),
+      });
+      const body = await parseJsonSafe<{ value?: unknown; error?: string }>(res, {});
+      if (res.status === 400) {
+        throw new ThermiteError("VALIDATION_ERROR", body.error || "Invalid page state request.");
+      }
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", body.error || `Page "${pageId}" not found.`);
+      }
+      return { value: body.value ?? null };
+    },
+
+    async sayFromPage(
+      ownerPrincipalId,
+      pageId,
+      text: string,
+      callerGrant?: PolicyGrant,
+    ): Promise<{ ok: true }> {
+      const { fx, profileId } = await ensureProfile(ownerPrincipalId);
+      const meta = await assertPageOwned(fx, profileId, pageId);
+      if (!meta) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      if (callerGrant) {
+        opts.doorBridge.bindTurnGrant({ botId: profileId }, callerGrant);
+      }
+      const profile = await fx.profiles.get(profileId).catch(() => null);
+      if (profile?.sessionId) {
+        ensureLiveSessionPump(ownerPrincipalId, profile.sessionId);
+      }
+      const res = await handlePages(fx, "POST", `/${encodeURIComponent(pageId)}/say`, { text });
+      const body = await parseJsonSafe<{ ok?: boolean; error?: string }>(res, {});
+      if (res.status === 400) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          body.error || "A page cannot send that message.",
+        );
+      }
+      if (!res.ok) {
+        throw new ThermiteError("NOT_FOUND", body.error || `Page "${pageId}" not found.`);
+      }
+      return { ok: true };
     },
 
     async listBotPlugins(ownerPrincipalId = "owner"): Promise<ThermyBotPluginItem[]> {

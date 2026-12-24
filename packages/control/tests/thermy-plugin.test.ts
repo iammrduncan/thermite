@@ -51,7 +51,10 @@ import {
 import type { ProviderRecord, ProviderStore } from "../src/providers/store.ts";
 import { createPluginSql } from "../src/record/pg.ts";
 import type { SecretsStore } from "../src/secrets.ts";
+import { runAnalyticsQuery } from "../src/telemetry/analytics.ts";
 import type { LlmExchangeStore } from "../src/telemetry/llm-store.ts";
+import { createLlmExchangeStore } from "../src/telemetry/llm-store.ts";
+import { createTelemetryQueryStore } from "../src/telemetry/store.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 function makeGrant(overrides: Partial<PolicyGrant> = {}): PolicyGrant {
@@ -522,13 +525,22 @@ describe("Thermy bundled core plugin backend", () => {
       assert.equal(mems.memories.length, 1);
       await door.execute("thermy.memories_delete", { memoryId: added.memory.id }, auth);
 
-      // Bounded routes: only 6 bounded routes registered, zero wildcard /fx/* proxy
+      // Bounded routes: only 15 explicit bounded routes registered, zero wildcard /fx/* proxy
       const thermyRoutes = [...host.routes.keys()].filter((k) => k.includes("/v1/plugins/thermy/"));
       assert.deepEqual(thermyRoutes.sort(), [
         "GET /v1/plugins/thermy/library/:id",
+        "GET /v1/plugins/thermy/pages/:id",
+        "GET /v1/plugins/thermy/pages/:id/data",
+        "GET /v1/plugins/thermy/pages/:id/versions/:n/frame",
+        "GET /v1/plugins/thermy/pages/:id/versions/:n/shell",
         "GET /v1/plugins/thermy/stream",
         "GET /v1/plugins/thermy/ui.js",
         "POST /v1/plugins/thermy/library/upload",
+        "POST /v1/plugins/thermy/pages/:id/allow",
+        "POST /v1/plugins/thermy/pages/:id/restore",
+        "POST /v1/plugins/thermy/pages/:id/saved",
+        "POST /v1/plugins/thermy/pages/:id/say",
+        "POST /v1/plugins/thermy/pages/:id/tick",
         "POST /v1/plugins/thermy/ui/command-result",
         "POST /v1/plugins/thermy/ui/context",
       ]);
@@ -2318,5 +2330,492 @@ describe("Thermy bundled core plugin backend", () => {
       assert.equal(typeof captured.body?.instructions, "string");
       assert.equal(captured.body?.max_output_tokens, undefined);
     }
+  });
+
+  it("serves owner-scoped Markdown & sandboxed HTML Thermy pages with strict CSP, library fallback, and actor denials", async () => {
+    const nowMs = 1_700_000_500_000;
+    const baseSql = await createTestPgSql();
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+    const backend = createStubThermyBackend({
+      now: () => nowMs,
+      initialPages: [
+        {
+          id: "abc123def456",
+          ownerPrincipalId: "owner",
+          title: "Benchmark Plan",
+          type: "text/markdown",
+          text: "# Benchmark Plan\n\n- [ ] Run warm-up\n- [x] Verify baseline",
+          versions: [
+            {
+              n: 2,
+              title: "Benchmark Plan",
+              type: "text/markdown",
+              text: "# Benchmark Plan\n\n- [ ] Run warm-up\n- [x] Verify baseline",
+              at: "2026-12-24T05:00:00.000Z",
+            },
+            {
+              n: 1,
+              title: "Benchmark Plan",
+              type: "text/markdown",
+              text: "# Benchmark Plan (v1)\n\nInitial notes.",
+              at: "2026-12-24T04:00:00.000Z",
+            },
+          ],
+        },
+        {
+          id: "html99887766",
+          ownerPrincipalId: "owner",
+          title: "Latency Chart",
+          type: "text/html",
+          text: "<!doctype html><h1>Latency Chart</h1><script>window.fxpage.data();</script>",
+          pendingData: { p95Ms: 12.4 },
+          granted: false,
+        },
+      ],
+    });
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: makeSampleState,
+      backend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const ownerGrant = makeGrant();
+      const ac = new AbortController();
+      const getPageEp = host.routes.get("GET /v1/plugins/thermy/pages/:id");
+      const shellEp = host.routes.get("GET /v1/plugins/thermy/pages/:id/versions/:n/shell");
+      const frameEp = host.routes.get("GET /v1/plugins/thermy/pages/:id/versions/:n/frame");
+      const dataEp = host.routes.get("GET /v1/plugins/thermy/pages/:id/data");
+      const allowEp = host.routes.get("POST /v1/plugins/thermy/pages/:id/allow");
+      const tickEp = host.routes.get("POST /v1/plugins/thermy/pages/:id/tick");
+      const restoreEp = host.routes.get("POST /v1/plugins/thermy/pages/:id/restore");
+      const savedEp = host.routes.get("POST /v1/plugins/thermy/pages/:id/saved");
+      const sayEp = host.routes.get("POST /v1/plugins/thermy/pages/:id/say");
+      assert.ok(
+        getPageEp &&
+          shellEp &&
+          frameEp &&
+          dataEp &&
+          allowEp &&
+          tickEp &&
+          restoreEp &&
+          savedEp &&
+          sayEp,
+      );
+
+      // 1. Auth policy is explicit on every pages route
+      for (const ep of [getPageEp, shellEp, frameEp, dataEp]) {
+        assert.deepEqual(ep.auth, { capability: "thermy:read" });
+      }
+      for (const ep of [allowEp, tickEp, restoreEp, savedEp, sayEp]) {
+        assert.deepEqual(ep.auth, { capability: "thermy:chat" });
+      }
+
+      // 2. Owner reads latest and historical version of Markdown page
+      const mdRes = await getPageEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/abc123def456",
+        params: { id: "abc123def456" },
+        headers: {},
+        query: {},
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal(mdRes.status, 200);
+      const mdPage = (mdRes.body as { page: { n: number; title: string; versions: unknown[] } })
+        .page;
+      assert.equal(mdPage.n, 2);
+      assert.equal(mdPage.title, "Benchmark Plan");
+      assert.equal(mdPage.versions.length, 2);
+
+      const v1Res = await getPageEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/abc123def456",
+        params: { id: "abc123def456" },
+        headers: {},
+        query: { version: "1" },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal((v1Res.body as { page: { n: number; text: string } }).page.n, 1);
+      assert.match((v1Res.body as { page: { text: string } }).page.text, /Initial notes\./);
+
+      // 3. Cross-owner access fails closed with 404; internal/Thermy principals fail closed with 403
+      await assert.rejects(
+        async () =>
+          getPageEp.handler({
+            method: "GET",
+            path: "/v1/plugins/thermy/pages/abc123def456",
+            params: { id: "abc123def456" },
+            headers: {},
+            query: {},
+            signal: ac.signal,
+            auth: { principalId: "user:other" },
+            grant: ownerGrant,
+          }),
+        (err: unknown) => isThermiteError(err) && err.code === "NOT_FOUND",
+      );
+      for (const badActor of [
+        {
+          principalId: THERMY_AGENT_PRINCIPAL_ID,
+          principalKind: "delegated_agent" as PolicyGrant["principalKind"],
+        },
+        {
+          principalId: "worker-1",
+          principalKind: "run_worker" as unknown as PolicyGrant["principalKind"],
+        },
+        {
+          principalId: "adv-1",
+          principalKind: "run_advisor" as unknown as PolicyGrant["principalKind"],
+        },
+      ]) {
+        await assert.rejects(
+          async () =>
+            getPageEp.handler({
+              method: "GET",
+              path: "/v1/plugins/thermy/pages/abc123def456",
+              params: { id: "abc123def456" },
+              headers: {},
+              query: {},
+              signal: ac.signal,
+              auth: { principalId: badActor.principalId },
+              grant: makeGrant({ principalKind: badActor.principalKind }),
+            }),
+          (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+        );
+      }
+      await assert.rejects(
+        async () =>
+          getPageEp.handler({
+            method: "GET",
+            path: "/v1/plugins/thermy/pages/bad",
+            params: { id: "../secret" },
+            headers: {},
+            query: {},
+            signal: ac.signal,
+            auth: { principalId: "owner" },
+            grant: ownerGrant,
+          }),
+        (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+
+      // 4. Task tick increments version and updates markdown; restore creates new version from v1
+      const tickRes = await tickEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/abc123def456/tick",
+        params: { id: "abc123def456" },
+        headers: {},
+        query: {},
+        body: { n: 2, line: 2, done: true },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal((tickRes.body as { n: number }).n, 3);
+      const tickedPage = await backend.getPage("owner", "abc123def456");
+      assert.match(tickedPage.text, /- \[x\] Run warm-up/);
+
+      const restoreRes = await restoreEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/abc123def456/restore",
+        params: { id: "abc123def456" },
+        headers: {},
+        query: {},
+        body: { n: 1 },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.deepEqual(restoreRes.body, { ok: true });
+      const restoredPage = await backend.getPage("owner", "abc123def456");
+      assert.equal(restoredPage.n, 4);
+      assert.match(restoredPage.text, /Initial notes\./);
+
+      // 5. Sandboxed HTML shell & frame preserve strict CSP and nosniff headers
+      const shellRes = await shellEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/html99887766/versions/1/shell",
+        params: { id: "html99887766", n: "1" },
+        headers: {},
+        query: {},
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal(shellRes.status, 200);
+      assert.match(String(shellRes.headers?.["content-security-policy"] ?? ""), /frame-src 'self'/);
+      assert.match(
+        String(shellRes.headers?.["content-security-policy"] ?? ""),
+        /frame-ancestors 'self'/,
+      );
+      assert.match(String(shellRes.body), /sandbox="allow-scripts"/);
+
+      const frameRes = await frameEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/html99887766/versions/1/frame",
+        params: { id: "html99887766", n: "1" },
+        headers: {},
+        query: {},
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal(frameRes.status, 200);
+      assert.match(
+        String(frameRes.headers?.["content-security-policy"] ?? ""),
+        /sandbox allow-scripts/,
+      );
+      assert.match(
+        String(frameRes.headers?.["content-security-policy"] ?? ""),
+        /default-src 'none'/,
+      );
+      assert.equal(frameRes.headers?.["x-content-type-options"], "nosniff");
+
+      // 6. HTML data approval gate, saved state ops, and say validation
+      const beforeAllow = await dataEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/html99887766/data",
+        params: { id: "html99887766" },
+        headers: {},
+        query: { n: "1" },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.deepEqual(beforeAllow.body, { data: null, at: null, waiting: true });
+
+      await allowEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/html99887766/allow",
+        params: { id: "html99887766" },
+        headers: {},
+        query: {},
+        body: { n: 1 },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      const afterAllow = await dataEp.handler({
+        method: "GET",
+        path: "/v1/plugins/thermy/pages/html99887766/data",
+        params: { id: "html99887766" },
+        headers: {},
+        query: { n: "1" },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.equal((afterAllow.body as { waiting: boolean }).waiting, false);
+      assert.deepEqual((afterAllow.body as { data: unknown }).data, { p95Ms: 12.4 });
+
+      await savedEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/html99887766/saved",
+        params: { id: "html99887766" },
+        headers: {},
+        query: {},
+        body: { op: "set", key: "filter.mode", value: JSON.stringify("p95") },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      const gotSaved = await savedEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/html99887766/saved",
+        params: { id: "html99887766" },
+        headers: {},
+        query: {},
+        body: { op: "get", key: "filter.mode" },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.deepEqual(gotSaved.body, { value: "p95" });
+
+      await assert.rejects(
+        async () =>
+          sayEp.handler({
+            method: "POST",
+            path: "/v1/plugins/thermy/pages/html99887766/say",
+            params: { id: "html99887766" },
+            headers: {},
+            query: {},
+            body: { text: "/compact" },
+            signal: ac.signal,
+            auth: { principalId: "owner" },
+            grant: ownerGrant,
+          }),
+        (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+      const sayRes = await sayEp.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/pages/html99887766/say",
+        params: { id: "html99887766" },
+        headers: {},
+        query: {},
+        body: { text: "Please compare p95 across H100 and B200." },
+        signal: ac.signal,
+        auth: { principalId: "owner" },
+        grant: ownerGrant,
+      });
+      assert.deepEqual(sayRes.body, { ok: true });
+
+      // 7. Plain uploaded Library files fall back cleanly (uploaded .html is NEVER executable!)
+      const uploadedHtml = await backend.uploadLibrary("owner", {
+        name: "untrusted.html",
+        contentType: "text/html",
+        data: new TextEncoder().encode("<script>alert(1)</script>"),
+      });
+      const libFallback = await backend.getPage("owner", uploadedHtml.id);
+      assert.equal(libFallback.source, "library");
+      assert.equal(libFallback.type, "text/plain");
+      await assert.rejects(
+        () => backend.getPageHtmlAsset("owner", uploadedHtml.id, 1, "frame"),
+        (err) => isThermiteError(err) && err.code === "NOT_FOUND",
+      );
+    } finally {
+      await host.unload("thermy");
+    }
+  });
+
+  it("records Thermy streaming SSE usage & payloads immediately on [DONE] (before agent close) into Token & LLM Request Analytics", async () => {
+    const nowMs = 1_798_090_000_000;
+    const baseSql = await createTestPgSql();
+    await migrateControlDb(baseSql);
+
+    const llmStore = createLlmExchangeStore({ sql: baseSql, now: () => nowMs });
+    const telemetryStore = createTelemetryQueryStore({ sql: baseSql, now: () => nowMs });
+    const { createFxEngine } = await import("libfx");
+
+    const chatgptProvider: ProviderRecord = {
+      id: "prv_thermy_plan",
+      kind: "openai-chatgpt",
+      name: "ChatGPT Plan",
+      authKind: "chatgpt_plan",
+      apiShape: "plan",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      headers: {},
+      config: { defaultModel: "gpt-5.2-codex", modelIds: ["gpt-5.2-codex"] },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const sseBody = [
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_t1","model":"gpt-5.2-codex"}}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Throughput improved by 14%."}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_t1","model":"gpt-5.2-codex","usage":{"input_tokens":420,"output_tokens":80,"input_tokens_details":{"cached_tokens":120}}}}\n\n',
+    ].join("");
+
+    const llmFetch = createThermyLlmFetch({
+      providerStore: {
+        getProvider: async () => chatgptProvider,
+        resolveCredentials: async () => ({
+          accessToken:
+            "eyJ.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF8xIn19.sig",
+        }),
+      } as unknown as ProviderStore,
+      llmStore,
+      resolveHost: async () => [[93, 184, 216, 34].join(".")],
+      baseFetch: async () => {
+        // Keep-alive HTTP/2 SSE stream that does NOT emit EOF after response.completed
+        const keepAliveStream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(new TextEncoder().encode(sseBody));
+          },
+        });
+        return new Response(keepAliveStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      },
+      now: () => nowMs,
+    });
+
+    const engine = await createFxEngine({
+      provider: { name: "custom", baseUrl: buildThermyProviderBaseUrl("prv_thermy_plan") },
+      apiKey: THERMY_MANAGED_SENTINEL_KEY,
+      model: "gpt-5.2-codex",
+      fetch: llmFetch,
+    });
+
+    try {
+      const turnRes = await engine.prompt("Summarize campaign throughput").result;
+      assert.equal(turnRes.stopReason, "end_turn");
+
+      // Critical: telemetry MUST already be recorded & queryable BEFORE engine.close()
+      await llmStore.flush();
+      assert.equal(llmStore.stats().writtenCount, 1);
+
+      const unrestrictedScope = { unrestricted: true as const, allowAudit: true };
+
+      // 1. Token & LLM Request Analytics: Total Tokens & Spend + Spend & Tokens by Run
+      const totals = await runAnalyticsQuery(
+        baseSql,
+        {
+          dataset: "llm_requests",
+          measures: [
+            { agg: "sum", field: "total_tokens", alias: "total_tokens" },
+            { agg: "sum", field: "cache_read_tokens", alias: "cache_read_tokens" },
+            { agg: "sum", field: "cost_usd", alias: "cost_usd" },
+            { agg: "count", alias: "requests" },
+          ],
+          groupBy: ["run_id", "model"],
+          filters: [],
+          orderBy: [],
+          limit: 10,
+          fromMs: nowMs - 3_600_000,
+          toMs: nowMs + 60_000,
+        },
+        unrestrictedScope,
+        { nowMs, modelSubscriptionCostWithApiPricing: true },
+      );
+      assert.equal(totals.rows.length, 1);
+      assert.equal(totals.rows[0]?.run_id, "thermy");
+      assert.equal(totals.rows[0]?.model, "gpt-5.2-codex");
+      assert.equal(totals.rows[0]?.total_tokens, 500);
+      assert.equal(totals.rows[0]?.cache_read_tokens, 120);
+      assert.equal(totals.rows[0]?.requests, 1);
+      assert.ok(Number(totals.rows[0]?.cost_usd) > 0, "expected modeled USD cost for Thermy call");
+
+      // 2. Last 20 LLM Requests (Explorer query with content preview & payload capture)
+      const logs = await telemetryStore.queryLogs(
+        {
+          q: "source:llm_request",
+          sources: ["llm_request"],
+          limit: 20,
+          includeContentPreview: true,
+          fromMs: nowMs - 3_600_000,
+          toMs: nowMs + 60_000,
+        },
+        unrestrictedScope,
+      );
+      assert.equal(logs.entries.length, 1);
+      assert.equal(logs.entries[0]?.runId, "thermy");
+      assert.equal(logs.entries[0]?.modelId, "gpt-5.2-codex");
+      assert.match(String(logs.entries[0]?.contentPreview ?? ""), /Throughput improved by 14%/);
+    } finally {
+      await engine.close();
+      await llmStore.close();
+    }
+    // Closing the engine must NOT double-record the already-recorded turn
+    assert.equal(llmStore.stats().writtenCount, 1);
   });
 });

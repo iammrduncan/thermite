@@ -368,6 +368,36 @@ function validateThermyPluginRequest(
     return { actionName: "thermy.ui_command_result", parsedInput: body };
   }
 
+  const pageGetParams =
+    method === "GET" ? matchRouteParams("/v1/plugins/thermy/pages/:id", path) : null;
+  if (pageGetParams) {
+    return {
+      actionName: "thermy.pages_get",
+      parsedInput: { ...pageGetParams, ...(body as object) },
+    };
+  }
+  const pageDataParams =
+    method === "GET" ? matchRouteParams("/v1/plugins/thermy/pages/:id/data", path) : null;
+  if (pageDataParams) {
+    return {
+      actionName: "thermy.pages_data",
+      parsedInput: { ...pageDataParams, ...(body as object) },
+    };
+  }
+  for (const [suffix, actionName] of [
+    ["allow", "thermy.pages_allow"],
+    ["tick", "thermy.pages_tick"],
+    ["restore", "thermy.pages_restore"],
+    ["saved", "thermy.pages_saved"],
+    ["say", "thermy.pages_say"],
+  ] as const) {
+    const p =
+      method === "POST" ? matchRouteParams(`/v1/plugins/thermy/pages/:id/${suffix}`, path) : null;
+    if (p) {
+      return { actionName, parsedInput: { ...p, ...(body as object) } };
+    }
+  }
+
   for (const def of Object.values(THERMY_PLUGIN_ACTIONS)) {
     if (def.http.method !== method) continue;
     const params = matchRouteParams(def.http.path, path);
@@ -2187,6 +2217,266 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       );
     } finally {
       store.dispose();
+    }
+  });
+
+  it("intercepts internal /pages/<id> & library:<id> links, extracts saved page cards, and loads pages in-app", async () => {
+    // 1. parseThermyInternalLink covers relative, hash, library:, same-origin, and internal routes while rejecting external/unsafe links
+    assert.deepEqual(ThermyUiClient.parseThermyInternalLink("/pages/abc123def456"), {
+      kind: "page",
+      id: "abc123def456",
+    });
+    assert.deepEqual(ThermyUiClient.parseThermyInternalLink("/pages/abc123def456?version=2"), {
+      kind: "page",
+      id: "abc123def456",
+      version: 2,
+    });
+    assert.deepEqual(ThermyUiClient.parseThermyInternalLink("#/pages/abc123def456"), {
+      kind: "page",
+      id: "abc123def456",
+    });
+    assert.deepEqual(ThermyUiClient.parseThermyInternalLink("library:abc123def456"), {
+      kind: "page",
+      id: "abc123def456",
+    });
+    assert.deepEqual(
+      ThermyUiClient.parseThermyInternalLink(
+        "https://lab.example.com/pages/abc123def456?v=3",
+        "https://lab.example.com",
+      ),
+      { kind: "page", id: "abc123def456", version: 3 },
+    );
+    assert.equal(
+      ThermyUiClient.parseThermyInternalLink(
+        "https://evil.example.com/pages/abc123def456",
+        "https://lab.example.com",
+      ),
+      null,
+    );
+    assert.deepEqual(ThermyUiClient.parseThermyInternalLink("/runs/run_42?tab=results"), {
+      kind: "route",
+      hash: "#/runs/run_42?tab=results",
+    });
+    assert.equal(ThermyUiClient.parseThermyInternalLink("https://example.com"), null);
+    assert.equal(ThermyUiClient.parseThermyInternalLink("//evil.example/pages/abc"), null);
+    assert.equal(ThermyUiClient.parseThermyInternalLink("/api/pages/abc"), null);
+    assert.equal(ThermyUiClient.parseThermyInternalLink("javascript:alert(1)"), null);
+
+    // 2. normalizeThermyMarkdownLinks rewrites library images & page links outside code blocks only
+    const normalized = ThermyUiClient.normalizeThermyMarkdownLinks(
+      [
+        "See [Report](library:abc123def456) and ![Plot](library:img999).",
+        "Also [Same Host](https://lab.example.com/pages/xyz789) and [Run](#/runs/run_1).",
+        "```md",
+        "[Code](library:untouched123)",
+        "```",
+        "Inline `[Raw](library:untouched456)` stays verbatim.",
+      ].join("\n"),
+      "https://lab.example.com",
+    );
+    assert.match(normalized, /\[Report\]\(\/pages\/abc123def456\)/);
+    assert.match(normalized, /!\[Plot\]\(\/v1\/plugins\/thermy\/library\/img999\)/);
+    assert.match(normalized, /\[Same Host\]\(\/pages\/xyz789\)/);
+    assert.match(normalized, /\[Run\]\(\/runs\/run_1\)/);
+    assert.match(normalized, /\[Code\]\(library:untouched123\)/);
+    assert.match(normalized, /`\[Raw\]\(library:untouched456\)`/);
+
+    // 3. extractSavedPagesFromSteps parses pages_write / pages_edit / pages_html and dedupes to newest version
+    const extracted = ThermyUiClient.extractSavedPagesFromSteps([
+      {
+        type: "tool",
+        id: "t1",
+        name: "pages_write",
+        done: true,
+        output:
+          'Saved "V100 \\"Flash\\" Analysis" as library:pg111222333, version 1. The owner sees a card here that opens it.',
+      },
+      {
+        type: "tool",
+        id: "t2",
+        name: "pages_edit",
+        done: true,
+        output:
+          'Saved "V100 \\"Flash\\" Analysis" as library:pg111222333, version 2. The owner sees a card here.',
+      },
+      {
+        type: "tool",
+        id: "t3",
+        name: "pages_html",
+        done: true,
+        output: 'Saved "Live Chart" as library:ht999888777, version 1. The owner sees a card here.',
+      },
+      {
+        type: "tool",
+        id: "t4",
+        name: "pages_write",
+        done: true,
+        error: true,
+        output: 'Saved "Broken" as library:bad000, version 1.',
+      },
+    ]);
+    assert.deepEqual(extracted, [
+      { id: "pg111222333", title: 'V100 "Flash" Analysis', version: 2, isHtml: false },
+      { id: "ht999888777", title: "Live Chart", version: 1, isHtml: true },
+    ]);
+
+    // 4. findMarkdownTaskLines ignores fenced code blocks
+    assert.deepEqual(
+      ThermyUiClient.findMarkdownTaskLines(
+        "# Tasks\n- [ ] One\n```\n- [ ] Not a task\n```\n1. [x] Two\n",
+      ),
+      [1, 5],
+    );
+    assert.equal(
+      ThermyUiClient.isLikelyPageLibraryItem({ name: "report.md", type: "text/markdown" }),
+      true,
+    );
+    assert.equal(
+      ThermyUiClient.isLikelyPageLibraryItem({ name: "plot.png", type: "image/png" }),
+      false,
+    );
+
+    // 5. Real Magnesium Markdown + Workbench rendering: internal /pages/<id> renders as <a href="/pages/...">
+    //    (NOT Streamdown's external-link <button>) AND turns with pages_write render clickable Page Cards.
+    const pluginCalls: RecordedPluginCall[] = [];
+    const tabs: Array<{ id: string; render: (ctx: unknown) => React.ReactElement }> = [];
+    const rt = {
+      React,
+      ReactDOM,
+      magnesium: {
+        parts: mgParts,
+        primitives: mgPrimitives,
+        loadChat: async () => mgChat,
+      },
+      brand: { Thermy: thermyBrand },
+      client: {
+        call: async () => ({ providers: [] }),
+        callPlugin: async (method: string, path: string, body?: unknown) => {
+          const checked = validateThermyPluginRequest(method, path, body);
+          pluginCalls.push({
+            method,
+            path,
+            body: checked.parsedInput,
+            rawBody: body,
+            actionName: checked.actionName,
+          });
+          if (checked.actionName === "thermy.pages_get") {
+            const id = (checked.parsedInput as { id: string }).id;
+            return {
+              page: {
+                id,
+                title: "Benchmark Findings",
+                type: id === "ht999888777" ? "text/html" : "text/markdown",
+                text: id === "ht999888777" ? "<h1>Chart</h1>" : "# Findings\n\n- [ ] Check p95",
+                n: 2,
+                at: "2026-12-24T05:00:00.000Z",
+                versions: [
+                  { n: 2, title: "Benchmark Findings", at: "2026-12-24T05:00:00.000Z" },
+                  { n: 1, title: "Benchmark Findings", at: "2026-12-24T04:00:00.000Z" },
+                ],
+                source: "pages",
+              },
+            };
+          }
+          if (checked.actionName === "thermy.pages_data") {
+            return { data: null, at: null, waiting: true };
+          }
+          if (checked.actionName === "thermy.pages_allow") return { ok: true };
+          if (checked.actionName === "thermy.pages_tick") return { n: 3 };
+          if (checked.actionName === "thermy.pages_restore") return { ok: true };
+          if (checked.actionName === "thermy.pages_say") return { ok: true };
+          return {};
+        },
+      },
+      registerTab: (spec: { id: string; render: (ctx: unknown) => React.ReactElement }) => {
+        tabs.push(spec);
+        return () => {};
+      },
+      registerSlot: () => () => {},
+    };
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      const mdPage = (await store.openPage("pg111222333")) as { id: string; title: string };
+      assert.equal(mdPage.id, "pg111222333");
+      assert.equal(store.getState().openPageId, "pg111222333");
+      assert.equal(store.getState().pageLoading, false);
+
+      await store.tickPageTask("pg111222333", { n: 2, line: 2, done: true });
+      await store.restorePageVersion("pg111222333", 1);
+
+      await store.openPage("ht999888777");
+      assert.equal(store.getState().pageDataWaiting, true);
+      await store.allowPageData("ht999888777", 2);
+      await store.sayFromPage("ht999888777", "Summarize this chart");
+
+      store.closePage();
+      assert.equal(store.getState().openPageId, "");
+      assert.equal(store.getState().pageDetail, null);
+      assert.ok(pluginCalls.some((c) => c.actionName === "thermy.pages_get"));
+      assert.ok(pluginCalls.some((c) => c.actionName === "thermy.pages_tick"));
+      assert.ok(pluginCalls.some((c) => c.actionName === "thermy.pages_restore"));
+      assert.ok(pluginCalls.some((c) => c.actionName === "thermy.pages_allow"));
+      assert.ok(pluginCalls.some((c) => c.actionName === "thermy.pages_say"));
+    } finally {
+      store.dispose();
+    }
+
+    // Verify MarkdownLink renders internal /pages/<id> as <a href="/pages/..."> when rendered via chatMod.Markdown
+    const Markdown = mgChat.Markdown as React.ComponentType<Record<string, unknown>>;
+    const renderedLinkHtml = renderToStaticMarkup(
+      createElement(
+        Markdown,
+        { mode: "static", onInternalLink: () => {} },
+        ThermyUiClient.normalizeThermyMarkdownLinks(
+          "Read [Benchmark Findings](/pages/pg111222333)",
+        ),
+      ),
+    );
+    assert.match(renderedLinkHtml, /<a href="\/pages\/pg111222333"[^>]*>Benchmark Findings<\/a>/);
+    assert.doesNotMatch(renderedLinkHtml, /<button[^>]*>Benchmark Findings<\/button>/);
+
+    // Verify Workbench renders BOTH the inline Page Card AND internal <a href="/pages/..."> link for a turn that wrote a page
+    const wbCase = makeMockRuntime({
+      sessionGetHandler: (sid: string) => ({
+        id: sid,
+        title: "Page Session",
+        updatedAt: "2026-12-24T05:00:00.000Z",
+        current: true,
+        turns: [
+          {
+            id: "turn_page_1",
+            userText: "Write up a benchmark report",
+            steps: [
+              {
+                type: "tool",
+                id: "tool_pg_1",
+                name: "pages_write",
+                done: true,
+                output:
+                  'Saved "Benchmark Findings" as library:pg111222333, version 2. The owner sees a card here that opens it.',
+              },
+            ],
+            reply: "I wrote [Benchmark Findings](/pages/pg111222333) covering the p95 regression.",
+            done: true,
+          },
+        ],
+      }),
+    });
+    const unregister = ThermyUiClient.registerThermyUi(wbCase.rt);
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const wbTab = wbCase.tabs.get("thermy");
+      assert.ok(wbTab);
+      const wbHtml = renderToStaticMarkup(
+        wbTab.render({ client: MOCK_CLIENT, pluginId: "thermy", navigate: () => {} }),
+      );
+      assert.match(wbHtml, /data-testid="thermy-page-card"/);
+      assert.match(wbHtml, /data-page-id="pg111222333"/);
+      assert.match(wbHtml, /Benchmark Findings/);
+      assert.match(wbHtml, /Page · v2/);
+    } finally {
+      unregister();
     }
   });
 });

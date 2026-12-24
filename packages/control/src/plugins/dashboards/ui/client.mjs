@@ -285,8 +285,12 @@ export function formatDimensionValue(dim, raw, labelMaps) {
   if (dim === "machine_id" && labelMaps?.machineNameById?.[s]) {
     return labelMaps.machineNameById[s];
   }
-  if (dim === "run_id" && labelMaps?.runNameById?.[s]) {
-    return labelMaps.runNameById[s];
+  if (dim === "run_id") {
+    if (labelMaps?.runNameById?.[s]) return labelMaps.runNameById[s];
+    if (s === "thermy") return "Thermy";
+  }
+  if (dim === "role" && s === "thermy") {
+    return "Thermy";
   }
   if (dim === "campaign_id" && labelMaps?.campaignNameById?.[s]) {
     return labelMaps.campaignNameById[s];

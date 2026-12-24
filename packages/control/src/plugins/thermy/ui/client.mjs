@@ -264,7 +264,229 @@ const BASE_THERMY_TOOL_LABELS = {
     done: "Listed web providers",
     failed: "Could not list web providers",
   },
+  pages_write: {
+    doing: "Writing page",
+    done: "Wrote page",
+    failed: "Could not write page",
+    gist: (i) => i?.title,
+  },
+  pages_edit: {
+    doing: "Editing page",
+    done: "Edited page",
+    failed: "Could not edit page",
+    gist: (i) => i?.id,
+  },
+  pages_html: {
+    doing: "Building interactive page",
+    done: "Built interactive page",
+    failed: "Could not build page",
+    gist: (i) => i?.title,
+  },
+  pages_data: {
+    doing: "Updating page data",
+    done: "Updated page data",
+    failed: "Could not update page data",
+    gist: (i) => i?.id,
+  },
 };
+
+const THERMY_PAGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const INTERNAL_APP_ROUTE_RE =
+  /^\/(home|runs|compute|knowledge|explorer|campaigns|setup|profile|plugins)(?:\/|$|\?)/;
+const SAVED_PAGE_TOOL_RE = /^(?:thermite_)?pages_(write|edit|html)$/;
+const SAVED_PAGE_OUTPUT_RE =
+  /^Saved\s+"((?:\\.|[^"\\])+)"\s+as\s+library:([A-Za-z0-9_-]{1,64}),\s+version\s+(\d+)/;
+const MARKDOWN_CODE_SEGMENT_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
+const LIBRARY_PAGE_EXT_RE = /\.(md|markdown|html?|txt|json|csv|ya?ml|log|xml|sql|toml|ini|conf)$/i;
+
+export function parseThermyInternalLink(href, origin) {
+  const raw = typeof href === "string" ? href.trim() : "";
+  if (!raw) return null;
+
+  if (raw.startsWith("library:")) {
+    const id = raw.slice("library:".length).trim();
+    return THERMY_PAGE_ID_RE.test(id) ? { kind: "page", id } : null;
+  }
+
+  let candidate = raw;
+  if (/^https?:\/\//i.test(candidate)) {
+    if (!origin) return null;
+    try {
+      const parsedUrl = new URL(candidate);
+      if (parsedUrl.origin !== origin) return null;
+      candidate = `${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+    } catch {
+      return null;
+    }
+  }
+
+  if (candidate.startsWith("#/")) {
+    candidate = candidate.slice(1);
+  }
+  if (!candidate.startsWith("/") || candidate.startsWith("//") || candidate.startsWith("/api/")) {
+    return null;
+  }
+
+  let pathname = candidate;
+  let search = "";
+  const qIdx = candidate.indexOf("?");
+  const hIdx = candidate.indexOf("#");
+  const cut =
+    qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : qIdx >= 0 ? qIdx : hIdx >= 0 ? hIdx : -1;
+  if (cut >= 0) {
+    pathname = candidate.slice(0, cut);
+    if (qIdx >= 0 && (hIdx < 0 || qIdx < hIdx)) {
+      search = candidate.slice(qIdx, hIdx >= 0 ? hIdx : undefined);
+    }
+  }
+
+  const pageMatch = /^\/(?:pages|library)\/([^/?#]+)\/?$/.exec(pathname);
+  if (pageMatch) {
+    let decoded = pageMatch[1];
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      return null;
+    }
+    if (!THERMY_PAGE_ID_RE.test(decoded)) return null;
+    let version;
+    if (search) {
+      const sp = new URLSearchParams(search);
+      const rawVer = sp.get("version") ?? sp.get("v");
+      if (rawVer) {
+        const n = Number(rawVer);
+        if (Number.isInteger(n) && n >= 1) version = n;
+      }
+    }
+    return { kind: "page", id: decoded, ...(version !== undefined ? { version } : {}) };
+  }
+
+  if (INTERNAL_APP_ROUTE_RE.test(pathname)) {
+    const routeRest = `${pathname}${search}`;
+    return { kind: "route", hash: `#${routeRest}` };
+  }
+
+  return null;
+}
+
+export function normalizeThermyMarkdownLinks(text, origin) {
+  const src = String(text ?? "");
+  if (!src) return "";
+  const segments = src.split(MARKDOWN_CODE_SEGMENT_RE);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      let out = seg;
+      // 1. Library images: ![alt](library:<id>) -> authenticated Thermy library image endpoint
+      out = out.replace(
+        /!\[([^\]]*)\]\(library:([A-Za-z0-9_-]{1,64})\)/g,
+        (_m, alt, id) => `![${alt}](/v1/plugins/thermy/library/${encodeURIComponent(id)})`,
+      );
+      // 2. Library page links: [label](library:<id>) -> /pages/<id> so MarkdownLink intercepts it
+      out = out.replace(
+        /(^|[^!])\[([^\]]+)\]\(library:([A-Za-z0-9_-]{1,64})\)/g,
+        (_m, lead, label, id) => `${lead}[${label}](/pages/${encodeURIComponent(id)})`,
+      );
+      // 3. Hash page links: [label](#/pages/<id>) -> /pages/<id>
+      out = out.replace(
+        /(^|[^!])\[([^\]]+)\]\(#\/(pages\/[A-Za-z0-9_-]{1,64}(?:\?[^)\s]*)?)\)/g,
+        (_m, lead, label, rest) => `${lead}[${label}](/${rest})`,
+      );
+      // 4. Hash internal app routes: [label](#/runs/...) -> /runs/...
+      out = out.replace(
+        /(^|[^!])\[([^\]]+)\]\(#\/((?:home|runs|compute|knowledge|explorer|campaigns|setup|profile|plugins)(?:\/[^)\s]*)?)\)/g,
+        (_m, lead, label, rest) => `${lead}[${label}](/${rest})`,
+      );
+      // 5. Same-origin absolute /pages/<id> links -> /pages/<id>
+      if (origin) {
+        out = out.replace(
+          /(^|[^!])\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+          (full, lead, label, urlStr) => {
+            const parsed = parseThermyInternalLink(urlStr, origin);
+            if (!parsed) return full;
+            if (parsed.kind === "page") {
+              const ver = parsed.version ? `?version=${parsed.version}` : "";
+              return `${lead}[${label}](/pages/${encodeURIComponent(parsed.id)}${ver})`;
+            }
+            return `${lead}[${label}](${parsed.hash.slice(1)})`;
+          },
+        );
+      }
+      return out;
+    })
+    .join("");
+}
+
+export function extractSavedPagesFromSteps(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return [];
+  const byId = new Map();
+  for (const raw of steps) {
+    if (!raw || typeof raw !== "object") continue;
+    const step = normalizeTraceStep(raw);
+    if (step?.type !== "tool" || step.error) continue;
+    const toolMatch = SAVED_PAGE_TOOL_RE.exec(step.name || "");
+    if (!toolMatch) continue;
+    const output = typeof step.output === "string" ? step.output.trim() : "";
+    const savedMatch = SAVED_PAGE_OUTPUT_RE.exec(output);
+    if (!savedMatch) continue;
+    let title = savedMatch[1];
+    try {
+      title = JSON.parse(`"${savedMatch[1]}"`);
+    } catch {
+      // Keep raw captured title if JSON unescape fails.
+    }
+    const id = savedMatch[2];
+    const version = Number(savedMatch[3]) || 1;
+    const prev = byId.get(id);
+    byId.set(id, {
+      id,
+      title,
+      version,
+      isHtml: toolMatch[1] === "html" || Boolean(prev?.isHtml),
+    });
+  }
+  return Array.from(byId.values());
+}
+
+export function isLikelyPageLibraryItem(item) {
+  if (!item || typeof item !== "object") return false;
+  const mime = String(item.type || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (mime.startsWith("image/") || mime === "application/pdf") return false;
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/x-yaml" ||
+    mime === "application/yaml"
+  ) {
+    return true;
+  }
+  return LIBRARY_PAGE_EXT_RE.test(String(item.name || ""));
+}
+
+const MARKDOWN_TASK_LINE_RE = /^(\s*(?:[-*+]|\d+[.)])\s+\[)[ xX](\])/;
+
+export function findMarkdownTaskLines(text) {
+  const lines = String(text ?? "").split("\n");
+  const out = [];
+  let fence = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      if (!fence) fence = { marker, len: fenceMatch[1].length };
+      else if (fence.marker === marker && fenceMatch[1].length >= fence.len) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    if (MARKDOWN_TASK_LINE_RE.test(line)) out.push(i);
+  }
+  return out;
+}
 
 export const THERMY_TOOL_LABELS = Object.fromEntries(
   Object.entries(BASE_THERMY_TOOL_LABELS).flatMap(([k, v]) => [
@@ -887,6 +1109,29 @@ export function createThermyApi(rt) {
     libraryDelete: (itemId) =>
       callThermy(rt, "DELETE", `/v1/plugins/thermy/library/${encodeURIComponent(itemId)}`),
     libraryUpload: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/library/upload", input),
+    pageGet: (pageId, opts) =>
+      callThermy(
+        rt,
+        "GET",
+        `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}`,
+        opts?.version ? { version: opts.version } : undefined,
+      ),
+    pageData: (pageId, n) =>
+      callThermy(rt, "GET", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/data`, { n }),
+    pageAllow: (pageId, n) =>
+      callThermy(rt, "POST", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/allow`, { n }),
+    pageTick: (pageId, input) =>
+      callThermy(rt, "POST", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/tick`, input),
+    pageRestore: (pageId, n) =>
+      callThermy(rt, "POST", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/restore`, {
+        n,
+      }),
+    pageSaved: (pageId, input) =>
+      callThermy(rt, "POST", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/saved`, input),
+    pageSay: (pageId, text) =>
+      callThermy(rt, "POST", `/v1/plugins/thermy/pages/${encodeURIComponent(pageId)}/say`, {
+        text,
+      }),
     botPluginsList: () => callThermy(rt, "GET", "/v1/plugins/thermy/bot-plugins"),
     botPluginsSetEnabled: (pluginId, enabled) =>
       callThermy(
@@ -1154,6 +1399,8 @@ const ICONS = {
       ],
       cls,
     ),
+  download: (h, cls = "size-3.5") =>
+    svgIcon(h, ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3"], cls),
 };
 
 // =============================================================================
@@ -1173,6 +1420,7 @@ export function createThermyStore(rt) {
   let uiContextTimer = null;
   let lastUiContextHash = "";
   let overlaySyncSeq = 0;
+  let pageLoadSeq = 0;
   let guidedDraftHandler = null;
   let cornerCloser = null;
   let disposed = false;
@@ -1227,6 +1475,13 @@ export function createThermyStore(rt) {
     botPlugins: [],
     streamingSessionId: "",
     sendingError: "",
+    openPageId: "",
+    openPageVersion: null,
+    pageDetail: null,
+    pageLoading: false,
+    pageError: "",
+    pageDataWaiting: false,
+    pageBusy: false,
   };
 
   function emit() {
@@ -2652,8 +2907,121 @@ export function createThermyStore(rt) {
     });
   }
 
+  async function openPage(pageId, version) {
+    const cleanId = String(pageId ?? "").trim();
+    if (!cleanId) return null;
+    const seq = ++pageLoadSeq;
+    const targetVer = typeof version === "number" && version >= 1 ? version : null;
+    update((prev) => ({
+      ...prev,
+      openPageId: cleanId,
+      openPageVersion: targetVer,
+      pageDetail: prev.pageDetail?.id === cleanId ? prev.pageDetail : null,
+      pageLoading: true,
+      pageError: "",
+      pageDataWaiting: false,
+    }));
+    try {
+      const res = await api.pageGet(cleanId, targetVer ? { version: targetVer } : undefined);
+      if (seq !== pageLoadSeq) return null;
+      const page = res?.page ?? res ?? null;
+      update({
+        pageDetail: page,
+        openPageVersion: page?.n ?? targetVer,
+        pageLoading: false,
+        pageError: "",
+      });
+      if (page?.type === "text/html" && page?.source === "pages" && page?.n) {
+        try {
+          const snap = await api.pageData(page.id, page.n);
+          if (seq === pageLoadSeq) {
+            update({ pageDataWaiting: Boolean(snap?.waiting) });
+          }
+        } catch {
+          // Ignore transient data status probe errors.
+        }
+      }
+      return page;
+    } catch (e) {
+      if (seq !== pageLoadSeq) return null;
+      update({ pageLoading: false, pageError: errMsg(e) });
+      return null;
+    }
+  }
+
+  function closePage() {
+    pageLoadSeq += 1;
+    update({
+      openPageId: "",
+      openPageVersion: null,
+      pageDetail: null,
+      pageLoading: false,
+      pageError: "",
+      pageDataWaiting: false,
+      pageBusy: false,
+    });
+  }
+
+  async function tickPageTask(pageId, input) {
+    update({ pageBusy: true, pageError: "" });
+    try {
+      await api.pageTick(pageId, input);
+      await openPage(pageId);
+      return true;
+    } catch (e) {
+      update({ pageError: errMsg(e) });
+      return false;
+    } finally {
+      update({ pageBusy: false });
+    }
+  }
+
+  async function restorePageVersion(pageId, version) {
+    update({ pageBusy: true, pageError: "" });
+    try {
+      await api.pageRestore(pageId, version);
+      await openPage(pageId);
+      return true;
+    } catch (e) {
+      update({ pageError: errMsg(e) });
+      return false;
+    } finally {
+      update({ pageBusy: false });
+    }
+  }
+
+  async function allowPageData(pageId, version) {
+    update({ pageBusy: true, pageError: "" });
+    try {
+      await api.pageAllow(pageId, version);
+      const snap = await api.pageData(pageId, version);
+      update({ pageDataWaiting: Boolean(snap?.waiting) });
+      return snap;
+    } catch (e) {
+      update({ pageError: errMsg(e) });
+      return null;
+    } finally {
+      update({ pageBusy: false });
+    }
+  }
+
+  async function sayFromPage(pageId, text) {
+    update({ pageBusy: true, pageError: "" });
+    try {
+      await api.pageSay(pageId, text);
+      void refreshSessions();
+      return true;
+    } catch (e) {
+      update({ pageError: errMsg(e) });
+      return false;
+    } finally {
+      update({ pageBusy: false });
+    }
+  }
+
   function dispose() {
     disposed = true;
+    pageLoadSeq += 1;
     guidedDraftHandler = null;
     cornerCloser = null;
     cancelUiContextPush();
@@ -2703,6 +3071,12 @@ export function createThermyStore(rt) {
     uploadFile,
     deleteLibraryItem,
     toggleBotPlugin,
+    openPage,
+    closePage,
+    tickPageTask,
+    restorePageVersion,
+    allowPageData,
+    sayFromPage,
     dispose,
   };
 }
@@ -2889,23 +3263,92 @@ function makeSharedUi(rt, store) {
     );
   }
 
-  function MarkdownText({ text, chatMod }) {
+  function MarkdownText({ text, chatMod, navigate, markdownComponents }) {
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
+    const normalized = normalizeThermyMarkdownLinks(text, origin);
+    const onInternalLink = (href, event) => {
+      const parsed = parseThermyInternalLink(href, origin);
+      if (!parsed) return;
+      event.preventDefault();
+      if (parsed.kind === "page") {
+        void store.openPage(parsed.id, parsed.version);
+        return;
+      }
+      if (parsed.kind === "route") {
+        if (navigate) {
+          navigate(parsed.hash);
+        } else if (typeof window !== "undefined") {
+          window.location.hash = parsed.hash;
+        }
+      }
+    };
     if (chatMod?.Markdown) {
-      return h(chatMod.Markdown, { mode: "static" }, text);
+      return h(
+        chatMod.Markdown,
+        {
+          mode: "static",
+          onInternalLink,
+          ...(markdownComponents ? { components: markdownComponents } : {}),
+        },
+        normalized,
+      );
     }
     return h(
       "div",
       { className: "whitespace-pre-wrap text-sm leading-relaxed text-foreground" },
-      text,
+      normalized,
     );
   }
 
-  function TurnsStream({ turns, chatMod }) {
+  function SavedPageCard({ page }) {
+    return h(
+      "button",
+      {
+        type: "button",
+        "data-testid": "thermy-page-card",
+        "data-page-id": page.id,
+        onClick: () => void store.openPage(page.id),
+        className:
+          "flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border border-border bg-card px-3 py-2 text-left transition-colors hover:bg-chosen/60 focus-visible:ring-2 focus-visible:ring-ring",
+      },
+      h(
+        "span",
+        { className: "flex min-w-0 items-center gap-2.5" },
+        h(
+          "span",
+          {
+            className:
+              "inline-flex size-7 shrink-0 items-center justify-center rounded-sm border border-border bg-surface-header text-soft",
+          },
+          ICONS.fileText(h, "size-3.5"),
+        ),
+        h(
+          "span",
+          { className: "flex min-w-0 flex-col gap-0.5" },
+          h("span", { className: "truncate text-xs font-medium text-foreground" }, page.title),
+          h(
+            "span",
+            { className: "font-mono text-[11px] text-quiet" },
+            `${page.isHtml ? "Interactive page" : "Page"} · v${page.version}`,
+          ),
+        ),
+      ),
+      h(
+        "span",
+        { className: "inline-flex shrink-0 items-center gap-1 text-xs font-medium text-soft" },
+        "Open",
+        ICONS.chevronRight(h, "size-3.5"),
+      ),
+    );
+  }
+
+  function TurnsStream({ turns, chatMod, navigate }) {
     return h(
       Fragment,
       null,
-      ...(turns ?? []).map((turn) =>
-        h(
+      ...(turns ?? []).map((turn) => {
+        const savedPages = extractSavedPagesFromSteps(turn.steps);
+        return h(
           Fragment,
           { key: turn.id },
           turn.userText &&
@@ -2990,7 +3433,13 @@ function makeSharedUi(rt, store) {
                       h(
                         "div",
                         { className: "min-w-0 text-sm leading-relaxed text-foreground" },
-                        h(MarkdownText, { text: turn.reply, chatMod }),
+                        h(MarkdownText, { text: turn.reply, chatMod, navigate }),
+                      ),
+                    savedPages.length > 0 &&
+                      h(
+                        "div",
+                        { className: "flex flex-col gap-1.5" },
+                        ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
                       ),
                     !turn.reply &&
                       !turn.done &&
@@ -3013,15 +3462,519 @@ function makeSharedUi(rt, store) {
                   turn.steps &&
                     turn.steps.length > 0 &&
                     h(CollapsedTrace, { steps: turn.steps, chatMod }),
-                  turn.reply && h(MarkdownText, { text: turn.reply, chatMod }),
+                  turn.reply && h(MarkdownText, { text: turn.reply, chatMod, navigate }),
+                  savedPages.length > 0 &&
+                    h(
+                      "div",
+                      { className: "flex flex-col gap-1.5" },
+                      ...savedPages.map((pg) => h(SavedPageCard, { key: pg.id, page: pg })),
+                    ),
                   !turn.reply &&
                     !turn.done &&
                     h("span", { className: "text-xs text-quiet" }, "Thinking…"),
                   turn.error && h(M.Wrong, { said: turn.error }),
                 )),
-        ),
+        );
+      }),
+    );
+  }
+
+  let nextPageViewerHostId = 0;
+  const pageViewerHostIds = [];
+  const pageViewerHostListeners = new Set();
+  function registerPageViewerHost(id) {
+    pageViewerHostIds.push(id);
+    for (const fn of pageViewerHostListeners) fn();
+    return () => {
+      const idx = pageViewerHostIds.indexOf(id);
+      if (idx >= 0) pageViewerHostIds.splice(idx, 1);
+      for (const fn of pageViewerHostListeners) fn();
+    };
+  }
+
+  function ThermyPageViewerDialog({ navigate }) {
+    const state = useThermyState();
+    const chatMod = useChatModule();
+    const [copied, setCopied] = useState(false);
+    const [frameError, setFrameError] = useState("");
+    const [pendingSay, setPendingSay] = useState(null);
+    const shellRef = useRef(null);
+    const portRef = useRef(null);
+
+    const open = Boolean(state.openPageId);
+    const page = state.pageDetail;
+    const isHtml = Boolean(page && page.type === "text/html" && page.source === "pages");
+    const isMarkdown = Boolean(page && page.type === "text/markdown");
+    const versions = Array.isArray(page?.versions) ? page.versions : [];
+    const latestVersion = versions[0]?.n ?? page?.n ?? 1;
+    const isLatest = !page || page.n === latestVersion;
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
+
+    useEffect(() => {
+      setFrameError("");
+      setPendingSay(null);
+      setCopied(false);
+    }, [page?.id, page?.n]);
+
+    // Host MessageChannel bridge for sandboxed interactive HTML pages (fxpage protocol)
+    useEffect(() => {
+      if (!open || !isHtml || !page || typeof window === "undefined") {
+        portRef.current = null;
+        return undefined;
+      }
+      const currentPageId = page.id;
+      const currentVersion = page.n;
+
+      const onMessage = (event) => {
+        if (event.data?.fxpage !== 1) return;
+        const port = event.ports?.[0];
+        if (!port) return;
+        const shellWin = shellRef.current?.contentWindow;
+        if (!shellWin) return;
+        let expectedFrame = null;
+        try {
+          expectedFrame = shellWin.frames?.[0] ?? null;
+        } catch {
+          expectedFrame = null;
+        }
+        if (expectedFrame && event.source !== expectedFrame) return;
+
+        portRef.current = port;
+        port.onmessage = async (msg) => {
+          const payload = msg.data;
+          if (!payload || typeof payload !== "object") return;
+          const { id, op, args = [] } = payload;
+          const reply = (res) => {
+            try {
+              port.postMessage({ id, ...res });
+            } catch {
+              // Ignore closed port.
+            }
+          };
+          try {
+            if (op === "get" || op === "del" || op === "list") {
+              const out = await store.api.pageSaved(currentPageId, {
+                op,
+                key: String(args[0] ?? ""),
+              });
+              reply({ ok: true, value: out?.value ?? null });
+              return;
+            }
+            if (op === "set") {
+              await store.api.pageSaved(currentPageId, {
+                op: "set",
+                key: String(args[0] ?? ""),
+                value: String(args[1] ?? ""),
+              });
+              reply({ ok: true, value: null });
+              return;
+            }
+            if (op === "data") {
+              const snap = await store.api.pageData(currentPageId, currentVersion);
+              store.update({ pageDataWaiting: Boolean(snap?.waiting) });
+              reply({ ok: true, value: snap?.data ?? null });
+              return;
+            }
+            if (op === "say") {
+              const text = String(args[0] ?? "").trim();
+              if (!text || text.length > 4000 || text.startsWith("/")) {
+                reply({ ok: false, error: "A page cannot send that message." });
+                return;
+              }
+              setPendingSay({ text, resolve: reply });
+              return;
+            }
+            if (op === "open") {
+              const rawUrl = String(args[0] ?? "").trim();
+              const parsed = parseThermyInternalLink(rawUrl, origin);
+              if (parsed?.kind === "page") {
+                void store.openPage(parsed.id, parsed.version);
+                reply({ ok: true, value: null });
+                return;
+              }
+              if (parsed?.kind === "route") {
+                store.closePage();
+                if (navigate) navigate(parsed.hash);
+                else window.location.hash = parsed.hash;
+                reply({ ok: true, value: null });
+                return;
+              }
+              if (/^https?:\/\//i.test(rawUrl)) {
+                window.open(rawUrl, "_blank", "noopener,noreferrer");
+                reply({ ok: true, value: null });
+                return;
+              }
+              reply({ ok: false, error: "Blocked unsafe link protocol." });
+              return;
+            }
+            if (op === "error") {
+              const words = String(args[0] ?? "").trim();
+              if (words) setFrameError(words.slice(0, 500));
+              reply({ ok: true, value: null });
+              return;
+            }
+            reply({ ok: false, error: `Unsupported fxpage op "${String(op)}".` });
+          } catch (err) {
+            reply({ ok: false, error: errMsg(err) });
+          }
+        };
+      };
+
+      window.addEventListener("message", onMessage);
+      return () => {
+        window.removeEventListener("message", onMessage);
+        if (portRef.current) {
+          try {
+            portRef.current.close();
+          } catch {
+            // Ignore close errors.
+          }
+          portRef.current = null;
+        }
+      };
+    }, [open, isHtml, page?.id, page?.n, origin, navigate]);
+
+    const taskLines =
+      isMarkdown && page?.source === "pages" && isLatest ? findMarkdownTaskLines(page.text) : [];
+    const markdownComponents =
+      isMarkdown && page?.source === "pages" && isLatest
+        ? {
+            input: ({ type, checked, node }) => {
+              if (type !== "checkbox") return null;
+              const startLine = node?.position?.start?.line;
+              const directLine =
+                typeof startLine === "number" && startLine >= 1 ? startLine - 1 : -1;
+              const isChecked = Boolean(checked);
+              const canTick = (directLine >= 0 || taskLines.length > 0) && !state.pageBusy;
+              return h(
+                "button",
+                {
+                  type: "button",
+                  role: "checkbox",
+                  "data-thermy-task-checkbox": "true",
+                  "aria-checked": isChecked,
+                  "aria-label": isChecked ? "Mark task incomplete" : "Mark task complete",
+                  disabled: !canTick,
+                  onClick: (event) => {
+                    if (!canTick) return;
+                    let lineIdx = directLine;
+                    if (lineIdx < 0) {
+                      const root = event.currentTarget?.closest?.(
+                        '[data-testid="thermy-page-markdown-body"]',
+                      );
+                      if (root) {
+                        const boxes = Array.from(
+                          root.querySelectorAll('[data-thermy-task-checkbox="true"]'),
+                        );
+                        const boxIdx = boxes.indexOf(event.currentTarget);
+                        if (boxIdx >= 0 && boxIdx < taskLines.length) {
+                          lineIdx = taskLines[boxIdx];
+                        }
+                      }
+                    }
+                    if (lineIdx < 0) return;
+                    void store.tickPageTask(page.id, {
+                      n: page.n,
+                      line: lineIdx,
+                      done: !isChecked,
+                    });
+                  },
+                  className: `mr-1.5 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm border align-text-bottom transition-colors ${
+                    isChecked
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-edge bg-background text-transparent hover:border-foreground/60"
+                  }`,
+                },
+                isChecked ? ICONS.check(h, "size-3") : null,
+              );
+            },
+          }
+        : undefined;
+
+    const descriptionText = page
+      ? page.source === "library"
+        ? `Library file · ${page.name || page.id}`
+        : `${isHtml ? "Interactive HTML" : "Markdown"} · v${page.n}${page.at ? ` · Updated ${formatRelativeTime(page.at)}` : ""}`
+      : state.pageLoading
+        ? "Loading page…"
+        : undefined;
+
+    const downloadHref = page
+      ? `/v1/plugins/thermy/library/${encodeURIComponent(page.id)}`
+      : undefined;
+
+    return h(
+      M.ResponsiveDialog,
+      {
+        open,
+        onOpenChange: (nextOpen) => {
+          if (!nextOpen) store.closePage();
+        },
+        title: page?.title || (state.pageLoading ? "Opening page…" : "Page"),
+        description: descriptionText,
+        className: "sm:max-w-4xl",
+      },
+      h(
+        "div",
+        {
+          "data-testid": "thermy-page-viewer",
+          className: "flex flex-col gap-3",
+        },
+        page &&
+          h(
+            "div",
+            {
+              className:
+                "flex flex-wrap items-center justify-between gap-2 border-y border-border py-2",
+            },
+            h(
+              "div",
+              { className: "flex flex-wrap items-center gap-2" },
+              versions.length > 1 &&
+                h(
+                  M.Select,
+                  {
+                    "aria-label": "Page version",
+                    "data-testid": "thermy-page-version-select",
+                    value: String(page.n),
+                    disabled: state.pageLoading || state.pageBusy,
+                    onChange: (e) => {
+                      const nextN = Number(e.target.value);
+                      if (Number.isInteger(nextN) && nextN >= 1) {
+                        void store.openPage(page.id, nextN);
+                      }
+                    },
+                    className: "h-7 text-xs",
+                  },
+                  ...versions.map((v) =>
+                    h(
+                      P.NativeSelectOption,
+                      { key: v.n, value: String(v.n) },
+                      `v${v.n}${v.n === latestVersion ? " (latest)" : ""} · ${formatRelativeTime(v.at)}`,
+                    ),
+                  ),
+                ),
+              page.source === "pages" &&
+                !isLatest &&
+                h(
+                  P.Button,
+                  {
+                    type: "button",
+                    size: "xs",
+                    variant: "outline",
+                    "data-testid": "thermy-page-restore-btn",
+                    disabled: state.pageBusy,
+                    onClick: () => void store.restorePageVersion(page.id, page.n),
+                  },
+                  `Restore v${page.n}`,
+                ),
+            ),
+            h(
+              "div",
+              { className: "flex flex-wrap items-center gap-1.5" },
+              !isHtml &&
+                page.text &&
+                h(
+                  P.Button,
+                  {
+                    type: "button",
+                    size: "xs",
+                    variant: "ghost",
+                    onClick: () => {
+                      void navigator.clipboard?.writeText(page.text).catch(() => {});
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1800);
+                    },
+                    className: "gap-1 text-xs text-soft hover:text-foreground",
+                  },
+                  copied ? ICONS.check(h, "size-3") : ICONS.copy(h, "size-3"),
+                  copied ? "Copied" : "Copy",
+                ),
+              downloadHref &&
+                h(
+                  M.Act,
+                  {
+                    href: downloadHref,
+                    download: page.name || `${page.title}.${isHtml ? "html" : "md"}`,
+                    className: "h-7 gap-1 px-2 text-xs",
+                  },
+                  ICONS.download(h, "size-3"),
+                  "Download",
+                ),
+              h(
+                P.Button,
+                {
+                  type: "button",
+                  size: "xs",
+                  variant: "ghost",
+                  disabled: state.pageBusy,
+                  onClick: async () => {
+                    const id = page.id;
+                    store.closePage();
+                    await store.deleteLibraryItem(id);
+                  },
+                  className: "text-xs text-wrong",
+                },
+                "Delete",
+              ),
+            ),
+          ),
+        state.pageError && h(M.Wrong, { said: state.pageError }),
+        frameError && h(M.Wrong, { said: `Page script warning: ${frameError}` }),
+        isHtml &&
+          state.pageDataWaiting &&
+          h(
+            "div",
+            {
+              "data-testid": "thermy-page-data-allow-banner",
+              className:
+                "flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface-header px-3 py-2 text-xs",
+            },
+            h(
+              "span",
+              { className: "text-foreground" },
+              "Thermy sent updated data for this page. Allow this version to read it?",
+            ),
+            h(
+              P.Button,
+              {
+                type: "button",
+                size: "xs",
+                disabled: state.pageBusy,
+                onClick: async () => {
+                  const snap = await store.allowPageData(page.id, page.n);
+                  if (snap && portRef.current) {
+                    try {
+                      portRef.current.postMessage({ event: "data", value: snap.data ?? null });
+                    } catch {
+                      // Ignore closed port.
+                    }
+                  }
+                },
+              },
+              "Allow",
+            ),
+          ),
+        pendingSay &&
+          h(
+            "div",
+            {
+              "data-testid": "thermy-page-say-banner",
+              className:
+                "flex flex-col gap-2 rounded-md border border-border bg-surface-header px-3 py-2.5 text-xs",
+            },
+            h(
+              "span",
+              { className: "font-medium text-foreground" },
+              "This page wants to send a message to Thermy:",
+            ),
+            h(
+              "p",
+              {
+                className:
+                  "m-0 rounded-sm border border-border bg-background px-2.5 py-1.5 whitespace-pre-wrap text-foreground",
+              },
+              pendingSay.text,
+            ),
+            h(
+              "div",
+              { className: "flex items-center gap-2" },
+              h(
+                P.Button,
+                {
+                  type: "button",
+                  size: "xs",
+                  disabled: state.pageBusy,
+                  onClick: async () => {
+                    const draft = pendingSay;
+                    setPendingSay(null);
+                    const ok = await store.sayFromPage(page.id, draft.text);
+                    draft.resolve(ok ? { ok: true, value: null } : { ok: false, error: "Failed" });
+                  },
+                },
+                "Send to Thermy",
+              ),
+              h(
+                P.Button,
+                {
+                  type: "button",
+                  size: "xs",
+                  variant: "ghost",
+                  onClick: () => {
+                    const draft = pendingSay;
+                    setPendingSay(null);
+                    draft.resolve({ ok: false, error: "Cancelled by owner." });
+                  },
+                },
+                "Cancel",
+              ),
+            ),
+          ),
+        state.pageLoading && !page
+          ? h("div", { className: "py-8" }, h(M.Loading, { what: "Loading page" }))
+          : page
+            ? isHtml
+              ? h("iframe", {
+                  ref: shellRef,
+                  key: `${page.id}:v${page.n}`,
+                  "data-testid": "thermy-page-html-frame",
+                  title: page.title || "Interactive page",
+                  src: `/v1/plugins/thermy/pages/${encodeURIComponent(page.id)}/versions/${encodeURIComponent(String(page.n))}/shell`,
+                  className: "w-full rounded-md border border-border bg-background",
+                  style: { height: "62dvh", minHeight: 360 },
+                })
+              : isMarkdown
+                ? h(
+                    "article",
+                    {
+                      "data-testid": "thermy-page-markdown-body",
+                      className:
+                        "min-w-0 overflow-x-auto px-1 py-1 text-sm leading-relaxed text-foreground",
+                    },
+                    h(MarkdownText, {
+                      text: page.text,
+                      chatMod,
+                      navigate: (target) => {
+                        store.closePage();
+                        navigate?.(target);
+                      },
+                      markdownComponents,
+                    }),
+                  )
+                : h(
+                    "pre",
+                    {
+                      "data-testid": "thermy-page-text-body",
+                      className:
+                        "m-0 overflow-auto rounded-md border border-border bg-muted/60 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground",
+                      style: { maxHeight: "62dvh" },
+                    },
+                    page.text,
+                  )
+            : null,
       ),
     );
+  }
+
+  function ThermyPageViewerHost({ navigate }) {
+    const hostIdRef = useRef(0);
+    if (!hostIdRef.current) hostIdRef.current = ++nextPageViewerHostId;
+    const myId = hostIdRef.current;
+    const [, setTick] = useState(0);
+
+    useEffect(() => {
+      const onChange = () => setTick((n) => n + 1);
+      pageViewerHostListeners.add(onChange);
+      const unregister = registerPageViewerHost(myId);
+      return () => {
+        pageViewerHostListeners.delete(onChange);
+        unregister();
+      };
+    }, [myId]);
+
+    const isOwner = pageViewerHostIds.length === 0 || pageViewerHostIds[0] === myId;
+    if (!isOwner) return null;
+    return h(ThermyPageViewerDialog, { navigate });
   }
 
   // Neutral docked permission ask card (ZERO colored left borders)
@@ -3746,7 +4699,7 @@ function makeSharedUi(rt, store) {
         className: `mx-auto flex w-full ${maxW} flex-col gap-5 ${padX} ${compact ? "py-3" : "py-5"}`,
       },
       compactedNotice,
-      h(TurnsStream, { turns, chatMod }),
+      h(TurnsStream, { turns, chatMod, navigate }),
     );
 
     const effectiveOverlayScopeKind = scopeKind || state.overlayScopeKind;
@@ -3897,6 +4850,7 @@ function makeSharedUi(rt, store) {
     PermissionModeButton,
     FxbotComposer,
     ThermyChatPane,
+    ThermyPageViewerHost,
   };
 }
 
@@ -3907,7 +4861,8 @@ function makeSharedUi(rt, store) {
 function makeHomeSurface(rt, store, ui) {
   const { createElement: h, Fragment, useEffect } = rt.React;
   const M = rt.magnesium.parts;
-  const { useThermyState, useViewportWidth, ThermyAvatar, FxbotComposer } = ui;
+  const { useThermyState, useViewportWidth, ThermyAvatar, FxbotComposer, ThermyPageViewerHost } =
+    ui;
 
   function CompactRunList({ runs, blockedRunIds }) {
     if (!runs || runs.length === 0) {
@@ -4393,6 +5348,7 @@ function makeHomeSurface(rt, store, ui) {
           ),
         ),
       ),
+      h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
     );
   };
 }
@@ -4415,6 +5371,7 @@ function makeInboxScreen(rt, store, ui) {
     MarkdownText,
     PermissionCallCard,
     FxbotComposer,
+    ThermyPageViewerHost,
   } = ui;
 
   return function ThermyInboxScreen({ navigate }) {
@@ -5232,7 +6189,11 @@ function makeInboxScreen(rt, store, ui) {
                             className:
                               "flex flex-col gap-3 text-sm leading-relaxed text-foreground",
                           },
-                          h(MarkdownText, { text: selected.body || selected.preview, chatMod }),
+                          h(MarkdownText, {
+                            text: selected.body || selected.preview,
+                            chatMod,
+                            navigate,
+                          }),
                           selected.evidenceCode &&
                             h(
                               "div",
@@ -5332,7 +6293,11 @@ function makeInboxScreen(rt, store, ui) {
                                 "Open in Thermy",
                               ),
                             ),
-                            h(TurnsStream, { turns: linkedSession.turns, chatMod }),
+                            h(TurnsStream, {
+                              turns: linkedSession.turns,
+                              chatMod,
+                              navigate,
+                            }),
                           )
                         : h(
                             "p",
@@ -5366,6 +6331,7 @@ function makeInboxScreen(rt, store, ui) {
                 ),
           ),
       ),
+      h(ThermyPageViewerHost, { navigate }),
     );
   };
 }
@@ -5378,7 +6344,7 @@ function makeWorkbenchScreen(rt, store, ui) {
   const { createElement: h, Fragment, useState, useEffect, useRef } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
-  const { useThermyState, useViewportWidth, ThermyChatPane } = ui;
+  const { useThermyState, useViewportWidth, ThermyChatPane, ThermyPageViewerHost } = ui;
 
   function ThermyRightPanel({ state, navigate, onSelectSession, onNew, onClose, closeButtonRef }) {
     const [tab, setTab] = useState("details");
@@ -5604,7 +6570,13 @@ function makeWorkbenchScreen(rt, store, ui) {
                             M.HairlineRow,
                             {
                               key: item.id,
-                              onClick: () => setPreviewItem(item),
+                              onClick: () => {
+                                if (isLikelyPageLibraryItem(item)) {
+                                  void store.openPage(item.id);
+                                } else {
+                                  setPreviewItem(item);
+                                }
+                              },
                               className: "gap-2.5 px-2.5 py-2",
                             },
                             ICONS.fileText(h, "size-3.5 shrink-0 text-quiet"),
@@ -5638,7 +6610,13 @@ function makeWorkbenchScreen(rt, store, ui) {
                             M.HairlineRow,
                             {
                               key: item.id,
-                              onClick: () => setPreviewItem(item),
+                              onClick: () => {
+                                if (isLikelyPageLibraryItem(item)) {
+                                  void store.openPage(item.id);
+                                } else {
+                                  setPreviewItem(item);
+                                }
+                              },
                               className: "gap-2.5 px-2.5 py-2",
                             },
                             ICONS.fileText(h, "size-3.5 shrink-0 text-quiet"),
@@ -5758,6 +6736,12 @@ function makeWorkbenchScreen(rt, store, ui) {
           h(
             "div",
             { className: "flex flex-col gap-3" },
+            previewItem.type?.startsWith("image/") &&
+              h("img", {
+                src: `/v1/plugins/thermy/library/${encodeURIComponent(previewItem.id)}`,
+                alt: previewItem.name,
+                className: "max-h-80 w-full rounded-md border border-border object-contain",
+              }),
             previewItem.previewText &&
               h(
                 "pre",
@@ -5948,6 +6932,7 @@ function makeWorkbenchScreen(rt, store, ui) {
             }),
           ),
       ),
+      h(ThermyPageViewerHost, { navigate }),
     );
   };
 }
@@ -5957,10 +6942,11 @@ function makeWorkbenchScreen(rt, store, ui) {
 // =============================================================================
 
 function makeCornerSurface(rt, store, ui) {
-  const { createElement: h, useState, useEffect } = rt.React;
+  const { createElement: h, Fragment, useState, useEffect } = rt.React;
   const M = rt.magnesium.parts;
   const P = rt.magnesium.primitives;
-  const { useThermyState, useViewportWidth, ThermyNavGlyph, ThermyChatPane } = ui;
+  const { useThermyState, useViewportWidth, ThermyNavGlyph, ThermyChatPane, ThermyPageViewerHost } =
+    ui;
 
   return function ThermyCornerSurface({ slotCtx }) {
     const state = useThermyState();
@@ -6013,34 +6999,41 @@ function makeCornerSurface(rt, store, ui) {
     const toggleShortcut = formatModShortcut("J");
 
     if (!open) {
-      if (route?.kind === "setup" && route.setupSection === "thermy") return null;
+      if (route?.kind === "setup" && route.setupSection === "thermy") {
+        return h(ThermyPageViewerHost, { navigate: slotCtx.navigate });
+      }
       return h(
-        "div",
-        {
-          "data-thermy-overlay": "true",
-          className: "fixed z-40",
-          style: { right: 16, bottom: 16 },
-        },
+        Fragment,
+        null,
         h(
-          "button",
+          "div",
           {
-            type: "button",
-            onClick: () => setOpen?.(true),
-            "aria-label": `Open Thermy (${toggleShortcut})`,
-            "data-mg-surface": "popover",
-            className:
-              "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
-            style: { boxShadow: "var(--elev-md)" },
+            "data-thermy-overlay": "true",
+            className: "fixed z-40",
+            style: { right: 16, bottom: 16 },
           },
-          h(ThermyNavGlyph),
-          h("span", null, "Thermy"),
-          pendingAsks > 0 && h(M.Dot, { tone: "needs", className: "size-1.5" }),
           h(
-            "kbd",
-            { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
-            toggleShortcut,
+            "button",
+            {
+              type: "button",
+              onClick: () => setOpen?.(true),
+              "aria-label": `Open Thermy (${toggleShortcut})`,
+              "data-mg-surface": "popover",
+              className:
+                "inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-edge bg-popover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring",
+              style: { boxShadow: "var(--elev-md)" },
+            },
+            h(ThermyNavGlyph),
+            h("span", null, "Thermy"),
+            pendingAsks > 0 && h(M.Dot, { tone: "needs", className: "size-1.5" }),
+            h(
+              "kbd",
+              { className: "hidden font-mono text-[11px] font-normal text-quiet sm:inline" },
+              toggleShortcut,
+            ),
           ),
         ),
+        h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
       );
     }
 
@@ -6090,133 +7083,138 @@ function makeCornerSurface(rt, store, ui) {
       : null;
 
     return h(
-      "section",
-      {
-        "aria-label": "Thermy assistant",
-        "data-testid": "thermy-corner-popover",
-        "data-thermy-overlay": "true",
-        "data-mg-surface": "popover",
-        className:
-          "fixed z-40 flex flex-col overflow-hidden rounded-md border border-edge bg-popover",
-        style: isSm
-          ? {
-              right: 16,
-              bottom: 16,
-              width: 400,
-              height: "min(540px, 76dvh)",
-              boxShadow: "var(--elev-dialog)",
-            }
-          : {
-              left: 8,
-              right: 8,
-              bottom: 8,
-              height: "min(540px, 76dvh)",
-              boxShadow: "var(--elev-dialog)",
-            },
-      },
+      Fragment,
+      null,
       h(
-        "header",
+        "section",
         {
-          className: "flex flex-none items-center justify-between gap-2 border-b px-3",
-          style: { height: 44 },
-        },
-        h(
-          "div",
-          { className: "flex min-w-0 items-center gap-2" },
-          h(ThermyNavGlyph),
-          h("span", { className: "text-[13px] font-semibold text-foreground" }, "Thermy"),
-          h("span", { className: "truncate font-mono text-[11px] text-quiet" }, contextShort),
-        ),
-        h(
-          "div",
-          { className: "flex shrink-0 items-center gap-0.5" },
-          h(
-            P.Button,
-            {
-              type: "button",
-              variant: "ghost",
-              size: "icon-xs",
-              "data-testid": "thermy-corner-fresh-thread",
-              title: "Start fresh thread",
-              "aria-label": "Start fresh thread",
-              disabled: isOverlayStreaming,
-              onClick: () =>
-                void store.startFreshThread({
-                  target: "overlay",
-                  ...(effectiveScope.scopeKind !== "general" && effectiveScope.label
-                    ? { title: effectiveScope.label }
-                    : {}),
-                  scopeKind: effectiveScope.scopeKind,
-                  ...(effectiveScope.scopeId ? { scopeId: effectiveScope.scopeId } : {}),
-                  ...(effectiveScope.runId ? { runId: effectiveScope.runId } : {}),
-                }),
-            },
-            ICONS.refreshCw(h, "size-3.5"),
-          ),
-          h(
-            P.Button,
-            {
-              type: "button",
-              variant: "ghost",
-              size: "icon-xs",
-              title: "Open full screen",
-              "aria-label": "Open full screen",
-              onClick: () => {
-                if (state.overlaySessionId) {
-                  void store.selectSession(state.overlaySessionId);
-                }
-                setOpen?.(false);
-                slotCtx.navigate?.("#/plugins/thermy");
-              },
-            },
-            ICONS.maximize(h, "size-3.5"),
-          ),
-          h(
-            P.Button,
-            {
-              type: "button",
-              variant: "ghost",
-              size: "icon-xs",
-              title: `Close (${toggleShortcut})`,
-              "aria-label": "Close Thermy",
-              onClick: () => setOpen?.(false),
-            },
-            ICONS.x(h, "size-3.5"),
-          ),
-        ),
-      ),
-      h(
-        "div",
-        { className: "flex min-h-0 flex-1 flex-col" },
-        h(ThermyChatPane, {
-          state,
-          sessionMode: "overlay",
-          scopeKind: effectiveScope.scopeKind,
-          scopeId: effectiveScope.scopeId,
-          scopeLabel: effectiveScope.label,
-          pendingSwitchBanner,
-          routeContext: route
+          "aria-label": "Thermy assistant",
+          "data-testid": "thermy-corner-popover",
+          "data-thermy-overlay": "true",
+          "data-mg-surface": "popover",
+          className:
+            "fixed z-40 flex flex-col overflow-hidden rounded-md border border-edge bg-popover",
+          style: isSm
             ? {
-                ...route,
-                surface: "corner",
-                ...(uiView ? { view: uiView } : {}),
+                right: 16,
+                bottom: 16,
+                width: 400,
+                height: "min(540px, 76dvh)",
+                boxShadow: "var(--elev-dialog)",
               }
             : {
-                hash: "#/",
-                path: "#/",
-                label: "Thermite",
-                surface: "corner",
-                ...(uiView ? { view: uiView } : {}),
+                left: 8,
+                right: 8,
+                bottom: 8,
+                height: "min(540px, 76dvh)",
+                boxShadow: "var(--elev-dialog)",
               },
-          navigate: (target) => {
-            setOpen?.(false);
-            slotCtx.navigate?.(target);
+        },
+        h(
+          "header",
+          {
+            className: "flex flex-none items-center justify-between gap-2 border-b px-3",
+            style: { height: 44 },
           },
-          compact: true,
-          composerKind: "corner",
-          placeholder: `Ask about ${contextShort}…`,
-        }),
+          h(
+            "div",
+            { className: "flex min-w-0 items-center gap-2" },
+            h(ThermyNavGlyph),
+            h("span", { className: "text-[13px] font-semibold text-foreground" }, "Thermy"),
+            h("span", { className: "truncate font-mono text-[11px] text-quiet" }, contextShort),
+          ),
+          h(
+            "div",
+            { className: "flex shrink-0 items-center gap-0.5" },
+            h(
+              P.Button,
+              {
+                type: "button",
+                variant: "ghost",
+                size: "icon-xs",
+                "data-testid": "thermy-corner-fresh-thread",
+                title: "Start fresh thread",
+                "aria-label": "Start fresh thread",
+                disabled: isOverlayStreaming,
+                onClick: () =>
+                  void store.startFreshThread({
+                    target: "overlay",
+                    ...(effectiveScope.scopeKind !== "general" && effectiveScope.label
+                      ? { title: effectiveScope.label }
+                      : {}),
+                    scopeKind: effectiveScope.scopeKind,
+                    ...(effectiveScope.scopeId ? { scopeId: effectiveScope.scopeId } : {}),
+                    ...(effectiveScope.runId ? { runId: effectiveScope.runId } : {}),
+                  }),
+              },
+              ICONS.refreshCw(h, "size-3.5"),
+            ),
+            h(
+              P.Button,
+              {
+                type: "button",
+                variant: "ghost",
+                size: "icon-xs",
+                title: "Open full screen",
+                "aria-label": "Open full screen",
+                onClick: () => {
+                  if (state.overlaySessionId) {
+                    void store.selectSession(state.overlaySessionId);
+                  }
+                  setOpen?.(false);
+                  slotCtx.navigate?.("#/plugins/thermy");
+                },
+              },
+              ICONS.maximize(h, "size-3.5"),
+            ),
+            h(
+              P.Button,
+              {
+                type: "button",
+                variant: "ghost",
+                size: "icon-xs",
+                title: `Close (${toggleShortcut})`,
+                "aria-label": "Close Thermy",
+                onClick: () => setOpen?.(false),
+              },
+              ICONS.x(h, "size-3.5"),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { className: "flex min-h-0 flex-1 flex-col" },
+          h(ThermyChatPane, {
+            state,
+            sessionMode: "overlay",
+            scopeKind: effectiveScope.scopeKind,
+            scopeId: effectiveScope.scopeId,
+            scopeLabel: effectiveScope.label,
+            pendingSwitchBanner,
+            routeContext: route
+              ? {
+                  ...route,
+                  surface: "corner",
+                  ...(uiView ? { view: uiView } : {}),
+                }
+              : {
+                  hash: "#/",
+                  path: "#/",
+                  label: "Thermite",
+                  surface: "corner",
+                  ...(uiView ? { view: uiView } : {}),
+                },
+            navigate: (target) => {
+              setOpen?.(false);
+              slotCtx.navigate?.(target);
+            },
+            compact: true,
+            composerKind: "corner",
+            placeholder: `Ask about ${contextShort}…`,
+          }),
+        ),
       ),
+      h(ThermyPageViewerHost, { navigate: slotCtx.navigate }),
     );
   };
 }
@@ -7279,6 +8277,7 @@ function makeGuidedCampaignSurface(rt, store, ui) {
     MarkdownText,
     PermissionCallCard,
     FxbotComposer,
+    ThermyPageViewerHost,
   } = ui;
 
   return function ThermyCampaignGuidedPane({ slotCtx }) {
@@ -7759,7 +8758,11 @@ function makeGuidedCampaignSurface(rt, store, ui) {
                         className:
                           "flex min-w-0 flex-1 flex-col gap-3 rounded-md border border-border bg-card p-4 text-xs leading-relaxed text-foreground",
                       },
-                      h(MarkdownText, { text: predefinedBriefing, chatMod }),
+                      h(MarkdownText, {
+                        text: predefinedBriefing,
+                        chatMod,
+                        navigate: slotCtx.navigate,
+                      }),
                       repoInputBlock,
                       chipsRow,
                     ),
@@ -7801,7 +8804,7 @@ function makeGuidedCampaignSurface(rt, store, ui) {
                   repoInputBlock,
                   chipsRow,
                 ),
-          turns.length > 0 && h(TurnsStream, { turns, chatMod }),
+          turns.length > 0 && h(TurnsStream, { turns, chatMod, navigate: slotCtx.navigate }),
           ctx.lastPatchSummary &&
             turns.length > 0 &&
             h(
@@ -7867,6 +8870,7 @@ function makeGuidedCampaignSurface(rt, store, ui) {
           ),
         ),
       ),
+      h(ThermyPageViewerHost, { navigate }),
     );
   };
 }

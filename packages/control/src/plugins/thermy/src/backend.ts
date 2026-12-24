@@ -222,6 +222,86 @@ export type ThermyLibraryFile = Readonly<{
   data: Uint8Array;
 }>;
 
+export type ThermyPageVersionSummary = Readonly<{
+  n: number;
+  title: string;
+  at: string;
+}>;
+
+export type ThermyPageDetail = Readonly<{
+  id: string;
+  title: string;
+  type: string;
+  text: string;
+  n: number;
+  at: string;
+  versions: readonly ThermyPageVersionSummary[];
+  source: "pages" | "library";
+  name?: string;
+}>;
+
+export type ThermyPageHtmlAsset = Readonly<{
+  status: number;
+  headers: Readonly<Record<string, string>>;
+  body: string;
+}>;
+
+export type ThermyPageDataSnapshot = Readonly<{
+  data: unknown;
+  at: string | null;
+  waiting: boolean;
+}>;
+
+export type ThermyPageSavedOpInput = Readonly<{
+  op: "get" | "set" | "del" | "list";
+  key: string;
+  value?: string;
+}>;
+
+const MAX_LIBRARY_PAGE_FALLBACK_BYTES = 512 * 1024;
+const LIBRARY_TEXT_EXT_RE = /\.(md|markdown|txt|json|csv|ya?ml|log|html?|xml|sql|toml|ini|conf)$/i;
+const LIBRARY_MARKDOWN_EXT_RE = /\.(md|markdown)$/i;
+
+export const PAGE_SHELL_DEFAULT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+export const PAGE_FRAME_DEFAULT_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts";
+
+export function libraryFileToPageDetail(
+  file: ThermyLibraryFile,
+  updatedAt: string,
+): ThermyPageDetail | null {
+  if (file.data.byteLength > MAX_LIBRARY_PAGE_FALLBACK_BYTES) return null;
+  const mime = (file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const isTextMime =
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/xml" ||
+    mime === "application/x-yaml" ||
+    mime === "application/yaml";
+  const isTextExt = LIBRARY_TEXT_EXT_RE.test(file.name);
+  if (!isTextMime && !isTextExt) return null;
+
+  const isMarkdown = mime === "text/markdown" || LIBRARY_MARKDOWN_EXT_RE.test(file.name);
+  const title = isMarkdown
+    ? file.name.replace(LIBRARY_MARKDOWN_EXT_RE, "") || file.name
+    : file.name;
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(file.data);
+  // Plain uploaded HTML files are never executed as HTML pages; render them safely as text.
+  const safeType = isMarkdown ? "text/markdown" : "text/plain";
+  return {
+    id: file.id,
+    title,
+    name: file.name,
+    type: safeType,
+    text,
+    n: 1,
+    at: updatedAt,
+    versions: [{ n: 1, title, at: updatedAt }],
+    source: "library",
+  };
+}
+
 export type ThermyBotPluginItem = Readonly<{
   id: string;
   name: string;
@@ -359,6 +439,44 @@ export type ThermyBackend = Readonly<{
     ownerPrincipalId: string,
     itemId: string,
   ): Promise<{ deleted: true; itemId: string }>;
+  getPage(
+    ownerPrincipalId: string,
+    pageId: string,
+    opts?: { version?: number },
+  ): Promise<ThermyPageDetail>;
+  getPageHtmlAsset(
+    ownerPrincipalId: string,
+    pageId: string,
+    version: number,
+    part: "shell" | "frame",
+  ): Promise<ThermyPageHtmlAsset>;
+  getPageData(
+    ownerPrincipalId: string,
+    pageId: string,
+    version: number,
+  ): Promise<ThermyPageDataSnapshot>;
+  allowPageData(ownerPrincipalId: string, pageId: string, version: number): Promise<{ ok: true }>;
+  tickPageTask(
+    ownerPrincipalId: string,
+    pageId: string,
+    input: { n: number; line: number; done: boolean },
+  ): Promise<{ n: number }>;
+  restorePageVersion(
+    ownerPrincipalId: string,
+    pageId: string,
+    version: number,
+  ): Promise<{ ok: true }>;
+  savedPageOp(
+    ownerPrincipalId: string,
+    pageId: string,
+    input: ThermyPageSavedOpInput,
+  ): Promise<{ value: unknown }>;
+  sayFromPage(
+    ownerPrincipalId: string,
+    pageId: string,
+    text: string,
+    callerGrant?: PolicyGrant,
+  ): Promise<{ ok: true }>;
   listBotPlugins(ownerPrincipalId?: string): Promise<ThermyBotPluginItem[]>;
   setBotPluginEnabled(
     pluginId: string,
@@ -471,10 +589,23 @@ export const DEFAULT_ALLOWLISTED_PLUGIN_CATALOG: readonly Omit<
   },
 ];
 
+export type StubThermyInitialPage = Readonly<{
+  id: string;
+  ownerPrincipalId?: string;
+  title: string;
+  type?: "text/markdown" | "text/html";
+  text: string;
+  versions?: readonly { n: number; title: string; type?: string; text: string; at?: string }[];
+  data?: unknown;
+  pendingData?: unknown;
+  granted?: boolean;
+}>;
+
 export type StubThermyBackendOptions = Readonly<{
   now?: () => number;
   degradedReason?: string;
   doorBridge?: ThermyDoorBridge;
+  initialPages?: readonly StubThermyInitialPage[];
 }>;
 
 /**
@@ -504,6 +635,23 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
     sha256: string;
     data: Uint8Array;
   };
+  type StoredPageVersion = {
+    n: number;
+    title: string;
+    type: string;
+    text: string;
+    at: string;
+  };
+  type StoredPage = {
+    id: string;
+    ownerPrincipalId: string;
+    versions: StoredPageVersion[];
+    saved: Map<string, unknown>;
+    data: unknown;
+    dataAt: string | null;
+    pendingData: unknown;
+    grantedVersion: number | null;
+  };
 
   const sessions = new Map<string, StoredSession>();
   const activeByOwner = new Map<string, string>();
@@ -511,6 +659,39 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
   const rules = new Map<string, ThermyPermissionRule & { ownerPrincipalId: string }>();
   const memories = new Map<string, ThermyMemoryItem & { ownerPrincipalId: string }>();
   const library = new Map<string, StoredLibrary>();
+  const pages = new Map<string, StoredPage>();
+  for (const seed of opts?.initialPages ?? []) {
+    const owner = seed.ownerPrincipalId ?? "owner";
+    const versions: StoredPageVersion[] = seed.versions?.length
+      ? seed.versions.map((v) => ({
+          n: v.n,
+          title: v.title,
+          type: v.type ?? seed.type ?? "text/markdown",
+          text: v.text,
+          at: v.at ?? iso(),
+        }))
+      : [
+          {
+            n: 1,
+            title: seed.title,
+            type: seed.type ?? "text/markdown",
+            text: seed.text,
+            at: iso(),
+          },
+        ];
+    versions.sort((a, b) => b.n - a.n);
+    const newest = versions[0];
+    pages.set(seed.id, {
+      id: seed.id,
+      ownerPrincipalId: owner,
+      versions,
+      saved: new Map(),
+      data: seed.data ?? null,
+      dataAt: seed.data !== undefined ? iso() : null,
+      pendingData: seed.pendingData ?? null,
+      grantedVersion: seed.granted && newest ? newest.n : null,
+    });
+  }
   const disabledSkillsByOwner = new Map<string, Set<string>>();
   const pluginInstalled = new Set<string>([
     "permissions",
@@ -1063,7 +1244,225 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         throw new ThermiteError("NOT_FOUND", `Library item "${itemId}" not found.`);
       }
       library.delete(itemId);
+      pages.delete(itemId);
       return { deleted: true, itemId };
+    },
+
+    async getPage(ownerPrincipalId, pageId, q) {
+      const page = pages.get(pageId);
+      if (page) {
+        if (page.ownerPrincipalId !== ownerPrincipalId) {
+          throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+        }
+        const target =
+          q?.version !== undefined
+            ? page.versions.find((v) => v.n === q.version)
+            : page.versions[0];
+        if (!target) {
+          throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version not found.`);
+        }
+        return {
+          id: page.id,
+          title: target.title,
+          type: target.type,
+          text: target.text,
+          n: target.n,
+          at: target.at,
+          versions: page.versions.map((v) => ({ n: v.n, title: v.title, at: v.at })),
+          source: "pages",
+        };
+      }
+      if (q?.version !== undefined) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const lib = library.get(pageId);
+      if (!lib || lib.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const fallback = libraryFileToPageDetail(
+        { id: lib.id, name: lib.name, type: lib.type, sha256: lib.sha256, data: lib.data },
+        lib.updatedAt,
+      );
+      if (!fallback) {
+        throw new ThermiteError("NOT_FOUND", `Library file "${pageId}" is not a text page.`);
+      }
+      return fallback;
+    },
+
+    async getPageHtmlAsset(ownerPrincipalId, pageId, version, part) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const target = page.versions.find((v) => v.n === version);
+      if (target?.type !== "text/html") {
+        throw new ThermiteError("NOT_FOUND", `HTML page "${pageId}" version ${version} not found.`);
+      }
+      if (part === "shell") {
+        return {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": PAGE_SHELL_DEFAULT_CSP,
+            "x-content-type-options": "nosniff",
+            "cache-control": "no-store",
+          },
+          body: '<!doctype html><meta charset="utf-8"><title>Page</title><style>html,body,iframe{border:0;display:block;height:100%;margin:0;width:100%}</style><iframe sandbox="allow-scripts" src="frame"></iframe>',
+        };
+      }
+      return {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": PAGE_FRAME_DEFAULT_CSP,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+        },
+        body: target.text,
+      };
+    },
+
+    async getPageData(ownerPrincipalId, pageId, version) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const target = page.versions.find((v) => v.n === version);
+      if (!target) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version ${version} not found.`);
+      }
+      const allowed = page.grantedVersion === target.n;
+      return {
+        data: allowed ? page.data : null,
+        at: allowed ? page.dataAt : null,
+        waiting: !allowed && (page.pendingData !== null || page.data !== null),
+      };
+    },
+
+    async allowPageData(ownerPrincipalId, pageId, version) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const target = page.versions.find((v) => v.n === version);
+      if (!target) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version ${version} not found.`);
+      }
+      page.grantedVersion = target.n;
+      if (page.pendingData !== null) {
+        page.data = page.pendingData;
+        page.dataAt = iso();
+        page.pendingData = null;
+      }
+      return { ok: true };
+    },
+
+    async tickPageTask(ownerPrincipalId, pageId, input) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const newest = page.versions[0];
+      const taskRe = /^(\s*(?:[-*+]|\d+[.)])\s+\[)[ xX](\])/;
+      const lines = newest ? newest.text.split("\n") : [];
+      if (
+        !newest ||
+        newest.n !== input.n ||
+        newest.type !== "text/markdown" ||
+        !Number.isInteger(input.line) ||
+        !taskRe.test(lines[input.line] ?? "")
+      ) {
+        throw new ThermiteError("CONFLICT", "This page changed.");
+      }
+      lines[input.line] = (lines[input.line] ?? "").replace(
+        taskRe,
+        `$1${input.done ? "x" : " "}$2`,
+      );
+      const nextN = newest.n + 1;
+      page.versions.unshift({
+        n: nextN,
+        title: newest.title,
+        type: newest.type,
+        text: lines.join("\n"),
+        at: iso(),
+      });
+      return { n: nextN };
+    },
+
+    async restorePageVersion(ownerPrincipalId, pageId, version) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      const target = page.versions.find((v) => v.n === version);
+      const newest = page.versions[0];
+      if (!target || !newest) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" version ${version} not found.`);
+      }
+      if (
+        target.title === newest.title &&
+        target.type === newest.type &&
+        target.text === newest.text
+      ) {
+        return { ok: true };
+      }
+      page.versions.unshift({
+        n: newest.n + 1,
+        title: target.title,
+        type: target.type,
+        text: target.text,
+        at: iso(),
+      });
+      return { ok: true };
+    },
+
+    async savedPageOp(ownerPrincipalId, pageId, input) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      if (input.op === "list") {
+        const prefix = input.key ?? "";
+        return {
+          value: [...page.saved.keys()].filter((k) => k.startsWith(prefix)).sort(),
+        };
+      }
+      if (!/^[\w./:-]{1,128}$/.test(input.key)) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          "A key is 1 to 128 letters, digits, and . / : _ -",
+        );
+      }
+      if (input.op === "get") {
+        return { value: page.saved.has(input.key) ? (page.saved.get(input.key) ?? null) : null };
+      }
+      if (input.op === "del") {
+        page.saved.delete(input.key);
+        return { value: null };
+      }
+      if (input.op === "set") {
+        if (typeof input.value !== "string") {
+          throw new ThermiteError("VALIDATION_ERROR", "A value must be JSON.");
+        }
+        try {
+          page.saved.set(input.key, JSON.parse(input.value));
+          return { value: null };
+        } catch {
+          throw new ThermiteError("VALIDATION_ERROR", "A value must be JSON.");
+        }
+      }
+      throw new ThermiteError("VALIDATION_ERROR", "A page can't do that.");
+    },
+
+    async sayFromPage(ownerPrincipalId, pageId, text) {
+      const page = pages.get(pageId);
+      if (!page || page.ownerPrincipalId !== ownerPrincipalId) {
+        throw new ThermiteError("NOT_FOUND", `Page "${pageId}" not found.`);
+      }
+      if (!text.trim() || text.length > 4000 || text.trimStart().startsWith("/")) {
+        throw new ThermiteError("VALIDATION_ERROR", "A page can't say that.");
+      }
+      return { ok: true };
     },
 
     async listBotPlugins(ownerPrincipalId = "owner") {

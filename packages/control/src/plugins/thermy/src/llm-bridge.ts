@@ -35,6 +35,8 @@ export const THERMY_MANAGED_SENTINEL_KEY = "thermite-managed-in-memory" as const
 
 const DAY_MS = 86_400_000;
 const MAX_CACHED_ANTH_SHIMS = 64;
+const MAX_THERMY_RESPONSE_CAPTURE_BYTES = 128 * 1024;
+const SSE_DONE_FALLBACK_MS = 500;
 const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
 const PROVIDER_PATH_RE = /^\/provider\/([^/]+)(\/.*)?$/;
 const MODELS_PATH_RE = /^\/(?:v1\/)?models(?:\?.*)?$/i;
@@ -1171,6 +1173,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       usage: ScannedSseUsage | null;
       stopReason: string | null;
       errorMessage: string | null;
+      responseBody?: Record<string, unknown> | null;
     }) => {
       const tokensIn = Math.max(0, Math.round(params.usage?.tokensIn ?? 0));
       const tokensOut = Math.max(0, Math.round(params.usage?.tokensOut ?? 0));
@@ -1214,8 +1217,8 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         costUsd,
         stopReason: params.stopReason,
         errorMessage: params.errorMessage,
-        requestBody: null,
-        responseBody: null,
+        requestBody: parsedReqBody,
+        responseBody: params.responseBody ?? null,
       });
     };
 
@@ -1246,6 +1249,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         usage: null,
         stopReason: null,
         errorMessage,
+        responseBody: { error: errorMessage },
       });
       throw err;
     }
@@ -1259,6 +1263,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         usage: null,
         stopReason: null,
         errorMessage: `HTTP ${response.status}`,
+        responseBody: { error: `HTTP ${response.status}` },
       });
       return response;
     }
@@ -1270,10 +1275,60 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       let stopReason: string | null = null;
       let recordedOnce = false;
       let cancelled = false;
+      let sawDone = false;
+      let doneFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+      // Bounded response reassembly so Token & LLM Request Analytics / Explorer can inspect Thermy turns.
+      const sseDec = new TextDecoder();
+      const capEnc = new TextEncoder();
+      let sseLineBuf = "";
+      let capturedText = "";
+      let capturedReasoning = "";
+      let capturedBytes = 0;
+      let captureTruncated = false;
+      const capturedTools = new Map<string, { id: string; name: string; arguments: string }>();
+
+      const takeBounded = (delta: string): string => {
+        if (!delta) return "";
+        const rem = MAX_THERMY_RESPONSE_CAPTURE_BYTES - capturedBytes;
+        if (rem <= 0) {
+          captureTruncated = true;
+          return "";
+        }
+        const bytes = capEnc.encode(delta);
+        if (bytes.byteLength <= rem) {
+          capturedBytes += bytes.byteLength;
+          return delta;
+        }
+        captureTruncated = true;
+        capturedBytes = MAX_THERMY_RESPONSE_CAPTURE_BYTES;
+        return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, rem));
+      };
+
+      const buildSseResponseBody = (): Record<string, unknown> | null => {
+        const toolCalls = [...capturedTools.values()];
+        if (!capturedText && !capturedReasoning && toolCalls.length === 0 && !scanned) return null;
+        return {
+          ...(capturedText ? { text: capturedText } : {}),
+          ...(capturedReasoning ? { reasoning: capturedReasoning } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          ...(scanned ? { usage: scanned } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(captureTruncated ? { truncated: true } : {}),
+        };
+      };
+
+      const clearDoneTimer = () => {
+        if (doneFallbackTimer) {
+          clearTimeout(doneFallbackTimer);
+          doneFallbackTimer = null;
+        }
+      };
 
       const finish = (errorMessage: string | null = null) => {
         if (recordedOnce) return;
         recordedOnce = true;
+        clearDoneTimer();
         emitTelemetry({
           httpStatus: response.status,
           retryAttempt,
@@ -1282,12 +1337,37 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
           usage: scanned,
           stopReason,
           errorMessage,
+          responseBody: buildSseResponseBody(),
         });
       };
 
-      const sse = feedSseLines((frame) => {
+      const handleSseFrame = (frame: Obj) => {
         if (ttftMs === null && hasOutputDelta(frame)) {
           ttftMs = Math.max(0, now() - startedAtMs);
+        }
+        const choices = Array.isArray(frame.choices) ? frame.choices : [];
+        const delta = asObj(asObj(choices[0])?.delta);
+        if (delta) {
+          const content = asStr(delta.content);
+          if (content) capturedText += takeBounded(content);
+          const reasoning = asStr(delta.reasoning_content) || asStr(delta.reasoning);
+          if (reasoning) capturedReasoning += takeBounded(reasoning);
+          if (Array.isArray(delta.tool_calls)) {
+            for (const rawTc of delta.tool_calls) {
+              const tc = asObj(rawTc);
+              if (!tc) continue;
+              const fn = asObj(tc.function);
+              const idx = typeof tc.index === "number" ? tc.index : capturedTools.size;
+              const key = `idx:${idx}`;
+              const prev = capturedTools.get(key) ?? { id: "", name: "", arguments: "" };
+              if (asStr(tc.id)) prev.id = asStr(tc.id);
+              if (asStr(fn?.name)) prev.name = asStr(fn?.name);
+              if (typeof fn?.arguments === "string" && fn.arguments) {
+                prev.arguments += takeBounded(fn.arguments);
+              }
+              capturedTools.set(key, prev);
+            }
+          }
         }
         const sr = extractStopReason(frame);
         if (sr) stopReason = sr;
@@ -1312,26 +1392,69 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
             serverCompletionMs !== null ? { ...base, serverCompletionMs } : base,
           );
         }
-      });
+      };
+
+      const parseSseLine = (line: string) => {
+        const raw = line.startsWith("data:") ? line.slice(5).trim() : "";
+        if (!raw) return;
+        if (raw === "[DONE]") {
+          sawDone = true;
+          return;
+        }
+        try {
+          const parsed = asObj(JSON.parse(raw));
+          if (parsed) handleSseFrame(parsed);
+        } catch {
+          // Ignore malformed/non-JSON SSE data frames.
+        }
+      };
+
+      const pushSseChunk = (chunk: Uint8Array) => {
+        const lines = (sseLineBuf + sseDec.decode(chunk, { stream: true })).split(/\r?\n/);
+        sseLineBuf = lines.pop() ?? "";
+        for (const l of lines) parseSseLine(l);
+      };
+
+      const flushSseLines = () => {
+        const tail = sseLineBuf + sseDec.decode();
+        sseLineBuf = "";
+        if (tail) parseSseLine(tail);
+      };
 
       const tee = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, ctrl) {
           try {
-            sse.push(chunk);
+            pushSseChunk(chunk);
           } catch {
             // Never disrupt streaming output on SSE usage parse failure.
           }
-          if (cancelled) return;
-          try {
-            ctrl.enqueue(chunk);
-          } catch (err) {
-            if (!isControllerClosedError(err)) throw err;
-            cancelled = true;
+          if (!cancelled) {
+            try {
+              ctrl.enqueue(chunk);
+            } catch (err) {
+              if (!isControllerClosedError(err)) throw err;
+              cancelled = true;
+            }
+          }
+          // Record immediately on `data: [DONE]` because libfx stops reading at `[DONE]`
+          // on long-lived agents without waiting for HTTP/2 EOF or calling cancel().
+          if (sawDone && !recordedOnce) {
+            finish(null);
+          } else if (
+            !recordedOnce &&
+            scanned !== null &&
+            stopReason !== null &&
+            !doneFallbackTimer
+          ) {
+            doneFallbackTimer = setTimeout(() => {
+              finish(null);
+            }, SSE_DONE_FALLBACK_MS);
+            doneFallbackTimer.unref?.();
           }
         },
         flush() {
           try {
-            sse.flush();
+            flushSseLines();
           } catch {
             // Ignore trailing SSE frame parse errors.
           }
@@ -1350,17 +1473,49 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       });
     }
 
-    // Non-streaming JSON response: extract usage & stop_reason immediately and preserve body for caller.
+    // Non-streaming JSON response: extract usage, stop_reason & body immediately and preserve body for caller.
     if (/application\/json/i.test(contentType)) {
       const bodyText = await response.text();
       let usage: ScannedSseUsage | null = null;
       let stopReason: string | null = null;
+      let responseBody: Record<string, unknown> | null = null;
       try {
         const parsed = asObj(JSON.parse(bodyText));
         if (parsed) {
           const u = asObj(parsed.usage);
           if (u) usage = extractUsageObject(u);
           stopReason = extractStopReason(parsed);
+          const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+          const msg = asObj(asObj(choices[0])?.message);
+          if (msg) {
+            const text = asStr(msg.content);
+            const toolCalls = Array.isArray(msg.tool_calls)
+              ? msg.tool_calls
+                  .map((rawTc) => {
+                    const tc = asObj(rawTc);
+                    const fn = asObj(tc?.function);
+                    return fn
+                      ? {
+                          id: asStr(tc?.id),
+                          name: asStr(fn.name),
+                          arguments:
+                            typeof fn.arguments === "string"
+                              ? fn.arguments
+                              : JSON.stringify(fn.arguments ?? {}),
+                        }
+                      : null;
+                  })
+                  .filter(Boolean)
+              : [];
+            responseBody = {
+              ...(text ? { text } : {}),
+              ...(toolCalls.length > 0 ? { toolCalls } : {}),
+              ...(usage ? { usage } : {}),
+              ...(stopReason ? { stopReason } : {}),
+            };
+          } else {
+            responseBody = parsed;
+          }
         }
       } catch {
         // Non-JSON or malformed JSON body: leave usage null.
@@ -1374,6 +1529,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
         usage,
         stopReason,
         errorMessage: null,
+        responseBody,
       });
       return new Response(bodyText, {
         status: response.status,
@@ -1391,6 +1547,7 @@ export function createThermyLlmFetch(opts: ThermyLlmBridgeOptions): typeof fetch
       usage: null,
       stopReason: null,
       errorMessage: null,
+      responseBody: null,
     });
     return response;
   };

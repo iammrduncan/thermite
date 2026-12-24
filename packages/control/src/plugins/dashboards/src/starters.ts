@@ -7,7 +7,7 @@ const RAW_BUILTIN_STARTER_DASHBOARDS: readonly unknown[] = [
     id: "builtin-token-llm-analytics",
     name: "Token & LLM Request Analytics",
     description:
-      "LLM spend, token volume, latency percentiles, per-run cost breakdown, and live request payloads.",
+      "LLM spend, token volume, latency percentiles, per-run and Thermy cost breakdown, and live request payloads.",
     builtin: true,
     scope: "workspace",
     scopeId: null,
@@ -111,7 +111,7 @@ const RAW_BUILTIN_STARTER_DASHBOARDS: readonly unknown[] = [
       {
         id: "w-llm-by-run",
         title: "Spend & Tokens by Run",
-        subtitle: "Top runs and models by estimated LLM spend",
+        subtitle: "Top runs, Thermy, and models by estimated LLM spend",
         type: "table",
         tableMode: "rollup",
         colSpan: 12,
