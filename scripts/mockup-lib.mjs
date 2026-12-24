@@ -18,6 +18,8 @@ export const MOCKUPS_DIR_REL = "docs/plan/v1/mockups";
 export const CACHE_ROOT_REL = ".internal/mockup-cache";
 export const WORK_ROOT_REL = ".internal/mockup-work";
 
+// Keep the preview shell current. mock-control.ts and scenarios.ts depend on the
+// Core API at baseCommit and must travel with that snapshot (or the live baseline).
 const HARNESS_OVERLAY_FILES = [
   "packages/ui/mockup.html",
   "packages/ui/vite.mockup.config.ts",
@@ -25,8 +27,6 @@ const HARNESS_OVERLAY_FILES = [
   "packages/ui/src/mockup/main.tsx",
   "packages/ui/src/mockup/mockup.css",
   "packages/ui/src/mockup/phase-types.ts",
-  "packages/ui/src/mockup/mock-control.ts",
-  "packages/ui/src/mockup/scenarios.ts",
   "packages/ui/src/mockup/active-phase.json",
   "packages/ui/src/mockup/active-phase-mock.tsx",
 ];

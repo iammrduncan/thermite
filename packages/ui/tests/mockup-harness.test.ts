@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -378,6 +379,17 @@ test("commit-pinned phase manifests resolve state-specific notes and apply clean
     encoding: "utf8",
   });
   assert.match(out, /mockup-patch check: ok/);
+});
+
+test("the web-plugin preview builds against its pre-pricing Core revision", (t) => {
+  const dir = mkdtempSync(resolve(tmpdir(), "mockup-export-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = resolve(dir, "web-plugin.html");
+  // A clean git apply alone cannot detect an overlay importing newer Core exports.
+  execFileSync(process.execPath, ["scripts/export-mockup.mjs", "--phase", "web-plugin", output], {
+    cwd: fileURLToPath(new URL("../../..", import.meta.url)),
+  });
+  assert.match(readFileSync(output, "utf8"), /run_web_teacher_demo/);
 });
 
 test("Wave A templates.{list,get} mock-control parity, ThermiteClient calls, and NewCampaignTemplateModal helpers", async () => {
