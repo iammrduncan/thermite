@@ -18,7 +18,8 @@ export type McpToolDescriptor = {
 export type CompileMcpOptions = P.CapabilityMatchOptions & {
   readonly callerKind?: P.PrincipalKind | P.InternalPrincipalKind;
 };
-export const actionToJsonSchema = (d: ActionDef) => z.toJSONSchema(d.input) as JsonSchema;
+export const actionToJsonSchema = (d: ActionDef) =>
+  z.toJSONSchema(d.input, { io: "input" }) as JsonSchema;
 export const mcpToolName = (d: ActionDef) => d.mcp?.tool ?? d.name.replaceAll(".", "_");
 export const cliCommandPath = (d: ActionDef) =>
   d.cli?.path ?? `thermite ${d.name.replaceAll(".", " ").replaceAll("_", "-")}`;

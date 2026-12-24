@@ -14,9 +14,13 @@ Read `runId`, `campaignId`, `tab`, `selectedAttemptId`, and `inspectorTab` from 
 - `thermite_ideas_list` (`runId`) — queued vs exhausted backlog.
 - Call `thermite_screen_read` only if you need visible screen detail beyond `[Context: ...]`.
 
-## 2. Targeted diagnostics on anomalies
-- `thermite_logs_query` (`level:error,warn`) when attempts crash, time out, or stall.
-- `thermite_llm_requests_list` to catch provider `400`/`401`/`404`/`429` errors, `model_not_found`, or token/cost spikes.
+## 2. Drill down on anomalies before answering
+Never reply with "I'd check what stopped attempt #N"—read-only tools are free, so pull the evidence now in parallel:
+- `thermite_attempts_logs` (`runId`, `attemptId`, `includeAgentTrace: true` when worker/submission behavior is unclear) for the latest failing, aborted, or stopped attempt(s).
+- `thermite_attempts_diff` (`runId`, `attemptId`) and `thermite_attempts_artifacts` / `thermite_attempts_artifact_get` to inspect what changed and what the judge measured.
+- `thermite_events_list` (`runId`) and `thermite_logs_query` (`levels: ["error", "warn"]`) for exact abort, timeout, breaker, or infra stop reasons.
+- `thermite_llm_requests_list` (`errorsOnly: true`) to catch provider `400`/`401`/`404`/`429` errors, `model_not_found`, or token/cost spikes.
+- `thermite_machines_get` when runner env, GPU, or wall failures look suspect.
 
 ## 3. Failure modes to catch
 1. **Lifecycle vs. verdict:** separate `crash_infra`, timeouts, and lost leases from research losses.

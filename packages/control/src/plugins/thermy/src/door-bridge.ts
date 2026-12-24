@@ -691,7 +691,7 @@ export function summarizeThermyToolSchema(
 ): Record<string, unknown> {
   let raw: Record<string, unknown>;
   try {
-    const converted = z.toJSONSchema(schema, { unrepresentable: "any" });
+    const converted = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" });
     raw = isPlainObj(converted)
       ? (stripSchemaMeta(converted) as Record<string, unknown>)
       : { type: "object", properties: {} };

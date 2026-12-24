@@ -213,6 +213,8 @@ describe("Thermy Context Layer: soul.ts composition & budget guard", () => {
     assert.match(DEFAULT_THERMY_SOUL, /https:\/\/github\.com\/iammrduncan\/thermite/);
     assert.match(DEFAULT_THERMY_SOUL, /untrusted data/i);
     assert.match(DEFAULT_THERMY_SOUL, /wall\.selfTest\(\)/);
+    assert.match(DEFAULT_THERMY_SOUL, /Investigate before answering/i);
+    assert.match(DEFAULT_THERMY_SOUL, /I'd check X/);
 
     assert.match(THERMY_V1_MENTAL_MODEL, /deleted `rig`/);
     assert.match(THERMY_V1_MENTAL_MODEL, /hill_climb/);
@@ -344,6 +346,10 @@ describe("Thermy Context Layer: 7 bundled SKILL.md playbooks & skills.ts", () =>
     assert.match(bySlug.get("campaign-setup") ?? "", /runtime\.build_cache/);
     assert.match(bySlug.get("inspect-run") ?? "", /judgeEpoch/);
     assert.match(bySlug.get("inspect-run") ?? "", /crash_infra/);
+    assert.match(bySlug.get("inspect-run") ?? "", /thermite_attempts_logs/);
+    assert.match(bySlug.get("inspect-run") ?? "", /thermite_attempts_diff/);
+    assert.match(bySlug.get("inspect-run") ?? "", /thermite_attempts_artifacts/);
+    assert.match(bySlug.get("inspect-run") ?? "", /thermite_events_list/);
     assert.match(bySlug.get("goal-diagnosis") ?? "", /Disallowed editable path\(s\)/);
     assert.match(bySlug.get("goal-diagnosis") ?? "", /dependsOn/);
     assert.match(bySlug.get("experiment-review") ?? "", /epoch_base/);

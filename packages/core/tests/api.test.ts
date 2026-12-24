@@ -1084,6 +1084,15 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
       assert.ok(JSON.stringify(schema).length > 2);
 
       const props = (schema.properties ?? {}) as Record<string, unknown>;
+      const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+      for (const reqKey of required) {
+        const propSchema = props[reqKey] as Record<string, unknown> | undefined;
+        assert.equal(
+          propSchema !== undefined && "default" in propSchema,
+          false,
+          `${def.name} defaulted input field "${reqKey}" must not be marked required in JSON Schema`,
+        );
+      }
       for (const match of def.http.path.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)/g)) {
         const param = match[1];
         assert.ok(
@@ -1092,6 +1101,13 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
         );
       }
     }
+
+    const attemptsLogsSchema = actionToJsonSchema(getCoreAction("attempts.logs"));
+    assert.deepEqual(attemptsLogsSchema.required, ["runId", "attemptId"]);
+    const logsQuerySchema = actionToJsonSchema(getCoreAction("logs.query"));
+    assert.equal(logsQuerySchema.required, undefined);
+    const llmListSchema = actionToJsonSchema(getCoreAction("llm_requests.list"));
+    assert.equal(llmListSchema.required, undefined);
   });
 
   it("enforces Decision #13 & P1 REQ-096 KB defaults (include_transcripts=false, campaign|shared|private kinds)", () => {

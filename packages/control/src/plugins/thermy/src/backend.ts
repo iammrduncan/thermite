@@ -770,7 +770,8 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         const created: StoredSession = {
           id: nextId,
           ownerPrincipalId: input.ownerPrincipalId,
-          title: existing.title,
+          title:
+            isCompaction || existing.scopeKind !== "general" ? existing.title : "New conversation",
           updatedAt: iso(),
           ...(existing.inboxItemId ? { inboxItemId: existing.inboxItemId } : {}),
           scopeKind: existing.scopeKind,
@@ -819,8 +820,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       });
       const messageId = `msg_${randomUUID().slice(0, 12)}`;
       const shown = (input.shown ?? input.text).trim();
-      if (s.turns.length === 0 && s.title === "New conversation" && shown) {
-        s.title = shown.slice(0, 64);
+      const isPlaceholder =
+        s.title === "New conversation" ||
+        s.title === "Current conversation" ||
+        s.title === "Conversation" ||
+        s.title.trim() === "";
+      if (s.turns.length === 0 && isPlaceholder && shown) {
+        s.title = shown.length > 64 ? `${shown.slice(0, 63).trimEnd()}…` : shown;
       }
       const reply = opts?.degradedReason
         ? `Thermy is running in local preview mode (${opts.degradedReason}).`

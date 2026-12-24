@@ -25,9 +25,12 @@ import {
   extractUlidTimestampMs,
   type FxbotSessionMetaRecord,
   formatThermyRouteContextPrefix,
+  formatThermySessionTitleSnippet,
+  isPlaceholderThermyTitle,
   isStaleEmptyPluginSession,
   parseThermySlashCommand,
   resolveBridgePluginDir,
+  resolveThermySessionTitle,
   safeUtf16Slice,
   seedDefaultBotPluginsForFx,
   shapeThermyToolOutput,
@@ -2400,6 +2403,404 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       assert.ok(afterSweepActive.handoff?.includes("Persisted campaign handoff summary"));
     } finally {
       await backend2.close();
+    }
+  });
+
+  it("omits defaulted parameters from required across all Thermy DoorBridge tool schemas (io: input)", () => {
+    const door = createDoorExecutor({
+      actions: CORE_ACTIONS,
+      handlers: {},
+    });
+    const bridge = createThermyDoorBridge({ door });
+    const tools = bridge.buildTools();
+    assert.ok(tools.length >= 60);
+
+    for (const tool of tools) {
+      const props = (tool.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+      const required = Array.isArray(tool.inputSchema.required)
+        ? (tool.inputSchema.required as string[])
+        : [];
+      for (const key of required) {
+        assert.equal(
+          props[key] !== undefined && "default" in props[key],
+          false,
+          `${tool.name}: defaulted parameter "${key}" must not be required`,
+        );
+      }
+    }
+
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    assert.deepEqual(byName.get("thermite_attempts_logs")?.inputSchema.required, [
+      "runId",
+      "attemptId",
+    ]);
+    assert.equal(byName.get("thermite_logs_query")?.inputSchema.required, undefined);
+    assert.equal(byName.get("thermite_llm_requests_list")?.inputSchema.required, undefined);
+  });
+
+  it("replaces 'New conversation' placeholders on first turn and surfaces fxbot LLM / opening titles", async () => {
+    assert.equal(isPlaceholderThermyTitle("New conversation"), true);
+    assert.equal(isPlaceholderThermyTitle("Current conversation"), true);
+    assert.equal(isPlaceholderThermyTitle("Conversation"), true);
+    assert.equal(isPlaceholderThermyTitle("Untitled"), true);
+    assert.equal(isPlaceholderThermyTitle("P100 #47 timeout"), false);
+
+    assert.equal(
+      formatThermySessionTitleSnippet("[Context: path=#/ surface=home]\nInvestigate   P100 #47"),
+      "Investigate P100 #47",
+    );
+    assert.equal(
+      resolveThermySessionTitle({
+        scopeKind: "general",
+        storedTitle: "New conversation",
+        pendingTitle: "New conversation",
+        fxTitle: "P100 #47 timeout root cause",
+        fxTitled: true,
+        fallback: "Conversation",
+      }),
+      "P100 #47 timeout root cause",
+    );
+    assert.equal(
+      resolveThermySessionTitle({
+        scopeKind: "general",
+        storedTitle: "Check V100 and P100 runs",
+        fxTitle: "V100 submission and P100 timeout",
+        fxTitled: true,
+        fallback: "Conversation",
+      }),
+      "V100 submission and P100 timeout",
+    );
+    assert.equal(
+      resolveThermySessionTitle({
+        scopeKind: "campaign",
+        storedTitle: "cuda-kernel-port",
+        fxTitle: "Random fxbot title",
+        fxTitled: true,
+        fallback: "Conversation",
+      }),
+      "cuda-kernel-port",
+    );
+
+    const titleProvider: ProviderRecord = {
+      id: "prov-main",
+      name: "OpenAI",
+      kind: "openai",
+      apiShape: "openai_chat",
+      authKind: "api_key",
+      baseUrl: "https://api.openai.com/v1",
+      headers: {},
+      config: { defaultModel: "gpt-4o", modelIds: ["gpt-4o"] },
+      enabled: true,
+      hasSecret: true,
+      createdAt: "2026-12-24T00:00:00Z",
+      updatedAt: "2026-12-24T00:00:00Z",
+    };
+    const providerStore = {
+      listProviders: async () => [titleProvider],
+      getProvider: async (id: string) => (id === titleProvider.id ? titleProvider : null),
+      resolveCredentials: async () => ({ apiKey: "sk-test" }),
+    } as unknown as ProviderStore;
+    const secrets = {
+      seal: (s: string) => s,
+      open: (s: string) => s,
+      deriveSubkey: () => Buffer.alloc(32, 9),
+    } as unknown as SecretsStore;
+    const door = createDoorExecutor({
+      actions: CORE_ACTIONS,
+      handlers: {},
+    });
+    const doorBridge = createThermyDoorBridge({ door });
+
+    const persistedSessions = new Map<string, FxbotSessionMetaRecord>([
+      [
+        "sess_legacy_past_titled",
+        {
+          sessionId: "sess_legacy_past_titled",
+          ownerPrincipalId: "owner",
+          title: "New conversation",
+          scopeKind: "general",
+          scopeId: "",
+          approxTextBytes: 500,
+          updatedAt: "2026-12-23T08:00:00Z",
+        },
+      ],
+      [
+        "sess_legacy_past_untitled",
+        {
+          sessionId: "sess_legacy_past_untitled",
+          ownerPrincipalId: "owner",
+          title: "New conversation",
+          scopeKind: "general",
+          scopeId: "",
+          approxTextBytes: 200,
+          updatedAt: "2026-12-23T09:00:00Z",
+        },
+      ],
+      [
+        "sess_legacy_active",
+        {
+          sessionId: "sess_legacy_active",
+          ownerPrincipalId: "owner",
+          title: "New conversation",
+          scopeKind: "general",
+          scopeId: "",
+          approxTextBytes: 120,
+          updatedAt: "2026-12-24T04:00:00Z",
+        },
+      ],
+    ]);
+
+    const sessionStore = {
+      getActiveScopedSession: async () => null,
+      getSessionMeta: async (sessionId: string) => persistedSessions.get(sessionId) ?? null,
+      listSessionMetas: async (ownerPrincipalId: string) =>
+        [...persistedSessions.values()].filter((r) => r.ownerPrincipalId === ownerPrincipalId),
+      upsertSessionMeta: async (meta: {
+        sessionId: string;
+        ownerPrincipalId: string;
+        title: string;
+        inboxItemId?: string | null;
+        scopeKind: "general" | "campaign" | "inbox";
+        scopeId: string;
+        runId?: string | null;
+        compactedFrom?: string | null;
+        handoff?: string | null;
+        supersedeExistingActive?: boolean;
+      }) => {
+        const prev = persistedSessions.get(meta.sessionId);
+        persistedSessions.set(meta.sessionId, {
+          sessionId: meta.sessionId,
+          ownerPrincipalId: meta.ownerPrincipalId,
+          title: meta.title,
+          inboxItemId: meta.inboxItemId ?? null,
+          scopeKind: meta.scopeKind,
+          scopeId: meta.scopeId,
+          runId: meta.runId ?? null,
+          compactedFrom: meta.compactedFrom ?? null,
+          handoff: meta.handoff ?? null,
+          approxTextBytes: prev?.approxTextBytes ?? 0,
+          createdAt: prev?.createdAt ?? "2026-12-24T04:00:00Z",
+          updatedAt: "2026-12-24T04:10:00Z",
+        });
+      },
+      recordTurnStats: async (sessionId: string, bytes: number) => {
+        const prev = persistedSessions.get(sessionId);
+        if (prev) {
+          persistedSessions.set(sessionId, {
+            ...prev,
+            approxTextBytes: prev.approxTextBytes + bytes,
+            lastTurnAt: "2026-12-24T04:10:00Z",
+          });
+        }
+      },
+      supersedeSession: async () => undefined,
+      listIdleCampaignSessions: async () => [],
+      clearSessionHandoff: async () => undefined,
+    };
+
+    let activeGeneralSession = "sess_legacy_active";
+    let freshSeq = 1;
+    const pastSessions = [
+      {
+        id: "sess_legacy_past_titled",
+        title: "P100 #47 timeout root cause",
+        titled: true,
+        started: "2026-12-23T08:00:00Z",
+        last: "2026-12-23T08:05:00Z",
+        said: 4,
+      },
+      {
+        id: "sess_legacy_past_untitled",
+        title: "[Context: path=#/ surface=home]\nCompare V100 vs P100 submission path",
+        titled: false,
+        started: "2026-12-23T09:00:00Z",
+        last: "2026-12-23T09:02:00Z",
+        said: 2,
+      },
+    ];
+    const earlierBySession = new Map<
+      string,
+      Array<{ messageId: string; text: string; reply: string }>
+    >([
+      [
+        "sess_legacy_active",
+        [
+          {
+            messageId: "m_legacy_1",
+            text: "[Context: path=#/ surface=home]\nWhy did attempt #47 stop on P100?",
+            reply: "Checking logs...",
+          },
+        ],
+      ],
+    ]);
+
+    const fakeFxbot = {
+      profiles: {
+        list: async () => [
+          {
+            id: "bot_1",
+            name: "Thermy",
+            provider: "p_1",
+            model: "gpt-4o",
+            effort: "medium",
+            instructions: "",
+            sessionId: activeGeneralSession,
+          },
+        ],
+        get: async () => ({
+          id: "bot_1",
+          name: "Thermy",
+          provider: "p_1",
+          model: "gpt-4o",
+          effort: "medium",
+          instructions: "",
+          sessionId: activeGeneralSession,
+        }),
+        create: async () => {
+          throw new Error("unused");
+        },
+        update: async (_id: string, patch: Record<string, unknown>) => ({
+          id: "bot_1",
+          name: "Thermy",
+          provider: "p_1",
+          model: "gpt-4o",
+          effort: "medium",
+          instructions: "",
+          sessionId: activeGeneralSession,
+          ...patch,
+        }),
+        sessions: async () => ({ sessions: pastSessions, next: null }),
+        session: async (_bot: string, sid: string) =>
+          pastSessions.find((s) => s.id === sid) ?? null,
+        earlier: async () => earlierBySession.get(activeGeneralSession) ?? [],
+        stop: async () => undefined,
+      },
+      providers: {
+        list: async () => [
+          { id: "p_1", name: "OpenAI", kind: "openai", baseUrl: "", model: "gpt-4o" },
+        ],
+        add: async () => ({ id: "p_1" }),
+        update: async () => ({ id: "p_1" }),
+        models: async () => [{ id: "gpt-4o", name: "GPT-4o" }],
+      },
+      plugins: {
+        list: async () => [],
+        enable: async () => undefined,
+        disable: async () => undefined,
+        installed: async () => [],
+      },
+      memories: {
+        list: async () => [],
+        add: async () => ({ id: "m1" }),
+        remove: async () => undefined,
+      },
+      library: { list: async () => ({ items: [], next: null }), remove: async () => undefined },
+      settings: { get: async () => ({}), update: async () => ({}) },
+      send: async (_bot: string, body: { text: string; messageId?: string }) => {
+        if (body.text.startsWith("/fresh")) {
+          const nextId = `sess_fresh_${freshSeq++}`;
+          activeGeneralSession = nextId;
+          const rest = body.text.slice("/fresh".length).trim();
+          return {
+            sessionId: nextId,
+            messageId: body.messageId ?? "m_fresh",
+            ...(rest ? {} : { handled: true }),
+          };
+        }
+        return {
+          sessionId: activeGeneralSession,
+          messageId: body.messageId ?? "m_send",
+        };
+      },
+      stream: async () =>
+        new ReadableStream({
+          start(c) {
+            c.close();
+          },
+        }),
+      streamEnd: async () => 0,
+      sessionStream: async () =>
+        new ReadableStream({
+          start(c) {
+            c.close();
+          },
+        }),
+      sessionEnd: async () => 0,
+      close: async () => undefined,
+    };
+
+    const backend = createFxbotInProcessBackend({
+      databaseUrl: "postgres://unused",
+      secrets,
+      llmBridge: { providerStore },
+      doorBridge,
+      sessionStore,
+      fxbotFactory: async () =>
+        fakeFxbot as unknown as Awaited<
+          ReturnType<typeof import("@iammrduncan/fxbot-sdk").createFxbot>
+        >,
+    });
+
+    try {
+      // 1. Existing DB rows stuck on "New conversation" upgrade automatically in listSessions() & getSession()
+      const initialList = await backend.listSessions("owner");
+      const byId = new Map(initialList.sessions.map((s) => [s.id, s]));
+      assert.equal(byId.get("sess_legacy_past_titled")?.title, "P100 #47 timeout root cause");
+      assert.equal(
+        byId.get("sess_legacy_past_untitled")?.title,
+        "Compare V100 vs P100 submission path",
+      );
+      assert.equal(byId.get("sess_legacy_active")?.title, "Why did attempt #47 stop on P100?");
+
+      const activeDetail = await backend.getSession("owner", "sess_legacy_active");
+      assert.equal(activeDetail.title, "Why did attempt #47 stop on P100?");
+      const pastDetail = await backend.getSession("owner", "sess_legacy_past_titled");
+      assert.equal(pastDetail.title, "P100 #47 timeout root cause");
+
+      // 2. Clicking "+ New" creates "New conversation", and the FIRST message replaces it everywhere
+      const created = await backend.newSession("owner");
+      assert.equal(created.title, "New conversation");
+      assert.equal(persistedSessions.get(created.sessionId)?.title, "New conversation");
+
+      await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: created.sessionId,
+        text: "Audit V100 submission failures before next preview",
+        routeContext: { path: "#/", surface: "home" },
+      });
+
+      assert.equal(
+        persistedSessions.get(created.sessionId)?.title,
+        "Audit V100 submission failures before next preview",
+      );
+      const afterSendList = await backend.listSessions("owner");
+      assert.equal(
+        afterSendList.sessions.find((s) => s.id === created.sessionId)?.title,
+        "Audit V100 submission failures before next preview",
+      );
+
+      // 3. /fresh without prompt resets title to "New conversation"; /fresh <prompt> titles immediately
+      const freshEmpty = await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: created.sessionId,
+        text: "/fresh",
+      });
+      assert.equal(persistedSessions.get(freshEmpty.sessionId)?.title, "New conversation");
+
+      const freshPrompt = await backend.send({
+        ownerPrincipalId: "owner",
+        callerGrant: makeGrant(),
+        sessionId: freshEmpty.sessionId,
+        text: "/fresh Check ROCm runner wall self-test",
+      });
+      assert.equal(
+        persistedSessions.get(freshPrompt.sessionId)?.title,
+        "Check ROCm runner wall self-test",
+      );
+    } finally {
+      await backend.close();
     }
   });
 });
