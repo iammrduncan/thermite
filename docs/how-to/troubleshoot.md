@@ -1,0 +1,145 @@
+---
+title: Troubleshoot Thermite Control, runners, and runs
+description: Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, and Thermy offlineMode issues.
+diataxis: how-to
+---
+
+Use this symptom-to-fix checklist when a runner fails to join or pass its wall self-test, a run pauses on a blocker or model error, a notebook rejects an older runner, or Thermy reports offline mode.
+
+**Prerequisites:** Access to the Control Web UI or `thermite` CLI, plus shell access on the affected runner host for hardware or container diagnostics.
+
+## Runner join, NAT, Tailscale, and CDI GPU issues
+
+### Symptom: WebRTC P2P join stalls or times out across networks
+
+- **Cause:** Strict symmetric NAT or blocked outbound UDP prevents ICE direct peer-to-peer hole punching. Thermite never falls back to a Thermite-hosted data/TURN relay.
+- **Fix:**
+  1. Verify Control's saved endpoints in **Setup › P2P Runners** (`GET /v1/p2p/status`) include a reachable LAN, reverse-proxy HTTPS (`wss://<control>/nats`), Tailscale, or WireGuard URL.
+  2. Re-run join with an explicit private transport under your control:
+     ```sh
+     # Prefer Direct WSS/TLS, Tailscale, or WireGuard
+     thermite join --pair <pairToken> --via direct
+     thermite join --pair <pairToken> --via tailscale
+     thermite join --pair <pairToken> --via wireguard
+
+     # Or supply your own TURN relay when UDP hole punching is blocked
+     thermite join --pair <pairToken> --turn turns:turn.example:5349
+     ```
+  3. On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace networking (`tailscaled -tun=userspace-networking`) or Direct WSS instead of kernel WireGuard. See [Add a runner](add-a-runner.md).
+
+### Symptom: GPU not detected or container jobs cannot access NVIDIA, ROCm, or Vulkan devices
+
+- **Cause:** Missing NVIDIA CDI specification (`/etc/cdi/nvidia.yaml`), missing Linux `video`/`render` group membership for the runner service user, or unbundled optional device plugin.
+- **Fix:**
+  1. Run the runner device probe directly on the target host:
+     ```sh
+     thermite detect-devices --json
+     ```
+  2. For NVIDIA GPUs under Podman/Docker container walls, generate the CDI specification and verify it exists:
+     ```sh
+     sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+     ls -la /etc/cdi/nvidia.yaml
+     ```
+  3. For AMD ROCm (`/dev/kfd`, `/dev/dri`) or Vulkan devices, ensure the runner user belongs to the `video` and `render` groups and restart `thermite-runner.service`.
+  4. On Apple Silicon macOS, use native `--wall host` (default on macOS `join.sh`) so `device-metal` accesses Metal/MLX directly without Linux container limitations.
+
+## `wall.selfTest()` failures
+
+### Symptom: `missing: git binary not found on runner host`
+
+- **Cause:** Both `wall-container` and `wall-host` probe `git --version` during `selfTest()` because runners fetch candidate commits via Control's read-only Git Smart HTTP mirror.
+- **Fix:** Install `git` on the runner host (`apt install git`, `dnf install git`, or Xcode Command Line Tools on macOS) and re-run `thermite join` or restart `thermite-runner.service`.
+
+### Symptom: `wall-container` fails `selfTest()` with engine or image errors
+
+- **Cause:** Podman or Docker daemon is not running, the runner user cannot access the container engine, rootless subuid/subgid mappings are missing, or the default wall image (`docker.io/library/alpine:3.20`) cannot be pulled.
+- **Fix:**
+  1. Verify `podman info` or `docker info` succeeds as the runner user (check `systemctl status thermite-runner.service`).
+  2. Pre-pull the base wall image on restricted networks (`podman pull docker.io/library/alpine:3.20`) or set a local mirror image.
+  3. If the machine genuinely has no container engine (for example bare-metal macOS Apple Silicon) and you accept host-level execution, enroll explicitly with `--wall host`. Note that `wall-host` honestly reports `boundary: "app"` and `unisolated_host` probes alongside scrubbed env and `-pgid` process-group cleanup.
+
+### Symptom: Control `wall-os` reports `bwrap unprivileged userns disabled`
+
+- **Cause:** The Linux host restricts unprivileged user namespaces (for example Ubuntu AppArmor userns restrictions or `kernel.unprivileged_userns_clone=0`).
+- **Fix:** Either allow unprivileged user namespaces for `bwrap`, or run Control with its default `wall-tools` app boundary (`THERMITE_WALL=tools`) or `wall-microsandbox` when `/dev/kvm` and `msb`/`krunvm` are available. See [Security and isolation](../explanation/security-and-isolation.md).
+
+## Run blockers: `Disallowed editable path(s)` and `build_loop`
+
+### Symptom: Run pauses or attempts fail with `Disallowed editable path(s): ...`
+
+- **Cause:** A worker modified a file outside `editable_paths` in `thermite.yaml` (or attempted to edit `runtime.dockerfile`, which is always Judge-snapshotted and read-only to workers).
+- **Fix:** Widening `editable_paths` is a **Tier 2** edit — it preserves `judgeEpoch` and all prior score comparability:
+  - **Web UI:** Click **Edit editable paths** on the recovery banner in the Run Workspace (`⋯ → Config`), click **`+ Add <path>`**, then click **Save & resume**.
+  - **CLI:**
+    ```sh
+    thermite edit <runId> \
+      --editable-paths "src/**,include/**,build.zig" \
+      --resume \
+      --resolve-blocking-needs \
+      --json
+    ```
+  - `--resolve-blocking-needs` clears eligible non-audit `trial_err` blockers while leaving `audit_hold` and `approval` holds untouched.
+
+### Symptom: Lane pauses with `build_loop` or `goal_stalled`, or repeats the same error
+
+- **Cause:** By default Thermite has no automatic pause caps and triggers periodic Teacher rescue after repeated identical preview/build failures. If you configured an explicit `identicalBuildLimit` or `goalStallLimit`, or a command/dependency in `thermite.yaml` is broken, the lane pauses with a `build_loop` or `goal_stalled` Need.
+- **Fix:**
+  1. Inspect the failing command output in **Explorer** (`source:attempt_log run:<runId>`) or on the run's **Live trace** tab.
+  2. If the issue is a steering hint, send guidance in the bottom steering composer (or `thermite terminal input --run-id <runId> --data "..."`) and trigger Teacher if needed (`runs.trigger_teacher`).
+  3. If the build/run command or runtime image itself is broken, update it via **`⋯ → Config`** or `thermite edit <runId>` (note that editing `build`, `run`, `check`, or `runtime.*` is a **Tier 3** Judge-epoch edit requiring `--confirm-comparability-break` once attempts exist).
+
+## Provider errors: `model_not_found`, `provider_auth`, and unsupported effort
+
+### Symptom: Run pauses with `model_not_found`, `LIBFX_MODEL_UNSUPPORTED_EFFORT`, or `provider_auth`
+
+- **Cause:** The configured model ID was deprecated or renamed by the provider, the chosen reasoning `effort` is unsupported for that model, or an API key / OAuth token expired.
+- **Fix:**
+  1. Refresh the provider's live model list:
+     ```sh
+     thermite providers list
+     thermite providers models <providerId> --refresh
+     ```
+  2. For `model_not_found` or unsupported effort on a paused run, open **`⋯ → Model`** in the Run Workspace (or click **Change model → Save & resume** on the recovery banner), pick a valid model/effort, and resume. From the CLI:
+     ```sh
+     thermite runs update-config <runId> \
+       --patch '{"models":{"default":{"modelId":"claude-sonnet-4-5","effort":"medium"}}}'
+     ```
+  3. For `provider_auth` (HTTP `401`/`403` or expired OAuth refresh), open **Setup › Providers** in an interactive owner browser session to rotate credentials or re-run sign-in, click **Test**, and resume the run.
+
+## `409 RUNNER_UPGRADE_REQUIRED` when starting a Notebook
+
+### Symptom: Starting a notebook kernel fails with `409 RUNNER_UPGRADE_REQUIRED`
+
+- **Cause:** The target machine is running an older `thermite-runner` build that supports campaign jobs but predates the remote notebook kernel runtime.
+- **Fix:**
+  1. Inspect the exact upgrade command from Control:
+     ```sh
+     thermite system updates --json
+     ```
+  2. Run the returned `join.sh --upgrade` command (including `--version v<controlVersion>`) on the target runner machine and restart `thermite-runner.service` (or `com.usethermite.runner.plist` on macOS).
+
+## Thermy `offlineMode` and disabled web tools
+
+### Symptom: Thermy declines web lookups or `thermite plugin web.search` fails with an offline error
+
+- **Cause:** Control is configured with `offlineMode: true` in workspace settings. In offline mode, Control blocks all `web.*` actions and removes `thermite_web_*` tools from Thermy while keeping Thermy's bundled offline documentation tools (`thermite_docs_search` and `thermite_docs_read`) fully operational.
+- **Fix:**
+  1. Check current status:
+     ```sh
+     thermite settings get --json
+     thermite plugin web.status --json
+     ```
+  2. If the host is not meant to be air-gapped, disable **Offline mode** in **Setup › System** (or via `thermite settings update`).
+  3. If you intentionally run air-gapped, keep `offlineMode: true` — Thermy continues answering Thermite documentation questions from the bundled offline index with zero outbound requests.
+
+## `403 FORBIDDEN` when editing provider or Git credentials via CLI / MCP
+
+### Symptom: A Bearer token (even `autonomous_delegate`) receives `403 FORBIDDEN` on provider secret or Git credential routes
+
+- **Cause:** By design, routes that ingest, rotate, test, or delete owner credentials or sealed provider/Git secrets require an interactive owner browser session (`isOwnerSessionAuth`) and reject Bearer tokens.
+- **Fix:** Perform provider key rotation, endpoint edits (`PATCH /v1/providers/:providerId/endpoint`), OAuth sign-in, and Git credential management from an interactive owner browser session under **Setup › Providers** or **Setup › Git**. See [Security and isolation](../explanation/security-and-isolation.md).
+
+## Verify recovery
+
+- Confirm `thermite status --json` shows target machines `online` with passing wall proofs and zero unexpected open Needs.
+- Check **Explorer** (`level:error,warn run:<runId>`) to confirm new turns or attempts proceed without repeating the original failure.

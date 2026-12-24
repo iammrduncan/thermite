@@ -1,0 +1,92 @@
+---
+title: Architecture overview
+description: Why Thermite separates a central Control plane from thin hardware runners, isolates pure state transitions in a Sans-I/O core, unifies every interface through one action surface, and avoids hidden research caps.
+diataxis: explanation
+---
+
+Autonomous research fails in two opposite ways: either agents share the execution environment with the benchmark and silently game the score, or every GPU box becomes a bespoke cluster that operators cannot steer, audit, or pool together. Thermite's v1 architecture separates **who proposes**, **who judges**, **where durable state lives**, and **where untrusted code executes**.
+
+```mermaid
+flowchart LR
+  subgraph Clients["Operators & Automation"]
+    UI["Web UI (/) & Portal (/docs)"]
+    CLI["Unified thermite CLI"]
+    MCP["External MCP / REST Clients"]
+  end
+
+  subgraph Control["Thermite Control (Single Writer)"]
+    DOOR["Door (CORE_ACTIONS + PolicyGrant)"]
+    CORE["@thermite/core (Sans-I/O Reducer & Breakers)"]
+    ENGINE["Scheduler, Harness (libfx), Judge & Walls"]
+    GIT["Read-only Git Smart HTTP Mirror"]
+    PG[("PostgreSQL 18 (Events, KB, Telemetry, Sealed Secrets)")]
+    NATS["NATS JetStream (EVENTS / JOBS / LIVE)"]
+  end
+
+  subgraph Runners["Thin Hardware Runners (Shared Pool)"]
+    R1["Linux CUDA / ROCm / CPU (wall-container)"]
+    R2["macOS Apple Silicon Metal/MLX (wall-host)"]
+  end
+
+  UI --> DOOR
+  CLI --> DOOR
+  MCP --> DOOR
+  DOOR --> CORE
+  CORE --> ENGINE
+  ENGINE --> PG
+  ENGINE --> NATS
+  R1 <-->|"Ed25519 NKey (TCP :4222 / WSS / P2P)"| NATS
+  R2 <-->|"Ed25519 NKey (TCP :4222 / WSS / P2P)"| NATS
+  R1 -.->|"Scoped thm_git_* fetch"| GIT
+  R2 -.->|"Scoped thm_git_* fetch"| GIT
+```
+
+## Central Control plane vs. thin hardware runners
+
+In Thermite v1, a **run** owns its agents, model configuration, campaign snapshot, and compute share, while **machines and devices** (`machine › device`) form a shared hardware pool.
+
+- **Control (`@thermite/control`)** is the single writer to PostgreSQL 18. It runs the unified Door, schedules worker lanes and Judge jobs, executes agent turns through `HarnessPlugin` (`@thermite/harness-libfx`), seals model provider keys and Git credentials with AES-256-GCM, mirrors Git repositories, and computes verdicts.
+- **Runners (`@thermite/runner`)** are stateless hardware executors. A runner holds **zero PostgreSQL credentials, zero Web UI, and zero model API keys**. It authenticates to NATS JetStream with a machine-local Ed25519 NKey, fetches candidate commits over short-lived read-only Git Smart HTTP tokens, runs isolated build/check/measure jobs (or interactive notebook kernels) inside its execution wall, and streams `LIVE` logs back to Control.
+
+**Why this split instead of monolithic worker nodes?** Keeping credentials and state strictly on Control shrinks the blast radius when agent-authored candidate code runs on a GPU workstation: even a container escape on a runner cannot read your Anthropic/OpenAI keys, modify the PostgreSQL event log, or alter a Judge verdict recorded by Control.
+
+**The trade-off:** Runners require network connectivity to Control (directly over NATS TLS `:4222`, through Control's single-port WebSocket proxy `wss://<control>/nats`, over Tailscale/WireGuard, or over `p2p-webrtc`), and Control itself is a single logical coordinator per deployment rather than a multi-master distributed database.
+
+## Sans-I/O core (`@thermite/core`)
+
+All campaign parsing, 4-tier edit classification, run state transitions, resource admission math, `PolicyGrant` evaluation, and safety circuit breakers live in `@thermite/core` with **zero I/O**: it imports only `zod` externally, with no `node:*` modules, no wall-clock calls, no randomness, no timers, and no environment variables. Callers pass explicit timestamps and receive new immutable state plus typed side-effect descriptors (`Effect`s).
+
+**Why enforce Sans-I/O strictly?** State-machine bugs in long-running research harnesses (lost leases, double-promotions, breaker races, or replay drift) are notoriously difficult to reproduce when database calls and timers are entangled with business logic. A pure reducer guarantees deterministic event replay from `thermite_events` and makes adversarial state tests run in milliseconds without containers or mock clocks.
+
+**The trade-off:** Every new capability has to thread explicit `nowMs` timestamps and express side effects as data, adding small upfront ceremony compared to ad-hoc imperative handlers.
+
+## PostgreSQL 18 + NATS JetStream
+
+Thermite uses **PostgreSQL 18** (`postgres.js`, with `pgvector` available for semantic search and Thermy memory) as its sole durable store: append-only domain events (`thermite_events`), Knowledge Base full-text search + `pg_trgm`, Explorer logs/LLM telemetry, sealed secrets, and isolated `plugin_<name>` schemas. **NATS JetStream** carries ephemeral job dispatch (`JOBS`), live log/trace streaming (`LIVE`), runner heartbeats, and notebook kernel frames.
+
+- External side effects (NATS job dispatch, live events) are published **only after** the corresponding PostgreSQL transaction commits.
+- Nothing is silently overwritten: candidate commits are preserved before measurement, and corrections append invalidation records with downstream propagation rather than mutating history.
+
+## Single Action Surface (`CORE_ACTIONS`)
+
+Every operational read or write is declared once as an `ActionDef` in `packages/core/src/api/actions.ts` (or `PluginApi.registerActions` for plugins) with Zod input/output schemas, HTTP method/path, `PolicyGrant` capability, and scope extractor. From that one declaration, Thermite automatically derives:
+
+- REST endpoints (`/v1/*`)
+- Policy-filtered MCP tools (`POST /mcp`)
+- Typed browser/Node `ThermiteClient` (`@thermite/core/client`)
+- Auto-generated CLI subcommands plus dynamic `/v1/catalog.json` plugin dispatch
+- OpenAPI (`/v1/openapi.json`), `/v1/catalog.json`, `thermite_audit` rows, and the [API, MCP & CLI reference](../reference/api-mcp-cli.md)
+
+The Web UI (`@thermite/ui`) sits strictly on top of `ThermiteClient` rather than maintaining parallel private backend endpoints, so anything a human operator can do in the browser can also be audited, permission-scoped, and automated over REST, MCP, or CLI. The sole deliberate carve-out is the bounded owner-session credential boundary (`isOwnerSessionAuth`) protecting secret ingestion and rotation (see [Security and isolation](security-and-isolation.md)).
+
+## No default research caps
+
+Thermite never stops a campaign behind your back with a hidden default turn, attempt, duration, or spend limit. Research runs stop only when:
+
+1. **The campaign mode's completion rule is satisfied** (for example, all `goal` checks pass, a `hill_climb` `score.target` is met, or `research` questions reach their target grades), decided strictly by Control — never by a worker claiming it is done.
+2. **An explicit user-configured budget** (`limits.max_turns`, `limits.max_attempts`, `limits.max_duration_ms`, `limits.max_spend_usd`, or `limits.max_failed_attempts`) is reached.
+3. **A safety circuit breaker intervenes** — such as repeated runner infrastructure crashes (`infra_paused`), an Auditor defect/gaming flag (`audit_hold`), or an explicit user-configured `identicalBuildLimit` / `goalStallLimit` — always with a durable Need explaining why.
+
+**The trade-off:** When running against paid model APIs, you are responsible for setting `limits.max_spend_usd` or `limits.max_duration_ms` whenever you want an unattended spend ceiling. In exchange, long multi-hour kernel optimizations and deep literature investigations never silently halt halfway through productive work.
+
+For how judging protects experimental integrity within this architecture, continue to [Judging and statistics](judging-and-statistics.md).

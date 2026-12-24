@@ -1,0 +1,141 @@
+---
+title: Plugin API, manifest schema, and UI slots reference
+description: Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods and lifecycle hooks, endpoint auth policies, and theme CSS sanitizer rules.
+diataxis: reference
+---
+
+Complete technical reference for Thermite's plugin contract, derived from `packages/core/src/plugin/`. For a step-by-step build walkthrough, see [Author a plugin](../how-to/author-a-plugin.md).
+
+## `plugin.json` manifest schema
+
+Validated by `PluginManifestSchema` (`packages/core/src/plugin/manifest.ts`).
+
+| Field | Type | Required | Rules / Notes |
+| --- | --- | --- | --- |
+| `name` | `string` | Yes | Matches `/^[a-z][a-z0-9-]*$/`. Drives Postgres schema `plugin_<name>` (hyphens replaced with `_`). |
+| `version` | `string` | Yes | Valid SemVer (`SEMVER_RE`). |
+| `description` | `string` | Yes | Non-empty summary shown in **Setup › Plugins** and `plugins/registry.json`. |
+| `license` | `string` | No | SPDX license identifier (e.g. `"Apache-2.0"`). |
+| `extensions["com.usethermite"].minThermite` | `string` | Yes | Minimum compatible Thermite SemVer. |
+| `extensions["com.usethermite"].category` | `string` | No | Standard categories: `networking`, `knowledge`, `compute`, `device`, `artifacts`, `theme`, `judge`, `sync`, `transport`, `observability`, `extensions`. |
+| `extensions["com.usethermite"].control` | `string` | No | Relative path to Control plugin entry module (no leading `/` or `..`). |
+| `extensions["com.usethermite"].runner` | `string` | No | Relative path to Runner plugin entry module. |
+| `extensions["com.usethermite"].page` | `string` | No | Relative path to browser ESM UI module. |
+| `extensions["com.usethermite"].uiEntry` | `string` | No | Mounted URL path; must start with `/v1/plugins/<name>/` with no `//` or `..`. |
+| `extensions["com.usethermite"].ui` | `string \| { entry?, slots? }` | No | Relative path or structured `{ entry, slots }` object. |
+| `extensions["com.usethermite"].uiSlots` | `PluginUiSlot[]` | No | Declared UI slot IDs from `PLUGIN_UI_SLOTS`. |
+| `extensions["com.usethermite"].css` | `string` | No | Relative path to `theme.css` (required whenever `theme` is present). |
+| `extensions["com.usethermite"].theme` | `ThemeMeta` | No | `{ label, modes?: ("light" \| "dark")[], swatches?: { bg, fg, accent, card? }, author? }`. Hex colors only (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). |
+| `extensions["com.usethermite"].migrations` | `string` | No | Relative directory for plugin SQL migrations (executed inside `plugin_<name>`). |
+| `extensions["com.usethermite"].provides` | `string[]` | No | Logical capability tags advertised to dependents and registries (max `64`). |
+| `extensions["com.usethermite"].settings` | `SettingDef[]` | No | Array of `{ name, description, default?, secret? }`. |
+| `extensions["com.usethermite"].needs` | `Record<slug, string \| { optional?, range? }>` | No | Plugin dependencies by slug. |
+| `extensions["com.usethermite"].defaultEnabled` | `boolean` | No | Whether a bundled plugin is enabled by default. |
+| `extensions["com.usethermite"].core` | `boolean` | No | Marks bundled always-on core plugins (`dashboards`, `notebooks`, `thermy`). |
+
+## UI slots (`PLUGIN_UI_SLOTS`)
+
+Defined in `packages/core/src/plugin/manifest.ts`. Browser ESM modules register components into these slots via `window.__THERMITE_PLUGIN_RUNTIME__`, rendered inside `PluginErrorBoundary`.
+
+| Slot ID | Host surface | Purpose |
+| --- | --- | --- |
+| `home.main` | `#/home` | Primary workspace home surface (used by Thermy Morning Desk). |
+| `nav.item` | Left navigation sidebar | Adds a top-level sidebar route (e.g. Inbox, Thermy, Dashboards, Notebooks). |
+| `shell.corner` | Global app shell corner | Persistent page-aware overlay trigger/drawer (e.g. Thermy `⌘J` overlay). |
+| `run.header.action` | Run Workspace topbar (`⋯`) | Contextual action on a run (e.g. **Open in Notebooks**). |
+| `run.inspector.tab` | Run Workspace right Inspector | Additional tab in the right-hand Run Inspector drawer. |
+| `run.summary.main` | Run Workspace **Summary** tab | Mode-scoped 1-of-1 summary view (`order: 100` overrides built-in `order: 1000` with fallback to `<GenericRunSummaryFallback>`). |
+| `runtime.artifacts` | Campaign runtime / artifact picker | Artifact and ML model mount selector (`machinelearning-models`). |
+| `knowledge.toolbar` | `#/knowledge` toolbar | Actions or status badges in the Knowledge Base toolbar (`knowledge-semantic`, `knowledge-ingest-pdf`). |
+| `setup.section` | `#/setup` navigation & pane | Dedicated configuration tab under **Setup** (e.g. Web, P2P Runners, WireGuard & Tailscale, Thermy). |
+| `compute.add_machine` | **Compute › Add machine** dialog | Transport or provider enrollment tabs (`p2p-webrtc`, `net-wireguard`, `compute-ssh`, `compute-runpod`). |
+| `compute.machine.summary` | `#/compute` machine row/card | Compact status badges on a machine summary entry. |
+| `compute.machine.detail` | `#/compute` Machine Detail view | Detailed per-machine panels (active notebook sessions, model caches, device plugins). |
+| `campaign.advanced.section` | New Campaign **Advanced** fold | Per-campaign plugin override panel (e.g. `web`, `skills-mcp`). |
+| `campaign.guided` | New Campaign guided picker | Guided campaign creation studio (`thermy`). |
+
+## `PluginApi` surface (`setup(t)`)
+
+Defined in `packages/core/src/plugin/types.ts`. `setup(t)` may return an optional cleanup callback invoked on unload.
+
+### Properties and core helpers
+
+| Member | Type / Signature | Description |
+| --- | --- | --- |
+| `t.name` | `string` | Validated plugin slug. |
+| `t.settings` | `Readonly<Record<string, string>>` | Non-secret plugin settings from Control config. |
+| `t.sql` | `PluginSql` | Tagged-template SQL client confined via `search_path` to `plugin_<name>` (supports `begin`, `unsafe`). |
+| `t.secrets` | `{ get(k), set(k, v) }` | AES-256-GCM sealed plugin secret store. |
+| `t.localUrl` | `string` | Local Control base URL. |
+| `t.signal` | `AbortSignal` | Aborted when the plugin unloads or Control shuts down. |
+| `t.kb` | `KbPluginHooks` | Register KB search lanes (`registerSearchLane`), extractors (`registerExtractor`), and indexing hooks (`onItemIndexed`). |
+| `t.log(...args)` | `void` | Structured plugin logger. |
+| `t.provide(api)` | `void` | Publish a typed in-process API object for dependent plugins. |
+| `t.need<T>(name)` | `T \| null` | Look up a dependency plugin's provided API. |
+| `t.dependents()` | `readonly Dep[]` | Inspect loaded plugins that depend on this plugin (used for capability checks such as `dashboards.editable`). |
+| `t.onEvent(filter, fn)` | `void` | Subscribe to a specific `DomainEvent["type"]` or `"*"`. |
+| `t.callAction(name, input, grant?)` | `Promise<Output>` | Invoke a registered core action in-process. |
+| `t.isOfflineMode()` | `Promise<boolean>` | Returns whether Control is running in `offlineMode`. |
+| `t.dispatchMachineArtifactOp(req)` | `Promise<MachineArtifactOpResult>` | Dispatch `prewarm`, `verify`, `prune`, `scan`, or `set_storage_target` ops to a runner. |
+
+### Registration methods
+
+| Method | Purpose |
+| --- | --- |
+| `t.registerActions(bindings)` | Register `definePluginAction(...)` definitions onto Control Door (REST, policy-filtered MCP, `/v1/catalog.json`, `thermite plugin`). |
+| `t.route(method, path, handler, opts)` | Mount a raw HTTP route under `/v1/plugins/<name>`. **Requires explicit `opts.auth`.** |
+| `t.socket(path, handler, opts)` | Mount a WebSocket handler under `/v1/plugins/<name>`. **Requires explicit `opts.auth`.** |
+| `t.registerHook(event, handler, opts?)` | Subscribe to a typed lifecycle hook; returns a dispose function. |
+| `t.registerCampaign(plugin)` | Register a custom campaign mode (`mode` matching `CAMPAIGN_MODE_RE`) with read-only `summarizeRun(ctx)`. |
+| `t.registerJudge(plugin)` | Register a custom `JudgePlugin` (`statistical`, `deterministic`, `llm`, or `decision_s1`). |
+| `t.registerHarness(plugin)` | Register an agent `HarnessPlugin`. |
+| `t.registerDevice(plugin)` | Register a runner `DevicePlugin` (`probe`, `allocate`, `checkDrained`, `measure`, optional `selfTest`, `telemetry`). |
+| `t.registerCompute(plugin)` | Register a `ComputePlugin` (`discover`, `provision`, `enroll`, `terminate`). |
+| `t.registerWall(plugin)` | Register a `WallPlugin` (`probeAvailable`, `createZone`, `selfTest`). |
+| `t.registerAuthProvider(provider)` | Register an `AuthProvider` (`resolveSession`, optional `getStatusExtension`, `handleAuthRoute`). |
+| `t.registerRuntimeArtifactProvider(provider)` | Register a runner/Control `RuntimeArtifactProvider` (`listArtifacts`, `resolveArtifact`, optional `prepareArtifact`, `pruneCache`). |
+| `t.registerArtifactPrepTokenProvider(id, provider)` | Issue/revoke short-lived prep tokens for staging runtime artifacts. |
+| `t.registerBootstrapExtension(ext)` | Supply read-only tools/prompt context during Teacher campaign bootstrap (`writes: false`). |
+| `t.registerAgentExtension(ext)` | Supply verified static `SKILL.md` packages, `getPromptSection`, or read-only tools subject to the Core Trust-Wall. |
+| `t.registerHiddenInputGenerator(gen)` | Generate dynamic Judge-only hidden inputs per attempt. |
+| `t.registerResourceLeaseProvider(fn)` | Report external device leases (such as active notebook kernels) into Control's scheduler admission check. |
+
+## Lifecycle hooks (`t.registerHook`)
+
+Defined in `packages/core/src/plugin/hooks.ts`. Hooks execute in ascending `priority` (default `100`), then registration `order`. Execution is **fail-open** (errors and timeouts are recorded without crashing Control), per-hook `timeoutMs` defaults to `5,000` ms (clamped to `1..60,000` ms), and combined `extraPrompt` output is scrubbed and capped at `4,096` UTF-8 bytes (`MAX_HOOK_EXTRA_PROMPT_BYTES`).
+
+| Event | Input payload | Allowed return fields |
+| --- | --- | --- |
+| `run.started` | `{ runId, campaignId, mode, objective?, hasActiveWebTools }` | `{ triggerTeacher?: { reason, topic? } }` |
+| `teacher.before_round` | `{ runId, mode, reason, targetId?, focusTopic?, pendingRequests }` | `{ skip?, skipReason?, extraPrompt? }` |
+| `teacher.after_round` | `{ runId, mode, reason, sessionId?, directiveCount, summary? }` | `undefined` (observer only) |
+| `worker.research_requested` | `{ runId, laneId, attemptId?, request }` | `{ suppressTrigger?, topicOverride?, extraPrompt? }` |
+
+## Endpoint `auth` policies (`t.route` and `t.socket`)
+
+| `auth` value | Behavior |
+| --- | --- |
+| *(omitted)* | **Fail-closed (`403 FORBIDDEN`)** at runtime and flagged by `npm run check:boundaries`. |
+| `"public"` | Unauthenticated access (use only for static public browser assets such as `/ui.js`). |
+| `"authenticated"` | Any valid non-internal session or `PolicyGrant` token. |
+| `"owner"` | Interactive owner session or owner grant (plugins handling secrets also block `req.auth.viaWebPairing`). |
+| `{ capability: "<cap>" }` | Enforces `PolicyGrant` capability and `PolicyScope` (pass `deferScopeToHandler: true` only when the handler enforces scope explicitly). |
+
+Additional endpoint options:
+
+- `acceptJupyterToken: true` — allows `Authorization: token <thm_...>` or `?token=<thm_...>` mapped strictly through Control's `PolicyGrant` verifier.
+- `subprotocols?: readonly string[]`, `maxPayloadBytes?: number` — WebSocket options on `t.socket`.
+- Non-public WebSockets enforce same-origin `Origin` checks, and internal `run_worker` / `run_advisor` principals receive `403 FORBIDDEN` across every plugin action, route, and socket.
+
+## Theme CSS sanitizer rules
+
+Enforced by `validateAndSanitizeThemeCss` (`packages/core/src/plugin/theme-css.ts`) before serving `GET /v1/plugins/<name>/theme.css?v=<hash>` (`X-Content-Type-Options: nosniff`):
+
+- **Size limit:** `<= 65,536` UTF-8 bytes (`64 KiB`).
+- **Pre-processing:** Strips CSS block comments (rejecting unclosed comments/strings) and decodes CSS backslash escapes before inspection; rejects ASCII control characters and backslash escapes in values.
+- **Allowed selectors:** `:root`, `html`, `:root.light`, `:root.dark`, `html.light`, `html.dark`, `:root[data-theme="<pluginName>"]` (and `.light` / `.dark` variants), and `.lucide` (cannot be mixed with root selectors in one rule).
+- **Allowed at-rules:** `@media (prefers-color-scheme: light)` and `@media (prefers-color-scheme: dark)` only (no nesting).
+- **Allowed declarations:**
+  - Inside root selectors: CSS custom properties (`--[a-zA-Z0-9_-]+`) and `color-scheme` (`light`, `dark`, or `light dark`).
+  - Inside `.lucide`: `stroke-width` only (numeric length or `var(--*)`).
+- **Blocked tokens and constructs:** `url(`, `image-set(`, `src(`, `cross-fade(`, `element(`, `expression(`, `@import`, `javascript:`, `vbscript:`, `data:`, `http://`, `https://`, `//`, `behavior`, `-moz-binding`, `</style`, `<!--`, nested blocks, and any non-allowlisted selector or property. Unsafe stylesheets throw `VALIDATION_ERROR`.

@@ -1,53 +1,53 @@
-# Security policy
+# Security Policy
 
-Thermite runs code that AI models write, so its design keeps that code away from the judge, the keys and the other agents. If you find a way past that design, please tell the maintainers privately, as this page says.
+Thermite runs model-authored code on real hardware while isolating it from the Judge, sealed secrets, Control state, and other campaigns. If you find a way past those boundaries, please report it privately using the process below.
 
 ## Supported versions
 
-Thermite is at version 0.x. Only the latest release gets security fixes: a fix ships in a new release, and older releases get none.
+Thermite **v1** is the active development and release line. Only the latest `v1` release receives security fixes. Earlier `v0.x` releases are no longer maintained.
 
 | Version | Security fixes |
 | --- | --- |
-| The latest 0.x release | Yes |
-| Any older release | No |
+| Latest `v1` release | Yes |
+| Older `v1` releases and `v0.x` | No |
 
-## Report a problem
+## Report a vulnerability privately
 
-Report it privately, through GitHub's private vulnerability reporting:
+Please report security issues privately through GitHub's private vulnerability reporting:
 
-1. Open the repository's [**Security** tab](https://github.com/iammrduncan/thermite/security), then **Report a vulnerability**. Or go straight to the [form](https://github.com/iammrduncan/thermite/security/advisories/new).
-2. Give the report a short title, and describe the problem as the next section says.
+1. Open the repository's [**Security** tab](https://github.com/iammrduncan/thermite/security) and select **Report a vulnerability**, or open the [new advisory form](https://github.com/iammrduncan/thermite/security/advisories/new) directly.
+2. Provide a short title and the details listed in [What to include in a report](#what-to-include-in-a-report).
 
-Only you and the maintainers see the report, and you can talk with them there. Don't open a public issue or pull request about it, and don't post it on Discord.
+Only you and the maintainers can see the advisory thread. Do **not** open a public GitHub issue, pull request, or public chat message about an unpatched vulnerability.
 
-## What counts
+## What counts as a security vulnerability
 
-A security problem is a way past one of Thermite's design rules. For example:
+A security vulnerability is a bypass of Thermite's documented trust and isolation boundaries (see [Security and isolation](docs/explanation/security-and-isolation.md)), including:
 
-- code that an agent wrote, or a change that the judge runs, can read or change the judge's files, the ledger, a kit, a secret file or another lane's work, or can change a measurement or a verdict;
-- a command or a report that was forged, replayed or changed on the way is accepted;
-- a token can do more than its role allows, or a route works without the token it needs;
-- a secret reaches a place it should not: a log, an event, an export, an agent, or a rig that does not use it;
-- someone can get into control, a rig, or a machine or cluster that control manages.
+- **Judge and experiment integrity:** Agent-authored code or candidate evaluation escaping its worktree or wall to read or modify read-only Judge snapshots (`createJudgeSnapshot`), held-out cases, `judge.hidden` mounts, sibling lanes, Control PostgreSQL state, or recorded verdicts.
+- **Wall escapes and host takeover:** Bypassing Control walls (`wall-tools`, `wall-os`, `wall-microsandbox`), Runner container walls (`wall-container`, `--network=none`, two-phase `prepare_runtime`), `-pgid` process-group cleanup, or the host update dropbox (`thermite apply` / `O_NOFOLLOW` request handling).
+- **Authorization and credential boundaries:** Escalating past `PolicyGrant` capabilities or `PolicyScope`, invoking Control Door/REST/MCP/plugin endpoints as an internal `run_worker` or `run_advisor` principal, bypassing the interactive owner-session boundary (`isOwnerSessionAuth`) on provider or Git secret routes, bypassing plugin endpoint `auth` or WebSocket same-origin checks, or escalating privileges through Thermy's `callerGrant ∩ thermyGrant` bridge or sandboxed Thermy Pages iframe CSP.
+- **Secret exposure and SSRF:** Leaking sealed secrets (`thermite_secrets`, `/etc/thermite/secret.key`), `PolicyGrant` tokens, NATS Ed25519 NKeys, or `thm_git_*` tokens into logs, events, exports, runners, or agent context; or bypassing pre-flight DNS SSRF guards on provider tests, `web` Direct Fetch / `firecrawl-local` sidecar calls, or `knowledge-semantic`.
+- **Transport integrity:** Forging, replaying, or tampering with NATS JetStream messages, WebRTC P2P handshakes (`p2p-webrtc`), or read-only Git Smart HTTP mirror fetches.
 
-Some limits are part of the current design, such as this one: under compose, the agents' code can reach your local network. [Known limits](docs/_site/src/content/docs/reference/known-limits.md) lists them, and [the security model](docs/_site/src/content/docs/explanation/security-model.md) says what each part of Thermite can reach and what it trusts. A way past what those pages say is a security problem.
+Some trade-offs are explicit parts of the documented design — for example, `--wall host` runs jobs directly on the runner host OS without a filesystem or network sandbox (honestly reported via `boundary: "app"` and `"unisolated_host"` `selfTest()` probes), and `wall-container` shares the host OS kernel. Read [Security and isolation](docs/explanation/security-and-isolation.md) for the exact boundaries and known limits.
 
-## What to put in a report
+## What to include in a report
 
-- **What the problem is:** which part it is in (control, the harness, the supervisor, an image, the command line or a kit), and what someone could do with it.
-- **Which Thermite:** the release, or the commit you built from (`git log -1 --oneline`).
-- **Where it runs:** under compose (with your container engine and compose tool), on a machine that control set up over SSH, on a Kubernetes cluster, or in a RunPod test pod; and the operating system.
-- **How to make it happen:** the steps, with a proof of concept if you have one.
-- **What shows it:** logs or output, with your own keys, host names and addresses removed.
-- **Who else knows:** whether you told anyone else, and whether and how you want to be named when the fix is published.
+- **Affected component and impact:** Control (`@thermite/control`), Runner (`@thermite/runner`), Core/Policy (`@thermite/core`), Harness (`@thermite/harness-libfx`), CLI (`@thermite/cli`), Web UI/Portal (`@thermite/ui`), installer/host wrapper (`setup.sh`, `join.sh`, `deploy/thermite`), or a named bundled/OSS plugin — and what an attacker can achieve.
+- **Thermite version:** Release tag or commit hash (`git log -1 --oneline`).
+- **Environment:** Operating system, container engine (Docker/Podman), Control wall mode (`wall-tools`, `wall-os`, `wall-microsandbox`), and Runner wall mode (`wall-container`, `wall-host`).
+- **Reproduction steps:** Clear minimal steps or a proof of concept.
+- **Redacted evidence:** Relevant logs or output with all real keys, tokens, passwords, hostnames, and private IP addresses removed.
+- **Disclosure context:** Whether anyone else knows about the issue, and how you would like to be credited when an advisory is published.
 
-Never send a real key, token or password.
+Never include live API keys, tokens, passwords, or private keys in a report.
 
-## What happens next
+## Disclosure process
 
-1. The maintainers confirm in the report that they got it. They are a small team, and they answer as soon as they can.
-2. They check the problem, and tell you whether they accept it as a security problem, and why.
-3. They make a fix in private, and may ask you to check it.
-4. The fix ships in a new release. The maintainers then publish a security advisory on GitHub, which names you unless you ask them not to. They can ask GitHub for a CVE number for it.
+1. The maintainers acknowledge receipt in the private advisory thread as soon as possible.
+2. They reproduce and assess the report, confirming scope and severity with you.
+3. A fix and regression test are developed privately; we may ask you to verify the patch.
+4. Once a fixed release ships, the maintainers publish a GitHub Security Advisory (crediting you unless you request anonymity) and may request a CVE identifier.
 
-Please keep the problem private until the advisory is published.
+Please keep details confidential until the coordinated advisory is published.
