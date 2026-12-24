@@ -10,7 +10,7 @@
 Confirm every gate passes locally and in CI on the final commit of `v1` before touching `main`:
 
 ```sh
-# 1. Fast workspace check pipeline (typecheck, Biome lint, check:public, check:design, all tests, build:ui)
+# 1. Fast workspace check pipeline (typecheck, Biome lint, check:public, check:design, check:boundaries, docs/registries/check:docs, all tests, build:ui, build:website)
 npm run check -- --all
 
 # 2. Verify auto-generated API/MCP/CLI reference and public JSON registries are exact
@@ -35,7 +35,8 @@ Checklist before running git cutover:
 - [ ] All CI jobs (`checks`, `integration-services` on real PG 18 `pgvector` + NATS 2.15.1, and `gitleaks`) are green on `origin/v1`.
 - [ ] Zero untracked files, zero `check:public` hits, zero gitleaks findings.
 - [ ] `deploy/compose.yaml` pins exact SHA-256 digests for `nats:2.15.1-alpine` and `pgvector/pgvector:0.8.7-pg18-trixie` and mounts zero host Docker/Podman sockets.
-- [ ] All 3 public `schemaVersion: 1` registry JSON files (`docs/_site/public/examples/registry.json`, `docs/_site/public/plugins/registry.json`, `docs/_site/public/releases.json`) exist as a `v1.0.0` pre-cutover gate, match `DEFAULT_SYSTEM_REGISTRIES` and **Setup › System › System Registries** (`settings.registries`) in code, pass `scripts/generate-registries.mjs --check` (using live `minThermite` + additive optional `category?`/`provides?`/`defaultEnabled?`/`ui?` on `PluginManifestSchema` across `plugins/*/plugin.json` and bundled `packages/control/src/plugins/{git-sync,nats}/plugin.json`), and have `Content-Type: application/json; charset=utf-8`, `Cache-Control: public, max-age=300, stale-while-revalidate=3600`, and `Access-Control-Allow-Origin: *` headers in `docs/_site/public/_headers`.
+- [ ] All 3 canonical `schemaVersion: 1` registry JSON files (`examples/registry.json`, `plugins/registry.json`, and root `releases.json`) exist as a `v1.0.0` pre-cutover gate, match `DEFAULT_SYSTEM_REGISTRIES` and **Setup › System › System Registries** (`settings.registries`) in code, pass `npm run registries:generate -- --check` (covering `plugins/*/plugin.json`, all 6 bundled `packages/control/src/plugins/*/plugin.json`, and `plugins/commercial.json`), and have `Content-Type: application/json; charset=utf-8`, `Cache-Control: public, max-age=300, stale-while-revalidate=3600`, and `Access-Control-Allow-Origin: *` headers validated in `packages/website/public/_headers`.
+- [ ] Switch `THERMITE_REPO_REF` default from `v1` to `main` (in `scripts/build-website.mjs` and `packages/website/src/render.mjs`, or via `THERMITE_REPO_REF=main` in Cloudflare Pages) for cutover website builds, and confirm `npm run check:docs` and `npm run build:website` pass cleanly.
 - [ ] Clean-VM smoke checklist (Section 4) signed off by the owner.
 
 ---
@@ -149,7 +150,7 @@ Run on a clean Linux VM (e.g., Ubuntu 24.04 or Debian 12 with `systemd`, `x86_64
 
 - [ ] Publish container image `ghcr.io/iammrduncan/thermite:v1.0.0` (multi-arch `linux/amd64` + `linux/arm64`) and verify digest.
 - [ ] Publish GitHub Release `v1.0.0` with changelog notes and link to `release/v0.2` for existing v0.2 operators.
-- [ ] Deploy `setup.sh`, `join.sh`, `agent-setup.txt`, and the 3 public JSON registries to `https://usethermite.com/` (from `docs/_site/public/` via Cloudflare Pages on `main`) and smoke-test:
+- [ ] Switch `THERMITE_REPO_REF` from `v1` to `main` and deploy `packages/website` (`npm run build:website` → `out/`, publishing `setup.sh`, `join.sh`, `agent-setup.txt`, `examples/registry.json`, `plugins/registry.json`, root `releases.json`, `/api/openapi.json`, `/api/catalog.json`, and `packages/website/public/_headers`) to `https://usethermite.com/` via Cloudflare Pages on `main`, then smoke-test:
   - `curl -fsSL https://usethermite.com/setup.sh | bash -s -- --help`
   - `curl -fsSL https://usethermite.com/examples/registry.json | jq '.schemaVersion'` (`1`)
   - `curl -fsSL https://usethermite.com/plugins/registry.json | jq '.schemaVersion,.plugins[0].minThermite'` (`1`, semver)

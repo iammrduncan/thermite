@@ -43,7 +43,7 @@
 
 ### UX & IA check (Gate 4 — delete subsection only if non-visual)
 
-- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 11 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `runtime.artifacts`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`, `compute.machine.summary`, `compute.machine.detail`).
+- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 14 named plugin slots (`home.main`, `nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `runtime.artifacts`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`, `compute.machine.summary`, `compute.machine.detail`, `campaign.advanced.section`, `campaign.guided`).
 - **Clutter & subtraction:** what this adds to existing screens, and what gets removed, merged, or collapsed.
 - **One home, one word:** single primary home for new facts/actions; terminology matches [`design-plan.md`](../design-plan.md).
 - **Real-app mockup verification:** verified via `npm run ui:mockup` (real `<App />` + `@iammrduncan/magnesium`) in Light & Dark at `1440px` and `390px`, covering `fresh-install`, `active-lab`, and `attention-needed` states.
@@ -57,6 +57,16 @@
 - **Schema / migrations:** `plugin_<name>` migration file(s) *(or core migration + upgrade note)*.
 - **Not in this phase:** explicit out-of-scope list. **Cut order if LOC bound is pressured:** drop `<X>` first; keep `<Y>`.
 
+### Docs, Screenshots & Registries Impact
+
+| Surface | Impact (`None` if N/A) |
+| --- | --- |
+| **Canonical Guides (`docs/`)** | <Diátaxis pages to add/update, or `None`> |
+| **Package & Plugin `README.md`s** | <Affected `packages/*/README.md`, `plugins/*/README.md`, or bundled plugin `README.md`s, or `None`> |
+| **Portal & Thermy Manifest (`docs/manifest.json`)** | <New/updated manifest entries, aliases, or `deploy/Dockerfile` copies, or `None`> |
+| **Screenshots (`docs/assets/screenshots/`)** | <`npm run docs:screenshots -- --filter <target-id>` targets if documented screens change, or `None`> |
+| **Registries & API Docs** | <`npm run docs:generate`, `npm run registries:generate`, or `packages/website/public/_headers` updates, or `None`> |
+
 ## 4. Checklist (Gate 6)
 
 **M1. Core logic / contract**
@@ -66,8 +76,15 @@
 **M2. Integration, UI & docs**
 - [ ] Conformance / proof gates pass (`wall.selfTest()`, judge A/A, or `HarnessPlugin` suite where applicable).
 - [ ] *(If visual)* Real browser check at `1440px` & `390px` in light/dark: zero console errors, zero overflow, empty/error states verified.
-- [ ] `< 2 min` checks pass: `npm run typecheck`, `npm run lint`, `npm test`, `npm run build:ui` (if UI), `node scripts/checks/public.mjs --untracked` (`0` hits).
-- [ ] Docs (`docs/_site/`), generated API reference, and `CREDITS.md` updated in the same commit; `REQ-NNN` updated in [`requirements.md`](../requirements.md).
+- [ ] `< 2 min` checks pass: `npm run typecheck`, `npm run lint`, `npm run check:design`, `npm run check:boundaries`, `npm test`, `npm run build:ui` (if UI), `node scripts/checks/public.mjs --untracked` (`0` hits).
+- [ ] Generated API, MCP & CLI reference is up to date (`npm run docs:generate -- --check`).
+- [ ] Public JSON registries and Cloudflare `_headers` are up to date (`npm run registries:generate -- --check`).
+- [ ] Structural docs check passes (`npm run check:docs`).
+- [ ] Website build and link/registry checks pass (`npm run build:website`).
+- [ ] *(If visual and documented screens changed)* Affected screenshots regenerated (`npm run docs:screenshots -- --filter <target-id>`).
+- [ ] Canonical `docs/`, `docs/manifest.json`, and affected package/plugin `README.md` files updated in the same commit.
+- [ ] Every studied paper, system, library, or asset credited in `CREDITS.md` in the same commit.
+- [ ] Linked `REQ-NNN` status updated in [`requirements.md`](../requirements.md).
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] <Concrete real-world flow, hardware, or UX judgment check not covered by automated tests.>
