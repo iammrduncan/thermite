@@ -4,7 +4,8 @@ Optional `pgvector` `halfvec` HNSW semantic search lane for the Thermite Knowled
 
 ## What it provides
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "knowledge-semantic"`, `version: "1.0.0"`, `minThermite: "1.0.0"`, Control entry `./src/index.ts`, no UI slots.
+- **Manifest ([`plugin.json`](./plugin.json)):** `name: "knowledge-semantic"`, `version: "1.0.0"`, `minThermite: "1.0.0"`, Control entry `./src/index.ts`, UI page `./ui/client.mjs`, `uiEntry: "/v1/plugins/knowledge-semantic/ui.js"`, UI slot `knowledge.toolbar`.
+- **UI slot (`knowledge.toolbar`):** Serves `/v1/plugins/knowledge-semantic/ui.js` (`registerKnowledgeSemanticUi`), rendering live semantic-lane health, embedded chunk count, and a one-click **Reindex** button in the Knowledge Base toolbar.
 - **Knowledge Base hooks (`KbPluginHooks`):**
   - `t.kb.registerSearchLane({ name: "semantic", weight, search })` — feeds cosine-ranked candidates into Core Reciprocal Rank Fusion (RRF) alongside Core FTS and `pg_trgm`.
   - `t.kb.onItemIndexed(...)` — queues newly indexed `itemId`s into a bounded async background queue (`maxPendingItems`, default `1024`, drained in batches of `16` items via unref'd `setImmediate`) with SHA-256 content-hash skip and a 512-entry vector cache.

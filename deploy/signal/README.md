@@ -1,6 +1,6 @@
 # Thermite Stateless WebRTC Signal Server (Not a Data Relay)
 
-Minimal, auditable, stateless **handshake signal server** shared by **`plugins/p2p-webrtc`** (remote runners) and separate **`plugins/web-pairing`** (browser remote access). Completely opaque to whether a joining peer is a runner or a browser.
+Minimal, auditable, stateless **handshake signal server** used by **`plugins/p2p-webrtc`** (remote runners) and designed to stay peer-role-opaque for any future or external WebRTC pairing clients.
 
 > **Not a data or TURN relay:** This server only exchanges ephemeral WebRTC handshake messages (`offer`, `answer`, `ice`) so two peers can establish a direct peer-to-peer connection. It drops out of the path as soon as ICE connects — zero user data, Git commits, or NATS traffic ever pass through it (`turnHosted: false`).
 

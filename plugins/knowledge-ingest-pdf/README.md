@@ -4,7 +4,8 @@ Isolated PDF, HTML, XHTML, and DOCX document extractor for the Thermite Knowledg
 
 ## What it provides
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "knowledge-ingest-pdf"`, `version: "1.0.0"`, `minThermite: "1.0.0"`, Control entry `./src/index.ts`.
+- **Manifest ([`plugin.json`](./plugin.json)):** `name: "knowledge-ingest-pdf"`, `version: "1.0.0"`, `minThermite: "1.0.0"`, Control entry `./src/index.ts`, UI page `./ui/client.mjs`, `uiEntry: "/v1/plugins/knowledge-ingest-pdf/ui.js"`, UI slot `knowledge.toolbar`.
+- **UI slot (`knowledge.toolbar`):** Serves `/v1/plugins/knowledge-ingest-pdf/ui.js` (`registerKnowledgeIngestPdfUi`), displaying an active `PDF · HTML · DOCX ingest` status indicator in the Knowledge Base toolbar.
 - **Knowledge Base hook (`KbPluginHooks`):** Registers one `KbExtractor` via `t.kb.registerExtractor(extractor)` and exposes `{ extractor }` via `t.provide({ extractor })`.
 - **Supported MIME types (`SUPPORTED_INGEST_MIMES`):**
   - `application/pdf` (`.pdf`)
@@ -12,7 +13,7 @@ Isolated PDF, HTML, XHTML, and DOCX document extractor for the Thermite Knowledg
   - `application/xhtml+xml` (`.xhtml`)
   - `application/vnd.openxmlformats-officedocument.wordprocessingml.document` (`.docx`)
 - **MIME resolution:** Uses the explicit MIME when provided, falls back to file extension (`inferMimeFromPath`), and finally sniffs magic bytes (`sniffMimeFromBuffer`) so extensionless content-addressed blobs extract cleanly.
-- **No actions, Postgres schema, or UI slots:** Extracted text flows directly into Core `kb_items` and `kb_chunks` tables; no plugin tables or routes are created.
+- **No actions or Postgres schema:** Extracted text flows directly into Core `kb_items` and `kb_chunks` tables; no plugin tables or Door actions are created.
 - **Zero idle cost when disabled:** Adds no background timers or long-lived daemons. Each `extract()` call spawns a short-lived worker process and exits when done.
 
 ## Requirements
