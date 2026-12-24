@@ -6,7 +6,7 @@
 
 **Recommendation** — Lead with “Autoresearch on your hardware.” Show a single code change, the time it took to run and the independent verdict. Give a new visitor one path to repeat the exercise on a CPU. Give a returning operator a direct link to the reference.
 
-**Review the direction before filling the pages.** Open `docs/plan/v1/mockups/v1-website.html` directly in a browser. No server or dependencies are needed. The file contains the proposed homepage, four docs outlines and real app screenshots with simulated data. The text is provisional.
+**Review the direction before filling the pages.** On the `npm run ui:mockup` server, choose **v1 website** in the phase picker or open [the local preview](http://127.0.0.1:5175/phase/v1-website/). You can also open `docs/plan/v1/mockups/v1-website.html` directly in a browser offline. The file contains the proposed homepage, four docs outlines and real app screenshots with simulated data. The text is provisional.
 
 | Try this | Decide whether to keep it |
 | --- | --- |

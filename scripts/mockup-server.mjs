@@ -4,22 +4,51 @@
  *
  * Auto-discovers commit-pinned real-app patch mockups in:
  *   - docs/plan/v1/mockups/<slug>/            (active Gate 4 phases)
+ *   - docs/plan/v1/mockups/<slug>.html        (active external surfaces with a phase doc)
  *   - docs/plan/v1/mockups/_completed/<slug>/ (archived completed phases)
  *   - baseline                                (live working-tree v1 app)
  *
- * Each phase materializes its pinned `baseCommit` into `.internal/mockup-cache/`,
+ * Each app phase materializes its pinned `baseCommit` into `.internal/mockup-cache/`,
  * applies its real inline `ui.patch` + optional `mock.ts`, builds with Vite (~500ms,
  * content-hash cached), and serves under `/phase/<slug>/` without touching live `v1`.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPhaseBundle, discoverMockupPhases, toCatalogResponse } from "./mockup-lib.mjs";
+import {
+  buildPhaseBundle,
+  discoverMockupPhases,
+  MOCKUPS_DIR_REL,
+  toCatalogResponse,
+} from "./mockup-lib.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const HOST = process.env.THERMITE_MOCKUP_HOST || "127.0.0.1";
 const PORT = Number(process.env.THERMITE_MOCKUP_PORT || process.env.PORT || 5175);
+
+// Standalone reviews share the phase picker and URLs, but have no patch to
+// validate, export or warm. Keep the existing default and prefer pinned phases.
+function discoverPreviews() {
+  const phases = discoverMockupPhases(REPO_ROOT);
+  const dir = join(REPO_ROOT, MOCKUPS_DIR_REL);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const id = /^([a-z0-9][a-z0-9-]*)\.html$/.exec(entry.name)?.[1];
+    if (!id || id === "baseline" || phases.all.some((p) => p.id === id)) continue;
+    const phaseDoc = `docs/plan/v1/phases/${id}.md`;
+    if (!existsSync(join(REPO_ROOT, phaseDoc))) continue;
+    const preview = {
+      id,
+      htmlPath: join(dir, entry.name),
+      status: "active",
+      manifest: { title: id.replaceAll("-", " "), phaseDoc },
+    };
+    phases.active.push(preview);
+    phases.all.push(preview);
+  }
+  return phases;
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -85,12 +114,12 @@ const server = createServer(async (req, res) => {
     const pathname = reqUrl.pathname;
 
     if (pathname === "/__mockup/phases") {
-      const discovered = discoverMockupPhases(REPO_ROOT);
+      const discovered = discoverPreviews();
       return sendJson(res, 200, toCatalogResponse(discovered));
     }
 
     if (pathname === "/" || pathname === "/mockup.html") {
-      const discovered = discoverMockupPhases(REPO_ROOT);
+      const discovered = discoverPreviews();
       const requested = reqUrl.searchParams.get("phase");
       const target =
         requested === "baseline" || discovered.all.some((p) => p.id === requested)
@@ -121,7 +150,7 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const discovered = discoverMockupPhases(REPO_ROOT);
+    const discovered = discoverPreviews();
     const phase = slug === "baseline" ? null : discovered.all.find((p) => p.id === slug);
     if (slug !== "baseline" && !phase) {
       return sendErrorPage(
@@ -130,6 +159,17 @@ const server = createServer(async (req, res) => {
         `Mockup phase "${slug}" not found`,
         `Available phases: ${["baseline", ...discovered.all.map((p) => p.id)].join(", ")}`,
       );
+    }
+
+    if (phase?.htmlPath) {
+      // Only serve the discovered document. Its parent contains unrelated reviews.
+      if (rest !== "/" && rest !== "/index.html" && rest !== "/mockup.html") {
+        res.writeHead(404);
+        return res.end("Asset not found");
+      }
+      const html = readFileSync(phase.htmlPath);
+      res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
+      return res.end(html);
     }
 
     const built = await buildPhaseBundle(REPO_ROOT, phase, {
@@ -162,7 +202,7 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  const discovered = discoverMockupPhases(REPO_ROOT);
+  const discovered = discoverPreviews();
   console.log(
     `[mockup] Thermite Real-App Patch Mockup Server listening on http://${HOST}:${PORT}/`,
   );
@@ -173,6 +213,7 @@ server.listen(PORT, HOST, () => {
   // Pre-warm active phases in the background so first browser load is instant.
   void (async () => {
     for (const phase of discovered.active) {
+      if (phase.htmlPath) continue;
       try {
         const res = await buildPhaseBundle(REPO_ROOT, phase, {
           base: `/phase/${encodeURIComponent(phase.id)}/`,

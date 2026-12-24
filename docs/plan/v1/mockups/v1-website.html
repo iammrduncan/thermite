@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="robots" content="noindex">
+  <link rel="icon" href="data:,">
   <title>Thermite · v1 website concept</title>
   <!--
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font) Geist-Italic[wght].ttf: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
@@ -480,7 +481,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     }
     window.addEventListener('hashchange', route)
     window.addEventListener('DOMContentLoaded', () => {
-      setTheme(matchMedia('(prefers-color-scheme: dark)').matches)
+      const theme = new URLSearchParams(location.search).get('theme')
+      setTheme(theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches))
       landscape()
       route()
     })
