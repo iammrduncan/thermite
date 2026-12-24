@@ -14,7 +14,7 @@
 | --- | --- |
 | [Research](http://127.0.0.1:5175/phase/v1-website/#home) · [Scientist](http://127.0.0.1:5175/phase/v1-website/#scientist) · [Harness](http://127.0.0.1:5175/phase/v1-website/#harness) | Switch the headline in the review bar. Which one explains the work without promising a discovery? |
 | [Audiences](http://127.0.0.1:5175/phase/v1-website/#home~audiences) → Enterprises → Compare Spark runs | Can you tell why a faster job might lose? Try **Tuned shuffle**, then **Simulate missing rows**. |
-| [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → What Pro adds → What Enterprise adds | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
+| [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → Explore plans below → What Pro adds → What Enterprise adds | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
 | [GPU study](http://127.0.0.1:5175/phase/v1-website/#study) → Q3Floor | How does changing the baseline change your reading of the claim? |
 | [Home](http://127.0.0.1:5175/phase/v1-website/#home) → See an example → Verdict | Does the app explain the difference between proposing a change and judging it? |
 | [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → Hill climb → Matrix Multiply (CPU) | Can readers distinguish a C template from the bundled JavaScript sample? |
@@ -104,7 +104,7 @@ Use the same product name, blue mark, illustration, layout and calls to action i
 | [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead and three task links, CPU verdict, optional YAML, audience selector, measured study, then a one-machine setup diagram. | Start the tutorial, explore an example or compare plans. |
 | `/examples/` and `/examples/<id>/` | Filter by mode and by brief or YAML template. Search audience and task names. | Inspect checks or copy an existing manifest. |
 | `/studies/qwen3-8-27b-on-a-p100/` | Review the earlier run with both comparators, a failed check and limitations. | Read the preserved study or design a new experiment. |
-| `/pricing/` | Compare the three plans and filter the feature table to just the additions at either paid tier. | Try Community or inspect the proposed upgrade. |
+| `/pricing/` | Compare the three plans and filter the feature table to just the additions at either paid tier. | Get started with Community or contact sales for a paid plan. |
 | `/plugins/` and `/plugins/<name>/` | Filter by category or bundled status. Check version and preview the UI where available. | Check installation state in Control. |
 | [`/changelog/`](http://127.0.0.1:5175/phase/v1-website/#changelog) | Separate the unreleased preview from dated releases and upgrade notes. | Follow the appropriate release link. |
 | `/docs/` | Choose Tutorials, How-to guides, Reference or Explanation. | Start a task, search, or switch to API. |
@@ -149,10 +149,10 @@ Use the [public catalog](../../../../plugins/commercial.json), [plugin summaries
 | Plan | Why choose it | Boundary to show |
 | --- | --- | --- |
 | Community · free | One owner running research, goals or hill climbs. Adding machines alone needs no paid plan. | Apache 2.0, local runners, built-in dashboards, REST/MCP/CLI, 1,000-row Explorer export. The user supplies compute and model access. |
-| Pro · price pending | A team needs separate accounts and histories, custom shared dashboards or training examples from judged runs. | `auth-users`, `dashboards-pro`, `distill-sft`. Compare 50,000-row exports, model payloads and SFT/DPO data with the Community limits. |
-| Enterprise · price pending | Identity, audit and infrastructure teams need centralized controls. | Proposed Pro features plus `auth-sso`, `audit-siem` and `compute-k8s`. Show directory sync, SIEM delivery, spend controls and runner autoscaling. |
+| Pro · contact sales | Teams with **under $1M in annual revenue** need separate accounts, shared dashboards or training exports. | `auth-users`, `dashboards-pro`, `distill-sft`. Compare 50,000-row exports, model payloads and SFT/DPO data with the Community limits. |
+| Enterprise · contact sales | Identity, audit and infrastructure teams need centralized controls. | Proposed Pro features plus `auth-sso`, `audit-siem` and `compute-k8s`. Show directory sync, SIEM delivery, spend controls and runner autoscaling. |
 
-**Before publishing pricing** — Choose a billing unit and currency. Publish rates or a confirmed quote path only for features available at release. [Current upgrade copy](../../../../packages/control/src/telemetry/export.ts) mentions Pro below $1M in revenue. Confirm the public terms and treatment of labs and noncommercial institutions. Do not imply that the bracket restricts Community. No checkout, support commitment, compliance certification or license enforcement is part of the mockup.
+**Pricing actions** — Show the [Pro revenue limit](../../../../packages/control/src/telemetry/export.ts) on the card itself. It applies only to Pro. Keep **Get started** on Community. Both paid plans use [Contact sales](mailto:sales@usethermite.com). A single **Explore plans below** link beneath the cards jumps to the full comparison.
 
 ### Shared docs system
 
@@ -271,7 +271,7 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 
 1. **Which lead should ship?** Recommend “Autonomous research on any hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
 2. **Which examples deserve full write-ups?** Start with the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
-3. **What can the pricing page promise?** Review the proposed feature split, Pro eligibility, paid rates or quote path, availability and sales destination. Keep Community as the only setup action during review.
+3. **What can the pricing page promise?** Confirm the proposed feature split and release availability. Clarify how the Pro revenue limit applies to labs and noncommercial institutions.
 4. **Where should Get started land?** Recommend the versioned CPU tutorial. Defer the agent-led path until it reproduces the same sample.
 5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins, Pricing and Changelog. Keep the study accessible from Home and the footer.
 
