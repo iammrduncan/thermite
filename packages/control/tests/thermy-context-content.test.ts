@@ -40,6 +40,10 @@ const MIGRATION_002_SQL = readFileSync(
   new URL("../src/plugins/thermy/migrations/002_context_overlay.sql", import.meta.url),
   "utf8",
 );
+const MIGRATION_003_SQL = readFileSync(
+  new URL("../src/plugins/thermy/migrations/003_page_overlay_scope.sql", import.meta.url),
+  "utf8",
+);
 
 async function execMigrationSql(
   sql: { unsafe?: (q: string) => Promise<unknown> },
@@ -188,6 +192,33 @@ describe("Thermy Context Layer: 002_context_overlay.sql migration", () => {
         WHERE owner_principal_id = 'owner' AND slug = 'campaign-setup'
       `;
       assert.equal(override?.enabled, true);
+
+      // Apply 003_page_overlay_scope.sql twice and verify dedupe + unique active page index.
+      await sql`
+        INSERT INTO session_owners (session_id, owner_principal_id, title, scope_kind, scope_id, created_at, updated_at)
+        VALUES
+          ('sess_page_old', 'owner', 'Compute', 'page', 'compute', '2026-12-01T08:00:00Z', '2026-12-01T08:05:00Z'),
+          ('sess_page_new', 'owner', 'Compute', 'page', 'compute', '2026-12-01T09:00:00Z', '2026-12-01T09:05:00Z')
+      `;
+      await execMigrationSql(sql, MIGRATION_003_SQL);
+      await execMigrationSql(sql, MIGRATION_003_SQL);
+
+      const pageRows = await sql<{ session_id: string; superseded_at: string | null }>`
+        SELECT session_id, superseded_at FROM session_owners
+        WHERE scope_kind = 'page' AND scope_id = 'compute'
+        ORDER BY session_id ASC
+      `;
+      const pageById = new Map(pageRows.map((r) => [r.session_id, r]));
+      assert.equal(pageById.get("sess_page_new")?.superseded_at, null);
+      assert.notEqual(pageById.get("sess_page_old")?.superseded_at, null);
+
+      await assert.rejects(
+        () =>
+          sql`
+          INSERT INTO session_owners (session_id, owner_principal_id, title, scope_kind, scope_id)
+          VALUES ('sess_page_dup', 'owner', 'Compute', 'page', 'compute')
+        `,
+      );
     } finally {
       await baseSql.end();
     }

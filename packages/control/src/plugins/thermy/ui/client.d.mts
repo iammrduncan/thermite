@@ -34,7 +34,7 @@ export type ThermyTraceStep =
     };
 
 export interface ThermyOverlayScope {
-  scopeKind: "general" | "campaign";
+  scopeKind: "general" | "campaign" | "page";
   scopeId: string;
   scopeKey: string;
   runId?: string;

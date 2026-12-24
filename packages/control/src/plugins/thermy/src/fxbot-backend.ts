@@ -10,6 +10,7 @@ import type { SecretsStore } from "../../../secrets.ts";
 import {
   DEFAULT_ALLOWLISTED_PLUGIN_CATALOG,
   isAllowedBotPlugin,
+  isIsolatedOverlayScope,
   THERMY_DEFAULT_ENABLED_BOT_PLUGINS,
   type ThermyBackend,
   type ThermyBotPluginItem,
@@ -595,6 +596,36 @@ export function formatThermySessionTitleSnippet(raw?: string | null, maxLen = 64
   const stripped = stripThermyRouteContextPrefix(raw).replace(/\s+/g, " ").trim();
   if (!stripped) return "";
   return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 1).trimEnd()}…` : stripped;
+}
+
+function defaultScopedSessionLabel(
+  scopeKind: ThermyScopeKind,
+  scopeId: string,
+  routeContext?: { campaignName?: string; label?: string },
+): string {
+  if (scopeKind === "campaign") {
+    return (routeContext?.campaignName || `Campaign: ${scopeId}`).slice(0, 80);
+  }
+  if (scopeKind === "inbox") {
+    return (scopeId ? `Inbox: ${scopeId}` : "Inbox thread").slice(0, 80);
+  }
+  if (scopeKind === "page") {
+    const cleanLabel = routeContext?.label?.split(" · ")[0]?.trim();
+    if (cleanLabel) return cleanLabel.slice(0, 80);
+    if (scopeId.startsWith("machine:")) {
+      return `Machine: ${scopeId.slice("machine:".length)}`.slice(0, 80);
+    }
+    if (scopeId.startsWith("plugin:")) {
+      const slug = scopeId.slice("plugin:".length);
+      return (slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : "Page").slice(0, 80);
+    }
+    if (scopeId === "campaigns:new") return "New campaign";
+    return (scopeId ? scopeId.charAt(0).toUpperCase() + scopeId.slice(1) : "Page thread").slice(
+      0,
+      80,
+    );
+  }
+  return "Thermy thread";
 }
 
 export function resolveThermySessionTitle(opts: {
@@ -1477,7 +1508,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
     const label = (
       params.title ||
       active?.title ||
-      (params.scopeKind === "campaign" ? `Campaign: ${params.scopeId}` : "Thermy thread")
+      defaultScopedSessionLabel(params.scopeKind, params.scopeId)
     ).slice(0, 80);
 
     if (oldSessionId) {
@@ -2424,8 +2455,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       }
 
       const sess = await fx.profiles.session(profileId, sessionId).catch(() => null);
-      const isPluginSession =
-        scopeFields.scopeKind === "campaign" || scopeFields.scopeKind === "inbox";
+      const isPluginSession = isIsolatedOverlayScope(scopeFields.scopeKind);
       if (!sess && !isPluginSession) {
         if (pending || storedMeta) {
           return {
@@ -2497,7 +2527,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
         let isFxPluginSession = false;
         let previousSessionId: string | undefined;
 
-        if (scopeKind === "campaign" || scopeKind === "inbox") {
+        if (isIsolatedOverlayScope(scopeKind)) {
           const prevActive = opts.sessionStore
             ? await opts.sessionStore
                 .getActiveScopedSession(ownerPrincipalId, scopeKind, scopeId)
@@ -2647,9 +2677,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const slash = parseThermySlashCommand(input.text);
       if (slash?.kind === "stop") {
         const activeScoped =
-          (scopeKind === "campaign" || scopeKind === "inbox") &&
-          opts.sessionStore &&
-          !input.sessionId
+          isIsolatedOverlayScope(scopeKind) && opts.sessionStore && !input.sessionId
             ? await opts.sessionStore
                 .getActiveScopedSession(input.ownerPrincipalId, scopeKind, scopeId)
                 .catch(() => null)
@@ -2668,9 +2696,15 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       );
       const enabledSkillSlugs = BUNDLED_THERMY_SKILL_SLUGS.filter((s) => !disabledSlugs.has(s));
 
-      // --- Scoped campaign / inbox overlay sessions via fx.chats ---
-      if (scopeKind === "campaign" || scopeKind === "inbox") {
+      // --- Scoped campaign / page / inbox overlay sessions via fx.chats ---
+      if (isIsolatedOverlayScope(scopeKind)) {
         const lockKey = `${input.ownerPrincipalId}:${scopeKind}:${scopeId}`;
+        const scopeRouteTitle =
+          scopeKind === "campaign"
+            ? input.routeContext?.campaignName
+            : scopeKind === "page"
+              ? input.routeContext?.label?.split(" · ")[0]?.trim() || undefined
+              : undefined;
         return withScopeLock(lockKey, async () => {
           if (slash?.kind === "compact") {
             const rolled = await rolloverScopedSession({
@@ -2679,9 +2713,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               scopeId,
               reason: "manual_compact",
               customFocus: slash.keep,
-              ...(input.routeContext?.campaignName
-                ? { title: input.routeContext.campaignName }
-                : {}),
+              ...(scopeRouteTitle ? { title: scopeRouteTitle } : {}),
               ...(runId ? { runId } : {}),
             });
             return {
@@ -2704,9 +2736,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               scopeId,
               reason: slash.kind === "clear" ? "clear" : "fresh",
               ...(slash.kind === "fresh" && slash.next ? { customFocus: slash.next } : {}),
-              ...(input.routeContext?.campaignName
-                ? { title: input.routeContext.campaignName }
-                : {}),
+              ...(scopeRouteTitle ? { title: scopeRouteTitle } : {}),
               ...(runId ? { runId } : {}),
             });
             movedFromSessionId = rolled.fromSessionId || undefined;
@@ -2762,8 +2792,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
                 pendingSessionHandoffs.get(staleId) ?? targetMeta?.handoff ?? undefined;
               const label = (
                 targetMeta?.title ||
-                input.routeContext?.campaignName ||
-                (scopeKind === "campaign" ? `Campaign: ${scopeId}` : "Inbox thread")
+                defaultScopedSessionLabel(scopeKind, scopeId, input.routeContext)
               ).slice(0, 80);
               const freshId = await bridgeHandle.chats.newSession(profileId, { label });
               if (carryHandoff) {
@@ -2827,10 +2856,7 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
               if (!bridgeHandle?.chats?.newSession) {
                 throw new ThermiteError("INTERNAL", "Thermy campaign session bridge unavailable.");
               }
-              const label = (
-                input.routeContext?.campaignName ||
-                (scopeKind === "campaign" ? `Campaign: ${scopeId}` : `Inbox: ${scopeId}`)
-              ).slice(0, 80);
+              const label = defaultScopedSessionLabel(scopeKind, scopeId, input.routeContext);
               targetSessionId = await bridgeHandle.chats.newSession(profileId, { label });
               isBrandNewTarget = true;
               if (opts.sessionStore) {
@@ -3291,10 +3317,8 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
       const isPluginScoped =
         Boolean(sessionId) &&
         sessionId !== profile.sessionId &&
-        (meta?.scopeKind === "campaign" ||
-          meta?.scopeKind === "inbox" ||
-          pendingSessions.get(sessionId as string)?.scopeKind === "campaign" ||
-          pendingSessions.get(sessionId as string)?.scopeKind === "inbox");
+        (isIsolatedOverlayScope(meta?.scopeKind) ||
+          isIsolatedOverlayScope(pendingSessions.get(sessionId as string)?.scopeKind));
 
       if (isPluginScoped && sessionId && bridgeHandle?.chats?.cancel) {
         await bridgeHandle.chats.cancel(profileId, sessionId).catch(async () => {

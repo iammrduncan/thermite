@@ -10,7 +10,11 @@ import {
 
 export type ThermyPermissionMode = "ask" | "auto" | "yolo";
 export type ThermyPermissionAnswer = "once" | "always" | "deny" | "dismiss";
-export type ThermyScopeKind = "general" | "campaign" | "inbox";
+export type ThermyScopeKind = "general" | "campaign" | "inbox" | "page";
+
+export function isIsolatedOverlayScope(scopeKind?: ThermyScopeKind | null): boolean {
+  return scopeKind === "campaign" || scopeKind === "inbox" || scopeKind === "page";
+}
 export type ThermySoulSource = "default" | "override" | "external_plugin";
 
 /**
@@ -588,14 +592,22 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
     }
     const scopeKind = scope?.scopeKind ?? "general";
     const scopeId = scope?.scopeId ?? "";
-    if (scopeKind === "campaign" || scopeKind === "inbox") {
+    if (isIsolatedOverlayScope(scopeKind)) {
       const existingScoped = findActiveScopedSession(ownerPrincipalId, scopeKind, scopeId);
       if (existingScoped) return existingScoped;
       const id = `sess_${randomUUID().slice(0, 12)}`;
+      const fallbackTitle =
+        scopeKind === "campaign"
+          ? `Campaign: ${scopeId}`
+          : scopeKind === "inbox"
+            ? "Inbox thread"
+            : scopeId
+              ? scopeId.replace(/^(?:machine|plugin):/, "")
+              : "Page thread";
       const created: StoredSession = {
         id,
         ownerPrincipalId,
-        title: scope?.title || (scopeKind === "campaign" ? `Campaign: ${scopeId}` : "Inbox thread"),
+        title: scope?.title || fallbackTitle,
         updatedAt: iso(),
         scopeKind,
         scopeId,
@@ -700,7 +712,7 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
       const scopeId = input?.scopeId ?? input?.inboxItemId ?? "";
       const title = input?.title?.trim() || "New conversation";
       let prevSessionId: string | undefined;
-      if (scopeKind === "campaign" || scopeKind === "inbox") {
+      if (isIsolatedOverlayScope(scopeKind)) {
         const prev = supersedeScope(ownerPrincipalId, scopeKind, scopeId);
         if (prev) prevSessionId = prev.id;
       }
@@ -831,7 +843,13 @@ export function createStubThermyBackend(opts?: StubThermyBackendOptions): Thermy
         scopeKind,
         scopeId,
         ...(input.runId ? { runId: input.runId } : {}),
-        ...(input.routeContext?.campaignName ? { title: input.routeContext.campaignName } : {}),
+        ...(input.routeContext?.campaignName
+          ? { title: input.routeContext.campaignName }
+          : scopeKind === "page" && input.routeContext?.label
+            ? {
+                title: input.routeContext.label.split(" · ")[0]?.trim() || input.routeContext.label,
+              }
+            : {}),
       });
       const messageId = `msg_${randomUUID().slice(0, 12)}`;
       const shown = (input.shown ?? input.text).trim();

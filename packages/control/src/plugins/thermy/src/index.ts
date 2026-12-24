@@ -16,6 +16,7 @@ import type { LlmExchangeStore } from "../../../telemetry/llm-store.ts";
 import { THERMY_PLUGIN_ACTIONS } from "./actions.ts";
 import {
   createStubThermyBackend,
+  isIsolatedOverlayScope,
   type ThermyBackend,
   type ThermyConfig,
   type ThermyPermissionMode,
@@ -48,6 +49,10 @@ export const THERMY_PLUGIN_MANIFEST: P.PluginManifest = P.parsePluginManifest(
 const INIT_SQL = readFileSync(new URL("../migrations/001_init.sql", import.meta.url), "utf8");
 const OVERLAY_SQL = readFileSync(
   new URL("../migrations/002_context_overlay.sql", import.meta.url),
+  "utf8",
+);
+const PAGE_SCOPE_SQL = readFileSync(
+  new URL("../migrations/003_page_overlay_scope.sql", import.meta.url),
   "utf8",
 );
 const UI_CLIENT_URL = new URL("../ui/client.mjs", import.meta.url);
@@ -403,7 +408,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
     const sql = t.sql;
 
     if (sql.unsafe) {
-      for (const migrationSql of [INIT_SQL, OVERLAY_SQL]) {
+      for (const migrationSql of [INIT_SQL, OVERLAY_SQL, PAGE_SCOPE_SQL]) {
         for (const stmt of migrationSql.split(/;\s*\n/)) {
           const trimmed = stmt.trim();
           if (trimmed) await sql.unsafe(trimmed);
@@ -534,7 +539,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       if (
         !isAlreadySuperseded &&
         params.supersedeExistingActive &&
-        (params.scopeKind === "campaign" || params.scopeKind === "inbox")
+        isIsolatedOverlayScope(params.scopeKind)
       ) {
         await sql`
           UPDATE session_owners
@@ -560,7 +565,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         )
         ON CONFLICT (session_id) DO UPDATE SET
           title = CASE
-            WHEN session_owners.scope_kind IN ('campaign', 'inbox')
+            WHEN session_owners.scope_kind IN ('campaign', 'inbox', 'page')
                  AND session_owners.title IS NOT NULL
                  AND session_owners.title <> ''
                  AND session_owners.title NOT IN ('New conversation', 'Current conversation', 'Conversation')
@@ -678,7 +683,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
                  scope_kind, scope_id, run_id, superseded_at, compacted_from, handoff,
                  last_turn_at, approx_text_bytes, created_at, updated_at
           FROM session_owners
-          WHERE scope_kind = 'campaign'
+          WHERE scope_kind IN ('campaign', 'page')
             AND superseded_at IS NULL
             AND last_turn_at IS NOT NULL
             AND last_turn_at < ${idleCutoffIso}::timestamptz
@@ -1006,9 +1011,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
       inboxItemId?: string;
       sessionId?: string;
       routeContext?: {
+        path?: string;
         surface?: string;
         runId?: string;
         campaignId?: string;
+        machineId?: string;
         view?: Record<string, unknown>;
       };
       prevOwnerRow?: SessionOwnerRow | null;
@@ -1087,6 +1094,54 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
           return {
             scopeKind: "campaign",
             scopeId: canonicalCampaignId,
+            ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+          };
+        }
+      }
+
+      if (
+        params.scopeKind === "page" ||
+        (!params.scopeKind && params.prevOwnerRow?.scope_kind === "page")
+      ) {
+        const pageScopeId =
+          params.scopeId?.trim() ||
+          (params.prevOwnerRow?.scope_kind === "page" ? params.prevOwnerRow.scope_id : "") ||
+          "";
+        if (pageScopeId) {
+          return {
+            scopeKind: "page",
+            scopeId: pageScopeId,
+            ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+          };
+        }
+      }
+
+      if (!params.scopeKind && !params.sessionId && params.routeContext?.surface === "corner") {
+        const routeKind = str(viewRoute?.kind);
+        const routeMachineId = params.routeContext.machineId?.trim() || str(viewRoute?.machineId);
+        const routePluginId = str(viewRoute?.pluginId);
+        const rawPath = (params.routeContext.path ?? str(viewRoute?.path) ?? "").replace(/^#/, "");
+        let inferredPageId = "";
+        if (routeKind === "machine" || routeMachineId) {
+          inferredPageId = routeMachineId ? `machine:${routeMachineId}` : "compute";
+        } else if (routeKind === "plugin" || routePluginId) {
+          if (routePluginId && routePluginId !== "thermy") {
+            inferredPageId = `plugin:${routePluginId}`;
+          }
+        } else if (routeKind === "setup" || rawPath.startsWith("/setup")) {
+          inferredPageId = "setup";
+        } else if (routeKind === "campaigns" || rawPath.startsWith("/campaigns")) {
+          inferredPageId = rawPath.startsWith("/campaigns/new") ? "campaigns:new" : "campaigns";
+        } else if (routeKind && routeKind !== "home") {
+          inferredPageId = routeKind;
+        } else if (rawPath && rawPath !== "/") {
+          const seg = rawPath.replace(/^\/+/, "").split("/")[0]?.trim();
+          if (seg && seg !== "home") inferredPageId = seg;
+        }
+        if (inferredPageId) {
+          return {
+            scopeKind: "page",
+            scopeId: inferredPageId,
             ...(resolvedRunId ? { runId: resolvedRunId } : {}),
           };
         }
@@ -1648,7 +1703,9 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
               prevOwnerRow?.title ||
               (scope.scopeKind === "campaign" && input.routeContext?.campaignName
                 ? input.routeContext.campaignName
-                : (input.shown ?? input.text).slice(0, 64));
+                : scope.scopeKind === "page" && input.routeContext?.label
+                  ? input.routeContext.label.split(" · ")[0]?.trim() || input.routeContext.label
+                  : (input.shown ?? input.text).slice(0, 64));
             await upsertSessionOwnerRow({
               sessionId: res.sessionId,
               ownerPrincipalId: owner,

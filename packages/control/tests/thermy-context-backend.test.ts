@@ -42,6 +42,7 @@ import {
   THERMY_PLUGIN_ACTIONS,
   THERMY_TOOL_OUTPUT_MAX_BYTES,
   THERMY_UNTRUSTED_DATA_NOTICE,
+  type ThermyScopeKind,
   type ThermyStreamEvent,
   validateUiNavigationCommand,
 } from "../src/plugins/thermy/src/index.ts";
@@ -1799,7 +1800,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
     const sessionStore = {
       getActiveScopedSession: async (
         ownerPrincipalId: string,
-        scopeKind: "general" | "campaign" | "inbox",
+        scopeKind: ThermyScopeKind,
         scopeId: string,
       ) => {
         for (const row of persistedSessions.values()) {
@@ -1818,7 +1819,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       listSessionMetas: async (
         ownerPrincipalId: string,
         q?: {
-          scopeKind?: "general" | "campaign" | "inbox";
+          scopeKind?: ThermyScopeKind;
           scopeId?: string;
           includeSuperseded?: boolean;
         },
@@ -1835,7 +1836,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
         ownerPrincipalId: string;
         title: string;
         inboxItemId?: string | null;
-        scopeKind: "general" | "campaign" | "inbox";
+        scopeKind: ThermyScopeKind;
         scopeId: string;
         runId?: string | null;
         compactedFrom?: string | null;
@@ -2560,7 +2561,7 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
         ownerPrincipalId: string;
         title: string;
         inboxItemId?: string | null;
-        scopeKind: "general" | "campaign" | "inbox";
+        scopeKind: ThermyScopeKind;
         scopeId: string;
         runId?: string | null;
         compactedFrom?: string | null;
@@ -2801,6 +2802,128 @@ describe("Thermy Context Review Hardening: nullable schemas, screen_read scope, 
       );
     } finally {
       await backend.close();
+    }
+  });
+
+  it("isolates page-scoped ⌘J overlay sessions (e.g., Compute & Machine) from main chat across send, list, /fresh, /compact, and server corner inference", async () => {
+    const nowMs = 1_700_000_800_000;
+    const baseSql = await createTestPgSql();
+    const sql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+    const stub = createStubThermyBackend({ now: () => nowMs });
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      backend: stub,
+      getState: () => createInitialState(),
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql });
+
+    try {
+      const ownerAuth = { principalId: "owner", grant: makeGrant(), nowMs };
+      const call = async (name: string, input: Record<string, unknown> = {}) =>
+        (await door.execute(name, input, ownerAuth)) as Record<string, unknown>;
+
+      // 1. Seed main chat (general)
+      const mainRes = await call("thermy.send", {
+        text: "Main Workbench thread about Q4 goals",
+        routeContext: { path: "#/plugins/thermy", surface: "workbench" },
+      });
+      const mainSessionId = String(mainRes.sessionId);
+
+      // 2. Listing page:compute before any message returns [] (never main chat!)
+      const computeBefore = (await call("thermy.sessions_list", {
+        scopeKind: "page",
+        scopeId: "compute",
+      })) as { sessions: Array<{ id: string }> };
+      assert.deepEqual(computeBefore.sessions, []);
+
+      // 3. Sending on Compute ⌘J creates an isolated page:compute session (even if scopeKind omitted!)
+      const computeRes = await call("thermy.send", {
+        text: "Why is gpu-box-1 offline?",
+        routeContext: {
+          path: "#/compute",
+          label: "Compute",
+          surface: "corner",
+          view: { route: { kind: "compute", path: "#/compute", label: "Compute" } },
+        },
+      });
+      const computeSessionId = String(computeRes.sessionId);
+      assert.notEqual(
+        computeSessionId,
+        mainSessionId,
+        "Compute overlay must never reuse main chat",
+      );
+
+      // 4. Listing page:compute finds ONLY the Compute thread; listing general still finds ONLY main chat
+      const computeAfter = (await call("thermy.sessions_list", {
+        scopeKind: "page",
+        scopeId: "compute",
+      })) as {
+        sessions: Array<{ id: string; title: string; scopeKind?: string; scopeId?: string }>;
+      };
+      assert.equal(computeAfter.sessions.length, 1);
+      assert.equal(computeAfter.sessions[0]?.id, computeSessionId);
+      assert.equal(computeAfter.sessions[0]?.title, "Compute");
+      assert.equal(computeAfter.sessions[0]?.scopeKind, "page");
+      assert.equal(computeAfter.sessions[0]?.scopeId, "compute");
+
+      const generalAfter = (await call("thermy.sessions_list", {
+        scopeKind: "general",
+      })) as { sessions: Array<{ id: string }> };
+      assert.deepEqual(
+        generalAfter.sessions.map((s) => s.id),
+        [mainSessionId],
+      );
+
+      // 5. Machine detail page gets its own separate page:machine:<id> thread
+      const machineRes = await call("thermy.send", {
+        text: "Check ROCm /dev/kfd permissions on this box",
+        scopeKind: "page",
+        scopeId: "machine:m_rocm_1",
+        routeContext: {
+          path: "#/compute/m_rocm_1",
+          label: "rocm-box-1",
+          machineId: "m_rocm_1",
+          surface: "corner",
+        },
+      });
+      assert.notEqual(String(machineRes.sessionId), computeSessionId);
+      assert.notEqual(String(machineRes.sessionId), mainSessionId);
+
+      // 6. /compact & /fresh on page:compute keep scopeKind=page and supersede prior Compute session cleanly
+      const compacted = await call("thermy.send", {
+        text: "/compact keep offline node diagnosis",
+        sessionId: computeSessionId,
+        scopeKind: "page",
+        scopeId: "compute",
+      });
+      assert.equal(compacted.handled, true);
+      assert.equal(compacted.movedFromSessionId, computeSessionId);
+      assert.notEqual(String(compacted.sessionId), computeSessionId);
+
+      const computePostCompact = (await call("thermy.sessions_list", {
+        scopeKind: "page",
+        scopeId: "compute",
+      })) as { sessions: Array<{ id: string; compactedFrom?: string }> };
+      assert.equal(computePostCompact.sessions.length, 1);
+      assert.equal(computePostCompact.sessions[0]?.id, String(compacted.sessionId));
+      assert.equal(computePostCompact.sessions[0]?.compactedFrom, computeSessionId);
+
+      await host.unload("thermy");
+    } finally {
+      await baseSql.end();
     }
   });
 });

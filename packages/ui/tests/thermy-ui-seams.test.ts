@@ -1613,6 +1613,22 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
         if (raw?.scopeKind === "campaign" && raw.scopeId === "cmp_beta") {
           return [];
         }
+        if (raw?.scopeKind === "page" && raw.scopeId === "compute") {
+          return [];
+        }
+        if (raw?.scopeKind === "page" && raw.scopeId === "knowledge") {
+          return [
+            {
+              id: "sess_page_knowledge",
+              title: "Knowledge",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+              current: true,
+              scopeKind: "page",
+              scopeId: "knowledge",
+              turnCount: 2,
+            },
+          ];
+        }
         return [
           {
             id: "sess_1",
@@ -1627,6 +1643,13 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       sendHandler: (raw) => {
         if (raw?.scopeKind === "campaign" && raw.scopeId === "cmp_beta" && !raw.sessionId) {
           return { sessionId: "sess_camp_beta_lazy", messageId: "msg_lazy", handled: true };
+        }
+        if (raw?.scopeKind === "page" && raw.scopeId === "compute" && !raw.sessionId) {
+          return {
+            sessionId: "sess_page_compute_lazy",
+            messageId: "msg_compute_lazy",
+            handled: true,
+          };
         }
         if (typeof raw?.text === "string" && raw.text.startsWith("/compact")) {
           return {
@@ -1665,13 +1688,99 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       assert.equal(scopeA.scopeId, "cmp_alpha");
       assert.equal(scopeA.label, "camp-alpha");
 
-      const scopeGeneral = ThermyUiClient.resolveOverlayScope({
+      const scopeCompute = ThermyUiClient.resolveOverlayScope({
         kind: "compute",
         hash: "#/compute",
         label: "Compute",
       });
-      assert.equal(scopeGeneral.scopeKind, "general");
-      assert.equal(scopeGeneral.scopeId, "");
+      assert.equal(scopeCompute.scopeKind, "page");
+      assert.equal(scopeCompute.scopeId, "compute");
+      assert.equal(scopeCompute.label, "Compute");
+
+      const scopeMachine = ThermyUiClient.resolveOverlayScope({
+        kind: "machine",
+        hash: "#/compute/m_gpu1",
+        label: "gpu-box-1",
+        machineId: "m_gpu1",
+      });
+      assert.equal(scopeMachine.scopeKind, "page");
+      assert.equal(scopeMachine.scopeId, "machine:m_gpu1");
+      assert.equal(scopeMachine.label, "gpu-box-1");
+
+      const scopeSetup = ThermyUiClient.resolveOverlayScope({
+        kind: "setup",
+        hash: "#/setup/providers",
+        label: "Setup › providers",
+        setupSection: "providers",
+      });
+      assert.equal(scopeSetup.scopeKind, "page");
+      assert.equal(scopeSetup.scopeId, "setup");
+
+      const scopeDashboards = ThermyUiClient.resolveOverlayScope({
+        kind: "plugin",
+        hash: "#/plugins/dashboards",
+        label: "Dashboards",
+        pluginId: "dashboards",
+      });
+      assert.equal(scopeDashboards.scopeKind, "page");
+      assert.equal(scopeDashboards.scopeId, "plugin:dashboards");
+
+      const scopeHome = ThermyUiClient.resolveOverlayScope({
+        kind: "home",
+        hash: "#/",
+        label: "Home",
+      });
+      assert.equal(scopeHome.scopeKind, "general");
+      assert.equal(scopeHome.scopeId, "");
+
+      const scopeThermyWorkbench = ThermyUiClient.resolveOverlayScope({
+        kind: "plugin",
+        hash: "#/plugins/thermy",
+        label: "Thermy",
+        pluginId: "thermy",
+      });
+      assert.equal(scopeThermyWorkbench.scopeKind, "general");
+      assert.equal(scopeThermyWorkbench.scopeId, "");
+
+      // 1b. Opening ⌘J on Compute opens an isolated empty page:compute thread — NOT main chat sess_1!
+      await store.syncOverlayScope(scopeCompute);
+      assert.equal(store.getState().overlayScopeKind, "page");
+      assert.equal(store.getState().overlayScopeId, "compute");
+      assert.equal(store.getState().overlaySessionId, "");
+      assert.equal(
+        store.getState().activeSessionId,
+        "sess_1",
+        "Opening ⌘J on Compute must keep main chat sess_1 untouched",
+      );
+
+      await store.sendMessage("Why is gpu-box-1 offline?", {
+        target: "overlay",
+        scopeKind: "page",
+        scopeId: "compute",
+        routeContext: {
+          kind: "compute",
+          hash: "#/compute",
+          label: "Compute",
+          surface: "corner",
+        },
+      });
+      assert.equal(store.getState().overlaySessionId, "sess_page_compute_lazy");
+      assert.equal(store.getState().activeSessionId, "sess_1");
+      const lastComputeSend = pluginCalls.filter((c) => c.actionName === "thermy.send").at(-1);
+      assert.equal((lastComputeSend?.rawBody as Record<string, unknown>)?.scopeKind, "page");
+      assert.equal((lastComputeSend?.rawBody as Record<string, unknown>)?.scopeId, "compute");
+      assert.equal((lastComputeSend?.rawBody as Record<string, unknown>)?.sessionId, undefined);
+
+      // Switching to Knowledge loads Knowledge's own dedicated page thread
+      const scopeKnowledge = ThermyUiClient.resolveOverlayScope({
+        kind: "knowledge",
+        hash: "#/knowledge",
+        label: "Knowledge",
+      });
+      await store.syncOverlayScope(scopeKnowledge);
+      assert.equal(store.getState().overlayScopeKind, "page");
+      assert.equal(store.getState().overlayScopeId, "knowledge");
+      assert.equal(store.getState().overlaySessionId, "sess_page_knowledge");
 
       // 2. Syncing Campaign A loads overlaySessionId without touching Workbench activeSessionId
       await store.syncOverlayScope(scopeA);

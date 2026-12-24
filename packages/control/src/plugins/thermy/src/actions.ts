@@ -4,7 +4,7 @@ import { z } from "zod";
 export const ThermyPermissionModeSchema = z.enum(["ask", "auto", "yolo"]);
 export const ThermyPermissionAnswerSchema = z.enum(["once", "always", "deny", "dismiss"]);
 export const ThermyInboxFilterSchema = z.enum(["inbox", "starred", "done", "all"]);
-export const ThermyScopeKindSchema = z.enum(["general", "campaign", "inbox"]);
+export const ThermyScopeKindSchema = z.enum(["general", "campaign", "inbox", "page"]);
 export const ThermySoulSourceSchema = z.enum(["default", "override", "external_plugin"]);
 
 export const ThermySurfaceSchema = z.enum([

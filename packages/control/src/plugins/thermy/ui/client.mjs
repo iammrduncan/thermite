@@ -357,15 +357,22 @@ export function generateThermyClientId() {
 export function resolveOverlayScope(routeContext, uiView) {
   const viewRoute = uiView?.route;
   const viewRun = uiView?.run;
-  const kind = routeContext?.kind ?? viewRoute?.kind ?? "";
+  const kind = String(routeContext?.kind ?? viewRoute?.kind ?? "").trim();
+  const rawPath = String(routeContext?.hash ?? routeContext?.path ?? viewRoute?.path ?? "").replace(
+    /^#/,
+    "",
+  );
   const runId = routeContext?.runId ?? viewRun?.runId ?? viewRoute?.runId ?? "";
   const campaignId = routeContext?.campaignId ?? viewRun?.campaignId ?? viewRoute?.campaignId ?? "";
-  const rawLabel = routeContext?.label ?? viewRoute?.label ?? "";
+  const machineId = routeContext?.machineId ?? viewRoute?.machineId ?? "";
+  const pluginId = routeContext?.pluginId ?? viewRoute?.pluginId ?? "";
+  const rawLabel = String(routeContext?.label ?? viewRoute?.label ?? "").trim();
+  const shortLabel = rawLabel.split(" · ")[0]?.trim() || "";
   const campaignName =
     routeContext?.campaignName ??
     viewRun?.campaignName ??
     viewRoute?.campaignName ??
-    (runId && rawLabel ? rawLabel.split(" · ")[0]?.trim() : "");
+    (runId && shortLabel ? shortLabel : "");
 
   if (kind === "run" || campaignId || runId) {
     const scopeId = campaignId || (runId ? `run:${runId}` : "");
@@ -375,7 +382,79 @@ export function resolveOverlayScope(routeContext, uiView) {
         scopeId,
         scopeKey: `campaign:${scopeId}`,
         ...(runId ? { runId } : {}),
-        label: campaignName || rawLabel.split(" · ")[0]?.trim() || scopeId,
+        label: campaignName || shortLabel || scopeId,
+      };
+    }
+  }
+
+  if (kind === "machine" || machineId) {
+    const scopeId = machineId ? `machine:${machineId}` : "compute";
+    return {
+      scopeKind: "page",
+      scopeId,
+      scopeKey: `page:${scopeId}`,
+      label: shortLabel || (machineId ? `Machine ${machineId}` : "Compute"),
+    };
+  }
+
+  if (kind === "plugin" || pluginId) {
+    if (pluginId === "thermy") {
+      return {
+        scopeKind: "general",
+        scopeId: "",
+        scopeKey: "general:",
+        label: shortLabel || "Thermy",
+      };
+    }
+    if (pluginId) {
+      const scopeId = `plugin:${pluginId}`;
+      return {
+        scopeKind: "page",
+        scopeId,
+        scopeKey: `page:${scopeId}`,
+        label: shortLabel || pluginId,
+      };
+    }
+  }
+
+  if (kind === "setup" || rawPath.startsWith("/setup")) {
+    return {
+      scopeKind: "page",
+      scopeId: "setup",
+      scopeKey: "page:setup",
+      label: shortLabel || "Setup",
+    };
+  }
+
+  if (kind === "campaigns" || rawPath.startsWith("/campaigns")) {
+    const isNew =
+      rawPath.startsWith("/campaigns/new") || shortLabel.toLowerCase() === "new campaign";
+    const scopeId = isNew ? "campaigns:new" : "campaigns";
+    return {
+      scopeKind: "page",
+      scopeId,
+      scopeKey: `page:${scopeId}`,
+      label: isNew ? "New campaign" : shortLabel || "Campaigns",
+    };
+  }
+
+  if (kind && kind !== "home") {
+    return {
+      scopeKind: "page",
+      scopeId: kind,
+      scopeKey: `page:${kind}`,
+      label: shortLabel || kind.charAt(0).toUpperCase() + kind.slice(1),
+    };
+  }
+
+  if (rawPath && rawPath !== "/") {
+    const seg = rawPath.replace(/^\/+/, "").split("/")[0]?.trim();
+    if (seg && seg !== "home") {
+      return {
+        scopeKind: "page",
+        scopeId: seg,
+        scopeKey: `page:${seg}`,
+        label: shortLabel || seg.charAt(0).toUpperCase() + seg.slice(1),
       };
     }
   }
@@ -384,7 +463,7 @@ export function resolveOverlayScope(routeContext, uiView) {
     scopeKind: "general",
     scopeId: "",
     scopeKey: "general:",
-    label: rawLabel.split(" · ")[0]?.trim() || "General",
+    label: shortLabel || "General",
   };
 }
 
@@ -1895,14 +1974,16 @@ export function createThermyStore(rt) {
   }
 
   async function syncOverlayScope(scopeInput, opts) {
+    const normalizeScopeKind = (raw) =>
+      raw === "campaign" || raw === "page" || raw === "inbox" ? raw : "general";
     const scope =
       scopeInput && typeof scopeInput === "object" && scopeInput.scopeKind
         ? {
-            scopeKind: scopeInput.scopeKind === "campaign" ? "campaign" : "general",
+            scopeKind: normalizeScopeKind(scopeInput.scopeKind),
             scopeId: scopeInput.scopeId ? String(scopeInput.scopeId) : "",
             scopeKey:
               scopeInput.scopeKey ||
-              `${scopeInput.scopeKind === "campaign" ? "campaign" : "general"}:${scopeInput.scopeId ? String(scopeInput.scopeId) : ""}`,
+              `${normalizeScopeKind(scopeInput.scopeKind)}:${scopeInput.scopeId ? String(scopeInput.scopeId) : ""}`,
             runId: scopeInput.runId ? String(scopeInput.runId) : "",
             label: scopeInput.label ? String(scopeInput.label) : "General",
           }
@@ -1938,11 +2019,26 @@ export function createThermyStore(rt) {
     }
 
     const seq = ++overlaySyncSeq;
+    // Clear stale overlaySessionId synchronously when moving to a different scope so the
+    // popover never flashes or sends into the previous page/campaign/main chat while loading.
+    if (scope.scopeKey !== currentScopeKey) {
+      update((prev) => ({
+        ...prev,
+        overlayScopeKind: scope.scopeKind,
+        overlayScopeId: scope.scopeId,
+        overlayScopeLabel: scope.label,
+        overlayRunId: scope.runId,
+        overlaySessionId: "",
+        overlayLoadedScopeKey: "",
+        pendingOverlayScope: null,
+        sendingError: "",
+      }));
+    }
     try {
-      const query =
-        scope.scopeKind === "campaign" && scope.scopeId
-          ? { scopeKind: "campaign", scopeId: scope.scopeId, limit: 10 }
-          : { scopeKind: "general", limit: 10 };
+      const isIsolated = scope.scopeKind !== "general" && Boolean(scope.scopeId);
+      const query = isIsolated
+        ? { scopeKind: scope.scopeKind, scopeId: scope.scopeId, limit: 10 }
+        : { scopeKind: "general", limit: 10 };
       const res = await api.sessionsList(query);
       if (disposed || seq !== overlaySyncSeq) {
         return { pinned: false, sessionId: state.overlaySessionId };
@@ -1952,10 +2048,10 @@ export function createThermyStore(rt) {
         if (!s || typeof s !== "object") return false;
         if (s.scopeKind && s.scopeKind !== scope.scopeKind) return false;
         if (
-          scope.scopeKind === "campaign" &&
+          isIsolated &&
           s.scopeId &&
           s.scopeId !== scope.scopeId &&
-          !(scope.runId && s.runId === scope.runId)
+          !(scope.scopeKind === "campaign" && scope.runId && s.runId === scope.runId)
         ) {
           return false;
         }
@@ -2070,13 +2166,20 @@ export function createThermyStore(rt) {
     const isOverlay = opts?.target === "overlay" || opts?.routeContext?.surface === "corner";
     const isGuided = opts?.target === "guided" || opts?.routeContext?.surface === "campaign_setup";
     update({ sendingError: "" });
+    const overlayCurrentScopeKey = `${state.overlayScopeKind}:${state.overlayScopeId}`;
+    const overlayRequestedScopeKey =
+      opts?.scopeKind !== undefined
+        ? `${opts.scopeKind}:${opts.scopeId ?? ""}`
+        : overlayCurrentScopeKey;
     const targetSessionId =
       opts?.sessionId !== undefined
         ? opts.sessionId
         : isGuided
           ? state.guidedSessionId
           : isOverlay
-            ? state.overlaySessionId
+            ? overlayRequestedScopeKey === overlayCurrentScopeKey
+              ? state.overlaySessionId
+              : ""
             : state.activeSessionId;
     const optimisticKey =
       targetSessionId || (isGuided ? "__guided_pending__" : isOverlay ? "__overlay_pending__" : "");
@@ -3646,14 +3749,20 @@ function makeSharedUi(rt, store) {
       h(TurnsStream, { turns, chatMod }),
     );
 
-    const emptyHeading =
-      isOverlay && (scopeKind || state.overlayScopeKind) === "campaign"
-        ? scopeLabel || state.overlayScopeLabel || "Campaign thread"
-        : "Talk to Thermy";
-    const emptySubtext =
-      isOverlay && (scopeKind || state.overlayScopeKind) === "campaign"
+    const effectiveOverlayScopeKind = scopeKind || state.overlayScopeKind;
+    const isScopedOverlay =
+      isOverlay &&
+      (effectiveOverlayScopeKind === "campaign" || effectiveOverlayScopeKind === "page");
+    const emptyHeading = isScopedOverlay
+      ? scopeLabel ||
+        state.overlayScopeLabel ||
+        (effectiveOverlayScopeKind === "campaign" ? "Campaign thread" : "Page thread")
+      : "Talk to Thermy";
+    const emptySubtext = isScopedOverlay
+      ? effectiveOverlayScopeKind === "campaign"
         ? "Dedicated thread for this campaign. Type /clear, /fresh, /compact or $ for a skill."
-        : "";
+        : "Dedicated thread for this page. Type /clear, /fresh, /compact or $ for a skill."
+      : "";
 
     return h(
       "div",
@@ -5456,6 +5565,13 @@ function makeWorkbenchScreen(rt, store, ui) {
                                 `Campaign${s.campaignName ? ` · ${s.campaignName}` : ""}`,
                               ),
                             ),
+                          s.scopeKind === "page" &&
+                            h(
+                              Fragment,
+                              null,
+                              h("span", { "aria-hidden": "true" }, "·"),
+                              h("span", { className: "truncate" }, "Page"),
+                            ),
                         ),
                       ),
                     ),
@@ -6027,6 +6143,9 @@ function makeCornerSurface(rt, store, ui) {
               onClick: () =>
                 void store.startFreshThread({
                   target: "overlay",
+                  ...(effectiveScope.scopeKind !== "general" && effectiveScope.label
+                    ? { title: effectiveScope.label }
+                    : {}),
                   scopeKind: effectiveScope.scopeKind,
                   ...(effectiveScope.scopeId ? { scopeId: effectiveScope.scopeId } : {}),
                   ...(effectiveScope.runId ? { runId: effectiveScope.runId } : {}),
