@@ -2,501 +2,38 @@ import { copyText } from "@iammrduncan/magnesium/parts";
 import { Button } from "@iammrduncan/magnesium/primitives";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, HashIcon } from "lucide-react";
 import { Fragment, type ReactNode, useMemo, useState } from "react";
-import { buildDocHash, resolveDocLink } from "./docs-catalog.ts";
+import { resolveDocLink } from "./docs-catalog.ts";
+import {
+  buildDocHash,
+  type DocHeading,
+  extractHeadings,
+  type MdBlock,
+  parseMarkdownBlocks,
+  type ResolvedDocLink,
+  slugifyHeading,
+  stripInlineMarkdown,
+  type TableAlign,
+} from "./docs-helpers.ts";
 
-export interface DocHeading {
-  readonly level: 1 | 2 | 3 | 4;
-  readonly id: string;
-  readonly text: string;
-}
+export { type DocHeading, extractHeadings, slugifyHeading, stripInlineMarkdown };
 
 export interface MarkdownDocProps {
   readonly content: string;
   readonly format: "markdown" | "text";
   readonly repoPath: string;
+  readonly fallbackTitle?: string;
   readonly afterTitle?: ReactNode;
+  readonly resolveLink?: (currentRepoPath: string, rawHref: string) => ResolvedDocLink;
   readonly onNavigateDoc: (slug: string, anchor?: string) => void;
-  readonly onNavigatePortal: (view: "api" | "mcp") => void;
+  readonly onNavigatePortal: (view: "api" | "mcp", target?: string) => void;
   readonly onScrollAnchor: (anchor: string) => void;
-}
-
-type TableAlign = "left" | "center" | "right";
-
-interface MdListItem {
-  readonly uid: string;
-  readonly raw: string;
-  readonly children: readonly MdBlock[];
-}
-
-interface MdTableCell {
-  readonly uid: string;
-  readonly raw: string;
-  readonly align: TableAlign;
-}
-
-interface MdTableRow {
-  readonly uid: string;
-  readonly cells: readonly MdTableCell[];
-}
-
-type MdBlock =
-  | {
-      readonly kind: "heading";
-      readonly uid: string;
-      readonly level: 1 | 2 | 3 | 4;
-      readonly id: string;
-      readonly raw: string;
-      readonly text: string;
-    }
-  | { readonly kind: "paragraph"; readonly uid: string; readonly raw: string }
-  | { readonly kind: "code"; readonly uid: string; readonly lang: string; readonly code: string }
-  | { readonly kind: "blockquote"; readonly uid: string; readonly blocks: readonly MdBlock[] }
-  | { readonly kind: "hr"; readonly uid: string }
-  | {
-      readonly kind: "list";
-      readonly uid: string;
-      readonly ordered: boolean;
-      readonly start: number;
-      readonly items: readonly MdListItem[];
-    }
-  | {
-      readonly kind: "table";
-      readonly uid: string;
-      readonly headers: readonly MdTableCell[];
-      readonly rows: readonly MdTableRow[];
-    }
-  | {
-      readonly kind: "details";
-      readonly uid: string;
-      readonly summary: string;
-      readonly blocks: readonly MdBlock[];
-    };
-
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
-const FENCE_RE = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*).*$/;
-const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
-const TABLE_DELIM_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-const UL_RE = /^(\s*)([-*+])\s+(.*)$/;
-const OL_RE = /^(\s*)(\d+)\.\s+(.*)$/;
-const DETAILS_OPEN_RE = /^\s*<details\b[^>]*>\s*$/i;
-const DETAILS_CLOSE_RE = /^\s*<\/details>\s*$/i;
-const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
-
-export function stripInlineMarkdown(raw: string): string {
-  // Preserve inline code verbatim (including literal `*` such as `packages/*`).
-  const codeSpans: string[] = [];
-  const withPlaceholders = raw.replace(/`([^`]+)`/g, (_m, inner: string) => {
-    const idx = codeSpans.length;
-    codeSpans.push(inner);
-    return `<<<CODE:${idx}>>>`;
-  });
-
-  const stripped = withPlaceholders
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/(^|[^A-Za-z0-9_])__([^_\n]+)__(?=[^A-Za-z0-9_]|$)/g, "$1$2")
-    .replace(/~~([^~\n]+)~~/g, "$1")
-    .replace(/\*([^*\n]+)\*/g, "$1")
-    .replace(/(^|[^A-Za-z0-9_])_([^_\n]+)_(?=[^A-Za-z0-9_]|$)/g, "$1$2")
-    .replace(/<br\s*\/?>/gi, " ")
-    .replace(/\\([\\`*_{}[\]()#+\-.!|])/g, "$1")
-    .trim();
-
-  return stripped.replace(/<<<CODE:(\d+)>>>/g, (_m, idx: string) => {
-    return codeSpans[Number.parseInt(idx, 10)] ?? "";
-  });
-}
-
-export function slugifyHeading(raw: string): string {
-  const plain = stripInlineMarkdown(raw)
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s-]/gu, "")
-    .trim()
-    .replace(/\s+/g, "-");
-  return plain || "section";
-}
-
-function nextUniqueSlug(base: string, seen: Map<string, number>): string {
-  const count = seen.get(base) ?? 0;
-  seen.set(base, count + 1);
-  return count === 0 ? base : `${base}-${count}`;
-}
-
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  const cells: string[] = [];
-  let current = "";
-  let inCode = false;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i] ?? "";
-    const next = trimmed[i + 1] ?? "";
-    if (ch === "\\" && next === "|") {
-      current += "|";
-      i += 1;
-      continue;
-    }
-    if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
-      cells.push(current.trim());
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function parseTableAlignments(line: string): TableAlign[] {
-  return splitTableRow(line).map((cell) => {
-    const c = cell.trim();
-    const left = c.startsWith(":");
-    const right = c.endsWith(":");
-    if (left && right) return "center";
-    if (right) return "right";
-    return "left";
-  });
-}
-
-function isTableStart(lines: readonly string[], index: number): boolean {
-  const header = lines[index];
-  const delim = lines[index + 1];
-  if (!header || !delim) return false;
-  if (!header.includes("|")) return false;
-  return TABLE_DELIM_RE.test(delim);
-}
-
-function isBlockBoundary(lines: readonly string[], index: number): boolean {
-  const line = lines[index] ?? "";
-  if (!line.trim()) return true;
-  if (HEADING_RE.test(line)) return true;
-  if (FENCE_RE.test(line)) return true;
-  if (DETAILS_OPEN_RE.test(line)) return true;
-  if (BLOCKQUOTE_RE.test(line)) return true;
-  if (isTableStart(lines, index)) return true;
-  if (HR_RE.test(line)) return true;
-  if (UL_RE.test(line) || OL_RE.test(line)) return true;
-  return false;
-}
-
-function leadingSpaces(line: string): number {
-  let n = 0;
-  while (n < line.length && line[n] === " ") n += 1;
-  return n;
-}
-
-function stripIndent(line: string, count: number): string {
-  let removed = 0;
-  while (removed < count && removed < line.length && line[removed] === " ") {
-    removed += 1;
-  }
-  return line.slice(removed);
-}
-
-function parseBlocks(
-  lines: readonly string[],
-  seenHeadings: Map<string, number>,
-  scope = "root",
-): MdBlock[] {
-  const blocks: MdBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
-    if (!line.trim()) {
-      i += 1;
-      continue;
-    }
-    const blockStart = i;
-    const blockUid = `${scope}:b${blockStart}`;
-
-    // Fenced code block
-    const fenceMatch = line.match(FENCE_RE);
-    if (fenceMatch) {
-      const fence = fenceMatch[2] ?? "```";
-      const fenceChar = fence[0] ?? "`";
-      const lang = (fenceMatch[3] ?? "").trim();
-      const closeRe = new RegExp(`^\\s*${fenceChar === "~" ? "~" : "`"}{${fence.length},}\\s*$`);
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !closeRe.test(lines[i] ?? "")) {
-        codeLines.push(lines[i] ?? "");
-        i += 1;
-      }
-      if (i < lines.length) i += 1; // consume closing fence
-      blocks.push({ kind: "code", uid: blockUid, lang, code: codeLines.join("\n") });
-      continue;
-    }
-
-    // <details> collapsible block
-    if (DETAILS_OPEN_RE.test(line)) {
-      const innerLines: string[] = [];
-      let depth = 1;
-      i += 1;
-      while (i < lines.length && depth > 0) {
-        const cur = lines[i] ?? "";
-        if (DETAILS_OPEN_RE.test(cur)) {
-          depth += 1;
-          innerLines.push(cur);
-        } else if (DETAILS_CLOSE_RE.test(cur)) {
-          depth -= 1;
-          if (depth > 0) innerLines.push(cur);
-        } else {
-          innerLines.push(cur);
-        }
-        i += 1;
-      }
-
-      let summary = "Details";
-      const bodyLines: string[] = [];
-      let foundSummary = false;
-      let inSummary = false;
-      const summaryParts: string[] = [];
-      for (const cur of innerLines) {
-        if (!foundSummary && !inSummary) {
-          const single = cur.match(/^\s*<summary\b[^>]*>([\s\S]*?)<\/summary>\s*$/i);
-          if (single) {
-            summary = (single[1] ?? "Details").trim();
-            foundSummary = true;
-            continue;
-          }
-          const openOnly = cur.match(/^\s*<summary\b[^>]*>([\s\S]*)$/i);
-          if (openOnly) {
-            inSummary = true;
-            if (openOnly[1]?.trim()) summaryParts.push(openOnly[1].trim());
-            continue;
-          }
-        } else if (inSummary) {
-          const closeOnly = cur.match(/^([\s\S]*?)<\/summary>\s*$/i);
-          if (closeOnly) {
-            if (closeOnly[1]?.trim()) summaryParts.push(closeOnly[1].trim());
-            summary = summaryParts.join(" ").trim() || "Details";
-            inSummary = false;
-            foundSummary = true;
-            continue;
-          }
-          if (cur.trim()) summaryParts.push(cur.trim());
-          continue;
-        }
-        bodyLines.push(cur);
-      }
-
-      blocks.push({
-        kind: "details",
-        uid: blockUid,
-        summary,
-        blocks: parseBlocks(bodyLines, seenHeadings, `${blockUid}:det`),
-      });
-      continue;
-    }
-
-    // Heading
-    const headingMatch = line.match(HEADING_RE);
-    if (headingMatch) {
-      const rawHashes = headingMatch[1] ?? "#";
-      const rawText = (headingMatch[2] ?? "").trim();
-      const clampedLevel = Math.min(4, Math.max(1, rawHashes.length)) as 1 | 2 | 3 | 4;
-      const id = nextUniqueSlug(slugifyHeading(rawText), seenHeadings);
-      blocks.push({
-        kind: "heading",
-        uid: blockUid,
-        level: clampedLevel,
-        id,
-        raw: rawText,
-        text: stripInlineMarkdown(rawText),
-      });
-      i += 1;
-      continue;
-    }
-
-    // GFM pipe table
-    if (isTableStart(lines, i)) {
-      const rawHeaders = splitTableRow(line);
-      const alignments = parseTableAlignments(lines[i + 1] ?? "");
-      const headers: MdTableCell[] = rawHeaders.map((raw, colIdx) => ({
-        uid: `${blockUid}:h${colIdx}`,
-        raw,
-        align: alignments[colIdx] ?? "left",
-      }));
-      i += 2;
-      const rows: MdTableRow[] = [];
-      while (i < lines.length) {
-        const rowLine = lines[i] ?? "";
-        if (!rowLine.trim() || !rowLine.includes("|")) break;
-        if (
-          HEADING_RE.test(rowLine) ||
-          FENCE_RE.test(rowLine) ||
-          DETAILS_OPEN_RE.test(rowLine) ||
-          DETAILS_CLOSE_RE.test(rowLine)
-        ) {
-          break;
-        }
-        const rowUid = `${blockUid}:r${i}`;
-        const rawCells = splitTableRow(rowLine);
-        const cells: MdTableCell[] = headers.map((header, colIdx) => ({
-          uid: `${rowUid}:c${colIdx}`,
-          raw: rawCells[colIdx] ?? "",
-          align: header.align,
-        }));
-        rows.push({ uid: rowUid, cells });
-        i += 1;
-      }
-      blocks.push({ kind: "table", uid: blockUid, headers, rows });
-      continue;
-    }
-
-    // Horizontal rule
-    if (HR_RE.test(line)) {
-      blocks.push({ kind: "hr", uid: blockUid });
-      i += 1;
-      continue;
-    }
-
-    // Blockquote
-    if (BLOCKQUOTE_RE.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const qLine = lines[i] ?? "";
-        const m = qLine.match(BLOCKQUOTE_RE);
-        if (!m) break;
-        quoteLines.push(m[1] ?? "");
-        i += 1;
-      }
-      blocks.push({
-        kind: "blockquote",
-        uid: blockUid,
-        blocks: parseBlocks(quoteLines, seenHeadings, `${blockUid}:bq`),
-      });
-      continue;
-    }
-
-    // Ordered or unordered list
-    const ulMatch = line.match(UL_RE);
-    const olMatch = ulMatch ? null : line.match(OL_RE);
-    if (ulMatch || olMatch) {
-      const ordered = Boolean(olMatch);
-      const baseIndent = (olMatch ? olMatch[1] : ulMatch?.[1])?.length ?? 0;
-      const start = olMatch ? Number.parseInt(olMatch[2] ?? "1", 10) : 1;
-      const items: MdListItem[] = [];
-
-      while (i < lines.length) {
-        const cur = lines[i] ?? "";
-        const itemMatch = ordered ? cur.match(OL_RE) : cur.match(UL_RE);
-        if (!itemMatch || (itemMatch[1]?.length ?? 0) !== baseIndent) break;
-
-        const itemUid = `${blockUid}:li${i}`;
-        const markerLen = ordered
-          ? (itemMatch[2]?.length ?? 1) + 2
-          : (itemMatch[2]?.length ?? 1) + 1;
-        const contentIndent = baseIndent + markerLen;
-        const textParts: string[] = [itemMatch[3] ?? ""];
-        const childLines: string[] = [];
-        i += 1;
-
-        while (i < lines.length) {
-          const next = lines[i] ?? "";
-          if (!next.trim()) {
-            // Peek ahead past consecutive blank lines to see if a nested block continues this item.
-            let look = i + 1;
-            while (look < lines.length && !(lines[look] ?? "").trim()) look += 1;
-            const afterBlank = lines[look];
-            if (afterBlank !== undefined && leadingSpaces(afterBlank) > baseIndent) {
-              childLines.push("");
-              i += 1;
-              continue;
-            }
-            // If next non-blank line is another sibling item, advance past blanks so outer loop continues.
-            if (afterBlank !== undefined) {
-              const sibMatch = ordered ? afterBlank.match(OL_RE) : afterBlank.match(UL_RE);
-              if (sibMatch && (sibMatch[1]?.length ?? 0) === baseIndent) {
-                i = look;
-              }
-            }
-            break;
-          }
-
-          const nextIndent = leadingSpaces(next);
-          if (nextIndent > baseIndent) {
-            const dedented = stripIndent(next, Math.min(nextIndent, contentIndent));
-            if (
-              childLines.length > 0 ||
-              UL_RE.test(dedented) ||
-              OL_RE.test(dedented) ||
-              FENCE_RE.test(dedented) ||
-              BLOCKQUOTE_RE.test(dedented) ||
-              HR_RE.test(dedented) ||
-              DETAILS_OPEN_RE.test(dedented)
-            ) {
-              childLines.push(dedented);
-            } else {
-              textParts.push(dedented.trim());
-            }
-            i += 1;
-            continue;
-          }
-
-          break;
-        }
-
-        items.push({
-          uid: itemUid,
-          raw: textParts.join(" ").trim(),
-          children:
-            childLines.length > 0 ? parseBlocks(childLines, seenHeadings, `${itemUid}:c`) : [],
-        });
-      }
-
-      blocks.push({ kind: "list", uid: blockUid, ordered, start, items });
-      continue;
-    }
-
-    // Paragraph
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const cur = lines[i] ?? "";
-      if (paraLines.length > 0 && isBlockBoundary(lines, i)) break;
-      paraLines.push(cur.trim());
-      i += 1;
-    }
-    if (paraLines.length > 0) {
-      blocks.push({ kind: "paragraph", uid: blockUid, raw: paraLines.join(" ") });
-    }
-  }
-
-  return blocks;
-}
-
-function collectHeadings(blocks: readonly MdBlock[], out: DocHeading[]): void {
-  for (const block of blocks) {
-    if (block.kind === "heading") {
-      out.push({ level: block.level, id: block.id, text: block.text });
-    } else if (block.kind === "blockquote" || block.kind === "details") {
-      collectHeadings(block.blocks, out);
-    }
-  }
-}
-
-export function extractHeadings(markdown: string): DocHeading[] {
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  const blocks = parseBlocks(lines, new Map());
-  const headings: DocHeading[] = [];
-  collectHeadings(blocks, headings);
-  return headings;
 }
 
 interface InlineContext {
   readonly repoPath: string;
+  readonly resolveLink: (currentRepoPath: string, rawHref: string) => ResolvedDocLink;
   readonly onNavigateDoc: (slug: string, anchor?: string) => void;
-  readonly onNavigatePortal: (view: "api" | "mcp") => void;
+  readonly onNavigatePortal: (view: "api" | "mcp", target?: string) => void;
   readonly onScrollAnchor: (anchor: string) => void;
 }
 
@@ -568,7 +105,7 @@ function renderResolvedAnchor(
   ctx: InlineContext,
   asBadge: boolean,
 ): ReactNode {
-  const resolved = resolveDocLink(ctx.repoPath, href);
+  const resolved = ctx.resolveLink(ctx.repoPath, href);
   const badgeClass =
     "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 text-xs font-medium text-soft no-underline transition-colors hover:border-brand-accent/50 hover:text-foreground";
   const linkClass =
@@ -607,13 +144,17 @@ function renderResolvedAnchor(
   }
 
   if (resolved.kind === "portal") {
+    const portalHash =
+      resolved.view === "api" && resolved.target
+        ? `#/api/${resolved.target}`
+        : `#/${resolved.view}`;
     return (
       <a
         key={key}
-        href={`#/${resolved.view}`}
+        href={portalHash}
         onClick={(e) => {
           e.preventDefault();
-          ctx.onNavigatePortal(resolved.view);
+          ctx.onNavigatePortal(resolved.view, resolved.target);
         }}
         className={asBadge ? badgeClass : linkClass}
       >
@@ -1045,6 +586,17 @@ function renderBlocks(
         break;
       }
 
+      case "picture": {
+        rendered.push(
+          <div key={key} className="my-3.5 flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center rounded-sm border border-border bg-sidebar px-2 py-0.5 text-xs font-medium text-soft">
+              {block.alt}
+            </span>
+          </div>,
+        );
+        break;
+      }
+
       case "blockquote": {
         rendered.push(
           <blockquote
@@ -1163,16 +715,17 @@ export function MarkdownDoc({
   content,
   format,
   repoPath,
+  fallbackTitle,
   afterTitle,
+  resolveLink = resolveDocLink,
   onNavigateDoc,
   onNavigatePortal,
   onScrollAnchor,
 }: MarkdownDocProps) {
   const blocks = useMemo(() => {
     if (format !== "markdown") return [];
-    const lines = content.replace(/\r\n?/g, "\n").split("\n");
-    return parseBlocks(lines, new Map());
-  }, [content, format]);
+    return parseMarkdownBlocks(content, fallbackTitle ? { fallbackTitle } : undefined);
+  }, [content, format, fallbackTitle]);
 
   if (format === "text") {
     return (
@@ -1185,6 +738,7 @@ export function MarkdownDoc({
 
   const ctx: InlineContext = {
     repoPath,
+    resolveLink,
     onNavigateDoc,
     onNavigatePortal,
     onScrollAnchor,

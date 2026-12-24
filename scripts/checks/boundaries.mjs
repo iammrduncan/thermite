@@ -5,7 +5,7 @@
 // 1. Sans-I/O Core (`packages/core/src/**`): zod-only, zero node:*, zero clock/RNG/timers/env/fetch.
 // 2. Package & Plugin Dependency Hygiene (`packages/*/src/**`, `plugins/*/src/**`):
 //    - Every bare package import must be declared in that package's package.json.
-//    - Zero cross-package relative path escapes outside Vite `?raw` docs in `docs-catalog.ts`.
+//    - Zero cross-package relative path escapes (Portal docs load via `virtual:thermite-portal-docs` in `docs-catalog.ts`).
 // 3. Single Action Surface / REST Allowlist (`packages/control/src/door/rest.ts`):
 //    - Every non-Door route mounted in `handleRest` must be listed in `REST_NON_ACTION_ALLOWLIST`,
 //      no allowlist entry may be stale, and none may shadow a `CORE_ACTIONS` route.
@@ -23,6 +23,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 const REPO_ROOT = process.cwd();
 const CODE_EXT = /\.(?:[cm]?[jt]sx?)$/;
 const DOCS_CATALOG_REL = "packages/ui/src/portal/docs-catalog.ts";
+const VIRTUAL_PORTAL_DOCS_SPEC = "virtual:thermite-portal-docs";
 const JUPYTER_UI_DIST_REL = "packages/control/src/plugins/notebooks/jupyter-ui/dist";
 
 /** @type {string[]} */
@@ -477,15 +478,13 @@ function checkDependencyHygiene() {
             const target = resolve(dirname(file), cleanSpec);
             const escapes = target !== pkgDir && !target.startsWith(`${pkgDir}${sep}`);
             if (escapes) {
-              const allowedRawDocs = rel === DOCS_CATALOG_REL && imp.spec.endsWith("?raw");
-              if (!allowedRawDocs) {
-                errors.push(
-                  `deps: ${rel}:${imp.line}: relative import "${imp.spec}" escapes ${group}/${entry.name}`,
-                );
-              }
+              errors.push(
+                `deps: ${rel}:${imp.line}: relative import "${imp.spec}" escapes ${group}/${entry.name}`,
+              );
             }
             continue;
           }
+          if (rel === DOCS_CATALOG_REL && imp.spec === VIRTUAL_PORTAL_DOCS_SPEC) continue;
           const depName = barePackageName(imp.spec);
           if (depName === selfName) continue;
           const allowed = imp.isTypeOnly ? typeDeps.has(depName) : runtimeDeps.has(depName);

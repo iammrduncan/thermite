@@ -36,7 +36,7 @@ export interface DocsViewProps {
   readonly drawerOpen: boolean;
   readonly onDrawerOpenChange: (open: boolean) => void;
   readonly onSelectDoc: (slug: string, anchor?: string) => void;
-  readonly onOpenApi: () => void;
+  readonly onOpenApi: (target?: string) => void;
   readonly onOpenMcp: () => void;
   readonly onScrollAnchor: (anchor: string) => void;
 }
@@ -49,11 +49,17 @@ interface IndexedDoc {
 }
 
 const INDEXED_DOCS: readonly IndexedDoc[] = DOC_PAGES.map((doc) => {
-  const headings = doc.format === "markdown" ? extractHeadings(doc.content) : [];
+  const headings =
+    doc.format === "markdown"
+      ? extractHeadings(
+          doc.content,
+          doc.frontmatterTitle ? { fallbackTitle: doc.frontmatterTitle } : undefined,
+        )
+      : [];
   const tocHeadings = headings.filter((h) => h.level === 2 || h.level === 3);
   const headingText = headings.map((h) => h.text).join(" ");
   const searchBlob =
-    `${doc.title}\n${doc.section}\n${doc.repoPath}\n${headingText}\n${doc.content}`.toLowerCase();
+    `${doc.title}\n${doc.description ?? ""}\n${doc.section}\n${doc.repoPath}\n${headingText}\n${doc.content}`.toLowerCase();
   return { doc, headings, tocHeadings, searchBlob };
 });
 
@@ -319,9 +325,9 @@ export function DocsView({
     onDrawerOpenChange(false);
   }
 
-  function handleJumpToPortal(view: "api" | "mcp") {
+  function handleJumpToPortal(view: "api" | "mcp", target?: string) {
     onDrawerOpenChange(false);
-    if (view === "api") onOpenApi();
+    if (view === "api") onOpenApi(target);
     else onOpenMcp();
   }
 
@@ -335,10 +341,10 @@ export function DocsView({
     afterTitleSlot = (
       <div className="my-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         <a
-          href={buildDocHash("quickstart")}
+          href={buildDocHash("install")}
           onClick={(e) => {
             e.preventDefault();
-            onSelectDoc("quickstart");
+            onSelectDoc("install");
           }}
           className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
         >
@@ -359,7 +365,7 @@ export function DocsView({
 
         <button
           type="button"
-          onClick={onOpenApi}
+          onClick={() => onOpenApi()}
           className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
         >
           <div className="flex items-center justify-between gap-2">
@@ -394,7 +400,8 @@ export function DocsView({
             />
           </div>
           <p className="text-xs leading-relaxed text-quiet">
-            Inspect policy coverage ({mcpSummaryLabel || "35/35"}) and call JSON-RPC tools against{" "}
+            Inspect policy coverage{mcpSummaryLabel ? ` (${mcpSummaryLabel})` : ""} and call
+            JSON-RPC tools against{" "}
             <code className="font-mono text-[11px] whitespace-nowrap">POST /mcp</code>.
           </p>
         </button>
@@ -408,7 +415,7 @@ export function DocsView({
         className="my-5"
         action={
           <>
-            <Button type="button" variant="outline" size="sm" onClick={onOpenApi}>
+            <Button type="button" variant="outline" size="sm" onClick={() => onOpenApi()}>
               <TerminalIcon className="size-3.5" aria-hidden="true" />
               <span>API Reference</span>
             </Button>
@@ -508,6 +515,7 @@ export function DocsView({
             content={currentDoc.content}
             format={currentDoc.format}
             repoPath={currentDoc.repoPath}
+            fallbackTitle={currentDoc.frontmatterTitle}
             afterTitle={afterTitleSlot}
             onNavigateDoc={handleSelectDocFromNav}
             onNavigatePortal={handleJumpToPortal}

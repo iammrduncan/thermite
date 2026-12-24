@@ -1,3 +1,11 @@
+import {
+  type CatalogGroupEntry,
+  type PortalGroupMeta,
+  resolvePortalGroupMeta,
+} from "./docs-helpers.ts";
+
+export { type CatalogGroupEntry, type PortalGroupMeta, resolvePortalGroupMeta };
+
 export type JsonSchema = Record<string, unknown>;
 
 export type PolicyProfileKey = "viewer" | "operator" | "autonomous_delegate" | "owner";
@@ -34,7 +42,7 @@ export interface SpecialEndpointEntry {
   readonly id: string;
   readonly method: string;
   readonly path: string;
-  readonly group: "auth" | "system" | "machines";
+  readonly group: "auth" | "system" | "machines" | "runs" | "settings";
   readonly summary: string;
   readonly auth: string;
   readonly mcpCovered: false;
@@ -47,6 +55,7 @@ export interface SpecialEndpointEntry {
 
 export interface ApiCatalog {
   readonly version: string;
+  readonly groups?: readonly CatalogGroupEntry[];
   readonly actions: readonly CatalogActionEntry[];
   readonly specialEndpoints: readonly SpecialEndpointEntry[];
   readonly summary: {
@@ -140,31 +149,6 @@ export const COVERAGE_SHORT_LABELS: Readonly<Record<CoverageKey, string>> = {
   run_worker: "Worker",
   run_advisor: "Advisor",
 };
-
-export const GROUP_META: readonly {
-  readonly id: string;
-  readonly label: string;
-  readonly groups: readonly string[];
-}[] = [
-  { id: "auth_system", label: "Auth & System", groups: ["auth", "system"] },
-  { id: "campaigns", label: "Campaigns", groups: ["campaigns"] },
-  { id: "runs", label: "Runs", groups: ["runs"] },
-  {
-    id: "attempts_promotions",
-    label: "Attempts & Promotions",
-    groups: ["attempts", "promotions"],
-  },
-  { id: "events", label: "Events", groups: ["events"] },
-  { id: "needs", label: "Needs", groups: ["needs"] },
-  { id: "machines", label: "Machines", groups: ["machines"] },
-  { id: "kb", label: "Knowledge", groups: ["kb"] },
-  { id: "providers", label: "Providers", groups: ["providers"] },
-  { id: "settings", label: "Settings", groups: ["settings"] },
-  { id: "tokens", label: "Tokens", groups: ["tokens"] },
-  { id: "plugins", label: "Plugins", groups: ["plugins"] },
-  { id: "terminal", label: "Terminal", groups: ["terminal"] },
-  { id: "samples", label: "Samples", groups: ["samples"] },
-];
 
 export function isCoverageKey(mode: string): mode is CoverageKey {
   return (COVERAGE_KEYS as readonly string[]).includes(mode);

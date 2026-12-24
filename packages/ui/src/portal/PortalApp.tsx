@@ -7,6 +7,7 @@ import { ApiReference } from "./ApiReference.tsx";
 import { AuthBar } from "./AuthBar.tsx";
 import { DocsView } from "./DocsView.tsx";
 import { buildDocHash, DEFAULT_DOC_SLUG, getDocBySlug } from "./docs-catalog.ts";
+import { resolvePortalApiItemKey } from "./docs-helpers.ts";
 import { type McpCallResult, type McpListResult, McpMatrix } from "./McpMatrix.tsx";
 import {
   type ApiCatalog,
@@ -374,12 +375,16 @@ export function PortalApp() {
 
   const selectedItem: PortalItem | null = useMemo(() => {
     if (items.length === 0) return null;
-    return items.find((item) => item.key === selectedKey) ?? items[0] ?? null;
+    const resolvedKey = resolvePortalApiItemKey(items, selectedKey);
+    return (
+      (resolvedKey ? items.find((item) => item.key === resolvedKey) : null) ?? items[0] ?? null
+    );
   }, [items, selectedKey]);
 
   const applySelectedItemInputs = useCallback(
     (key: string, catalogItems: readonly PortalItem[]) => {
-      const nextItem = catalogItems.find((item) => item.key === key) ?? null;
+      const resolvedKey = resolvePortalApiItemKey(catalogItems, key) ?? key;
+      const nextItem = catalogItems.find((item) => item.key === resolvedKey) ?? null;
       if (!nextItem) return;
       const inputs = initialTryInputs(nextItem, liveIdsRef.current);
       setParamVals(inputs.paramVals);
@@ -406,9 +411,11 @@ export function PortalApp() {
           if (slugChanged) window.scrollTo({ top: 0 });
         }
       } else if (route.view === "api" && route.itemKey) {
-        if (route.itemKey !== selectedKeyRef.current) {
-          setSelectedKey(route.itemKey);
-          applySelectedItemInputs(route.itemKey, itemsRef.current);
+        const resolvedKey =
+          resolvePortalApiItemKey(itemsRef.current, route.itemKey) ?? route.itemKey;
+        if (resolvedKey !== selectedKeyRef.current) {
+          setSelectedKey(resolvedKey);
+          applySelectedItemInputs(resolvedKey, itemsRef.current);
         }
       }
     };
@@ -510,8 +517,9 @@ export function PortalApp() {
       setAuthMode(initialMode);
 
       const all = allCatalogItems(cat);
+      const requestedKey = resolvePortalApiItemKey(all, selectedKeyRef.current);
       const initialItem =
-        all.find((x) => x.key === selectedKeyRef.current) ??
+        (requestedKey ? all.find((x) => x.key === requestedKey) : null) ??
         all.find((x) => x.key === "action:runs.list") ??
         all[0] ??
         null;
@@ -582,6 +590,22 @@ export function PortalApp() {
     setSelectedKey(key);
     applySelectedItemInputs(key, items);
     setLocationHash(`#/api/${key}`);
+  }
+
+  function handleOpenApi(target?: string) {
+    setView("api");
+    setDrawerOpen(false);
+    if (target) {
+      const matchedKey = resolvePortalApiItemKey(itemsRef.current, target);
+      if (matchedKey) {
+        handleSelectItem(matchedKey);
+        return;
+      }
+      setSelectedKey(target);
+      setLocationHash(`#/api/${target}`);
+      return;
+    }
+    setLocationHash("#/api");
   }
 
   function handleResetInputs() {
@@ -971,7 +995,7 @@ export function PortalApp() {
             drawerOpen={drawerOpen}
             onDrawerOpenChange={setDrawerOpen}
             onSelectDoc={handleSelectDoc}
-            onOpenApi={() => handleSelectView("api")}
+            onOpenApi={handleOpenApi}
             onOpenMcp={() => handleSelectView("mcp")}
             onScrollAnchor={handleScrollAnchor}
           />
@@ -990,6 +1014,7 @@ export function PortalApp() {
         ) : view === "api" ? (
           <ApiReference
             items={items}
+            groups={catalog.groups}
             selectedItem={selectedItem}
             authMode={authMode}
             activeToken={activeToken}

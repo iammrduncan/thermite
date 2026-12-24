@@ -19,20 +19,22 @@ import { TryItPanel } from "./TryItPanel.tsx";
 import {
   type AuthMode,
   apiUrl,
+  type CatalogGroupEntry,
   COVERAGE_KEYS,
   COVERAGE_SHORT_LABELS,
-  GROUP_META,
   type InternalRoleKey,
   isCoverageKey,
   type JsonSchema,
   mcpTraitsLabel,
   methodToneClass,
   type PortalItem,
+  resolvePortalGroupMeta,
   type TryResponse,
 } from "./types.ts";
 
 export interface ApiReferenceProps {
   readonly items: readonly PortalItem[];
+  readonly groups?: readonly CatalogGroupEntry[];
   readonly selectedItem: PortalItem | null;
   readonly authMode: AuthMode;
   readonly activeToken: string;
@@ -239,6 +241,7 @@ function SchemaSection({
 
 function SidebarList({
   items,
+  groups,
   selectedKey,
   authMode,
   query,
@@ -246,6 +249,7 @@ function SidebarList({
   onSelect,
 }: {
   readonly items: readonly PortalItem[];
+  readonly groups?: readonly CatalogGroupEntry[];
   readonly selectedKey: string | null;
   readonly authMode: AuthMode;
   readonly query: string;
@@ -262,28 +266,23 @@ function SidebarList({
         )
       : items;
 
-    const knownGroups = new Set(GROUP_META.flatMap((g) => g.groups));
-    const extraGroups = [
-      ...new Set(matched.map((i) => i.group).filter((g) => !knownGroups.has(g))),
+    const specialItems = matched.filter((item) => item.kind === "special");
+    const actionGroups = [
+      ...new Set(matched.filter((item) => item.kind === "action").map((item) => item.group)),
     ];
+    const resolvedGroups = resolvePortalGroupMeta(groups, actionGroups);
 
     return [
-      ...GROUP_META.map((gm) => ({
-        id: gm.id,
-        label: gm.label,
-        items: matched.filter((i) =>
-          gm.id === "auth_system"
-            ? i.kind === "special"
-            : i.kind === "action" && gm.groups.includes(i.group),
-        ),
-      })),
-      ...extraGroups.map((g) => ({
-        id: `plugin-${g}`,
-        label: `${g.charAt(0).toUpperCase()}${g.slice(1)} (Plugin)`,
-        items: matched.filter((i) => i.kind === "action" && i.group === g),
+      ...(specialItems.length > 0
+        ? [{ id: "auth_system", label: "Auth & Special Routes", items: specialItems }]
+        : []),
+      ...resolvedGroups.map((gm) => ({
+        id: gm.core ? gm.id : `plugin-${gm.id}`,
+        label: gm.displayLabel,
+        items: matched.filter((item) => item.kind === "action" && item.group === gm.id),
       })),
     ].filter((s) => s.items.length > 0);
-  }, [items, query]);
+  }, [items, groups, query]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -362,6 +361,7 @@ function SidebarList({
 
 export function ApiReference({
   items,
+  groups,
   selectedItem,
   authMode,
   activeToken,
@@ -399,6 +399,7 @@ export function ApiReference({
       <aside className="portal-sticky-lg hidden border-r border-border bg-sidebar lg:flex lg:flex-col">
         <SidebarList
           items={items}
+          groups={groups}
           selectedKey={selectedItem?.key ?? null}
           authMode={authMode}
           query={sidebarQuery}
@@ -420,6 +421,7 @@ export function ApiReference({
           <div className="min-h-0 flex-1">
             <SidebarList
               items={items}
+              groups={groups}
               selectedKey={selectedItem?.key ?? null}
               authMode={authMode}
               query={sidebarQuery}
