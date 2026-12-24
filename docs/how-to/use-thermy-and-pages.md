@@ -11,7 +11,19 @@ diataxis: how-to
 ## Work from Morning Desk Home and the Workbench
 
 - **Morning Desk Home (`#/home`):** Opens with a zero-token deterministic briefing summarizing active runs, open needs, unread Inbox items, and pending permission asks alongside a Blue Flame Thermy composer. Asking about a failing attempt or stalled run triggers read-only tool calls immediately before Thermy replies.
-- **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs.
+- **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs. For guided campaign creation, open **Campaigns › New campaign** (`#/campaigns/new?path=guided`) to use Thermy inside the side-by-side Split Studio.
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/home-morning-desk-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/home-morning-desk-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/home-morning-desk-dark.webp" />
+  <img src="../assets/screenshots/home-morning-desk-light.webp" alt="Morning Desk Home featuring the Blue Flame Thermy composer, active runs summary, and unread Inbox items" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/campaign-new-v3-studio-dark.webp" />
+  <img src="../assets/screenshots/campaign-new-v3-studio-light.webp" alt="Thermy Guided Split Studio pairing campaign chat on the left with Live Draft and Preflight Dry Run on the right" />
+</picture>
 
 ## Triage holds in the Gmail-style Inbox
 
@@ -22,6 +34,11 @@ Open **Inbox** (`#/plugins/inbox`) to handle `needs` escalations, promotion appr
 3. Resolve the hold directly with one click, or reply inline (`thermy.inbox_reply`) to open a linked Thermy thread scoped to that Inbox item before deciding.
 4. Batch-archive, star, or mark items read/unread from the list toolbar.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/thermy-inbox-dark.webp" />
+  <img src="../assets/screenshots/thermy-inbox-light.webp" alt="Thermy Gmail-style Inbox in split view showing queued approvals and question proposals with inline resolution actions and reply composer" />
+</picture>
+
 ## Use the `⌘J` / `Ctrl+J` contextual overlay
 
 Press **`⌘J`** (macOS) or **`Ctrl+J`** (Linux/Windows) on any Control page to open Thermy alongside your current view:
@@ -30,6 +47,13 @@ Press **`⌘J`** (macOS) or **`Ctrl+J`** (Linux/Windows) on any Control page to 
 - **Pinned streaming across navigation:** If you navigate to another campaign while Thermy is mid-reply, the active stream stays pinned until it finishes and shows an inline **Switch to `<campaign>` thread** button so you never lose an in-flight answer.
 - **Start a clean overlay thread:** Click the **Start fresh thread** button in the overlay header to reset only the active scope without clearing other campaigns or Workbench sessions.
 - **Read-only screen inspection and navigation:** Thermy reads structured view state (`thermite_screen_read`) on Turn 1 and can switch allowlisted read-only Run Workspace tabs (`Summary`, `Live trace`, `Attempts`, `Results`, `Journal`), toggle the Inspector, open an Attempt diff, adjust Attempts/Journal filters, or preview Config sections (`thermite_screen_navigate`) without clicking mutating buttons.
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/thermy-corner-overlay-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/thermy-corner-overlay-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/thermy-corner-overlay-dark.webp" />
+  <img src="../assets/screenshots/thermy-corner-overlay-light.webp" alt="Thermy contextual corner overlay open alongside an active matmul-cpu-demo run with campaign-scoped chat composer" />
+</picture>
 
 ## Invoke bundled `$skill` playbooks
 

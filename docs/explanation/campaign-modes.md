@@ -25,6 +25,16 @@ Multi-goal engineering tasks often have dependencies — compile a library, run 
 
 Thermite evaluates a `goal` attempt by running `build` once, `check` once, and `goals 1..N` sequentially inside one shared `/workspace` and `$THERMITE_ATTEMPT_ARTIFACTS` directory under a single device lease. Optional `watch_paths`, `depends_on` DAGs, and `goal_validation: "affected"` let Control skip unaffected goals cleanly while still preventing public goals from depending on `hidden: true` goals.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-mode-goal-dark.webp" />
+  <img src="../assets/screenshots/run-mode-goal-light.webp" alt="Goal mode Run Summary displaying segmented goal progress, Met, Failing, and Pending hidden verifier gates, and Frontier attempt lineage" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-mode-research-dark.webp" />
+  <img src="../assets/screenshots/run-mode-research-light.webp" alt="Research mode Run Summary displaying proposed research hypothesis review, graded questions with AnswerGrade badges, and archived citation tracking" />
+</picture>
+
 ## The worker-verified submission loop
 
 A naive autonomous loop submits every edit straight to the authoritative Judge. When workers iterate on syntax errors, compiler warnings, or obvious regressions, sending every draft to a multi-block Judge wastes expensive exclusive hardware time and pollutes the attempt ledger.

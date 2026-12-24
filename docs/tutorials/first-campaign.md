@@ -30,6 +30,13 @@ Stay on the **Summary** tab while the runner executes the initial baseline and c
 
 Keep this baseline `time_ms` in mind — every subsequent attempt is measured and compared against the active champion.
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/run-summary-hillclimb-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/run-summary-hillclimb-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-summary-hillclimb-dark.webp" />
+  <img src="../assets/screenshots/run-summary-hillclimb-light.webp" alt="Run Summary tab for matmul-cpu showing baseline time_ms, promoted champion speedup, attempt lineage, and live trace inspector" />
+</picture>
+
 ## 3. Watch an attempt and inspect its verdict
 
 Once the baseline finishes, a worker lane starts proposing edits to `src/matmul.mjs`:

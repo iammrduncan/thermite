@@ -22,6 +22,13 @@ Optimizing one headline metric often hides silent regressions — faster code th
 - **Held-out cases and hidden Judge suites:** Cases marked `hidden: true`, `goal` entries marked `hidden: true`, and separate private repositories under `judge.hidden.repo` stay invisible to workers and advisors. A held-out failure forces `regress`, and `judge.hidden.hidden_feedback` (`"binary"` or `"category"`) limits how much hidden failure detail flows back to workers so they cannot binary-search hidden test inputs.
 - **Independent Auditor (`audit_hold`):** On promotion-eligible verdicts (`improve` or `pass`), Control's read-only Auditor inspects the candidate diff and evidence (without seeing worker self-justification notes). If the Auditor flags a `defect` or `gaming`, Control places the attempt in `held` and opens an `audit_hold` Need for human or delegated review before champion promotion completes.
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/run-summary-hillclimb-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/run-summary-hillclimb-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-summary-hillclimb-dark.webp" />
+  <img src="../assets/screenshots/run-summary-hillclimb-light.webp" alt="Hill-Climb Run Summary illustrating verified baseline progression, promoted champion delta, held approval gate, and Noise and Breakers health rail" />
+</picture>
+
 ## A/A noise calibration and interleaved A/B + B/A blocks
 
 Wall-clock timings on real CPUs and GPUs drift over minutes due to thermal throttling, turbo boost decay, OS background tasks, and allocator layout. Comparing a candidate measured at 14:05 against a baseline measured at 13:00 frequently mistakes hardware drift for a 3% speedup.

@@ -24,6 +24,11 @@ To start a standalone notebook instead:
 
 Active notebook kernels register device leases with Control's scheduler so exclusive Hill-Climb Judge evaluations never collide with an interactive GPU notebook. By default, container kernels execute with `--network=none`, persist `/workspace` in a per-notebook volume (`thermite-nbws-<id>`), and auto-stop after `30m` idle (`idleTimeoutSec: 1800`).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/plugin-notebooks-dark.webp" />
+  <img src="../assets/screenshots/plugin-notebooks-light.webp" alt="Bundled Notebooks plugin showing the notebook sidebar, target GPU runner selector, embedded Jupyter Notebook 7 cells, and Connect VS Code action" />
+</picture>
+
 ## Run notebook workflows from the CLI
 
 You can create notebooks, manage remote kernels, execute cells synchronously (bounded to `<= 300s`), and snapshot outputs into the Knowledge Base from the terminal or MCP:

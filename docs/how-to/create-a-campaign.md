@@ -16,12 +16,24 @@ Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup 
 | **2. Template + Thermy** | **Template + Thermy setup** (`Template + AI`) | Pick a starter template from the modal (**Customize with Thermy**), then let Thermy adapt commands, metrics or goals, runtime, and compute allocation to your repository. |
 | **3. Full Manual** | **Template · full manual setup** (`Go it alone`) | Pick a template (**Configure manually**), **Start blank**, or paste raw `thermite.yaml` directly with no AI setup step. |
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/campaign-new-v3-paths-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/campaign-new-v3-paths-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/campaign-new-v3-paths-dark.webp" />
+  <img src="../assets/screenshots/campaign-new-v3-paths-light.webp" alt="Campaign Setup v3 Step 1 three-path picker offering Thermy guided setup, Template plus Thermy setup, and Full manual setup" />
+</picture>
+
 ### Path 1 & 2: Draft in the Guided Split Studio
 
 1. Click **Start with Thermy** (or **Choose a template** under **Template + Thermy setup**).
 2. In the left chat pane, provide your repository URL (plus a Git credential from **Setup › Git** if the repository is private) and state what you want to optimize, build, or investigate.
 3. Thermy calls `campaigns.inspect_repo` (read-only file tree and bounded text snippets) and inspects your enrolled machines, then updates the right-hand **Live Draft** pane via `thermite_campaign_draft_update` without writing to the database.
 4. Review the parsed fields, `editable_paths`, commands, compute allocation, and dry-run status on the right. Click **Edit manually** if you want to adjust any field directly before launching.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/campaign-new-v3-studio-dark.webp" />
+  <img src="../assets/screenshots/campaign-new-v3-studio-light.webp" alt="Campaign Setup v3 Guided Split Studio with Thermy chat and repo URL inspection on the left and Live Draft with Preflight Dry Run on the right" />
+</picture>
 
 ### Path 3: Configure in the Full Manual Editor
 

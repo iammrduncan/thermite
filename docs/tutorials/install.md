@@ -83,6 +83,11 @@ Control creates the owner account (`POST /v1/auth/bootstrap`) and signs your bro
 
 Control seals API keys and OAuth tokens at rest using `/etc/thermite/secret.key` (AES-256-GCM). Once the green provider chip appears at the top of Step 2, click **Continue** to advance to Step 3 (**Campaign**).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/onboarding-provider-dark.webp" />
+  <img src="../assets/screenshots/onboarding-provider-light.webp" alt="Thermite onboarding Step 2 showing the model provider catalog for OAuth sign-in, API keys, and local endpoints" />
+</picture>
+
 *(You can click **Skip for now** if you only want to inspect Control first, then add a provider later under **Setup › Providers**.)*
 
 ### Step 3: Campaign (ready to launch)

@@ -8,6 +8,13 @@ Thermite is an autoresearch harness with a strict split of authority: agents pro
 
 Start on a single Linux machine — Control runs your local runner automatically — then add Linux GPUs or Apple Silicon Macs as your campaigns grow.
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/screenshots/home-morning-desk-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="assets/screenshots/home-morning-desk-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/home-morning-desk-dark.webp" />
+  <img src="assets/screenshots/home-morning-desk-light.webp" alt="Thermite Morning Desk Home showing the Blue Flame Thermy composer, active runs, and Inbox decisions" />
+</picture>
+
 ## Tutorials
 
 Learn by completing a working setup and campaign end to end.

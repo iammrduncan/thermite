@@ -34,6 +34,13 @@ thermite plugin list
 
 Unknown plugin sources are rejected by `plugins.install` rather than creating placeholder records. Disabled plugins load zero processes, zero timers, zero database tables, and zero UI bundle bytes.
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/setup-plugins-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/setup-plugins-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/setup-plugins-dark.webp" />
+  <img src="../assets/screenshots/setup-plugins-light.webp" alt="Setup Plugins tab listing installed Core and Default plugins with Enable, Disable, and Uninstall controls plus source installer" />
+</picture>
+
 ## Switch color mode and Magnesium surface style
 
 Open **Setup › Appearance** (`#/setup/appearance`) — or select **Manage themes** from your profile menu.
@@ -60,6 +67,11 @@ To activate a bundled theme:
 1. In **Setup › Appearance**, locate the theme card and click **Install & apply** (or **Apply** if already installed).
 2. Control validates and sanitizes the plugin's `theme.css` on load (token-only CSS custom properties, `<= 64 KiB`, zero external `url()` or `@import` fetches) and injects `<link id="thermite-theme-css">` server-side into `/` and `/docs` for zero-FOUC cold loads.
 3. To revert to **Thermite (Default)**, select it in **Setup › Appearance**. If you disable or uninstall the currently active theme plugin, Control automatically resets `settings.theme.plugin` to `null` while preserving your chosen `surface` style and `avatar`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/setup-appearance-dark.webp" />
+  <img src="../assets/screenshots/setup-appearance-light.webp" alt="Setup Appearance tab showing Color mode, Magnesium Cozy, Glass, and Crisp surface styles, and active Cobalt CSS theme pack alongside bundled themes" />
+</picture>
 
 ## Customize Thermy's avatar (Avatar Studio)
 

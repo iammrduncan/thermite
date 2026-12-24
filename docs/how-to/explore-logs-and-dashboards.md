@@ -24,6 +24,11 @@ Common filter chips:
 
 Click any row to open the right-hand **Inspector** showing structured metadata, correlated attempt/job IDs, and scrubbed LLM prompts, tool calls, and responses (subject to your observability payload capture setting in **Setup**).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/explorer-logs-llm-dark.webp" />
+  <img src="../assets/screenshots/explorer-logs-llm-light.webp" alt="Explorer telemetry view showing activity histogram, facet rail, filtered LLM requests stream, and right-hand Inspector with scrubbed prompt and latency details" />
+</picture>
+
 You can also query and live-tail from the CLI:
 
 ```sh
@@ -90,6 +95,11 @@ To investigate an anomaly from any dashboard:
 2. Click any chart bar, series point, or table row. Dashboards routes directly into `#/explorer` with the clicked dimensions (`run_id`, `model`, `machine_id`, `outcome`, or `level`) pre-filled as filter chips, or opens the row directly in the Inspector.
 
 In Community (OSS), the three starter dashboards are **read-only**: `dashboards.save` and `dashboards.delete` return `403 FORBIDDEN` unless the commercial **`dashboards-pro`** plugin (`dashboards.editable` capability) is installed to create, edit, duplicate, and share custom 12-column dashboards. See [Open-core and plugins](../explanation/open-core-and-plugins.md) for tier boundaries.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/plugin-dashboards-dark.webp" />
+  <img src="../assets/screenshots/plugin-dashboards-light.webp" alt="Core Dashboards plugin showing Compute and GPU Utilization KPIs, Chart.js utilization and memory charts, and per-machine telemetry rollups" />
+</picture>
 
 ## Verify it worked
 

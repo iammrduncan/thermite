@@ -20,6 +20,11 @@ thermite machine token --label gpu-workstation --ttl 900
 
 Tokens expire in `15` minutes (`900` seconds) by default and are **not burned** if preflight checks fail.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/compute-add-machine-dark.webp" />
+  <img src="../assets/screenshots/compute-add-machine-light.webp" alt="Add compute machine dialog over the Compute pool showing target platform tabs, container isolation wall, masked one-time join token, and generated join command" />
+</picture>
+
 ### 2. Run the join command on the new machine
 
 On a fresh **Linux** machine (defaults to `--wall container` with `systemd`):

@@ -50,6 +50,11 @@ thermite kb search --query "cache blocking" --json
 
 Control mediates the agent-facing `kb_search`, `kb_read`, and `kb_write` tools in-process with server-bound `collectionId`, `runId`, and `slot`. The `auditor` and `reviewer` roles remain read-only and never see worker self-justification notes.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/knowledge-search-dark.webp" />
+  <img src="../assets/screenshots/knowledge-search-light.webp" alt="Knowledge Base view showing campaign and shared collections, expanded lessons and plans folder tree, full-text search results, and document reader" />
+</picture>
+
 ## Add optional semantic search or PDF/DOCX ingestion
 
 Core KB search uses PostgreSQL 18 full-text search and `pg_trgm` with zero external services. When you need vector retrieval or binary document extraction, install the optional plugins under **Setup › Plugins** (or via CLI):

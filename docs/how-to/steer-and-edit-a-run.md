@@ -15,6 +15,13 @@ Open the **Live trace** tab on any active or completed run. The header KPI strip
 
 While you are on **Live trace**, the right-hand Inspector drawer deduplicates itself to show only **Diff**; click **Rules** in the topbar to view or dismiss active steering rules in place. On **Summary**, **Attempts**, **Results**, and **Journal**, the Inspector shows read-only **Trace**, **Diff**, **Queue**, and **Steer & rules**.
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/run-live-trace-steer-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="../assets/screenshots/run-live-trace-steer-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-live-trace-steer-dark.webp" />
+  <img src="../assets/screenshots/run-live-trace-steer-light.webp" alt="Run Workspace Live trace tab showing Agent and Events toggle, per-lane thread, bottom steering composer, and champion diff inspector" />
+</picture>
+
 ## Steer lanes live or save persistent rules
 
 Use the bottom-docked steering composer anchored across both **Agent** and **Events** views. Selecting a lane tab in Agent view automatically targets that lane; switch the dropdown to **All lanes** to broadcast across every lane.
@@ -42,6 +49,11 @@ thermite runs directives-mutate --run-id <runId> \
 Every run snapshots its own authoritative manifest (`campaignYaml`, `campaignRevision`, `judgeEpoch`, and pinned `repoId`) in `thermite_events`, so editing one run never mutates `thermite_campaigns.yaml` or sibling runs.
 
 Open **`⋯ → Config`** in the Run Workspace topbar — or **`⋯ → Git & Mirror`** to jump directly to Git sync settings, or deep-link `#/runs/<runId>?config=git|paths|commands|limits|yaml|history`. The slide-over drawer offers lossless **Structured**, **Raw YAML**, and **History** tabs (read-only `viewer` grants and `completed`/`closed` runs open an **Overview | YAML | History** inspection drawer).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/run-config-edit-dark.webp" />
+  <img src="../assets/screenshots/run-config-edit-light.webp" alt="In-place Run Config slide-over drawer showing Structured, Raw YAML, and History tabs with Tier 2 scope fields and Epoch boundary indicators" />
+</picture>
 
 ### Check mutability tiers before editing
 

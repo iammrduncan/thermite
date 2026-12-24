@@ -11,6 +11,13 @@ Thermite is an open-source **autoresearch harness** for long-running engineering
 
 [Documentation](docs/index.md) · [Install](docs/tutorials/install.md) · [First Campaign](docs/tutorials/first-campaign.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) · [Security](docs/explanation/security-and-isolation.md) · [Open-Core & Plugins](docs/explanation/open-core-and-plugins.md) · [Credits](CREDITS.md) · [Discord](https://discord.gg/3Qs2uejUf9)
 
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/screenshots/home-morning-desk-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="docs/assets/screenshots/home-morning-desk-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/home-morning-desk-dark.webp" />
+  <img src="docs/assets/screenshots/home-morning-desk-light.webp" alt="Thermite Morning Desk Home with Blue Flame Thermy composer, active runs, and Inbox overview" />
+</picture>
+
 ---
 
 ## Install in one command
@@ -106,6 +113,13 @@ Control serves the thin React 19 / Vite Web UI (`packages/ui`) at `/` and the in
 - **Run Workspace (`#/runs/:runId`):** Mode-native `Summary`, viewport-locked `Live trace` (`Agent | Events` toggle with bottom steering composer and opt-in standing rules), `Attempts`, `Results`, `Journal`, and in-place `⋯ → Config` 4-tier campaign editing with Judge epochs.
 - **Compute, Knowledge & Explorer:** Machine & device inventory (`machine › device`) with wall proofs and runtime cache controls, PostgreSQL 18 FTS + `pg_trgm` Knowledge collections, and the unified `#/explorer` workbench for scrubbed logs, agent traces, and LLM requests.
 - **Bundled Control plugins (`packages/control/src/plugins/`):** Control ships default-on bundled plugins on `PluginApi` for **`thermy`** (copilot + Inbox + Pages), **`web`** (privacy-strict web search, SSRF-safe Markdown fetch, and Teacher research loop), **`dashboards`** (protected telemetry starters with lazy Chart.js charts and Explorer drill-down), **`notebooks`** (remote Jupyter kernels over NATS with embedded Notebook 7 UI and VS Code remote kernel support), **`nats`** (on-demand JetStream observability and stream tuning), and **`git-sync`** (champion sync and pull bundles).
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/screenshots/run-summary-hillclimb-dark-mobile.webp" />
+  <source media="(max-width: 640px)" srcset="docs/assets/screenshots/run-summary-hillclimb-light-mobile.webp" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/run-summary-hillclimb-dark.webp" />
+  <img src="docs/assets/screenshots/run-summary-hillclimb-light.webp" alt="Thermite Hill-Climb Run Summary showing baseline time_ms progression, promoted champion delta, and live trace inspector" />
+</picture>
 
 ---
 
