@@ -1955,7 +1955,16 @@ print_install_summary
         "--dry-run",
       ],
       {
-        env: { ...joinBaseEnv, THERMITE_BIN: "", THERMITE_SOURCE_DIR: "" },
+        env: {
+          ...joinBaseEnv,
+          // npm adds the linked workspace CLI to PATH. This case models a machine without it.
+          PATH: oldNodePath
+            .split(":")
+            .filter((dir) => !existsSync(join(dir, "thermite")))
+            .join(":"),
+          THERMITE_BIN: "",
+          THERMITE_SOURCE_DIR: "",
+        },
         detached: true,
       },
     );
