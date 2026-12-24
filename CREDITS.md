@@ -242,6 +242,17 @@ The bundled default-on `web` plugin (`packages/control/src/plugins/web/`, `REQ-1
 
 Existing credited specifications and works above also informed this phase (zero code copied): **`fxbot`** (Apache-2.0, 3-tool `web_search`/`web_fetch`/`web_research` plugin pattern and ordered multi-provider fallback chains), **`MCP` & `JSON-RPC 2.0`** (Streamable HTTP MCP client for opt-in keyless Parallel Free MCP), and public HTTP APIs for Keiro Labs, Exa, Firecrawl Cloud, Tavily, Brave Search, Perplexity, Parallel AI, Jina AI, Linkup, Serper, SerpApi, You.com, Kagi, and Valyu (cleanroom Node 22 `fetch` adapters; each provider's name remains its owner's trademark).
 
+### Thermite v1 public website and documentation (design research)
+
+The [website phase](docs/plan/v1/phases/v1-website.md) compares public product and documentation flows. Licences below describe the projects. No third-party site copy, artwork or implementation is included.
+
+| Work | By | Licence | What informed the plan |
+| --- | --- | --- | --- |
+| [Langfuse](https://langfuse.com/docs/demo) | ClickHouse, Inc. and contributors | [MIT core](https://github.com/langfuse/langfuse/blob/main/LICENSE), [enterprise licence](https://github.com/langfuse/langfuse/blob/main/ee/LICENSE) for specified code | Follow one example from its input to inspectable evidence. |
+| [Promptfoo](https://www.promptfoo.dev/docs/getting-started/) | Promptfoo and contributors | [MIT](https://github.com/promptfoo/promptfoo/blob/main/LICENSE) for the public project, [separate enterprise offering](https://www.promptfoo.dev/pricing/) | Let a reader run a bundled example and interpret the result before writing configuration. |
+| [Dify](https://docs.dify.ai/en/home) | LangGenius, Inc. and contributors | [Modified Apache-2.0 with additional conditions](https://github.com/langgenius/dify/blob/main/LICENSE) | Give the first task priority in the docs and show self-hosting requirements early. |
+| [Flowise](https://flowiseai.com/) | FlowiseAI, Inc. and contributors | [Apache-2.0 with commercial exceptions](https://github.com/FlowiseAI/Flowise/blob/main/LICENSE.md) | Historical comparison for source access and [project lifecycle notices](https://flowiseai.com/sunset) beside the getting-started path. |
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
