@@ -1426,14 +1426,16 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       "Colliding slug and alias across entries must fail validation",
     );
 
-    // 5. Bootstrap docs/manifest.json on disk is valid and every repoPath exists
+    // 5. Canonical single-source docs/manifest.json on disk is valid and every repoPath exists
     const manifest = DocsManifestSchema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "docs/manifest.json"), "utf8")),
     );
+    const websiteEntries = manifest.entries.filter((e) => e.surfaces.includes("website"));
     const portalEntries = manifest.entries.filter((e) => e.surfaces.includes("portal"));
     const thermyEntries = manifest.entries.filter((e) => e.surfaces.includes("thermy"));
-    assert.ok(portalEntries.length >= 27, "Expected bootstrap portal entries");
-    assert.equal(thermyEntries.length, 35, "Expected 35 bootstrap thermy entries");
+    assert.ok(websiteEntries.length >= 25, "Expected canonical website Diátaxis entries");
+    assert.ok(portalEntries.length >= 50, "Expected canonical portal entries");
+    assert.ok(thermyEntries.length >= 55, "Expected canonical thermy entries");
     for (const entry of manifest.entries) {
       assert.equal(
         existsSync(join(REPO_ROOT, entry.repoPath)),
@@ -1441,8 +1443,17 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
         `docs/manifest.json entry "${entry.slug}" references missing file ${entry.repoPath}`,
       );
       assert.ok(THERMY_DOCS_SECTIONS.includes(resolveThermySection(entry)));
+      assert.equal(
+        ["docs/v1-quickstart.md", "docs/local-development.md", "docs/README.md"].includes(
+          entry.repoPath,
+        ),
+        false,
+        `docs/manifest.json must not reference retired doc ${entry.repoPath}`,
+      );
     }
-    const quickstart = manifest.entries.find((e) => e.slug === "quickstart");
-    assert.ok(quickstart?.aliases?.includes("install"));
+    const installEntry = manifest.entries.find((e) => e.slug === "install");
+    assert.ok(installEntry?.aliases?.includes("quickstart"));
+    const devEntry = manifest.entries.find((e) => e.slug === "develop-from-source");
+    assert.ok(devEntry?.aliases?.includes("local-development"));
   });
 });

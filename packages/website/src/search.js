@@ -10,7 +10,7 @@ export function initSearch() {
     const query = input.value.trim();
     if (!query) {
       hits.innerHTML =
-        '<p>Search the site, docs and API reference.</p><a href="/docs/tutorials/install/">Install Thermite</a><a href="/docs/tutorials/first-run/">Your first campaign</a><a href="/examples/">Case studies and examples</a>';
+        '<p>Search the site, docs and API reference.</p><a href="/docs/tutorials/install/">Install Thermite</a><a href="/docs/tutorials/first-campaign/">Your first campaign</a><a href="/examples/">Case studies and examples</a>';
       return;
     }
     try {

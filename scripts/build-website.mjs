@@ -218,20 +218,35 @@ function rewriteProseSegment(text, ctx) {
 
 /** @param {string} chunk @param {RewriteCtx} ctx @returns {string} */
 function rewriteOutsideInlineCode(chunk, ctx) {
-  let out = "";
+  /** @type {string[]} */
+  const spans = [];
+  let masked = "";
   for (let cursor = 0; cursor < chunk.length; ) {
     const tickStart = chunk.indexOf("`", cursor);
-    if (tickStart === -1) return out + rewriteProseSegment(chunk.slice(cursor), ctx);
-    if (tickStart > cursor) out += rewriteProseSegment(chunk.slice(cursor, tickStart), ctx);
+    if (tickStart === -1) {
+      masked += chunk.slice(cursor);
+      break;
+    }
+    if (tickStart > cursor) masked += chunk.slice(cursor, tickStart);
     let tickEnd = tickStart;
     while (tickEnd < chunk.length && chunk[tickEnd] === "`") tickEnd += 1;
     const fence = chunk.slice(tickStart, tickEnd);
     const closeIdx = chunk.indexOf(fence, tickEnd);
-    if (closeIdx === -1) return out + chunk.slice(tickStart);
+    if (closeIdx === -1) {
+      masked += chunk.slice(tickStart);
+      break;
+    }
     cursor = closeIdx + fence.length;
-    out += chunk.slice(tickStart, cursor);
+    const idx = spans.length;
+    spans.push(chunk.slice(tickStart, cursor));
+    masked += `\uE000THERMITE_CODE_${idx}\uE001`;
   }
-  return out;
+  const rewritten = rewriteProseSegment(masked, ctx);
+  if (spans.length === 0) return rewritten;
+  return rewritten.replace(/\uE000THERMITE_CODE_(\d+)\uE001/g, (_m, rawIdx) => {
+    const idx = Number(rawIdx);
+    return spans[idx] ?? "";
+  });
 }
 
 /**

@@ -10,19 +10,46 @@ const description =
   "Autonomous research on any hardware. Run experiments, check results and keep a record of the evidence with Thermite.";
 const docs = [
   { label: "Start here", slug: "docs" },
-  { label: "Tutorials", items: ["docs/tutorials/install", "docs/tutorials/first-run"] },
+  { label: "Tutorials", items: ["docs/tutorials/install", "docs/tutorials/first-campaign"] },
   {
     label: "How-to guides",
     items: [
-      "docs/how-to/your-repository",
+      "docs/how-to/create-a-campaign",
+      "docs/how-to/use-thermy-and-pages",
+      "docs/how-to/steer-and-edit-a-run",
       "docs/how-to/add-a-runner",
-      "docs/how-to/review-an-attempt",
-      "docs/how-to/plugins",
-      "docs/how-to/backup",
+      "docs/how-to/configure-models-and-providers",
+      "docs/how-to/configure-runtimes-and-artifacts",
+      "docs/how-to/use-knowledge-and-web-research",
+      "docs/how-to/explore-logs-and-dashboards",
+      "docs/how-to/run-notebooks",
+      "docs/how-to/manage-plugins-and-themes",
+      "docs/how-to/author-a-plugin",
+      "docs/how-to/backup-update-and-operate",
+      "docs/how-to/troubleshoot",
+      "docs/how-to/develop-from-source",
     ],
   },
-  { label: "Explanation", items: ["docs/explanation/modes", "docs/explanation/judging"] },
-  { label: "Reference", items: ["docs/reference/campaign", "docs/reference/ai", "docs/changelog"] },
+  {
+    label: "Reference",
+    items: [
+      "docs/reference/campaign-yaml",
+      "docs/reference/configuration-and-env",
+      "docs/reference/plugin-api-and-slots",
+      "docs/reference/docs-for-ai",
+      "docs/changelog",
+    ],
+  },
+  {
+    label: "Explanation",
+    items: [
+      "docs/explanation/architecture",
+      "docs/explanation/campaign-modes",
+      "docs/explanation/judging-and-statistics",
+      "docs/explanation/security-and-isolation",
+      "docs/explanation/open-core-and-plugins",
+    ],
+  },
 ];
 export default defineConfig({
   site,

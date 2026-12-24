@@ -30,8 +30,11 @@ COPY plugins ./plugins
 COPY examples ./examples
 COPY README.md agent-setup.txt SECURITY.md CONTRIBUTING.md releases.json ./
 COPY docs/manifest.json ./docs/manifest.json
-COPY docs/*.md ./docs/
+COPY docs/index.md docs/changelog.md docs/writing-docs.md ./docs/
+COPY docs/tutorials ./docs/tutorials
+COPY docs/how-to ./docs/how-to
 COPY docs/reference ./docs/reference
+COPY docs/explanation ./docs/explanation
 COPY docs/plan/v1/README.md docs/plan/v1/decisions.md docs/plan/v1/design-plan.md docs/plan/v1/roadmap.md docs/plan/v1/cutover-runbook.md ./docs/plan/v1/
 
 RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
@@ -75,8 +78,11 @@ COPY --from=builder /app/SECURITY.md ./SECURITY.md
 COPY --from=builder /app/CONTRIBUTING.md ./CONTRIBUTING.md
 COPY --from=builder /app/releases.json ./releases.json
 COPY --from=builder /app/docs/manifest.json ./docs/manifest.json
-COPY --from=builder /app/docs/*.md ./docs/
+COPY --from=builder /app/docs/index.md /app/docs/changelog.md /app/docs/writing-docs.md ./docs/
+COPY --from=builder /app/docs/tutorials ./docs/tutorials
+COPY --from=builder /app/docs/how-to ./docs/how-to
 COPY --from=builder /app/docs/reference ./docs/reference
+COPY --from=builder /app/docs/explanation ./docs/explanation
 COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/
 
 USER thermite

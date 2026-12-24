@@ -46,21 +46,25 @@ const home = {
 };
 export const pages = [home, thermy, pricing, ...cases, ...families, ...briefs, ...catalogue];
 const resources = [
-  { key: "pluginsGuide", path: "/docs/how-to/plugins/", title: "Check installed plugins" },
+  {
+    key: "pluginsGuide",
+    path: "/docs/how-to/manage-plugins-and-themes/",
+    title: "Check installed plugins",
+  },
   { key: "docs", path: "/docs/", title: "Documentation" },
   { key: "api", path: "/api/", title: "API" },
   { key: "api/plugins.list", path: "/api/plugins/list/", title: "api/plugins.list" },
-  { key: "files", path: "/docs/reference/ai/", title: "Docs for AI" },
+  { key: "files", path: "/docs/reference/docs-for-ai/", title: "Docs for AI" },
   { key: "reference", path: "/api/", title: "reference" },
   { key: "changelog", path: "/docs/changelog/", title: "Changelog" },
   { key: "install", path: "/docs/tutorials/install/", title: "Install Thermite" },
-  { key: "start", path: "/docs/tutorials/first-run/", title: "Your first campaign" },
-  { key: "repo", path: "/docs/how-to/your-repository/", title: "Use your own repository" },
+  { key: "start", path: "/docs/tutorials/first-campaign/", title: "Your first campaign" },
+  { key: "repo", path: "/docs/how-to/create-a-campaign/", title: "Use your own repository" },
   { key: "runner", path: "/docs/how-to/add-a-runner/", title: "Add a runner" },
-  { key: "backup", path: "/docs/how-to/backup/", title: "Back up and restore" },
-  { key: "manifest", path: "/docs/reference/campaign/", title: "Campaign YAML" },
-  { key: "judging", path: "/docs/explanation/judging/", title: "How judging works" },
-  { key: "modes", path: "/docs/explanation/modes/", title: "Campaign modes" },
+  { key: "backup", path: "/docs/how-to/backup-update-and-operate/", title: "Back up and restore" },
+  { key: "manifest", path: "/docs/reference/campaign-yaml/", title: "Campaign YAML" },
+  { key: "judging", path: "/docs/explanation/judging-and-statistics/", title: "How judging works" },
+  { key: "modes", path: "/docs/explanation/campaign-modes/", title: "Campaign modes" },
 ];
 const byKey = (key) => [...pages, ...resources].find((p) => p.key === key);
 const esc = (s) =>
@@ -306,7 +310,7 @@ const homePage = () => `<div class="wrap" id="landing">
         <h2>Why this change passed</h2>
         <p>The agent changed how the code loads data for matrix multiplication. The judge checked the result for correctness and compared it with the previous best version.</p>
         <p>In this example, the time fell from 6.80 to 6.12 milliseconds. The checks passed, so the second attempt became the new champion.</p>
-        <a class="link" href="/docs/explanation/judging/">How judging works</a>
+        <a class="link" href="/docs/explanation/judging-and-statistics/">How judging works</a>
       </div>
     </div>
     <p class="note">Agents edit the matrix multiplication code. A separate judge checks the answers and times each change. Choose Verdict to inspect one decision.</p>

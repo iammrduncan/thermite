@@ -12,15 +12,39 @@
       "order": 1
     },
     {
-      "slug": "quickstart",
-      "aliases": ["install"],
-      "title": "Quickstart & Operator Guide",
-      "description": "Install Thermite Control, connect a provider, enroll runners, and run your first campaign.",
+      "slug": "docs-index",
+      "title": "Thermite Documentation",
+      "description": "Install Thermite Control, run your first autoresearch campaign, steer active runs, enroll runners, and automate through REST, MCP, or CLI.",
       "section": "Tutorials",
-      "repoPath": "docs/v1-quickstart.md",
+      "repoPath": "docs/index.md",
       "format": "markdown",
-      "surfaces": ["portal", "thermy"],
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "",
       "order": 2
+    },
+    {
+      "slug": "install",
+      "aliases": ["quickstart"],
+      "title": "Install Thermite",
+      "description": "Install Thermite Control and a local runner on Linux with setup.sh, finish 3-step onboarding, and verify that Control is healthy.",
+      "section": "Tutorials",
+      "repoPath": "docs/tutorials/install.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "tutorials/install",
+      "order": 3
+    },
+    {
+      "slug": "first-campaign",
+      "aliases": ["first-run"],
+      "title": "Your First Campaign",
+      "description": "Launch the bundled matmul-cpu sample, read the baseline time_ms, watch an attempt and its Judge verdict, and pause or resume cleanly.",
+      "section": "Tutorials",
+      "repoPath": "docs/tutorials/first-campaign.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "tutorials/first-campaign",
+      "order": 4
     },
     {
       "slug": "agent-setup",
@@ -30,7 +54,178 @@
       "repoPath": "agent-setup.txt",
       "format": "text",
       "surfaces": ["portal", "thermy"],
-      "order": 3
+      "order": 5
+    },
+    {
+      "slug": "create-a-campaign",
+      "aliases": ["your-repository"],
+      "title": "Create a Campaign",
+      "description": "Author, validate, and launch a campaign against your own repository using Campaign Setup v3 (Thermy guided, Template + Thermy, or Full Manual) or the CLI.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/create-a-campaign.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/create-a-campaign",
+      "order": 10
+    },
+    {
+      "slug": "use-thermy-and-pages",
+      "aliases": ["review-an-attempt"],
+      "title": "Use Thermy and Pages",
+      "description": "Work with Thermy across Morning Desk Home, Gmail-style Inbox, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Soul override, and permission modes.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/use-thermy-and-pages.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/use-thermy-and-pages",
+      "order": 11
+    },
+    {
+      "slug": "steer-and-edit-a-run",
+      "title": "Steer and Edit a Run",
+      "description": "Watch Live trace, steer active lanes or save persistent rules, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/steer-and-edit-a-run.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/steer-and-edit-a-run",
+      "order": 12
+    },
+    {
+      "slug": "add-a-runner",
+      "title": "Add a Runner",
+      "description": "Enroll Linux or macOS Apple Silicon compute runners directly, over WebRTC P2P, or over Tailscale/WireGuard; verify wall proofs; and upgrade, drain, or retire machines.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/add-a-runner.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/add-a-runner",
+      "order": 13
+    },
+    {
+      "slug": "configure-models-and-providers",
+      "title": "Configure Models and Providers",
+      "description": "Connect Anthropic, OpenAI, OpenRouter, or local Ollama/llama.cpp providers, configure the 3-tier model precedence cascade, split roles and teachers, refresh live /models, and inspect token spend.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/configure-models-and-providers.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/configure-models-and-providers",
+      "order": 14
+    },
+    {
+      "slug": "configure-runtimes-and-artifacts",
+      "title": "Configure Runtimes and Artifacts",
+      "description": "Declare campaign container runtimes (image, dockerfile, or dockerfile_inline), use two-phase online prepare and offline execution, pass through GPUs via CDI, and mount read-only host or ML model artifacts.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/configure-runtimes-and-artifacts.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/configure-runtimes-and-artifacts",
+      "order": 15
+    },
+    {
+      "slug": "use-knowledge-and-web-research",
+      "title": "Use Knowledge Base and Web Research",
+      "description": "Share campaign knowledge collections, enable semantic search or document ingestion, and configure bundled web research backends with SSRF protection.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/use-knowledge-and-web-research.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/use-knowledge-and-web-research",
+      "order": 16
+    },
+    {
+      "slug": "explore-logs-and-dashboards",
+      "title": "Explore Logs, Export Telemetry, and View Dashboards",
+      "description": "Query unified logs and LLM requests in Explorer, save filter views, export JSONL or CSV within OSS and Pro limits, and drill down from Core Dashboards.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/explore-logs-and-dashboards.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/explore-logs-and-dashboards",
+      "order": 17
+    },
+    {
+      "slug": "run-notebooks",
+      "title": "Run Interactive Notebooks on Remote Runners",
+      "description": "Launch isolated Jupyter kernels on enrolled GPU, Apple Silicon MLX, or CPU runners over NATS, attach VS Code, and snapshot findings to Knowledge.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/run-notebooks.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/run-notebooks",
+      "order": 18
+    },
+    {
+      "slug": "manage-plugins-and-themes",
+      "aliases": ["plugins-guide"],
+      "title": "Manage Plugins, Surface Styles, Themes, and Avatars",
+      "description": "Install and toggle plugins, switch Magnesium surface styles (Cozy, Glass, Crisp), apply CSS-only theme packs, and customize Thermy's avatar.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/manage-plugins-and-themes.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/manage-plugins-and-themes",
+      "order": 19
+    },
+    {
+      "slug": "author-a-plugin",
+      "title": "Author a Thermite Plugin",
+      "description": "Build and test an open-source Control, runner, campaign, or CSS-only theme plugin using plugin.json, PluginApi, PluginSql, explicit auth policies, and UI slots.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/author-a-plugin.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/author-a-plugin",
+      "order": 20
+    },
+    {
+      "slug": "backup-update-and-operate",
+      "aliases": ["backup"],
+      "title": "Back Up, Update, and Operate Thermite Control",
+      "description": "Run day-2 host lifecycle commands, back up and restore PostgreSQL (including thermy_fxbot), perform rollback-safe updates, rotate sealed secret keys, and disable Thermy or uninstall cleanly.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/backup-update-and-operate.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/backup-update-and-operate",
+      "order": 21
+    },
+    {
+      "slug": "troubleshoot",
+      "title": "Troubleshoot Control, Runners, and Runs",
+      "description": "Diagnose and resolve runner join, NAT/Tailscale/CDI, wall.selfTest(), Disallowed editable path(s), build_loop, model_not_found, RUNNER_UPGRADE_REQUIRED, and Thermy offlineMode issues.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/troubleshoot.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/troubleshoot",
+      "order": 22
+    },
+    {
+      "slug": "develop-from-source",
+      "aliases": ["local-development"],
+      "title": "Develop and Run Thermite From Source",
+      "description": "Check out the v1 monorepo, run the zero-container dev playground or local Postgres + NATS stack, build UI/Notebooks/Website bundles, preview UI mockups, and run the verification suite.",
+      "section": "How-to",
+      "repoPath": "docs/how-to/develop-from-source.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/develop-from-source",
+      "order": 23
+    },
+    {
+      "slug": "campaign-yaml",
+      "aliases": ["campaign"],
+      "title": "Campaign YAML Reference (thermite.yaml)",
+      "description": "Complete schema reference for thermite.yaml across hill_climb, goal, and research modes, including runtime, resources, parallelism, models, knowledge, git, extensions, and the 4-tier mutability rules.",
+      "section": "Reference",
+      "repoPath": "docs/reference/campaign-yaml.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "reference/campaign-yaml",
+      "order": 30
     },
     {
       "slug": "api-mcp-cli",
@@ -40,7 +235,109 @@
       "repoPath": "docs/reference/api-mcp-cli.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 10
+      "order": 31
+    },
+    {
+      "slug": "configuration-and-env",
+      "title": "Configuration, Environment Variables, Ports, and Paths",
+      "description": "Reference for Control, Runner, CLI, NATS, P2P WebRTC, Docker Compose, and host wrapper environment variables, ports, and filesystem paths.",
+      "section": "Reference",
+      "repoPath": "docs/reference/configuration-and-env.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "reference/configuration-and-env",
+      "order": 32
+    },
+    {
+      "slug": "plugin-api-and-slots",
+      "title": "Plugin API, Manifest Schema, and UI Slots Reference",
+      "description": "Reference for plugin.json, all PLUGIN_UI_SLOTS, PluginApi methods and lifecycle hooks, endpoint auth policies, and theme CSS sanitizer rules.",
+      "section": "Reference",
+      "repoPath": "docs/reference/plugin-api-and-slots.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "reference/plugin-api-and-slots",
+      "order": 33
+    },
+    {
+      "slug": "docs-for-ai",
+      "aliases": ["ai"],
+      "title": "Docs and Specs for AI Tools",
+      "description": "Machine-readable Markdown exports, llms.txt bundles, agent-setup.txt, static and live OpenAPI/Catalog JSONs, and Thermy's offline documentation index.",
+      "section": "Reference",
+      "repoPath": "docs/reference/docs-for-ai.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "reference/docs-for-ai",
+      "order": 34
+    },
+    {
+      "slug": "changelog",
+      "title": "Changelog",
+      "description": "Release highlights for Thermite v1 and earlier releases.",
+      "section": "Reference",
+      "repoPath": "docs/changelog.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "changelog",
+      "order": 35
+    },
+    {
+      "slug": "architecture",
+      "title": "Architecture Overview",
+      "description": "Why Thermite separates a central Control plane from thin hardware runners, isolates pure state transitions in a Sans-I/O core, unifies every interface through one action surface, and avoids hidden research caps.",
+      "section": "Explanation",
+      "repoPath": "docs/explanation/architecture.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "explanation/architecture",
+      "order": 40
+    },
+    {
+      "slug": "campaign-modes",
+      "aliases": ["modes"],
+      "title": "Campaign Modes and Execution Loops",
+      "description": "Trade-offs between hill_climb, goal, and research modes, why workers verify previews before submitting to the Judge, and how multi-lane parallelism coordinates compute.",
+      "section": "Explanation",
+      "repoPath": "docs/explanation/campaign-modes.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "explanation/campaign-modes",
+      "order": 41
+    },
+    {
+      "slug": "judging-and-statistics",
+      "aliases": ["judging"],
+      "title": "Judging, Statistical Tests, and Epochs",
+      "description": "Why agents never judge their own work, how read-only snapshots and held-out suites prevent reward hacking, how A/A calibration and interleaved A/B+B/A blocks control noise, and why Tier 3 edits start a new Judge epoch.",
+      "section": "Explanation",
+      "repoPath": "docs/explanation/judging-and-statistics.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "explanation/judging-and-statistics",
+      "order": 42
+    },
+    {
+      "slug": "security-and-isolation",
+      "title": "Security and Isolation Model",
+      "description": "How Control walls, Runner walls, composable PolicyGrant profiles, owner-session credential boundaries, structural agent denial, SSRF guards, and Thermy sandboxing defend Thermite v1.",
+      "section": "Explanation",
+      "repoPath": "docs/explanation/security-and-isolation.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "explanation/security-and-isolation",
+      "order": 43
+    },
+    {
+      "slug": "open-core-and-plugins",
+      "title": "Open-Core Model and Plugin Boundaries",
+      "description": "Why Thermite puts optional capabilities in plugins with zero idle cost, how Community (Apache-2.0) compares with Pro and Enterprise tiers, and how plugins isolate state in PostgreSQL schemas.",
+      "section": "Explanation",
+      "repoPath": "docs/explanation/open-core-and-plugins.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "explanation/open-core-and-plugins",
+      "order": 44
     },
     {
       "slug": "design-plan",
@@ -49,7 +346,7 @@
       "repoPath": "docs/plan/v1/design-plan.md",
       "format": "markdown",
       "surfaces": ["portal"],
-      "order": 20
+      "order": 45
     },
     {
       "slug": "v1-direction",
@@ -57,8 +354,8 @@
       "section": "Explanation",
       "repoPath": "docs/plan/v1/README.md",
       "format": "markdown",
-      "surfaces": ["thermy"],
-      "order": 21
+      "surfaces": ["portal", "thermy"],
+      "order": 46
     },
     {
       "slug": "decisions",
@@ -67,7 +364,7 @@
       "repoPath": "docs/plan/v1/decisions.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 22
+      "order": 47
     },
     {
       "slug": "packages",
@@ -76,7 +373,7 @@
       "repoPath": "packages/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 30
+      "order": 50
     },
     {
       "slug": "pkg-control",
@@ -85,7 +382,7 @@
       "repoPath": "packages/control/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 31
+      "order": 51
     },
     {
       "slug": "pkg-runner",
@@ -94,7 +391,7 @@
       "repoPath": "packages/runner/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 32
+      "order": 52
     },
     {
       "slug": "pkg-core",
@@ -103,7 +400,7 @@
       "repoPath": "packages/core/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 33
+      "order": 53
     },
     {
       "slug": "pkg-cli",
@@ -112,7 +409,7 @@
       "repoPath": "packages/cli/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 34
+      "order": 54
     },
     {
       "slug": "pkg-harness",
@@ -121,7 +418,7 @@
       "repoPath": "packages/harness-libfx/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 35
+      "order": 55
     },
     {
       "slug": "pkg-ui",
@@ -130,7 +427,7 @@
       "repoPath": "packages/ui/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 36
+      "order": 56
     },
     {
       "slug": "pkg-design-system",
@@ -138,8 +435,8 @@
       "section": "Packages",
       "repoPath": "packages/design-system/README.md",
       "format": "markdown",
-      "surfaces": ["portal"],
-      "order": 37
+      "surfaces": ["portal", "thermy"],
+      "order": 57
     },
     {
       "slug": "plugins",
@@ -148,7 +445,43 @@
       "repoPath": "plugins/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 40
+      "order": 60
+    },
+    {
+      "slug": "plugin-thermy",
+      "title": "Thermy Assistant (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/thermy/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 61
+    },
+    {
+      "slug": "plugin-web",
+      "title": "Web Research (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/web/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 62
+    },
+    {
+      "slug": "plugin-dashboards",
+      "title": "Dashboards (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/dashboards/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 63
+    },
+    {
+      "slug": "plugin-git-sync",
+      "title": "Git Sync (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/git-sync/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 64
     },
     {
       "slug": "plugin-nats",
@@ -157,7 +490,7 @@
       "repoPath": "packages/control/src/plugins/nats/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 41
+      "order": 65
     },
     {
       "slug": "plugin-notebooks",
@@ -166,7 +499,7 @@
       "repoPath": "packages/control/src/plugins/notebooks/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 42
+      "order": 66
     },
     {
       "slug": "plugin-p2p-webrtc",
@@ -175,7 +508,7 @@
       "repoPath": "plugins/p2p-webrtc/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 43
+      "order": 67
     },
     {
       "slug": "plugin-net-wireguard",
@@ -184,7 +517,7 @@
       "repoPath": "plugins/net-wireguard/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 44
+      "order": 68
     },
     {
       "slug": "plugin-compute-ssh",
@@ -193,7 +526,7 @@
       "repoPath": "plugins/compute-ssh/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 45
+      "order": 69
     },
     {
       "slug": "plugin-compute-runpod",
@@ -202,7 +535,7 @@
       "repoPath": "plugins/compute-runpod/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 46
+      "order": 70
     },
     {
       "slug": "plugin-device-rocm",
@@ -211,7 +544,7 @@
       "repoPath": "plugins/device-rocm/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 47
+      "order": 71
     },
     {
       "slug": "plugin-device-vulkan",
@@ -220,7 +553,7 @@
       "repoPath": "plugins/device-vulkan/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 48
+      "order": 72
     },
     {
       "slug": "plugin-knowledge-semantic",
@@ -229,7 +562,7 @@
       "repoPath": "plugins/knowledge-semantic/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 49
+      "order": 73
     },
     {
       "slug": "plugin-knowledge-pdf",
@@ -239,7 +572,25 @@
       "repoPath": "plugins/knowledge-ingest-pdf/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 50
+      "order": 74
+    },
+    {
+      "slug": "plugin-machinelearning-models",
+      "title": "Machine Learning Models",
+      "section": "Plugins",
+      "repoPath": "plugins/machinelearning-models/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 75
+    },
+    {
+      "slug": "plugin-skills-mcp",
+      "title": "Skills & External MCP",
+      "section": "Plugins",
+      "repoPath": "plugins/skills-mcp/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 76
     },
     {
       "slug": "plugin-theme-cobalt",
@@ -248,7 +599,34 @@
       "repoPath": "plugins/theme-cobalt/README.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 51
+      "order": 77
+    },
+    {
+      "slug": "plugin-theme-dracula",
+      "title": "Dracula Theme",
+      "section": "Plugins",
+      "repoPath": "plugins/theme-dracula/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 78
+    },
+    {
+      "slug": "plugin-theme-high-contrast",
+      "title": "High-Contrast Theme",
+      "section": "Plugins",
+      "repoPath": "plugins/theme-high-contrast/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 79
+    },
+    {
+      "slug": "plugin-theme-slate",
+      "title": "Slate Theme",
+      "section": "Plugins",
+      "repoPath": "plugins/theme-slate/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 80
     },
     {
       "slug": "plugins-registry",
@@ -257,7 +635,7 @@
       "repoPath": "plugins/registry.json",
       "format": "json",
       "surfaces": ["thermy"],
-      "order": 52
+      "order": 81
     },
     {
       "slug": "templates-registry",
@@ -266,7 +644,7 @@
       "repoPath": "examples/registry.json",
       "format": "json",
       "surfaces": ["thermy"],
-      "order": 60
+      "order": 90
     },
     {
       "slug": "template-cuda-fp8-gemm",
@@ -275,7 +653,7 @@
       "repoPath": "examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 61
+      "order": 91
     },
     {
       "slug": "template-kv-cache-survey",
@@ -284,7 +662,7 @@
       "repoPath": "examples/ml-research/kv-cache-survey/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 62
+      "order": 92
     },
     {
       "slug": "template-llvm-pass-goal",
@@ -293,7 +671,7 @@
       "repoPath": "examples/compilers/llvm-pass-goal/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 63
+      "order": 93
     },
     {
       "slug": "template-matmul-cpu",
@@ -302,7 +680,7 @@
       "repoPath": "examples/cpu-systems/matmul-cpu/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 64
+      "order": 94
     },
     {
       "slug": "template-rag-eval-synthesis",
@@ -311,7 +689,7 @@
       "repoPath": "examples/ml-research/rag-eval-synthesis/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 65
+      "order": 95
     },
     {
       "slug": "template-rust-json-parser",
@@ -320,7 +698,7 @@
       "repoPath": "examples/cpu-systems/rust-json-parser/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 66
+      "order": 96
     },
     {
       "slug": "template-triton-flash-attn",
@@ -329,7 +707,7 @@
       "repoPath": "examples/gpu-kernels/triton-flash-attn/thermite.yaml",
       "format": "yaml",
       "surfaces": ["thermy"],
-      "order": 67
+      "order": 97
     },
     {
       "slug": "roadmap",
@@ -338,7 +716,7 @@
       "repoPath": "docs/plan/v1/roadmap.md",
       "format": "markdown",
       "surfaces": ["portal"],
-      "order": 70
+      "order": 100
     },
     {
       "slug": "cutover",
@@ -347,7 +725,7 @@
       "repoPath": "docs/plan/v1/cutover-runbook.md",
       "format": "markdown",
       "surfaces": ["portal"],
-      "order": 71
+      "order": 101
     },
     {
       "slug": "security",
@@ -356,7 +734,26 @@
       "repoPath": "SECURITY.md",
       "format": "markdown",
       "surfaces": ["portal", "thermy"],
-      "order": 72
+      "order": 102
+    },
+    {
+      "slug": "contributing",
+      "title": "Contributing",
+      "section": "Project",
+      "repoPath": "CONTRIBUTING.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 103
+    },
+    {
+      "slug": "writing-docs",
+      "title": "Writing Documentation",
+      "description": "Author, organize, link, screenshot, and validate Thermite v1 documentation using Diátaxis, docs/manifest.json, npm run check:docs, and npm run docs:screenshots.",
+      "section": "Project",
+      "repoPath": "docs/writing-docs.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 104
     }
   ]
 }

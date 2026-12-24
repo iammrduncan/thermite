@@ -625,11 +625,16 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       assert.deepEqual(stats.missingPaths, []);
       assert.ok(stats.totalChunks >= 100, `Expected >= 100 chunks, got ${stats.totalChunks}`);
 
-      // Legacy and forward aliases declared in docs/manifest.json resolve seamlessly.
-      const viaInstallAlias = docs.read({ slug: "install" });
-      assert.equal(viaInstallAlias.found, true);
-      if (viaInstallAlias.found) {
-        assert.equal(viaInstallAlias.slug, "quickstart");
+      // Legacy aliases declared in docs/manifest.json resolve seamlessly.
+      const viaQuickstartAlias = docs.read({ slug: "quickstart" });
+      assert.equal(viaQuickstartAlias.found, true);
+      if (viaQuickstartAlias.found) {
+        assert.equal(viaQuickstartAlias.slug, "install");
+      }
+      const viaLocalDevAlias = docs.read({ slug: "local-development" });
+      assert.equal(viaLocalDevAlias.found, true);
+      if (viaLocalDevAlias.found) {
+        assert.equal(viaLocalDevAlias.slug, "develop-from-source");
       }
       const viaPdfAlias = docs.read({ slug: "plugin-knowledge-ingest-pdf" });
       assert.equal(viaPdfAlias.found, true);
@@ -640,13 +645,22 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       // Accurate search hits for key v1 queries
       const tierRes = docs.search({ query: "Tier 2 vs Tier 3 edits" });
       assert.ok(tierRes.hits.length > 0);
-      assert.equal(tierRes.hits[0]?.slug, "quickstart");
-      assert.match(tierRes.hits[0]?.headingPath ?? "", /Editing an Existing Run In Place/i);
+      assert.ok(
+        tierRes.hits.some((h) => h.slug === "steer-and-edit-a-run" || h.slug === "campaign-yaml"),
+        `Expected tier edit guide in top hits, got: ${tierRes.hits.map((h) => h.slug).join(", ")}`,
+      );
 
       const editableRes = docs.search({ query: "editable_paths" });
       assert.ok(editableRes.hits.length > 0);
       assert.ok(
-        editableRes.hits.some((h) => h.slug === "quickstart" || h.slug.startsWith("template-")),
+        editableRes.hits.some(
+          (h) =>
+            h.slug === "campaign-yaml" ||
+            h.slug === "create-a-campaign" ||
+            h.slug === "steer-and-edit-a-run" ||
+            h.slug === "troubleshoot" ||
+            h.slug.startsWith("template-"),
+        ),
       );
 
       const goalRes = docs.search({ query: "goal mode" });
@@ -655,7 +669,8 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
         goalRes.hits.some(
           (h) =>
             h.slug === "overview" ||
-            h.slug === "quickstart" ||
+            h.slug === "campaign-modes" ||
+            h.slug === "campaign-yaml" ||
             h.slug === "template-cuda-fp8-gemm" ||
             h.slug === "template-llvm-pass-goal",
         ),
@@ -665,7 +680,13 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       assert.ok(wallRes.hits.length > 0);
       assert.ok(
         wallRes.hits.some(
-          (h) => h.slug === "pkg-runner" || h.slug === "pkg-control" || h.slug === "decisions",
+          (h) =>
+            h.slug === "pkg-runner" ||
+            h.slug === "pkg-control" ||
+            h.slug === "decisions" ||
+            h.slug === "troubleshoot" ||
+            h.slug === "security-and-isolation" ||
+            h.slug === "add-a-runner",
         ),
       );
 
@@ -721,12 +742,12 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
 
       // Heading-scoped read returns matching section cleanly
       const sectionRead = docs.read({
-        slug: "quickstart",
-        heading: "Editing an Existing Run In Place",
+        slug: "steer-and-edit-a-run",
+        heading: "Check mutability tiers before editing",
       });
       assert.equal(sectionRead.found, true);
       if (sectionRead.found) {
-        assert.match(sectionRead.matchedHeading ?? "", /Editing an Existing Run In Place/i);
+        assert.match(sectionRead.matchedHeading ?? "", /Check mutability tiers before editing/i);
         assert.match(sectionRead.content, /Tier 3/);
         assert.match(sectionRead.content, /judgeEpoch/);
       }
