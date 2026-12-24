@@ -3,6 +3,7 @@
   "title": "Full fxbot Thermy Plugin, Email-Style Inbox & Morning Home Models",
   "summary": "Compares 4 Home ↔ Thermy integration models (Morning Desk -> Lift into Thermy, Unified Morphing Canvas with zero duplicate Thermy tab, Chief-of-Staff Desk with real overnight suggested moves, and v3 Live Chat Split) alongside full fxbot bot plugins/library/memories and email-style Inbox.",
   "phaseDoc": "docs/plan/v1/phases/thermy.md",
+  "archivedAt": "2026-12-24",
   "baseCommit": "6d974580af284c8121d059e6acbeded5bf68c6e0",
   "defaultScenario": "active-lab",
   "tabs": [

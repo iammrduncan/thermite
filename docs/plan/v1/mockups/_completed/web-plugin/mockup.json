@@ -3,6 +3,7 @@
   "title": "Core Bundled Web Plugin + Teacher Research Loop",
   "summary": "Default-on Core bundled web search & fetch plugin (18 providers + optional Firecrawl Local sidecar), two-key non-air-gapped worker break-glass warning, and cohesive Teacher external-research trace with manual Run Teacher trigger.",
   "phaseDoc": "docs/plan/v1/phases/web-plugin.md",
+  "archivedAt": "2026-12-24",
   "baseCommit": "c4a6651a789e1d23614355068e8942f5602e0181",
   "defaultScenario": "active-lab",
   "tabs": [
