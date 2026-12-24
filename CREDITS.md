@@ -252,6 +252,11 @@ The [website phase](docs/plan/v1/phases/v1-website.md) compares public product a
 | [Promptfoo](https://www.promptfoo.dev/docs/getting-started/) | Promptfoo and contributors | [MIT](https://github.com/promptfoo/promptfoo/blob/main/LICENSE) for the public project, [separate enterprise offering](https://www.promptfoo.dev/pricing/) | Let a reader run a bundled example and interpret the result before writing configuration. |
 | [Dify](https://docs.dify.ai/en/home) | LangGenius, Inc. and contributors | [Modified Apache-2.0 with additional conditions](https://github.com/langgenius/dify/blob/main/LICENSE) | Give the first task priority in the docs and show self-hosting requirements early. |
 | [Flowise](https://flowiseai.com/) | FlowiseAI, Inc. and contributors | [Apache-2.0 with commercial exceptions](https://github.com/FlowiseAI/Flowise/blob/main/LICENSE.md) | Historical comparison for source access and [project lifecycle notices](https://flowiseai.com/sunset) beside the getting-started path. |
+| [fxbot documentation system](https://github.com/iammrduncan/fxbot/tree/e9fc231590bb2451b4cd651c6ff60b2c38b11527/packages/website) | The maintainers and fxbot contributors | Apache-2.0 | Shared navigation, reading layout, copy actions and documentation exports. |
+| [Astro](https://github.com/withastro/astro), [Starlight](https://github.com/withastro/starlight) and [Pagefind](https://github.com/Pagefind/pagefind) | The Astro, Starlight and Pagefind contributors | MIT | Tested static pages with local full-text search in an isolated build. |
+| [Starlight Sidebar Topics](https://github.com/HiDeoo/starlight-sidebar-topics) and [Starlight Links Validator](https://github.com/HiDeoo/starlight-links-validator) | HiDeoo and contributors | MIT | Docs and API topic switcher and build-time link checks. |
+| [Starlight Page Actions](https://github.com/dlcastillop/starlight-page-actions) | Daniel Castillo and contributors | MIT | Markdown per page, clipboard behavior and reader-initiated AI actions. |
+| [Starlight llms.txt](https://github.com/delucis/starlight-llms-txt) | Chris Swithinbank and contributors | MIT | Index, abridged and full text, and separate topic collections. |
 
 ## Research behind the design
 

@@ -2,26 +2,30 @@
 
 **In review at Gate 5 · Feature / Plugin track · External surface · 24 December 2026**
 
-[Open the offline mockup](../mockups/v1-website.html) · [Owner decisions](#5-open-questions-and-owner-sign-off-gate-5) · [Goal 8](../roadmap.md#goal-8--one-command-install-setupsh-docs--v100-cutover)
+[Open the page map](http://127.0.0.1:5175/phase/v1-website/#map) · [Offline HTML](../mockups/v1-website.html#map) · [Owner decisions](#5-open-questions-and-owner-sign-off-gate-5) · [Goal 8](../roadmap.md#goal-8--one-command-install-setupsh-docs--v100-cutover)
 
-**Recommendation** — Lead with “Autoresearch on your hardware.” Show a single code change, the time it took to run and the independent verdict. Give a new visitor one path to repeat the exercise on a CPU. Give a returning operator a direct link to the reference.
+**Recommendation** — Lead with “Autoresearch on your hardware.” Show a candidate, its benchmark and the independent verdict. Send **Get started** straight to a CPU tutorial. Give returning readers a docs overview, search and a separate API shortcut.
 
-**Review the direction before filling the pages.** On the `npm run ui:mockup` server, choose **v1 website** in the phase picker or open [the local preview](http://127.0.0.1:5175/phase/v1-website/). You can also open `docs/plan/v1/mockups/v1-website.html` directly in a browser offline. The file contains the proposed homepage, four docs outlines and real app screenshots with simulated data. The text is provisional.
+**Decided by the owner** — Use fxbot’s documentation system across projects, including full-text search, Markdown and LLM exports. The remaining decisions concern Thermite’s layout, public topics and first example.
 
-| Try this | Decide whether to keep it |
+**Review the layouts** — Run `npm run ui:mockup` and select **v1 website**, or open the HTML directly. **Page map** shows 15 clickable previews. The narrow bar above the header shows the proposed URL and steps between layouts. The map, bar and dashed writing slots are for review only.
+
+| Path through the prototype | What to evaluate |
 | --- | --- |
-| Read the first screen, then choose **See an example → Verdict**. | Is control over hardware the right lead, or should independent judging come first? |
-| Switch light/dark and try a narrow screen. | Does the Cobalt illustration leave enough room for the app? |
-| Follow **Get started**, then **How judging works**. On mobile open **Browse docs**. | Should a CPU sample be the first tutorial? |
-| Open **API reference**. | Is the public lookup useful before connecting to a private Control? |
+| [Home](http://127.0.0.1:5175/phase/v1-website/#home) → See an example → Verdict | Does the app explain the difference between proposing a change and judging it? |
+| [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → Hill climb → Matrix Multiply (CPU) | Can readers distinguish a C template from the bundled JavaScript sample? |
+| [Plugins](http://127.0.0.1:5175/phase/v1-website/#plugins) → Optional → Theme → theme-cobalt | Is availability clear? Switch themes to compare the same app view. |
+| [Docs](http://127.0.0.1:5175/phase/v1-website/#docs) → Your first CPU benchmark → Open → View in Markdown | Try **Copy Markdown**, **Copy all docs** and the mobile **Browse docs** menu. |
+| [Search](http://127.0.0.1:5175/phase/v1-website/#search) → enter `max_abs_err` or `runs.list` | Can a body match and an exact action name each lead to a useful page? |
+| [Docs for AI](http://127.0.0.1:5175/phase/v1-website/#files) → API only | Compare the text with [the action page](http://127.0.0.1:5175/phase/v1-website/#api/runs.list). Check which information belongs in a single paste. |
 
 **Intake (Gate 1)** — The owner asked for a fresh direction ahead of v1. “I want the website to have our app fit into it well in photos and embeds etc.” Also, “start with skeleton and placeholders and ideas so we can iterate before we fill it with content.” The existing website was excluded from discovery. No public issue for this redesign was identified. This brief records the direct request and the reproducible documentation mismatch below.
 
 **Requirements** — [Onboarding](../requirements.md#51-onboarding--developer-experience-req-001req-006) (`REQ-001`, `REQ-002`), `REQ-031` (one action surface), `REQ-126`–`REQ-127` (themes and mark) and `REQ-146` (offline docs) inform this proposal. Confirm the proposed ID against the [ledger](../requirements.md) at sign-off.
 
-> **REQ-154 · v1.0 · Goal 8 · Proposed** — As a solo builder evaluating Thermite, I can tell who measures a change, see why it passed and find setup instructions for my release. From the homepage I can reach the first tutorial and the generated reference in one action each on desktop. On mobile the reference is also reachable from Docs. Nothing on the public site requires a Control connection.
+> **REQ-154 · v1.0 · Goal 8 · Proposed** — As a solo builder evaluating Thermite, I can tell who measures a change, see why it passed and find setup instructions for my release. From the homepage I can reach the first tutorial and the generated reference in one action each on desktop. I can search by a phrase inside a page, copy the current page as Markdown or take the docs as text. On mobile the reference is also reachable from Docs. Nothing on the public site requires a Control connection.
 
-**Bound for the first build after approval** — Up to 1,200 hand-written lines across templates, styling, adapters and verification. Copy, generated reference output and approved media are counted separately. The current review has no production implementation.
+**First build after approval** — Budget 1,200 hand-written lines for the first working path. Estimate the directories and remaining templates separately after reviewing that path. Copy, generated reference output and media are separate. This phase contains no production implementation.
 
 ## 0. Core or plugin (Gate 3)
 
@@ -62,34 +66,65 @@ We sampled popular AI developer tools with public code, paid offerings and self-
 | Surface | Contract |
 | --- | --- |
 | Public pages | Static HTML and local assets. Zero new `ActionDef` entries or `PolicyGrant` capabilities. No HTTP mutations, MCP tools, CLI commands or browser connections to Control. Idempotency does not apply. |
-| Public reference | Read the [generated reference](../../../reference/api-mcp-cli.md) from the release revision. The mockup illustrates one checked row, `runs.list`. Render the generated source at build time. Never maintain a second command catalog. |
+| Public reference | Read the [generated reference](../../../reference/api-mcp-cli.md) from the release revision. The review freezes the 89 core actions in that source. At build time derive pages and the search index from the release catalog. Include the special routes and ergonomic workflows in their own sections. Never maintain a second command catalog. |
 | Installed Control | Its own `/docs` remains the home for live calls, permissions and enabled plugin discovery. No embedded authenticated sessions, public tokens, private origin guessing or write controls. Existing worker and advisor denials and [judge ownership](../../../../packages/control/src/engine/scheduler.ts) stay intact. |
 
 ### Information architecture (Gate 4)
 
 | Destination | Reader intent and content order | Next action |
 | --- | --- | --- |
-| `/` | Understand the product. Lead, one paragraph on the judge, one CPU example, then project links. Keep GitHub and docs visible. | **Get started** opens the tutorial. **See an example** stays on the page. |
-| `/#example` | Inspect a simulated run. **Overview** shows the app. **Verdict** pairs its inspector with the reason the candidate passed. | Read **How judging works**. |
-| `/docs/` | Start immediately. Resolve to the current release’s first tutorial, with section navigation and a visible release label. | Run the sample or jump to a task. |
-| `/docs/v1/…` | Find a durable tutorial, guide, explanation or reference by URL. Keep the same section order on phones in **Browse docs**. | Each page ends with one related task. |
-| Project links | Link to GitHub source, releases, contribution instructions and licence. At release, add security reporting and the maintained 0.2 destination. | Use the canonical repository page. |
+| [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead, proposed change, measured result and verdict. A second section compares hill climb, goal and research with real template fragments. | **Get started** opens the tutorial. **See an example** stays on the page. |
+| `/examples/` and `/examples/<id>/` | Find a mode and device. Read the inputs, inspect YAML and follow the source. | Copy the template or use the bundled sample. |
+| `/plugins/` and `/plugins/<name>/` | Filter by category or bundled status. Check version and preview the UI where available. | Check installation state in Control. |
+| [`/changelog/`](http://127.0.0.1:5175/phase/v1-website/#changelog) | Separate the unreleased preview from dated releases and upgrade notes. | Follow the appropriate release link. |
+| `/docs/` | Choose Tutorials, How-to guides, Reference or Explanation. | Start a task, search, or switch to API. |
+| `/docs/{tutorials,how-to,reference,explanation}/<slug>/` | Follow a tutorial, solve a task, check a field or understand a verdict. Show release, page actions, headings and related task. | Jump to a section, copy or continue. |
+| `/api/` and `/api/<group>/<action>/` | Filter the generated list by permission, action or route. Inspect REST, MCP, CLI and inputs together. | Copy a signature. Use the installed Portal for live calls. |
+| `/docs/reference/ai/` | Compare the five exports and the Markdown URL convention. | Read or download text. |
+| [404](http://127.0.0.1:5175/phase/v1-website/#404) | A stale link needs a way back to the right release. | Search, open Docs or visit Changelog. |
 
-These are proposed public URLs. The offline prototype uses fragments. Only the top navigation, example switch, theme control and links are interactive. App controls inside screenshots are pixels. Defer a gallery, blog, pricing, hosted signup, marketing forms and a separate docs landing page. This keeps navigation short and avoids empty destinations.
+Use one release per build. These paths are relative to the release base. Pin older releases under a version prefix at cutover and keep links inside their version. A GitHub shortcut and project footer lead to the source, releases and contribution guide. Omit a blog, pricing, hosted signup and forms from v1.
+
+### Shared docs system
+
+Use the [fxbot configuration](https://github.com/iammrduncan/fxbot/blob/e9fc231590bb2451b4cd651c6ff60b2c38b11527/packages/website/astro.config.mjs) and [components](https://github.com/iammrduncan/fxbot/tree/e9fc231590bb2451b4cd651c6ff60b2c38b11527/packages/website/src/components) as the implementation reference. The proposed second topic is **API** because Thermite generates a cross-interface action catalog. fxbot calls its second topic **SDK**.
+
+| fxbot baseline examined | Thermite behavior to retain |
+| --- | --- |
+| Astro 7.4.0 and Starlight 0.42.6 | Build static pages on Node 22.22+ in the site job. Keep website dependencies out of Control and the runner. Use Astro pages for the homepage and directories. Generate Starlight entries for selected docs and API pages. |
+| `starlight-sidebar-topics` 0.9.0 | Docs and API share the header, topic switcher, grouped sidebar and H2/H3 contents. On phones use collapsible navigation. Preserve **Copy all docs** inside **Open** when space runs out. |
+| [Starlight site search](https://starlight.astro.build/guides/site-search/) with Pagefind 1.6 | Index page bodies at build time. Mark the public Astro pages for inclusion too. Open from the header or Ctrl/⌘ K, show snippet matches and support keyboard selection, Escape and an empty state. Exclude navigation, duplicate file views and other versions. |
+| `starlight-page-actions` 0.7.1 | **Copy Markdown** copies the complete current page. **Open** offers ChatGPT, Claude and **View in Markdown**. Send only a published URL after the reader selects a destination. Code blocks have their own copy control. |
+| `starlight-llms-txt` 0.12.0 and fxbot’s **Copy all docs** | Generate the files below from the same selected pages. Copy the full text, show **Copied** for three seconds and fall back to an ordinary file link on failure or without JavaScript. |
+| `starlight-links-validator` 0.27.0 | Fail the build on broken internal docs links. Check non-Starlight pages, links across sections, release files and redirects separately. |
+
+| Output relative to this release | Contents |
+| --- | --- |
+| `/docs/tutorials/first-run.md`, `/api/runs/list.md` and siblings | One Markdown file per docs or API URL. Replace its trailing slash with `.md`. |
+| `/llms.txt` | Index with links to the four collections. Link the separate `/agent-setup.txt` after its sample instructions are verified. |
+| `/llms-small.txt` | Abridged docs from the plugin. |
+| `/llms-full.txt` | Complete public Docs and API text for **Copy all docs**. |
+| `/_llms-txt/docs.txt` and `/_llms-txt/api.txt` | Separate guide and action collections for smaller tasks. |
+
+Select reader pages explicitly. Keep plans, drafts, site navigation, private configuration and review fixtures out of the production search index and every export. Use canonical public links for the selected release. The existing `agent-setup.txt` serves a different purpose and retains its own URL.
+
+**Prototype boundary** — The single offline file uses fragments and a local text filter across draft bodies, examples, plugin entries and action inputs. It generates copyable text and downloads in the browser. Its abridged view uses page summaries and its links are relative. **Open in ChatGPT** and **Open in Claude** show a local prompt preview. No review URL leaves the browser. Screenshots contain simulated data. The five real text routes, per-page Markdown and Pagefind belong to the build after approval.
 
 ### Writing queue and sources
 
-Each page has one job. The first four rows are represented in the mockup. Write the first complete path only after the structure is approved. Treat every example as a testable instruction or a clearly marked simulation.
+The prototype has a draft layout for each row. Write the first complete path only after the structure is approved. Treat every example as a testable instruction or a clearly marked simulation.
 
 | Priority and page | What the reader should leave with | Source and remaining work |
 | --- | --- | --- |
-| Launch · Get started / First CPU benchmark | A local baseline, a place to inspect a candidate and a way to pause. | [Quickstart §1](../../../v1-quickstart.md), [installer](../../../../setup.sh), Onboarding and bundled sample. Verify Linux prerequisites, local runner readiness and provider charges. Capture fresh output. Include recovery if no CPU is available. |
-| Launch · Guides / Use your own repository | A validated campaign with editable paths, checks and an objective. | Quickstart §3 and [campaign parser](../../../../packages/core/src/campaign/yaml.ts). Test a minimal manifest, dry run and a failed check with its fix. |
-| Launch · Concepts / How judging works | Understand why a faster candidate could lose and why an infrastructure error has no verdict. | Judge and [run summary](../../../../packages/ui/src/app/RunSummaryViews.tsx). Define campaign, run, attempt, baseline and champion in one worked example. |
-| Launch · Reference / REST, MCP & CLI | Find the action, capability, inputs and equivalent commands. | Generated Markdown from the release, with stable anchors and browser find. Prototype row only. Add indexed search if readers cannot locate entries. |
-| Launch · Guides / Add a runner and Back up or restore | Two separate tasks with explicit success and recovery checks. | Quickstart §§2 and 4, [runner guide](../../../../packages/runner/README.md) and [lifecycle script](../../../../deploy/thermite). Test commands for the release. |
-| Next · Concepts and reference | Choose a campaign mode, look up manifest keys and find compatible extensions. | Split mode explanations from the schema reference and [plugin index](../../../../plugins/README.md). Distinguish available plugins from what is installed. |
-| Next · Examples | Compare one CPU optimization, one goal with acceptance checks and one research claim with sources. | Link each to a tested versioned example. State inputs, limitations, compute, outcome and reproduction steps. Keep as a backlog until evidence exists. |
+| Launch · Tutorials / First CPU benchmark | A local baseline, a place to inspect a candidate and a way to pause. | [Quickstart §1](../../../v1-quickstart.md), [installer](../../../../setup.sh), Onboarding and bundled sample. Verify Linux prerequisites, local runner readiness and provider charges. Capture fresh output. Include recovery if no CPU is available. |
+| Launch · How-to guides / Use your own repository | A validated campaign with editable paths, checks and an objective. | Quickstart §3 and [campaign parser](../../../../packages/core/src/campaign/yaml.ts). Test a minimal manifest, dry run and a failed check with its fix. |
+| Launch · Explanation / How judging works | Understand why a faster candidate could lose and why an infrastructure error has no verdict. | Judge and [run summary](../../../../packages/ui/src/app/RunSummaryViews.tsx). Define campaign, run, attempt, baseline and champion in one worked example. |
+| Launch · Reference / REST, MCP & CLI | Find the action, capability, inputs and equivalent commands. | Derive the pages from the release catalog. Verify search for an action name, a route and a field in the body. |
+| Launch · How-to guides / Add a runner and Back up or restore | Two separate tasks with explicit success and recovery checks. | Quickstart §§2 and 4, [runner guide](../../../../packages/runner/README.md) and [lifecycle script](../../../../deploy/thermite). Test commands for the release. |
+| Launch · Explanation and reference | Choose a campaign mode, look up manifest keys and find compatible extensions. | Split mode explanations from the schema reference and [plugin index](../../../../plugins/README.md). Distinguish available plugins from what is installed. |
+| Launch · Examples | Compare one CPU optimization, one goal with acceptance checks and one research claim with sources. | Use the [example registry](../../../../examples/registry.json) and matching YAML. Label configured targets. Publish results only with reproduction steps and evidence. |
+| Launch · Plugins | Tell what ships with Thermite and what can be added. | Use the [plugin registry](../../../../plugins/registry.json) at the release revision. Show bundled and installable entries only. Confirm version compatibility and prerequisites. |
+| Launch · Changelog | Identify the release and its upgrade instructions. | Condense [release notes](../../../../CHANGELOG.md) with a link to each release. Keep the v1 slot marked unreleased until cutover. |
 
 ### Visual direction
 
@@ -103,9 +138,9 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 | Link and illustration / hairline | `#0c5db9` / `#dce4ef` | `#5cb8ff` / `#243044` |
 
 - **Identity.** Keep the [blue flame mark](../../../../packages/ui/public/favicon.svg) beside the name. The one original illustration sketches the peaks in a hill climb. It is decorative, static and separate from the measured chart. Compare with a screenshot-first layout if it delays recognition of the product.
-- **Type and space.** Use the app’s Geist face so labels match across screenshots and prose. Reserve monospace for literal inputs. Limit the desktop canvas to 1,146 px and docs text to 660 px. The lead scales from about 45 px on a phone to 78 px on desktop. Keep 16–20 px reading text, 1 px rules and 4/6/8 px corners. Use color sparingly outside the screenshot.
+- **Type and space.** Use the app’s Geist face so labels match across screenshots and prose. Reserve monospace for literal inputs. Use a 1,146 px marketing canvas and fxbot’s 46 rem reading column with 36 px page titles and 24 px section headings. The lead scales from about 45 px on a phone to 78 px on desktop. Keep 16–20 px reading text, 1 px rules and 4/6/8 px corners. Use color sparingly outside the screenshot.
 - **Screens and embeds.** Capture the same scenario in light and dark. Preserve status colors. Use the desktop overview at its natural aspect ratio, a separate phone summary and a close crop for the verdict. Give each a text equivalent and reserve its space. Match system appearance first, then honor the viewer’s toggle. For a future interactive embed, require a user gesture, fixed bounds, public fixtures only, keyboard access and a static fallback. Defer live demos.
-- **Empty and failed states.** Omit unready navigation. If the image fails, retain the caption and written verdict. On a stale docs URL, name the release and link to its index. For a future empty search, show “No matches. Try an action name or browse the reference.” A missing generated reference should fail the publication build.
+- **Empty and failed states.** Omit unready navigation. If the image fails, retain the caption and written verdict. On a stale docs URL, name the release and link to its index. For an empty search, show “No matches. Try an action name or browse the reference.” A missing generated reference should fail the publication build.
 
 ### Review evidence
 
@@ -113,8 +148,9 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 
 | Check | Observed result |
 | --- | --- |
-| Offline Chromium · Overview, Verdict and four docs views | 1440 and 390 px in both themes, plus 320 px dark and 768 px light. All 36 combinations had zero horizontal overflow, console errors or failed requests. |
-| Navigation | Keyboard activation, theme and image changes, mobile navigation, Back and a deep link on reload worked. |
+| Chromium · page map and every review route | Checked 238 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
+| Interactions · 1440 and 390 px in both themes | Keyboard search and Escape, article navigation, copy page, copy all, blocked clipboard fallback, download contents for all five files, filters, theme changes, Back and reload passed. |
+| Isolated fxbot stack test | Built three temporary pages with the versions above. The link validator passed. Chromium found a body-only term through Pagefind and copied Markdown using the plugin. Verified the three Markdown files, the five text files and separation of Docs and API. No dependencies added to this repository. |
 | App capture | The separate fixture server logged a missing dashboards plugin module. The run summary and diff rendered. |
 | Outside this review | Live campaign, installation, external link crawl, field performance and user testing. |
 
@@ -122,14 +158,12 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 
 | Proposed responsibility | Budget |
 | --- | ---: |
-| External site shell, landing page, responsive docs layout and theme under `docs/_site/` | 500 lines |
-| Release-specific docs selection, generated reference rendering and link handling | 300 lines |
-| Responsive media, static fallbacks and example controls | 160 lines |
-| Route, release asset and browser checks | 240 lines |
+| Astro layout, landing page, responsive navigation and Cobalt theme | 400 lines |
+| Starlight configuration, page selection, generated action adapter and copy behavior | 400 lines |
+| Responsive screenshots, captions and example controls | 160 lines |
+| Route, export, search and browser checks | 240 lines |
 
-Keep assets local. Choose the build tooling and file names after review. A CMS, analytics, hosted accounts and deployment are outside this phase.
-
-**Cut order** — Leave indexed search and extra illustrations in the backlog. If space is tight, replace the interactive crop with a captioned still. Keep the written verdict and first-run path accessible at every size. Preserve release links and the generated reference.
+Keep assets local. If scope needs trimming, use a captioned still before cutting search, exports or the first-run path. Review the first working path before adding the registry directories and changelog. A CMS, analytics, hosted accounts and deployment are outside this phase.
 
 ### Release handoff
 
@@ -143,6 +177,7 @@ Keep assets local. Choose the build tooling and file names after review. A CMS, 
 **M1. Agree on the skeleton**
 - [ ] Settle the decisions below. Reconcile the public intake and proposed requirement ID in the ledger.
 - [ ] Review the production shell with one example and one docs page before expanding the writing queue.
+- [ ] Build one tutorial and one generated action with fxbot’s plugins. Verify a body-only term in built Pagefind, both topic sets, five plain text responses, a Markdown sibling and clipboard fallback. Reject HTML fallbacks or unpublished content in any file.
 - [ ] Validate release-specific source paths, links, generated reference and installer/registry contracts.
 
 **M2. Complete the approved content**
@@ -154,14 +189,16 @@ Keep assets local. Choose the build tooling and file names after review. A CMS, 
 **Human checks**
 - [ ] A first-time reader can explain who measures the change and why this candidate passed without assuming the example is a promised result.
 - [ ] A phone user can read the verdict, find prerequisites and see how to pause before opting into a live run.
+- [ ] A reader can find a phrase from a paragraph, copy just that page, then find the full and topic-specific exports on a phone.
 - [ ] An operator can find the right release, look up `runs.list` and tell where a live call would run.
 
 ## 5. Open questions and owner sign-off (Gate 5)
 
 1. **Which promise should lead?** Recommend “Autoresearch on your hardware.” The alternative “AI agents propose changes. Your benchmark decides.” foregrounds trust, but needs a second sentence to explain where the work runs.
 2. **Keep the hill-climb illustration?** Recommend keeping it on desktop and comparing a shorter phone layout that brings the app higher. A screenshot-first opening is the fallback if visitors miss the example.
-3. **What belongs in the first demo?** Recommend the labelled CPU run with its verdict. Reserve additional modes and a runnable embed until the first example is verified and readers need more.
+3. **What belongs in the first demo?** Recommend the labelled CPU run with its verdict. Show the other modes as template previews below it. Defer a runnable embed.
 4. **Where should Get started land?** Recommend the versioned CPU tutorial. Keep the independent API shortcut and defer the agent-led path until it reproduces the same sample.
+5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins and Changelog. The map shows each destination. Keep Docs for AI within the docs and footer.
 
 - [ ] **Owner approved to build** — pending direct review. Record reviewer, date, decisions and any changes here before implementation.
 
