@@ -14,6 +14,7 @@ import {
 import { climbPoints, icon, meter, sparkRuns, walkthroughs } from "./shared.mjs";
 
 const plugins = JSON.parse(readFileSync("../../plugins/registry.json", "utf8")).plugins;
+export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "v1";
 const source = "https://github.com/iammrduncan/thermite";
 const families = [
   [
@@ -156,8 +157,8 @@ const detailPage = (p) => {
               : `<p>Provides ${e.provides.map((s) => `<code>${esc(s)}</code>`).join(", ") || esc(e.category)}.</p>`
         }
 <h2>Availability</h2><p>${e.installable === false && !e.bundled ? "Contact sales to check availability for your plan." : e.bundled ? "This plugin ships with Thermite. Check its state in Setup." : "This plugin is optional. Check compatibility with your version of Control before enabling it."}</p>
-${e.tier && e.tier !== "community" ? task("pricing", "Compare plans") : task("pluginsGuide", "Check your installation")}
-        <a href="${source}/blob/v1/plugins/registry.json" class="link">View registry on GitHub ↗</a>
+${e.tier === "pro" || e.tier === "enterprise" ? task("pricing", "Compare plans") : task("pluginsGuide", "Check your installation")}
+        <a href="${source}/blob/${THERMITE_REPO_REF}/plugins/registry.json" class="link">View registry on GitHub ↗</a>
       </div>
     </div>
   </div>`;
@@ -561,7 +562,7 @@ const briefPage = (p) => {
           <h2>${label}</h2>
           ${i === 1 ? `<ol>${p.steps.map((step) => `<li>${inline(step)}</li>`).join("")}</ol>` : blocks.map((b) => (b.startsWith("~yaml") ? snippet("thermite.yaml", yaml.yaml) : `<p>${inline(b)}</p>`)).join("")}
           ${p.key === "examples/matmul-cpu" && i === 0 ? task("start", "Try the bundled JavaScript sample") : ""}
-          ${i === 5 ? `<a href="${source}/tree/v1/${yaml.base}" class="link">Template source on GitHub ↗</a>` : ""}
+          ${i === 5 ? `<a href="${source}/tree/${THERMITE_REPO_REF}/${yaml.base}" class="link">Template source on GitHub ↗</a>` : ""}
         </section>`,
           )
           .join("")}
