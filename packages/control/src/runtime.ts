@@ -49,6 +49,7 @@ import {
   isHillClimbMetricTargetMet,
   isLanePoolRole,
   isMachineEligible,
+  isTerminalRun,
   type JobHiddenMountSpec,
   type JobHiddenRepoSpec,
   type JobOutcome,
@@ -3533,14 +3534,32 @@ export async function bootControlRuntime(
     const bootstrapLogBuffer = new BootstrapLogBuffer();
     const bootstrapSlots = new Map<string, BootstrapSlot>();
     const laneSessionGen = new Map<string, number>();
+    const getLaneSessionGen = (runId: string, laneId: string): number => {
+      const k = `${runId}:${laneId}`;
+      const mem = laneSessionGen.get(k) ?? 0;
+      const persisted = recordRef?.getState().runs[runId]?.lanes[laneId]?.sessionGen ?? 0;
+      const effective = Math.max(mem, persisted);
+      if (effective > mem) laneSessionGen.set(k, effective);
+      return effective;
+    };
     const bumpLaneSessionGen = (runId: string, laneId: string): number => {
       const k = `${runId}:${laneId}`;
-      const next = (laneSessionGen.get(k) ?? 0) + 1;
+      const next = getLaneSessionGen(runId, laneId) + 1;
       laneSessionGen.set(k, next);
+      const recNow = recordRef;
+      const runNow = recNow?.getState().runs[runId];
+      if (recNow && runNow && !isTerminalRun(runNow)) {
+        void recNow
+          .dispatch({
+            type: "lane.wip_updated",
+            runId,
+            laneId,
+            sessionGen: next,
+          })
+          .catch(() => undefined);
+      }
       return next;
     };
-    const getLaneSessionGen = (runId: string, laneId: string): number =>
-      laneSessionGen.get(`${runId}:${laneId}`) ?? 0;
     const clearRunSessionGens = (runId: string) => {
       const pfx = `${runId}:`;
       for (const k of [...laneSessionGen.keys()]) {
@@ -7284,6 +7303,17 @@ export async function bootControlRuntime(
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
                 zeroActionStreak = 0;
+                if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
+                  const nextGen = bumpLaneSessionGen(runId, laneId);
+                  wipHandoffNextTurn = true;
+                  const rotReason =
+                    "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
+                      ? res.sessionRotateReason
+                      : "context_saturated";
+                  log(
+                    `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
+                  );
+                }
                 bumpLaneSessionGen(runId, laneId);
                 await releaseClaimedIdea("aborted_by_model_switch", true);
                 recovery.recordSwitch();
@@ -7322,10 +7352,28 @@ export async function bootControlRuntime(
                   }
                 } else {
                   zeroActionStreak = 0;
+                  if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
+                    const nextGen = bumpLaneSessionGen(runId, laneId);
+                    wipHandoffNextTurn = true;
+                    const rotReason =
+                      "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
+                        ? res.sessionRotateReason
+                        : "context_saturated";
+                    log(
+                      `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
+                    );
+                  }
                 }
                 if (isContextFull) {
-                  bumpLaneSessionGen(runId, laneId);
+                  const nextGen = bumpLaneSessionGen(runId, laneId);
                   wipHandoffNextTurn = true;
+                  const rotReason =
+                    "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
+                      ? res.sessionRotateReason
+                      : "context_full";
+                  log(
+                    `run ${runId} lane ${laneId} rotating worker session to g${nextGen} (${rotReason})`,
+                  );
                 }
                 const laneBlocked =
                   res.turnOutcome === "escalated" ||
@@ -7346,6 +7394,17 @@ export async function bootControlRuntime(
                 continue;
               }
               zeroActionStreak = 0;
+              if ("sessionRotateNeeded" in res && res.sessionRotateNeeded === true) {
+                const nextGen = bumpLaneSessionGen(runId, laneId);
+                wipHandoffNextTurn = true;
+                const rotReason =
+                  "sessionRotateReason" in res && typeof res.sessionRotateReason === "string"
+                    ? res.sessionRotateReason
+                    : "context_saturated";
+                log(
+                  `run ${runId} lane ${laneId} rotating worker session after submit to g${nextGen} (${rotReason})`,
+                );
+              }
               if ("commitRef" in res && typeof res.commitRef === "string" && res.commitRef) {
                 lastAttemptCommitRef = res.commitRef;
               }

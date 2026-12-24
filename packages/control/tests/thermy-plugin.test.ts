@@ -16,6 +16,7 @@ import { z } from "zod";
 import { createRestHandler } from "../src/door/rest.ts";
 import { migrateControlDb } from "../src/index.ts";
 import { BUILTIN_BUNDLED_PLUGIN_SLUGS } from "../src/plugins/loader.ts";
+import { applyThermyInputDefaults } from "../src/plugins/thermy/src/door-bridge.ts";
 import {
   assertNotThermyOrInternalActor,
   buildThermyProviderBaseUrl,
@@ -1213,7 +1214,8 @@ describe("Thermy bundled core plugin backend", () => {
       "expected persisted Anthropic thinking signature across turns",
     );
 
-    // 3. chatgpt_plan + grok_plan use Responses API + plan headers and capture real SSE telemetry.
+    // 3. chatgpt_plan + grok_plan use Responses API + plan headers, pass explicit strict: false
+    // on non-strict tools (preventing Responses API strict-mode dummy-string coercion), and capture SSE telemetry.
     const codexRes = await llmFetch(
       `${buildThermyProviderBaseUrl("codex_plan")}/chat/completions`,
       {
@@ -1222,6 +1224,31 @@ describe("Thermy bundled core plugin backend", () => {
         body: JSON.stringify({
           model: "gpt-6.2-sol",
           messages: [{ role: "user", content: "Hi" }],
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "thermite_logs_query",
+                description: "Query logs",
+                parameters: {
+                  type: "object",
+                  properties: {
+                    q: { type: "string" },
+                    jobId: { type: "string", minLength: 1 },
+                  },
+                },
+              },
+            },
+            {
+              type: "function",
+              function: {
+                name: "strict_example",
+                description: "Explicit strict tool",
+                strict: true,
+                parameters: { type: "object", properties: {} },
+              },
+            },
+          ],
         }),
       },
     );
@@ -1229,6 +1256,17 @@ describe("Thermy bundled core plugin backend", () => {
     assert.ok(codexSse.includes("Hello from plan"));
     assert.equal(capturedPlanReqs[0]?.url, "https://chatgpt.com/backend-api/codex/responses");
     assert.equal(capturedPlanReqs[0]?.headers.get("chatgpt-account-id"), "acct_codex_9");
+    const codexTools = capturedPlanReqs[0]?.body.tools as
+      | Array<{ name: string; strict?: boolean }>
+      | undefined;
+    assert.equal(codexTools?.[0]?.name, "thermite_logs_query");
+    assert.equal(
+      codexTools?.[0]?.strict,
+      false,
+      "Responses API tools must explicitly pass strict: false unless opted in",
+    );
+    assert.equal(codexTools?.[1]?.name, "strict_example");
+    assert.equal(codexTools?.[1]?.strict, true);
     const codexTelemetry = recorded.at(-1);
     assert.equal(codexTelemetry?.modelId, "gpt-6.2-sol");
     assert.equal(codexTelemetry?.tokensIn, 200);
@@ -2817,5 +2855,35 @@ describe("Thermy bundled core plugin backend", () => {
     }
     // Closing the engine must NOT double-record the already-recorded turn
     assert.equal(llmStore.stats().writtenCount, 1);
+  });
+
+  it("applyThermyInputDefaults strips empty/null optional filters on logs.query and logs.facets", () => {
+    const cleaned = applyThermyInputDefaults("logs.query", {
+      runId: "run_1",
+      attemptId: "",
+      jobId: null,
+      machineId: "   ",
+      sources: ["agent_trace"],
+      streams: [],
+      levels: [],
+      exclude: [],
+      q: "merge-tree",
+      cursor: "",
+      fromMs: null,
+    });
+    assert.deepEqual(cleaned, {
+      runId: "run_1",
+      sources: ["agent_trace"],
+      q: "merge-tree",
+      limit: 25,
+    });
+
+    const facetsCleaned = applyThermyInputDefaults("logs.facets", {
+      runId: "run_1",
+      jobId: "",
+      outcome: null,
+      sources: [],
+    });
+    assert.deepEqual(facetsCleaned, { runId: "run_1" });
   });
 });

@@ -357,6 +357,9 @@ function translateChatToResponsesReq(
         name,
         ...(asStr(fn.description) ? { description: asStr(fn.description) } : {}),
         parameters: asObj(fn.parameters) ?? { type: "object", properties: {} },
+        // OpenAI Responses API defaults `strict` to `true` when omitted, forcing models to
+        // fill optional `minLength: 1` filter fields with dummy strings like `"x"`.
+        strict: fn.strict === true,
       },
     ];
   });

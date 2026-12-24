@@ -299,6 +299,8 @@ export type DomainEvent =
         wipSummary?: string | null;
         wipTurns?: number;
         incrementWipTurns?: boolean;
+        sessionGen?: number;
+        incrementSessionGen?: boolean;
         incrementNoSubmitTurns?: boolean;
         resetNoSubmitTurns?: boolean;
         noSubmitTurns?: number;

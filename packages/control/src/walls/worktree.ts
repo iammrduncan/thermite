@@ -1237,8 +1237,77 @@ export type RebaseWorktreeOptions = R<
     message?: string;
     author?: R<{ name: string; email: string }>;
     maxConflictSummaryBytes?: number;
+    /** @internal Exercise the Git 2.38/2.39 fallback path without `--merge-base`. */
+    forceLegacyMergeTree?: boolean;
   }
 >;
+const UNKNOWN_MERGE_BASE_OPT_RE = /(?:unknown|unrecognized)\s+option\s+[`'" ]*merge-base/i;
+let mergeTreeSupportsMergeBase: boolean | null = null;
+export function isUnsupportedMergeBaseOptionError(text: string): boolean {
+  return UNKNOWN_MERGE_BASE_OPT_RE.test(text);
+}
+async function runMergeTreeThreeWay(
+  root: string,
+  baseSha: string,
+  frontierSha: string,
+  wipCommit: string,
+  opts?: R<{ author?: R<{ name: string; email: string }>; forceLegacyMergeTree?: boolean }>,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const baseArgs = ["merge-tree", "--write-tree", "--name-only", "-z", "--messages"] as const;
+  const tryNativeMergeBase = !opts?.forceLegacyMergeTree && mergeTreeSupportsMergeBase !== false;
+
+  if (tryNativeMergeBase) {
+    const res = await gitRaw(
+      [...baseArgs, `--merge-base=${baseSha}`, frontierSha, wipCommit],
+      root,
+    );
+    if (res.code === 0 || res.code === 1) {
+      mergeTreeSupportsMergeBase = true;
+      return res;
+    }
+    if (!isUnsupportedMergeBaseOptionError(`${res.stderr}\n${res.stdout}`)) {
+      return res;
+    }
+    mergeTreeSupportsMergeBase = false;
+  }
+
+  // Git 2.38 / 2.39 (e.g. Debian Bookworm's Git 2.39.5) supports `merge-tree --write-tree`
+  // but lacks `--merge-base=<commit>` (added in Git 2.40).
+  const mbRes = await gitRaw(["merge-base", "--all", frontierSha, wipCommit], root);
+  if (mbRes.code === 0) {
+    const bases = mbRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (bases.length === 1 && bases[0] === baseSha) {
+      return gitRaw([...baseArgs, frontierSha, wipCommit], root);
+    }
+  }
+
+  // When `baseSha` is not the unique natural merge-base (e.g. frontier rollback / sibling base),
+  // build 3 unreferenced commit objects rooted at `baseSha^{tree}` so ORT performs the exact
+  // same 3-way merge without modifying any refs or the working tree.
+  const [baseTree, frontierTree, wipTree] = await Promise.all([
+    git(["rev-parse", "--verify", `${baseSha}^{tree}`], root).then((s) => s.trim()),
+    git(["rev-parse", "--verify", `${frontierSha}^{tree}`], root).then((s) => s.trim()),
+    git(["rev-parse", "--verify", `${wipCommit}^{tree}`], root).then((s) => s.trim()),
+  ]);
+  const env = buildCommitEnv(opts?.author);
+  const tmpBase = (
+    await git(["commit-tree", baseTree, "-m", "thermite merge-tree base"], root, env)
+  ).trim();
+  const [tmpFrontier, tmpWip] = await Promise.all([
+    git(
+      ["commit-tree", frontierTree, "-p", tmpBase, "-m", "thermite merge-tree frontier"],
+      root,
+      env,
+    ).then((s) => s.trim()),
+    git(["commit-tree", wipTree, "-p", tmpBase, "-m", "thermite merge-tree wip"], root, env).then(
+      (s) => s.trim(),
+    ),
+  ]);
+  return gitRaw([...baseArgs, tmpFrontier, tmpWip], root);
+}
 export type RebaseWorktreeCleanResult = R<{
   kind: "clean";
   commitRef: string;
@@ -1343,19 +1412,10 @@ export async function rebaseWorktreeOntoCommit(
     });
   }
 
-  const mergeRes = await gitRaw(
-    [
-      "merge-tree",
-      "--write-tree",
-      "--name-only",
-      "-z",
-      "--messages",
-      `--merge-base=${baseSha}`,
-      frontierSha,
-      wipCommit,
-    ],
-    root,
-  );
+  const mergeRes = await runMergeTreeThreeWay(root, baseSha, frontierSha, wipCommit, {
+    ...(opts.author ? { author: opts.author } : {}),
+    ...(opts.forceLegacyMergeTree ? { forceLegacyMergeTree: true } : {}),
+  });
   if (mergeRes.code !== 0 && mergeRes.code !== 1) {
     throw new ThermiteError(
       "INTERNAL",

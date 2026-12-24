@@ -53,6 +53,7 @@ import {
   STATISTICAL_JUDGE_ID,
 } from "./judge.ts";
 import * as Res from "./research.ts";
+import { createSessionContextTracker, type SessionRotateReason } from "./session-context-health.ts";
 import {
   computeHillClimbLooks,
   evaluateBlock2OffRamp,
@@ -2501,6 +2502,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     let thrown: unknown;
     let hasThrown = false;
     const consumedSteers: PendingSteer[] = [];
+    const ctxTracker =
+      t.role === "worker" && t.resume === true
+        ? createSessionContextTracker({
+            ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+            modelId: model.id,
+          })
+        : null;
+    let compactionThrashCancelled = false;
     const onAbort = () => {
       void session?.cancel("abort").catch(() => {
         // Session may already have completed or closed when abort fires; cancellation is best-effort.
@@ -2543,11 +2552,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             events.push(ev);
             if (ev.type === "text_delta") text += ev.delta;
             else if (ev.type === "turn_end") turnEnd = ev;
+            const health = ctxTracker?.observe(ev);
+            if (health?.shouldCancelMidTurn && !compactionThrashCancelled) {
+              compactionThrashCancelled = true;
+              void session.cancel("handoff").catch(() => {
+                // Best-effort mid-turn cancel when native compaction is thrashing.
+                return undefined;
+              });
+            }
           }
         }
       }
     } catch (err) {
-      if (!sw(turnEnd)) {
+      if (!sw(turnEnd) && !compactionThrashCancelled) {
         thrown = err;
         hasThrown = true;
       }
@@ -2580,7 +2597,30 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       });
       throw thrown;
     }
-    return { events, text, turnEnd, provenance, usage, abortedBySwitch: sw(turnEnd) };
+    const ctxHealth = ctxTracker?.snapshot();
+    const effectiveTurnEnd: TurnEndEvent | undefined = compactionThrashCancelled
+      ? {
+          ...(turnEnd ?? { type: "turn_end" as const }),
+          stopReason: "context_full",
+          error: "Session compaction thrash detected; rotating to a fresh WIP handoff session.",
+        }
+      : turnEnd;
+    const sessionRotateNeeded = Boolean(
+      compactionThrashCancelled || ctxHealth?.shouldRotateSession,
+    );
+    const sessionRotateReason: SessionRotateReason | undefined = compactionThrashCancelled
+      ? "compaction_thrash"
+      : (ctxHealth?.rotateReason ?? undefined);
+    return {
+      events,
+      text,
+      turnEnd: effectiveTurnEnd,
+      provenance,
+      usage,
+      abortedBySwitch: sw(effectiveTurnEnd),
+      sessionRotateNeeded,
+      ...(sessionRotateReason ? { sessionRotateReason } : {}),
+    };
   }
   async function abortIfSubmitted(
     runId: string,
@@ -5448,7 +5488,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         abortedBySwitch: false as const,
         harnessEvents: turn.events,
         stopReason,
-        contextFull: stopReason === "context_full",
+        contextFull: stopReason === "context_full" || turn.sessionRotateNeeded === true,
+        ...(turn.sessionRotateReason ? { sessionRotateReason: turn.sessionRotateReason } : {}),
         wipCommitRef: cpCommitRef ?? postLane?.wipCommitRef,
         wipTreeHash: cpTreeHash ?? postLane?.wipTreeHash,
         changedFiles: cpChangedFiles,
@@ -5969,10 +6010,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const a = { attemptId, commitRef: "", promoted: false, held: false };
     return { ...a, abortedBySwitch: true as const, harnessEvents, changedFiles: [] as string[] };
   };
-  const doneTail = (ev: P.HarnessEvent[], changedFiles: string[]) => ({
+  const doneTail = (
+    ev: P.HarnessEvent[],
+    changedFiles: string[],
+    sessionRotateNeeded?: boolean,
+    sessionRotateReason?: SessionRotateReason,
+  ) => ({
     abortedBySwitch: false as const,
     harnessEvents: ev,
     changedFiles,
+    ...(sessionRotateNeeded ? { sessionRotateNeeded: true } : {}),
+    ...(sessionRotateReason ? { sessionRotateReason } : {}),
   });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
@@ -6001,6 +6049,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(trial.kind === "wip_checkpointed"
           ? {
               contextFull: trial.contextFull,
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
               laneBlocked: trial.laneBlocked,
               noSubmitTurns: trial.noSubmitTurns,
               zeroActionTurn: trial.zeroActionTurn,
@@ -6022,7 +6073,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const meas = await measureInterleaved(mIn);
         const { attemptId, runId } = req;
         const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
-        const tail = doneTail(turn.events, commit.changedFiles);
+        const tail = doneTail(
+          turn.events,
+          commit.changedFiles,
+          turn.sessionRotateNeeded,
+          turn.sessionRotateReason,
+        );
         if (!meas.ok) {
           if (
             meas.outcome === "crash_infra" ||
@@ -6221,7 +6277,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         held: false,
         asyncJudgePending: true as const,
         judgeDone,
-        ...doneTail(turn.events, commit.changedFiles),
+        ...doneTail(
+          turn.events,
+          commit.changedFiles,
+          turn.sessionRotateNeeded,
+          turn.sessionRotateReason,
+        ),
       };
     }
     return await evaluateSubmitted();
@@ -6517,6 +6578,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(trial.kind === "wip_checkpointed"
           ? {
               contextFull: trial.contextFull,
+              ...(trial.sessionRotateReason
+                ? { sessionRotateReason: trial.sessionRotateReason }
+                : {}),
               laneBlocked: trial.laneBlocked,
               noSubmitTurns: trial.noSubmitTurns,
               zeroActionTurn: trial.zeroActionTurn,
@@ -7120,7 +7184,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             }
           }
         }
-        const tail = doneTail(turn.events, commit.changedFiles);
+        const tail = doneTail(
+          turn.events,
+          commit.changedFiles,
+          turn.sessionRotateNeeded,
+          turn.sessionRotateReason,
+        );
         const goalChecks = finalGoalChecks.length ? finalGoalChecks : (evalRes?.goalChecks ?? []);
         if (abortedOutcome !== null) {
           const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
@@ -7293,7 +7362,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         goalChecks: [] as GoalCheckOutcome[],
         asyncJudgePending: true as const,
         judgeDone,
-        ...doneTail(turn.events, commit.changedFiles),
+        ...doneTail(
+          turn.events,
+          commit.changedFiles,
+          turn.sessionRotateNeeded,
+          turn.sessionRotateReason,
+        ),
       };
     }
     return await evaluateSubmitted();

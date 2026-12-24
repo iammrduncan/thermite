@@ -50,6 +50,7 @@ type LaneWork = {
   wipBaseAttemptId?: string;
   wipSummary?: string;
   wipTurns?: number;
+  sessionGen?: number;
   lastPreview?: T.LaneLastPreview;
   noSubmitTurns?: number;
   identicalPreviewErrorHash?: string;

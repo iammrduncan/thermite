@@ -1816,6 +1816,13 @@ function reducePersisted(
             ? (prevLane.wipTurns ?? 0) + 1
             : prevLane.wipTurns;
 
+      const nextSessionGen =
+        typeof e.sessionGen === "number" && Number.isFinite(e.sessionGen)
+          ? Math.max(prevLane.sessionGen ?? 0, Math.max(0, Math.trunc(e.sessionGen)))
+          : e.incrementSessionGen === true
+            ? (prevLane.sessionGen ?? 0) + 1
+            : prevLane.sessionGen;
+
       const nextNoSubmit =
         e.resetNoSubmitTurns === true
           ? 0
@@ -1872,6 +1879,7 @@ function reducePersisted(
         ...(nextWipBaseAttemptId !== undefined ? { wipBaseAttemptId: nextWipBaseAttemptId } : {}),
         ...(nextWipSummary !== undefined ? { wipSummary: nextWipSummary } : {}),
         ...(nextWipTurns !== undefined ? { wipTurns: nextWipTurns } : {}),
+        ...(nextSessionGen !== undefined ? { sessionGen: nextSessionGen } : {}),
         ...(nextLastPreview !== undefined ? { lastPreview: nextLastPreview } : {}),
         ...(nextNoSubmit !== undefined ? { noSubmitTurns: nextNoSubmit } : {}),
         ...(nextErrHash !== undefined ? { identicalPreviewErrorHash: nextErrHash } : {}),

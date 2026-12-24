@@ -11,6 +11,7 @@ import {
   commitTrialChanges,
   computeWorktreeTreeState,
   createWorktreeManager,
+  isUnsupportedMergeBaseOptionError,
   rebaseWorktreeOntoCommit,
   resetWorktreeToCommit,
   runAttemptRefName,
@@ -893,6 +894,129 @@ test("edge cases: revert-to-base checkpoint, mixed-scope shelve, identical front
       );
     } finally {
       await wtAbsorb.destroy();
+    }
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("rebaseWorktreeOntoCommit legacy Git 2.39 fallback handles natural-base clean/conflict and non-ancestor rollback merges", async () => {
+  assert.equal(
+    isUnsupportedMergeBaseOptionError(
+      "error: unknown option `merge-base=0123456789abcdef0123456789abcdef01234567'\nusage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>",
+    ),
+    true,
+  );
+  assert.equal(isUnsupportedMergeBaseOptionError("fatal: not a git repository"), false);
+
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wvs-rebase-legacy-"));
+  const runId = "run_rebase_legacy";
+  const draftRefA = runWipDraftRefName(runId, "lane-a");
+
+  try {
+    const { initialCommit, mgr } = await initRepoWithFiles(base, {
+      "src/a.ts": "export const a = 0;\n",
+      "src/b.ts": "export const b = 0;\n",
+      "src/shared.ts": "line1\nvalue=base\nline3\n",
+    });
+
+    // Advance frontier with commit B (touching src/b.ts and src/shared.ts)
+    const wtB = await mgr.createTrialWorktree({
+      repoId: "demo-repo",
+      trialId: "trial-legacy-b",
+      ref: initialCommit,
+    });
+    let frontierB = "";
+    try {
+      await fs.writeFile(path.join(wtB.worktreeDir, "src", "b.ts"), "export const b = 2;\n");
+      await fs.writeFile(
+        path.join(wtB.worktreeDir, "src", "shared.ts"),
+        "line1\nvalue=frontier-b\nline3\n",
+      );
+      frontierB = (
+        await commitTrialChanges(wtB.worktreeDir, {
+          editablePaths: ["src/**"],
+          message: "frontier B",
+        })
+      ).commitRef;
+    } finally {
+      await wtB.destroy();
+    }
+
+    // 1. Natural merge-base clean rebase without `--merge-base`
+    const wtA = await mgr.createTrialWorktree({
+      repoId: "demo-repo",
+      trialId: "trial-legacy-a",
+      ref: initialCommit,
+    });
+    try {
+      await fs.writeFile(path.join(wtA.worktreeDir, "src", "a.ts"), "export const a = 1;\n");
+      const cleanRes = await rebaseWorktreeOntoCommit(wtA.worktreeDir, {
+        baseCommitRef: initialCommit,
+        frontierCommitRef: frontierB,
+        editablePaths: ["src/**"],
+        draftRefName: draftRefA,
+        forceLegacyMergeTree: true,
+      });
+      assert.equal(cleanRes.kind, "clean");
+      assert.deepEqual(cleanRes.changedFiles, ["src/a.ts"]);
+      assert.equal(
+        await fs.readFile(path.join(wtA.worktreeDir, "src", "a.ts"), "utf8"),
+        "export const a = 1;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(wtA.worktreeDir, "src", "b.ts"), "utf8"),
+        "export const b = 2;\n",
+      );
+
+      // 2. Non-ancestor rollback rebase (`baseCommitRef = frontierB`, `frontierCommitRef = initialCommit`)
+      // where `git merge-base frontier wip` would be `initialCommit`, NOT `frontierB`!
+      // The 3-orphan-commit fallback must still replay ONLY `frontierB..wip` (src/a.ts = 99),
+      // WITHOUT reintroducing frontierB's edits to src/b.ts or src/shared.ts!
+      await resetWorktreeToCommit(wtA.worktreeDir, frontierB);
+      await fs.writeFile(path.join(wtA.worktreeDir, "src", "a.ts"), "export const a = 99;\n");
+      const rollbackRes = await rebaseWorktreeOntoCommit(wtA.worktreeDir, {
+        baseCommitRef: frontierB,
+        frontierCommitRef: initialCommit,
+        editablePaths: ["src/**"],
+        draftRefName: draftRefA,
+        forceLegacyMergeTree: true,
+      });
+      assert.equal(rollbackRes.kind, "clean");
+      assert.deepEqual(rollbackRes.changedFiles, ["src/a.ts"]);
+      assert.equal(
+        await fs.readFile(path.join(wtA.worktreeDir, "src", "a.ts"), "utf8"),
+        "export const a = 99;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(wtA.worktreeDir, "src", "b.ts"), "utf8"),
+        "export const b = 0;\n",
+      );
+      assert.equal(
+        await fs.readFile(path.join(wtA.worktreeDir, "src", "shared.ts"), "utf8"),
+        "line1\nvalue=base\nline3\n",
+      );
+
+      // 3. Same-line conflict via legacy fallback materializes markers onto frontier
+      await resetWorktreeToCommit(wtA.worktreeDir, initialCommit);
+      await fs.writeFile(
+        path.join(wtA.worktreeDir, "src", "shared.ts"),
+        "line1\nvalue=lane-a\nline3\n",
+      );
+      const conflictRes = await rebaseWorktreeOntoCommit(wtA.worktreeDir, {
+        baseCommitRef: initialCommit,
+        frontierCommitRef: frontierB,
+        editablePaths: ["src/**"],
+        draftRefName: draftRefA,
+        forceLegacyMergeTree: true,
+      });
+      assert.equal(conflictRes.kind, "conflict");
+      assert.deepEqual(conflictRes.conflictedFiles, ["src/shared.ts"]);
+      assert.match(conflictRes.conflictSummary, /<{7}/);
+      assert.match(conflictRes.conflictSummary, /frontier-b/);
+      assert.match(conflictRes.conflictSummary, /lane-a/);
+    } finally {
+      await wtA.destroy();
     }
   } finally {
     await fs.rm(base, { recursive: true, force: true });

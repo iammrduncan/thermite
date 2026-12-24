@@ -842,8 +842,54 @@ export function isUntrustedDataAction(actionName: string): boolean {
   return actionName.startsWith("logs.") || actionName.startsWith("web.");
 }
 
-function applyThermyInputDefaults(actionName: string, rawInput: unknown): Record<string, unknown> {
+const OPTIONAL_LOG_FILTER_STRING_KEYS = [
+  "runId",
+  "campaignId",
+  "attemptId",
+  "jobId",
+  "stepId",
+  "machineId",
+  "laneId",
+  "modelId",
+  "providerId",
+  "outcome",
+  "cursor",
+  "q",
+] as const;
+
+const OPTIONAL_LOG_FILTER_ARRAY_KEYS = ["sources", "streams", "levels", "exclude"] as const;
+
+export function applyThermyInputDefaults(
+  actionName: string,
+  rawInput: unknown,
+): Record<string, unknown> {
   const input = isPlainObj(rawInput) ? { ...rawInput } : {};
+  if (actionName === "logs.query" || actionName === "logs.facets") {
+    for (const key of OPTIONAL_LOG_FILTER_STRING_KEYS) {
+      const val = input[key];
+      if (val === null || (typeof val === "string" && val.trim() === "")) {
+        delete input[key];
+      }
+    }
+    for (const key of OPTIONAL_LOG_FILTER_ARRAY_KEYS) {
+      const val = input[key];
+      if (val === null || (Array.isArray(val) && val.length === 0)) {
+        delete input[key];
+      }
+    }
+    for (const key of [
+      "fromMs",
+      "toMs",
+      "order",
+      "sort",
+      "limit",
+      "includeHistogram",
+      "buckets",
+      "includeContentPreview",
+    ] as const) {
+      if (input[key] === null) delete input[key];
+    }
+  }
   if (
     actionName === "attempts.list" ||
     actionName === "logs.query" ||

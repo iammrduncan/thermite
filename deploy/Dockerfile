@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-bookworm-slim AS builder
+FROM node:22-trixie-slim AS builder
 
 WORKDIR /app
 
@@ -39,7 +39,7 @@ COPY docs/plan/v1/README.md docs/plan/v1/decisions.md docs/plan/v1/design-plan.m
 
 RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-trixie-slim AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl openssh-client \

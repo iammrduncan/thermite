@@ -9,4 +9,5 @@ export * from "./live-buffer.ts";
 export * from "./recovery.ts";
 export * from "./research.ts";
 export * from "./scheduler.ts";
+export * from "./session-context-health.ts";
 export * from "./stats.ts";
