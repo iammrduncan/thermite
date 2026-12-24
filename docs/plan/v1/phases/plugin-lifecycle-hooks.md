@@ -2,7 +2,7 @@
 
 **Track:** `Phase / Architecture`  
 **Status:** `Stub (Future Follow-Up — Initial Teacher-Loop Foundation Lands in web-plugin.md)`  
-**Intake (Gate 1):** Owner `/grill-me` direction (`2026-12-20`) · Future `REQ-NNN` (extends `REQ-134` from [`web-plugin.md`](web-plugin.md)) · Wave / Goal `v1.2+ / Plugin Extensibility`  
+**Intake (Gate 1):** Owner `/grill-me` direction (`2026-12-20`) · Future `REQ-NNN` (extends `REQ-134` from [`web-plugin.md`](_completed/web-plugin.md)) · Wave / Goal `v1.2+ / Plugin Extensibility`  
 **UX Mockup (Gate 4):** `N/A — stub (assess Setup › Plugins hook inspection UI at Gate 2–4)` · **LOC bound:** `TBD`
 
 - **Audit and unify every plugin lifecycle hook across Thermite:** Expand the initial `t.registerHook(...)` Teacher-loop seam (`run.started`, `teacher.before_round`, `teacher.after_round`, `worker.research_requested`) into a cohesive, Claude-Code-inspired hook system covering runs, worker turns, tool pre/post, previews, Judge evaluation, promotions, Knowledge Base writes, and machine/job lifecycle.
@@ -17,7 +17,7 @@
 ## 0. Core or plugin (Gate 3 — Preliminary)
 
 **Placement:** `Core` (`packages/core/src/plugin/hooks.ts` + `PluginHost` + Control runtime dispatch points) — core holds what plugins plug into ([`decisions.md`](../decisions.md) §1).
-- **Builds directly on `REQ-134` ([`web-plugin.md`](web-plugin.md)):** Reuses `t.registerHook(event, handler, opts?)` rather than introducing a second callback API alongside `t.onEvent`.
+- **Builds directly on `REQ-134` ([`web-plugin.md`](_completed/web-plugin.md)):** Reuses `t.registerHook(event, handler, opts?)` rather than introducing a second callback API alongside `t.onEvent`.
 - **Clear split between `t.onEvent` and `t.registerHook`:**
   - `t.onEvent` = passive, fire-and-forget post-commit observer of persisted `DomainEvent`s (cannot modify, veto, or enrich execution).
   - `t.registerHook` = typed, priority-ordered, timeout-bounded lifecycle interception/augmentation points (`before_*` / `after_*` / `on_*`) with explicit return contracts.

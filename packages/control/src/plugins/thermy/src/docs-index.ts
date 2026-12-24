@@ -27,7 +27,7 @@ export type ThermyDocsManifestEntry = Readonly<{
 
 /**
  * Curated 35-file canonical Thermite v1 documentation manifest (0 duplicate copies in git).
- * Matches `docs/plan/v1/phases/thermy-context.md` §2.3 and `deploy/Dockerfile` runtime layout:
+ * Matches `docs/plan/v1/phases/_completed/thermy-context.md` §2.3 and `deploy/Dockerfile` runtime layout:
  * - Tier 1 Core (7 files)
  * - Tier 2 Packages & Plugins (19 files)
  * - Tier 3 Catalogs & Templates (9 files)

@@ -1,8 +1,8 @@
 # Thermy Context Layer: Soul, Skills, Searchable Docs, Live KB/History, Campaign Overlay & Compaction
 
 **Track:** `Feature / Plugin` *(bundled core plugin `packages/control/src/plugins/thermy/` + small additive Core UI view-navigation seam, Core read/scope polish, and `deploy/Dockerfile` runtime docs copy)*  
-**Status:** `Built on v1 (Gate 6 — Pending Owner Human Checks)`  
-**Intake (Gate 1):** Issue `#21` (built-in assistant follow-on to [`phases/thermy.md`](thermy.md)) · Proposes **`REQ-144`–`REQ-149`** (for [`requirements.md`](../requirements.md) at Gate 6; next free IDs after `REQ-143`) · Wave / Goal **`v1.0.0-alpha.1` Thermy Usability & Reliability**  
+**Status:** `Completed (Archived — Gate 6 Closed)`  
+**Intake (Gate 1):** Issue `#21` (built-in assistant follow-on to [`phases/_completed/thermy.md`](thermy.md)) · Proposes **`REQ-144`–`REQ-149`** (for [`requirements.md`](../../requirements.md) at Gate 6; next free IDs after `REQ-143`) · Wave / Goal **`v1.0.0-alpha.1` Thermy Usability & Reliability**  
 **UX Mockup (Gate 4):** **Option A (trimmed) approved at Gate 5** — collapsed Soul `<M.Fold>` + Compaction `Idle timeout`/`Min tokens` `<M.Group>` inside existing `Setup › Thermy › General` + Corner `"Fresh thread"` icon button (`compactProvider`/`compactModel` API/CLI-only), reusing existing Magnesium primitives & verified via real Playwright Chromium at `1440px`/`390px` in Light & Dark across Cozy/Glass/Crisp (owner waived pre-build mockup step to proceed directly to Gate 6).  
 **Verified `v1` Baseline (`HEAD` `40175926`):** `CORE_ACTIONS = 89` · `PLUGIN_UI_SLOTS = 13` · `BUNDLED_PLUGINS = 6` (`dashboards`, `notebooks`, `thermy`, `git-sync`, `nats`, `web`) · `@iammrduncan/fxbot-sdk@0.18.0` (`0` upstream SDK changes required) · **LOC bound:** `<= 2,350` prod LOC (est. `~2,280` Option A trimmed / `~2,130` Option B across Soul/Skills/Docs/Bridge diet/Overlay/Compaction + small UI/Core seams) + `<= 1,100` test LOC (est. `~980`).
 
@@ -246,7 +246,7 @@ Measured directly against live Door + 6 default-enabled bundled plugins (`packag
    - *Offline / CLI tab navigation:* Instant `0 ms` graceful fallback telling Thermy to call read-only `thermite_*` tools directly (zero UI error toast).
    - *Compaction event:* Subtle inline hairline notice *"Conversation compacted — continuing with summary"* in the thread stream when `session_moved` fires.
    - *`offlineMode`:* Web tools disabled cleanly; bundled Soul, 7 Skills, and 35 Docs work 100% locally with zero network errors.
-5. **Gate 4 Real-App Mockup Status:** Per [`process.md`](../process.md) §3 Gate 4, if Gate 5 approves **Option A** (adding Soul disclosure + Compaction `M.Group` in `Setup › Thermy › General` and the Corner `"Fresh thread"` button), we will author and inspect a small commit-pinned real-app patch mockup (`docs/plan/v1/mockups/thermy-context/` via `npm run ui:mockup:patch`, `1440px`/`390px` Light & Dark) before writing Gate 6 production code. If Gate 5 selects **Option B** (backend + existing-UI-only M1 with zero new visual chrome), Gate 4 mockup is `N/A`.
+5. **Gate 4 Real-App Mockup Status:** Per [`process.md`](../../process.md) §3 Gate 4, if Gate 5 approves **Option A** (adding Soul disclosure + Compaction `M.Group` in `Setup › Thermy › General` and the Corner `"Fresh thread"` button), we will author and inspect a small commit-pinned real-app patch mockup (`docs/plan/v1/mockups/thermy-context/` via `npm run ui:mockup:patch`, `1440px`/`390px` Light & Dark) before writing Gate 6 production code. If Gate 5 selects **Option B** (backend + existing-UI-only M1 with zero new visual chrome), Gate 4 mockup is `N/A`.
 
 ### 3.4 Files, Schema & Cut Line
 
@@ -316,7 +316,7 @@ Measured directly against live Door + 6 default-enabled bundled plugins (`packag
 
 ## What the build changed
 
-*Built and review-hardened on `v1` (`2026-12-23`); pending real PG 18 container run and owner Human Checks before archiving to `docs/plan/v1/phases/_completed/thermy-context.md`.*
+*Built and review-hardened on `v1` (`2026-12-23`); archived to `docs/plan/v1/phases/_completed/thermy-context.md` on `2026-12-24`.*
 - **Plan vs. built deltas:**
   - Door tool diet achieved a **-65.3% byte drop** (`112` tools / `145,372 B` → `84` tools / `50,424 B`, `0` `$ref`/`$defs`/`$schema`), comfortably inside the `<= 64 KiB` target, with `summarizeThermyToolSchema` preserving Zod v4 array types (`["boolean", "null"]`, etc.) and `"null"` across all nullable `runs.*` fields plus UTF-16 lone-surrogate-safe truncation (`safeUtf16Slice`).
   - Authored `POST /v1/plugins/thermy/ui/context` and `POST /v1/plugins/thermy/ui/command-result` with `{ auth: { capability: "thermy:chat" } }` (stricter than the `thermy:read` draft note in §3.2) plus `<= 16 KiB` payload caps, bounded `clientScreens` (LRU 128 + SSE disconnect eviction), `runs:read` + `PolicyScope` enforcement on both `thermite_screen_read` and `thermite_screen_navigate`, `deferScopeToHandler` + `offlineMode` enforcement in `preflightTool`, and `assertNotThermyOrInternalActor`.

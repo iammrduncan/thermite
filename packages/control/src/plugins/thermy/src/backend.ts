@@ -18,7 +18,7 @@ export function isIsolatedOverlayScope(scopeKind?: ThermyScopeKind | null): bool
 export type ThermySoulSource = "default" | "override" | "external_plugin";
 
 /**
- * Locked first-class fxbot plugin allowlist (`docs/plan/v1/phases/thermy.md` §1.2).
+ * Locked first-class fxbot plugin allowlist (`docs/plan/v1/phases/_completed/thermy.md` §1.2).
  * Explicitly excludes `web-pairing`, `computer`, `herdr`, `chat-rooms`, `messages`, `web`,
  * and all non-allowlisted / arbitrary Git repositories.
  */

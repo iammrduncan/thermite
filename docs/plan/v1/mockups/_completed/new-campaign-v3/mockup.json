@@ -2,7 +2,8 @@
   "id": "new-campaign-v3",
   "title": "New Campaign v3 (2-Step)",
   "summary": "Calm two-step workflow on #/campaigns/new: Step 1 presents 3 setup paths (Thermy guided setup, Template + Thermy setup, Template · full manual setup). Clicking Path 2 or Path 3 opens the familiar template modal (with Start blank at top + Starter templates); Step 2B greets you with a predefined zero-token explanation of the template; Step 2C's Ask Thermy opens the floating corner hover overlay; and Main Thermy Chat can trigger Build with Thermy directly.",
-  "phaseDoc": "docs/plan/v1/phases/new-campaign-v3.md",
+  "phaseDoc": "docs/plan/v1/phases/_completed/new-campaign-v3.md",
+  "archivedAt": "2026-12-24",
   "baseCommit": "9d965dfd2fc088213541d616a68ac1e1d00e38c0",
   "defaultScenario": "active-lab",
   "tabs": [

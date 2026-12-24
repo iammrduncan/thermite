@@ -244,7 +244,7 @@ Existing credited specifications and works above also informed this phase (zero 
 
 ### Thermite v1 public website and documentation
 
-The [website phase](docs/plan/v1/phases/v1-website.md) compares public product and documentation flows. Licences below describe the projects. The production site and offline concept embed the GitHub mark, the previously credited tensorless logo, Geist and Thermite’s own app artwork.
+The [website phase](docs/plan/v1/phases/_completed/v1-website.md) compares public product and documentation flows. Licences below describe the projects. The production site and offline concept embed the GitHub mark, the previously credited tensorless logo, Geist and Thermite’s own app artwork.
 
 | Work | By | Licence | What informed the plan |
 | --- | --- | --- | --- |

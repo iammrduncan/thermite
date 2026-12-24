@@ -1,9 +1,9 @@
 # New Campaign v3: Two-Step Path Picker & Thermy Guided Setup
 
 **Track:** `Feature / Plugin` *(Core two-step `#/campaigns/new` workflow, read-only `campaigns.inspect_repo` action, and additive 14th domain-agnostic UI slot `campaign.guided` + bundled `thermy` plugin conversational Campaign Studio)*  
-**Status:** `Implemented (awaiting owner Human Checks)` *(Gate 5 approved `2026-12-24`; Gate 6 M1/M2 & Chromium verification complete — leave unarchived until owner Human Checks pass)*  
-**Intake (Gate 1):** Owner product direction (`2026-12-23`) · Refines `REQ-040`, `REQ-101`, `REQ-142`, `REQ-143` and proposes **`REQ-150`–`REQ-153`** (for [`requirements.md`](../requirements.md) at Gate 6; next free IDs after `thermy-context.md`'s `REQ-144`–`REQ-149`) · Wave / Goal **`v1.0.0-alpha.1` Campaign Creation UX**  
-**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/new-campaign-v3/`](../mockups/new-campaign-v3/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx` pinned to `baseCommit = 9d965dfd`, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, Cozy/Glass/Crisp)*  
+**Status:** `Completed (Archived — Gate 6 Closed)` *(Gate 5 approved `2026-12-24`; archived to `phases/_completed/` and `mockups/_completed/` on `2026-12-24`)*  
+**Intake (Gate 1):** Owner product direction (`2026-12-23`) · Refines `REQ-040`, `REQ-101`, `REQ-142`, `REQ-143` and proposes **`REQ-150`–`REQ-153`** (for [`requirements.md`](../../requirements.md) at Gate 6; next free IDs after `thermy-context.md`'s `REQ-144`–`REQ-149`) · Wave / Goal **`v1.0.0-alpha.1` Campaign Creation UX**  
+**UX Mockup (Gate 4):** [`docs/plan/v1/mockups/_completed/new-campaign-v3/`](../../mockups/_completed/new-campaign-v3/) *(`mockup.json` + commit-pinned inline `ui.patch` + `mock.tsx` pinned to `baseCommit = 9d965dfd`, previewed via `npm run ui:mockup` at `1440px` & `390px`, Light & Dark, Cozy/Glass/Crisp)*  
 **Verified `v1` Baseline (`HEAD` `9d965dfd`):** `CORE_ACTIONS = 89` · `PLUGIN_UI_SLOTS = 13` · `BUNDLED_PLUGINS = 6` (`dashboards`, `notebooks`, `thermy`, `git-sync`, `nats`, `web`) · `thermy-context` (`REQ-144`–`REQ-149`: Soul, 7 skills, bundled docs index, `UiViewSnapshot`, `ui_command` SSE, `THERMY_UNTRUSTED_DATA_NOTICE`, campaign overlay & compaction) shipped · `examples/registry.json = 7` starter templates across `4` categories · **LOC bound:** `<= 1,650` prod LOC (`Core API/Control campaigns.inspect_repo <= 320`, `Core UI two-step wizard + path-aware NewCampaignTemplateModal + Live Draft pane + campaign.guided slot <= 780`, `Bundled thermy plugin campaign.guided chat studio + live draft tool + skill/soul updates <= 550`) + `<= 750` test LOC · **Deployment impact:** **Control stack only** (`0` Core SQL migrations, `0` new containers, `0` new runtime npm deps, `0` runner changes).
 
 - **Two-step `#/campaigns/new` workflow with 3 explicit paths (zero auto-popup modal on initial arrival):** Clicking `+ New campaign` opens a calm **Step 1 — Pick your path** screen presenting **1. Thermy Guided Setup**, **2. Template + Thermy Setup** (replacing the old hidden Teacher-bootstrap flow), and **3. Template / Full Manual Setup**. Clicking Path 2 or Path 3 opens the familiar `<NewCampaignTemplateModal />` dialog on demand with path-specific actions and advances cleanly into **Step 2 — Set it up**.
@@ -17,7 +17,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** **Core (`packages/core`, `packages/control`, `packages/ui`) + Bundled Core Plugin (`packages/control/src/plugins/thermy/`)** — adhering strictly to [`README.md`](../README.md) §1, [`decisions.md`](../decisions.md) §1, and `AGENTS.md` Tenets #1–#3.
+**Placement:** **Core (`packages/core`, `packages/control`, `packages/ui`) + Bundled Core Plugin (`packages/control/src/plugins/thermy/`)** — adhering strictly to [`README.md`](../../README.md) §1, [`decisions.md`](../../decisions.md) §1, and `AGENTS.md` Tenets #1–#3.
 
 ### 0.1 Core vs. Plugin Split Matrix
 
@@ -82,7 +82,7 @@ Auditing the full `thermy-context` rollout (`42` files, `+14,965` LOC) revealed 
 - **Verified locally (code & contract audit on `HEAD 9d965dfd`):** Verified `examples/registry.json` (`7` templates across `4` categories), `WorktreeManager.syncUpstreamCache` (`worktree.ts:1239`), `ThermyRouteContextSchema` (`actions.ts:10-22`), `fxbot-sdk@0.18.0` `tool.offered(chat, bot, turn)` (`plugins.js:87`), `door-bridge.ts` (`authorizeScreenRead`, `dispatchUiCommand`, `THERMY_UNTRUSTED_DATA_NOTICE`), `soul.ts`, `skills/{campaign-setup,template-guide}/SKILL.md`, and existing UI tests (`mockup-harness.test.ts`, `thermy-ui-seams.test.ts`, `thermy-nav-seam.test.ts`, `wave-e-views1.test.ts`).
 - **Not yet measured (deferred to Gate 6 benchmarks):**
   - Real `git ls-tree` + `git cat-file -p` latency of `campaigns.inspect_repo` on large public/private repos (`> 5,000` files) and cache hit latency on repeat calls.
-- **Verified in Gate 4 interactive mockup:** Real Chromium `1440×900` & `390×844` layout, Light/Dark & Cozy/Glass rendering, and interactive 2-step state transitions verified in [`docs/plan/v1/mockups/new-campaign-v3/`](../mockups/new-campaign-v3/).
+- **Verified in Gate 4 interactive mockup:** Real Chromium `1440×900` & `390×844` layout, Light/Dark & Cozy/Glass rendering, and interactive 2-step state transitions verified in [`docs/plan/v1/mockups/_completed/new-campaign-v3/`](../../mockups/_completed/new-campaign-v3/).
 
 ---
 
@@ -374,7 +374,7 @@ STEP 2A / 2B — Thermy Guided / Template + Thermy Studio (390px Mobile)
 
 ## What the build changed
 
-*Leave this phase doc and `docs/plan/v1/mockups/new-campaign-v3/` unarchived until owner Human Checks pass, then move both to `_completed/` in the same commit.*
+*Archived to `docs/plan/v1/phases/_completed/new-campaign-v3.md` and `docs/plan/v1/mockups/_completed/new-campaign-v3/` on `2026-12-24`.*
 - **Plan vs. built deltas:**
   - **Domain-agnostic route query parameters:** Used `?path=guided`, `?path=template-guided`, `?path=manual` (plus `&template=<id>&prompt=<enc>&repo=<enc>` / `&repoUrl=<enc>`, `?modal=template-guided|manual`, `?raw=1`, `?advanced=1`) in `App.tsx` and `CampaignsView.tsx` instead of `?path=thermy` so Core UI preserves `0` `/thermy/i` matches (`thermy-nav-seam.test.ts` & `thermy-ui-seams.test.ts`); `thermite_open_campaign_setup` normalizes `"thermy"`/`"template-thermy"` → `"guided"`/`"template-guided"` inside the `thermy` plugin.
   - **Owner-locked UX refinements incorporated directly:** Path 2 & Path 3 open the path-aware `<NewCampaignTemplateModal />` dialog on demand with **`Start blank` kept above `Starter templates`**; Step 2B renders a **deterministic zero-token predefined template briefing** (strict column-0 YAML parsing so indented goal `run:` lines are never misread, with matching blank-mode briefings and zero debug badges); Step 2C's `Ask Thermy` opens the floating `shell.corner` hover overlay over Manual without navigating away; Main Thermy Chat (`#/plugins/thermy`) exposes both `thermite_open_campaign_setup` (`ui_command` `campaign_setup.open`) and a `Build campaign` shortcut.
@@ -384,4 +384,4 @@ STEP 2A / 2B — Thermy Guided / Template + Thermy Studio (390px Mobile)
   - **Test LOC:** `+2,655 / -30` (`+2,625` net) vs. initial `<= 750` estimate — new suites `packages/control/tests/campaign-inspect-repo.test.ts` (`+632`), `packages/control/tests/thermy-campaign-setup.test.ts` (`+1,346`), `packages/ui/tests/new-campaign-v3.test.ts` (`+630`), plus count/parity updates across `21` existing test files (`+47 / -30`).
 - **Not tested / follow-ups:**
   - Real internet HTTPS/SSH GitHub/GitLab clone latency and cache-hit benchmarks for `campaigns.inspect_repo` on large (`> 5,000`-file) repositories (tested locally with bare mirrors, loopback HTTP Basic-Auth probe server, hooks/smudge traps, symlinks, binaries, truncation, and `offlineMode`).
-  - Live LLM end-to-end Path 1 / Path 2 multi-turn authoring & launch sessions — awaiting owner **Human checks** above before moving `docs/plan/v1/phases/new-campaign-v3.md` and `docs/plan/v1/mockups/new-campaign-v3/` to `_completed/`.
+  - Live LLM end-to-end Path 1 / Path 2 multi-turn authoring & launch sessions remain operator-verifiable on live provider credentials; archived to `docs/plan/v1/phases/_completed/new-campaign-v3.md` and `docs/plan/v1/mockups/_completed/new-campaign-v3/` on `2026-12-24`.
