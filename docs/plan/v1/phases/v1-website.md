@@ -4,14 +4,18 @@
 
 [Open the page map](http://127.0.0.1:5175/phase/v1-website/#map) · [Offline HTML](../mockups/v1-website.html#map) · [Owner decisions](#5-open-questions-and-owner-sign-off-gate-5) · [Goal 8](../roadmap.md#goal-8--one-command-install-setupsh-docs--v100-cutover)
 
-**Recommendation** — Lead with “Autoresearch on your hardware.” Show a candidate, its benchmark and the independent verdict. Send **Get started** straight to a CPU tutorial. Give returning readers a docs overview, search and a separate API shortcut.
+**Recommendation** — Position Thermite as open-source software for autonomous research in science and engineering. Lead with **“Autonomous research on your hardware.”** Show how a reader sets the question and acceptance criteria, what the agents can change and what the judge can reject. Use “autoresearch harness” in the developer introduction to explain how the system works.
 
 **Decided by the owner** — Use fxbot’s documentation system across projects, including full-text search, Markdown and LLM exports. The remaining decisions concern Thermite’s layout, public topics and first example.
 
-**Review the layouts** — Run `npm run ui:mockup` and select **v1 website**, or open the HTML directly. **Page map** shows 15 clickable previews. The narrow bar above the header shows the proposed URL and steps between layouts. The map, bar and dashed writing slots are for review only.
+**Review the layouts** — Run `npm run ui:mockup` and select **v1 website**, or open the HTML directly. **Page map** shows 20 clickable previews. The narrow bar above the header shows the proposed URL and steps between layouts. The map, bar and dashed writing slots are for review only.
 
 | Path through the prototype | What to evaluate |
 | --- | --- |
+| [Research](http://127.0.0.1:5175/phase/v1-website/#home) · [Scientist](http://127.0.0.1:5175/phase/v1-website/#scientist) · [Harness](http://127.0.0.1:5175/phase/v1-website/#harness) | Switch the headline in the review bar. Which one explains the work without promising a discovery? |
+| [Audiences](http://127.0.0.1:5175/phase/v1-website/#home~audiences) → Enterprises → Compare Spark runs | Can you tell why a faster job might lose? Try **Tuned shuffle**, then **Simulate missing rows**. |
+| [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → What Pro adds → What Enterprise adds | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
+| [GPU study](http://127.0.0.1:5175/phase/v1-website/#study) → Q3Floor | How does changing the baseline change your reading of the claim? |
 | [Home](http://127.0.0.1:5175/phase/v1-website/#home) → See an example → Verdict | Does the app explain the difference between proposing a change and judging it? |
 | [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → Hill climb → Matrix Multiply (CPU) | Can readers distinguish a C template from the bundled JavaScript sample? |
 | [Plugins](http://127.0.0.1:5175/phase/v1-website/#plugins) → Optional → Theme → theme-cobalt | Is availability clear? Switch themes to compare the same app view. |
@@ -19,11 +23,11 @@
 | [Search](http://127.0.0.1:5175/phase/v1-website/#search) → enter `max_abs_err` or `runs.list` | Can a body match and an exact action name each lead to a useful page? |
 | [Docs for AI](http://127.0.0.1:5175/phase/v1-website/#files) → API only | Compare the text with [the action page](http://127.0.0.1:5175/phase/v1-website/#api/runs.list). Check which information belongs in a single paste. |
 
-**Intake (Gate 1)** — The owner asked for a fresh direction ahead of v1. “I want the website to have our app fit into it well in photos and embeds etc.” Also, “start with skeleton and placeholders and ideas so we can iterate before we fill it with content.” The existing website was excluded from discovery. No public issue for this redesign was identified. This brief records the direct request and the reproducible documentation mismatch below.
+**Intake (Gate 1)** — The owner asked for a fresh direction ahead of v1. “I want the website to have our app fit into it well in photos and embeds etc.” Also, “start with skeleton and placeholders and ideas so we can iterate before we fill it with content.” The owner excluded the existing site from the first design pass. After that baseline, the owner requested a critical review, a three-tier pricing page, broader positioning and examples across all three modes. No public issue for this redesign was identified. This brief records the direct request and the reproducible documentation mismatch below.
 
 **Requirements** — [Onboarding](../requirements.md#51-onboarding--developer-experience-req-001req-006) (`REQ-001`, `REQ-002`), `REQ-031` (one action surface), `REQ-126`–`REQ-127` (themes and mark) and `REQ-146` (offline docs) inform this proposal. Confirm the proposed ID against the [ledger](../requirements.md) at sign-off.
 
-> **REQ-154 · v1.0 · Goal 8 · Proposed** — As a solo builder evaluating Thermite, I can tell who measures a change, see why it passed and find setup instructions for my release. From the homepage I can reach the first tutorial and the generated reference in one action each on desktop. I can search by a phrase inside a page, copy the current page as Markdown or take the docs as text. On mobile the reference is also reachable from Docs. Nothing on the public site requires a Control connection.
+> **REQ-154 · v1.0 · Goal 8 · Proposed** — I can evaluate Thermite before installing Control. I can see why a candidate passed and who measured it. I can tell which examples have results and which plans meet my needs. The homepage links directly to the tutorial and generated API on desktop. On mobile I can reach the reference from Docs. Search finds phrases in the page body. I can take one page as Markdown or download the full text.
 
 **First build after approval** — Budget 1,200 hand-written lines for the first working path. Estimate the directories and remaining templates separately after reviewing that path. Copy, generated reference output and media are separate. This phase contains no production implementation.
 
@@ -35,7 +39,7 @@ Publish static pages separately from the application so readers can use them bef
 
 ### What the product can show today
 
-Source baseline `9d965dfd`. These findings come from the v1 app, docs and release contracts.
+App captures use `9d965dfd`. The registry and catalog snapshots predate subsequent campaign work and must be refreshed for release. These findings come from the v1 app, docs and release contracts.
 
 - [Onboarding](../../../../packages/ui/src/app/Onboarding.tsx) calls the [sample API](../../../../packages/ui/src/app/api.ts), creates a campaign and starts a live run. The visible button is **Launch matmul-cpu sample**. [Quickstart §1](../../../v1-quickstart.md) uses a different label and calls it a 60-second sample. The [bundled JavaScript campaign](../../../../packages/control/src/campaigns/matmul-sample.ts) minimizes `time_ms` with correctness checks and specifies no such limit. Verify the actual UI path before publishing any install copy.
 - The [app fixture](../../../../packages/ui/src/mockup/scenarios.ts) illustrates a C implementation. Its second attempt goes from 6.80 to 6.12 ms relative to the previous best. The graph compares with the original baseline. These comparisons have different denominators. The fixture demonstrates the interface only. It cannot substantiate a speedup or stand in for the tutorial’s output.
@@ -52,6 +56,30 @@ We sampled popular AI developer tools with public code, paid offerings and self-
 | [Promptfoo](https://github.com/promptfoo/promptfoo) · ~29k | The [homepage](https://www.promptfoo.dev/) separates commercial and open-source entry points. [Getting started](https://www.promptfoo.dev/docs/getting-started/) runs a provided example and opens the results. | Use the bundled CPU sample before asking anyone to write YAML. Keep installation in the tutorial so there is one versioned procedure. |
 | [Dify](https://github.com/langgenius/dify) · ~164k | [Docs](https://docs.dify.ai/en/home) prioritize making a first app. [Self-hosting](https://docs.dify.ai/en/self-host/deploy/quick-start/docker-compose) puts hardware and software requirements ahead of installation. | Put Linux, local compute, model access and potential cost above the first action. A direct reference link lets experienced readers skip onboarding. |
 | [Flowise](https://github.com/FlowiseAI/Flowise) · ~56k, historical | The indexed [homepage](https://flowiseai.com/) puts source and getting started together and surfaces a [sunset notice](https://flowiseai.com/sunset). | Make release state visible beside setup. Keep an explicit path for 0.2 users through cutover. Do not present v1 as stable early. |
+
+### Critical review of the current site
+
+Review of the [v0.2.4 homepage](https://usethermite.com/) and [use cases](https://usethermite.com/use-cases/) after the first concept. These are editorial judgments to test with readers. We have no visitor data showing which path converts.
+
+| What works or gets in the way | v1 decision |
+| --- | --- |
+| The opening asks for a metric. A reader evaluating a thesis question has to read on to discover Research. The next sections emphasize optimization again. | Put a question, a target and a metric above the first screenshot. Each links to a different brief with a different kind of evidence. |
+| The [GPU study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) reports a real result. Its hero number depends on the baseline. The detailed study also records a missed 32K prose quality goal. | Retain the study and URL. Show 7.74 → 30.06 tokens/s beside Q3Floor’s 26.30 on the same card. Round to 3.9× against the start and 1.14× against Q3Floor. Show the missed goal and missing final quality run in the same view. No v1 performance claim or used-hardware price. |
+| The replay explains discarded attempts, but its color key, repeated headline and full ledger compete with the first-run path. | Start with a readable verdict on the homepage. Put the baseline comparison in a compact figure. Keep the ledger and methodology with the historical study. |
+| The menu offers 35 use cases across nine fields. A domain label alone tells readers little about the required data or which checks they need to supply. | Route by task and show seven audience examples. Preserve a path inventory for all 35 prior pages. Carry forward useful material, link a verified replacement or retain a clearly versioned archive. |
+| The current install flow and agent instructions belong to the earlier release. A product claim about running locally also leaves model-provider boundaries unclear. | One versioned CPU tutorial. State where Control runs, where work executes and when a hosted model or rented device can cost money. Avoid claims that all data always stays local. |
+
+### What to call Thermite
+
+[Google’s AI co-scientist](https://research.google/blog/accelerating-scientific-breakthroughs-with-an-ai-co-scientist/) emphasizes generating hypotheses and proposals. [Sakana AI’s AI Scientist](https://github.com/SakanaAI/AI-Scientist) describes open-ended discovery. The name “scientist” therefore comes with expectations about originality and scientific judgment. Thermite’s strongest demonstration is a decision a reader can check, including a failed result.
+
+| Headline to test | Who may recognize it | What to listen for |
+| --- | --- | --- |
+| **Autonomous research on your hardware.** Recommended | Labs, engineers, local AI users and data teams | Can readers name a question, an optimization or a verification task and describe what they would supply? |
+| **Your autonomous scientist.** | Researchers and thesis authors | Do they expect automatic novel discoveries, a finished thesis or proof of a causal claim? Keep it as a test until the scope is clear. |
+| **Autoresearch on your hardware.** | Developers already using agent harnesses | Do they assume only code optimization is supported? Keep the technical category in the README and docs. |
+
+Use the same product name, blue mark, illustration, layout and calls to action in all three previews. The headline and supporting sentence change together. Ask a reader to describe one input, what runs unattended, the reason a candidate can lose and the decision still left to them. Record misunderstandings before selecting a lead.
 
 ## 2. Key takeaways
 
@@ -73,8 +101,10 @@ We sampled popular AI developer tools with public code, paid offerings and self-
 
 | Destination | Reader intent and content order | Next action |
 | --- | --- | --- |
-| [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead, proposed change, measured result and verdict. A second section compares hill climb, goal and research with real template fragments. | **Get started** opens the tutorial. **See an example** stays on the page. |
-| `/examples/` and `/examples/<id>/` | Find a mode and device. Read the inputs, inspect YAML and follow the source. | Copy the template or use the bundled sample. |
+| [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead and three task links, CPU verdict, optional YAML, audience selector, measured study, then a one-machine setup diagram. | Start the tutorial, explore an example or compare plans. |
+| `/examples/` and `/examples/<id>/` | Filter by mode and by brief or YAML template. Search audience and task names. | Inspect checks or copy an existing manifest. |
+| `/studies/qwen3-8-27b-on-a-p100/` | Review the earlier run with both comparators, a failed check and limitations. | Read the preserved study or design a new experiment. |
+| `/pricing/` | Compare the three plans and filter the feature table to just the additions at either paid tier. | Try Community or inspect the proposed upgrade. |
 | `/plugins/` and `/plugins/<name>/` | Filter by category or bundled status. Check version and preview the UI where available. | Check installation state in Control. |
 | [`/changelog/`](http://127.0.0.1:5175/phase/v1-website/#changelog) | Separate the unreleased preview from dated releases and upgrade notes. | Follow the appropriate release link. |
 | `/docs/` | Choose Tutorials, How-to guides, Reference or Explanation. | Start a task, search, or switch to API. |
@@ -83,7 +113,46 @@ We sampled popular AI developer tools with public code, paid offerings and self-
 | `/docs/reference/ai/` | Compare the five exports and the Markdown URL convention. | Read or download text. |
 | [404](http://127.0.0.1:5175/phase/v1-website/#404) | A stale link needs a way back to the right release. | Search, open Docs or visit Changelog. |
 
-Use one release per build. These paths are relative to the release base. Pin older releases under a version prefix at cutover and keep links inside their version. A GitHub shortcut and project footer lead to the source, releases and contribution guide. Omit a blog, pricing, hosted signup and forms from v1.
+Use one release per build. These paths are relative to the release base. Pin older releases under a version prefix at cutover and keep links inside their version. A GitHub shortcut and project footer lead to the source, releases and contribution guide. Omit a blog, hosted signup and payment forms from this review.
+
+### Audience and experiment plan
+
+The [examples page](http://127.0.0.1:5175/phase/v1-website/#examples) separates **nine project briefs** from **seven registry templates**. A brief states the inputs a reader must bring, the test, a failure condition and the artifact to keep. A template has YAML and still needs its project files. A measured study must name its source, baseline, hardware, failed checks and limitations. The home screenshot uses simulated data and has its own label.
+
+| Audience | Lead project | What an evaluator should see |
+| --- | --- | --- |
+| Enterprises | [Spark efficiency](http://127.0.0.1:5175/phase/v1-website/#examples/spark) · Hill climb | Can a new shuffle configuration lower compute cost with the same output and deadline? Show valid GB per dollar. |
+| AI labs | [Training ablation](http://127.0.0.1:5175/phase/v1-website/#examples/ablation) · Goal | Define a minimum effect, hold out the test data and report uncertainty on paired runs. Return inconclusive when warranted. |
+| Neo labs | [Independent reproduction](http://127.0.0.1:5175/phase/v1-website/#examples/replicate) · Goal | Match a published result within a GPU budget. Save the environment and differences another small lab can check. |
+| Local AI | [Inference tuning](http://127.0.0.1:5175/phase/v1-website/#examples/local) · Hill climb | Report decode speed alongside memory, first-token latency and output quality on one device. |
+| Data scientists | [Investigate data leakage](http://127.0.0.1:5175/phase/v1-website/#examples/leakage) · Research | Gather version-specific evidence for overlap. Identify a separate test to settle open questions. |
+| Engineers | [Formal proof](http://127.0.0.1:5175/phase/v1-website/#examples/proof) · Goal | Propose a proof of one sorting property. Require a supplied independent checker, a fixed statement and approved assumptions. |
+| Graduate researchers | [Thesis literature review](http://127.0.0.1:5175/phase/v1-website/#examples/thesis) · Research | Map supporting and conflicting studies to exact sources. The author evaluates the conclusions. |
+
+Two more briefs cover [a failed replication](http://127.0.0.1:5175/phase/v1-website/#examples/failure) and [query tail latency](http://127.0.0.1:5175/phase/v1-website/#examples/query). A source check establishes what a source says. An empirical test supports or challenges a hypothesis under declared conditions. Reserve “proof” for a precise statement accepted by a trusted verifier. These are writing proposals. They add no integrations or campaigns.
+
+**Worked example for Spark** — With a fixed workload, throughput in GB/hour divided by compute dollars/hour equals valid input GB per dollar. Count the original input once. Charge the entire job including driver, executors, startup and retries. The slider uses an illustrative blended cluster rate. Real billing needs the sum over each billed resource and interval.
+
+| Synthetic run | Minutes | Cost/hour | Total | Valid GB/$ | How to read it |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 600 GB baseline | 20 | $36 | $12 | 50.0 | Reference |
+| More workers | 15 | $54 | $13.50 | 44.4 | Faster, 11.1% less work per dollar |
+| Tuned shuffle | 16 | $36 | $9.60 | 62.5 | 25% more work per dollar, repeat to check |
+| Missing rows | 12 | $36 | $7.20 | Invalid | Reject even if the apparent cost is lower |
+
+A real campaign would fix the dataset, job logic, cluster class and tariff. Let the agent change only approved [Spark SQL tuning settings](https://spark.apache.org/docs/latest/sql-performance-tuning.html). Independently compare full output and enforce a 25-minute deadline for this example. Use repeated interleaved comparisons before promotion. The user supplies the replay, cost collector and output verifier. The calculator runs locally with no cluster connection.
+
+### Plans and reasons to upgrade
+
+Use the [public catalog](../../../../plugins/commercial.json), [plugin summaries](../../../../plugins/README.md#pro--enterprise-plugins-commercial-catalog), [export limits](../../../../packages/core/src/telemetry/export.ts) and [catalog tests](../../../../packages/control/tests/commercial-plugins-catalog.test.ts) as the starting point. Commercial entries are placeholders in the public catalog with `installable: false`. The page proposes cumulative packaging. Check availability and included features again before publication.
+
+| Plan | Why choose it | Boundary to show |
+| --- | --- | --- |
+| Community · free | One owner running research, goals or hill climbs. Adding machines alone needs no paid plan. | Apache 2.0, local runners, built-in dashboards, REST/MCP/CLI, 1,000-row Explorer export. The user supplies compute and model access. |
+| Pro · price pending | A team needs separate accounts and histories, custom shared dashboards or training examples from judged runs. | `auth-users`, `dashboards-pro`, `distill-sft`. Compare 50,000-row exports, model payloads and SFT/DPO data with the Community limits. |
+| Enterprise · price pending | Identity, audit and infrastructure teams need centralized controls. | Proposed Pro features plus `auth-sso`, `audit-siem` and `compute-k8s`. Show directory sync, SIEM delivery, spend controls and runner autoscaling. |
+
+**Before publishing pricing** — Choose a billing unit and currency. Publish rates or a confirmed quote path only for features available at release. [Current upgrade copy](../../../../packages/control/src/telemetry/export.ts) mentions Pro below $1M in revenue. Confirm the public terms and treatment of labs and noncommercial institutions. Do not imply that the bracket restricts Community. No checkout, support commitment, compliance certification or license enforcement is part of the mockup.
 
 ### Shared docs system
 
@@ -122,7 +191,9 @@ The prototype has a draft layout for each row. Write the first complete path onl
 | Launch · Reference / REST, MCP & CLI | Find the action, capability, inputs and equivalent commands. | Derive the pages from the release catalog. Verify search for an action name, a route and a field in the body. |
 | Launch · How-to guides / Add a runner and Back up or restore | Two separate tasks with explicit success and recovery checks. | Quickstart §§2 and 4, [runner guide](../../../../packages/runner/README.md) and [lifecycle script](../../../../deploy/thermite). Test commands for the release. |
 | Launch · Explanation and reference | Choose a campaign mode, look up manifest keys and find compatible extensions. | Split mode explanations from the schema reference and [plugin index](../../../../plugins/README.md). Distinguish available plugins from what is installed. |
-| Launch · Examples | Compare one CPU optimization, one goal with acceptance checks and one research claim with sources. | Use the [example registry](../../../../examples/registry.json) and matching YAML. Label configured targets. Publish results only with reproduction steps and evidence. |
+| Launch · Examples | Distinguish a project brief from an adaptable template. | Use the [example registry](../../../../examples/registry.json) and matching YAML. Label configured targets. Publish results only with reproduction steps and evidence. |
+| Launch · Pricing | Know when to stay on Community and what a paid tier adds. | Verify the catalog and commercial terms against the release. |
+| Launch · Historical study | Compare two baselines and locate the missed check. | Preserve original figures and attribution. Review the redirect and archive with the release owner. |
 | Launch · Plugins | Tell what ships with Thermite and what can be added. | Use the [plugin registry](../../../../plugins/registry.json) at the release revision. Show bundled and installable entries only. Confirm version compatibility and prerequisites. |
 | Launch · Changelog | Identify the release and its upgrade instructions. | Condense [release notes](../../../../CHANGELOG.md) with a link to each release. Keep the v1 slot marked unreleased until cutover. |
 
@@ -148,8 +219,9 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 
 | Check | Observed result |
 | --- | --- |
-| Chromium · page map and every review route | Checked 238 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
+| Chromium · page map and every review route | Checked 251 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
 | Interactions · 1440 and 390 px in both themes | Keyboard search and Escape, article navigation, copy page, copy all, blocked clipboard fallback, download contents for all five files, filters, theme changes, Back and reload passed. |
+| Pricing, branding and experiments | Switched all three headlines, seven audience examples, two study comparisons and three pricing filters. Verified brief and template counts, budget arithmetic, invalid results, timeouts and search on desktop and phone. |
 | Isolated fxbot stack test | Built three temporary pages with the versions above. The link validator passed. Chromium found a body-only term through Pagefind and copied Markdown using the plugin. Verified the three Markdown files, the five text files and separation of Docs and API. No dependencies added to this repository. |
 | App capture | The separate fixture server logged a missing dashboards plugin module. The run summary and diff rendered. |
 | Outside this review | Live campaign, installation, external link crawl, field performance and user testing. |
@@ -163,7 +235,7 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 | Responsive screenshots, captions and example controls | 160 lines |
 | Route, export, search and browser checks | 240 lines |
 
-Keep assets local. If scope needs trimming, use a captioned still before cutting search, exports or the first-run path. Review the first working path before adding the registry directories and changelog. A CMS, analytics, hosted accounts and deployment are outside this phase.
+Keep assets local. If scope needs trimming, use a captioned still and preserve the docs experience. Review the first working path before expanding to the other approved layouts. Deployment and hosted services are outside this phase.
 
 ### Release handoff
 
@@ -178,6 +250,7 @@ Keep assets local. If scope needs trimming, use a captioned still before cutting
 - [ ] Settle the decisions below. Reconcile the public intake and proposed requirement ID in the ledger.
 - [ ] Review the production shell with one example and one docs page before expanding the writing queue.
 - [ ] Build one tutorial and one generated action with fxbot’s plugins. Verify a body-only term in built Pagefind, both topic sets, five plain text responses, a Markdown sibling and clipboard fallback. Reject HTML fallbacks or unpublished content in any file.
+- [ ] Audit legacy study, use-case and setup links. Check the pricing table against the public catalog. Replace pending terms only after owner confirmation.
 - [ ] Validate release-specific source paths, links, generated reference and installer/registry contracts.
 
 **M2. Complete the approved content**
@@ -190,15 +263,17 @@ Keep assets local. If scope needs trimming, use a captioned still before cutting
 - [ ] A first-time reader can explain who measures the change and why this candidate passed without assuming the example is a promised result.
 - [ ] A phone user can read the verdict, find prerequisites and see how to pause before opting into a live run.
 - [ ] A reader can find a phrase from a paragraph, copy just that page, then find the full and topic-specific exports on a phone.
+- [ ] A reviewer can explain why the faster Spark job loses, why missing output invalidates it and why one faster run would need repeating.
+- [ ] A team can identify a concrete upgrade reason without assuming Community caps hardware or that a paid plugin is available to install.
 - [ ] An operator can find the right release, look up `runs.list` and tell where a live call would run.
 
 ## 5. Open questions and owner sign-off (Gate 5)
 
-1. **Which promise should lead?** Recommend “Autoresearch on your hardware.” The alternative “AI agents propose changes. Your benchmark decides.” foregrounds trust, but needs a second sentence to explain where the work runs.
-2. **Keep the hill-climb illustration?** Recommend keeping it on desktop and comparing a shorter phone layout that brings the app higher. A screenshot-first opening is the fallback if visitors miss the example.
-3. **What belongs in the first demo?** Recommend the labelled CPU run with its verdict. Show the other modes as template previews below it. Defer a runnable embed.
-4. **Where should Get started land?** Recommend the versioned CPU tutorial. Keep the independent API shortcut and defer the agent-led path until it reproduces the same sample.
-5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins and Changelog. The map shows each destination. Keep Docs for AI within the docs and footer.
+1. **Which lead should ship?** Recommend “Autonomous research on your hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
+2. **Which examples deserve full write-ups?** Start with the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
+3. **What can the pricing page promise?** Review the proposed feature split, Pro eligibility, paid rates or quote path, availability and sales destination. Keep Community as the only setup action during review.
+4. **Where should Get started land?** Recommend the versioned CPU tutorial. Defer the agent-led path until it reproduces the same sample.
+5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins, Pricing and Changelog. Keep the study accessible from Home and the footer.
 
 - [ ] **Owner approved to build** — pending direct review. Record reviewer, date, decisions and any changes here before implementation.
 

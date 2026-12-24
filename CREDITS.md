@@ -257,6 +257,10 @@ The [website phase](docs/plan/v1/phases/v1-website.md) compares public product a
 | [Starlight Sidebar Topics](https://github.com/HiDeoo/starlight-sidebar-topics) and [Starlight Links Validator](https://github.com/HiDeoo/starlight-links-validator) | HiDeoo and contributors | MIT | Docs and API topic switcher and build-time link checks. |
 | [Starlight Page Actions](https://github.com/dlcastillop/starlight-page-actions) | Daniel Castillo and contributors | MIT | Markdown per page, clipboard behavior and reader-initiated AI actions. |
 | [Starlight llms.txt](https://github.com/delucis/starlight-llms-txt) | Chris Swithinbank and contributors | MIT | Index, abridged and full text, and separate topic collections. |
+| [AI co-scientist](https://research.google/blog/accelerating-scientific-breakthroughs-with-an-ai-co-scientist/) | Google Research and collaborators | © Google, article referenced only | Consider what readers expect from a system described as a scientific collaborator. |
+| [The AI Scientist](https://github.com/SakanaAI/AI-Scientist) | Sakana AI and collaborators | [The AI Scientist Source Code License](https://github.com/SakanaAI/AI-Scientist/blob/main/LICENSE) | Compare the scope of open-ended discovery with verifying a specific result. |
+| [Apache Spark SQL performance tuning](https://spark.apache.org/docs/latest/sql-performance-tuning.html) | Apache Software Foundation and contributors | [Apache-2.0](https://github.com/apache/spark/blob/master/LICENSE) | Shuffle and adaptive execution settings for the illustrative compute-cost comparison. No Spark job was run. |
+| [Thermite and tensorless study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) | Thermite and tensorless maintainers | [Thermite repository, Apache-2.0](https://github.com/iammrduncan/thermite/blob/main/LICENSE) | Reported decode rates, comparator, quality check and limits used in the historical example. |
 
 ## Research behind the design
 
