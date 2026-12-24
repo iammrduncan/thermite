@@ -95,3 +95,27 @@
     padding-inline: 0.5rem;
   }
 }
+.thermite-mermaid {
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.5rem;
+  background: #ffffff;
+  overflow-x: auto;
+}
+.thermite-mermaid-diagram {
+  display: flex;
+  justify-content: center;
+  max-width: 100%;
+}
+.thermite-mermaid-diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.thermite-mermaid-source {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  overflow-x: auto;
+}

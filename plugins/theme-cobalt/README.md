@@ -15,7 +15,7 @@ CSS-only Cool Blue Flame theme plugin (`theme-cobalt`) for Thermite with WCAG-ve
 Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
 
 ```sh
-thermite plugins install theme-cobalt
+thermite plugins install --source theme-cobalt
 thermite settings update --patch '{"theme":{"plugin":"theme-cobalt"}}'
 ```
 

@@ -31,13 +31,25 @@ function uiTouched() {
     return changedPaths([
       "packages/ui",
       "packages/design-system",
+      "packages",
       "plugins",
-      "packages/control/src/plugins",
+      "docs",
+      "README.md",
+      "SECURITY.md",
+      "CONTRIBUTING.md",
+      "agent-setup.txt",
     ]).some(
       (p) =>
         p.startsWith("packages/ui/") ||
         p.startsWith("packages/design-system/") ||
-        /\/ui\/.*\.mjs$/.test(p),
+        /\/ui\/.*\.mjs$/.test(p) ||
+        p === "docs/manifest.json" ||
+        p.startsWith("docs/") ||
+        p === "README.md" ||
+        p === "SECURITY.md" ||
+        p === "CONTRIBUTING.md" ||
+        p === "agent-setup.txt" ||
+        p.endsWith("/README.md"),
     );
   } catch {
     return true;
@@ -52,7 +64,12 @@ function websiteTouched() {
       "packages/website",
       "docs",
       "packages/core/src/api",
+      "packages/core/src/docs-manifest.ts",
+      "packages/core/src/plugin/plugin-breaks.json",
+      "packages/control/src/door/portal.ts",
       "packages/cli/src/ergonomic.ts",
+      "scripts/build-website.mjs",
+      "scripts/check-website.mjs",
       "examples",
       "plugins",
       "packages/control/src/plugins",
@@ -65,8 +82,14 @@ function websiteTouched() {
         p.startsWith("packages/website/") ||
         p.startsWith("docs/") ||
         p.startsWith("packages/core/src/api/") ||
+        p === "packages/core/src/docs-manifest.ts" ||
+        p === "packages/core/src/plugin/plugin-breaks.json" ||
+        p === "packages/control/src/door/portal.ts" ||
         p === "packages/cli/src/ergonomic.ts" ||
+        p === "scripts/build-website.mjs" ||
+        p === "scripts/check-website.mjs" ||
         p.startsWith("examples/") ||
+        p === "plugins/registry.json" ||
         /^plugins\/[^/]+\/plugin\.json$/.test(p) ||
         /^packages\/control\/src\/plugins\/[^/]+\/plugin\.json$/.test(p) ||
         p === "plugins/commercial.json" ||

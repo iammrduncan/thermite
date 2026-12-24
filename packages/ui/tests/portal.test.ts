@@ -356,7 +356,44 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
     assert.equal(buildDocHash("overview"), "#/docs");
     assert.equal(buildDocHash("install"), "#/docs/install");
     assert.equal(buildDocHash("install", "step-1"), "#/docs/install#step-1");
-    assert.equal(slugifyHeading("API, MCP & CLI (`v1`)"), "api-mcp-cli-v1");
+    assert.equal(slugifyHeading("API, MCP & CLI (`v1`)"), "api-mcp--cli-v1");
+    assert.equal(slugifyHeading("`llm_requests`"), "llm_requests");
+    assert.equal(slugifyHeading("`hill_climb`"), "hill_climb");
+    assert.equal(slugifyHeading("`model_not_found`"), "model_not_found");
+  });
+
+  it("strips thermite-validate, extracts title labels from code fences, preserves mermaid lang, and ignores data-src/data-alt", () => {
+    const md = [
+      "```yaml thermite-validate",
+      "name: demo",
+      "```",
+      "",
+      '```yaml title="thermite.yaml"',
+      "name: titled",
+      "```",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+      '<picture><img data-src="wrong.webp" src="right.webp" data-alt="Wrong" alt="Right" /></picture>',
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    const codeBlocks = blocks.filter((b) => b.kind === "code");
+    assert.equal(codeBlocks.length, 3);
+    assert.equal(codeBlocks[0]?.lang, "yaml");
+    assert.equal(codeBlocks[0]?.label, undefined);
+    assert.equal(codeBlocks[1]?.lang, "yaml");
+    assert.equal(codeBlocks[1]?.label, "thermite.yaml");
+    assert.equal(codeBlocks[2]?.lang, "mermaid");
+    assert.equal(codeBlocks[2]?.label, undefined);
+
+    const pic = blocks.find((b) => b.kind === "picture");
+    assert.ok(pic && pic.kind === "picture");
+    assert.equal(pic.src, "right.webp");
+    assert.equal(pic.alt, "Right");
   });
 
   it("orders sidebar sections from DOCS_MANIFEST_SECTIONS and omits empty sections", () => {

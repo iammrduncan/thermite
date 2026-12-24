@@ -1,7 +1,7 @@
 import { copyText } from "@iammrduncan/magnesium/parts";
 import { Button } from "@iammrduncan/magnesium/primitives";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ExternalLinkIcon, HashIcon } from "lucide-react";
-import { Fragment, type ReactNode, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { resolveDocLink } from "./docs-catalog.ts";
 import {
   buildDocHash,
@@ -478,6 +478,189 @@ function CodeBlock({
   );
 }
 
+function readDocumentDarkMode(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.documentElement.classList.contains("dark")) return true;
+  if (document.documentElement.classList.contains("light")) return false;
+  return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function usePortalDarkMode(): boolean {
+  const [isDark, setIsDark] = useState<boolean>(readDocumentDarkMode);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const sync = () => setIsDark(readDocumentDarkMode());
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", sync);
+    sync();
+    return () => {
+      observer.disconnect();
+      mq.removeEventListener("change", sync);
+    };
+  }, []);
+
+  return isDark;
+}
+
+let mermaidSeq = 0;
+
+function MermaidBlock({ code, label }: { readonly code: string; readonly label?: string }) {
+  const isDark = usePortalDarkMode();
+  const baseId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [showSource, setShowSource] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<"loading" | "rendered" | "error">("loading");
+
+  useEffect(() => {
+    if (showSource || typeof document === "undefined") return undefined;
+    let cancelled = false;
+    setStatus("loading");
+    const renderId = `portal-mmd-${baseId}-${++mermaidSeq}`;
+
+    void (async () => {
+      try {
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: isDark ? "dark" : "neutral",
+          fontFamily: "var(--font-sans, system-ui, sans-serif)",
+        });
+        const { svg } = await mermaid.render(renderId, code);
+        if (cancelled) return;
+        const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+        const svgEl = parsed.documentElement;
+        if (svgEl.tagName.toLowerCase() !== "svg" || parsed.querySelector("parsererror")) {
+          throw new Error("Invalid Mermaid SVG output");
+        }
+        svgEl.removeAttribute("height");
+        svgEl.style.maxWidth = "100%";
+        svgEl.style.height = "auto";
+        if (containerRef.current) {
+          containerRef.current.replaceChildren(document.importNode(svgEl, true));
+        }
+        setStatus("rendered");
+      } catch {
+        if (!cancelled) setStatus("error");
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [baseId, code, isDark, showSource]);
+
+  if (status === "error" || showSource) {
+    return (
+      <div
+        className="my-4 overflow-hidden rounded-md border border-border bg-sidebar"
+        data-portal-mermaid={status === "error" ? "error" : "source"}
+      >
+        <div className="flex items-center justify-between border-b border-border bg-surface-header px-3 py-1.5">
+          <span className="font-mono text-[11px] font-medium text-quiet">{label || "mermaid"}</span>
+          <div className="flex items-center gap-1">
+            {status !== "error" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-xs text-quiet hover:text-foreground"
+                onClick={() => setShowSource(false)}
+              >
+                Diagram
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 gap-1 px-2 text-xs text-quiet hover:text-foreground"
+              onClick={() => {
+                void copyText(code).then((ok) => {
+                  if (!ok) return;
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 1800);
+                });
+              }}
+            >
+              {copied ? (
+                <>
+                  <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                  <span className="text-good">Copied</span>
+                </>
+              ) : (
+                <>
+                  <CopyIcon className="size-3" aria-hidden="true" />
+                  <span>Copy</span>
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+        <pre className="overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed text-foreground">
+          <code>{code}</code>
+        </pre>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="my-4 overflow-hidden rounded-md border border-border bg-card"
+      data-portal-mermaid={status}
+    >
+      <div className="flex items-center justify-between border-b border-border bg-surface-header px-3 py-1.5">
+        <span className="font-mono text-[11px] font-medium text-quiet">{label || "mermaid"}</span>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs text-quiet hover:text-foreground"
+            onClick={() => setShowSource(true)}
+          >
+            Source
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 gap-1 px-2 text-xs text-quiet hover:text-foreground"
+            onClick={() => {
+              void copyText(code).then((ok) => {
+                if (!ok) return;
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1800);
+              });
+            }}
+          >
+            {copied ? (
+              <>
+                <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                <span className="text-good">Copied</span>
+              </>
+            ) : (
+              <>
+                <CopyIcon className="size-3" aria-hidden="true" />
+                <span>Copy</span>
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+      <div
+        ref={containerRef}
+        data-portal-mermaid-canvas=""
+        className="flex justify-center overflow-x-auto p-4 [&_svg]:block [&_svg]:h-auto [&_svg]:max-w-full"
+      />
+    </div>
+  );
+}
+
 function renderBlocks(
   blocks: readonly MdBlock[],
   ctx: InlineContext,
@@ -577,7 +760,13 @@ function renderBlocks(
       }
 
       case "code": {
-        rendered.push(<CodeBlock key={key} code={block.code} lang={block.lang} />);
+        if (block.lang.toLowerCase() === "mermaid") {
+          rendered.push(<MermaidBlock key={key} code={block.code} label={block.label} />);
+        } else {
+          rendered.push(
+            <CodeBlock key={key} code={block.code} lang={block.lang} label={block.label} />,
+          );
+        }
         break;
       }
 

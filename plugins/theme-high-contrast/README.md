@@ -15,7 +15,7 @@ CSS-only WCAG AAA high-contrast theme plugin (`theme-high-contrast`) for Thermit
 Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
 
 ```sh
-thermite plugins install theme-high-contrast
+thermite plugins install --source theme-high-contrast
 thermite settings update --patch '{"theme":{"plugin":"theme-high-contrast"}}'
 ```
 

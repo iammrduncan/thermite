@@ -4,6 +4,7 @@ import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
 import starlightPageActions from "starlight-page-actions";
 import starlightSidebarTopics from "starlight-sidebar-topics";
+import { expressiveCodeMermaid } from "./src/expressive-code-mermaid.mjs";
 
 const site = "https://usethermite.com";
 const description =
@@ -74,7 +75,10 @@ export default defineConfig({
         SiteTitle: "./src/components/SiteTitle.astro",
         PageTitle: "./src/components/PageTitle.astro",
       },
-      expressiveCode: { themes: ["github-light-default"] },
+      expressiveCode: {
+        themes: ["github-light-default"],
+        plugins: [expressiveCodeMermaid()],
+      },
       plugins: [
         starlightSidebarTopics([
           { label: "Docs", link: "/docs/", icon: "open-book", items: docs },

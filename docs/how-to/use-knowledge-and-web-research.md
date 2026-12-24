@@ -36,13 +36,13 @@ Manage collections, items, and read grants directly from **Knowledge** (`#/knowl
 
 ```sh
 # Create a shared collection and add a reusable note
-thermite kb collections-create --name shared-kernels --kind shared --json
-thermite kb item-create --collection-id <collectionId> --kind lesson \
+thermite kb collection-create --name shared-kernels --kind shared --json
+thermite kb item-write --collection-id <collectionId> --kind lesson \
   --title "Cache blocking bounds" --content "Keep tile size <= 64 KB per core."
 
 # Grant an existing campaign collection read access to the shared collection
-thermite kb grant-create --source-collection-id <campaignCollectionId> \
-  --target-collection-id <sharedCollectionId>
+thermite kb grant-create --grantee-collection <campaignCollectionId> \
+  --target-collection <sharedCollectionId>
 
 # Search across authorized collections (PostgreSQL 18 full-text search + pg_trgm)
 thermite kb search --query "cache blocking" --json

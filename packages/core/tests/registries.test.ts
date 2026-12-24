@@ -1402,6 +1402,51 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       false,
     );
     assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-path-upper",
+        title: "Bad Upper",
+        section: "Reference",
+        repoPath: "DOCS/_SITE/foo.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-ctrl",
+        title: "Bad Ctrl",
+        section: "Reference",
+        repoPath: "docs/bad\npath.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestSchema.safeParse({
+        schemaVersion: 1,
+        entries: [
+          {
+            slug: "hub-empty",
+            title: "Hub Empty",
+            section: "Tutorials",
+            repoPath: "docs/index.md",
+            surfaces: ["website"],
+            websiteSlug: "",
+          },
+          {
+            slug: "hub-index",
+            title: "Hub Index",
+            section: "Tutorials",
+            repoPath: "README.md",
+            surfaces: ["website"],
+            websiteSlug: "index",
+          },
+        ],
+      }).success,
+      false,
+      "Website slugs '' and 'index' both map to /docs/ and must collide",
+    );
+    assert.equal(
       DocsManifestSchema.safeParse({
         schemaVersion: 1,
         entries: [

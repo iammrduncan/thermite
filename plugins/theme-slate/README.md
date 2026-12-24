@@ -15,7 +15,7 @@ CSS-only neutral blue-slate theme plugin (`theme-slate`) for Thermite with cool 
 Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
 
 ```sh
-thermite plugins install theme-slate
+thermite plugins install --source theme-slate
 thermite settings update --patch '{"theme":{"plugin":"theme-slate"}}'
 ```
 

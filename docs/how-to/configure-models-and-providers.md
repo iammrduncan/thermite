@@ -125,7 +125,7 @@ Control records per-call usage, prompt cache hits, latency, and estimated USD sp
 ```sh
 thermite analytics query \
   --dataset llm_requests \
-  --measures '[{"agg":"sum","field":"cost_usd","alias":"spend"},{"agg":"sum","field":"input_tokens","alias":"in_tok"}]' \
+  --measures '[{"agg":"sum","field":"cost_usd","alias":"spend"},{"agg":"sum","field":"tokens_in","alias":"in_tok"}]' \
   --group-by '["model"]' \
   --json
 ```

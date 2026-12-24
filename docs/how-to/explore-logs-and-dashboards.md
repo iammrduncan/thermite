@@ -33,10 +33,10 @@ You can also query and live-tail from the CLI:
 
 ```sh
 # Query matching log rows as JSON
-thermite logs query --query "level:error,warn" --limit 50 --json
+thermite logs query --levels error,warn --limit 50 --json
 
 # Live-tail unified logs over SSE
-thermite logs tail --query "run:<runId>"
+thermite logs tail --run-id <runId>
 ```
 
 ## Save and share Explorer views

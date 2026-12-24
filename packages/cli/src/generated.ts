@@ -200,6 +200,8 @@ export async function parseObjectSchemaArgs(
   const { values, positionals } = await parseFlags(args, props, ctx.io.cwd, label, true);
   if (Object.hasOwn(props, "token") && values.token === undefined && ctx.cliTokens.length)
     values.token = ctx.cliTokens.at(-1);
+  if (Object.hasOwn(props, "url") && values.url === undefined && ctx.cliUrls?.length)
+    values.url = ctx.cliUrls.at(-1);
   const unbound = pathParams.filter((p) => values[p] === undefined);
   if (positionals.length > unbound.length)
     usageErr(`Unexpected argument "${positionals[unbound.length]}" for "${label}".`);

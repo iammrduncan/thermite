@@ -423,8 +423,21 @@ function isMarkdownManifestEntry(entry: ThermyDocsManifestEntry): boolean {
  */
 export function stripYamlFrontmatter(content: string): string {
   const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  const match = /^---[ \t]*\r?\n([\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(normalized);
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized);
   if (!match) return content;
+  const fmLines = (match[1] ?? "").split(/\r?\n/);
+  let hasKey = false;
+  for (const line of fmLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^[A-Za-z0-9_-]+\s*:/.test(line)) {
+      hasKey = true;
+      continue;
+    }
+    if (/^(?:\s+|- )/.test(line)) continue;
+    return content;
+  }
+  if (!hasKey) return content;
   return normalized.slice(match[0].length).replace(/^(?:\r?\n)+/, "");
 }
 

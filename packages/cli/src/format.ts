@@ -27,7 +27,14 @@ type I2 = {
 export type CliIo = R<I1 & I2>;
 type OptIoKey = "signal" | "detectHostHardware" | "isTty" | "readStdin" | "prompt";
 export type ResolvedCliIo = R<Required<Omit<CliIo, OptIoKey>> & Pick<CliIo, OptIoKey>>;
-type C1 = { baseUrl: S; explicitUrl: boolean; token?: S; cliTokens: readonly S[]; envToken?: S };
+type C1 = {
+  baseUrl: S;
+  explicitUrl: boolean;
+  token?: S;
+  cliTokens: readonly S[];
+  cliUrls?: readonly S[];
+  envToken?: S;
+};
 export type CliContext = R<C1 & { json: boolean; io: ResolvedCliIo }>;
 export class CliUsageError extends Error {
   override readonly name = "CliUsageError";

@@ -112,10 +112,10 @@ async function settle(page, extraMs = 350) {
   if (extraMs > 0) await sleep(extraMs);
 }
 
-/** @param {Page} page */
-async function waitCanvas(page) {
-  await page
-    .waitForFunction(
+/** @param {Page} page @param {string} targetId */
+async function waitCanvas(page, targetId) {
+  try {
+    await page.waitForFunction(
       () => {
         const g = /** @type {any} */ (globalThis);
         return Array.from(g.document.querySelectorAll("canvas")).some(
@@ -123,8 +123,12 @@ async function waitCanvas(page) {
         );
       },
       { timeout: 15_000 },
-    )
-    .catch(() => {});
+    );
+  } catch (err) {
+    throw new Error(
+      `[${targetId}] Timed out waiting for chart <canvas> paint: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 /** @param {string} url @param {string} token @param {string} method @param {unknown} body @param {number[]} [okStatuses] */
@@ -414,7 +418,7 @@ const TARGETS = [
       await goto(page, `${env.devBaseUrl}/#/campaigns/new?path=guided`);
       await waitId(page, "campaigns-guided-studio");
       await waitId(page, "guided-live-draft-pane");
-      await waitId(page, "thermy-guided-studio-pane").catch(() => {});
+      await waitId(page, "thermy-guided-studio-pane");
       await settle(page, 400);
     },
   },
@@ -428,7 +432,7 @@ const TARGETS = [
         `${env.devBaseUrl}/#/runs/${encodeURIComponent(env.demo.seedIds.runId ?? "")}`,
       );
       await waitId(page, "summary-hill-climb");
-      await waitCanvas(page);
+      await waitCanvas(page, "run-summary-hillclimb");
       await settle(page);
     },
   },
@@ -566,7 +570,7 @@ const TARGETS = [
       const searchInput = page.getByTestId("kb-search-input");
       await searchInput.fill("tiling");
       await searchInput.press("Enter");
-      await waitId(page, "kb-search-results").catch(() => {});
+      await waitId(page, "kb-search-results");
       await settle(page);
     },
   },
@@ -584,7 +588,7 @@ const TARGETS = [
         .first();
       await row.waitFor({ state: "visible", timeout: 15_000 });
       await row.click();
-      await waitId(page, "explorer-inspector-tabs").catch(() => {});
+      await waitId(page, "explorer-inspector-tabs");
       await settle(page);
     },
   },
@@ -594,7 +598,7 @@ const TARGETS = [
     prepare: async (page, env) => {
       await goto(page, `${env.devBaseUrl}/#/plugins/dashboards`);
       await waitId(page, "dashboards-plugin-canvas");
-      await waitCanvas(page);
+      await waitCanvas(page, "plugin-dashboards");
       await settle(page, 450);
     },
   },
@@ -609,15 +613,13 @@ const TARGETS = [
         .waitFor({ state: "visible", timeout: 15_000 });
       await waitId(page, "notebooks-canvas");
       const iframe = page.getByTestId("jupyter-nb7-iframe");
-      if (await iframe.isVisible().catch(() => false)) {
-        await iframe
-          .contentFrame()
-          .locator(".jp-Notebook, .jp-Cell, body")
-          .first()
-          .waitFor({ state: "visible", timeout: 15_000 })
-          .catch(() => {});
-        await sleep(600);
-      }
+      await iframe.waitFor({ state: "visible", timeout: 15_000 });
+      await iframe
+        .contentFrame()
+        .locator(".jp-Notebook, .jp-Cell, body")
+        .first()
+        .waitFor({ state: "visible", timeout: 15_000 });
+      await sleep(600);
       await settle(page, 400);
     },
   },

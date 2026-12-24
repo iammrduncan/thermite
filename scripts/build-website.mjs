@@ -277,7 +277,7 @@ export function rewriteStagedMarkdown(markdown, ctx) {
         flush();
         const marker = m[1] ?? "```";
         openFence = { char: marker[0] ?? "`", len: marker.length };
-        result.push(line);
+        result.push(line.replace(/\s+thermite-validate\b/gi, ""));
       } else {
         proseBuf.push(line);
       }

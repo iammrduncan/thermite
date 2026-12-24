@@ -18,4 +18,61 @@ import PageTitle from "starlight-page-actions/overrides/PageTitle.astro";
      }catch{location.href=link.href}
    })
  }
+
+ const mermaidNodes = document.querySelectorAll<HTMLElement>(".thermite-mermaid[data-mermaid]")
+ if (mermaidNodes.length > 0) {
+   void (async () => {
+     try {
+       const { default: mermaid } = await import("mermaid")
+       mermaid.initialize({
+         startOnLoad: false,
+         securityLevel: "strict",
+         theme: "base",
+         fontFamily: '"Geist Variable", system-ui, -apple-system, sans-serif',
+         themeVariables: {
+           background: "#ffffff",
+           primaryColor: "#f7f9fc",
+           primaryBorderColor: "#b8c7dc",
+           primaryTextColor: "#0b1220",
+           secondaryColor: "#e8f3ff",
+           secondaryBorderColor: "#0c5db9",
+           secondaryTextColor: "#0b1220",
+           tertiaryColor: "#f7f9fc",
+           tertiaryBorderColor: "#dce4ef",
+           tertiaryTextColor: "#0b1220",
+           lineColor: "#4a5d7a",
+           edgeLabelBackground: "#ffffff",
+           clusterBkg: "#f7f9fc",
+           clusterBorder: "#dce4ef",
+           textColor: "#0b1220",
+         },
+       })
+       let diagramIndex = 0
+       for (const host of mermaidNodes) {
+         const source = host.querySelector(".thermite-mermaid-source")?.textContent?.trim()
+         if (!source) continue
+         try {
+           const { svg } = await mermaid.render(`thermite-site-mermaid-${++diagramIndex}`, source)
+           const parsed = new DOMParser().parseFromString(svg, "image/svg+xml")
+           const svgEl = parsed.documentElement
+           if (svgEl.tagName.toLowerCase() !== "svg" || parsed.querySelector("parsererror")) {
+             throw new Error("Invalid SVG output")
+           }
+           svgEl.removeAttribute("height")
+           svgEl.style.maxWidth = "100%"
+           svgEl.style.height = "auto"
+           const diagram = document.createElement("div")
+           diagram.className = "thermite-mermaid-diagram"
+           diagram.appendChild(document.importNode(svgEl, true))
+           host.replaceChildren(diagram)
+           host.dataset.mermaidState = "rendered"
+         } catch {
+           host.dataset.mermaidState = "fallback"
+         }
+       }
+     } catch {
+       for (const host of mermaidNodes) host.dataset.mermaidState = "fallback"
+     }
+   })()
+ }
 </script>

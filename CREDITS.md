@@ -54,7 +54,7 @@ The Run Workspace `Live trace` `Agent | Events` view, single-lane CLI agent stre
 | Work | By | Licence | How Thermite v1 uses or draws on it |
 | --- | --- | --- | --- |
 | [`Streamdown`](https://github.com/vercel/streamdown) (`streamdown@^2.7.0`, `@streamdown/mermaid@^2.0.0`) | Vercel | Apache-2.0 | Streaming Markdown renderer (`@iammrduncan/magnesium/chat` `Markdown`) and lazy Mermaid diagram plugin declared in `packages/ui/package.json` for Thermy chat and live Agent view prose. |
-| [`Mermaid`](https://github.com/mermaid-js/mermaid) (`mermaid@^12.2.0`) | Knut Sveidqvist and contributors | MIT | Client-side diagram renderer lazily loaded via `@streamdown/mermaid` when chat/trace Markdown contains fenced `mermaid` blocks. |
+| [`Mermaid`](https://github.com/mermaid-js/mermaid) (`mermaid@12.4.1`) | Knut Sveidqvist and contributors | MIT | Client-side diagram renderer lazily loaded via `@streamdown/mermaid` in chat/trace Markdown and directly in `@thermite/ui` Portal `/docs` and `@thermite/website` for fenced `mermaid` blocks. |
 | [`@shadcn/react`](https://github.com/shadcn-ui/ui) (`@shadcn/react@^0.3.1`) | shadcn | MIT | `MessageScroller` sticky tail-scroll primitive declared directly in `packages/ui/package.json` for Agent view and chronological Events view. |
 | [`Antigravity`](https://antigravity.google) (`agy`) | Google DeepMind | Proprietary (studied only; no code copied) | Studied for single-rail CLI agent stream ergonomics, compact 1-line tool rows, and bottom-docked steering composer UX (no code copied). |
 

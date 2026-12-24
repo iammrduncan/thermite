@@ -15,7 +15,7 @@ CSS-only Dracula dark and Alucard light theme plugin (`theme-dracula`) for Therm
 Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
 
 ```sh
-thermite plugins install theme-dracula
+thermite plugins install --source theme-dracula
 thermite settings update --patch '{"theme":{"plugin":"theme-dracula"}}'
 ```
 

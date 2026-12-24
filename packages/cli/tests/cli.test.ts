@@ -3792,3 +3792,133 @@ test("Track A (A7): thermite join parses repeatable --device-plugin, rejects inv
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(receivedSlugs, ["device-rocm"]);
 });
+
+test("CLI dynamic plugin dispatch: custom `thermite plugin ...` cli.command paths and subcommand `--url` forwarding", async () => {
+  const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+  const catalog = {
+    actions: [
+      {
+        name: "thermy.permissions.get",
+        group: "thermy",
+        summary: "Read Thermy permissions.",
+        capability: "thermy:read",
+        http: { method: "GET", path: "/v1/plugins/thermy/permissions" },
+        cli: { command: "thermite plugin thermy permissions" },
+        inputSchema: { type: "object", properties: {} },
+      },
+      {
+        name: "thermy.permissions.set_mode",
+        group: "thermy",
+        summary: "Set Thermy permission mode.",
+        capability: "thermy:write",
+        http: { method: "POST", path: "/v1/plugins/thermy/permissions/mode" },
+        cli: { command: "thermite plugin thermy permissions-mode" },
+        inputSchema: {
+          type: "object",
+          properties: { mode: { type: "string", enum: ["ask", "auto", "yolo"] } },
+          required: ["mode"],
+        },
+      },
+      {
+        name: "web.fetch",
+        group: "web",
+        summary: "Fetch a URL through Control.",
+        capability: "web:use",
+        http: { method: "POST", path: "/v1/plugins/web/fetch" },
+        cli: { command: "thermite web fetch" },
+        inputSchema: {
+          type: "object",
+          properties: { url: { type: "string" } },
+          required: ["url"],
+        },
+      },
+    ],
+  };
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    requests.push({ url, method, ...(body !== undefined ? { body } : {}) });
+    if (url === "http://127.0.0.1:8899/v1/catalog.json") {
+      return new Response(JSON.stringify(catalog), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "http://127.0.0.1:8899/v1/plugins/thermy/permissions") {
+      return new Response(JSON.stringify({ mode: "ask" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "http://127.0.0.1:8899/v1/plugins/thermy/permissions/mode") {
+      return new Response(JSON.stringify({ ok: true, mode: (body as { mode?: string })?.mode }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "http://127.0.0.1:8899/v1/plugins/web/fetch") {
+      return new Response(JSON.stringify({ ok: true, fetched: (body as { url?: string })?.url }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: `unexpected ${url}` } }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  // 1. Custom `cli.command: "thermite plugin thermy ..."` paths dispatch cleanly
+  const permsRes = await invokeCli(["plugin", "thermy", "permissions", "--json"], {
+    env: { THERMITE_URL: "http://127.0.0.1:8899" },
+    fetch: mockFetch,
+  });
+  assert.equal(permsRes.code, 0, permsRes.stderr);
+  assert.deepEqual(permsRes.json, { mode: "ask" });
+
+  const modeRes = await invokeCli(
+    ["plugin", "thermy", "permissions-mode", "--mode", "ask", "--json"],
+    {
+      env: { THERMITE_URL: "http://127.0.0.1:8899" },
+      fetch: mockFetch,
+    },
+  );
+  assert.equal(modeRes.code, 0, modeRes.stderr);
+  assert.deepEqual(modeRes.json, { ok: true, mode: "ask" });
+
+  // 2. Subcommand `--url` is forwarded to `web.fetch` instead of hijacking Control baseUrl
+  const fetchEnvRes = await invokeCli(
+    ["plugin", "web.fetch", "--url", "https://example.com/", "--json"],
+    {
+      env: { THERMITE_URL: "http://127.0.0.1:8899" },
+      fetch: mockFetch,
+    },
+  );
+  assert.equal(fetchEnvRes.code, 0, fetchEnvRes.stderr);
+  assert.deepEqual(fetchEnvRes.json, { ok: true, fetched: "https://example.com/" });
+
+  // 3. Explicit leading `--url <control>` + subcommand `--url <target>` both work cleanly
+  const fetchDualRes = await invokeCli(
+    [
+      "--url",
+      "http://127.0.0.1:8899",
+      "plugin",
+      "web.fetch",
+      "--url",
+      "https://example.com/docs",
+      "--json",
+    ],
+    {
+      env: {},
+      fetch: mockFetch,
+    },
+  );
+  assert.equal(fetchDualRes.code, 0, fetchDualRes.stderr);
+  assert.deepEqual(fetchDualRes.json, { ok: true, fetched: "https://example.com/docs" });
+  assert.ok(
+    requests.every((r) => r.url.startsWith("http://127.0.0.1:8899/")),
+    `Global --url hijack leaked request outside Control: ${JSON.stringify(requests)}`,
+  );
+});

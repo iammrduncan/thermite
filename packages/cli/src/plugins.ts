@@ -73,7 +73,7 @@ export function parseCatalogPluginCommands(payload: unknown): readonly DynamicPl
     const canonicalPath = [group, subcommand] as const;
     const cliCmd = isObj(raw.cli) && typeof raw.cli.command === "string" ? raw.cli.command : "";
     const cliTokens = cliCmd
-      .replace(/^thermite\s+/, "")
+      .replace(/^thermite\s+(?:(?:plugin|plugin-call)\s+)?/, "")
       .trim()
       .split(/\s+/)
       .filter(Boolean);

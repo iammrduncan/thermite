@@ -218,7 +218,7 @@ describe("Ratchet-free docs check (scripts/checks/docs.mjs)", () => {
         `# Demo\n\n${"Documentation text for demo plugin. ".repeat(10)}\n`,
       );
 
-      // 4. Orphan screenshot & oversized mobile/desktop screenshots & empty alt
+      // 4. Orphan screenshot, oversized mobile/desktop screenshots, empty alt, and > 3 MiB total budget
       writeFileSync(join(dir, "docs/assets/screenshots/orphan.webp"), Buffer.alloc(64, 3));
       writeFileSync(
         join(dir, "docs/assets/screenshots/home-light.webp"),
@@ -227,6 +227,22 @@ describe("Ratchet-free docs check (scripts/checks/docs.mjs)", () => {
       writeFileSync(
         join(dir, "docs/assets/screenshots/home-dark-mobile.webp"),
         Buffer.alloc(MAX_MOBILE_BYTES + 1, 2),
+      );
+      const origReadme = [
+        "# Thermite",
+        "",
+        "See [Guide](docs/guide.md#setup-steps).",
+        "",
+        "<picture>",
+        '  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/home-dark.webp" />',
+        '  <img src="docs/assets/screenshots/home-light.webp" alt="Home screen" />',
+        "</picture>",
+        "",
+      ].join("\n");
+      writeFileSync(
+        join(dir, "README.md"),
+        origReadme.replace('alt="Home screen"', 'alt=""') +
+          "\n![Broken local](docs/missing-diagram.png)\n[BadPct](docs/%ZZ.md)\n",
       );
       run = runDocsCheckCli(dir);
       assert.equal(run.status, 1);
@@ -239,31 +255,98 @@ describe("Ratchet-free docs check (scripts/checks/docs.mjs)", () => {
       assert.ok(
         run.result.errors.some((e) => e.includes("[6/screenshots]") && e.includes("60 KiB")),
       );
+      assert.ok(
+        run.result.errors.some((e) => e.includes("[6/screenshots]") && e.includes("empty alt")),
+      );
+      assert.ok(
+        run.result.errors.some((e) => e.includes("[2/links]") && e.includes("missing-diagram.png")),
+      );
+      assert.ok(
+        run.result.errors.some(
+          (e) => e.includes("[2/links]") && e.includes("malformed percent-encoding"),
+        ),
+      );
       rmSync(join(dir, "docs/assets/screenshots/orphan.webp"));
       rmSync(join(dir, "docs/assets/screenshots/home-dark-mobile.webp"));
       writeFileSync(join(dir, "docs/assets/screenshots/home-light.webp"), Buffer.alloc(1024, 1));
+      writeFileSync(join(dir, "README.md"), origReadme);
 
-      // 5. Dockerfile gap (drop guide.md from runtime) + stale legacy site path
+      // 4b. Total screenshot budget > 3 MiB across valid <= 120 KiB files
+      const extraImgTags: string[] = [];
+      for (let i = 0; i < 28; i += 1) {
+        const fname = `shot-${i}.webp`;
+        writeFileSync(join(dir, "docs/assets/screenshots", fname), Buffer.alloc(118 * 1024, 7));
+        extraImgTags.push(`![Shot ${i}](docs/assets/screenshots/${fname})`);
+      }
+      writeFileSync(join(dir, "README.md"), `${origReadme}\n${extraImgTags.join("\n")}\n`);
+      run = runDocsCheckCli(dir);
+      assert.equal(run.status, 1);
+      assert.ok(
+        run.result.errors.some((e) => e.includes("[6/screenshots]") && e.includes("3.00 MiB")),
+      );
+      for (let i = 0; i < 28; i += 1) {
+        rmSync(join(dir, "docs/assets/screenshots", `shot-${i}.webp`));
+      }
+      writeFileSync(join(dir, "README.md"), origReadme);
+
+      // 5. Dockerfile builder/runtime gaps, .dockerignore omission, unregistered quadrant doc, stale legacy site path
+      mkdirSync(join(dir, "docs/how-to"), { recursive: true });
+      writeFileSync(
+        join(dir, "docs/how-to/unregistered.md"),
+        "---\ntitle: Unregistered\n---\n\nForgotten from manifest.\n",
+      );
       writeFileSync(
         join(dir, "deploy/Dockerfile"),
         [
           "FROM node:22-bookworm-slim AS builder",
           "COPY README.md ./",
-          "COPY docs/manifest.json docs/guide.md ./docs/",
+          "COPY docs/manifest.json ./docs/",
           "FROM node:22-bookworm-slim AS runtime",
           "COPY --from=builder /app/README.md ./README.md",
           "COPY --from=builder /app/docs/manifest.json ./docs/manifest.json",
         ].join("\n"),
       );
+      writeFileSync(join(dir, ".dockerignore"), "packages/website\n");
       const staleRef = ["docs", "_site", "old.md"].join("/");
       writeFileSync(join(dir, "AGENTS.md"), `# Agents\n\nOld link: ${staleRef}\n`);
       run = runDocsCheckCli(dir);
       assert.equal(run.status, 1);
       assert.ok(
-        run.result.errors.some((e) => e.includes("[4/docker]") && e.includes("docs/guide.md")),
+        run.result.errors.some(
+          (e) => e.includes("[1/manifest]") && e.includes("docs/how-to/unregistered.md"),
+        ),
+      );
+      assert.ok(
+        run.result.errors.some(
+          (e) => e.includes("[4/docker]") && e.includes("builder stage missing portal"),
+        ),
+      );
+      assert.ok(
+        run.result.errors.some(
+          (e) => e.includes("[4/docker]") && e.includes("runtime stage missing thermy"),
+        ),
+      );
+      assert.ok(
+        run.result.errors.some(
+          (e) => e.includes("[4/docker]") && e.includes('.dockerignore must exclude "docs/assets"'),
+        ),
       );
       assert.ok(
         run.result.errors.some((e) => e.includes("[7/legacy-site]") && e.includes("AGENTS.md")),
+      );
+
+      // 6. Malformed / missing docs/manifest.json
+      writeFileSync(join(dir, "docs/manifest.json"), "{ not-json");
+      run = runDocsCheckCli(dir);
+      assert.equal(run.status, 1);
+      assert.ok(run.result.errors.some((e) => e.includes("[1/manifest]") && e.includes("Invalid")));
+      rmSync(join(dir, "docs/manifest.json"));
+      run = runDocsCheckCli(dir);
+      assert.equal(run.status, 1);
+      assert.ok(
+        run.result.errors.some(
+          (e) => e.includes("[1/manifest]") && e.includes("Missing docs/manifest.json"),
+        ),
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -118,8 +118,6 @@ export function extractMarkdownAnchors(markdown) {
         const seen = counts.get(base) ?? 0;
         counts.set(base, seen + 1);
         anchors.add(seen === 0 ? base : `${base}-${seen}`);
-        const collapsed = base.replace(/-+/g, "-").replace(/^-|-$/g, "");
-        if (collapsed && seen === 0) anchors.add(collapsed);
       }
     }
 
@@ -198,6 +196,15 @@ function parseSrcsetUrls(raw) {
   return urls;
 }
 
+/** @param {string} raw @returns {string | null} */
+function safeDecodeUriComponent(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 /** @param {string} repoRelFrom @param {string} rawPath @returns {string | null} */
 function resolveRepoRelative(repoRelFrom, rawPath) {
   const dir = posix.dirname(repoRelFrom.replaceAll("\\", "/"));
@@ -231,8 +238,10 @@ function parseDockerfileCopySources(dockerfile) {
   const runtime = [];
   for (const rawLine of runtimeBody.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line.startsWith("COPY --from=builder ")) continue;
-    const tokens = line.slice("COPY --from=builder ".length).trim().split(/\s+/);
+    if (!line.startsWith("COPY ")) continue;
+    const rawTokens = line.slice("COPY ".length).trim().split(/\s+/);
+    if (!rawTokens.some((t) => t === "--from=builder")) continue;
+    const tokens = rawTokens.filter((t) => !t.startsWith("--"));
     if (tokens.length < 2) continue;
     for (const src of tokens.slice(0, -1)) {
       if (src.startsWith("/app/")) runtime.push(src.slice("/app/".length).replace(/\/+$/, ""));
@@ -305,6 +314,18 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
           errors.push(`[1/manifest] Entry "${entry.slug}" missing file: ${entry.repoPath}`);
         }
       }
+      const registeredPaths = new Set(manifest.entries.map((e) => e.repoPath));
+      for (const quadrant of ["tutorials", "how-to", "reference", "explanation"]) {
+        for (const rel of walkFiles(resolve(root, "docs", quadrant))) {
+          if (!rel.endsWith(".md")) continue;
+          const repoPath = `docs/${quadrant}/${rel}`;
+          if (!registeredPaths.has(repoPath)) {
+            errors.push(
+              `[1/manifest] Canonical doc "${repoPath}" is not registered in docs/manifest.json`,
+            );
+          }
+        }
+      }
     } catch (err) {
       errors.push(
         `[1/manifest] Invalid docs/manifest.json: ${err instanceof Error ? err.message : String(err)}`,
@@ -336,11 +357,16 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
 
     const hashIdx = trimmed.indexOf("#");
     const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-    const anchor = hashIdx >= 0 ? decodeURIComponent(trimmed.slice(hashIdx + 1)) : "";
-    const pathPart = beforeHash.split("?", 1)[0] ?? "";
+    const rawAnchor = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+    const anchor = rawAnchor ? safeDecodeUriComponent(rawAnchor) : "";
+    if (anchor === null) {
+      errors.push(`[2/links] ${fromDoc}: malformed percent-encoding in anchor "${trimmed}"`);
+      return;
+    }
+    const rawPathPart = beforeHash.split("?", 1)[0] ?? "";
 
     checkedLinks += 1;
-    if (!pathPart) {
+    if (!rawPathPart) {
       if (!anchor) return;
       const anchors = getAnchors(resolve(root, fromDoc));
       if (!anchors.has(anchor)) {
@@ -349,7 +375,12 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
       return;
     }
 
-    const resolved = resolveRepoRelative(fromDoc, decodeURIComponent(pathPart));
+    const decodedPath = safeDecodeUriComponent(rawPathPart);
+    if (decodedPath === null) {
+      errors.push(`[2/links] ${fromDoc}: malformed percent-encoding in link "${trimmed}"`);
+      return;
+    }
+    const resolved = resolveRepoRelative(fromDoc, decodedPath);
     if (!resolved) {
       errors.push(`[2/links] ${fromDoc}: link escapes repository root: "${trimmed}"`);
       return;
@@ -380,8 +411,25 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
   const recordScreenshotRef = (fromDoc, rawSrc, altText) => {
     const clean = rawSrc.trim().replace(/^<|>$/g, "").split(/[?#]/, 1)[0] ?? "";
     if (!clean || clean.startsWith("/") || EXTERNAL_SCHEME_RE.test(clean)) return;
-    const resolved = resolveRepoRelative(fromDoc, decodeURIComponent(clean));
-    if (!resolved?.startsWith("docs/assets/screenshots/")) return;
+    const decoded = safeDecodeUriComponent(clean);
+    if (decoded === null) {
+      errors.push(`[2/links] ${fromDoc}: malformed percent-encoding in image path "${rawSrc}"`);
+      return;
+    }
+    const resolved = resolveRepoRelative(fromDoc, decoded);
+    if (!resolved) {
+      errors.push(`[2/links] ${fromDoc}: relative image escapes repository root: "${rawSrc}"`);
+      return;
+    }
+    if (!resolved.startsWith("docs/assets/screenshots/")) {
+      const absOther = resolve(root, resolved);
+      if (!existsSync(absOther) || !statSync(absOther).isFile()) {
+        errors.push(
+          `[2/links] ${fromDoc}: broken relative image "${rawSrc}" (resolved ${resolved})`,
+        );
+      }
+      return;
+    }
     referencedScreenshots.add(resolved);
     const abs = resolve(root, resolved);
     if (!existsSync(abs) || !statSync(abs).isFile() || statSync(abs).size === 0) {
@@ -420,7 +468,7 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
     }
     // HTML <picture>...</picture> + standalone <img> / <source>
     for (const m of masked.matchAll(
-      /<source\b[^>]*\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi,
+      /<source\b[^>]*?(?<![-\w])srcset\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi,
     )) {
       for (const candidate of parseSrcsetUrls(m[1] ?? m[2] ?? "")) {
         recordScreenshotRef(relDoc, candidate, null);
@@ -428,8 +476,8 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
     }
     for (const m of masked.matchAll(/<img\b([^>]*)>/gi)) {
       const attrs = m[1] ?? "";
-      const srcM = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-      const altM = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+      const srcM = /(?<![-\w])src\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+      const altM = /(?<![-\w])alt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
       const src = srcM?.[1] ?? srcM?.[2] ?? "";
       const alt = altM?.[1] ?? altM?.[2] ?? "";
       if (src) recordScreenshotRef(relDoc, src, alt);

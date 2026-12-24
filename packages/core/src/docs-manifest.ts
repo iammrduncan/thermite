@@ -40,12 +40,21 @@ export type ThermyExternalDocsLinks = typeof THERMY_EXTERNAL_DOCS_LINKS;
 const DOC_SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
 const WEBSITE_SLUG_RE = /^(?:[a-z0-9][a-z0-9-]*(?:\/[a-z0-9][a-z0-9-]*)*)?$/;
 
+function hasControlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function isSafeDocRepoPath(raw: string): boolean {
-  if (!raw || raw.startsWith("/") || raw.includes("\\")) return false;
+  if (!raw || raw.startsWith("/") || raw.includes("\\") || hasControlChars(raw)) return false;
   const parts = raw.split("/");
   if (parts.some((seg) => seg === "" || seg === "." || seg === "..")) return false;
-  if (raw === "docs/_site" || raw.startsWith("docs/_site/")) return false;
-  if (raw === "docs/plan/v1/phases" || raw.startsWith("docs/plan/v1/phases/")) return false;
+  const lower = raw.toLowerCase();
+  if (lower === "docs/_site" || lower.startsWith("docs/_site/")) return false;
+  if (lower === "docs/plan/v1/phases" || lower.startsWith("docs/plan/v1/phases/")) return false;
   return true;
 }
 
@@ -157,7 +166,8 @@ export const DocsManifestSchema = z
       }
 
       if (entry.surfaces.includes("website")) {
-        const wSlug = entry.websiteSlug ?? entry.slug;
+        const rawWSlug = (entry.websiteSlug ?? entry.slug).replace(/^\/+|\/+$/g, "");
+        const wSlug = rawWSlug === "index" ? "" : rawWSlug;
         if (seenWebsiteSlugs.has(wSlug)) {
           ctx.addIssue({
             code: "custom",

@@ -282,7 +282,7 @@ const homePage = () => `<div class="wrap" id="landing">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1v13m-5-5 5 5 5-5"/></svg>
         </a>
       </div>
-      <div class="under">Open source · Apache 2.0 · <a class="link" href="/pricing/">Compare plans</a></div>
+      <div class="under">Open source · Apache 2.0</div>
     </div>
     <!-- A schematic search landscape for hill climbing, with no quantitative axes. -->
     <svg id="landscape" aria-hidden="true" viewBox="0 0 640 384">

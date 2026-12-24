@@ -36,7 +36,7 @@ Checklist before running git cutover:
 - [ ] Zero untracked files, zero `check:public` hits, zero gitleaks findings.
 - [ ] `deploy/compose.yaml` pins exact SHA-256 digests for `nats:2.15.1-alpine` and `pgvector/pgvector:0.8.7-pg18-trixie` and mounts zero host Docker/Podman sockets.
 - [ ] All 3 canonical `schemaVersion: 1` registry JSON files (`examples/registry.json`, `plugins/registry.json`, and root `releases.json`) exist as a `v1.0.0` pre-cutover gate, match `DEFAULT_SYSTEM_REGISTRIES` and **Setup › System › System Registries** (`settings.registries`) in code, pass `npm run registries:generate -- --check` (covering `plugins/*/plugin.json`, all 6 bundled `packages/control/src/plugins/*/plugin.json`, and `plugins/commercial.json`), and have `Content-Type: application/json; charset=utf-8`, `Cache-Control: public, max-age=300, stale-while-revalidate=3600`, and `Access-Control-Allow-Origin: *` headers validated in `packages/website/public/_headers`.
-- [ ] Switch `THERMITE_REPO_REF` default from `v1` to `main` (in `scripts/build-website.mjs` and `packages/website/src/render.mjs`, or via `THERMITE_REPO_REF=main` in Cloudflare Pages) for cutover website builds, and confirm `npm run check:docs` and `npm run build:website` pass cleanly.
+- [ ] Switch `THERMITE_REPO_REF` default from `v1` to `main` (in `scripts/build-website.mjs` and `packages/website/src/render.mjs`, or via `THERMITE_REPO_REF=main` in Cloudflare Pages), update hardcoded `v1` branch links in `CREDITS.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/feature_request.yml`, and `docs/how-to/develop-from-source.md`, and confirm `npm run check:docs` and `npm run build:website` pass cleanly.
 - [ ] Clean-VM smoke checklist (Section 4) signed off by the owner.
 
 ---
@@ -78,17 +78,17 @@ git push origin main v1.0.0
 
 Measured directly with `wc -l` across branch `v1` (clearly separating **Core MVP Runtime**, **Interactive `/docs` Portal**, **Packaging & Host Lifecycle**, **Shared `@iammrduncan/magnesium` Design System**, and **Test Suites** — compared against `v0.2`'s ~220,000 LOC):
 
-### 3.1 Core MVP Runtime Source (`packages/{core,control,runner,harness-libfx,cli,ui}`)
+### 3.1 Core MVP Runtime Source (`packages/{core,control,runner,harness-libfx,cli,ui}`, plus `@thermite/website` excluded from Control images)
 
 | Package / Layer | Code Files (`.ts`/`.tsx`/`.css`) | Code LOC (`wc -l`) | Total Incl. JSON | Role |
 | --- | ---: | ---: | ---: | --- |
-| `packages/core/src` | 35 | 2,936 | 2,940 *(36f)* | Pure Sans-I/O reducer & 7 breakers, NATS contract, 35-action `core/api`, `PolicyGrant`, pure KB, `PluginHost` |
-| `packages/control/src` | 46 | 8,928 | 9,137 *(48f)* | PG 18 single-writer Record, NATS bus + WSS proxy, Git-HTTP, Door (REST/MCP/Portal), secrets/auth, 3 walls, campaign modes + judge, PG 18 FTS KB, `git-sync`, production daemon runtime (`--init-nats-config`, live orchestrator) |
+| `packages/core/src` | 35 | 2,936 | 2,940 *(36f)* | Pure Sans-I/O reducer & 7 breakers, NATS contract, `core/api` (`CORE_ACTIONS`), `PolicyGrant`, pure KB, `PluginHost` |
+| `packages/control/src` | 46 | 8,928 | 9,137 *(48f)* | PG 18 single-writer Record, NATS bus + WSS proxy, Git-HTTP, Door (REST/MCP/Portal), secrets/auth, 3 walls, campaign modes + judge, PG 18 FTS KB, bundled plugins, production daemon runtime (`--init-nats-config`, live orchestrator) |
 | `packages/runner/src` | 15 | 1,598 | 1,598 *(15f)* | Thin hardware-only NATS worker (`device-cpu`/`cuda`/`metal`, `wall-container`/`wall-host`, nonce-bound `self_test`, `-pgid` kills, `systemd`/`launchd`, daemon runtime) |
 | `packages/harness-libfx/src` | 6 | 911 | 911 *(6f)* | Embedded `libfx@0.0.18` loop (`createFxEngine`), PG checkpoint fencing, Anthropic caching shim, SSE usage scanner, LAN HTTP + stall guards |
-| `packages/cli/src` | 5 | 817 | 817 *(5f)* | Auto-generated 35-action CLI + ergonomic `init`/`run`/`status`/`pull`/`machine token`/`join --wall`/`leave`/`runner`/Compose lifecycle |
+| `packages/cli/src` | 5 | 817 | 817 *(5f)* | Auto-generated `CORE_ACTIONS` CLI + dynamic `thermite plugin` dispatch + ergonomic `init`/`run`/`status`/`pull`/`machine token`/`join --wall`/`leave`/`runner`/Compose lifecycle |
 | `packages/ui/src` *(Core Web UI `/`)* | 17 | 2,975 | 2,975 *(17f)* | Thin React 19 app (`App.tsx`, 3-step Onboarding, 5 screens, Run SSE workspace, `plugin-bridge.ts`, brand SVGs) |
-| **Core MVP Runtime Subtotal** | **124** | **18,165** | **18,378 *(127f)*** | **~12x smaller than `v0.2` (~220k LOC)** (slightly above the initial ~12–16.5k estimate due to full production daemon orchestrator, authenticated first-boot NATS bootstrap, day-one `wall-microsandbox` + virtual bash, Apple Silicon `device-metal`, and GitHub PR `git-sync`) |
+| **Core MVP Runtime Subtotal** | **124** | **18,165** | **18,378 *(127f)*** | **~12x smaller than `v0.2` (~220k LOC)** (Goal 8 baseline snapshot; `packages/website` builds static `usethermite.com` separately and is excluded from Control images via `.dockerignore` and `deploy/Dockerfile`) |
 | `packages/ui/src/portal` *(Interactive `/docs` Portal)* | 9 | 3,951 | 3,951 *(9f)* | Built-in live API & MCP explorer, OpenAPI/Try-It console, and PolicyGrant coverage matrix at `/docs` |
 | **All Application Packages Subtotal** | **133** | **22,116** | **22,329 *(136f)*** | Core MVP runtime + interactive `/docs` portal |
 

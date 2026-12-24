@@ -56,9 +56,9 @@ const resolveIo = (io?: F.CliIo): F.ResolvedCliIo => ({
   ...(io?.prompt ? { prompt: io.prompt } : {}),
 });
 function extractGlobals(argv: readonly string[]) {
-  let url: string | undefined;
+  let preUrl: string | undefined;
   let [json, help, version, onlyPos] = [false, false, false, false];
-  const [cliTokens, rest]: [string[], string[]] = [[], []];
+  const [cliTokens, postUrls, rest]: [string[], string[], string[]] = [[], [], []];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i] ?? "";
     if (onlyPos || a === "--") {
@@ -71,7 +71,13 @@ function extractGlobals(argv: readonly string[]) {
     else if (a.startsWith("--json=")) F.usageErr('Flag "--json" expects true or false.');
     else if (a === "--url" || a.startsWith("--url=")) {
       const v = a === "--url" ? argv[++i] : a.slice(6);
-      url = v || F.usageErr('Flag "--url" requires value.');
+      const val = v || F.usageErr('Flag "--url" requires value.');
+      if (rest.length === 0) preUrl = val;
+      else if (preUrl !== undefined) {
+        rest.push("--url", val);
+      } else {
+        postUrls.push(val);
+      }
     } else if (a === "--token" || a.startsWith("--token=")) {
       const v = a === "--token" ? argv[++i] : a.slice(8);
       cliTokens.push(v || F.usageErr('Flag "--token" requires value.'));
@@ -81,7 +87,11 @@ function extractGlobals(argv: readonly string[]) {
     help = true;
     rest.shift();
   }
-  return { url, cliTokens, json, help, version, rest };
+  return { preUrl, postUrls, cliTokens, json, help, version, rest };
+}
+
+function schemaAcceptsUrlFlag(schema: { properties?: unknown }): boolean {
+  return F.isObj(schema.properties) && Object.hasOwn(schema.properties, "url");
 }
 function groupGenerated(commands: readonly G.GeneratedCommand[]) {
   const groups = new Map<string, G.GeneratedCommand[]>();
@@ -131,15 +141,55 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
   try {
     const g = extractGlobals(argv);
     cliTokens = g.cliTokens;
-    const baseUrl = (g.url ?? io.env.THERMITE_URL ?? DEFAULT_URL).replace(/\/+$/, "");
-    const c1 = { baseUrl, explicitUrl: g.url !== undefined, token: g.cliTokens.at(-1) ?? envToken };
-    const ctx: F.CliContext = { ...c1, cliTokens: g.cliTokens, envToken, json: g.json, io };
+    const envUrl = io.env.THERMITE_URL?.trim() || undefined;
+    const fallbackUrl = (g.preUrl ?? g.postUrls.at(-1) ?? envUrl ?? DEFAULT_URL).replace(
+      /\/+$/,
+      "",
+    );
+    const defaultControlUrl = (g.preUrl ?? envUrl ?? DEFAULT_URL).replace(/\/+$/, "");
+    const makeCtx = (baseUrl: string, explicitUrl: boolean, cliUrls?: readonly string[]) =>
+      ({
+        baseUrl,
+        explicitUrl,
+        token: g.cliTokens.at(-1) ?? envToken,
+        cliTokens: g.cliTokens,
+        ...(cliUrls?.length ? { cliUrls } : {}),
+        envToken,
+        json: g.json,
+        io,
+      }) as F.CliContext;
+    const ctx = makeCtx(fallbackUrl, g.preUrl !== undefined || g.postUrls.length > 0);
+    const resolveDynamicDispatch = async (
+      tokens: readonly string[],
+      silentFallback: boolean,
+    ): Promise<{
+      dyn: readonly P.DynamicPluginCommand[];
+      hit?: { cmd: P.DynamicPluginCommand; rest: readonly string[] };
+      runCtx: F.CliContext;
+    }> => {
+      if (!g.preUrl && g.postUrls.length > 0 && !g.help) {
+        const defaultCtx = makeCtx(defaultControlUrl, Boolean(envUrl), g.postUrls);
+        const defaultDyn = await P.fetchDynamicPluginCommands(defaultCtx, {
+          timeoutMs: 2_000,
+          silent: true,
+        });
+        const defaultHit = P.findDynamicPluginCommand(defaultDyn, tokens);
+        if (defaultHit && schemaAcceptsUrlFlag(defaultHit.cmd.schema)) {
+          return { dyn: defaultDyn, hit: defaultHit, runCtx: defaultCtx };
+        }
+      }
+      const dyn = await P.fetchDynamicPluginCommands(
+        ctx,
+        silentFallback ? { timeoutMs: 2_000, silent: true } : { silent: false },
+      );
+      return { dyn, hit: P.findDynamicPluginCommand(dyn, tokens), runCtx: ctx };
+    };
     const ver = g.json
       ? F.formatOutput({ version: THERMITE_VERSION }, true)
       : `${THERMITE_VERSION}\n`;
     if (g.version && !g.rest.length) return ok(ver);
     if (!g.rest.length) {
-      const probeControl = ctx.explicitUrl || Boolean(io.env.THERMITE_URL?.trim());
+      const probeControl = ctx.explicitUrl || Boolean(envUrl);
       const dyn = probeControl
         ? await P.fetchDynamicPluginCommands(ctx, { timeoutMs: 300, silent: true })
         : [];
@@ -162,12 +212,11 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
         };
         return ok(F.formatOutput(listData, ctx.json));
       }
-      const dyn = await P.fetchDynamicPluginCommands(ctx, { silent: false });
-      const hit = P.findDynamicPluginCommand(dyn, sub);
+      const { dyn, hit, runCtx } = await resolveDynamicDispatch(sub, false);
       if (hit) {
         if (g.help) return ok(P.renderDynamicPluginHelp(hit.cmd));
         return ok(
-          F.formatOutput(await P.runDynamicPluginCommand(hit.cmd, hit.rest, ctx), ctx.json),
+          F.formatOutput(await P.runDynamicPluginCommand(hit.cmd, hit.rest, runCtx), runCtx.json),
         );
       }
       const dynGroups = P.groupDynamicPluginCommands(dyn);
@@ -209,11 +258,15 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
     }
     if (gen) {
       if (g.help) return ok(G.renderGeneratedHelp(gen.cmd));
+      const genCtx =
+        !g.preUrl && g.postUrls.length > 0 && schemaAcceptsUrlFlag(gen.cmd.schema)
+          ? makeCtx(defaultControlUrl, Boolean(envUrl), g.postUrls)
+          : ctx;
       return ok(
         G.formatGeneratedOutput(
           gen.cmd,
-          await G.runGeneratedCommand(gen.cmd, gen.rest, ctx),
-          ctx.json,
+          await G.runGeneratedCommand(gen.cmd, gen.rest, genCtx),
+          genCtx.json,
         ),
       );
     }
@@ -235,12 +288,14 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
       io.stderr(`${text}\nError: Missing subcommand for "${grp}".\n`);
       return 2;
     }
-    const dyn = await P.fetchDynamicPluginCommands(ctx, { timeoutMs: 2_000, silent: true });
-    const dynHit = P.findDynamicPluginCommand(dyn, g.rest);
+    const { dyn, hit: dynHit, runCtx: dynRunCtx } = await resolveDynamicDispatch(g.rest, true);
     if (dynHit) {
       if (g.help) return ok(P.renderDynamicPluginHelp(dynHit.cmd));
       return ok(
-        F.formatOutput(await P.runDynamicPluginCommand(dynHit.cmd, dynHit.rest, ctx), ctx.json),
+        F.formatOutput(
+          await P.runDynamicPluginCommand(dynHit.cmd, dynHit.rest, dynRunCtx),
+          dynRunCtx.json,
+        ),
       );
     }
     if (grp) {

@@ -83,7 +83,13 @@ export type MdBlock =
       readonly text: string;
     }
   | { readonly kind: "paragraph"; readonly uid: string; readonly raw: string }
-  | { readonly kind: "code"; readonly uid: string; readonly lang: string; readonly code: string }
+  | {
+      readonly kind: "code";
+      readonly uid: string;
+      readonly lang: string;
+      readonly label?: string;
+      readonly code: string;
+    }
   | { readonly kind: "blockquote"; readonly uid: string; readonly blocks: readonly MdBlock[] }
   | { readonly kind: "hr"; readonly uid: string }
   | {
@@ -260,9 +266,9 @@ export function stripInlineMarkdown(raw: string): string {
 export function slugifyHeading(raw: string): string {
   const plain = stripInlineMarkdown(raw)
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
     .trim()
-    .replace(/\s+/g, "-");
+    .replace(/\s/g, "-");
   return plain || "section";
 }
 
@@ -282,7 +288,7 @@ function decodeHtmlEntities(raw: string): string {
 }
 
 function extractHtmlAttribute(attrs: string, name: string): string | undefined {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
+  const re = new RegExp(`(?<![-\\w])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
   const match = attrs.match(re);
   if (!match) return undefined;
   const val = match[1] ?? match[2] ?? match[3] ?? "";
@@ -303,7 +309,21 @@ export function extractPictureBadge(html: string): PictureBadge | null {
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
-const FENCE_RE = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*).*$/;
+const FENCE_RE = /^(\s*)(`{3,}|~{3,})\s*(.*)$/;
+
+function parseFenceMeta(rawInfo: string): { readonly lang: string; readonly label?: string } {
+  let remaining = rawInfo.trim();
+  let label: string | undefined;
+  const titleMatch = remaining.match(/(?:^|\s)title=(?:"([^"]+)"|'([^']+)')/i);
+  if (titleMatch) {
+    const rawTitle = (titleMatch[1] ?? titleMatch[2] ?? "").trim();
+    if (rawTitle) label = rawTitle;
+    remaining = remaining.replace(titleMatch[0], " ");
+  }
+  remaining = remaining.replace(/(?:^|\s)thermite-validate(?=\s|$)/gi, " ").trim();
+  const lang = (remaining.split(/\s+/)[0] ?? "").trim();
+  return label ? { lang, label } : { lang };
+}
 const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const TABLE_DELIM_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const UL_RE = /^(\s*)([-*+])\s+(.*)$/;
@@ -416,7 +436,7 @@ function parseBlocks(
     if (fenceMatch) {
       const fence = fenceMatch[2] ?? "```";
       const fenceChar = fence[0] ?? "`";
-      const lang = (fenceMatch[3] ?? "").trim();
+      const meta = parseFenceMeta(fenceMatch[3] ?? "");
       const closeRe = new RegExp(`^\\s*${fenceChar === "~" ? "~" : "`"}{${fence.length},}\\s*$`);
       const codeLines: string[] = [];
       i += 1;
@@ -425,7 +445,13 @@ function parseBlocks(
         i += 1;
       }
       if (i < lines.length) i += 1; // consume closing fence
-      blocks.push({ kind: "code", uid: blockUid, lang, code: codeLines.join("\n") });
+      blocks.push({
+        kind: "code",
+        uid: blockUid,
+        lang: meta.lang,
+        ...(meta.label ? { label: meta.label } : {}),
+        code: codeLines.join("\n"),
+      });
       continue;
     }
 

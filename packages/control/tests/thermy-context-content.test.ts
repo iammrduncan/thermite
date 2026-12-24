@@ -776,6 +776,8 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       stripYamlFrontmatter("# Plain Heading\nNo frontmatter"),
       "# Plain Heading\nNo frontmatter",
     );
+    const twoHrs = "---\n\nProse between two horizontal rules.\n\n---\n\n## After\n";
+    assert.equal(stripYamlFrontmatter(twoHrs), twoHrs);
 
     const tmp = mkdtempSync(join(tmpdir(), "thermy-docs-fm-"));
     try {
