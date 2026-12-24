@@ -244,10 +244,11 @@ Existing credited specifications and works above also informed this phase (zero 
 
 ### Thermite v1 public website and documentation (design research)
 
-The [website phase](docs/plan/v1/phases/v1-website.md) compares public product and documentation flows. Licences below describe the projects. No third-party site copy, artwork or implementation is included.
+The [website phase](docs/plan/v1/phases/v1-website.md) compares public product and documentation flows. Licences below describe the projects. The offline concept embeds the GitHub mark, the previously credited tensorless logo, Geist and Thermite’s own app artwork.
 
 | Work | By | Licence | What informed the plan |
 | --- | --- | --- | --- |
+| [Primer Octicons · GitHub mark](https://github.com/primer/octicons/blob/main/icons/mark-github-16.svg) | GitHub, Inc. | [MIT](https://github.com/primer/octicons/blob/main/LICENSE), notice included in the HTML | Repository links in the review header and footer. |
 | [Langfuse](https://langfuse.com/docs/demo) | ClickHouse, Inc. and contributors | [MIT core](https://github.com/langfuse/langfuse/blob/main/LICENSE), [enterprise licence](https://github.com/langfuse/langfuse/blob/main/ee/LICENSE) for specified code | Follow one example from its input to inspectable evidence. |
 | [Promptfoo](https://www.promptfoo.dev/docs/getting-started/) | Promptfoo and contributors | [MIT](https://github.com/promptfoo/promptfoo/blob/main/LICENSE) for the public project, [separate enterprise offering](https://www.promptfoo.dev/pricing/) | Let a reader run a bundled example and interpret the result before writing configuration. |
 | [Dify](https://docs.dify.ai/en/home) | LangGenius, Inc. and contributors | [Modified Apache-2.0 with additional conditions](https://github.com/langgenius/dify/blob/main/LICENSE) | Give the first task priority in the docs and show self-hosting requirements early. |

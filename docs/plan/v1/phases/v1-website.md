@@ -6,20 +6,22 @@
 
 **Recommendation** — Position Thermite as open-source software for autonomous research in science and engineering. Lead with **“Autonomous research on any hardware.”** Show how a reader sets the question and acceptance criteria, what the agents can change and what the judge can reject. Use “autoresearch harness” in the developer introduction to explain how the system works.
 
-**Decided by the owner** — Use fxbot’s documentation system across projects, including full-text search, Markdown and LLM exports. The remaining decisions concern Thermite’s layout, public topics and first example.
+**Decided by the owner** — Use fxbot’s documentation system across projects, including full-text search, Markdown and LLM exports. Keep the website light. Use the animated Thermy mark, links to Thermy, Docs, Examples, Plugins and Pricing, search and a GitHub icon. API lives under Docs. Changelog lives under Docs and in the footer. Examples starts with real case studies. Pricing always shows the full comparison. Get started opens installation before the first campaign. Use the documented hosted scripts for both setup and joining. Show Thermy in recordings of the app.
 
-**Review the layouts** — Run `npm run ui:mockup` and select **v1 website**, or open the HTML directly. **Page map** shows 20 clickable previews. The narrow bar above the header shows the proposed URL and steps between layouts. The map, bar and dashed writing slots are for review only.
+**Review the layouts** — Run `npm run ui:mockup` and select **v1 website**, or open the HTML directly. **Page map** shows 23 clickable previews. The narrow bar above the header shows the proposed URL and steps between layouts. The map, bar and dashed writing slots are for review only.
 
 | Path through the prototype | What to evaluate |
 | --- | --- |
 | [Research](http://127.0.0.1:5175/phase/v1-website/#home) · [Scientist](http://127.0.0.1:5175/phase/v1-website/#scientist) · [Harness](http://127.0.0.1:5175/phase/v1-website/#harness) | Switch the headline in the review bar. Which one explains the work without promising a discovery? |
 | [Audiences](http://127.0.0.1:5175/phase/v1-website/#home~audiences) → Enterprises → Compare Spark runs | Can you tell why a faster job might lose? Try **Tuned shuffle**, then **Simulate missing rows**. |
-| [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → Explore plans below → What Pro adds → What Enterprise adds | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
-| [GPU study](http://127.0.0.1:5175/phase/v1-website/#study) → Q3Floor | How does changing the baseline change your reading of the claim? |
+| [Thermy](http://127.0.0.1:5175/phase/v1-website/#thermy) → Inspect a speedup → Set permissions | Watch the screen recordings. Which actions need your permission? Try copying a prompt from each campaign mode. |
+| [Get started](http://127.0.0.1:5175/phase/v1-website/#install) → [First campaign](http://127.0.0.1:5175/phase/v1-website/#start) | Can you tell when a host changes and when model usage begins? Can you skip [adding a runner](http://127.0.0.1:5175/phase/v1-website/#runner)? |
+| [Pricing](http://127.0.0.1:5175/phase/v1-website/#pricing) → Explore plans below → Compare features | Which constraint makes the upgrade worthwhile? Can a solo user keep Community when adding hardware? |
+| [GPU study](http://127.0.0.1:5175/phase/v1-website/#study) → Q3Floor → Campaign 3 | Compare the two baselines, then move through 27 promotions. Why did 28 wins lead to 27 promotions? |
 | [Home](http://127.0.0.1:5175/phase/v1-website/#home) → See an example → Verdict | Does the app explain the difference between proposing a change and judging it? |
 | [Examples](http://127.0.0.1:5175/phase/v1-website/#examples) → With YAML → Matrix Multiply (CPU) | Does the brief identify the C files and checks to bring? Compare **Copy brief** with **View YAML** and the bundled JavaScript tutorial. |
-| [Plugins](http://127.0.0.1:5175/phase/v1-website/#plugins) → Optional → Theme → theme-cobalt | Is availability clear? Switch themes to compare the same app view. |
-| [Docs](http://127.0.0.1:5175/phase/v1-website/#docs) → Your first CPU benchmark → Open → View in Markdown | Try **Copy Markdown**, **Copy all docs** and the mobile **Browse docs** menu. |
+| [Plugins](http://127.0.0.1:5175/phase/v1-website/#plugins) → Optional → Theme → theme-cobalt | Does the light app capture show what the optional theme changes? |
+| [Docs](http://127.0.0.1:5175/phase/v1-website/#docs) → Install Thermite → Your first campaign → Open → View in Markdown | Try **Copy Markdown**, **Copy all docs** and the mobile **Browse docs** menu. |
 | [Search](http://127.0.0.1:5175/phase/v1-website/#search) → enter `max_abs_err` or `runs.list` | Can a body match and an exact action name each lead to a useful page? |
 | [Docs for AI](http://127.0.0.1:5175/phase/v1-website/#files) → API only | Compare the text with [the action page](http://127.0.0.1:5175/phase/v1-website/#api/runs.list). Check which information belongs in a single paste. |
 
@@ -27,7 +29,7 @@
 
 **Requirements** — [Onboarding](../requirements.md#51-onboarding--developer-experience-req-001req-006) (`REQ-001`, `REQ-002`), `REQ-031` (one action surface), `REQ-126`–`REQ-127` (themes and mark) and `REQ-146` (offline docs) inform this proposal. Confirm the proposed ID against the [ledger](../requirements.md) at sign-off.
 
-> **REQ-154 · v1.0 · Goal 8 · Proposed** — I can evaluate Thermite before installing Control. I can see why a candidate passed and who measured it. I can tell which examples have results and which plans meet my needs. The homepage links directly to the tutorial and generated API on desktop. On mobile I can reach the reference from Docs. Search finds phrases in the page body. I can take one page as Markdown or download the full text.
+> **REQ-154 · v1.0 · Goal 8 · Proposed** — I can evaluate Thermite before installing Control. I can see why a candidate passed and who measured it. I can tell which examples have results and which plans meet my needs. I can reach installation and then my first campaign from Home and the generated API reference from Docs on desktop and mobile. Search finds phrases in the page body. I can take one page as Markdown or download the full text.
 
 **First build after approval** — Budget 1,200 hand-written lines for the first working path. Estimate the directories and remaining templates separately after reviewing that path. Copy, generated reference output and media are separate. This phase contains no production implementation.
 
@@ -67,7 +69,7 @@ Review of the [v0.2.4 homepage](https://usethermite.com/) and [use cases](https:
 | The [GPU study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) reports a real result. Its hero number depends on the baseline. The detailed study also records a missed 32K prose quality goal. | Retain the study and URL. Show 7.74 → 30.06 tokens/s beside Q3Floor’s 26.30 on the same card. Round to 3.9× against the start and 1.14× against Q3Floor. Show the missed goal and missing final quality run in the same view. No v1 performance claim or used-hardware price. |
 | The replay explains discarded attempts, but its color key, repeated headline and full ledger compete with the first-run path. | Start with a readable verdict on the homepage. Put the baseline comparison in a compact figure. Keep the ledger and methodology with the historical study. |
 | The menu offers 35 use cases across nine fields. A domain label alone tells readers little about the required data or which checks they need to supply. | Route by task and show seven audience examples. Preserve a path inventory for all 35 prior pages. Carry forward useful material, link a verified replacement or retain a clearly versioned archive. |
-| The current install flow and agent instructions belong to the earlier release. A product claim about running locally also leaves model-provider boundaries unclear. | One versioned CPU tutorial. Pair “any hardware” with the [supported hosts](../../../../README.md#install-in-one-command) and [built-in devices](../../../../packages/runner/README.md) beside setup. Explain when a hosted model or rented device can cost money. Avoid claims that all data always stays local. |
+| The current install flow and agent instructions belong to the earlier release. A product claim about running locally also leaves model-provider boundaries unclear. | Versioned installation steps followed by a CPU campaign. Pair “any hardware” with the [supported hosts](../../../../README.md#install-in-one-command) and [built-in devices](../../../../packages/runner/README.md) beside setup. Explain when a hosted model or rented device can cost money. Avoid claims that all data always stays local. |
 
 ### What to call Thermite
 
@@ -112,7 +114,7 @@ The desktop reader saw the headline, paragraph, calls to action, three modes, th
 | Models? | Unspecified L | Unspecified L | Unspecified L | “I can't tell which models work” H |
 | Phone? | Dashboard L | Monitor L | Dashboard L | Monitor L |
 
-All four tasks fit. Their phone guesses depend on reaching Control. The directory gave no install path in the first screen, and the tutorial intentionally omits the release command.
+All four tasks fit. Their phone guesses depend on reaching Control. At this stage the directory gave no install path on the first screen and the tutorial omitted the release command. See the [retest](#light-preview-app-recordings-and-installation) for the current flow.
 
 | Task-specific questions | Answer and assessment |
 | --- | --- |
@@ -160,10 +162,11 @@ Six more independent model readers saw the same paragraph beginning “Give AI a
 ## 2. Key takeaways
 
 1. **Show a decision.** The verdict matters more than a headline percentage. Give the candidate, comparison, correctness check and outcome a readable home. A future example should include a faster candidate that failed a check.
-2. **Make the first run the spine of the docs.** The first result is a baseline a reader can inspect. A research win is never a prerequisite for finishing the tutorial.
-3. **Let the product supply the detail.** Use a quiet frame, a theme-matched image and a caption that still works with the image hidden. Leave the dense data and status colors inside the app.
+2. **Start with installation and a CPU campaign.** The first result is a baseline a reader can inspect. A research win is never a prerequisite for finishing the tutorial.
+3. **Let the product supply the detail.** Use a quiet frame, a light app capture and a caption that still works with the image hidden. Leave the dense data and status colors inside the app.
 4. **Keep the broad lead.** Pair “Autonomous research” with a concrete example of an autoresearch harness for readers who already have a benchmark. Leave scientific interpretation to the researcher.
-5. **Explain the first machine early.** Show the Linux starting point beside Get started. Name local and hosted options and say what can cost money before launch.
+5. **Keep setup details together.** The owner removed the Linux line from the hero. Explain the host and runner choices in “Start with one machine” and give provider examples and the cost warning before the tutorial’s launch step.
+6. **Show Thermy at work.** Use the app’s template briefing and real controls to explain what a reader can do. Label recordings and sample data before playback. Give each built-in skill an example a reader can try in Control.
 
 ## 3. Contract, UX and implementation
 
@@ -179,19 +182,67 @@ Six more independent model readers saw the same paragraph beginning “Give AI a
 
 | Destination | Reader intent and content order | Next action |
 | --- | --- | --- |
-| [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead and three task links, CPU verdict, optional YAML, audience selector, measured study, then a one-machine setup diagram. | Start the tutorial, explore an example or compare plans. |
-| `/examples/` and `/examples/<id>/` | Filter briefs by mode and YAML availability. Search by audience, task or setup detail. | Copy the brief as Markdown or jump to the YAML where available. |
-| `/studies/qwen3-8-27b-on-a-p100/` | Review the earlier run with both comparators, a failed check and limitations. | Read the preserved study or design a new experiment. |
-| `/pricing/` | Compare the three plans and filter the feature table to just the additions at either paid tier. | Get started with Community or contact sales for a paid plan. |
-| `/plugins/` and `/plugins/<name>/` | Filter by category or bundled status. Check version and preview the UI where available. | Check installation state in Control. |
+| [`/`](http://127.0.0.1:5175/phase/v1-website/#home) | Lead and three task links, CPU verdict, optional YAML, audience selector, measured study, then a one-machine setup diagram. | Install Thermite, explore an example or compare plans. |
+| [`/thermy/`](http://127.0.0.1:5175/phase/v1-website/#thermy) | Watch Thermy in four parts of Control. Explore the seven built-in skills and compare the three permission modes. | Copy a prompt, follow a brief or install Thermite. |
+| `/examples/` and `/examples/<id>/` | Read a published case study or jump to the 16 briefs. Filter briefs by mode and YAML availability. Search by audience, task or setup detail. | Copy the brief as Markdown or jump to the YAML where available. |
+| `/studies/<slug>/` | A dedicated marketing layout. The first story preserves `/studies/qwen3-8-27b-on-a-p100/` and covers all four campaigns, measurements and limitations. | Read the preserved study or design a new experiment. |
+| `/pricing/` | Compare all three plans in one unfiltered table. Keep the 13 features together on phones too. | Get started with Community or contact sales for a paid plan. |
+| `/plugins/` and `/plugins/<name>/` | Show how to extend Thermite with cloud GPUs, PDF imports and custom themes. Let readers filter by category or bundled status. | Check compatibility and installation state in Control. |
 | [`/changelog/`](http://127.0.0.1:5175/phase/v1-website/#changelog) | Separate the unreleased preview from dated releases and upgrade notes. | Follow the appropriate release link. |
-| `/docs/` | Choose Tutorials, How-to guides, Reference or Explanation. | Start a task, search, or switch to API. |
+| `/docs/` | Choose Tutorials, How-to guides, Reference or Explanation. | Start a task, search, open Changelog or switch to API. |
+| `/docs/tutorials/install/` | One-command Linux install, optional preflight, local browser or SSH, owner account and runner checks. | Continue to Your first campaign. |
+| `/docs/tutorials/first-run/` | Connect a provider, check costs, launch the sample and find the baseline. | Pause and learn how judging works. |
+| `/docs/how-to/add-a-runner/` | Join a second machine with the command generated by Control. | Verify the new device in Compute. |
 | `/docs/{tutorials,how-to,reference,explanation}/<slug>/` | Follow a tutorial, solve a task, check a field or understand a verdict. Show release, page actions, headings and related task. | Jump to a section, copy or continue. |
 | `/api/` and `/api/<group>/<action>/` | Filter the generated list by permission, action or route. Inspect REST, MCP, CLI and inputs together. | Copy a signature. Use the installed Portal for live calls. |
 | `/docs/reference/ai/` | Compare the five exports and the Markdown URL convention. | Read or download text. |
 | [404](http://127.0.0.1:5175/phase/v1-website/#404) | A stale link needs a way back to the right release. | Search, open Docs or visit Changelog. |
 
 Use one release per build. These paths are relative to the release base. Pin older releases under a version prefix at cutover and keep links inside their version. A GitHub shortcut and project footer lead to the source, releases and contribution guide. Omit a blog, hosted signup and payment forms from this review.
+
+### Get started and adding compute
+
+Get started, Try Community and the footer point to [Install Thermite](http://127.0.0.1:5175/phase/v1-website/#install). Keep the [README](../../../../README.md#install-in-one-command) and [Quickstart §§1–2](../../../v1-quickstart.md) as the sources for the visible commands, Markdown, search and full text exports.
+
+- On the first Linux host, `curl -fsSL https://usethermite.com/setup.sh | sudo bash` installs Control and enrolls a local runner by default. Offer the documented `--check-only` alternative. The preview flags the release boundary because the public command follows the published release.
+- After creating the owner account, **Next → Your first campaign** connects a local or hosted provider. Explain possible charges before **Launch matmul-cpu sample**. Show the baseline and Pause.
+- On a second Linux machine or Apple silicon Mac, paste the `curl -fsSL https://usethermite.com/join.sh` pipeline from **Compute → Add machine**. The guide uses the README’s example address and token. Show the difference between a [direct join](../../../../packages/ui/src/app/ComputeView.tsx) and [P2P pairing](../../../../plugins/p2p-webrtc/ui/client.mjs). Each uses the platform-specific command Control generates. The first campaign does not require a second machine.
+
+### Thermy in the public preview
+
+The header uses the app’s [Blue Flame mark](../../../../packages/ui/src/brand/mark.tsx). The offline file embeds the SVG generated by [Magnesium](../../../../packages/design-system/src/avatars/blob-draw.ts) and the [avatar motion](../../../../packages/design-system/src/avatars/blob.tsx) for this look. The eyes follow the pointer, blink and glance away. Pressing the mark triggers the same brief squash as in the app. The wordmark still links home. Use the shared component at build time. Keep the mark still with reduced motion and stop work offscreen.
+
+**Meet Thermy** opens with four screen recordings. Use the [actual plugin](../../../../packages/control/src/plugins/thermy/ui/client.mjs) in the app with the [active lab fixture](../../../../packages/ui/src/mockup/scenarios.ts). Show where each action starts and the information a person can inspect. No fabricated replies. Each tour has a separate desktop and phone recording, a still, a text summary, pause, replay, seeking and full screen where supported. Reduced motion leaves playback to the reader.
+
+| Recording | What a reader can try | Source |
+| --- | --- | --- |
+| [Build a campaign](http://127.0.0.1:5175/phase/v1-website/#thermy) | Choose Template + Thermy setup. Read the briefing generated from the actual CPU template and compare editable files, accuracy checks and timing with the draft. On a phone switch from Chat to Draft. | [Campaigns](../../../../packages/ui/src/app/CampaignsView.tsx), [template YAML](../../../../examples/cpu-systems/matmul-cpu/thermite.yaml), [campaign setup](../../../../packages/control/src/plugins/thermy/skills/campaign-setup/SKILL.md) |
+| [Inspect a speedup](http://127.0.0.1:5175/phase/v1-website/#thermy~run) | Open Thermy on the CPU run. Use the skill picker to ask whether attempt 2 beat its parent by more than normal timing variation. Thermy can bring the diff into view. The judge measures the result. | [Experiment review](../../../../packages/control/src/plugins/thermy/skills/experiment-review/SKILL.md), [screen navigation tests](../../../../packages/ui/tests/thermy-nav-seam.test.ts) |
+| [Review a question](http://127.0.0.1:5175/phase/v1-website/#thermy~inbox) | From Home, open a proposed question about KV cache eviction and quantization. Draft a reply on the item before choosing Add to research or Dismiss. | [Briefing and Inbox actions](../../../../packages/control/src/plugins/thermy/src/index.ts), [knowledge search](../../../../packages/control/src/plugins/thermy/skills/kb-research/SKILL.md) |
+| [Set permissions](http://127.0.0.1:5175/phase/v1-website/#thermy~access) | Open the shield in the workbench. Ask defaults to confirmation for changes. Auto uses a reviewer model and asks if unsure. Yolo skips confirmation within the permissions both parties hold. | [Tool boundary](../../../../packages/control/src/plugins/thermy/src/door-bridge.ts), [review behavior](../../../../packages/control/src/plugins/thermy/src/fxbot-backend.ts) |
+
+The [quickstart](../../../v1-quickstart.md) names all seven [bundled skills](../../../../packages/control/src/plugins/thermy/src/skills.ts). Each campaign mode links to an example prompt. Hill climb leads to experiment review, Goal to build diagnosis and Research to prior findings.
+
+The other prompts cover templates, repository setup, overnight progress and compute availability. Explain where campaign threads persist and how to carry context forward. Chat requires a configured model. Thermy can search the bundled docs offline. External research requires online access and enabled web tools.
+
+**Capture notes** — The fixture server loaded the Thermy and Dashboards UI modules. The recording uses the bundled skills and the plugin’s briefing and Inbox projections of the example runs. The campaign preview supplied the dry-run response. No model calls or campaign launches.
+
+The offline review embeds silent WebM clips and PNG posters in Cobalt at 1250 × 760 and 390 × 730. The guided editor in the working tree awaits release verification. For publication, record the approved tag again. Load only the selected clip at the relevant device size.
+
+### Case studies as marketing pages
+
+Keep case studies outside the docs sidebar, page actions and docs exports. Search indexes the story, including measurements. On Examples, the first section lists published stories. The second contains the 16 illustrated briefs. **Jump to examples** moves focus to the briefs. Directory filters affect only the briefs.
+
+For the next story, add one entry to the case collection. The listing and detail page read the same entry. Reuse the editorial structure below. Leave out any optional chart that lacks supporting measurements.
+
+| Section | What to collect |
+| --- | --- |
+| Story and attribution | Stable path, partner and approved logo, dates, field, headline, outcome and an important limitation. |
+| Comparison | Starting version, strongest relevant alternative, final result, unit, hardware and measurement protocol. Name the denominator beside every multiplier. |
+| Campaigns | Question, mode, dates, acceptance criteria, outcomes, what changed and who made the decision. Add a quality table or an interactive history when the underlying records exist. |
+| Release and open questions | Separate judge measurements from a shipping build, date interim results, show failed and untested conditions, link the original evidence and guide readers to a related brief. |
+
+The first story adapts [the full study](../../../_site/src/content/docs/studies/qwen3-8-27b-on-a-p100.mdx) and [its chart data](../../../_site/src/components/studies/ClimbChart.astro). It distinguishes the code prompt’s **7.74 → 30.06 tokens/s**, **26.30** for Q3Floor, and **30.03** on the release image. The chart compounds 27 promoted gains from a 7.7344 geometric mean. One of 28 confirmed wins lacked evidence and the owner declined it. The 32K prose miss stands. Prompt processing at 139.2 tokens/s is a 3 November snapshot. Preserve the release tutorial and measurement links without asking a reader to run an installer in this prototype.
 
 ### Audience and experiment plan
 
@@ -246,7 +297,7 @@ Use the [public catalog](../../../../plugins/commercial.json), [plugin summaries
 | Pro · contact sales | Teams with **under $1M in annual revenue** need separate accounts, shared dashboards or training exports. | `auth-users`, `dashboards-pro`, `distill-sft`. Compare 50,000-row exports, model payloads and SFT/DPO data with the Community limits. |
 | Enterprise · contact sales | Identity, audit and infrastructure teams need centralized controls. | Proposed Pro features plus `auth-sso`, `audit-siem` and `compute-k8s`. Show directory sync, SIEM delivery, spend controls and runner autoscaling. |
 
-**Pricing actions** — Show the [Pro revenue limit](../../../../packages/control/src/telemetry/export.ts) on the card itself. It applies only to Pro. Keep **Get started** on Community. Both paid plans use [Contact sales](mailto:sales@usethermite.com). A single **Explore plans below** link beneath the cards jumps to the full comparison.
+**Pricing actions** — Show the [Pro revenue limit](../../../../packages/control/src/telemetry/export.ts) on the card itself. It applies only to Pro. Keep **Get started** on Community. Both paid plans use [Contact sales](mailto:sales@usethermite.com). A single **Explore plans below** link beneath the cards jumps to the full comparison. No tier toggles.
 
 ### Shared docs system
 
@@ -263,7 +314,7 @@ Use the [fxbot configuration](https://github.com/iammrduncan/fxbot/blob/e9fc2315
 
 | Output relative to this release | Contents |
 | --- | --- |
-| `/docs/tutorials/first-run.md`, `/api/runs/list.md` and siblings | One Markdown file per docs or API URL. Replace its trailing slash with `.md`. |
+| `/docs/tutorials/install.md`, `/docs/tutorials/first-run.md`, `/api/runs/list.md` and siblings | One Markdown file per docs or API URL. Replace its trailing slash with `.md`. |
 | `/llms.txt` | Index with links to the four collections. Link the separate `/agent-setup.txt` after its sample instructions are verified. |
 | `/llms-small.txt` | Abridged docs from the plugin. |
 | `/llms-full.txt` | Complete public Docs and API text for **Copy all docs**. |
@@ -279,46 +330,51 @@ The prototype has a draft layout for each row. Write the first complete path onl
 
 | Priority and page | What the reader should leave with | Source and remaining work |
 | --- | --- | --- |
-| Launch · Tutorials / First CPU benchmark | A local baseline, a place to inspect a candidate and a way to pause. | [Quickstart §1](../../../v1-quickstart.md), [installer](../../../../setup.sh), Onboarding and bundled sample. Verify Linux prerequisites, local runner readiness and provider charges. Capture fresh output. Include recovery if no CPU is available. |
+| Launch · Tutorials / Install Thermite | A working Control, an online local runner and an owner account. | Verify the curl command in the [README](../../../../README.md) and [Quickstart](../../../v1-quickstart.md) against the release. Verify `--check-only` and the local runner failure path. |
+| Launch · Tutorials / Your first campaign | A local baseline, a place to inspect a candidate and a way to pause. | [Quickstart §1](../../../v1-quickstart.md), [installer](../../../../setup.sh), Onboarding and bundled sample. Verify Linux prerequisites, local runner readiness and provider charges. Capture fresh output. Include recovery if no CPU is available. |
 | Launch · How-to guides / Use your own repository | A validated campaign with editable paths, checks and an objective. | Quickstart §3 and [campaign parser](../../../../packages/core/src/campaign/yaml.ts). Test a minimal manifest, dry run and a failed check with its fix. |
 | Launch · Explanation / How judging works | Understand why a faster candidate could lose and why an infrastructure error has no verdict. | Judge and [run summary](../../../../packages/ui/src/app/RunSummaryViews.tsx). Define campaign, run, attempt, baseline and champion in one worked example. |
 | Launch · Reference / REST, MCP & CLI | Find the action, capability, inputs and equivalent commands. | Derive the pages from the release catalog. Verify search for an action name, a route and a field in the body. |
 | Launch · How-to guides / Add a runner and Back up or restore | Two separate tasks with explicit success and recovery checks. | Quickstart §§2 and 4, [runner guide](../../../../packages/runner/README.md) and [lifecycle script](../../../../deploy/thermite). Test commands for the release. |
 | Launch · Explanation and reference | Choose a campaign mode, look up manifest keys and find compatible extensions. | Split mode explanations from the schema reference and [plugin index](../../../../plugins/README.md). Distinguish available plugins from what is installed. |
+| Launch · Thermy | Distinguish advice, measured verdicts and changes requiring permission. | Record the four workflows on the release build. Check the skill examples and permission descriptions against the plugin. |
 | Launch · Examples | Prepare the work from a brief and identify any additional files needed to use its YAML. | Verify each setup against the release. Publish results only with reproduction steps and evidence. |
 | Launch · Pricing | Know when to stay on Community and what a paid tier adds. | Verify the catalog and commercial terms against the release. |
 | Launch · Historical study | Compare two baselines and locate the missed check. | Preserve original figures and attribution. Review the redirect and archive with the release owner. |
-| Launch · Plugins | Tell what ships with Thermite and what can be added. | Use the [plugin registry](../../../../plugins/registry.json) at the release revision. Show bundled and installable entries only. Confirm version compatibility and prerequisites. |
+| Launch · Plugins | Understand how plugins add features and change the way Control looks. | Use the [plugin registry](../../../../plugins/registry.json) at the release revision. Confirm version compatibility and prerequisites. |
 | Launch · Changelog | Identify the release and its upgrade instructions. | Condense [release notes](../../../../CHANGELOG.md) with a link to each release. Keep the v1 slot marked unreleased until cutover. |
 
 ### Visual direction
 
-Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for this website and its app captures. The [base preset](../../../../packages/design-system/src/theme/presets/thermite.css) still contains warm fallback accents. This proposal leaves the installed theme alone. The public palette uses the cool direction throughout.
+Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for this website and its app captures. The [base preset](../../../../packages/design-system/src/theme/presets/thermite.css) still contains warm fallback accents. This proposal leaves the installed theme alone. Use this light palette throughout the public site, including docs and all embeds. Keep it unchanged when the operating system prefers dark mode.
 
-| Role | Light | Dark |
-| --- | --- | --- |
-| Page / inset surface | `#ffffff` / `#f7f9fc` | `#070a0f` / `#10161e` |
-| Heading / body | `#0b1220` / `#4b5a72` | `#f4f7fb` / `#9aaac2` |
-| Primary action / label | `#0c5db9` / `#ffffff` | `#38b2f6` / `#08101c` |
-| Link and illustration / hairline | `#0c5db9` / `#dce4ef` | `#5cb8ff` / `#243044` |
+| Role | Website |
+| --- | --- |
+| Page / inset surface | `#ffffff` / `#f7f9fc` |
+| Heading / body | `#0b1220` / `#4b5a72` |
+| Primary action / label | `#0c5db9` / `#ffffff` |
+| Link and illustration / hairline | `#0c5db9` / `#dce4ef` |
 
-- **Identity.** Keep the [blue flame mark](../../../../packages/ui/public/favicon.svg) beside the name. The one original illustration sketches the peaks in a hill climb. It is decorative, static and separate from the measured chart. Compare with a screenshot-first layout if it delays recognition of the product.
+- **Identity.** Keep the animated blue flame beside the name. The homepage illustration sketches the peaks in a hill climb. It is decorative, static and separate from the measured chart.
 - **Type and space.** Use the app’s Geist face so labels match across screenshots and prose. Reserve monospace for literal inputs. Use a 1,146 px marketing canvas and fxbot’s 46 rem reading column with 36 px page titles and 24 px section headings. The lead scales from about 45 px on a phone to 78 px on desktop. Keep 16–20 px reading text, 1 px rules and 4/6/8 px corners. Use color sparingly outside the screenshot.
-- **Screens and embeds.** Capture the same scenario in light and dark. Preserve status colors. Use the desktop overview at its natural aspect ratio, a separate phone summary and a close crop for the verdict. Give each a text equivalent and reserve its space. Match system appearance first, then honor the viewer’s toggle. For a future interactive embed, require a user gesture, fixed bounds, public fixtures only, keyboard access and a static fallback. Defer live demos.
+- **Screens and embeds.** Use light Cobalt captures. Preserve status colors. Use the desktop overview at its natural aspect ratio, a separate phone summary and a close crop for the verdict. Give each a text equivalent and reserve its space. For a future interactive embed, require a user gesture, fixed bounds, public fixtures only, keyboard access and a static fallback. Defer live demos.
 - **Empty and failed states.** Omit unready navigation. If the image fails, retain the caption and written verdict. On a stale docs URL, name the release and link to its index. For an empty search, show “No matches. Try an action name or browse the reference.” A missing generated reference should fail the publication build.
 
 ### Review evidence
 
-[Standalone HTML](../mockups/v1-website.html) uses the external-surface exception in [the process](../process.md). It embeds Geist with its licence, the app mark and screenshots. No app patch or external CDN. To reproduce the source view at `9d965dfd`, run `npm --workspace=@thermite/ui run mockup`, open `/?embed=1&scenario=active-lab&theme=light#/runs/run_hc_matmul?tab=summary` on that local server, apply the repository’s Cobalt stylesheet and repeat in dark. The desktop crop excludes the sidebar and shows **Diff #2**. The phone overview uses a 390 px Summary capture.
+[Standalone HTML](../mockups/v1-website.html) uses the external-surface exception in [the process](../process.md). It embeds Geist with its licence, the app mark and screenshots. No app patch or external CDN. To reproduce the source view at `9d965dfd`, run `npm --workspace=@thermite/ui run mockup`, open `/?embed=1&scenario=active-lab&theme=light#/runs/run_hc_matmul?tab=summary` on that local server, and apply the repository’s Cobalt stylesheet. The desktop crop excludes the sidebar and shows **Diff #2**. The phone overview uses a 390 px Summary capture.
 
 | Check | Observed result |
 | --- | --- |
-| Chromium · page map and every review route | Checked 267 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px in both themes. The standalone file also passed offline at 320 px light and 768 px dark. No page overflow, console errors or failed requests. |
-| Example briefs | Checked the 16 brief pages, Markdown copies and seven YAML jumps in both themes at 1440 and 390 px. The YAML copies match the source files and pass the campaign parser. No campaign ran. |
-| Interactions · 1440 and 390 px in both themes | Keyboard search and Escape, article navigation, copy page, copy all, blocked clipboard fallback, download contents for all five files, filters, theme changes, Back and reload passed. |
-| Pricing, branding and experiments | Switched all three headlines, seven audience examples, two study comparisons and three pricing filters. Verified brief and template counts, budget arithmetic, invalid results, timeouts and search on desktop and phone. |
+| Chromium · page map and every review route | Checked 270 destinations, including raw Markdown and text previews, per configuration. The server passed at 1440 and 390 px under both OS preferences. The standalone file also passed offline with a light preference at 320 px and a dark preference at 768 px. The website stayed light. No page overflow, console errors or failed requests. |
+| Example briefs | Checked the 16 brief pages, Markdown copies and seven YAML jumps at 1440 and 390 px. The YAML copies match the source files and pass the campaign parser. No campaign ran. |
+| Interactions · 1440 and 390 px | Keyboard search and Escape, article navigation, copy page, copy all, blocked clipboard fallback, download contents for all five files, filters, Back and reload passed. |
+| Pricing, branding and experiments | Switched all three headlines, seven audience examples and two study comparisons. Checked one pricing jump, 13 visible comparison rows, both mail links and the Pro limit. Verified brief and template counts, budget arithmetic, invalid results, timeouts and search on desktop and phone. |
+| Navigation, motion and case study | Verified Docs links, icon links, light rendering, animated examples and chart controls at 320, 390, 768, 901, 1024 and 1440 px. Checked pointer following, blinking and press response at 1440 and 390 px. Verified the mark and posters stay still with reduced motion. Replayed every promotion timestamp against the published series and rendered a temporary second case without a chart. |
+| Thermy · 1440 and 390 px, both OS preferences | Played, paused, sought and replayed each actual recording. Verified the phone source, static posters, playback on request, automatic pause offscreen, all seven copied prompts and links, and the three campaign shortcuts. |
+| Installation and join · 320, 390, 768 and 1440 px | Checked seven paths into Install and the handoff to Your first campaign. Compared the visible snippets and clipboard with the README and Quickstart. Looked up both scripts in search and checked their Markdown and full exports. |
 | Isolated fxbot stack test | Built three temporary pages with the versions above. The link validator passed. Chromium found a body-only term through Pagefind and copied Markdown using the plugin. Verified the three Markdown files, the five text files and separation of Docs and API. No dependencies added to this repository. |
-| App capture | The separate fixture server logged a missing dashboards plugin module. The run summary and diff rendered. |
+| App capture | The initial homepage fixture logged a missing Dashboards module. The run summary and diff rendered. The Thermy capture supplied both real plugin modules to the fixture server. |
 | Outside this review | Live campaign, installation, external link crawl, field performance and user testing. |
 
 ### Build scope after sign-off
@@ -330,7 +386,7 @@ Use [Cobalt](../../../../plugins/theme-cobalt/theme.css) as the reference for th
 | Responsive screenshots, captions and example controls | 160 lines |
 | Route, export, search and browser checks | 240 lines |
 
-Keep assets local. If scope needs trimming, use a captioned still and preserve the docs experience. Review the first working path before expanding to the other approved layouts. Deployment and hosted services are outside this phase.
+Keep assets local. Keep a captioned still as the fallback for each recording. Review the first working path before expanding to the other approved layouts. Deployment and hosted services are outside this phase.
 
 ### Release handoff
 
@@ -341,11 +397,14 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 
 ## 4. Checklist (Gate 6)
 
-**First impressions · pass criteria for the next preview**
+**First impressions · criteria recorded before testing**
 
-- [ ] Repeat the four affected readings with fresh readers and the same questions. Count only medium or high confidence. Both homepage readers should name Linux, a CPU and a choice of local or hosted models, and distinguish agents from the judge. The desktop reader should recognize a simulation. The phone reader should qualify “any hardware” on the first screen.
-- [ ] The pricing reader should pick Community for three machines, Pro for team accounts at $800K and Enterprise for those accounts at $1M. They should understand what each person gets separately and where to confirm paid availability.
-- [ ] The phone tutorial reader should recognize a local and a hosted option, the cost risk, the baseline and Pause. With menus closed they should find how to copy one page and the full manual. Record misses in [What the build changed](#what-the-build-changed).
+- [x] On the app recording revision, require a new reader to identify what Thermy can do, who measures the result, and which actions require permission in Ask, Auto and Yolo. Another should distinguish the commands for the first Linux machine and a second runner and find the first campaign. Count only medium or high confidence.
+- [x] Before replacing the simulated chat, give three new readers Thermy, Examples and the P100 case study separately. Require medium or high confidence on the difference between a simulated answer and a judge’s decision, the difference between measured cases and adaptable briefs, and the two speed comparisons and missed quality goal respectively.
+- [ ] Earlier homepage test, missed and retired after owner review. Both readers should name Linux, a CPU and local or hosted models, and distinguish agents from the judge with medium or high confidence. The desktop reader should recognize a simulation. The phone reader should qualify “any hardware” on the first screen.
+- [x] On the simplified homepage, readers should distinguish agents from the judge and find setup through Get started. After seeing the setup section they should identify the Linux starting point. The Plugins reader should identify two ways to extend Thermite. Count medium or high confidence.
+- [x] The pricing reader should pick Community for three machines, Pro for team accounts at $800K and Enterprise for those accounts at $1M. They should understand what each person gets separately and where to confirm paid availability.
+- [x] The phone tutorial reader should recognize a local and a hosted option, the cost risk, the baseline and Pause. With menus closed they should find how to copy one page and the full manual. Record misses in [What the build changed](#what-the-build-changed).
 
 **M1. Agree on the skeleton**
 - [ ] Settle the decisions below. Reconcile the public intake and proposed requirement ID in the ledger.
@@ -356,12 +415,13 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 
 **M2. Complete the approved content**
 - [ ] Verify the first tutorial against the release on an approved clean Linux environment. Reconcile the sample, agent instructions and any references to duration. Replace every planned slot or leave its destination unpublished.
-- [ ] Check light and dark at 1440 and 390 px, keyboard focus, contrast, reduced motion, zoom, long code, image failure, unknown URLs and zero page overflow, console errors or failed asset requests.
+- [ ] Check that the site stays light under both OS preferences at 1440 and 390 px, keyboard focus, contrast, reduced motion, zoom, long code, image failure, unknown URLs and zero page overflow, console errors or failed asset requests.
 - [ ] Run site build and link checks, `npm run check -- --all`, `node scripts/checks/public.mjs --untracked` and release checks. Keep Portal, Thermy, generated reference, credits and ledger current in the same change.
 - [ ] After human verification, archive this phase and its HTML together and update links.
 
 **Human checks**
 - [ ] Only a person can sign off on comprehension. Send the preview without the review bar to three people new to Thermite, including a researcher and an engineer. Ask “What would you give it? What runs where? Who decides whether a change wins? What would you still check?” Have them try the phone tutorial and choose a plan without prompting.
+- [ ] A first-time user can find the matching controls in a real installation after watching the Thermy recordings, tell who judges an attempt and explain what each permission mode permits.
 - [ ] A first-time reader can explain who measures the change and why this candidate passed without assuming the example is a promised result.
 - [ ] A phone user can read the verdict, find prerequisites and see how to pause before opting into a live run.
 - [ ] A reader can find a phrase from a paragraph, copy just that page, then find the full and topic-specific exports on a phone.
@@ -374,8 +434,7 @@ Keep assets local. If scope needs trimming, use a captioned still and preserve t
 1. **Which lead should ship?** Recommend “Autonomous research on any hardware.” Compare the Scientist and Harness versions with a researcher and an engineering team first.
 2. **Which briefs should become measured studies?** Start by validating the Spark economics example, a controlled training ablation and a thesis evidence review. Keep the historical GPU study clearly separate.
 3. **What can the pricing page promise?** Confirm the proposed feature split and release availability. Clarify how the Pro revenue limit applies to labs and noncommercial institutions.
-4. **Where should Get started land?** Recommend the versioned CPU tutorial. Defer the agent-led path until it reproduces the same sample.
-5. **Which links belong in the header?** Recommend Docs, API, Examples, Plugins, Pricing and Changelog. Keep the study accessible from Home and the footer.
+4. **Which Thermy recording should lead?** Recommend building a campaign. Compare it with the run review for users who have already started a benchmark.
 
 - [ ] **Owner approved to build** — pending direct review. Record reviewer, date, decisions and any changes here before implementation.
 
@@ -395,3 +454,22 @@ Four fresh model readers repeated the questions on changed surfaces against the 
 | Phone tutorial · named provider examples and visible full copy at 390 px | Ollama and Anthropic H, charges and Pause H, baseline H. “I’d tap Copy Markdown for this tutorial and Copy all docs for the manual” H. | Pass. Keep the full copy inside Open on screens below 375 px. |
 
 All four still had low confidence about access from a phone. Verify how to reach Control before adding remote access instructions. The browser check also found a duplicate Pricing link in the footer. Removed it and verified one link at 320, 375, 390, 768 and 1440 px.
+
+### Light preview, app recordings and installation
+
+The owner removed the Linux hint from the hero. The setup section still explains where Control runs. The website stays light, with a tracking Thermy mark and a GitHub icon. API and Changelog moved into Docs, and the footer keeps Changelog. The Examples page leads with the full P100 case study. The feature comparison remains visible across all plans.
+
+Eight independent model readers saw only the relevant copy. This is directional role-play. Humans still need to check the real screens. H, M and L indicate confidence.
+
+| Surface and question | Reader’s words and confidence | Result and question back |
+| --- | --- | --- |
+| Desktop Home and setup · What do you need? Who decides? | “I’d need a Linux machine, Control, a CPU runner, and access to an AI model.” H. A separate judge M. Get started H. | Pass. Which models work, what does a run cost and can I check progress on my phone? |
+| Phone Home and setup · What hardware works? Where next? | “At first I assumed any device, then I understood I’d need Linux to start.” H. Judge M. “I’d tap Get started.” H. | Pass after setup. Can I start on a Mac? |
+| Plugins intro and first result · What can I add? | “I could add cloud GPUs, import papers, or change the interface.” H. Optional H. Install location M. | Pass. What does Thermite do on its own? |
+| Examples index · Which links show results? | “Case studies show what someone achieved, while Examples offer experiments I could try.” H. Brief versus YAML H. | Pass. Will it run on my laptop? GPU requirement L. |
+| P100 story opening and comparison · What do the ratios mean? | “The 3.9× compares against the original prototype, while 1.14× compares against Q3Floor.” H. 11 of 12 quality goals M. | Pass for the two comparisons. Which check failed and what happened to quality after tuning? Keep the miss visible in the full story. |
+| Superseded Thermy simulation · Who made the decision? | “The verdict was the judge’s decision to keep the previous version because the new one exceeded the error limit.” H. Replay H. | Understood the roles. Where does my data go? The owner requested actual app screens. Removed the simulated exchange. |
+| Thermy recordings, skills and permissions · Who judges? How do modes differ? | “The judge measures the result and decides. Thermy helps me understand the evidence.” H. “Auto delegates review to a second model and asks me if it’s unsure.” H. Ask and Yolo H. | Pass. Video versus interactive preview M. Labelled the recordings above the selector. Clarified what distinguishes a campaign from a run. How long does an approval last? |
+| Installation and optional runner · What goes where? What next? | “The first machine runs Control, PostgreSQL, NATS and a runner. An optional second Linux machine or Apple silicon Mac gets a runner.” H. Setup, join and next campaign H. | Pass. Cost L. Which version does the command install? Added release timing, the runner status check and an earlier hosted model cost warning. |
+
+The first installation draft used a downloaded script. The owner pointed to the published curl interface. Both setup and join now follow the documented commands, with Get started leading to installation and a separate first campaign. A browser check also caught replay after seeking to the end. The player now resets to the first frame when replaying.
