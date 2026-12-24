@@ -287,6 +287,7 @@ export const ReleaseRegistryEntryV1Schema = z.object({
   publishedAt: z.string().min(1),
   image: z.string().min(1),
   digest: z.string().min(1).optional(),
+  sourceTarballSha256: sha256Hex.optional(),
   minRunnerVersion: semverStr,
   notesUrl: z.string().min(1),
 });
@@ -430,3 +431,5 @@ export function resolveLatestControlVersion(
     latest !== null ? (releases.releases.find((r) => r.version === latest) ?? null) : null;
   return { channel, current: currentVersion, latest, updateAvailable, release };
 }
+
+export * from "./docs-manifest.ts";

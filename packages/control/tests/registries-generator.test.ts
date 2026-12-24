@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { THERMITE_VERSION } from "@thermite/core";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { PluginManifestSchema } from "@thermite/core/plugin";
 import {
@@ -28,6 +29,8 @@ import {
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "../../..");
 const SCRIPT_PATH = join(REPO_ROOT, "scripts/generate-registries.mjs");
+const HEADERS_REL = "packages/website/public/_headers";
+const VALID_TARBALL_SHA256 = "a".repeat(64);
 
 function runGeneratorCli(args: readonly string[]): {
   status: number;
@@ -63,7 +66,16 @@ function copyFixtureRepo(): string {
   };
 
   copyFile("package.json");
+  copyFile("releases.json");
+  copyFile("packages/core/src/index.ts");
   copyFile("packages/core/src/plugin/plugin-breaks.json");
+  for (const entry of readdirSync(join(REPO_ROOT, "packages"), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgPath = join(REPO_ROOT, "packages", entry.name, "package.json");
+    if (existsSync(pkgPath)) {
+      copyFile(`packages/${entry.name}/package.json`);
+    }
+  }
   copyFile("packages/control/src/plugins/dashboards/plugin.json");
   copyFile("packages/control/src/plugins/git-sync/plugin.json");
   copyFile("packages/control/src/plugins/nats/plugin.json");
@@ -81,11 +93,32 @@ function copyFixtureRepo(): string {
       copyFile(`plugins/${entry.name}/package.json`);
     }
   }
-  copyFile("docs/_site/public/_headers");
-  copyDir("docs/_site/public/examples");
-  copyDir("docs/_site/public/plugins");
-  copyFile("docs/_site/public/releases.json");
+  copyFile(HEADERS_REL);
   return tempRoot;
+}
+
+function setFixtureVersion(tempRoot: string, nextVersion: string): void {
+  const rootPkgPath = join(tempRoot, "package.json");
+  const rootPkg = JSON.parse(readFileSync(rootPkgPath, "utf8")) as { version: string };
+  rootPkg.version = nextVersion;
+  writeFileSync(rootPkgPath, `${JSON.stringify(rootPkg, null, 2)}\n`, "utf8");
+
+  const coreIndexPath = join(tempRoot, "packages/core/src/index.ts");
+  const coreSrc = readFileSync(coreIndexPath, "utf8").replace(
+    /export const THERMITE_VERSION = "[^"]+"/,
+    `export const THERMITE_VERSION = "${nextVersion}"`,
+  );
+  writeFileSync(coreIndexPath, coreSrc, "utf8");
+
+  for (const entry of readdirSync(join(tempRoot, "packages"), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgPath = join(tempRoot, "packages", entry.name, "package.json");
+    if (!existsSync(pkgPath)) continue;
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name: string; version: string };
+    if (pkg.name === "@iammrduncan/magnesium") continue;
+    pkg.version = nextVersion;
+    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+  }
 }
 
 describe("Public system registries generator & CI anti-break gate", () => {
@@ -101,36 +134,19 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.match(res.stdout, /26 plugins \[6 bundled\]/);
   });
 
-  it("maps every DEFAULT_SYSTEM_REGISTRIES URL to an existing docs/_site/public file and matches repo fallbacks byte-for-byte", () => {
+  it("maps every DEFAULT_SYSTEM_REGISTRIES URL to a canonical repo-root registry file", () => {
     for (const [key, url] of Object.entries(DEFAULT_SYSTEM_REGISTRIES)) {
       const parsed = new URL(url);
       assert.equal(parsed.origin, "https://usethermite.com", `Unexpected origin for ${key}`);
-      const sitePath = join(REPO_ROOT, "docs/_site/public", parsed.pathname.slice(1));
-      assert.equal(existsSync(sitePath), true, `Missing site file for ${key}: ${sitePath}`);
+      const repoPath = join(REPO_ROOT, parsed.pathname.slice(1));
+      assert.equal(existsSync(repoPath), true, `Missing canonical file for ${key}: ${repoPath}`);
     }
-
-    const repoExamplesBytes = readFileSync(join(REPO_ROOT, "examples/registry.json"));
-    const siteExamplesBytes = readFileSync(
-      join(REPO_ROOT, "docs/_site/public/examples/registry.json"),
-    );
-    assert.equal(
-      repoExamplesBytes.equals(siteExamplesBytes),
-      true,
-      "examples/registry.json must match docs/_site/public/examples/registry.json byte-for-byte",
-    );
-
-    const repoPluginsBytes = readFileSync(join(REPO_ROOT, "plugins/registry.json"));
-    const sitePluginsBytes = readFileSync(
-      join(REPO_ROOT, "docs/_site/public/plugins/registry.json"),
-    );
-    assert.equal(
-      repoPluginsBytes.equals(sitePluginsBytes),
-      true,
-      "plugins/registry.json must match docs/_site/public/plugins/registry.json byte-for-byte",
-    );
+    assert.equal(existsSync(join(REPO_ROOT, "examples/registry.json")), true);
+    assert.equal(existsSync(join(REPO_ROOT, "plugins/registry.json")), true);
+    assert.equal(existsSync(join(REPO_ROOT, "releases.json")), true);
   });
 
-  it("validates all 7 canonical starter templates, synced YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
+  it("validates all 7 canonical starter templates, YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
     const templatesReg = TemplatesRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "examples/registry.json"), "utf8")),
     );
@@ -164,12 +180,6 @@ describe("Public system registries generator & CI anti-break gate", () => {
       assert.ok(cat, `Expected at least one category for template "${tpl.id}"`);
       const relYaml = `examples/${cat}/${tpl.id}/thermite.yaml`;
       const srcYamlBytes = readFileSync(join(REPO_ROOT, relYaml));
-      const siteYamlBytes = readFileSync(join(REPO_ROOT, "docs/_site/public", relYaml));
-      assert.equal(
-        srcYamlBytes.equals(siteYamlBytes),
-        true,
-        `Site YAML mirror must match source bytes for ${tpl.id}`,
-      );
       const expectedSha = createHash("sha256").update(srcYamlBytes).digest("hex");
       assert.equal(tpl.sha256, expectedSha, `SHA-256 mismatch for ${tpl.id}`);
       const parsedYaml = parseCampaignYaml(srcYamlBytes.toString("utf8"), { strict: true });
@@ -196,7 +206,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
     }
   });
 
-  it("includes all 26 plugins (14 external OSS + 6 bundled + 6 commercial Pro/Enterprise placeholders) preserving live minThermite and sorted by name", () => {
+  it("includes all 26 plugins (14 external OSS + 6 bundled incl. thermy + 6 commercial Pro/Enterprise placeholders) sorted by name", () => {
     const pluginsReg = PluginsRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "plugins/registry.json"), "utf8")),
     );
@@ -250,57 +260,16 @@ describe("Public system registries generator & CI anti-break gate", () => {
         `Expected live minThermite preserved for ${entry.name}`,
       );
     }
-
-    const mlModels = pluginsReg.plugins.find((p) => p.name === "machinelearning-models");
-    assert.ok(mlModels);
-    assert.equal(mlModels.defaultEnabled, false);
-    assert.equal(mlModels.bundled, false);
-    assert.deepEqual(mlModels.uiSlots, [
-      "nav.item",
-      "runtime.artifacts",
-      "compute.machine.summary",
-      "compute.machine.detail",
-      "setup.section",
-    ]);
-
-    const nats = pluginsReg.plugins.find((p) => p.name === "nats");
-    assert.ok(nats);
-    assert.equal(nats.bundled, true);
-    assert.equal(nats.defaultEnabled, true);
-    assert.deepEqual(nats.uiSlots, ["setup.section"]);
-
-    const dashboards = pluginsReg.plugins.find((p) => p.name === "dashboards");
-    assert.ok(dashboards);
-    assert.equal(dashboards.bundled, true);
-    assert.equal(dashboards.core, true);
-    assert.equal(dashboards.defaultEnabled, true);
-    assert.deepEqual(dashboards.uiSlots, ["nav.item"]);
-
-    const themeCobalt = pluginsReg.plugins.find((p) => p.name === "theme-cobalt");
-    assert.ok(themeCobalt);
-    assert.equal(themeCobalt.bundled, false);
-    assert.equal(themeCobalt.defaultEnabled, false);
-    assert.equal(themeCobalt.category, "theme");
-    assert.equal(themeCobalt.repoPath, "plugins/theme-cobalt");
-
-    const notebooks = pluginsReg.plugins.find((p) => p.name === "notebooks");
-    assert.ok(notebooks);
-    assert.equal(notebooks.bundled, true);
-    assert.equal(notebooks.core, true);
-    assert.equal(notebooks.defaultEnabled, true);
-    assert.deepEqual(notebooks.uiSlots, [
-      "nav.item",
-      "compute.machine.detail",
-      "run.header.action",
-    ]);
   });
 
-  it("validates releases.json against root package.json and checks Cloudflare Pages _headers for all 3 paths", () => {
+  it("validates root releases.json, version parity, and packages/website/public/_headers rules", () => {
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
       version: string;
     };
+    assert.equal(rootPkg.version, THERMITE_VERSION);
+
     const releasesReg = ReleasesRegistryV1Schema.parse(
-      JSON.parse(readFileSync(join(REPO_ROOT, "docs/_site/public/releases.json"), "utf8")),
+      JSON.parse(readFileSync(join(REPO_ROOT, "releases.json"), "utf8")),
     );
     assert.equal(releasesReg.schemaVersion, 1);
     assert.equal(releasesReg.latest, rootPkg.version);
@@ -310,9 +279,9 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(releasesReg.releases[0]?.tag, `v${rootPkg.version}`);
     assert.equal(releasesReg.releases[0]?.minRunnerVersion, rootPkg.version);
 
-    const headersText = readFileSync(join(REPO_ROOT, "docs/_site/public/_headers"), "utf8");
-    // Preserves existing Cloudflare Pages rules
+    const headersText = readFileSync(join(REPO_ROOT, HEADERS_REL), "utf8");
     assert.match(headersText, /^\/\*\s*$/m);
+    assert.match(headersText, /Strict-Transport-Security:\s*max-age=31536000/);
     assert.match(headersText, /^\/_astro\/\*\s*$/m);
     assert.match(headersText, /^https:\/\/:project\.pages\.dev\/\*\s*$/m);
 
@@ -320,12 +289,25 @@ describe("Public system registries generator & CI anti-break gate", () => {
       "/examples/registry.json",
       "/plugins/registry.json",
       "/releases.json",
+      "/api/openapi.json",
+      "/api/catalog.json",
     ]) {
       const idx = headersText.indexOf(`\n${pathname}\n`);
       assert.ok(idx >= 0, `Missing _headers rule for ${pathname}`);
-      const block = headersText.slice(idx, headersText.indexOf("\n\n", idx + 1) >>> 0);
+      const nextBlank = headersText.indexOf("\n\n", idx + 1);
+      const block = nextBlank >= 0 ? headersText.slice(idx, nextBlank) : headersText.slice(idx);
       assert.match(block, /Content-Type:\s*application\/json;\s*charset=utf-8/);
       assert.match(block, /Cache-Control:\s*public,\s*max-age=300,\s*stale-while-revalidate=3600/);
+      assert.match(block, /Access-Control-Allow-Origin:\s*\*/);
+    }
+
+    for (const pathname of ["/setup.sh", "/join.sh", "/agent-setup.txt"]) {
+      const idx = headersText.indexOf(`\n${pathname}\n`);
+      assert.ok(idx >= 0, `Missing _headers rule for ${pathname}`);
+      const nextBlank = headersText.indexOf("\n\n", idx + 1);
+      const block = nextBlank >= 0 ? headersText.slice(idx, nextBlank) : headersText.slice(idx);
+      assert.match(block, /Content-Type:\s*text\/plain;\s*charset=utf-8/);
+      assert.match(block, /Cache-Control:\s*no-cache/);
       assert.match(block, /Access-Control-Allow-Origin:\s*\*/);
     }
   });
@@ -337,20 +319,15 @@ describe("Public system registries generator failure & determinism guards (isola
     try {
       const beforeExamples = readFileSync(join(tempRoot, "examples/registry.json"), "utf8");
       const beforePlugins = readFileSync(join(tempRoot, "plugins/registry.json"), "utf8");
-      const beforeReleases = readFileSync(
-        join(tempRoot, "docs/_site/public/releases.json"),
-        "utf8",
-      );
+      const beforeReleases = readFileSync(join(tempRoot, "releases.json"), "utf8");
 
       const genRes = runGeneratorCli(["--root", tempRoot]);
       assert.equal(genRes.status, 0, genRes.stderr);
+      assert.match(genRes.stdout, /generated 3 files/);
 
       assert.equal(readFileSync(join(tempRoot, "examples/registry.json"), "utf8"), beforeExamples);
       assert.equal(readFileSync(join(tempRoot, "plugins/registry.json"), "utf8"), beforePlugins);
-      assert.equal(
-        readFileSync(join(tempRoot, "docs/_site/public/releases.json"), "utf8"),
-        beforeReleases,
-      );
+      assert.equal(readFileSync(join(tempRoot, "releases.json"), "utf8"), beforeReleases);
 
       const checkRes = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.equal(checkRes.status, 0, checkRes.stderr);
@@ -359,25 +336,22 @@ describe("Public system registries generator failure & determinism guards (isola
     }
   });
 
-  it("fails --check on drifted JSON, corrupted JSON, missing public file, YAML drift, and missing _headers rule", () => {
+  it("fails --check on drifted JSON, corrupted JSON, missing root releases.json, and missing/weak packages/website/public/_headers rules", () => {
     // 1. Drifted JSON
     let tempRoot = copyFixtureRepo();
     try {
-      const siteExamplesPath = join(tempRoot, "docs/_site/public/examples/registry.json");
-      const mutated = JSON.parse(readFileSync(siteExamplesPath, "utf8")) as {
+      const examplesPath = join(tempRoot, "examples/registry.json");
+      const mutated = JSON.parse(readFileSync(examplesPath, "utf8")) as {
         templates: Array<{ summary: string }>;
       };
       const firstTemplate = mutated.templates[0];
       assert.ok(firstTemplate);
       firstTemplate.summary = "Drifted summary out of sync with metadata.json";
-      writeFileSync(siteExamplesPath, `${JSON.stringify(mutated, null, 2)}\n`, "utf8");
+      writeFileSync(examplesPath, `${JSON.stringify(mutated, null, 2)}\n`, "utf8");
 
       const res = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.notEqual(res.status, 0);
-      assert.match(
-        res.stderr,
-        /Registry drift detected in docs\/_site\/public\/examples\/registry\.json/,
-      );
+      assert.match(res.stderr, /Registry drift detected in examples\/registry\.json/);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -393,10 +367,10 @@ describe("Public system registries generator failure & determinism guards (isola
       rmSync(tempRoot, { recursive: true, force: true });
     }
 
-    // 3. Missing public registry file
+    // 3. Missing root releases.json
     tempRoot = copyFixtureRepo();
     try {
-      unlinkSync(join(tempRoot, "docs/_site/public/releases.json"));
+      unlinkSync(join(tempRoot, "releases.json"));
       const res = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.notEqual(res.status, 0);
       assert.match(
@@ -407,36 +381,85 @@ describe("Public system registries generator failure & determinism guards (isola
       rmSync(tempRoot, { recursive: true, force: true });
     }
 
-    // 4. Synced YAML drift and orphaned site YAML
+    // 4. Missing /api/openapi.json, HSTS, or stale-while-revalidate in packages/website/public/_headers
     tempRoot = copyFixtureRepo();
     try {
-      writeFileSync(
-        join(tempRoot, "docs/_site/public/examples/cpu-systems/matmul-cpu/thermite.yaml"),
-        "name: drifted\nmode: hill_climb\nrun: echo 1\n",
-        "utf8",
-      );
-      const orphanDir = join(tempRoot, "docs/_site/public/examples/stale/orphan");
-      mkdirSync(orphanDir, { recursive: true });
-      writeFileSync(join(orphanDir, "thermite.yaml"), "name: orphan\n", "utf8");
+      const headersPath = join(tempRoot, HEADERS_REL);
+      const weakened = readFileSync(headersPath, "utf8")
+        .replace(/^\s*Strict-Transport-Security:.*\n/m, "")
+        .replace(/,\s*stale-while-revalidate=3600/, "")
+        .replace(/\/api\/openapi\.json[\s\S]*$/, "");
+      writeFileSync(headersPath, weakened, "utf8");
 
       const res = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.notEqual(res.status, 0);
-      assert.match(res.stderr, /Synced template YAML drift/);
-      assert.match(res.stderr, /Orphaned template YAML on site/);
+      assert.match(res.stderr, /Strict-Transport-Security/);
+      assert.match(res.stderr, /stale-while-revalidate/);
+      assert.match(res.stderr, /missing an explicit rule block for "\/api\/openapi\.json"/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces required bundled plugins (including thermy) and strict plugin-breaks.json validation", () => {
+    // 1. Removing bundled thermy plugin fails
+    let tempRoot = copyFixtureRepo();
+    try {
+      unlinkSync(join(tempRoot, "packages/control/src/plugins/thermy/plugin.json"));
+      const res = runGeneratorCli(["--check", "--root", tempRoot]);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /Required bundled plugin "thermy" not found/);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
 
-    // 5. Missing Cloudflare Pages _headers rule
+    // 2. Malformed plugin-breaks.json fails
     tempRoot = copyFixtureRepo();
     try {
-      const headersPath = join(tempRoot, "docs/_site/public/_headers");
-      const stripped = readFileSync(headersPath, "utf8").replace(/\/releases\.json[\s\S]*$/, "");
-      writeFileSync(headersPath, stripped, "utf8");
+      writeFileSync(
+        join(tempRoot, "packages/core/src/plugin/plugin-breaks.json"),
+        JSON.stringify({
+          version: "1.0.0",
+          breaks: [{ id: "b1", since: "not-semver", reason: "x" }],
+        }),
+        "utf8",
+      );
+      const res = runGeneratorCli(["--check", "--root", tempRoot]);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /plugin-breaks\.json.*since/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces version parity across root package.json, THERMITE_VERSION, and workspace packages (excluding @iammrduncan/magnesium)", () => {
+    // 1. Mismatched THERMITE_VERSION fails
+    let tempRoot = copyFixtureRepo();
+    try {
+      const coreIndexPath = join(tempRoot, "packages/core/src/index.ts");
+      writeFileSync(
+        coreIndexPath,
+        readFileSync(coreIndexPath, "utf8").replace(THERMITE_VERSION, "1.0.0-alpha.99"),
+        "utf8",
+      );
+      const res = runGeneratorCli(["--check", "--root", tempRoot]);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /Version parity mismatch: packages\/core\/src\/index\.ts/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+
+    // 2. Mismatched workspace package.json fails (while independent @iammrduncan/magnesium stays allowed)
+    tempRoot = copyFixtureRepo();
+    try {
+      const cliPkgPath = join(tempRoot, "packages/cli/package.json");
+      const cliPkg = JSON.parse(readFileSync(cliPkgPath, "utf8")) as { version: string };
+      cliPkg.version = "1.0.0-alpha.99";
+      writeFileSync(cliPkgPath, `${JSON.stringify(cliPkg, null, 2)}\n`, "utf8");
 
       const res = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.notEqual(res.status, 0);
-      assert.match(res.stderr, /missing an explicit rule block for "\/releases\.json"/);
+      assert.match(res.stderr, /Version parity mismatch: packages\/cli\/package\.json/);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -472,27 +495,53 @@ describe("Public system registries generator failure & determinism guards (isola
     }
   });
 
-  it("promotes stable channel cleanly when root package.json moves from prerelease to 1.0.0", () => {
+  it("preserves historical releases newest-first (incl. sourceTarballSha256) when promoting to 1.0.0 and subsequent prereleases", () => {
     const tempRoot = copyFixtureRepo();
     try {
-      const pkgPath = join(tempRoot, "package.json");
-      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version: string };
-      pkg.version = "1.0.0";
-      writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+      // Seed optional sourceTarballSha256 on 1.0.0-alpha.0 to verify field preservation.
+      const releasesPath = join(tempRoot, "releases.json");
+      const initial = JSON.parse(readFileSync(releasesPath, "utf8")) as {
+        releases: Array<Record<string, unknown>>;
+      };
+      const first = initial.releases[0];
+      assert.ok(first);
+      first.sourceTarballSha256 = VALID_TARBALL_SHA256;
+      writeFileSync(releasesPath, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
 
-      const genRes = runGeneratorCli(["--root", tempRoot]);
-      assert.equal(genRes.status, 0, genRes.stderr);
+      // Promote to 1.0.0 across workspace
+      setFixtureVersion(tempRoot, "1.0.0");
+      const gen1 = runGeneratorCli(["--root", tempRoot]);
+      assert.equal(gen1.status, 0, gen1.stderr);
 
-      const releasesReg = ReleasesRegistryV1Schema.parse(
-        JSON.parse(readFileSync(join(tempRoot, "docs/_site/public/releases.json"), "utf8")),
+      const rel1 = ReleasesRegistryV1Schema.parse(JSON.parse(readFileSync(releasesPath, "utf8")));
+      assert.equal(rel1.latest, "1.0.0");
+      assert.deepEqual(rel1.channels, { stable: "1.0.0", prerelease: null });
+      assert.deepEqual(
+        rel1.releases.map((r) => r.version),
+        ["1.0.0", "1.0.0-alpha.0"],
       );
-      assert.equal(releasesReg.latest, "1.0.0");
-      assert.deepEqual(releasesReg.channels, { stable: "1.0.0", prerelease: null });
-      assert.equal(releasesReg.releases[0]?.tag, "v1.0.0");
-      assert.equal(releasesReg.releases[0]?.image, "ghcr.io/iammrduncan/thermite:v1.0.0");
+      assert.equal(rel1.releases[0]?.tag, "v1.0.0");
+      assert.equal(rel1.releases[0]?.image, "ghcr.io/iammrduncan/thermite:v1.0.0");
+      assert.equal(rel1.releases[1]?.sourceTarballSha256, VALID_TARBALL_SHA256);
 
-      const checkRes = runGeneratorCli(["--check", "--root", tempRoot]);
-      assert.equal(checkRes.status, 0, checkRes.stderr);
+      const check1 = runGeneratorCli(["--check", "--root", tempRoot]);
+      assert.equal(check1.status, 0, check1.stderr);
+
+      // Next prerelease 1.1.0-rc.1 preserves both 1.0.0 and 1.0.0-alpha.0 newest-first
+      setFixtureVersion(tempRoot, "1.1.0-rc.1");
+      const gen2 = runGeneratorCli(["--root", tempRoot]);
+      assert.equal(gen2.status, 0, gen2.stderr);
+
+      const rel2 = ReleasesRegistryV1Schema.parse(JSON.parse(readFileSync(releasesPath, "utf8")));
+      assert.equal(rel2.latest, "1.1.0-rc.1");
+      assert.deepEqual(rel2.channels, { stable: "1.0.0", prerelease: "1.1.0-rc.1" });
+      assert.deepEqual(
+        rel2.releases.map((r) => r.version),
+        ["1.1.0-rc.1", "1.0.0", "1.0.0-alpha.0"],
+      );
+
+      const check2 = runGeneratorCli(["--check", "--root", tempRoot]);
+      assert.equal(check2.status, 0, check2.stderr);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

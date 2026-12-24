@@ -75,7 +75,8 @@ function spec(raw: S): Flags {
 }
 type DefRow = readonly [S, S, number, Fn, (readonly S[])?];
 function defCmd([hdr, flagStr, maxPos, fn, req]: DefRow): ErgonomicCommand {
-  const [pStr = "", posUse = "", summary = ""] = hdr.split("|");
+  const [pStr = "", posUse = "", ...summaryParts] = hdr.split("|");
+  const summary = summaryParts.join("|");
   const [path, flags] = [pStr.split(" "), spec(flagStr)];
   const usage = `thermite ${pStr}${posUse ? ` ${posUse}` : ""}${flagStr ? " [flags]" : ""}`;
   const run = async (args: readonly S[], ctx: CliContext) => {
@@ -1462,7 +1463,7 @@ const ROWS: readonly DefRow[] = [
     logsTailCmd,
   ],
   [
-    "explorer export||Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV.",
+    "explorer export||Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (up to 1,000 rows in OSS; up to 50,000 rows / 100 MiB and --include-payloads with Pro distill-sft).",
     EXPLORER_EXPORT_FLG,
     0,
     explorerExportCmd,

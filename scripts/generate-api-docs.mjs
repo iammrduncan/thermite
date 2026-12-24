@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
 // Generates docs/reference/api-mcp-cli.md deterministically from @thermite/core/api
-// (CORE_ACTIONS) and @thermite/control (buildApiCatalog).
+// (CORE_ACTIONS, API_RESOURCE_GROUPS), @thermite/control (buildApiCatalog), and
+// @thermite/cli (ERGONOMIC_CLI_COMMANDS).
 //
 // Usage:
 //   node --experimental-strip-types scripts/generate-api-docs.mjs
@@ -10,8 +11,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ERGONOMIC_CLI_COMMANDS } from "@thermite/cli";
 import { buildApiCatalog } from "@thermite/control";
-import { CORE_ACTIONS } from "@thermite/core/api";
+import { API_RESOURCE_GROUPS, CORE_ACTIONS } from "@thermite/core/api";
 
 /** @typedef {import("@thermite/control").CatalogActionEntry} CatalogActionEntry */
 /** @typedef {import("@thermite/control").CoverageKey} CoverageKey */
@@ -19,27 +21,6 @@ import { CORE_ACTIONS } from "@thermite/core/api";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT_PATH = resolve(REPO_ROOT, "docs/reference/api-mcp-cli.md");
-
-const RESOURCE_ORDER = [
-  "campaigns",
-  "runs",
-  "events",
-  "attempts",
-  "promotions",
-  "needs",
-  "machines",
-  "kb",
-  "settings",
-  "providers",
-  "tokens",
-  "plugins",
-  "terminal",
-  "samples",
-  "templates",
-  "system",
-  "explorer",
-  "analytics",
-];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */
 const PROFILE_META = [
@@ -87,152 +68,55 @@ const PROFILE_META = [
   },
 ];
 
-/** @type {readonly { command: string; usage: string; layer: string; summary: string }[]} */
-const ERGONOMIC_CLI_COMMANDS = [
-  {
-    command: "init",
-    usage:
-      "thermite init [--template <id>] [--mode hill_climb|goal|research] [--name <name>] [--out <file>] [--force]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Scaffold a starter `thermite.yaml` campaign manifest from a curated template (`--template <id>`) or minimal mode scaffold.",
-  },
-  {
-    command: "run",
-    usage:
-      "thermite run [file] [--dry-run] [--name <name>] [--repo-url <url>] [--no-live] [--machine-ids <ids>] [--provider <id>] [--model <id>] [--effort <level>]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Validate, dry-run, or create and start a campaign run from `thermite.yaml` (with optional per-run provider, model, and effort overrides).",
-  },
-  {
-    command: "edit",
-    usage:
-      "thermite edit <runId> [--yaml <file|->] [--editable-paths <glob,...>] [--apply-mode next_attempt|apply_now] [--confirm-comparability-break] [--calibrate-aa] [--resume] [--resolve-blocking-needs] [--dry-run] [--reason <text>] [--json]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Inspect and edit a run's per-run campaign manifest in place (interactive `$VISUAL`/`$EDITOR` with `--dry-run` diff preview, or non-interactive flags/stdin with `expectedRevision` CAS and paused-run recovery).",
-  },
-  {
-    command: "status",
-    usage: "thermite status [--json] [--url <url>] [--token <tok>]",
-    layer: "CLI / Host",
-    summary:
-      "Show Control health, active runs, open needs, and enrolled compute machines (host wrapper forwards `--json`/`--url`/`--token` to Node CLI).",
-  },
-  {
-    command: "pull",
-    usage: "thermite pull <runId> [--since <commit>] [--out <file.bundle>]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Fetch an incremental Git bundle of champion commits from Control's `git-sync` mirror.",
-  },
-  {
-    command: "explorer export",
-    usage:
-      "thermite explorer export [--format jsonl|csv] [--query <q>] [--run <runId>] [--since <ms|iso>] [--until <ms|iso>] [--include-payloads] [--out <file>] [--json]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (up to 50,000 rows / 100 MiB) to stdout or `--out`.",
-  },
-  {
-    command: "machine token",
-    usage: "thermite machine token --label <label> [--ttl <seconds>]",
-    layer: "CLI (`packages/cli`)",
-    summary: "Mint a single-use runner join token and print the copyable `thermite join` command.",
-  },
-  {
-    command: "join",
-    usage:
-      "thermite join [<controlUrl> --token <tok> | --pair <tok>] [--name <label>] [--wall container|host] [--devices <id>] [--via auto|direct|tailscale|wireguard|webrtc] [--config-dir <dir>] [--skip-service]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Run preflight, probe hardware devices, mint a local Ed25519 NKey, enroll a runner (directly or via P2P pairing, respecting `--wall`, `--devices`, and `--via`), and write its OS service file.",
-  },
-  {
-    command: "pair",
-    usage:
-      "thermite pair [<pairToken>] [--name <label>] [--wall container|host] [--devices <id>] [--via auto|direct|tailscale|wireguard|webrtc] [--config-dir <dir>] [--skip-service]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Pair a compute runner with Control via P2P (`p2p-webrtc` / `net-wireguard`) using a pairing token.",
-  },
-  {
-    command: "detect-devices",
-    usage: "thermite detect-devices [--json]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Probe local host hardware devices (`cpu`, `cuda`, `metal`) and wall mode without enrolling.",
-  },
-  {
-    command: "plugin",
-    usage: "thermite plugin [list | <action> [args] [flags]]",
-    layer: "CLI (`packages/cli`)",
-    summary:
-      "Discover and invoke actions registered dynamically by loaded Control plugins via `/v1/catalog.json` (also supports `plugin-call` and direct `thermite <group> <subcommand>` dispatch).",
-  },
-  {
-    command: "leave",
-    usage: "thermite leave [--retire] [--machine-id <id>] [--config-dir <dir>]",
-    layer: "CLI (`packages/cli`)",
-    summary: "Remove local runner credentials and optionally retire the machine on Control.",
-  },
-  {
-    command: "runner",
-    usage:
-      "thermite runner [--config-dir <dir>] [--work-dir <dir>] [--wall container|host] [--heartbeat-ms <ms>]",
-    layer: "CLI / Daemon",
-    summary:
-      "Run the enrolled hardware runner daemon (reads `THERMITE_RUNNER_{CONFIG_DIR,WORK_DIR,WALL,HEARTBEAT_MS}`; invoked by `systemd` on Linux and `launchd` on macOS).",
-  },
-  {
-    command: "up",
-    usage: "thermite up [--compose-file <path>] [--runtime docker|podman] [--dry-run]",
-    layer: "CLI / Host",
-    summary:
-      "Bootstrap authenticated NATS NKeys/`users.conf` (`thermite-control --init-nats-config`) on host installs and start the 3-service Compose stack (`control`, `nats`, `db`).",
-  },
-  {
-    command: "down",
-    usage: "thermite down [--volumes] [--compose-file <path>] [--runtime docker|podman]",
-    layer: "CLI / Host",
-    summary: "Stop the Thermite Compose stack (preserving volumes unless `--volumes` is passed).",
-  },
-  {
-    command: "logs",
-    usage: "thermite logs [service] [--follow] [--tail <n>]",
-    layer: "CLI / Host",
-    summary: "Inspect container logs for `control`, `nats`, or `db`.",
-  },
-  {
-    command: "update",
-    usage: "thermite update [version]",
-    layer: "CLI / Host",
-    summary:
-      "Snapshot PostgreSQL, pull and start the target release, wait for `/v1/health`, and automatically roll back on failure.",
-  },
-  {
-    command: "backup",
-    usage: "thermite backup [--out <file.sql|file.sql.gz> | <file.sql|file.sql.gz>]",
-    layer: "CLI / Host",
-    summary:
-      "Write an atomic `0600` PostgreSQL logical dump (`pg_dump`) of the Control database, plus a companion `<name>.thermy.sql.gz` (or `<name>.thermy.sql`) archive (`--clean --if-exists`) when Thermy's `thermy_fxbot` database is enabled.",
-  },
-  {
-    command: "restore",
-    usage: "thermite restore [--in <file.sql|file.sql.gz> | <file.sql|file.sql.gz>]",
-    layer: "CLI / Host",
-    summary:
-      "Restore the Control PostgreSQL database from a SQL dump (`psql -v ON_ERROR_STOP=1`), automatically ensuring `thermy_fxbot` exists and restoring its companion `<name>.thermy.sql.gz` (or `<name>.thermy.sql`) archive when present.",
-  },
+const HOST_BRIDGE_CLI_COMMANDS = new Set([
+  "status",
+  "up",
+  "down",
+  "logs",
+  "update",
+  "backup",
+  "restore",
+]);
+
+/**
+ * Host-only lifecycle commands provided exclusively by the `deploy/thermite` wrapper
+ * installed to `/usr/local/bin/thermite` by `setup.sh`.
+ * @type {readonly { command: string; usage: string; layer: string; summary: string }[]}
+ */
+export const HOST_WRAPPER_COMMANDS = [
   {
     command: "apply",
     usage: "thermite apply",
     layer: "Host (`deploy/thermite`)",
     summary:
-      "Atomically move and process validated JSON control requests in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (`O_NOFOLLOW`; triggered by `thermite-control.path` for automated or future UI-initiated updates).",
+      "Atomically process validated JSON control requests (`update`, `backup`, `enroll-local-runner`) in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (`O_NOFOLLOW`; triggered by `thermite-control.path`).",
+  },
+  {
+    command: "rotate-key",
+    usage: "thermite rotate-key [--force]",
+    layer: "Host (`deploy/thermite`)",
+    summary:
+      "Safely rotate `/etc/thermite/secret.key` (pass `--force` when encrypted secrets already exist).",
+  },
+  {
+    command: "uninstall",
+    usage: "thermite uninstall [--purge]",
+    layer: "Host (`deploy/thermite`)",
+    summary:
+      "Stop Thermite services and remove service units safely with canonical path guards (pass `--purge` to also remove data and config directories).",
   },
 ];
+
+/**
+ * Resolves the display layer label for an ergonomic command exported from `@thermite/cli`.
+ * @param {string} command
+ * @returns {string}
+ */
+function resolveCliLayer(command) {
+  if (command === "runner") return "CLI / Daemon";
+  if (HOST_BRIDGE_CLI_COMMANDS.has(command)) return "CLI / Host";
+  return "CLI (`packages/cli`)";
+}
 
 /**
  * @param {unknown} v
@@ -319,6 +203,15 @@ export function generateApiDocsMarkdown() {
     summary.totalActions === 0
       ? 0
       : Math.round((summary.mcpExposedCount / summary.totalActions) * 100);
+  const cliCommandRows = [
+    ...ERGONOMIC_CLI_COMMANDS.map((row) => ({
+      command: row.command,
+      usage: row.usage,
+      layer: resolveCliLayer(row.command),
+      summary: row.summary,
+    })),
+    ...HOST_WRAPPER_COMMANDS,
+  ];
 
   /** @type {string[]} */
   const out = [];
@@ -346,6 +239,7 @@ export function generateApiDocsMarkdown() {
   );
   out.push(`| Special non-MCP endpoints | **${summary.nonMcpEndpoints}** |`);
   out.push(`| First-class ergonomic CLI commands | **${ERGONOMIC_CLI_COMMANDS.length}** |`);
+  out.push(`| Host wrapper lifecycle commands | **${HOST_WRAPPER_COMMANDS.length}** |`);
   out.push("");
 
   // 2. Policy Profile Coverage Matrix
@@ -403,9 +297,13 @@ export function generateApiDocsMarkdown() {
     grouped.set(action.group, bucket);
   }
 
+  /** @type {string[]} */
+  const canonicalOrder = API_RESOURCE_GROUPS.map((g) => g.id);
+  /** @type {Set<string>} */
+  const canonicalSet = new Set(canonicalOrder);
   const orderedGroups = [
-    ...RESOURCE_ORDER.filter((g) => grouped.has(g)),
-    ...[...grouped.keys()].filter((g) => !RESOURCE_ORDER.includes(g)).sort(),
+    ...canonicalOrder.filter((g) => grouped.has(g)),
+    ...[...grouped.keys()].filter((g) => !canonicalSet.has(g)).sort(),
   ];
 
   for (const group of orderedGroups) {
@@ -443,8 +341,10 @@ export function generateApiDocsMarkdown() {
   }
   out.push("");
 
-  // 5. First-Class Ergonomic CLI Commands
-  out.push(`## First-Class Ergonomic CLI Commands (${ERGONOMIC_CLI_COMMANDS.length})`);
+  // 5. First-Class Ergonomic CLI & Host Wrapper Commands
+  out.push(
+    `## First-Class Ergonomic CLI & Host Commands (${ERGONOMIC_CLI_COMMANDS.length} CLI + ${HOST_WRAPPER_COMMANDS.length} Host)`,
+  );
   out.push("");
   out.push(
     `In addition to auto-generating commands for all ${summary.totalActions} Core actions, the \`thermite\` CLI (\`packages/cli\`) and host lifecycle wrapper (\`deploy/thermite\`, installed to \`/usr/local/bin/thermite\` by \`setup.sh\`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass \`--json\` to CLI commands for machine-readable output.`,
@@ -452,14 +352,14 @@ export function generateApiDocsMarkdown() {
   out.push("");
   out.push("| Command | Usage | Layer | Purpose |");
   out.push("| --- | --- | --- | --- |");
-  for (const row of ERGONOMIC_CLI_COMMANDS) {
+  for (const row of cliCommandRows) {
     out.push(
       `| **\`thermite ${row.command}\`** | \`${escCell(row.usage)}\` | ${row.layer} | ${escCell(row.summary)} |`,
     );
   }
   out.push("");
   out.push(
-    "Host installs provisioned by `setup.sh` also expose `thermite rotate-key` (secret key rotation guidance/checks) and `thermite uninstall [--purge]` (with canonical path safety guards) via `/usr/local/bin/thermite`, and use `thermite-control --init-nats-config` before first NATS startup so `nats` never starts unauthenticated.",
+    "Host installs provisioned by `setup.sh` bootstrap authenticated NATS credentials via `thermite-control --init-nats-config` before first NATS startup so `nats` never starts unauthenticated, and back up/restore both the Control PostgreSQL database and companion Thermy `thermy_fxbot` database when enabled.",
   );
   out.push("");
 

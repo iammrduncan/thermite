@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // @ts-check
 // Deterministic generator and CI anti-break gate for Thermite v1 public system registries:
-//   - Templates: examples/registry.json <-> docs/_site/public/examples/registry.json (+ synced YAML)
-//   - Plugins:   plugins/registry.json  <-> docs/_site/public/plugins/registry.json
-//   - Releases:  docs/_site/public/releases.json
-//   - Headers:   docs/_site/public/_headers
+//   - Templates: examples/registry.json
+//   - Plugins:   plugins/registry.json (incl. plugin-breaks.json validation & all 6 bundled plugins)
+//   - Releases:  releases.json (repo root, preserving release history newest-first + version parity)
+//   - Headers:   packages/website/public/_headers
 //
 // Usage:
 //   node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/generate-registries.mjs
@@ -13,15 +13,19 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseCampaignYaml } from "@thermite/core/campaign";
-import { PluginManifestSchema } from "@thermite/core/plugin";
+import { PluginManifestSchema, SEMVER_RE } from "@thermite/core/plugin";
 import {
   CommercialPluginsCatalogV1Schema,
+  compareSemver,
   DEFAULT_SYSTEM_REGISTRIES,
+  isPrereleaseVersion,
   PluginsRegistryV1Schema,
+  ReleaseRegistryEntryV1Schema,
   ReleasesRegistryV1Schema,
+  SHA256_HEX_RE,
   TemplatesRegistryV1Schema,
 } from "@thermite/core/registries";
 
@@ -37,12 +41,25 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = resolve(dirname(SCRIPT_PATH), "..");
 
 export const SITE_ORIGIN = "https://usethermite.com";
-export const SITE_PUBLIC_DIR_REL = "docs/_site/public";
-export const HEADERS_REL = `${SITE_PUBLIC_DIR_REL}/_headers`;
+export const HEADERS_REL = "packages/website/public/_headers";
+export const RELEASES_REGISTRY_REL = "releases.json";
+
+/** Matches `BUILTIN_BUNDLED_PLUGIN_SLUGS` in `packages/control/src/plugins/loader.ts`. */
+export const REQUIRED_BUNDLED_PLUGINS = [
+  "git-sync",
+  "nats",
+  "dashboards",
+  "notebooks",
+  "thermy",
+  "web",
+];
+
+const INDEPENDENT_VERSION_PACKAGES = new Set(["@iammrduncan/magnesium"]);
 
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const OCI_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
+const THERMITE_VERSION_CONST_RE = /export\s+const\s+THERMITE_VERSION\s*=\s*"([^"]+)"/;
 const BIOME_LINE_WIDTH = 100;
 
 /** Static Git-mode tags are banned by locked Decision #7 / §3.6 (live Git preflight decides mode). */
@@ -230,13 +247,119 @@ function listSubdirs(dir) {
 }
 
 /**
- * Validates and builds the Templates Registry from `examples/<domain>/<slug>/`.
+ * Validates `packages/core/src/plugin/plugin-breaks.json` against `PluginBreaksFile`.
+ * @param {string} rootDir
+ */
+export function validatePluginBreaksFile(rootDir) {
+  const breaksPath = join(rootDir, "packages/core/src/plugin/plugin-breaks.json");
+  if (!existsSync(breaksPath)) {
+    throw new Error(`Missing plugin-breaks.json at ${breaksPath}`);
+  }
+  /** @type {unknown} */
+  let breaksRaw;
+  try {
+    breaksRaw = JSON.parse(readFileSync(breaksPath, "utf8"));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON in packages/core/src/plugin/plugin-breaks.json: ${msg}`);
+  }
+  if (!breaksRaw || typeof breaksRaw !== "object" || Array.isArray(breaksRaw)) {
+    throw new Error(
+      "packages/core/src/plugin/plugin-breaks.json must be a JSON object { version, breaks }",
+    );
+  }
+  const obj = /** @type {Record<string, unknown>} */ (breaksRaw);
+  const allowedTopKeys = new Set(["version", "breaks"]);
+  for (const key of Object.keys(obj)) {
+    if (!allowedTopKeys.has(key)) {
+      throw new Error(`Unexpected key "${key}" in packages/core/src/plugin/plugin-breaks.json`);
+    }
+  }
+  if (typeof obj.version !== "string" || !SEMVER_RE.test(obj.version)) {
+    throw new Error(
+      `packages/core/src/plugin/plugin-breaks.json must have a valid SemVer "version" string (found ${JSON.stringify(obj.version)})`,
+    );
+  }
+  if (!Array.isArray(obj.breaks)) {
+    throw new Error('packages/core/src/plugin/plugin-breaks.json "breaks" must be an array');
+  }
+  const allowedRuleKeys = new Set([
+    "id",
+    "since",
+    "reason",
+    "pattern",
+    "minThermite",
+    "removedHook",
+  ]);
+  /** @type {Set<string>} */
+  const seenRuleIds = new Set();
+  for (let i = 0; i < obj.breaks.length; i += 1) {
+    const rule = obj.breaks[i];
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) {
+      throw new Error(`plugin-breaks.json breaks[${i}] must be a JSON object`);
+    }
+    const r = /** @type {Record<string, unknown>} */ (rule);
+    for (const key of Object.keys(r)) {
+      if (!allowedRuleKeys.has(key)) {
+        throw new Error(`plugin-breaks.json breaks[${i}] has unexpected key "${key}"`);
+      }
+    }
+    if (typeof r.id !== "string" || r.id.trim().length === 0) {
+      throw new Error(`plugin-breaks.json breaks[${i}] must have a non-empty string "id"`);
+    }
+    if (seenRuleIds.has(r.id)) {
+      throw new Error(`plugin-breaks.json contains duplicate break rule id "${r.id}"`);
+    }
+    seenRuleIds.add(r.id);
+    if (typeof r.since !== "string" || !SEMVER_RE.test(r.since)) {
+      throw new Error(`plugin-breaks.json breaks[${i}] ("${r.id}") must have valid SemVer "since"`);
+    }
+    if (typeof r.reason !== "string" || r.reason.trim().length === 0) {
+      throw new Error(
+        `plugin-breaks.json breaks[${i}] ("${r.id}") must have a non-empty string "reason"`,
+      );
+    }
+    if (r.pattern !== undefined) {
+      if (typeof r.pattern !== "string" || r.pattern.length === 0) {
+        throw new Error(
+          `plugin-breaks.json breaks[${i}] ("${r.id}") "pattern" must be a non-empty string`,
+        );
+      }
+      try {
+        // Validate RegExp syntax eagerly without executing untrusted input against it.
+        new RegExp(r.pattern);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `plugin-breaks.json breaks[${i}] ("${r.id}") has invalid RegExp "pattern": ${msg}`,
+        );
+      }
+    }
+    if (r.minThermite !== undefined) {
+      if (typeof r.minThermite !== "string" || !SEMVER_RE.test(r.minThermite)) {
+        throw new Error(
+          `plugin-breaks.json breaks[${i}] ("${r.id}") "minThermite" must be valid SemVer`,
+        );
+      }
+    }
+    if (r.removedHook !== undefined) {
+      if (typeof r.removedHook !== "string" || r.removedHook.trim().length === 0) {
+        throw new Error(
+          `plugin-breaks.json breaks[${i}] ("${r.id}") "removedHook" must be a non-empty string`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Validates and builds the Templates Registry (`examples/registry.json`) from
+ * `examples/<domain>/<slug>/`.
  * @param {string} rootDir
  * @param {string} nowIso
  * @returns {{
  *   payload: TemplatesRegistryV1;
  *   json: string;
- *   yamlSyncFiles: Array<{ relSitePath: string; sourceRelPath: string; bytes: Buffer; sha256: string }>;
  * }}
  */
 export function buildTemplatesRegistry(rootDir, nowIso) {
@@ -247,8 +370,6 @@ export function buildTemplatesRegistry(rootDir, nowIso) {
 
   /** @type {TemplateRegistryEntryV1[]} */
   const templates = [];
-  /** @type {Array<{ relSitePath: string; sourceRelPath: string; bytes: Buffer; sha256: string }>} */
-  const yamlSyncFiles = [];
   /** @type {Set<string>} */
   const seenIds = new Set();
 
@@ -350,7 +471,6 @@ export function buildTemplatesRegistry(rootDir, nowIso) {
       }
 
       const digest = sha256Hex(yamlBytes);
-      const relSitePath = `${SITE_PUBLIC_DIR_REL}/examples/${domain}/${slug}/thermite.yaml`;
       const yamlUrl = `${SITE_ORIGIN}/examples/${domain}/${slug}/thermite.yaml`;
 
       templates.push({
@@ -363,12 +483,6 @@ export function buildTemplatesRegistry(rootDir, nowIso) {
         yamlUrl,
         sha256: digest,
       });
-      yamlSyncFiles.push({
-        relSitePath,
-        sourceRelPath,
-        bytes: yamlBytes,
-        sha256: digest,
-      });
     }
   }
 
@@ -377,13 +491,9 @@ export function buildTemplatesRegistry(rootDir, nowIso) {
   }
 
   templates.sort((a, b) => compareAscii(a.id, b.id));
-  yamlSyncFiles.sort((a, b) => compareAscii(a.relSitePath, b.relSitePath));
 
   const generatedAt = resolveStableGeneratedAt(
-    [
-      join(rootDir, SITE_PUBLIC_DIR_REL, "examples/registry.json"),
-      join(rootDir, "examples/registry.json"),
-    ],
+    [join(rootDir, "examples/registry.json")],
     "templates",
     templates,
     nowIso,
@@ -398,7 +508,6 @@ export function buildTemplatesRegistry(rootDir, nowIso) {
   return {
     payload,
     json: formatBiomeJson(payload),
-    yamlSyncFiles,
   };
 }
 
@@ -424,35 +533,14 @@ function inferPluginCategory(name, ext) {
 }
 
 /**
- * Validates and builds the Plugins Registry from `plugins/*` and bundled control plugins.
+ * Validates and builds the Plugins Registry (`plugins/registry.json`) from `plugins/*`,
+ * bundled control plugins, and `plugins/commercial.json`.
  * @param {string} rootDir
  * @param {string} nowIso
  * @returns {{ payload: PluginsRegistryV1; json: string }}
  */
 export function buildPluginsRegistry(rootDir, nowIso) {
-  // Validate plugin-breaks.json if present in the repo.
-  const breaksPath = join(rootDir, "packages/core/src/plugin/plugin-breaks.json");
-  if (existsSync(breaksPath)) {
-    /** @type {unknown} */
-    let breaksRaw;
-    try {
-      breaksRaw = JSON.parse(readFileSync(breaksPath, "utf8"));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Invalid JSON in packages/core/src/plugin/plugin-breaks.json: ${msg}`);
-    }
-    if (
-      !breaksRaw ||
-      typeof breaksRaw !== "object" ||
-      Array.isArray(breaksRaw) ||
-      typeof (/** @type {Record<string, unknown>} */ (breaksRaw).version) !== "string" ||
-      !Array.isArray(/** @type {Record<string, unknown>} */ (breaksRaw).breaks)
-    ) {
-      throw new Error(
-        "packages/core/src/plugin/plugin-breaks.json must contain { version: string, breaks: [] }",
-      );
-    }
-  }
+  validatePluginBreaksFile(rootDir);
 
   /** @type {Array<{ dir: string; repoPath: string; bundled: boolean }>} */
   const sources = [];
@@ -554,7 +642,7 @@ export function buildPluginsRegistry(rootDir, nowIso) {
     plugins.push(entry);
   }
 
-  for (const requiredBundled of ["git-sync", "nats", "dashboards", "notebooks", "web"]) {
+  for (const requiredBundled of REQUIRED_BUNDLED_PLUGINS) {
     const found = plugins.find((p) => p.name === requiredBundled && p.bundled);
     if (!found) {
       throw new Error(
@@ -609,10 +697,7 @@ export function buildPluginsRegistry(rootDir, nowIso) {
   plugins.sort((a, b) => compareAscii(a.name, b.name));
 
   const generatedAt = resolveStableGeneratedAt(
-    [
-      join(rootDir, SITE_PUBLIC_DIR_REL, "plugins/registry.json"),
-      join(rootDir, "plugins/registry.json"),
-    ],
+    [join(rootDir, "plugins/registry.json")],
     "plugins",
     plugins,
     nowIso,
@@ -631,8 +716,9 @@ export function buildPluginsRegistry(rootDir, nowIso) {
 }
 
 /**
- * Validates and builds the Releases Registry (`docs/_site/public/releases.json`) from root
- * `package.json`, preserving existing `publishedAt`/`generatedAt`/`digest` when content matches.
+ * Validates and builds the Releases Registry (repo root `releases.json`) from root
+ * `package.json`, preserving historical `releases[]` entries newest-first as well as existing
+ * `publishedAt`/`generatedAt`/`digest`/`sourceTarballSha256`/`minRunnerVersion`.
  * @param {string} rootDir
  * @param {string} nowIso
  * @returns {{ payload: ReleasesRegistryV1; json: string }}
@@ -644,57 +730,99 @@ export function buildReleasesRegistry(rootDir, nowIso) {
   }
   const rootPkg = tryReadJsonObject(rootPkgPath);
   const version = rootPkg && typeof rootPkg.version === "string" ? rootPkg.version.trim() : "";
-  if (!version) {
-    throw new Error("Root package.json is missing a valid version string");
+  if (!version || !SEMVER_RE.test(version)) {
+    throw new Error("Root package.json is missing a valid SemVer version string");
   }
 
-  const releasesSitePath = join(rootDir, SITE_PUBLIC_DIR_REL, "releases.json");
-  const existing = tryReadJsonObject(releasesSitePath);
+  const releasesPath = join(rootDir, RELEASES_REGISTRY_REL);
+  const existing = tryReadJsonObject(releasesPath);
   /** @type {Record<string, unknown> | undefined} */
-  let existingEntry;
+  let existingCurrent;
+  /** @type {Map<string, ReleaseRegistryEntryV1>} */
+  const historicalByVersion = new Map();
+
   if (existing && Array.isArray(existing.releases)) {
-    const match = existing.releases.find(
-      (item) =>
-        typeof item === "object" &&
-        item !== null &&
-        !Array.isArray(item) &&
-        /** @type {Record<string, unknown>} */ (item).version === version,
-    );
-    if (match && typeof match === "object" && !Array.isArray(match)) {
-      existingEntry = /** @type {Record<string, unknown>} */ (match);
+    for (let i = 0; i < existing.releases.length; i += 1) {
+      const item = existing.releases[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(`${RELEASES_REGISTRY_REL} releases[${i}] must be a JSON object`);
+      }
+      const rec = /** @type {Record<string, unknown>} */ (item);
+      if (rec.version === version) {
+        existingCurrent = rec;
+        continue;
+      }
+      const parsedHist = ReleaseRegistryEntryV1Schema.safeParse(rec);
+      if (!parsedHist.success) {
+        const issues = parsedHist.error.issues
+          .map((iss) => `${iss.path.map(String).join(".") || "(root)"}: ${iss.message}`)
+          .join("; ");
+        throw new Error(
+          `Invalid historical release entry in ${RELEASES_REGISTRY_REL} releases[${i}]: ${issues}`,
+        );
+      }
+      if (!historicalByVersion.has(parsedHist.data.version)) {
+        historicalByVersion.set(parsedHist.data.version, parsedHist.data);
+      }
     }
   }
 
   const tag = `v${version}`;
-  const isPrerelease = version.includes("-");
   const publishedAt =
-    existingEntry &&
-    typeof existingEntry.publishedAt === "string" &&
-    ISO_UTC_RE.test(existingEntry.publishedAt)
-      ? existingEntry.publishedAt
+    existingCurrent &&
+    typeof existingCurrent.publishedAt === "string" &&
+    ISO_UTC_RE.test(existingCurrent.publishedAt)
+      ? existingCurrent.publishedAt
       : nowIso;
   const digest =
-    existingEntry &&
-    typeof existingEntry.digest === "string" &&
-    OCI_DIGEST_RE.test(existingEntry.digest)
-      ? existingEntry.digest
+    existingCurrent &&
+    typeof existingCurrent.digest === "string" &&
+    OCI_DIGEST_RE.test(existingCurrent.digest)
+      ? existingCurrent.digest
       : undefined;
+  const sourceTarballSha256 =
+    existingCurrent &&
+    typeof existingCurrent.sourceTarballSha256 === "string" &&
+    SHA256_HEX_RE.test(existingCurrent.sourceTarballSha256)
+      ? existingCurrent.sourceTarballSha256
+      : undefined;
+  const minRunnerVersion =
+    existingCurrent &&
+    typeof existingCurrent.minRunnerVersion === "string" &&
+    SEMVER_RE.test(existingCurrent.minRunnerVersion)
+      ? existingCurrent.minRunnerVersion
+      : version;
 
   /** @type {ReleaseRegistryEntryV1} */
-  const releaseEntry = {
+  const currentEntry = {
     version,
     tag,
     publishedAt,
     image: `ghcr.io/iammrduncan/thermite:${tag}`,
     ...(digest !== undefined ? { digest } : {}),
-    minRunnerVersion: version,
+    ...(sourceTarballSha256 !== undefined ? { sourceTarballSha256 } : {}),
+    minRunnerVersion,
     notesUrl: `https://github.com/iammrduncan/thermite/releases/tag/${tag}`,
   };
 
-  const channels = isPrerelease
-    ? { stable: null, prerelease: version }
-    : { stable: version, prerelease: null };
-  const releases = [releaseEntry];
+  /** @type {ReleaseRegistryEntryV1[]} */
+  const releases = [currentEntry, ...historicalByVersion.values()].sort((a, b) =>
+    compareSemver(b.version, a.version),
+  );
+
+  const latestStable = releases.find((r) => !isPrereleaseVersion(r.version))?.version ?? null;
+  const latestPrereleaseCandidate =
+    releases.find((r) => isPrereleaseVersion(r.version))?.version ?? null;
+  const latestPrerelease =
+    latestPrereleaseCandidate !== null &&
+    (latestStable === null || compareSemver(latestPrereleaseCandidate, latestStable) > 0)
+      ? latestPrereleaseCandidate
+      : null;
+
+  const channels = {
+    stable: latestStable,
+    prerelease: latestPrerelease,
+  };
 
   let generatedAt = nowIso;
   if (
@@ -720,6 +848,69 @@ export function buildReleasesRegistry(rootDir, nowIso) {
     payload,
     json: formatBiomeJson(payload),
   };
+}
+
+/**
+ * Verifies version parity across root `package.json`, `THERMITE_VERSION` in
+ * `packages/core/src/index.ts`, workspace `packages/*\/package.json` (excluding independent
+ * `@iammrduncan/magnesium`), and `releases.json` `latest`.
+ * @param {string} rootDir
+ * @param {string} latestRelease
+ * @returns {string[]}
+ */
+export function validateVersionParity(rootDir, latestRelease) {
+  /** @type {string[]} */
+  const errors = [];
+  const rootPkg = tryReadJsonObject(join(rootDir, "package.json"));
+  const rootVersion = rootPkg && typeof rootPkg.version === "string" ? rootPkg.version.trim() : "";
+  if (!rootVersion) {
+    return ["Missing or invalid version in root package.json"];
+  }
+
+  if (latestRelease !== rootVersion) {
+    errors.push(
+      `Version parity mismatch: ${RELEASES_REGISTRY_REL} latest "${latestRelease}" !== root package.json "${rootVersion}"`,
+    );
+  }
+
+  const coreIndexPath = join(rootDir, "packages/core/src/index.ts");
+  if (!existsSync(coreIndexPath)) {
+    errors.push("Version parity check failed: missing packages/core/src/index.ts");
+  } else {
+    const coreSrc = readFileSync(coreIndexPath, "utf8");
+    const match = THERMITE_VERSION_CONST_RE.exec(coreSrc);
+    const coreVersion = match?.[1]?.trim();
+    if (!coreVersion) {
+      errors.push(
+        "Version parity check failed: THERMITE_VERSION constant not found in packages/core/src/index.ts",
+      );
+    } else if (coreVersion !== rootVersion) {
+      errors.push(
+        `Version parity mismatch: packages/core/src/index.ts THERMITE_VERSION "${coreVersion}" !== root package.json "${rootVersion}"`,
+      );
+    }
+  }
+
+  const packagesDir = join(rootDir, "packages");
+  for (const dirName of listSubdirs(packagesDir)) {
+    const pkgPath = join(packagesDir, dirName, "package.json");
+    if (!existsSync(pkgPath)) continue;
+    const pkg = tryReadJsonObject(pkgPath);
+    if (!pkg) {
+      errors.push(`Version parity check failed: invalid JSON in packages/${dirName}/package.json`);
+      continue;
+    }
+    const pkgName = typeof pkg.name === "string" ? pkg.name : dirName;
+    if (INDEPENDENT_VERSION_PACKAGES.has(pkgName)) continue;
+    const pkgVersion = typeof pkg.version === "string" ? pkg.version.trim() : "";
+    if (pkgVersion !== rootVersion) {
+      errors.push(
+        `Version parity mismatch: packages/${dirName}/package.json (${pkgName}) version "${pkgVersion}" !== root package.json "${rootVersion}"`,
+      );
+    }
+  }
+
+  return errors;
 }
 
 /**
@@ -759,12 +950,12 @@ export function parseCloudflareHeaders(src) {
 }
 
 /**
- * Maps every URL in `DEFAULT_SYSTEM_REGISTRIES` to its expected Cloudflare Pages path and
- * relative path under `docs/_site/public/`.
- * @returns {Array<{ key: string; url: string; pathname: string; siteRelPath: string }>}
+ * Maps every URL in `DEFAULT_SYSTEM_REGISTRIES` to its expected Cloudflare Pages pathname and
+ * canonical repo-relative output path.
+ * @returns {Array<{ key: string; url: string; pathname: string; repoRelPath: string }>}
  */
-export function resolveDefaultRegistrySiteTargets() {
-  /** @type {Array<{ key: string; url: string; pathname: string; siteRelPath: string }>} */
+export function resolveDefaultRegistryTargets() {
+  /** @type {Array<{ key: string; url: string; pathname: string; repoRelPath: string }>} */
   const targets = [];
   for (const [key, url] of Object.entries(DEFAULT_SYSTEM_REGISTRIES)) {
     let parsed;
@@ -786,17 +977,19 @@ export function resolveDefaultRegistrySiteTargets() {
       key,
       url,
       pathname: parsed.pathname,
-      siteRelPath: `${SITE_PUBLIC_DIR_REL}/${cleanRel}`,
+      repoRelPath: cleanRel,
     });
   }
   return targets;
 }
 
 /**
- * Validates that `docs/_site/public/_headers` defines required JSON, Cache-Control, and CORS
- * headers for every default system registry path.
+ * Validates that `packages/website/public/_headers` defines required security, JSON/text
+ * Content-Type, Cache-Control, and CORS headers for `/*`, every default system registry path,
+ * installer/agent scripts (`/setup.sh`, `/join.sh`, `/agent-setup.txt`), and static API JSONs
+ * (`/api/openapi.json`, `/api/catalog.json`).
  * @param {string} rootDir
- * @param {readonly { key: string; url: string; pathname: string; siteRelPath: string }[]} targets
+ * @param {readonly { key: string; url: string; pathname: string; repoRelPath: string }[]} targets
  * @returns {string[]}
  */
 export function validateCloudflareHeaders(rootDir, targets) {
@@ -808,11 +1001,36 @@ export function validateCloudflareHeaders(rootDir, targets) {
   }
   const rules = parseCloudflareHeaders(readFileSync(headersPath, "utf8"));
 
-  for (const target of targets) {
+  const rootRule = rules.get("/*");
+  if (!rootRule) {
+    errors.push(`${HEADERS_REL} is missing the global "/*" security header rule block`);
+  } else {
+    const hsts = rootRule.get("strict-transport-security") ?? "";
+    if (!/\bmax-age=\d+\b/i.test(hsts)) {
+      errors.push(
+        `${HEADERS_REL} rule "/*" must set "Strict-Transport-Security" with max-age (found ${JSON.stringify(hsts || null)})`,
+      );
+    }
+    const nosniff = rootRule.get("x-content-type-options")?.toLowerCase() ?? "";
+    if (nosniff !== "nosniff") {
+      errors.push(
+        `${HEADERS_REL} rule "/*" must set "X-Content-Type-Options: nosniff" (found ${JSON.stringify(rootRule.get("x-content-type-options") ?? null)})`,
+      );
+    }
+  }
+
+  /** @type {Array<{ pathname: string; label: string }>} */
+  const jsonTargets = [
+    ...targets.map((t) => ({ pathname: t.pathname, label: `DEFAULT_SYSTEM_REGISTRIES.${t.key}` })),
+    { pathname: "/api/openapi.json", label: "static OpenAPI spec" },
+    { pathname: "/api/catalog.json", label: "static API catalog" },
+  ];
+
+  for (const target of jsonTargets) {
     const headers = rules.get(target.pathname);
     if (!headers) {
       errors.push(
-        `${HEADERS_REL} is missing an explicit rule block for "${target.pathname}" (DEFAULT_SYSTEM_REGISTRIES.${target.key})`,
+        `${HEADERS_REL} is missing an explicit rule block for "${target.pathname}" (${target.label})`,
       );
       continue;
     }
@@ -823,9 +1041,13 @@ export function validateCloudflareHeaders(rootDir, targets) {
       );
     }
     const cacheControl = headers.get("cache-control") ?? "";
-    if (!/\bpublic\b/i.test(cacheControl) || !/\bmax-age=\d+\b/i.test(cacheControl)) {
+    if (
+      !/\bpublic\b/i.test(cacheControl) ||
+      !/\bmax-age=\d+\b/i.test(cacheControl) ||
+      !/\bstale-while-revalidate=\d+\b/i.test(cacheControl)
+    ) {
       errors.push(
-        `${HEADERS_REL} rule "${target.pathname}" must set a public Cache-Control header with max-age (found ${JSON.stringify(cacheControl || null)})`,
+        `${HEADERS_REL} rule "${target.pathname}" must set Cache-Control with public, max-age, and stale-while-revalidate (found ${JSON.stringify(cacheControl || null)})`,
       );
     }
     const cors = headers.get("access-control-allow-origin") ?? "";
@@ -836,25 +1058,33 @@ export function validateCloudflareHeaders(rootDir, targets) {
     }
   }
 
-  return errors;
-}
-
-/**
- * Lists all `thermite.yaml` files recursively under `dir`, returning repo-relative POSIX paths.
- * @param {string} rootDir
- * @param {string} dir
- * @returns {string[]}
- */
-function findSiteYamlFiles(rootDir, dir) {
-  if (!existsSync(dir)) return [];
-  /** @type {string[]} */
-  const out = [];
-  for (const entry of readdirSync(dir, { recursive: true })) {
-    const rel = String(entry).split("\\").join("/");
-    if (!rel.endsWith("/thermite.yaml") && rel !== "thermite.yaml") continue;
-    out.push(relative(rootDir, join(dir, rel)).split("\\").join("/"));
+  for (const pathname of ["/setup.sh", "/join.sh", "/agent-setup.txt"]) {
+    const headers = rules.get(pathname);
+    if (!headers) {
+      errors.push(`${HEADERS_REL} is missing an explicit rule block for "${pathname}"`);
+      continue;
+    }
+    const contentType = headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType !== "text/plain; charset=utf-8") {
+      errors.push(
+        `${HEADERS_REL} rule "${pathname}" must set "Content-Type: text/plain; charset=utf-8" (found ${JSON.stringify(headers.get("content-type") ?? null)})`,
+      );
+    }
+    const cacheControl = headers.get("cache-control") ?? "";
+    if (!/\bno-cache\b/i.test(cacheControl)) {
+      errors.push(
+        `${HEADERS_REL} rule "${pathname}" must set "Cache-Control: no-cache" (found ${JSON.stringify(cacheControl || null)})`,
+      );
+    }
+    const cors = headers.get("access-control-allow-origin") ?? "";
+    if (cors !== "*") {
+      errors.push(
+        `${HEADERS_REL} rule "${pathname}" must set "Access-Control-Allow-Origin: *" (found ${JSON.stringify(cors || null)})`,
+      );
+    }
   }
-  return out.sort(compareAscii);
+
+  return errors;
 }
 
 /**
@@ -885,7 +1115,7 @@ export function runRegistriesGenerator(opts = {}) {
   const check = opts.check === true;
   const nowIso = opts.nowIso ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-  const defaultTargets = resolveDefaultRegistrySiteTargets();
+  const defaultTargets = resolveDefaultRegistryTargets();
   const templatesRes = buildTemplatesRegistry(rootDir, nowIso);
   const pluginsRes = buildPluginsRegistry(rootDir, nowIso);
   const releasesRes = buildReleasesRegistry(rootDir, nowIso);
@@ -898,38 +1128,30 @@ export function runRegistriesGenerator(opts = {}) {
       schema: TemplatesRegistryV1Schema,
     },
     {
-      relPath: `${SITE_PUBLIC_DIR_REL}/examples/registry.json`,
-      content: templatesRes.json,
-      schema: TemplatesRegistryV1Schema,
-    },
-    {
       relPath: "plugins/registry.json",
       content: pluginsRes.json,
       schema: PluginsRegistryV1Schema,
     },
     {
-      relPath: `${SITE_PUBLIC_DIR_REL}/plugins/registry.json`,
-      content: pluginsRes.json,
-      schema: PluginsRegistryV1Schema,
-    },
-    {
-      relPath: `${SITE_PUBLIC_DIR_REL}/releases.json`,
+      relPath: RELEASES_REGISTRY_REL,
       content: releasesRes.json,
       schema: ReleasesRegistryV1Schema,
     },
   ];
 
-  const generatedSitePaths = new Set(jsonTargets.map((t) => t.relPath));
+  const generatedRepoPaths = new Set(jsonTargets.map((t) => t.relPath));
   /** @type {string[]} */
   const errors = [];
 
   for (const target of defaultTargets) {
-    if (!generatedSitePaths.has(target.siteRelPath)) {
+    if (!generatedRepoPaths.has(target.repoRelPath)) {
       errors.push(
-        `DEFAULT_SYSTEM_REGISTRIES.${target.key} (${target.url}) maps to ${target.siteRelPath}, which is not produced by scripts/generate-registries.mjs`,
+        `DEFAULT_SYSTEM_REGISTRIES.${target.key} (${target.url}) maps to ${target.repoRelPath}, which is not produced by scripts/generate-registries.mjs`,
       );
     }
   }
+
+  errors.push(...validateVersionParity(rootDir, releasesRes.payload.latest));
 
   /** @type {string[]} */
   const writtenFiles = [];
@@ -950,10 +1172,6 @@ export function runRegistriesGenerator(opts = {}) {
       writeFileEnsuringDir(join(rootDir, target.relPath), target.content);
       writtenFiles.push(target.relPath);
     }
-    for (const syncFile of templatesRes.yamlSyncFiles) {
-      writeFileEnsuringDir(join(rootDir, syncFile.relSitePath), syncFile.bytes);
-      writtenFiles.push(syncFile.relSitePath);
-    }
     return {
       ok: true,
       errors: [],
@@ -965,17 +1183,17 @@ export function runRegistriesGenerator(opts = {}) {
     };
   }
 
-  // --check mode: verify every URL in DEFAULT_SYSTEM_REGISTRIES maps to an existing site file.
+  // --check mode: verify every URL in DEFAULT_SYSTEM_REGISTRIES maps to an existing repo file.
   for (const target of defaultTargets) {
-    const absPath = join(rootDir, target.siteRelPath);
+    const absPath = join(rootDir, target.repoRelPath);
     if (!existsSync(absPath)) {
       errors.push(
-        `Missing public registry file for DEFAULT_SYSTEM_REGISTRIES.${target.key} (${target.url}): expected ${target.siteRelPath}`,
+        `Missing public registry file for DEFAULT_SYSTEM_REGISTRIES.${target.key} (${target.url}): expected ${target.repoRelPath}`,
       );
     }
   }
 
-  // Verify every JSON copy exists, passes strict Zod schemaVersion: 1 validation, and matches byte-for-byte.
+  // Verify every canonical registry JSON exists, passes strict Zod schemaVersion: 1 validation, and matches byte-for-byte.
   for (const target of jsonTargets) {
     const absPath = join(rootDir, target.relPath);
     if (!existsSync(absPath)) {
@@ -1009,37 +1227,7 @@ export function runRegistriesGenerator(opts = {}) {
     }
   }
 
-  // Verify synced template YAML files in docs/_site/public/examples/ match sources byte-for-byte.
-  const expectedYamlPaths = new Set(templatesRes.yamlSyncFiles.map((f) => f.relSitePath));
-  for (const syncFile of templatesRes.yamlSyncFiles) {
-    const absSite = join(rootDir, syncFile.relSitePath);
-    if (!existsSync(absSite)) {
-      errors.push(
-        `Missing synced template YAML: ${syncFile.relSitePath} (source: ${syncFile.sourceRelPath}; run "npm run registries:generate")`,
-      );
-      continue;
-    }
-    const actualBytes = readFileSync(absSite);
-    if (!actualBytes.equals(syncFile.bytes)) {
-      errors.push(
-        `Synced template YAML drift in ${syncFile.relSitePath}: differs from ${syncFile.sourceRelPath} (run "npm run registries:generate")`,
-      );
-    }
-  }
-
-  // Flag stale orphaned thermite.yaml files under docs/_site/public/examples/.
-  for (const foundRel of findSiteYamlFiles(
-    rootDir,
-    join(rootDir, SITE_PUBLIC_DIR_REL, "examples"),
-  )) {
-    if (!expectedYamlPaths.has(foundRel)) {
-      errors.push(
-        `Orphaned template YAML on site: ${foundRel} has no matching source under examples/`,
-      );
-    }
-  }
-
-  // Verify Cloudflare Pages _headers rules for all 3 registry paths.
+  // Verify Cloudflare Pages _headers rules in packages/website/public/_headers.
   errors.push(...validateCloudflareHeaders(rootDir, defaultTargets));
 
   return {

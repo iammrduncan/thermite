@@ -3505,6 +3505,9 @@ test("CLI Wave D: thermite explorer export (streaming stdout JSONL, --out CSV + 
 
     const expHelp = await invokeCli(["explorer", "export", "--help"], { cwd: dir, env: {} });
     assert.equal(expHelp.code, 0, expHelp.stderr);
+    assert.match(expHelp.stdout, /1,000 rows in OSS/);
+    assert.match(expHelp.stdout, /50,000 rows/);
+    assert.match(expHelp.stdout, /distill-sft/);
     for (const flag of [
       "--format",
       "--query",
@@ -3516,6 +3519,11 @@ test("CLI Wave D: thermite explorer export (streaming stdout JSONL, --out CSV + 
     ]) {
       assert.ok(expHelp.stdout.includes(flag), `explorer export --help missing ${flag}`);
     }
+    const logsEntry = ERGONOMIC_CLI_COMMANDS.find((c) => c.command === "logs");
+    assert.ok(
+      logsEntry?.summary.includes("logs query|facets|context|tail"),
+      "logs ergonomic command summary must not be truncated at pipe delimiter",
+    );
 
     // 2. Streaming JSONL to stdout with --query, --run, --since, --until, --include-payloads.
     const seen: Array<{

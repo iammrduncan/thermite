@@ -1,0 +1,362 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "slug": "overview",
+      "title": "Overview",
+      "description": "Thermite v1 overview, architecture summary, and quick entry points.",
+      "section": "Tutorials",
+      "repoPath": "README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 1
+    },
+    {
+      "slug": "quickstart",
+      "aliases": ["install"],
+      "title": "Quickstart & Operator Guide",
+      "description": "Install Thermite Control, connect a provider, enroll runners, and run your first campaign.",
+      "section": "Tutorials",
+      "repoPath": "docs/v1-quickstart.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 2
+    },
+    {
+      "slug": "agent-setup",
+      "title": "Agent-Driven Setup",
+      "description": "Plain-text setup runbook for coding agents configuring Thermite Control and runners.",
+      "section": "Tutorials",
+      "repoPath": "agent-setup.txt",
+      "format": "text",
+      "surfaces": ["portal", "thermy"],
+      "order": 3
+    },
+    {
+      "slug": "api-mcp-cli",
+      "title": "API, MCP & CLI Reference",
+      "description": "Auto-generated reference for all CORE_ACTIONS, PolicyGrant coverage, special endpoints, and CLI workflows.",
+      "section": "Reference",
+      "repoPath": "docs/reference/api-mcp-cli.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 10
+    },
+    {
+      "slug": "design-plan",
+      "title": "Architecture & Design Plan",
+      "section": "Explanation",
+      "repoPath": "docs/plan/v1/design-plan.md",
+      "format": "markdown",
+      "surfaces": ["portal"],
+      "order": 20
+    },
+    {
+      "slug": "v1-direction",
+      "title": "Thermite v1 Direction & Foundations",
+      "section": "Explanation",
+      "repoPath": "docs/plan/v1/README.md",
+      "format": "markdown",
+      "surfaces": ["thermy"],
+      "order": 21
+    },
+    {
+      "slug": "decisions",
+      "title": "Architecture Decisions",
+      "section": "Explanation",
+      "repoPath": "docs/plan/v1/decisions.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 22
+    },
+    {
+      "slug": "packages",
+      "title": "Packages Overview",
+      "section": "Packages",
+      "repoPath": "packages/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 30
+    },
+    {
+      "slug": "pkg-control",
+      "title": "Control Plane",
+      "section": "Packages",
+      "repoPath": "packages/control/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 31
+    },
+    {
+      "slug": "pkg-runner",
+      "title": "Compute Runner",
+      "section": "Packages",
+      "repoPath": "packages/runner/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 32
+    },
+    {
+      "slug": "pkg-core",
+      "title": "Core & Policy",
+      "section": "Packages",
+      "repoPath": "packages/core/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 33
+    },
+    {
+      "slug": "pkg-cli",
+      "title": "CLI",
+      "section": "Packages",
+      "repoPath": "packages/cli/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 34
+    },
+    {
+      "slug": "pkg-harness",
+      "title": "Agent Harness",
+      "section": "Packages",
+      "repoPath": "packages/harness-libfx/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 35
+    },
+    {
+      "slug": "pkg-ui",
+      "title": "Web UI & Docs Portal",
+      "section": "Packages",
+      "repoPath": "packages/ui/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 36
+    },
+    {
+      "slug": "pkg-design-system",
+      "title": "Magnesium Design System",
+      "section": "Packages",
+      "repoPath": "packages/design-system/README.md",
+      "format": "markdown",
+      "surfaces": ["portal"],
+      "order": 37
+    },
+    {
+      "slug": "plugins",
+      "title": "Plugins Overview",
+      "section": "Plugins",
+      "repoPath": "plugins/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 40
+    },
+    {
+      "slug": "plugin-nats",
+      "title": "NATS Bus (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/nats/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 41
+    },
+    {
+      "slug": "plugin-notebooks",
+      "title": "Notebooks (Bundled)",
+      "section": "Plugins",
+      "repoPath": "packages/control/src/plugins/notebooks/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 42
+    },
+    {
+      "slug": "plugin-p2p-webrtc",
+      "title": "WebRTC P2P Pairing",
+      "section": "Plugins",
+      "repoPath": "plugins/p2p-webrtc/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 43
+    },
+    {
+      "slug": "plugin-net-wireguard",
+      "title": "WireGuard & Tailscale",
+      "section": "Plugins",
+      "repoPath": "plugins/net-wireguard/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 44
+    },
+    {
+      "slug": "plugin-compute-ssh",
+      "title": "SSH Compute",
+      "section": "Plugins",
+      "repoPath": "plugins/compute-ssh/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 45
+    },
+    {
+      "slug": "plugin-compute-runpod",
+      "title": "RunPod Compute",
+      "section": "Plugins",
+      "repoPath": "plugins/compute-runpod/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 46
+    },
+    {
+      "slug": "plugin-device-rocm",
+      "title": "AMD ROCm Devices",
+      "section": "Plugins",
+      "repoPath": "plugins/device-rocm/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 47
+    },
+    {
+      "slug": "plugin-device-vulkan",
+      "title": "Vulkan GPUs",
+      "section": "Plugins",
+      "repoPath": "plugins/device-vulkan/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 48
+    },
+    {
+      "slug": "plugin-knowledge-semantic",
+      "title": "Semantic Knowledge",
+      "section": "Plugins",
+      "repoPath": "plugins/knowledge-semantic/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 49
+    },
+    {
+      "slug": "plugin-knowledge-pdf",
+      "aliases": ["plugin-knowledge-ingest-pdf"],
+      "title": "PDF Ingestion",
+      "section": "Plugins",
+      "repoPath": "plugins/knowledge-ingest-pdf/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 50
+    },
+    {
+      "slug": "plugin-theme-cobalt",
+      "title": "Cobalt Theme",
+      "section": "Plugins",
+      "repoPath": "plugins/theme-cobalt/README.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 51
+    },
+    {
+      "slug": "plugins-registry",
+      "title": "Plugins Registry Catalog",
+      "section": "Plugins",
+      "repoPath": "plugins/registry.json",
+      "format": "json",
+      "surfaces": ["thermy"],
+      "order": 52
+    },
+    {
+      "slug": "templates-registry",
+      "title": "Starter Templates Registry",
+      "section": "Templates",
+      "repoPath": "examples/registry.json",
+      "format": "json",
+      "surfaces": ["thermy"],
+      "order": 60
+    },
+    {
+      "slug": "template-cuda-fp8-gemm",
+      "title": "Template: FP8 CUDA GEMM Kernel (goal)",
+      "section": "Templates",
+      "repoPath": "examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 61
+    },
+    {
+      "slug": "template-kv-cache-survey",
+      "title": "Template: KV Cache Quantization Survey (research)",
+      "section": "Templates",
+      "repoPath": "examples/ml-research/kv-cache-survey/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 62
+    },
+    {
+      "slug": "template-llvm-pass-goal",
+      "title": "Template: LLVM Loop Vectorizer Pass (goal)",
+      "section": "Templates",
+      "repoPath": "examples/compilers/llvm-pass-goal/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 63
+    },
+    {
+      "slug": "template-matmul-cpu",
+      "title": "Template: Matrix Multiply CPU (hill_climb)",
+      "section": "Templates",
+      "repoPath": "examples/cpu-systems/matmul-cpu/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 64
+    },
+    {
+      "slug": "template-rag-eval-synthesis",
+      "title": "Template: Retrieval Reranking Study (research)",
+      "section": "Templates",
+      "repoPath": "examples/ml-research/rag-eval-synthesis/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 65
+    },
+    {
+      "slug": "template-rust-json-parser",
+      "title": "Template: Zero-Copy Rust JSON Parser (hill_climb)",
+      "section": "Templates",
+      "repoPath": "examples/cpu-systems/rust-json-parser/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 66
+    },
+    {
+      "slug": "template-triton-flash-attn",
+      "title": "Template: Triton FlashAttention (hill_climb)",
+      "section": "Templates",
+      "repoPath": "examples/gpu-kernels/triton-flash-attn/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 67
+    },
+    {
+      "slug": "roadmap",
+      "title": "v1 Roadmap",
+      "section": "Project",
+      "repoPath": "docs/plan/v1/roadmap.md",
+      "format": "markdown",
+      "surfaces": ["portal"],
+      "order": 70
+    },
+    {
+      "slug": "cutover",
+      "title": "Cutover & Operations Runbook",
+      "section": "Project",
+      "repoPath": "docs/plan/v1/cutover-runbook.md",
+      "format": "markdown",
+      "surfaces": ["portal"],
+      "order": 71
+    },
+    {
+      "slug": "security",
+      "title": "Security Policy",
+      "section": "Project",
+      "repoPath": "SECURITY.md",
+      "format": "markdown",
+      "surfaces": ["portal", "thermy"],
+      "order": 72
+    }
+  ]
+}

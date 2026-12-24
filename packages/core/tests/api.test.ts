@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { z } from "zod";
 import {
+  API_RESOURCE_GROUP_IDS,
+  API_RESOURCE_GROUP_MAP,
+  API_RESOURCE_GROUPS,
   actionToJsonSchema,
   assertPluginCapability,
   CORE_ACTIONS,
@@ -14,6 +17,7 @@ import {
   defineAction,
   definePluginAction,
   getCoreAction,
+  isCoreApiResourceGroup,
   mcpToolName,
   PLUGIN_SLUG_RE,
   resolveInstallUrls,
@@ -2347,5 +2351,44 @@ describe("providers & run model selection actions", () => {
         joinScriptUrl: "https://usethermite.com/join.sh",
       },
     );
+  });
+
+  it("API_RESOURCE_GROUPS defines canonical order and labels for all 21 CORE_ACTIONS namespaces", () => {
+    const expectedIds = [
+      "campaigns",
+      "runs",
+      "ideas",
+      "attempts",
+      "promotions",
+      "events",
+      "logs",
+      "llm_requests",
+      "explorer",
+      "analytics",
+      "needs",
+      "machines",
+      "kb",
+      "settings",
+      "providers",
+      "tokens",
+      "plugins",
+      "terminal",
+      "samples",
+      "templates",
+      "system",
+    ];
+    assert.equal(API_RESOURCE_GROUPS.length, 21);
+    assert.deepEqual(API_RESOURCE_GROUP_IDS, expectedIds);
+
+    const actionNamespaces = new Set(CORE_ACTIONS.map((a) => a.name.split(".")[0]));
+    assert.deepEqual(new Set(API_RESOURCE_GROUP_IDS), actionNamespaces);
+
+    for (const group of API_RESOURCE_GROUPS) {
+      assert.ok(group.label.trim().length > 0, `Expected non-empty label for ${group.id}`);
+      assert.equal(API_RESOURCE_GROUP_MAP.get(group.id)?.label, group.label);
+      assert.equal(isCoreApiResourceGroup(group.id), true);
+    }
+    assert.equal(isCoreApiResourceGroup("thermy"), false);
+    assert.equal(isCoreApiResourceGroup("unknown"), false);
   });
 });

@@ -49,8 +49,14 @@ export type SpecialEndpointEntry = Readonly<{
   inputSchema?: Schema;
   outputSchema?: Schema;
 }>;
+export type CatalogGroupEntry = Readonly<{
+  id: S;
+  label: S;
+  core: boolean;
+}>;
 export type ApiCatalog = Readonly<{
   version: S;
+  groups: readonly CatalogGroupEntry[];
   actions: readonly CatalogActionEntry[];
   specialEndpoints: readonly SpecialEndpointEntry[];
   summary: Readonly<{
@@ -62,10 +68,13 @@ export type ApiCatalog = Readonly<{
 }>;
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
-const TAGS =
-  "auth system campaigns events logs llm_requests explorer analytics runs ideas attempts promotions needs machines kb settings providers tokens plugins terminal samples templates".split(
-    " ",
-  );
+const TAGS: readonly S[] = ["auth", ...Api.API_RESOURCE_GROUPS.map((g) => g.id)];
+const formatPluginGroupLabel = (group: S): S =>
+  group
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`)
+    .join(" ") || group;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const strip = ({ $schema: _, ...rest }: Schema): Schema => rest;
 const pParams = (p: S) => Array.from(p.matchAll(PARAM_RE), (m) => m[1] ?? "").filter(Boolean);
@@ -390,7 +399,7 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
   sp(
     "explorer.export|POST|/v1/explorer/export|runs|runs:read",
     "Stream filtered Explorer logs, events, and optional LLM payloads as JSONL or CSV.",
-    "Streaming Plane 2 NDJSON/CSV download bounded at 50,000 rows and 100 MiB with PolicyGrant scoping and Plane 1 Git clone cross-links, not an RPC MCP tool.",
+    "Streaming Plane 2 NDJSON/CSV download (up to 1,000 rows in OSS; up to 50,000 rows, 100 MiB, and includePayloads with the Pro distill-sft plugin) with PolicyGrant scoping and Plane 1 Git clone cross-links, not an RPC MCP tool.",
     {
       tryable: false,
       exampleInput: { format: "jsonl", q: "level:error,warn", maxRows: 1000 },
@@ -756,8 +765,16 @@ export function buildApiCatalog(actions: readonly Api.ActionDef[]): ApiCatalog {
       policyCoverage,
     };
   });
+  const extraPluginGroups = [
+    ...new Set(entries.map((entry) => entry.group).filter((g) => !Api.isCoreApiResourceGroup(g))),
+  ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const groups: CatalogGroupEntry[] = [
+    ...Api.API_RESOURCE_GROUPS.map((g) => ({ id: g.id, label: g.label, core: true })),
+    ...extraPluginGroups.map((id) => ({ id, label: formatPluginGroupLabel(id), core: false })),
+  ];
   return {
     version: THERMITE_VERSION,
+    groups,
     actions: entries,
     specialEndpoints: SPECIAL,
     summary: {

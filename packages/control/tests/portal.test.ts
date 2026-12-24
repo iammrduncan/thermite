@@ -6,7 +6,12 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CORE_ACTIONS, definePluginAction, mcpToolName } from "@thermite/core/api";
+import {
+  API_RESOURCE_GROUPS,
+  CORE_ACTIONS,
+  definePluginAction,
+  mcpToolName,
+} from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
 import { createThermiteClient } from "@thermite/core/client";
 import { createPluginHost } from "@thermite/core/plugin";
@@ -114,6 +119,14 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const cat = (await catRes.json()) as ApiCatalog;
     assert.equal(cat.actions.length, 90);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
+    assert.deepEqual(
+      cat.groups,
+      API_RESOURCE_GROUPS.map((g) => ({ id: g.id, label: g.label, core: true })),
+    );
+    assert.deepEqual(
+      oa.tags.map((t) => t.name),
+      ["auth", ...API_RESOURCE_GROUPS.map((g) => g.id)],
+    );
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
     assert.equal(cat.summary.nonMcpEndpoints, 33);
@@ -342,6 +355,8 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
 
     const catDyn = (await (await fetch(`${ctl.url}/v1/catalog.json`)).json()) as ApiCatalog;
     assert.equal(catDyn.actions.length, CORE_ACTIONS.length + 1);
+    assert.deepEqual(catDyn.groups.at(-1), { id: "demo", label: "Demo", core: false });
+    assert.equal(catDyn.groups.filter((g) => g.core).length, API_RESOURCE_GROUPS.length);
     const echoEntry = catDyn.actions.find((a) => a.name === "demo.echo");
     assert.ok(echoEntry);
     assert.equal(echoEntry.mcp.tool, "demo_echo");

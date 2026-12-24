@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,10 @@ import {
   DEFAULT_PLUGIN_BREAKS,
   DEFAULT_REGISTRY_CACHE_TTL_MS,
   DEFAULT_SYSTEM_REGISTRIES,
+  DOCS_MANIFEST_SECTIONS,
+  DOCS_MANIFEST_SURFACES,
+  DocsManifestEntrySchema,
+  DocsManifestSchema,
   getCoreAction,
   isPrereleaseVersion,
   isSystemRegistryActive,
@@ -47,6 +51,7 @@ import {
   RunnerVersionStatusSchema,
   resolveLatestControlVersion,
   resolveSystemRegistriesSettings,
+  resolveThermySection,
   SHA256_HEX_RE,
   SYSTEM_REGISTRY_KEYS,
   SystemControlUpdateSchema,
@@ -61,6 +66,8 @@ import {
   TemplateSourceSchema,
   TemplateSummarySchema,
   TemplatesRegistryV1Schema,
+  THERMY_DOCS_SECTIONS,
+  THERMY_EXTERNAL_DOCS_LINKS,
 } from "../src/index.ts";
 import * as registriesSubpath from "../src/registries.ts";
 
@@ -1305,5 +1312,137 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
         ),
       (err) => isThermiteError(err) && err.code === "FORBIDDEN",
     );
+  });
+
+  it("validates DocsManifestSchema, resolveThermySection, THERMY_EXTERNAL_DOCS_LINKS, live docs/manifest.json, and optional sourceTarballSha256", () => {
+    // 1. Optional sourceTarballSha256 on ReleaseRegistryEntryV1Schema
+    const withTarball = ReleaseRegistryEntryV1Schema.parse({
+      version: "1.0.0",
+      tag: "v1.0.0",
+      publishedAt: "2026-12-24T00:00:00Z",
+      image: "ghcr.io/iammrduncan/thermite:v1.0.0",
+      sourceTarballSha256: VALID_SHA256,
+      minRunnerVersion: "1.0.0",
+      notesUrl: "https://github.com/iammrduncan/thermite/releases/tag/v1.0.0",
+    });
+    assert.equal(withTarball.sourceTarballSha256, VALID_SHA256);
+    assert.equal(
+      ReleaseRegistryEntryV1Schema.safeParse({
+        ...withTarball,
+        sourceTarballSha256: "not-a-sha256",
+      }).success,
+      false,
+    );
+
+    // 2. THERMY_EXTERNAL_DOCS_LINKS exposes all 8 canonical URLs
+    assert.deepEqual(THERMY_EXTERNAL_DOCS_LINKS, {
+      website: "https://usethermite.com",
+      docs: "https://usethermite.com/docs/",
+      api: "https://usethermite.com/api/",
+      llmsTxt: "https://usethermite.com/llms.txt",
+      plugins: "https://usethermite.com/plugins/",
+      examples: "https://usethermite.com/examples/",
+      releases: "https://usethermite.com/releases.json",
+      repo: "https://github.com/iammrduncan/thermite",
+    });
+    assert.deepEqual(DOCS_MANIFEST_SURFACES, ["website", "portal", "thermy"]);
+    assert.deepEqual(THERMY_DOCS_SECTIONS, ["core", "packages", "plugins", "templates"]);
+    assert.deepEqual(DOCS_MANIFEST_SECTIONS, [
+      "Tutorials",
+      "How-to",
+      "Reference",
+      "Explanation",
+      "Packages",
+      "Plugins",
+      "Templates",
+      "Project",
+    ]);
+
+    // 3. resolveThermySection deterministic mapping + explicit override
+    for (const coreSec of ["Tutorials", "How-to", "Reference", "Explanation", "Project"] as const) {
+      assert.equal(resolveThermySection({ section: coreSec }), "core");
+    }
+    assert.equal(resolveThermySection({ section: "Packages" }), "packages");
+    assert.equal(resolveThermySection({ section: "Plugins" }), "plugins");
+    assert.equal(resolveThermySection({ section: "Templates" }), "templates");
+    assert.equal(
+      resolveThermySection({ section: "Reference", thermySection: "plugins" }),
+      "plugins",
+    );
+
+    // 4. DocsManifestEntrySchema & DocsManifestSchema negative guards
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-path",
+        title: "Bad",
+        section: "Reference",
+        repoPath: "docs/_site/foo.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-phase",
+        title: "Bad",
+        section: "Project",
+        repoPath: "docs/plan/v1/phases/doc-refresh.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "dup-surface",
+        title: "Dup",
+        section: "Tutorials",
+        repoPath: "README.md",
+        surfaces: ["portal", "portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestSchema.safeParse({
+        schemaVersion: 1,
+        entries: [
+          {
+            slug: "one",
+            aliases: ["two"],
+            title: "One",
+            section: "Tutorials",
+            repoPath: "README.md",
+            surfaces: ["portal"],
+          },
+          {
+            slug: "two",
+            title: "Two",
+            section: "Tutorials",
+            repoPath: "SECURITY.md",
+            surfaces: ["portal"],
+          },
+        ],
+      }).success,
+      false,
+      "Colliding slug and alias across entries must fail validation",
+    );
+
+    // 5. Bootstrap docs/manifest.json on disk is valid and every repoPath exists
+    const manifest = DocsManifestSchema.parse(
+      JSON.parse(readFileSync(join(REPO_ROOT, "docs/manifest.json"), "utf8")),
+    );
+    const portalEntries = manifest.entries.filter((e) => e.surfaces.includes("portal"));
+    const thermyEntries = manifest.entries.filter((e) => e.surfaces.includes("thermy"));
+    assert.ok(portalEntries.length >= 27, "Expected bootstrap portal entries");
+    assert.equal(thermyEntries.length, 35, "Expected 35 bootstrap thermy entries");
+    for (const entry of manifest.entries) {
+      assert.equal(
+        existsSync(join(REPO_ROOT, entry.repoPath)),
+        true,
+        `docs/manifest.json entry "${entry.slug}" references missing file ${entry.repoPath}`,
+      );
+      assert.ok(THERMY_DOCS_SECTIONS.includes(resolveThermySection(entry)));
+    }
+    const quickstart = manifest.entries.find((e) => e.slug === "quickstart");
+    assert.ok(quickstart?.aliases?.includes("install"));
   });
 });
