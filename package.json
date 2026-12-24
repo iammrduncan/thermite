@@ -26,6 +26,7 @@
     "ui:mockup:export": "node scripts/export-mockup.mjs",
     "ui:mockup:patch": "node scripts/mockup-patch.mjs",
     "build:ui": "npm --workspace=@thermite/ui run build",
+    "build:website": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/build-website.mjs",
     "build:notebooks-ui": "node scripts/build-notebooks-ui.mjs",
     "dev:portal": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/dev-portal.mjs",
     "control": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/control/src/bin.ts",
@@ -37,6 +38,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
     "@types/node": "22.20.5",
+    "parse5": "8.1.1",
     "playwright-core": "1.65.0",
     "typescript": "7.0.2"
   },

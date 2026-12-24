@@ -1,6 +1,6 @@
 # v1-website — Thermite’s public website and docs
 
-**In review at Gate 5 · Feature / Plugin track · External surface · 24 December 2026**
+**Implemented, awaiting owner human checks · Feature / Plugin track · External surface · 24 December 2026**
 
 [Open the page map](http://127.0.0.1:5175/phase/v1-website/#map) · [Offline HTML](../mockups/v1-website.html#map) · [Owner decisions](#5-open-questions-and-owner-sign-off-gate-5) · [Goal 8](../roadmap.md#goal-8--one-command-install-setupsh-docs--v100-cutover)
 
@@ -29,7 +29,7 @@
 
 **Requirements** — [Onboarding](../requirements.md#51-onboarding--developer-experience-req-001req-006) (`REQ-001`, `REQ-002`), `REQ-031` (one action surface), `REQ-126`–`REQ-127` (themes and mark) and `REQ-146` (offline docs) inform this proposal. Confirm the proposed ID against the [ledger](../requirements.md) at sign-off.
 
-> **REQ-154 · v1.0 · Goal 8 · Proposed** — I can evaluate Thermite before installing Control. I can see why a candidate passed and who measured it. I can tell which examples have results and which plans meet my needs. I can reach installation and then my first campaign from Home and the generated API reference from Docs on desktop and mobile. Search finds phrases in the page body. I can take one page as Markdown or download the full text.
+> **REQ-154 · v1.0 · Goal 8 · Implemented** — I can evaluate Thermite before installing Control. I can see why a candidate passed and who measured it. I can tell which examples have results and which plans meet my needs. I can reach installation and then my first campaign from Home and the generated API reference from Docs on desktop and mobile. Search finds phrases in the page body. I can take one page as Markdown or download the full text.
 
 **First build after approval** — Budget 1,200 hand-written lines for the first working path. Estimate the directories and remaining templates separately after reviewing that path. Copy, generated reference output and media are separate. This phase contains no production implementation.
 
@@ -407,9 +407,9 @@ Keep assets local. Keep a captioned still as the fallback for each recording. Re
 - [x] The phone tutorial reader should recognize a local and a hosted option, the cost risk, the baseline and Pause. With menus closed they should find how to copy one page and the full manual. Record misses in [What the build changed](#what-the-build-changed).
 
 **M1. Agree on the skeleton**
-- [ ] Settle the decisions below. Reconcile the public intake and proposed requirement ID in the ledger.
-- [ ] Review the production shell with one example and one docs page before expanding the writing queue.
-- [ ] Build one tutorial and one generated action with fxbot’s plugins. Verify a body-only term in built Pagefind, both topic sets, five plain text responses, a Markdown sibling and clipboard fallback. Reject HTML fallbacks or unpublished content in any file.
+- [x] Record the approved lead and REQ-154 in the ledger.
+- [x] Review the production shell with one example and one docs page before expanding the writing queue.
+- [x] Build one tutorial and one generated action with fxbot’s plugins. Verify a body-only term in built Pagefind, both topic sets, five plain text responses, a Markdown sibling and clipboard fallback. Reject HTML fallbacks or unpublished content in any file.
 - [ ] Audit legacy study, use-case and setup links. Check the pricing table against the public catalog. Replace pending terms only after owner confirmation.
 - [ ] Validate release-specific source paths, links, generated reference and installer/registry contracts.
 
@@ -436,11 +436,16 @@ Keep assets local. Keep a captioned still as the fallback for each recording. Re
 3. **What can the pricing page promise?** Confirm the proposed feature split and release availability. Clarify how the Pro revenue limit applies to labs and noncommercial institutions.
 4. **Which Thermy recording should lead?** Recommend building a campaign. Compare it with the run review for users who have already started a benchmark.
 
-- [ ] **Owner approved to build** — pending direct review. Record reviewer, date, decisions and any changes here before implementation.
+- [x] **Owner approved to build** on 24 December 2026. The owner directed implementation from the reviewed mockup using “Autonomous research on any hardware.” Put the website in `packages/website`, add a root build command for Cloudflare Pages, emit to the ignored repository-root `out/` folder and push to `v1`. The production domain and release cutover remain separate.
 
 ## What the build changed
 
-No production build yet. This review adds a phase brief, prior-art credits and an offline concept. Implementation differences, actual line count and outstanding tests belong here at Gate 6.
+The [website workspace](../../../../packages/website/README.md) builds the approved “Autonomous research on any hardware” version with `npm run build:website`. It produces a static Cloudflare Pages artifact in the ignored root `out/`. The review bar and alternate headlines remain in the offline concept. Marketing pages have direct URLs. The live Control app and its API Portal keep their own routes.
+
+- The light navigation uses the Magnesium avatar. Eight local recordings show four Thermy workflows at desktop and phone widths with sample data. The GPU case study has two comparison baselines and the promotion timeline. The 16 worked briefs include seven YAML templates checked against the registry. Pricing compares three plans in one table. Both paid tiers use email.
+- Starlight publishes the installation and first campaign sequence, guides, changelog and a separate API topic generated from 90 Core actions. Pagefind searches the site. The build checks the HTML, links, fragment targets, Markdown, five text exports, installation files, registry versions and template checksums. The v0.2.4 route inventory supplies archive links for historical pages without a v1 equivalent.
+- Chromium checks cover 1440 and 390 px under both OS preferences. They exercise search, clipboard, filters, plan links, the Spark example, both study comparisons and Thermy playback. The initial checks exposed a filter visibility regression and an Escape key conflict. Both were corrected.
+- The setup guide and agent instructions use the published curl URLs. The source installers still default to `v1.0.0` while the repository release index lists only a prerelease. Stable release verification, an actual clean-host installation, live response headers and domain cutover remain release work. No campaign or deployment was started. Keep the review available until human verification.
 
 ### Preview retest before the navigation revision
 

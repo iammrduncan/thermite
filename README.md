@@ -136,6 +136,7 @@ flowchart TB
 | [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |
 | [`packages/cli`](packages/cli) | Auto-generated CLI over `CORE_ACTIONS` plus ergonomic campaign, runner enrollment, and Compose lifecycle commands (`--json` everywhere). |
 | [`packages/ui`](packages/ui) | Thin React 19 Web UI (`/`) and API & MCP Portal (`/docs`) plus frozen same-origin plugin UI bridge (`window.__THERMITE_PLUGIN_RUNTIME__`). |
+| [`packages/website`](packages/website) | Public site, searchable documentation and generated action reference. Run `npm run build:website` for the Cloudflare Pages artifact in `out/`. |
 | [`packages/design-system`](packages/design-system) | Shared `@iammrduncan/magnesium` primitives, operator parts (`SecretValue`, `SettingsShell`, `NeedCard`, `ThreadViewport`, `SteeringComposer`), chat trace parts (`TraceSteps`, `Markdown`, `MessageScroller`), dual presets (`thermite.css`, `fxbot.css`), and lazy MIT provider logos (`./provider-logos`). |
 
 ---

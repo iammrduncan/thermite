@@ -1,0 +1,20 @@
+<script>
+  import { Blob, FLAME_AVATAR_LOOK } from "@iammrduncan/magnesium/avatars"
+  import { createElement } from "react"
+  import { createRoot } from "react-dom/client"
+  const motion = matchMedia("(prefers-reduced-motion: reduce)")
+  for (const container of document.querySelectorAll<HTMLElement>("[data-avatar]")) {
+    const root = createRoot(container)
+    function render() {
+      root.render(createElement(Blob, {
+        ...FLAME_AVATAR_LOOK,
+        follow: !motion.matches,
+        still: motion.matches,
+        size: Number(container.dataset.avatar),
+        className: "flame",
+      }))
+    }
+    render()
+    motion.addEventListener("change", render)
+  }
+</script>
