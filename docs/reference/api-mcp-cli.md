@@ -130,7 +130,9 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
-### `campaigns` (5)
+### `campaigns`
+
+*5 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -140,7 +142,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`campaigns.inspect_repo`**<br>Inspect repository file tree and text snippets read-only. | `POST /v1/campaigns/inspect-repo` | `campaigns_inspect_repo` | `thermite campaigns inspect-repo` | `runs:read`<br>read-only | `repoUrl` (string, required)<br>`gitCredentialId` (string, optional)<br>`ref` (string, optional)<br>`paths` (string[], optional)<br>`maxFiles` (integer, optional, default `100`)<br>`maxBytesPerFile` (integer, optional, default `8192`) |
 | **`campaigns.create`**<br>Create a campaign. | `POST /v1/campaigns` | `campaigns_create` | `thermite campaigns create` | `runs:write`<br>mutating | `name` (string, required)<br>`yaml` (string, required)<br>`repoUrl` (string, optional)<br>`gitCredentialId` (string, optional)<br>`readableCollectionIds` (string[], optional) |
 
-### `runs` (17)
+### `runs`
+
+*17 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -162,7 +166,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`runs.retry_bootstrap`**<br>Ask Teacher to revise the bootstrap config. | `POST /v1/runs/:runId/bootstrap/retry` | `runs_retry_bootstrap` | `thermite runs retry-bootstrap` | `runs:write`<br>mutating | `runId` (string, required)<br>`feedback` (string, optional)<br>`models` (object \| null, optional) |
 | **`runs.bootstrap_log`**<br>Fetch buffered Teacher bootstrap live log entries. | `GET /v1/runs/:runId/bootstrap/log` | `runs_bootstrap_log` | `thermite runs bootstrap-log` | `runs:read`<br>read-only | `runId` (string, required) |
 
-### `ideas` (4)
+### `ideas`
+
+*4 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -171,7 +177,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`ideas.update`**<br>Update priority, lane, or details of a queued idea. | `PATCH /v1/runs/:runId/ideas/:ideaId` | `ideas_update` | `thermite ideas update` | `runs:write`<br>idempotent | `runId` (string, required)<br>`ideaId` (string, required)<br>`title` (string, optional)<br>`body` (string \| null, optional)<br>`priority` (`urgent` \| `high` \| `normal` \| `low`, optional)<br>`score` (number \| null, optional)<br>`laneId` (string \| null, optional)<br>`targetGoalIds` (string[], optional)<br>`filesHint` (string[], optional)<br>`payload` (object, optional) |
 | **`ideas.dismiss`**<br>Dismiss or supersede an idea on a run. | `POST /v1/runs/:runId/ideas/:ideaId/dismiss` | `ideas_dismiss` | `thermite ideas dismiss` | `runs:write`<br>idempotent | `runId` (string, required)<br>`ideaId` (string, required)<br>`reason` (string, optional, default `"dismissed"`)<br>`supersededByIdeaId` (string, optional) |
 
-### `attempts` (7)
+### `attempts`
+
+*7 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -183,19 +191,25 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`attempts.rejudge`**<br>Rejudge an attempt. | `POST /v1/runs/:runId/attempts/:attemptId/rejudge` | `attempts_rejudge` | `thermite attempts rejudge` | `attempts:rejudge`<br>mutating | `runId` (string, required)<br>`attemptId` (string, required)<br>`reason` (string, required) |
 | **`attempts.invalidate`**<br>Invalidate verdict. | `POST /v1/runs/:runId/attempts/:attemptId/invalidate` | `attempts_invalidate` | `thermite attempts invalidate` | `attempts:invalidate`<br>idempotent, destructive | `runId` (string, required)<br>`attemptId` (string, required)<br>`reason` (string, required) |
 
-### `promotions` (1)
+### `promotions`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`promotions.approve`**<br>Approve promotion. | `POST /v1/runs/:runId/attempts/:attemptId/promote` | `promotions_approve` | `thermite promotions approve` | `promotions:approve`<br>mutating | `runId` (string, required)<br>`attemptId` (string, required)<br>`note` (string, optional) |
 
-### `events` (1)
+### `events`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`events.list`**<br>Query persisted control domain events. | `GET /v1/events` | `events_list` | `thermite events list` | `runs:read`<br>read-only | `runId` (string, optional)<br>`type` (string, optional)<br>`sinceSeq` (integer, optional)<br>`limit` (number, optional) |
 
-### `logs` (3)
+### `logs`
+
+*3 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -203,14 +217,18 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`logs.facets`**<br>Aggregate facet counts and histogram buckets for unified log queries. | `GET /v1/logs/facets` | `logs_facets` | `thermite logs facets` | `runs:read`<br>read-only | `sources` (`attempt_log` \| `llm_request` \| `agent_trace` \| `prepare_log` \| `domain_event` \| `system_log`[], optional)<br>`streams` (`stdout` \| `stderr` \| `llm` \| `trace` \| `event` \| `audit` \| `system`[], optional)<br>`levels` (`debug` \| `info` \| `warn` \| `error`[], optional)<br>`runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`jobId` (string, optional)<br>`stepId` (string, optional)<br>`machineId` (string, optional)<br>`laneId` (string, optional)<br>`modelId` (string, optional)<br>`providerId` (string, optional)<br>`outcome` (string, optional)<br>`exclude` (string[], optional)<br>`q` (string, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`buckets` (integer, optional, default `24`)<br>`topN` (integer, optional, default `12`) |
 | **`logs.context`**<br>Fetch surrounding lines before and after a log entry. | `GET /v1/logs/:entryId/context` | `logs_context` | `thermite logs context` | `runs:read`<br>read-only | `entryId` (string, required)<br>`before` (integer, optional, default `20`)<br>`after` (integer, optional, default `20`) |
 
-### `llm_requests` (2)
+### `llm_requests`
+
+*2 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`llm_requests.list`**<br>List captured LLM request/response exchanges (metadata only). | `GET /v1/llm-requests` | `llm_requests_list` | `thermite llm-requests list` | `runs:read`<br>read-only | `runId` (string, optional)<br>`campaignId` (string, optional)<br>`attemptId` (string, optional)<br>`laneId` (string, optional)<br>`role` (string, optional)<br>`providerId` (string, optional)<br>`modelId` (string, optional)<br>`httpStatus` (integer, optional)<br>`errorsOnly` (boolean, optional, default `false`)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`limit` (integer, optional, default `50`)<br>`cursor` (string, optional) |
 | **`llm_requests.get`**<br>Fetch a captured LLM request/response exchange with scrubbed payloads. | `GET /v1/llm-requests/:requestId` | `llm_requests_get` | `thermite llm-requests get` | `runs:read`<br>read-only | `requestId` (string, required) |
 
-### `explorer` (3)
+### `explorer`
+
+*3 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -218,20 +236,26 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`explorer.views_save`**<br>Create or update a persisted Explorer saved view. | `POST /v1/explorer/views` | `explorer_views_save` | `thermite explorer view-save` | `runs:write`<br>idempotent | `id` (string, optional)<br>`name` (string, required)<br>`description` (string, optional, default `""`)<br>`scopeRunIds` (string[] \| null, optional)<br>`scopeCampaignIds` (string[] \| null, optional)<br>`querySpec` (object, required) |
 | **`explorer.views_delete`**<br>Delete a persisted Explorer saved view. | `DELETE /v1/explorer/views/:viewId` | `explorer_views_delete` | `thermite explorer view-delete` | `runs:write`<br>idempotent, destructive | `viewId` (string, required) |
 
-### `analytics` (1)
+### `analytics`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`analytics.query`**<br>Run an allowlisted parameterized analytics aggregation query. | `POST /v1/analytics/query` | `analytics_query` | `thermite analytics query` | `runs:read`<br>read-only | `dataset` (`llm_requests` \| `logs` \| `attempts` \| `events` \| `machines`, required)<br>`measures` (object[], required)<br>`groupBy` (`model` \| `provider` \| `run_id` \| `campaign_id` \| `lane_id` \| `role` \| `machine_id` \| `source` \| `stream` \| `level` \| `outcome` \| `status` \| `step_id`[], optional, default `[]`)<br>`timeBucketSec` (integer, optional)<br>`filters` (object[], optional, default `[]`)<br>`timeRange` (`15m` \| `1h` \| `6h` \| `24h` \| `7d` \| `14d` \| `30d` \| `90d`, optional)<br>`fromMs` (integer, optional)<br>`toMs` (integer, optional)<br>`orderBy` (object[], optional, default `[]`)<br>`limit` (integer, optional, default `100`) |
 
-### `needs` (2)
+### `needs`
+
+*2 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`needs.list`**<br>List open or resolved needs. | `GET /v1/needs` | `needs_list` | `thermite needs list` | `runs:read`<br>read-only | `runId` (string, optional)<br>`status` (`open` \| `resolved`, optional) |
 | **`needs.resolve`**<br>Resolve open need. | `POST /v1/needs/:needId/resolve` | `needs_resolve` | `thermite needs resolve` | `needs:resolve`<br>idempotent | `needId` (string, required)<br>`runId` (string, optional)<br>`resolution` (`approve` \| `decline` \| `override` \| `resume` \| `dismiss`, required)<br>`note` (string, optional) |
 
-### `machines` (12)
+### `machines`
+
+*12 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -248,7 +272,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`machines.undrain`**<br>Restore a draining compute machine to online or offline without clearing degraded state. | `POST /v1/machines/:machineId/undrain` | `machines_undrain` | `thermite machines undrain` | `compute:manage`<br>idempotent | `machineId` (string, required)<br>`reason` (string, optional) |
 | **`machines.retire`**<br>Retire compute machine. | `DELETE /v1/machines/:machineId` | `machines_retire` | `thermite machines retire` | `compute:manage`<br>idempotent, destructive | `machineId` (string, required)<br>`reason` (string, optional) |
 
-### `kb` (13)
+### `kb`
+
+*13 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -266,14 +292,18 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`kb.grant_create`**<br>Grant collection read access. | `POST /v1/kb/grants` | `kb_grant_create` | `thermite kb grant-create` | `kb:write`<br>idempotent | `granteeCollection` (string, required)<br>`targetCollection` (string, required) |
 | **`kb.grant_revoke`**<br>Revoke collection read access. | `DELETE /v1/kb/grants` | `kb_grant_revoke` | `thermite kb grant-revoke` | `kb:write`<br>idempotent, destructive | `granteeCollection` (string, required)<br>`targetCollection` (string, required) |
 
-### `settings` (2)
+### `settings`
+
+*2 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`settings.get`**<br>Read control settings. | `GET /v1/settings` | `settings_get` | `thermite settings get` | `settings:read`<br>read-only | `section` (string, optional) |
 | **`settings.update`**<br>Update control settings. | `PATCH /v1/settings` | `settings_update` | `thermite settings update` | `settings:write`<br>idempotent | `patch` (Record<string, unknown>, required) |
 
-### `providers` (4)
+### `providers`
+
+*4 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -282,7 +312,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`providers.models`**<br>List available models for a provider. | `GET /v1/providers/:providerId/models` | `providers_models` | `thermite providers models` | `settings:read`<br>read-only | `providerId` (string, required)<br>`refresh` (boolean, optional) |
 | **`providers.update`**<br>Update non-secret provider defaults. | `PATCH /v1/providers/:providerId` | `providers_update` | `thermite providers update` | `settings:write`<br>idempotent | `providerId` (string, required)<br>`name` (string, optional)<br>`enabled` (boolean, optional)<br>`defaultModel` (string \| null, optional)<br>`defaultEffort` (`default` \| `off` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` \| null, optional)<br>`modelIds` (string[], optional)<br>`contextWindow` (integer \| null, optional)<br>`temperature` (number \| null, optional)<br>`topP` (number \| null, optional)<br>`setAsWorkspaceDefault` (boolean, optional) |
 
-### `tokens` (3)
+### `tokens`
+
+*3 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -290,7 +322,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`tokens.create`**<br>Mint policy grant token. | `POST /v1/tokens` | `tokens_create` | `thermite tokens create` | `tokens:manage`<br>mutating | `label` (string, required)<br>`principalKind` (`owner_session` \| `delegated_agent` \| `operator_token` \| `ci_token`, required)<br>`profile` (`viewer` \| `operator` \| `autonomous_delegate` \| `owner`, optional)<br>`capabilities` (string[], optional)<br>`scope` (object, optional)<br>`expiresAt` (string, optional) |
 | **`tokens.revoke`**<br>Revoke policy grant. | `DELETE /v1/tokens/:grantId` | `tokens_revoke` | `thermite tokens revoke` | `tokens:manage`<br>idempotent, destructive | `grantId` (string, required) |
 
-### `plugins` (5)
+### `plugins`
+
+*5 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -300,26 +334,34 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`plugins.update`**<br>Upgrade an installed plugin package safely in place. | `POST /v1/plugins/:name/update` | `plugins_update` | `thermite plugins update` | `plugins:manage`<br>idempotent | `name` (string, required)<br>`version` (string, optional)<br>`source` (`auto` \| `remote` \| `bundled` \| `local`, optional) |
 | **`plugins.uninstall`**<br>Uninstall plugin package. | `DELETE /v1/plugins/:pluginName` | `plugins_uninstall` | `thermite plugins uninstall` | `plugins:manage`<br>idempotent, destructive | `pluginName` (string, required) |
 
-### `terminal` (1)
+### `terminal`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`terminal.input`**<br>Send terminal input. | `POST /v1/runs/:runId/terminal` | `terminal_input` | `thermite terminal input` | `terminal:input`<br>mutating | `runId` (string, required)<br>`laneId` (string, optional)<br>`data` (string, required) |
 
-### `samples` (1)
+### `samples`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`samples.matmul_cpu`**<br>Fetch bundled matmul-cpu starter campaign YAML. | `GET /v1/samples/matmul-cpu` | `samples_matmul_cpu` | `thermite samples matmul-cpu` | `runs:read`<br>read-only | _None_ |
 
-### `templates` (2)
+### `templates`
+
+*2 actions.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
 | **`templates.list`**<br>List curated campaign starter templates. | `GET /v1/templates` | `templates_list` | `thermite templates list` | `runs:read`<br>read-only | `category` (string, optional)<br>`mode` (`hill_climb` \| `goal` \| `research`, optional)<br>`q` (string, optional)<br>`refresh` (boolean, optional) |
 | **`templates.get`**<br>Fetch a verified campaign starter template YAML by slug. | `GET /v1/templates/:templateId` | `templates_get` | `thermite templates get` | `runs:read`<br>read-only | `templateId` (string, required)<br>`refresh` (boolean, optional) |
 
-### `system` (1)
+### `system`
+
+*1 action.*
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |

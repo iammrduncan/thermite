@@ -791,8 +791,12 @@ test("deploy/Dockerfile runtime stage copies only curated v1 docs (never docs/pl
     "COPY --from=builder /app/README.md ./README.md",
     "COPY --from=builder /app/agent-setup.txt ./agent-setup.txt",
     "COPY --from=builder /app/SECURITY.md ./SECURITY.md",
-    "COPY --from=builder /app/docs/v1-quickstart.md ./docs/v1-quickstart.md",
+    "COPY --from=builder /app/releases.json ./releases.json",
+    "COPY --from=builder /app/docs/manifest.json ./docs/manifest.json",
+    "COPY --from=builder /app/docs/tutorials ./docs/tutorials",
+    "COPY --from=builder /app/docs/how-to ./docs/how-to",
     "COPY --from=builder /app/docs/reference ./docs/reference",
+    "COPY --from=builder /app/docs/explanation ./docs/explanation",
     "COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/",
   ]) {
     assert.ok(runtimeSection.includes(line), `runtime stage missing: ${line}`);

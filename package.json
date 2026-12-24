@@ -19,6 +19,7 @@
     "check:public": "node scripts/checks/public.mjs",
     "check:design": "node scripts/checks/design-system.mjs",
     "check:boundaries": "node scripts/checks/boundaries.mjs",
+    "check:docs": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/checks/docs.mjs",
     "design:dev": "npm --workspace=@iammrduncan/magnesium run dev",
     "design:build": "npm --workspace=@iammrduncan/magnesium run build",
     "ui:dev": "npm --workspace=@thermite/ui run dev",

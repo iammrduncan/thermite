@@ -308,7 +308,9 @@ export function generateApiDocsMarkdown() {
 
   for (const group of orderedGroups) {
     const groupActions = grouped.get(group) ?? [];
-    out.push(`### \`${group}\` (${groupActions.length})`);
+    out.push(`### \`${group}\``);
+    out.push("");
+    out.push(`*${groupActions.length} ${groupActions.length === 1 ? "action" : "actions"}.*`);
     out.push("");
     out.push("| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |");
     out.push("| --- | --- | --- | --- | --- | --- |");

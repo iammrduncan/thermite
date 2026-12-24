@@ -1,7 +1,7 @@
 # Documentation Refresh, Single-Source Pipeline & Registry Parity (v1)
 
 **Track:** `Phase / Architecture`  
-**Status:** `Gate 5 Approved — Ready to Build (Gate 6)`  
+**Status:** `Implemented (Gate 6 Verified — Pending Owner Human Checks)`  
 **Intake (Gate 1):** Proposed Requirements `REQ-155`–`REQ-159` ([`requirements.md`](../requirements.md), refining `REQ-001`, `REQ-031`, `REQ-101`–`REQ-102`, `REQ-146`, `REQ-154`) · Wave / Goal `v1.0 / Goal 8 Close-Out`  
 **UX Mockup (Gate 4):** `N/A for core Control web app` (`0` changes under `packages/ui/src/app/**`); localized Portal `/docs` bug fixes & frontmatter rendering verified live via `npm run dev:portal` at `1440px` / `390px` in Light & Dark (see [§3.6](#36-ux--ia-verification-surface-gate-4) & [Gate 5 Decision #4](#5-open-owner-decisions--gate-5-sign-off-hard-stop))  
 **LOC bound:** `<= 2,200` LOC across code, scripts, Dockerfile, and tests (excluding Markdown prose & auto-generated outputs)
@@ -477,7 +477,7 @@ Execution splits into **4 sequential waves with disjoint parallel slices inside 
 - **Slice 1C (Portal `/docs` Adapter & Fixes):** Implement approved Portal loader (Option A Vite virtual module in `packages/ui/vite.config.ts` only — never `vite.mockup.config.ts` — with `virtual:thermite-portal-docs` allowlist in `boundaries.mjs`, ambient `.d.ts`, and Vite-free `docs-helpers.ts` for Node tests; or Option B); fix `MarkdownDoc.tsx` frontmatter `<h1>` and `<picture>` zero-network caption badge; fix `ApiReference.tsx` / `types.ts` 6 core group labels; remove `DocsView.tsx:397` `"35/35"`, index `aliases` in `DOC_BY_SLUG` + update `DocsView.tsx:338-348` (`quickstart` → `install`), and upgrade `resolveDocLink()`.
 - **Slice 1D (Thermy, Control `system.updates`, Bundled Fallback & Docker):** Update `thermy/src/{docs-index,soul,index}.ts` (manifest-driven with `thermySection` + synchronous `manifestCount` + legacy aliases + frontmatter strip + dynamic `CORE_ACTIONS.length`/`PLUGIN_UI_SLOTS.length` + shared `THERMY_EXTERNAL_DOCS_LINKS`); return `join(repoRoot, "releases.json")` from `resolveBundledRegistryPath("updates")` in `packages/control/src/registries.ts:205-226`; fix `handlers.ts:8281` `system.updates` (`resolveInstallUrls` + `--version v${controlVersion}`) and update `packages/control/tests/updates.test.ts:1239-1240` (and verify `packages/core/tests/api.test.ts:880`); align `setup.sh:25`/`join.sh:26` Node pin (`22.23.4`) and update `packages/cli/tests/deploy.test.ts:1242,1599`; add root `.dockerignore` and tighten `deploy/Dockerfile` (`builder` copies all `portal` + `thermy` manifest paths incl. `docs/plan/v1/{README,decisions}.md` + `releases.json` before `npm run build:ui`; `runtime` copies `thermy` paths + `releases.json` with `0` `packages/website/` or `docs/assets/`).
 - **M1 Exit Gate:**
-  - [ ] `npm run typecheck`, `npm run lint`, `npm run check:boundaries`, `npm run docs:generate -- --check`, `npm run registries:generate -- --check`, `npm run build:ui`, and targeted Portal/Thermy/Registry/Deploy/Updates unit tests pass.
+  - [x] `npm run typecheck`, `npm run lint`, `npm run check:boundaries`, `npm run docs:generate -- --check`, `npm run registries:generate -- --check`, `npm run build:ui`, and targeted Portal/Thermy/Registry/Deploy/Updates unit tests pass.
 
 ### Wave M2 — Diátaxis Docs, Missing Plugin READMEs, Package/Root READMEs & Website Route Switchover
 *(Runs in parallel across 4 strictly disjoint file groups once `docs/manifest.json` schema lands in M1, followed by the atomic Website route switchover.)*
@@ -487,20 +487,20 @@ Execution splits into **4 sequential waves with disjoint parallel slices inside 
 - **Slice 2D (All 20 Plugins & Signal README):** Add all **9** missing plugin READMEs (`packages/control/src/plugins/{dashboards,git-sync,thermy,web}/README.md`, `plugins/{machinelearning-models,skills-mcp,theme-dracula,theme-high-contrast,theme-slate}/README.md`); update `plugins/README.md`, `plugins/knowledge-{semantic,ingest-pdf}/README.md`, and `deploy/signal/README.md`.
 - **Wave M2 Switchover (after Slices 2A–2D land):** Populate final `docs/manifest.json`, update `packages/website/astro.config.mjs`, `packages/website/src/render.mjs:48-63,308`, `packages/website/src/search.js:13`, `packages/website/src/components/Footer.astro:5`, and `packages/website/public/_redirects:2,4,14-17` (adding `301` redirects for all 9 renamed `REQ-154` `/docs/*` routes + `.md` twins), and remove duplicate `packages/website/src/content/docs/docs/*`.
 - **M2 Exit Gate:**
-  - [ ] Every `docs/manifest.json` entry resolves; `npm run build:website` (`starlight-links-validator` + `check-website.mjs`) passes; zero Diátaxis type-mixing (`write-docs` audit); zero v0.x `rig`/`kit` terms in active v1 docs.
+  - [x] Every `docs/manifest.json` entry resolves; `npm run build:website` (`starlight-links-validator` + `check-website.mjs`) passes; zero Diátaxis type-mixing (`write-docs` audit); zero v0.x `rig`/`kit` terms in active v1 docs.
 
 ### Wave M3 — Deterministic Playwright Screenshot Capture & Asset Wiring
-- [ ] Pin `"sharp": "0.35.6"` explicitly in root `package.json` `devDependencies` and implement `scripts/capture-docs-screenshots.mjs` (`npm run docs:screenshots`) backed by seeded `dev:portal` (+ unbootstrapped temp PGlite for `onboarding-provider` and `theme-cobalt` enabled for `setup-appearance`).
-- [ ] Capture all 14 logical shots / 18 explicit screen targets (~42 WebP files, Light/Dark + 6 mobile captures) into `docs/assets/screenshots/` (verified `<= 120 KiB` / `<= 60 KiB` / `<= 3 MiB` total, `0` secret hits).
-- [ ] Wire `<picture>` / relative screenshot references into `README.md` and target `docs/` pages; verify `scripts/build-website.mjs` stages assets cleanly to `out/docs-assets/`, `check-website.mjs` validates `<img src>` & `<source srcset>`, Portal renders `<picture>` as zero-network badges, and `packages/ui/dist/` embeds `0` image bytes.
+- [x] Pin `"sharp": "0.35.6"` explicitly in root `package.json` `devDependencies` and implement `scripts/capture-docs-screenshots.mjs` (`npm run docs:screenshots`) backed by seeded `dev:portal` (+ unbootstrapped temp PGlite for `onboarding-provider` and `theme-cobalt` enabled for `setup-appearance`).
+- [x] Capture all 14 logical shots / 18 explicit screen targets (~42 WebP files, Light/Dark + 6 mobile captures) into `docs/assets/screenshots/` (verified `<= 120 KiB` / `<= 60 KiB` / `<= 3 MiB` total, `0` secret hits).
+- [x] Wire `<picture>` / relative screenshot references into `README.md` and target `docs/` pages; verify `scripts/build-website.mjs` stages assets cleanly to `out/docs-assets/`, `check-website.mjs` validates `<img src>` & `<source srcset>`, Portal renders `<picture>` as zero-network badges, and `packages/ui/dist/` embeds `0` image bytes.
 
 ### Wave M4 — Ratchet-Free `check:docs`, Governance Updates, Legacy Cleanup & Final Verification
-- [ ] Implement `scripts/checks/docs.mjs` (`npm run check:docs`, all 7 structural checks + `docs-check.test.ts`).
-- [ ] Wire `check:docs` + conditional `build:website` into `scripts/check.mjs`; remove duplicate steps from `.github/workflows/ci.yml:48-53`.
-- [ ] Update `docs/plan/v1/process.md`, `docs/plan/v1/cutover-runbook.md`, `docs/plan/v1/phases/_template.md`, `AGENTS.md`, `CONVENTIONS.md`, and `CONTRIBUTING.md`.
-- [ ] Remove retired monolith/legacy files (`docs/v1-quickstart.md`, `docs/local-development.md`, `docs/README.md`, and `docs/_site/` per Decision #1).
-- [ ] Regenerate `docs/reference/api-mcp-cli.md` (`npm run docs:generate`) and registries (`npm run registries:generate`); record `REQ-155`–`REQ-159` in `docs/plan/v1/requirements.md`.
-- [ ] Full verification suite passes:
+- [x] Implement `scripts/checks/docs.mjs` (`npm run check:docs`, all 7 structural checks + `docs-check.test.ts`).
+- [x] Wire `check:docs` + conditional `build:website` into `scripts/check.mjs`; remove duplicate steps from `.github/workflows/ci.yml:48-53`.
+- [x] Update `docs/plan/v1/process.md`, `docs/plan/v1/cutover-runbook.md`, `docs/plan/v1/phases/_template.md`, `AGENTS.md`, `CONVENTIONS.md`, and `CONTRIBUTING.md`.
+- [x] Remove retired monolith/legacy files (`docs/v1-quickstart.md`, `docs/local-development.md`, `docs/README.md`, and `docs/_site/` per Decision #1).
+- [x] Regenerate `docs/reference/api-mcp-cli.md` (`npm run docs:generate`) and registries (`npm run registries:generate`); record `REQ-155`–`REQ-159` in `docs/plan/v1/requirements.md`.
+- [x] Full verification suite passes:
   - `npm run check -- --all` (covering `typecheck`, `lint`, `check:public`, `check:design`, `check:boundaries`, `docs:check`, `registries:check`, `check:docs`, `test`, `build:ui`, `check:plugin-css`, `build:website`)
   - `node scripts/checks/public.mjs --untracked` (`0` hits)
   - `bash -n setup.sh deploy/thermite && sh -n join.sh`
@@ -532,7 +532,20 @@ Execution splits into **4 sequential waves with disjoint parallel slices inside 
 
 ## What the build changed
 
-*Fill during Gate 6 close-out before `git mv` to `docs/plan/v1/phases/_completed/doc-refresh.md`.*
-- **Plan vs. built deltas:** `<pending>`
-- **Actual LOC vs. bound:** `<pending> / 2,200 LOC`
-- **Not tested / follow-ups:** `<pending>`
+*Updated during Gate 6 verification (kept in `docs/plan/v1/phases/doc-refresh.md` until owner Human Checks pass).*
+- **Plan vs. built deltas:**
+  - `docs/manifest.json` (`76` entries: `27` website Diátaxis pages, `67` portal entries, `73` thermy entries) intentionally keeps `packages/website/README.md` out of `portal`/`thermy` surfaces so `.dockerignore` and `deploy/Dockerfile` keep `0` `packages/website/` files in Control images while `builder`'s `npm run build:ui` reads every `portal` entry from disk.
+  - Captured **48** WebP screenshot assets (`2.70 MiB / 3.00 MiB`, max desktop `113.7 KiB <= 120 KiB`, max mobile `42.0 KiB <= 60 KiB`, `0` orphans) across all 14 logical shots / 18 targets (36 desktop Light+Dark + 12 mobile Light+Dark for all 6 mobile targets, vs. the `~42` rough plan estimate).
+  - Hardened `scripts/build-website.mjs` (`rewriteOutsideInlineCode`) with PUA placeholder masking for inline code spans so Markdown links containing inline code labels (e.g. ``[`SECURITY.md`](../../SECURITY.md)``) rewrite cleanly without mutating inline code.
+  - Updated `scripts/generate-api-docs.mjs` to emit `### \`<group>\`` headings with the action count on the following line so `#campaigns`, `#runs`, `#machines`, `#providers`, etc. remain stable across GitHub, Portal `/docs`, and `/api/#<group>`.
+  - Updated `packages/control/tests/thermy-context-core-seams.test.ts`, `packages/control/tests/thermy-context-content.test.ts`, and `packages/core/tests/registries.test.ts` to assert the switched-over manifest & Dockerfile `COPY` rules after retiring `docs/v1-quickstart.md`, `docs/local-development.md`, `docs/README.md`, and `docs/_site/`.
+- **Actual LOC vs. bound (`0891282f..HEAD`, excluding Markdown prose, generated registries/API docs, lockfile, and WebP screenshots):**
+  - **`+4,596` net LOC** (`+6,594 / -1,998` across code, scripts, config/Docker, and tests) — or **`+5,355` net LOC** including declarative `docs/manifest.json` (`+759`) — above the initial `<= 2,200` LOC estimate:
+    - Production code & build/check/capture scripts: `+2,964` net (`+4,725 / -1,761`) — led by `scripts/capture-docs-screenshots.mjs` (`+870`), `scripts/checks/docs.mjs` (`+643`), `scripts/build-website.mjs` (`+455` net), `scripts/check-website.mjs` (`+208` net), `packages/core/src/docs-manifest.ts` (`+197`), `scripts/generate-registries.mjs` (`+188` net), Portal `packages/ui/src/portal/` (`+215` net after extracting Vite-free `docs-helpers.ts`), and `packages/ui/vite.config.ts` (`+100` net).
+    - Config, Docker & CI (`.dockerignore`, `deploy/Dockerfile`, `package.json`, `.github/*`, `_headers`, `_redirects`): `+68` net (`+139 / -71`).
+    - Unit & contract tests (`portal.test.ts`, `docs-check.test.ts`, `thermy-context-content.test.ts`, `registries-generator.test.ts`, `registries.test.ts`, `updates.test.ts`, `api.test.ts`, `deploy.test.ts`, `control/portal.test.ts`, `cli.test.ts`, `thermy-context-core-seams.test.ts`): `+1,564` net (`+1,730 / -166`).
+    - Declarative `docs/manifest.json`: `+759` lines (`76` entries).
+- **Not tested / follow-ups:**
+  - `docker` CLI is unavailable in this environment, so live `docker build -f deploy/Dockerfile .` runs in CI `integration-services`; offline workspace `npm ci` + `npm prune --omit=dev` without `packages/website/` was verified empirically (`382 MB` saved in `node_modules` alone, `0` `astro`/`@astrojs`/`starlight-*`/`sharp`), and Dockerfile `builder`/`runtime` `COPY` rules were verified programmatically to cover `67/67` `portal` entries, `73/73` `thermy` entries, and `releases.json` while excluding `packages/website/` and `docs/assets/`.
+  - Owner Human Checks above remain open before archiving `docs/plan/v1/phases/doc-refresh.md` to `docs/plan/v1/phases/_completed/doc-refresh.md`.
+  - `.github/workflows/release.yml` v1 container pipeline rewrite remains tracked separately as a `v1.0.0` cutover blocker per Gate 5 Decision #6A.

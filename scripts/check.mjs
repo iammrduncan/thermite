@@ -1,38 +1,80 @@
 #!/usr/bin/env node
 // @ts-check
 // Fast local check pipeline (< 60s): typecheck, lint, public check, design-system check,
-// architectural boundary guardrails, API/MCP/CLI docs freshness, unit tests, and conditional UI
-// build (when packages/ui or packages/design-system changed, or when --all is passed).
+// architectural boundary guardrails, API/MCP/CLI docs freshness, public registries freshness,
+// ratchet-free docs structural checks, unit tests, and conditional UI/website builds (when
+// touched, or always when --all is passed).
 import { execFileSync, spawnSync } from "node:child_process";
 
 const forceAll = process.argv.includes("--all");
 const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 
+/** @param {string[]} pathspecs @returns {string[]} */
+function changedPaths(pathspecs) {
+  const out = execFileSync("git", ["status", "--porcelain", "--", ...pathspecs], {
+    encoding: "utf8",
+  });
+  return out
+    .split("\n")
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const arrow = entry.indexOf(" -> ");
+      return arrow >= 0 ? entry.slice(arrow + 4) : entry;
+    });
+}
+
 /** @returns {boolean} */
 function uiTouched() {
   if (forceAll) return true;
   try {
-    const out = execFileSync(
-      "git",
-      [
-        "status",
-        "--porcelain",
-        "--",
-        "packages/ui",
-        "packages/design-system",
-        "plugins",
-        "packages/control/src/plugins",
-      ],
-      { encoding: "utf8" },
-    );
-    return out.split("\n").some((line) => {
-      const p = line.slice(3).trim();
-      return (
+    return changedPaths([
+      "packages/ui",
+      "packages/design-system",
+      "plugins",
+      "packages/control/src/plugins",
+    ]).some(
+      (p) =>
         p.startsWith("packages/ui/") ||
         p.startsWith("packages/design-system/") ||
-        /\/ui\/.*\.mjs$/.test(p)
-      );
-    });
+        /\/ui\/.*\.mjs$/.test(p),
+    );
+  } catch {
+    return true;
+  }
+}
+
+/** @returns {boolean} */
+function websiteTouched() {
+  if (forceAll) return true;
+  try {
+    return changedPaths([
+      "packages/website",
+      "docs",
+      "packages/core/src/api",
+      "packages/cli/src/ergonomic.ts",
+      "examples",
+      "plugins",
+      "packages/control/src/plugins",
+      "releases.json",
+      "setup.sh",
+      "join.sh",
+      "agent-setup.txt",
+    ]).some(
+      (p) =>
+        p.startsWith("packages/website/") ||
+        p.startsWith("docs/") ||
+        p.startsWith("packages/core/src/api/") ||
+        p === "packages/cli/src/ergonomic.ts" ||
+        p.startsWith("examples/") ||
+        /^plugins\/[^/]+\/plugin\.json$/.test(p) ||
+        /^packages\/control\/src\/plugins\/[^/]+\/plugin\.json$/.test(p) ||
+        p === "plugins/commercial.json" ||
+        p === "releases.json" ||
+        p === "setup.sh" ||
+        p === "join.sh" ||
+        p === "agent-setup.txt",
+    );
   } catch {
     return true;
   }
@@ -47,6 +89,7 @@ const steps = [
   { name: "check:boundaries", args: ["run", "check:boundaries"] },
   { name: "docs:check", args: ["run", "docs:generate", "--", "--check"] },
   { name: "registries:check", args: ["run", "registries:generate", "--", "--check"] },
+  { name: "check:docs", args: ["run", "check:docs"] },
   { name: "test", args: ["test"] },
 ];
 
@@ -58,6 +101,11 @@ if (runUiBuild) {
     cmd: process.execPath,
     args: ["scripts/checks/plugin-ui-css.mjs"],
   });
+}
+
+const runWebsiteBuild = websiteTouched();
+if (runWebsiteBuild) {
+  steps.push({ name: "build:website", args: ["run", "build:website"] });
 }
 
 const totalStart = performance.now();
@@ -79,6 +127,11 @@ for (const step of steps) {
 if (!runUiBuild) {
   console.log(
     "\n==> build:ui (skipped: no changes in packages/ui or packages/design-system; pass --all to run)",
+  );
+}
+if (!runWebsiteBuild) {
+  console.log(
+    "\n==> build:website (skipped: no changes in docs/website/API/registries/installers; pass --all to run)",
   );
 }
 
