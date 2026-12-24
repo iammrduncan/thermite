@@ -1,23 +1,23 @@
 ## What this changes, and why
 
-<!-- Say what the change does and why. Link the issue or the goal in docs/plan/goals/ that it belongs to. -->
+<!-- Say what the change does and why. Link the issue or phase doc in docs/plan/v1/phases/ (and REQ-NNN IDs) that it belongs to. -->
 
 ## Checks you ran
 
-<!-- Tick what you ran and passed. Say which test files, and which acceptance tests, if any. -->
+<!-- Tick what you ran and passed. Report exact commands and any targeted test files. -->
 
-- [ ] `npm run typecheck`
-- [ ] `npm run lint`
-- [ ] `node scripts/test.mjs` with the test files that this change touches:
-- [ ] `npm run check:public`, with new files staged first
-- [ ] `npm run docs:build` and `npm run docs:check`, because the change touches the documentation or something that a page describes
-- [ ] The acceptance tests that this change needs (see AGENTS.md, Checks):
+- [ ] `npm run check` (or `npm run check -- --all` when UI or website surfaces are touched)
+- [ ] `npm run typecheck` and `npm run lint`
+- [ ] `node scripts/test.mjs` with the test files this change touches:
+- [ ] `node scripts/checks/public.mjs --untracked`
+- [ ] `npm run check:docs`, `npm run docs:generate -- --check`, and `npm run registries:generate -- --check` (when docs, actions, templates, or plugins change)
+- [ ] `npm run build:website` (when `docs/`, `packages/website/`, actions, registries, or installers change)
 
 ## Documentation
 
-- [ ] The pages that describe what this changes are updated in this pull request, or nothing that a page describes has changed.
+- [ ] Canonical `docs/` pages, package/plugin `README.md` files, `docs/reference/api-mcp-cli.md`, and `CREDITS.md` are updated in this pull request, or nothing documented has changed.
 
 ## Before you send it
 
-- [ ] The files and the commit messages hold no machine, host or cluster names, no IP or MAC addresses or internal domains, no account or secret names, and no private repository paths.
-- [ ] A new screen, or a real change to one, has a mockup that the maintainers agreed to. Link it here:
+- [ ] Tracked files and commit messages hold no machine, host or cluster names, no private IP or MAC addresses or internal domains, no account or secret names, and no private repository paths.
+- [ ] Any visual UI change has an approved commit-pinned mockup (`docs/plan/v1/mockups/<slug>/`, previewed with `npm run ui:mockup`) and real-browser verification at `1440px` and `390px` in Light and Dark modes. Link it here:

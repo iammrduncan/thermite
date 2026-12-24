@@ -1,6 +1,6 @@
 # Credits
 
-Thermite builds on other people's work. This list credits the research it learned from, the systems it studied, and the programs, libraries, standards and services it runs, ships or uses, each with its licence. It is kept in [`CREDITS.md`](https://github.com/iammrduncan/thermite/blob/main/CREDITS.md) at the root of Thermite's repository, and the documentation site shows it as its [Credits](https://usethermite.com/project/credits/) page.
+Thermite builds on other people's work. This list credits the research it learned from, the systems it studied, and the programs, libraries, standards and services it runs, ships or uses, each with its licence. It is kept in [`CREDITS.md`](https://github.com/iammrduncan/thermite/blob/v1/CREDITS.md) at the root of Thermite's repository alongside the [Thermite documentation](docs/index.md) ([usethermite.com/docs/](https://usethermite.com/docs/)).
 
 - **What a licence here means.** For a paper, a post or a system that Thermite learned from, the licence is the work's own: Thermite cites it, and copies none of its text, code or data unless this list says so. For a program, a library or an image that Thermite runs or ships, the licence is the one it is used under.
 - **Kept as the work goes on.** Every outside work that is studied, compared or used is added here in the same commit as the work it informed. A missing or a wrong credit is a bug: please [open an issue](https://github.com/iammrduncan/thermite/issues).
@@ -262,7 +262,13 @@ The [website phase](docs/plan/v1/phases/_completed/v1-website.md) compares publi
 | [AI co-scientist](https://research.google/blog/accelerating-scientific-breakthroughs-with-an-ai-co-scientist/) | Google Research and collaborators | © Google, article referenced only | Consider what readers expect from a system described as a scientific collaborator. |
 | [The AI Scientist](https://github.com/SakanaAI/AI-Scientist) | Sakana AI and collaborators | [The AI Scientist Source Code License](https://github.com/SakanaAI/AI-Scientist/blob/main/LICENSE) | Compare the scope of open-ended discovery with verifying a specific result. |
 | [Apache Spark SQL performance tuning](https://spark.apache.org/docs/latest/sql-performance-tuning.html) | Apache Software Foundation and contributors | [Apache-2.0](https://github.com/apache/spark/blob/master/LICENSE) | Shuffle and adaptive execution settings for the illustrative compute-cost comparison. No Spark job was run. |
+| [`sharp`](https://github.com/lovell/sharp) (`0.35.6`) | Lovell Fuller | Apache-2.0 *(libvips binaries LGPL-3.0-or-later, dev/capture-time only — never bundled in Control runtime images)* | Used by `scripts/capture-docs-screenshots.mjs` (`npm run docs:screenshots`) for deterministic WebP documentation screenshot encoding and by Astro's site build. |
+| [Cloudflare Docs (`cloudflare-docs`)](https://github.com/cloudflare/cloudflare-docs) & [Stripe Docs / Markdoc](https://docs.stripe.com/) | Cloudflare, Inc.; Stripe, Inc. | CC BY 4.0 / MIT (`cloudflare-docs`); conceptual documentation patterns studied only (zero code copied) | Studied for Zod-validated single-source Diátaxis manifests, Cloudflare Pages `_headers`/`_redirects` verification, static machine-readable `/api/{openapi,catalog}.json` publishing, and validating fenced `thermite.yaml` examples in CI (`doc-refresh`). |
 | [Thermite and tensorless study](https://usethermite.com/studies/qwen3-8-27b-on-a-p100/) | Thermite and tensorless maintainers | [Thermite repository, Apache-2.0](https://github.com/iammrduncan/thermite/blob/main/LICENSE) | Reported decode rates, comparator, quality check and limits used in the historical example. |
+
+### Thermite v1 Campaign Setup v3 & Thermy Context Layer (Prior Art Studied)
+
+Campaign Setup v3's two-step 3-path picker and split-screen Thermy Campaign Studio ([`new-campaign-v3.md`](docs/plan/v1/phases/_completed/new-campaign-v3.md)) and the Thermy Context Layer's offline Soul, bundled `$skill` playbooks, manifest-backed docs index, per-campaign overlay threads, and allowlisted view navigation ([`thermy-context.md`](docs/plan/v1/phases/_completed/thermy-context.md)) build on `@iammrduncan/fxbot-sdk` (`0.18.0`), `@iammrduncan/magnesium`, and Agent Skills (`SKILL.md`) already credited above, and studied public interaction patterns from GitHub Codespaces, Linear, Notion, Raycast, Vercel v0, Claude Artifacts, and Replit Agent (UX research only; zero code copied, zero new runtime dependencies).
 
 ## Research behind the design
 
@@ -556,11 +562,11 @@ The built app carries the licences of everything in it: `licenses.md` for its sc
 | [Pagefind](https://github.com/Pagefind/pagefind) (search), [Expressive Code](https://github.com/expressive-code/expressive-code) and [Shiki](https://github.com/shikijs/shiki) (code blocks) | Their projects | MIT |
 | [Mermaid](https://github.com/mermaid-js/mermaid) and [astro-mermaid](https://github.com/joesaby/astro-mermaid) (diagrams) | Knut Sveidqvist and contributors; Jose Sebastian | MIT. Mermaid's diagrams use [DOMPurify](https://github.com/cure53/DOMPurify), MPL-2.0 OR Apache-2.0, in the reader's browser |
 | [starlight-links-validator](https://github.com/HiDeoo/starlight-links-validator) and [starlight-llms-txt](https://github.com/delucis/starlight-llms-txt) | HiDeoo; Chris Swithinbank | MIT |
-| [sharp](https://github.com/lovell/sharp) (images) | Lovell Fuller | Apache-2.0; its libvips binaries are LGPL-3.0-or-later, used only to build the site |
+| [sharp](https://github.com/lovell/sharp) (`0.35.6`, images) | Lovell Fuller | Apache-2.0; its libvips binaries are LGPL-3.0-or-later, used only to build the site and run `scripts/capture-docs-screenshots.mjs` |
 | [Lightning CSS](https://github.com/parcel-bundler/lightningcss), through Vite | The Parcel project | MPL-2.0, used only to build the site |
 | The site's own pages' fonts, served from the site: [Geist and Geist Mono](https://github.com/vercel/geist-font), packaged by [Fontsource](https://github.com/fontsource/fontsource) | Vercel; the Fontsource project | The fonts OFL-1.1; Fontsource's packaging MIT |
 
-`docs/_site/package-lock.json` lists every package, with its licence and version.
+The repository root `package-lock.json` lists every `@thermite/website` and workspace package with its version (historical v0.2.4 site lockfiles are preserved under the `v0.2.4` tag).
 
 ## Design
 

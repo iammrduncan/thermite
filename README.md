@@ -9,7 +9,7 @@ Thermite is an open-source **autoresearch harness** for long-running engineering
 ![Node.js 22.19+](https://img.shields.io/badge/node-%E2%89%A522.19-339933)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/3Qs2uejUf9)
 
-[v1 Quickstart](docs/v1-quickstart.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) · [v1 Roadmap](docs/plan/v1/roadmap.md) · [Decisions](docs/plan/v1/decisions.md) · [Credits](CREDITS.md) · [Security](SECURITY.md) · [Discord](https://discord.gg/3Qs2uejUf9)
+[Documentation](docs/index.md) · [Install](docs/tutorials/install.md) · [First Campaign](docs/tutorials/first-campaign.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) · [Security](docs/explanation/security-and-isolation.md) · [Open-Core & Plugins](docs/explanation/open-core-and-plugins.md) · [Credits](CREDITS.md) · [Discord](https://discord.gg/3Qs2uejUf9)
 
 ---
 
@@ -23,7 +23,7 @@ Installs the 3-service Compose stack (`control`, `nats`, PostgreSQL 18 `db` — 
 curl -fsSL https://usethermite.com/setup.sh | sudo bash
 ```
 
-Open `http://127.0.0.1:8800` and complete the 3-step onboarding (owner account, model provider with live connectivity test, and 1-click bundled `matmul-cpu` run).
+Open `http://127.0.0.1:8800` and complete the 3-step onboarding: create the owner account, connect and test a model provider, and click **Launch matmul-cpu sample** (or point Thermite at your own repository). See the [Install tutorial](docs/tutorials/install.md) and [First campaign tutorial](docs/tutorials/first-campaign.md) for the step-by-step walkthrough.
 
 Prefer handing installation to a coding agent? Point it at `https://usethermite.com/agent-setup.txt`.
 
@@ -39,13 +39,13 @@ thermite join https://control.example.com --token thm_join_example
 curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_example
 ```
 
-`join` runs a non-destructive preflight before burning the token, probes hardware (`device-cpu`, `device-cuda`, or native macOS `device-metal` / MLX), generates a local Ed25519 NATS NKey (`runner.nk`, `0600`) whose private seed never leaves the machine, connects via direct NATS TLS (`:4222`) or WebSocket fallback (`wss://<control>/nats`), and writes a `systemd` or `launchd` service definition with exact activation commands.
+`join` runs a non-destructive preflight before consuming the token, probes hardware (`device-cpu`, `device-cuda` with CDI passthrough, or native macOS `device-metal` / MLX), generates a local Ed25519 NATS NKey (`runner.nk`, `0600`) whose private seed never leaves the machine, connects via direct NATS TLS (`:4222`), WebSocket fallback (`wss://<control>/nats`), or optional P2P WebRTC / Tailscale / WireGuard plugins, and writes a `systemd` or `launchd` service definition. See [Add a runner](docs/how-to/add-a-runner.md).
 
 ---
 
-## 12-line campaign manifest (`thermite.yaml`)
+## Campaign manifest (`thermite.yaml`)
 
-Control snapshots judge scripts and hidden cases outside worker workspaces so agents never read or modify the evaluator. Default limits are host-proportional (no hidden turn, trial, or spend caps unless configured — only Sans-I/O safety circuit breakers).
+Control snapshots judge scripts and hidden cases read-only outside worker workspaces so agents never read or modify the evaluator. Default limits are host-proportional — Thermite adds no hidden default turn, trial, time, or spend caps, relying on explicit user budgets and Sans-I/O safety circuit breakers.
 
 ```yaml
 name: matmul-cpu
@@ -62,7 +62,7 @@ git: { onChampion: push, branch: thermite/matmul-cpu }
 live: false
 ```
 
-Validate or start it from any surface:
+Validate, dry-run, start, or pull commits from any surface:
 
 ```sh
 thermite run thermite.yaml --dry-run
@@ -76,37 +76,47 @@ thermite pull <runId>
 
 | Mode | Goal | How the judge decides |
 | --- | --- | --- |
-| **Hill climb** (`hill_climb`) | Push one metric (latency, throughput, memory, accuracy) while guard metrics hold. | Automatic baseline A/A noise calibration, interleaved A/B + B/A timed blocks on the same device, statistical confidence intervals, and hidden held-out cases before promotion. |
+| **Hill climb** (`hill_climb`) | Push a target metric (latency, throughput, memory, accuracy) while guard metrics hold. | Automatic baseline A/A noise calibration, interleaved A/B + B/A timed blocks on the same device, statistical confidence intervals, and hidden held-out cases before promotion. |
 | **Goal** (`goal`) | Satisfy an explicit list of build, test, correctness, and threshold checks. | Runs deterministic verifier commands and metric predicates outside worker zones; promotes when required gates pass. |
-| **Research** (`research`) | Answer technical questions from archived, verifiable primary sources. | SSRF-safe source fetch/archiving, verbatim quote verification against archived snapshots, 3-round `(decision, certainty)` oscillation freeze breaker, and structured synthesis. |
+| **Research** (`research`) | Answer technical questions from archived, verifiable primary sources. | SSRF-safe source fetch and archiving, verbatim quote verification against archived snapshots, oscillation freeze breaker, and structured synthesis. |
 
-On every confirmed promotion, the bundled `git-sync` plugin applies `git.onChampion` (`push`, `pr`, `tag`, or `none`) from Control's bare Git mirror, or lets you pull incremental Git bundles with `thermite pull <runId>`.
+On confirmed promotions, the bundled `git-sync` plugin applies `git.onChampion` (`push`, `pr`, `tag`, or `none`) from Control's bare Git mirror, or lets you pull commits via `thermite pull <runId>`. See [Create a campaign](docs/how-to/create-a-campaign.md) and [Campaign modes](docs/explanation/campaign-modes.md).
 
 ---
 
 ## Unified API, MCP & CLI parity
 
-Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `89` actions):
+Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`):
 
-- **REST (`/v1/*`) & Live Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable catalog (`/v1/catalog.json`), and interactive Magnesium portal at `/docs`.
-- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`89 / 89`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
-- **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow full autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door regardless of grant.
-- **Unified CLI (`packages/cli`):** Auto-registers all `89` Core actions alongside dynamic `/v1/catalog.json` plugin action discovery (`thermite plugin`) and `19` ergonomic workflows (`init`, `run`, `edit`, `status`, `pull`, `machine token`, `join`, `pair`, `detect-devices`, `plugin`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
+- **REST (`/v1/*`) & Embedded Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable action catalog (`/v1/catalog.json`), and interactive Magnesium portal served at `/docs` with offline repository guides.
+- **Policy-filtered MCP (`POST /mcp`):** Every Core action is exposed as a JSON-RPC 2.0 MCP tool, filtered live against the caller's `PolicyGrant`.
+- **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door (`403 FORBIDDEN`) regardless of grant. Credential-handling routes remain restricted to interactive owner browser sessions.
+- **Unified CLI (`packages/cli`):** Auto-registers all Core actions alongside dynamic `/v1/catalog.json` plugin action discovery (`thermite plugin`), ergonomic campaign/runner/telemetry workflows, and host lifecycle commands (`deploy/thermite`) with pure `--json` output everywhere.
 
-See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for every route, MCP tool, CLI command, schema field, and policy matrix.
+See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for the live count and full specification of every Core action, special endpoint, policy profile, and CLI workflow.
 
 ---
 
-## Thin Magnesium Web UI
+## Web UI, Thermy & Bundled Control Plugins
 
-Control serves the React 19 / Vite Web UI (`packages/ui`) at `/` and the interactive API & MCP Portal at `/docs`, built on the shared [`@iammrduncan/magnesium`](packages/design-system) design system (clean white & black OKLCH neutrals, restrained Thermite flame accents, tight `4px / 6px / 8px` geometry, light/dark modes, and `390px` mobile layouts). The UI talks exclusively through the browser-safe typed client (`@thermite/core/client`) and policy-scoped SSE (`/v1/runs/:runId/live`) with zero UI-only backdoors:
+Control serves the thin React 19 / Vite Web UI (`packages/ui`) at `/` and the interactive API & MCP Portal at `/docs`, built on [`@iammrduncan/magnesium`](packages/design-system/README.md). Magnesium ships Light and Dark modes, three composable surface materialities (**Cozy** default, **Glass**, and **Crisp**), and optional CSS-only theme packs. All UI operations talk through the browser-safe `@thermite/core/client` client and policy-scoped SSE (`/v1/runs/:runId/live`, `/v1/logs/live`):
 
-- **3-step resumable Onboarding** (Owner account -> Provider catalog + live test -> 1-click `matmul-cpu` or own repo)
-- **Home / Needs you** (auto-clearing readiness strip + non-blocking approval cards)
-- **Compute** (`machine › device` inventory + copy-only masked `thermite join` tokens)
-- **Knowledge** (PostgreSQL 18 FTS + `pg_trgm` collections & search, excluding compaction transcripts by default)
-- **Campaigns + Run** (sticky campaign creator with per-run `Model` & effort picker, dry-run, in-place `⋯ → Config` campaign editor with 4-tier mutability, Judge epochs & 2-click paused-run recovery, live mid-run model switching, Summary with collapsible mobile KPIs, viewport-locked `Live trace` with `Agent | Events` toggle — single-lane CLI stream + chronological Events view, bottom-docked steering composer wired to `HarnessSession.steer()` + opt-in `Keep as active rule`, and `Diff`-only Inspector deduplication — Attempts with immutable model/epoch provenance, Results)
-- **Setup** (Providers with live `/models` refresh & per-provider default models, Git, PolicyGrant tokens, Plugins, System status & updates)
+- **Campaign Setup v3 (`#/campaigns/new`):** Two-step workflow opening with a 3-path picker (**Thermy Guided Setup** with live side-by-side Draft + Dry-Run studio and read-only repo inspection, **Template + Thermy Setup**, or **Template / Full Manual Setup** with honest `runtime.bootstrap: false` default). See [Create a campaign](docs/how-to/create-a-campaign.md).
+- **Thermy + Pages (bundled `thermy` plugin):** In-process `@iammrduncan/fxbot-sdk` AI research copilot (disableable via `--no-thermy`) providing the Morning Desk Home, Gmail-style Inbox, `#/plugins/thermy` workbench, `⌘J` / `Ctrl+J` per-campaign corner overlay, `$skill` playbooks, manifest-backed offline v1 docs search, **Thermy Pages** (versioned Markdown and sandboxed HTML artifacts), and `ask` / `auto` / `yolo` permission controls under `callerGrant ∩ thermyGrant`. See [Use Thermy and Pages](docs/how-to/use-thermy-and-pages.md).
+- **Run Workspace (`#/runs/:runId`):** Mode-native `Summary`, viewport-locked `Live trace` (`Agent | Events` toggle with bottom steering composer and opt-in standing rules), `Attempts`, `Results`, `Journal`, and in-place `⋯ → Config` 4-tier campaign editing with Judge epochs.
+- **Compute, Knowledge & Explorer:** Machine & device inventory (`machine › device`) with wall proofs and runtime cache controls, PostgreSQL 18 FTS + `pg_trgm` Knowledge collections, and the unified `#/explorer` workbench for scrubbed logs, agent traces, and LLM requests.
+- **Bundled Control plugins (`packages/control/src/plugins/`):** Control ships default-on bundled plugins on `PluginApi` for **`thermy`** (copilot + Inbox + Pages), **`web`** (privacy-strict web search, SSRF-safe Markdown fetch, and Teacher research loop), **`dashboards`** (protected telemetry starters with lazy Chart.js charts and Explorer drill-down), **`notebooks`** (remote Jupyter kernels over NATS with embedded Notebook 7 UI and VS Code remote kernel support), **`nats`** (on-demand JetStream observability and stream tuning), and **`git-sync`** (champion sync and pull bundles).
+
+---
+
+## Open-Core & Plugin Ecosystem
+
+Thermite follows an **Apache-2.0 Open-Core** model with strict plugin boundaries — unused or disabled plugins consume zero processes, zero timers, zero DB tables, and zero UI bundle bytes.
+
+- **Community (Apache-2.0, included in this repository):** Complete single-owner Control plane, unlimited runners and hardware devices, all campaign modes, statistical judge, Thermy + Pages, bundled `web` / `notebooks` / `nats` / `git-sync` plugins, read-only Core `dashboards`, Explorer log inspection & exports (up to `1,000` rows), and the open-source plugin catalog under [`plugins/`](plugins/README.md) (networking, semantic/PDF knowledge, SSH/RunPod compute, ROCm/Vulkan devices, ML model staging, Skills/MCP, and CSS themes).
+- **Pro & Enterprise (commercial plugins):** Multi-user workspace accounts (`auth-users`), editable custom dashboards (`dashboards-pro`), 50k-row Explorer exports with LLM payloads & SFT/DPO dataset distillation (`distill-sft`), SIEM audit streaming & org permission ceilings (`audit-siem`), SSO/SCIM (`auth-sso`), and Kubernetes runner autoscaling (`compute-k8s`).
+
+See [Open-Core and plugins](docs/explanation/open-core-and-plugins.md) and [`plugins/README.md`](plugins/README.md) for the full catalog and extension contract.
 
 ---
 
@@ -120,7 +130,7 @@ flowchart TB
     Door[Unified Door: REST + MCP + PolicyGrant]
     Core[Sans-I/O Reducers & Breakers — packages/core]
     Harness[Agent Runtime — packages/harness-libfx + Walls]
-    KB[PG 18 FTS + pg_trgm Knowledge & git-sync]
+    Plugins[Bundled Plugins: thermy · web · dashboards · notebooks · nats · git-sync]
   end
   Control <--> PG[(PostgreSQL 18 · pgvector-ready)]
   Control <--> NATS((NATS JetStream · EVENTS / JOBS / LIVE))
@@ -130,20 +140,22 @@ flowchart TB
 
 | Package | Role |
 | --- | --- |
-| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 89-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure campaign YAML/diff/patch primitives (`@thermite/core/campaign`), pure KB query/chunker/RRF, Git remote parser, and `PluginHost`. |
-| [`packages/control`](packages/control) | Production `thermite-control` daemon: single-writer `EVENTS` -> PostgreSQL 18 (`postgres.js` + `plugin_<name>` schemas), NATS provisioning & WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, 3-tier control walls (`wall-tools` with virtual bash, `wall-os`, `wall-microsandbox`), campaign modes + statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
-| [`packages/runner`](packages/runner) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `thermite join`, Ed25519 NKey auth, `device-cpu` / `device-cuda` / `device-metal`, hardened `wall-container` + fail-closed `selfTest()`, `-pgid` process-group timeout kills, and `systemd` / `launchd` units. |
-| [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |
-| [`packages/cli`](packages/cli) | Auto-generated CLI over `CORE_ACTIONS` plus ergonomic campaign, runner enrollment, and Compose lifecycle commands (`--json` everywhere). |
-| [`packages/ui`](packages/ui) | Thin React 19 Web UI (`/`) and API & MCP Portal (`/docs`) plus frozen same-origin plugin UI bridge (`window.__THERMITE_PLUGIN_RUNTIME__`). |
-| [`packages/website`](packages/website) | Public site, searchable documentation and generated action reference. Run `npm run build:website` for the Cloudflare Pages artifact in `out/`. |
-| [`packages/design-system`](packages/design-system) | Shared `@iammrduncan/magnesium` primitives, operator parts (`SecretValue`, `SettingsShell`, `NeedCard`, `ThreadViewport`, `SteeringComposer`), chat trace parts (`TraceSteps`, `Markdown`, `MessageScroller`), dual presets (`thermite.css`, `fxbot.css`), and lazy MIT provider logos (`./provider-logos`). |
+| [`packages/core`](packages/core/README.md) | Pure Sans-I/O state machine & circuit breakers, NATS JetStream & NKey contracts, `CORE_ACTIONS` registry, `PolicyGrant` evaluator, browser-safe `ThermiteClient`, campaign YAML/diff/patch, KB/telemetry/provider/registry/SSRF primitives, and `PluginHost`. |
+| [`packages/control`](packages/control/README.md) | Central `thermite-control` daemon: single-writer PostgreSQL 18 Record, REST/MCP/SSE Door, WSS `/nats` proxy, read-only Git Smart HTTP mirror, sealed secrets, control walls, campaign scheduler & statistical judge, telemetry/Explorer store, offline bundled registries, and bundled Control plugins. |
+| [`packages/runner`](packages/runner/README.md) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): enrollment, Ed25519 NKey auth, device probes & CDI passthrough, two-phase `prepare_runtime` + offline container/host walls with honest `selfTest()`, named `:ro` artifact mounts, notebook kernel supervisor, and `-pgid` kills. |
+| [`packages/harness-libfx`](packages/harness-libfx/README.md) | Built-in `HarnessPlugin` wrapping `libfx@0.0.18`: fenced PostgreSQL checkpoints, isolated in-memory advisor sessions, reasoning `effort` routing, LAN HTTP routing, Anthropic prompt caching, SSE usage/LLM capture, stall/retry/budget guards, and 60 KiB UTF-8 tool caps. |
+| [`packages/cli`](packages/cli/README.md) | Auto-generated CLI over `CORE_ACTIONS`, dynamic `/v1/catalog.json` plugin dispatch (`thermite plugin`), and ergonomic campaign, telemetry, runner, and Compose workflows (`--json` everywhere). |
+| [`packages/ui`](packages/ui/README.md) | Thin React 19 / Vite Web UI (`/`) and manifest-driven API & MCP Portal (`/docs`) plus frozen same-origin plugin runtime bridge (`window.__THERMITE_PLUGIN_RUNTIME__`). |
+| [`packages/design-system`](packages/design-system/README.md) | Shared `@iammrduncan/magnesium` primitives, operator parts, pure-SVG avatars, lazy charts, provider logos, chat/editor entries, and `Cozy` / `Glass` / `Crisp` surface styles. |
+| [`packages/website`](packages/website/README.md) | Public site ([usethermite.com](https://usethermite.com)) built with Astro Starlight from canonical `docs/` + `docs/manifest.json`, live `CORE_ACTIONS`, and root registries into `out/`. |
+
+See [`packages/README.md`](packages/README.md) for dependency boundaries, subpaths, and workspace commands.
 
 ---
 
 ## Local source checkout development
 
-Requires **Node.js `>= 22.19`** (recommended `22.22+`) and Docker or Podman for backing services:
+Requires **Node.js `>= 22.19`** (recommended `22.23.4`, see `.node-version`) and Docker or Podman for backing services:
 
 ```sh
 npm ci
@@ -159,19 +171,19 @@ THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
   THERMITE_NO_AUTH_LOOPBACK=1 \
   npm run control
 
-# Run the fast local check pipeline (typecheck, Biome lint, public, design-system, boundaries, docs freshness, tests)
+# Run the full local verification pipeline
 npm run check -- --all
 ```
 
-See the full [v1 Quickstart](docs/v1-quickstart.md) for deployment, multi-machine joins, day-2 operations, backups, and source workflows.
+See [Develop from source](docs/how-to/develop-from-source.md) for source workflows, Notebook UI builds, website previews, and commit-pinned UI mockups.
 
 ---
 
 ## Community, security & credits
 
-- **Quickstart & Reference:** [v1 Quickstart](docs/v1-quickstart.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md)
+- **Documentation:** [Docs Hub](docs/index.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) · [v1 Roadmap](docs/plan/v1/roadmap.md) · [Architecture Decisions](docs/plan/v1/decisions.md)
 - **Community:** [Hackers in the Loop Discord](https://discord.gg/3Qs2uejUf9) · [GitHub Issues](https://github.com/iammrduncan/thermite/issues)
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- **Security:** Report vulnerabilities privately via [SECURITY.md](SECURITY.md) — never in public issues or pull requests.
+- **Security:** Read [Security and isolation](docs/explanation/security-and-isolation.md) and report vulnerabilities privately via [SECURITY.md](SECURITY.md) — never in public issues or pull requests.
 - **Credits:** [CREDITS.md](CREDITS.md) lists the papers, systems, runtimes, sandboxes, libraries, and provider logos Thermite draws on or ships.
 - **License:** [Apache License 2.0](LICENSE) (v0.1.0 was MIT).

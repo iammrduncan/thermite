@@ -2,9 +2,10 @@ Thermite v1 setup for assistants
 ================================
 
 Use these instructions for a fresh installation after v1.0.0 is available.
-Confirm the release at https://usethermite.com/releases.json before proceeding. Obtain the operator's approval before
-installing software, connecting machines or starting paid work. Never share tokens.
-Report failures with credentials and private host details removed.
+Confirm the release at https://usethermite.com/releases.json before proceeding.
+Obtain the operator's approval before installing software, connecting machines,
+or starting paid work. Never share tokens. Report failures with credentials and
+private host details removed.
 
 1. Check the Linux host
 -----------------------
@@ -18,27 +19,30 @@ Use an x86-64 or ARM64 machine with systemd. Run the preflight check first.
 
   curl -fsSL https://usethermite.com/setup.sh | sudo bash
 
-Review the plan before confirming. Check the final messages for runner warnings.
-Confirm Control is responding on the installation host.
+Review the plan before confirming. Pass --no-thermy if the operator prefers to
+disable the bundled Thermy assistant. Check the final messages for runner
+warnings. Confirm Control is responding on the installation host.
 
   curl -fsS http://127.0.0.1:8800/v1/health
 
-On that host, open http://127.0.0.1:8800 in a browser. For remote access, use the
-tunnel command printed by the installer. Have the operator create the owner account
-and connect a local or hosted model. Check the connection and runner status.
+On that host, open http://127.0.0.1:8800 in a browser. For remote access, use
+the tunnel command printed by the installer. Have the operator create the owner
+account and connect a local or hosted model. Check the connection and runner
+status.
 
 3. Run the CPU sample when authorized
-------------------------------------
+-------------------------------------
 
 In onboarding, choose Launch matmul-cpu sample. This starts a real campaign and
-may incur charges. In the run summary, find the baseline time_ms and inspect the
-correctness checks. Pause the campaign at the agreed stopping point.
+may incur charges. In the run summary, find the baseline time_ms and inspect
+the correctness checks. Pause the campaign at the agreed stopping point.
 
 4. Optional additional runner
 -----------------------------
 
-In Compute, choose Add machine. Copy the command for the target platform and run it
-on that machine. This direct join example uses a placeholder address and token.
+In Compute, choose Add machine. Copy the command for the target platform and
+run it on that machine. This direct join example uses a placeholder address and
+token.
 
   curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_example
 
@@ -46,5 +50,22 @@ If the CLI is already available, the equivalent direct command is
 
   thermite join https://control.example.com --token thm_join_example
 
-Use only one method per token. Check the plan before proceeding. Confirm the new runner and its devices in Compute.
-For further instructions see https://usethermite.com/docs/ and https://usethermite.com/api/.
+Use only one method per token. Check the plan before proceeding. Confirm the
+new runner and its devices in Compute.
+
+5. Documentation, registries, and machine-readable API
+------------------------------------------------------
+
+Docs hub:           https://usethermite.com/docs/
+Install tutorial:   https://usethermite.com/docs/tutorials/install/
+First campaign:     https://usethermite.com/docs/tutorials/first-campaign/
+Create a campaign:  https://usethermite.com/docs/how-to/create-a-campaign/
+Add a runner:       https://usethermite.com/docs/how-to/add-a-runner/
+Day-2 operations:   https://usethermite.com/docs/how-to/backup-update-and-operate/
+Campaign YAML spec: https://usethermite.com/docs/reference/campaign-yaml/
+REST, MCP & CLI:    https://usethermite.com/api/
+OpenAPI 3.1 JSON:   https://usethermite.com/api/openapi.json
+API Catalog JSON:   https://usethermite.com/api/catalog.json
+Releases registry:  https://usethermite.com/releases.json
+Templates registry: https://usethermite.com/examples/registry.json
+Plugins registry:   https://usethermite.com/plugins/registry.json

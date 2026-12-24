@@ -1,6 +1,8 @@
 # `@thermite/cli`
 
-Unified command-line client for Thermite Control and compute runners (`thermite` binary in [`src/bin.ts`](src/bin.ts), programmatic `runCli` entrypoint in [`src/index.ts`](src/index.ts)). It auto-registers every action in `@thermite/core/api` (`CORE_ACTIONS`, `35` actions) alongside `15` ergonomic workflow commands, emits plain ASCII tables by default (zero ANSI escape codes), and supports `--json` everywhere for scripting.
+Unified command-line client for Thermite Control and compute runners (`thermite` binary in [`src/bin.ts`](src/bin.ts), programmatic `runCli` entrypoint in [`src/index.ts`](src/index.ts)). It auto-registers every action in `@thermite/core/api` (`CORE_ACTIONS`), dynamically discovers enabled Control plugin actions from `/v1/catalog.json` (`thermite plugin`), ships ergonomic campaign/telemetry/runner/Compose workflows, emits plain ASCII tables by default (zero ANSI escape codes), and supports `--json` everywhere for scripting.
+
+See the auto-generated [API, MCP & CLI Reference](../../docs/reference/api-mcp-cli.md) for the live count and full specification of every Core action, ergonomic workflow, and host lifecycle command.
 
 ## Usage and global flags
 
@@ -24,51 +26,82 @@ node --experimental-strip-types packages/cli/src/bin.ts <command> [args] [flags]
 
 ## Auto-generated `CORE_ACTIONS` commands
 
-[`src/generated.ts`](src/generated.ts) builds subcommands directly from `CORE_ACTIONS` across `11` resource groups (`campaigns`, `runs`, `attempts`, `promotions`, `needs`, `machines`, `kb`, `settings`, `tokens`, `plugins`, `terminal`), keeping CLI flags in lockstep with REST and MCP schemas.
+[`src/generated.ts`](src/generated.ts) builds subcommands directly from `CORE_ACTIONS` across every core resource group (`API_RESOURCE_GROUPS` in `@thermite/core/api`), keeping CLI flags in lockstep with REST and MCP schemas.
 
-- Route parameters (`:runId`, `:machineId`, `:collectionId`, `:grantId`) can be passed positionally or as named flags.
+- Route parameters (`:runId`, `:machineId`, `:collectionId`, `:grantId`, etc.) can be passed positionally or as named flags.
 - Flags accept `--camelCase`, `--kebab-case`, or `--snake_case`. Booleans also accept `--no-<flag>`.
 - Array flags accept repeated flags, comma-separated values, or JSON arrays. String and JSON object flags read file contents from `@<path>` (escape a literal leading `@` with `\@`).
 
 ```sh
 thermite runs list --limit 10 --json
 thermite campaigns validate --yaml @thermite.yaml --json
+thermite campaigns inspect-repo --repo-url https://github.com/org/repo.git --json
 thermite kb search --query "cache blocking" --include-transcripts --json
-thermite runs update-config run_01 --patch '{"live":false}' --json
+thermite logs query --run-id run_01 --levels error --json
 ```
 
 Run `thermite <group> --help` or `thermite <group> <subcommand> --help` for exact flags, types, defaults, and routes.
 
-## Ergonomic commands
+## Dynamic plugin action dispatch (`thermite plugin`)
 
-[`src/ergonomic.ts`](src/ergonomic.ts) defines `15` workflow commands over the API client, `@thermite/runner`, and Docker/Podman Compose:
+[`src/plugins.ts`](src/plugins.ts) queries Control's `GET /v1/catalog.json` at runtime to discover every action registered by enabled bundled and optional plugins (`thermy.*`, `web.*`, `dashboards.*`, `notebooks.*`, `nats.*`, `git-sync.*`, `ml.models.*`, `skills-mcp.*`, etc.) with automatic Zod-schema flag parsing and help output:
+
+```sh
+thermite plugin list --json
+thermite plugin nats overview --json
+thermite plugin thermy status --json
+thermite plugin web search --query "nvidia cdi podman" --json
+```
+
+## Ergonomic CLI & host commands
+
+[`src/ergonomic.ts`](src/ergonomic.ts) exports `ERGONOMIC_CLI_COMMANDS` over the API client, `@thermite/runner`, and Docker/Podman Compose:
 
 | Command | Purpose and key flags |
 | --- | --- |
-| `init` | Scaffold `thermite.yaml` (`--mode hill_climb\|goal\|research`, `--name`, `--out`, `--force`). |
-| `run [file]` | Validate/dry-run or create a campaign and start a run (`--dry-run`, `--name`, `--repo-url`, `--no-live`, `--machine-ids`). Defaults to `thermite.yaml`. |
+| `init` | Scaffold `thermite.yaml` (`--mode hill_climb\|goal\|research`, `--template <slug>`, `--name`, `--out`, `--force`). |
+| `run [file]` | Validate/dry-run or create a campaign and start a run (`--dry-run`, `--name`, `--repo-url`, `--live`/`--no-live`, `--machine-ids`, `--provider`, `--model`, `--effort`). Defaults to `thermite.yaml`. |
+| `edit <runId>` | Edit a run's campaign manifest in place with 4-tier mutability checks (`--yaml`, `--editable-paths`, `--image`, `--apply-mode next_attempt\|apply_now`, `--confirm-comparability-break`, `--calibrate-aa`, `--resume`, `--resolve-blocking-needs`, `--dry-run`, `--reason`). |
 | `status` | Aggregate `/v1/health`, runs, open needs, and enrolled machines. |
-| `pull <runId>` | Create a Git bundle via `git-sync` (`--since` / `--since-commit`, `--out` copies the local `.bundle` file only against loopback Control URLs). |
+| `pull <runId>` | Fetch or clone run commits over Control's read-only Git Smart HTTP mirror (`--frontier`, `--attempt`, `--clone`, `--out`, `--since`, `--since-commit`). |
+| `logs tail` | Stream live unified logs, agent traces, LLM metadata, and domain events over SSE (`/v1/logs/live`). |
+| `explorer export` | Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (`POST /v1/explorer/export`). **Honest Open-Core bounds:** up to `1,000` rows (metadata only) in OSS; up to `50,000` rows / `100 MiB` and `--include-payloads` when the Pro `distill-sft` plugin is installed. |
 | `machine token` | Mint a one-time join token (`--label <name>`, `--ttl <seconds>`) and print the `thermite join` command. |
+| `detect-devices` | Probe local host hardware devices (`device-cpu`, `device-cuda` + CDI, `device-metal`) without enrolling. |
 | `join` | Enroll a compute runner directly (`join <url> --token <tok>`) or via P2P (`join --pair <tok>`). Flags: `--name`, `--config-dir`, `--wall container\|host`, `--skip-service`, `--pair`, `--via auto\|direct\|tailscale\|wireguard\|webrtc`, `--signal-url`, `--turn`, `--tailscale-auth-key-file`. |
-| `pair [<tok>]` | Alias for P2P pairing via the `p2p-webrtc` runner plugin using `--pair` or `THERMITE_PAIR_TOKEN` and the same transport flags as `join`. |
+| `pair [<tok>]` | Alias for P2P pairing via `p2p-webrtc` using `--pair` or `THERMITE_PAIR_TOKEN` and the same transport flags as `join`. |
 | `runner` | Run the compute runner daemon until `SIGINT`/`SIGTERM` (`--config-dir`, `--work-dir`, `--wall container\|host`, `--heartbeat-ms`). |
 | `leave` | Remove local `runner.json` and `runner.nk` (`--config-dir`, `--machine-id`, `--retire`). |
+| `plugin` | Discover and invoke actions registered by loaded Control plugins via `/v1/catalog.json` (`list`, `<group> <action>`). |
 | `up` / `down` | Start (`--no-detach`) or stop (`--volumes`) the Compose stack. |
-| `logs [service]` | Tail Compose logs (`--follow`, `--tail <n>`). |
-| `update` | Run `compose up -d --pull always` to refresh the stack. |
+| `logs [service]` | Show Compose service logs (`--follow`, `--tail <n>`); use `logs query\|facets\|context\|tail` for Control telemetry. |
+| `update` | Pull and recreate the Compose stack (`compose up -d --pull always`). |
 | `backup` / `restore` | Dump (`--out <file>`) or restore (`--in <file>`) PostgreSQL via `pg_dump` / `psql` (`--db-service`, `--db-user`, `--db-name`). |
 
 All Compose lifecycle commands (`up`, `down`, `logs`, `update`, `backup`, `restore`) accept `--runtime docker|podman`, `--compose-file <path>`, and `--dry-run`.
 
+### Host lifecycle wrapper (`deploy/thermite`)
+
+On Linux hosts installed with `setup.sh`, `/usr/local/bin/thermite` wraps `@thermite/cli` and adds three host-only maintenance commands:
+
+- **`thermite apply`** — Atomically processes validated JSON control requests (`update`, `backup`, `enroll-local-runner`) queued in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (triggered by `thermite-control.path`).
+- **`thermite rotate-key [--force]`** — Safely rotates `/etc/thermite/secret.key`.
+- **`thermite uninstall [--purge]`** — Stops Thermite services and removes service units with canonical path guards.
+
+Host installs also back up and restore both the `thermite` Control database and the companion `thermy_fxbot` database when bundled Thermy is enabled.
+
 ```sh
-thermite init --mode hill_climb --name matmul-cpu
+thermite init --template matmul-cpu
 thermite run thermite.yaml --dry-run --json
+thermite edit run_01 --editable-paths src/kernel.cu --apply-mode next_attempt --resume
+thermite explorer export --format jsonl --run-id run_01 --max-rows 500 > logs.jsonl
+thermite detect-devices --json
 thermite join https://control.example --token thm_join_example --wall container
-thermite pair thm_pair_v1_example --via auto --signal-url wss://signal.example/signal --turn turns://turn.example:5349
 ```
 
 ## Environment variables
+
+See [Configuration and environment variables](../../docs/reference/configuration-and-env.md) for the complete reference.
 
 | Variable | Used by | Default / notes |
 | --- | --- | --- |

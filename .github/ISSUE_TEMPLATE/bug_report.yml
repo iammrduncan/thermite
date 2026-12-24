@@ -7,13 +7,13 @@ body:
       value: |
         Thank you for the report. Search the [open issues](https://github.com/iammrduncan/thermite/issues) first: someone may have reported it already.
 
-        - **A security problem?** Don't use this form. Report it privately, as [SECURITY.md](https://github.com/iammrduncan/thermite/blob/main/SECURITY.md) says.
+        - **A security problem?** Don't use this form. Report it privately, as [SECURITY.md](https://github.com/iammrduncan/thermite/blob/v1/SECURITY.md) says.
         - **This issue is public.** Before you paste logs or screenshots, remove your keys, tokens, host names, addresses and private repository names.
   - type: textarea
     id: what-happened
     attributes:
       label: What happened
-      description: What you did, and what Thermite did. Copy messages exactly, such as a card on the dashboard or a failed command's outcome.
+      description: What you did, and what Thermite did. Copy messages exactly, such as a card in the UI or a failed command's output.
     validations:
       required: true
   - type: textarea
@@ -29,8 +29,8 @@ body:
       label: Steps to make it happen
       description: The steps, from a running Thermite, that show the problem.
       placeholder: |
-        1. Open Rigs › local-1.
-        2. Press Run it beside Judge smoke.
+        1. Open Compute › local-workstation (or Campaigns › New campaign).
+        2. Click Reverify wall (or launch a campaign).
         3. ...
     validations:
       required: true
@@ -52,41 +52,41 @@ body:
     id: engine
     attributes:
       label: Container engine
-      description: Docker or Podman, and its version (`docker --version` or `podman --version`).
+      description: Docker or Podman, and its version (`docker --version` or `podman --version`), or none if using `--wall host`.
     validations:
       required: true
   - type: input
     id: compose
     attributes:
       label: Compose tool
-      description: "`docker compose`, `podman compose` or podman-compose, and its version. Write none if you don't use compose."
+      description: "`docker compose`, `podman compose` or `podman-compose`, and its version. Write none if you run from source."
     validations:
       required: true
   - type: dropdown
     id: where
     attributes:
-      label: Where the rig runs
+      label: Where the runner runs
       options:
-        - The local compose stack
-        - A machine that control set up over SSH
-        - A Kubernetes cluster
-        - A rig that I joined myself
-        - A RunPod test pod
-        - The problem is not about a rig
+        - Local Control host (auto-enrolled local runner)
+        - Remote Linux machine joined with thermite join / join.sh
+        - Remote macOS Apple Silicon machine joined with thermite join / join.sh
+        - P2P WebRTC or Tailscale / WireGuard runner
+        - SSH or RunPod compute plugin
+        - The problem is not about a runner
     validations:
       required: true
   - type: textarea
     id: checks
     attributes:
-      label: The rig's check results
-      description: On the dashboard, open Rigs and then the rig. Run its three checks (Model route, Isolation, Judge smoke), and copy the sentence that each one shows. Say whether the rig has GPUs.
+      label: Machine & wall verification status
+      description: In Compute, open the machine and copy its active wall (`wall-container` or `wall-host`), `selfTest()` proof status, and probed devices (CPU / CUDA / Metal / ROCm / Vulkan).
     validations:
       required: false
   - type: textarea
     id: logs
     attributes:
       label: Logs
-      description: The logs from around the time of the problem, such as `docker compose logs control harness supervisor`. [Getting help](https://github.com/iammrduncan/thermite/blob/main/docs/_site/src/content/docs/project/getting-help.md#get-the-logs) says where to find them. Remove anything private first.
+      description: Relevant logs from `thermite logs`, `thermite logs query`, or Explorer (such as `docker compose logs control nats db`). See the [troubleshooting guide](https://github.com/iammrduncan/thermite/blob/v1/docs/how-to/troubleshoot.md) for where to find them. Remove anything private first.
       render: text
     validations:
       required: false

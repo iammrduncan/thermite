@@ -7,19 +7,18 @@ coverage/
 *.log
 .DS_Store
 .dev/
-docs/_site/.astro/
 compose.gpu.yaml
 /audit-*.audit
 
 # The design system: its link to the app's packages (scripts/design-system/link.mjs), and its built site
 packages/design-system/node_modules
 packages/design-system/dist/
-dist-mockup/
 
 # Pinned Jupyter Notebook 7 static frontend bundle extracted at build time
 packages/control/src/plugins/notebooks/jupyter-ui/dist/
 
-# Cloudflare Pages and the generated Starlight collection
+# Cloudflare Pages and the generated Starlight collections
 /out/
 /packages/website/.astro/
 /packages/website/src/content/docs/api/
+/packages/website/src/content/docs/docs/
