@@ -292,6 +292,35 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/plugins\s+\.\/plugins$/m);
   assert.match(dockerfile, /^COPY\s+examples\s+\.\/examples$/m);
   assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/examples\s+\.\/examples$/m);
+  assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/releases\.json\s+\.\/releases\.json$/m);
+  assert.match(
+    dockerfile,
+    /^COPY\s+--from=builder\s+\/app\/docs\/manifest\.json\s+\.\/docs\/manifest\.json$/m,
+  );
+  assert.equal(
+    /^COPY\s+packages\s+\.\/packages$/m.test(dockerfile),
+    false,
+    "Dockerfile must copy explicit runtime packages, never broad packages/ (would leak packages/website)",
+  );
+  assert.equal(
+    dockerfile.includes("packages/website"),
+    false,
+    "Dockerfile must never reference or copy packages/website",
+  );
+  const dockerignore = await readFile(repoFile(".dockerignore"), "utf8");
+  for (const excluded of [
+    "packages/website",
+    "docs/_site",
+    "docs/assets",
+    "docs/plan/v1/mockups",
+    "docs/plan/v1/phases",
+    "packages/ui/dist",
+  ]) {
+    assert.ok(
+      dockerignore.split(/\r?\n/).some((line) => line.trim() === excluded),
+      `.dockerignore must exclude ${excluded}`,
+    );
+  }
   assert.ok(dockerfile.includes("THERMITE_PLUGINS_DIR=/app/plugins"));
   assert.match(
     dockerfile,
@@ -393,7 +422,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
     false,
     "setup.sh must not install distro nodejs packages (installs official Node 22 binary instead)",
   );
-  assert.match(setupSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.22\.0\}"/);
+  assert.match(setupSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.23\.4\}"/);
   assert.match(
     setupSh,
     /THERMITE_NODE_DIST_URL="\$\{THERMITE_NODE_DIST_URL:-https:\/\/nodejs\.org\/dist\}"/,
@@ -427,7 +456,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   const joinSh = await readFile(repoFile("join.sh"), "utf8");
   assert.equal(joinSh.includes("$HOME/.config/thermite/runner"), false);
   assert.ok(joinSh.includes("THERMITE_RUNNER_CONFIG_DIR:-/var/lib/thermite/runner"));
-  assert.match(joinSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.22\.0\}"/);
+  assert.match(joinSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.23\.4\}"/);
   assert.match(
     joinSh,
     /THERMITE_NODE_DIST_URL="\$\{THERMITE_NODE_DIST_URL:-https:\/\/nodejs\.org\/dist\}"/,
@@ -1239,7 +1268,7 @@ exit 0
 test("official Node 22 SHA-256 install, checksum rejection, symlink preservation, PATH override, and join.sh manifest copy", async () => {
   const dir = await mkdtemp(join(tmpdir(), "thermite-node22-test-"));
   const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
-  const nodeVer = "22.22.0";
+  const nodeVer = "22.23.4";
   const linuxTarName = `node-v${nodeVer}-linux-${nodeArch}.tar.gz`;
   const darwinTarName = `node-v${nodeVer}-darwin-${nodeArch}.tar.gz`;
 
@@ -1596,7 +1625,7 @@ test("setup.sh and join.sh list missing downloads/installs and require [y/N] con
   const dir = await mkdtemp(join(tmpdir(), "thermite-confirm-test-"));
   const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
   const nodeOs = process.platform === "darwin" ? "darwin" : "linux";
-  const nodeVer = "22.22.0";
+  const nodeVer = "22.23.4";
   const linuxTarName = `node-v${nodeVer}-linux-${nodeArch}.tar.gz`;
   const darwinTarName = `node-v${nodeVer}-darwin-${nodeArch}.tar.gz`;
   const hostTarName = `node-v${nodeVer}-${nodeOs}-${nodeArch}.tar.gz`;

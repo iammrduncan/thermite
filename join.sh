@@ -23,7 +23,7 @@ THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
 THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"
 THERMITE_LAUNCHD_PLIST="${THERMITE_LAUNCHD_PLIST:-/Library/LaunchDaemons/com.usethermite.runner.plist}"
-THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
+THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.23.4}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 THERMITE_WALL_IMAGE="${THERMITE_WALL_IMAGE:-docker.io/library/alpine:3.20}"
 THERMITE_CDI_OUTPUT="${THERMITE_CDI_OUTPUT:-/etc/cdi/nvidia.yaml}"
@@ -793,11 +793,11 @@ install_official_node22() {
   _node_ver="${THERMITE_NODE_VERSION#v}"
   case "$_node_ver" in
     *[!0-9.]*|''|.*|*.|*..*|*.*.*.*)
-      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.23.4)."
       ;;
     *.*.*) ;;
     *)
-      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.23.4)."
       ;;
   esac
 

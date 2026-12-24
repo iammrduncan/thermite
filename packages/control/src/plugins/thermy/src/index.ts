@@ -23,7 +23,7 @@ import {
   type ThermyScopeKind,
   type ThermySoulSource,
 } from "./backend.ts";
-import { THERMY_DOCS_MANIFEST } from "./docs-index.ts";
+import { getThermyDocsManifestCount } from "./docs-index.ts";
 import {
   assertNotThermyOrInternalActor,
   createThermyDoorBridge,
@@ -1001,7 +1001,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         effectiveSoulSource,
         soulCustomized,
         bundledSkillsCount: BUNDLED_THERMY_SKILL_SLUGS.length,
-        docsCount: THERMY_DOCS_MANIFEST.length,
+        docsCount: getThermyDocsManifestCount(),
       };
     };
 

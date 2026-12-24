@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { CORE_ACTIONS } from "@thermite/core/api";
+import { PLUGIN_UI_SLOTS } from "@thermite/core/plugin";
+import {
+  DocsManifestSchema,
+  resolveThermySection,
+  THERMY_EXTERNAL_DOCS_LINKS,
+} from "@thermite/core/registries";
 import { DEFAULT_THERMY_INSTRUCTIONS } from "../src/plugins/thermy/src/backend.ts";
 import {
   createThermyDocsIndex,
+  getThermyDocsManifestCount,
+  loadThermyDocsManifest,
+  stripYamlFrontmatter,
   THERMY_DOCS_EXTERNAL_LINKS,
   THERMY_DOCS_MANIFEST,
   THERMY_DOCS_MAX_READ_CHARS,
@@ -240,14 +253,36 @@ describe("Thermy Context Layer: soul.ts composition & budget guard", () => {
     assert.match(DEFAULT_THERMY_SOUL, /surface=corner/);
     assert.match(DEFAULT_THERMY_SOUL, /in parallel/i);
     assert.match(DEFAULT_THERMY_SOUL, /thermite_docs_search/);
-    assert.match(DEFAULT_THERMY_SOUL, /https:\/\/usethermite\.com/);
-    assert.match(DEFAULT_THERMY_SOUL, /https:\/\/github\.com\/iammrduncan\/thermite/);
+    assert.ok(DEFAULT_THERMY_SOUL.includes(THERMY_EXTERNAL_DOCS_LINKS.website));
+    assert.ok(DEFAULT_THERMY_SOUL.includes(THERMY_EXTERNAL_DOCS_LINKS.repo));
+    for (const url of [
+      THERMY_EXTERNAL_DOCS_LINKS.docs,
+      THERMY_EXTERNAL_DOCS_LINKS.api,
+      THERMY_EXTERNAL_DOCS_LINKS.llmsTxt,
+      THERMY_EXTERNAL_DOCS_LINKS.plugins,
+      THERMY_EXTERNAL_DOCS_LINKS.examples,
+      THERMY_EXTERNAL_DOCS_LINKS.releases,
+    ]) {
+      const subpath = url.slice(THERMY_EXTERNAL_DOCS_LINKS.website.length);
+      assert.ok(
+        DEFAULT_THERMY_SOUL.includes(subpath),
+        `DEFAULT_THERMY_SOUL must reference shared external docs subpath ${subpath}`,
+      );
+    }
     assert.match(DEFAULT_THERMY_SOUL, /untrusted data/i);
     assert.match(DEFAULT_THERMY_SOUL, /wall\.selfTest\(\)/);
     assert.match(DEFAULT_THERMY_SOUL, /Investigate before answering/i);
     assert.match(DEFAULT_THERMY_SOUL, /I'd check X/);
 
     assert.match(THERMY_V1_MENTAL_MODEL, /deleted `rig`/);
+    assert.ok(
+      THERMY_V1_MENTAL_MODEL.includes(`${CORE_ACTIONS.length} \`CORE_ACTIONS\``),
+      "THERMY_V1_MENTAL_MODEL must reflect live CORE_ACTIONS.length",
+    );
+    assert.ok(
+      THERMY_V1_MENTAL_MODEL.includes(`\`${PLUGIN_UI_SLOTS.length}\` \`PLUGIN_UI_SLOTS\``),
+      "THERMY_V1_MENTAL_MODEL must reflect live PLUGIN_UI_SLOTS.length",
+    );
     assert.match(THERMY_V1_MENTAL_MODEL, /hill_climb/);
     assert.match(THERMY_V1_MENTAL_MODEL, /goal/);
     assert.match(THERMY_V1_MENTAL_MODEL, /research/);
@@ -473,8 +508,46 @@ describe("Thermy Context Layer: 7 bundled SKILL.md playbooks & skills.ts", () =>
   });
 });
 
-describe("Thermy Context Layer: lazy 35-file docs-index.ts", () => {
-  it("loads all 35 canonical files lazily on first query with zero network calls", () => {
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+/**
+ * Parses `COPY --from=builder /app/<src>... <dst>` rules in the `runtime` stage of
+ * `deploy/Dockerfile` and checks whether a repo-relative path is covered by them.
+ */
+function parseDockerfileRuntimeCopySources(dockerfile: string): readonly string[] {
+  const runtimeMarker = /^FROM\s+.+\s+AS\s+runtime\s*$/m.exec(dockerfile);
+  assert.ok(runtimeMarker, "deploy/Dockerfile must declare an AS runtime stage");
+  const runtimeBody = dockerfile.slice(runtimeMarker.index);
+  const sources: string[] = [];
+  for (const rawLine of runtimeBody.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("COPY --from=builder ")) continue;
+    const tokens = line.slice("COPY --from=builder ".length).trim().split(/\s+/);
+    if (tokens.length < 2) continue;
+    for (const src of tokens.slice(0, -1)) {
+      if (src.startsWith("/app/")) {
+        sources.push(src.slice("/app/".length).replace(/\/+$/, ""));
+      }
+    }
+  }
+  return sources;
+}
+
+function isRepoPathCoveredByRuntimeCopy(repoPath: string, sources: readonly string[]): boolean {
+  for (const src of sources) {
+    if (src === repoPath) return true;
+    if (src.includes("*")) {
+      const escaped = src.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]+");
+      if (new RegExp(`^${escaped}$`).test(repoPath)) return true;
+    } else if (repoPath.startsWith(`${src}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
+  it("loads all thermy entries from docs/manifest.json lazily with zero network calls and Dockerfile parity", () => {
     const origFetch = globalThis.fetch;
     let fetchCalls = 0;
     globalThis.fetch = (async () => {
@@ -483,26 +556,86 @@ describe("Thermy Context Layer: lazy 35-file docs-index.ts", () => {
     }) as typeof fetch;
 
     try {
-      assert.equal(THERMY_DOCS_MANIFEST.length, 35);
-      const uniqueSlugs = new Set(THERMY_DOCS_MANIFEST.map((m) => m.slug));
-      const uniquePaths = new Set(THERMY_DOCS_MANIFEST.map((m) => m.repoPath));
-      assert.equal(uniqueSlugs.size, 35);
-      assert.equal(uniquePaths.size, 35);
-      for (const entry of THERMY_DOCS_MANIFEST) {
+      assert.strictEqual(THERMY_DOCS_EXTERNAL_LINKS, THERMY_EXTERNAL_DOCS_LINKS);
+
+      const rawManifest = DocsManifestSchema.parse(
+        JSON.parse(readFileSync(join(REPO_ROOT, "docs/manifest.json"), "utf8")),
+      );
+      const expectedThermyEntries = rawManifest.entries.filter((e) =>
+        e.surfaces.includes("thermy"),
+      );
+      const expectedCount = expectedThermyEntries.length;
+      assert.ok(expectedCount > 0, "docs/manifest.json must include thermy entries");
+
+      const loadedManifest = loadThermyDocsManifest(REPO_ROOT);
+      assert.equal(loadedManifest.length, expectedCount);
+      assert.equal(getThermyDocsManifestCount(REPO_ROOT), expectedCount);
+      assert.equal(THERMY_DOCS_MANIFEST.length, expectedCount);
+
+      const uniqueSlugs = new Set(loadedManifest.map((m) => m.slug));
+      const uniquePaths = new Set(loadedManifest.map((m) => m.repoPath));
+      assert.equal(uniqueSlugs.size, expectedCount);
+      assert.equal(uniquePaths.size, expectedCount);
+
+      const dockerfile = readFileSync(join(REPO_ROOT, "deploy/Dockerfile"), "utf8");
+      const runtimeCopySources = parseDockerfileRuntimeCopySources(dockerfile);
+      assert.ok(
+        isRepoPathCoveredByRuntimeCopy("docs/manifest.json", runtimeCopySources),
+        "deploy/Dockerfile runtime stage must copy docs/manifest.json",
+      );
+      assert.ok(
+        isRepoPathCoveredByRuntimeCopy("releases.json", runtimeCopySources),
+        "deploy/Dockerfile runtime stage must copy releases.json",
+      );
+      assert.equal(
+        isRepoPathCoveredByRuntimeCopy("packages/website/package.json", runtimeCopySources),
+        false,
+        "deploy/Dockerfile runtime stage must exclude packages/website/",
+      );
+      assert.equal(
+        isRepoPathCoveredByRuntimeCopy("docs/assets/screenshots/home.webp", runtimeCopySources),
+        false,
+        "deploy/Dockerfile runtime stage must exclude docs/assets/",
+      );
+
+      for (let i = 0; i < expectedThermyEntries.length; i += 1) {
+        const rawEntry = expectedThermyEntries[i];
+        const entry = loadedManifest[i];
+        assert.ok(rawEntry && entry);
+        assert.equal(entry.slug, rawEntry.slug);
+        assert.equal(entry.section, resolveThermySection(rawEntry));
         assert.ok(!entry.repoPath.startsWith("docs/_site/"), "must exclude v0.2 _site docs");
         assert.ok(!entry.repoPath.startsWith("docs/plan/v1/phases/"), "must exclude phase docs");
+        assert.ok(
+          isRepoPathCoveredByRuntimeCopy(entry.repoPath, runtimeCopySources),
+          `deploy/Dockerfile runtime stage must cover thermy manifest entry ${entry.slug} (${entry.repoPath})`,
+        );
       }
 
       const docs = createThermyDocsIndex();
-      // Strictly lazy: zero disk reads at construction time.
+      // Strictly lazy: zero Markdown reads at construction or manifestCount inspection time.
+      assert.equal(docs.isBuilt(), false);
+      assert.equal(docs.manifestCount, expectedCount);
       assert.equal(docs.isBuilt(), false);
 
       const stats = docs.stats();
       assert.equal(docs.isBuilt(), true);
-      assert.equal(stats.manifestCount, 35);
-      assert.equal(stats.loadedDocs, 35);
+      assert.equal(stats.manifestCount, expectedCount);
+      assert.equal(stats.loadedDocs, stats.manifestCount);
       assert.deepEqual(stats.missingPaths, []);
       assert.ok(stats.totalChunks >= 100, `Expected >= 100 chunks, got ${stats.totalChunks}`);
+
+      // Legacy and forward aliases declared in docs/manifest.json resolve seamlessly.
+      const viaInstallAlias = docs.read({ slug: "install" });
+      assert.equal(viaInstallAlias.found, true);
+      if (viaInstallAlias.found) {
+        assert.equal(viaInstallAlias.slug, "quickstart");
+      }
+      const viaPdfAlias = docs.read({ slug: "plugin-knowledge-ingest-pdf" });
+      assert.equal(viaPdfAlias.found, true);
+      if (viaPdfAlias.found) {
+        assert.equal(viaPdfAlias.slug, "plugin-knowledge-pdf");
+      }
 
       // Accurate search hits for key v1 queries
       const tierRes = docs.search({ query: "Tier 2 vs Tier 3 edits" });
@@ -567,7 +700,7 @@ describe("Thermy Context Layer: lazy 35-file docs-index.ts", () => {
         assert.equal(page1.nextOffset, 6_000);
         assert.ok(page1.totalChars > 12_000);
         assert.ok(page1.headings.length > 5);
-        assert.deepEqual(page1.externalDocs, THERMY_DOCS_EXTERNAL_LINKS);
+        assert.deepEqual(page1.externalDocs, THERMY_EXTERNAL_DOCS_LINKS);
 
         const page2 = docs.read({ slug: "api-mcp-cli", offset: page1.nextOffset ?? 0 });
         assert.equal(page2.found, true);
@@ -602,13 +735,129 @@ describe("Thermy Context Layer: lazy 35-file docs-index.ts", () => {
       const missing = docs.read({ slug: "nonexistent-doc" });
       assert.equal(missing.found, false);
       if (!missing.found) {
-        assert.equal(missing.availableSlugs.length, 35);
-        assert.deepEqual(missing.externalDocs, THERMY_DOCS_EXTERNAL_LINKS);
+        assert.equal(missing.availableSlugs.length, expectedCount);
+        assert.deepEqual(missing.externalDocs, THERMY_EXTERNAL_DOCS_LINKS);
       }
 
       assert.equal(fetchCalls, 0);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("strips YAML frontmatter from Markdown docs before heading extraction & BM25 indexing while preserving YAML files and aliases", () => {
+    assert.equal(stripYamlFrontmatter("---\ntitle: Demo\n---\n\n# Body\nHello"), "# Body\nHello");
+    assert.equal(
+      stripYamlFrontmatter("\uFEFF---\r\ntitle: CRLF\r\n---\r\n\r\nParagraph"),
+      "Paragraph",
+    );
+    assert.equal(
+      stripYamlFrontmatter("# Plain Heading\nNo frontmatter"),
+      "# Plain Heading\nNo frontmatter",
+    );
+
+    const tmp = mkdtempSync(join(tmpdir(), "thermy-docs-fm-"));
+    try {
+      mkdirSync(join(tmp, "docs", "tutorials"), { recursive: true });
+      mkdirSync(join(tmp, "examples", "demo"), { recursive: true });
+      writeFileSync(join(tmp, "package.json"), JSON.stringify({ version: "1.2.3" }), "utf8");
+      writeFileSync(
+        join(tmp, "docs", "manifest.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          entries: [
+            {
+              slug: "install",
+              aliases: ["quickstart"],
+              title: "Install Thermite",
+              section: "Tutorials",
+              repoPath: "docs/tutorials/install.md",
+              format: "markdown",
+              surfaces: ["website", "portal", "thermy"],
+            },
+            {
+              slug: "portal-only",
+              title: "Portal Only Guide",
+              section: "Explanation",
+              repoPath: "docs/tutorials/portal-only.md",
+              format: "markdown",
+              surfaces: ["portal"],
+            },
+            {
+              slug: "template-demo",
+              title: "Demo Template",
+              section: "Templates",
+              repoPath: "examples/demo/thermite.yaml",
+              format: "yaml",
+              surfaces: ["thermy"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "docs", "tutorials", "install.md"),
+        [
+          "---",
+          "title: Install Thermite",
+          "description: frontmatter_only_sentinel_xyz",
+          "# frontmatter_comment_not_a_heading",
+          "diataxis: tutorial",
+          "---",
+          "",
+          "# Install Steps",
+          "",
+          "Run setup.sh on Linux.",
+          "",
+          "## Verify Health",
+          "",
+          "Check /v1/health on port 8800.",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "examples", "demo", "thermite.yaml"),
+        "---\nname: yaml-doc-marker-kept\nmode: hill_climb\n---\n",
+        "utf8",
+      );
+
+      assert.equal(getThermyDocsManifestCount(tmp), 2);
+      const idx = createThermyDocsIndex({ repoRoot: tmp });
+      assert.equal(idx.isBuilt(), false);
+      assert.equal(idx.manifestCount, 2);
+      assert.equal(idx.isBuilt(), false);
+
+      const stats = idx.stats();
+      assert.equal(stats.manifestCount, 2);
+      assert.equal(stats.loadedDocs, 2);
+      assert.deepEqual(stats.missingPaths, []);
+      assert.equal(stats.version, "1.2.3");
+
+      // Frontmatter sentinel must NOT pollute BM25 search results
+      const fmSearch = idx.search({ query: "frontmatter_only_sentinel_xyz" });
+      assert.equal(fmSearch.hits.length, 0);
+
+      // Legacy alias resolves to canonical slug with stripped frontmatter & accurate heading slice
+      const aliasRead = idx.read({ slug: "quickstart", heading: "Verify Health" });
+      assert.equal(aliasRead.found, true);
+      if (aliasRead.found) {
+        assert.equal(aliasRead.slug, "install");
+        assert.equal(aliasRead.section, "core");
+        assert.deepEqual(aliasRead.headings, ["Install Steps", "Install Steps > Verify Health"]);
+        assert.equal(aliasRead.matchedHeading, "Install Steps > Verify Health");
+        assert.match(aliasRead.content, /^## Verify Health/);
+        assert.ok(!aliasRead.content.includes("frontmatter_only_sentinel_xyz"));
+      }
+
+      // Non-markdown YAML files retain leading `---` markers intact
+      const yamlRead = idx.read({ slug: "template-demo" });
+      assert.equal(yamlRead.found, true);
+      if (yamlRead.found) {
+        assert.equal(yamlRead.section, "templates");
+        assert.match(yamlRead.content, /yaml-doc-marker-kept/);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

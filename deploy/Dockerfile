@@ -18,13 +18,21 @@ RUN npm ci
 COPY scripts/build-notebooks-ui.mjs ./scripts/build-notebooks-ui.mjs
 RUN node scripts/build-notebooks-ui.mjs --out /tmp/notebooks-ui-dist
 
-COPY packages ./packages
+COPY packages/README.md ./packages/README.md
+COPY packages/core ./packages/core
+COPY packages/control ./packages/control
+COPY packages/runner ./packages/runner
+COPY packages/harness-libfx ./packages/harness-libfx
+COPY packages/cli ./packages/cli
+COPY packages/ui ./packages/ui
+COPY packages/design-system ./packages/design-system
 COPY plugins ./plugins
 COPY examples ./examples
-COPY README.md agent-setup.txt SECURITY.md ./
-COPY docs/v1-quickstart.md ./docs/
+COPY README.md agent-setup.txt SECURITY.md CONTRIBUTING.md releases.json ./
+COPY docs/manifest.json ./docs/manifest.json
+COPY docs/*.md ./docs/
 COPY docs/reference ./docs/reference
-COPY docs/plan/v1 ./docs/plan/v1
+COPY docs/plan/v1/README.md docs/plan/v1/decisions.md docs/plan/v1/design-plan.md docs/plan/v1/roadmap.md docs/plan/v1/cutover-runbook.md ./docs/plan/v1/
 
 RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
 
@@ -50,14 +58,24 @@ ENV NODE_ENV=production \
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages ./packages
+COPY --from=builder /app/packages/README.md ./packages/README.md
+COPY --from=builder /app/packages/core ./packages/core
+COPY --from=builder /app/packages/control ./packages/control
+COPY --from=builder /app/packages/runner ./packages/runner
+COPY --from=builder /app/packages/harness-libfx ./packages/harness-libfx
+COPY --from=builder /app/packages/cli ./packages/cli
+COPY --from=builder /app/packages/ui ./packages/ui
+COPY --from=builder /app/packages/design-system ./packages/design-system
 COPY --from=builder /tmp/notebooks-ui-dist ./packages/control/src/plugins/notebooks/jupyter-ui/dist
 COPY --from=builder /app/plugins ./plugins
 COPY --from=builder /app/examples ./examples
 COPY --from=builder /app/README.md ./README.md
 COPY --from=builder /app/agent-setup.txt ./agent-setup.txt
 COPY --from=builder /app/SECURITY.md ./SECURITY.md
-COPY --from=builder /app/docs/v1-quickstart.md ./docs/v1-quickstart.md
+COPY --from=builder /app/CONTRIBUTING.md ./CONTRIBUTING.md
+COPY --from=builder /app/releases.json ./releases.json
+COPY --from=builder /app/docs/manifest.json ./docs/manifest.json
+COPY --from=builder /app/docs/*.md ./docs/
 COPY --from=builder /app/docs/reference ./docs/reference
 COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/
 

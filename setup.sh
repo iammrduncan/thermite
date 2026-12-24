@@ -22,7 +22,7 @@ THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_BUILD_LOCAL="${THERMITE_BUILD_LOCAL:-}"
 THERMITE_INSTALL_URL="${THERMITE_INSTALL_URL:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
-THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
+THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.23.4}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 
 if [[ -x "${THERMITE_HOME}/node/bin/node" ]]; then
@@ -609,7 +609,7 @@ ensure_node() {
 
   local node_ver="${THERMITE_NODE_VERSION#v}"
   if [[ ! "$node_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+    die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.23.4)."
   fi
 
   local arch node_arch

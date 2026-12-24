@@ -222,6 +222,9 @@ function resolveBundledRegistryPath(
     }
     return join(repoRoot, "plugins", "registry.json");
   }
+  if (key === "updates") {
+    return join(repoRoot, "releases.json");
+  }
   return null;
 }
 

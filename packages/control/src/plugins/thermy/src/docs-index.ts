@@ -1,10 +1,18 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chunkKbDocument } from "@thermite/core/kb";
+import {
+  type DocsManifestFormat,
+  DocsManifestSchema,
+  resolveThermySection,
+  THERMY_DOCS_SECTIONS,
+  THERMY_EXTERNAL_DOCS_LINKS,
+  type ThermyDocsSection,
+} from "@thermite/core/registries";
 
-export const THERMY_DOCS_SECTIONS = ["core", "packages", "plugins", "templates"] as const;
-export type ThermyDocsSection = (typeof THERMY_DOCS_SECTIONS)[number];
+export { THERMY_DOCS_SECTIONS, THERMY_EXTERNAL_DOCS_LINKS, type ThermyDocsSection };
+export const THERMY_DOCS_EXTERNAL_LINKS = THERMY_EXTERNAL_DOCS_LINKS;
 
 export const THERMY_DOCS_DEFAULT_LIMIT = 5;
 export const THERMY_DOCS_MAX_LIMIT = 10;
@@ -13,244 +21,85 @@ export const THERMY_DOCS_DEFAULT_READ_CHARS = 6_000;
 export const THERMY_DOCS_MAX_READ_CHARS = 12_000;
 export const THERMY_DOCS_MIN_READ_CHARS = 200;
 
-export const THERMY_DOCS_EXTERNAL_LINKS = Object.freeze({
-  website: "https://usethermite.com",
-  repo: "https://github.com/iammrduncan/thermite",
-});
-
 export type ThermyDocsManifestEntry = Readonly<{
   slug: string;
+  aliases: readonly string[];
   title: string;
+  description?: string;
   section: ThermyDocsSection;
   repoPath: string;
+  format?: DocsManifestFormat;
 }>;
 
+const DOCS_MANIFEST_REL = "docs/manifest.json";
+
+type CachedManifest = Readonly<{
+  mtimeMs: number;
+  size: number;
+  entries: readonly ThermyDocsManifestEntry[];
+}>;
+
+const manifestCache = new Map<string, CachedManifest>();
+
+function resolveDefaultRepoRoot(): string {
+  const fromModule = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../..");
+  if (existsSync(join(fromModule, "package.json")) && existsSync(join(fromModule, "packages"))) {
+    return fromModule;
+  }
+  return process.cwd();
+}
+
 /**
- * Curated 35-file canonical Thermite v1 documentation manifest (0 duplicate copies in git).
- * Matches `docs/plan/v1/phases/_completed/thermy-context.md` §2.3 and `deploy/Dockerfile` runtime layout:
- * - Tier 1 Core (7 files)
- * - Tier 2 Packages & Plugins (19 files)
- * - Tier 3 Catalogs & Templates (9 files)
+ * Reads and Zod-validates `docs/manifest.json` (filtering to `surfaces.includes("thermy")`)
+ * without reading any Markdown or template files. Results are cached per `repoRoot` by file
+ * mtime/size so repeated lookups stay O(1) and reflect edits during tests.
  */
-export const THERMY_DOCS_MANIFEST: readonly ThermyDocsManifestEntry[] = [
-  // Tier 1: Core (7 files)
-  {
-    slug: "overview",
-    title: "Thermite v1 Overview",
-    section: "core",
-    repoPath: "README.md",
-  },
-  {
-    slug: "quickstart",
-    title: "Thermite v1 Quickstart & Operator Guide",
-    section: "core",
-    repoPath: "docs/v1-quickstart.md",
-  },
-  {
-    slug: "api-mcp-cli",
-    title: "API, MCP & CLI Reference",
-    section: "core",
-    repoPath: "docs/reference/api-mcp-cli.md",
-  },
-  {
-    slug: "agent-setup",
-    title: "Agent-Driven Setup",
-    section: "core",
-    repoPath: "agent-setup.txt",
-  },
-  {
-    slug: "security",
-    title: "Security Policy",
-    section: "core",
-    repoPath: "SECURITY.md",
-  },
-  {
-    slug: "v1-direction",
-    title: "Thermite v1 Direction & Foundations",
-    section: "core",
-    repoPath: "docs/plan/v1/README.md",
-  },
-  {
-    slug: "decisions",
-    title: "Architecture Decisions",
-    section: "core",
-    repoPath: "docs/plan/v1/decisions.md",
-  },
+export function loadThermyDocsManifest(repoRoot?: string): readonly ThermyDocsManifestEntry[] {
+  const root = repoRoot ? resolve(repoRoot) : resolveDefaultRepoRoot();
+  const manifestPath = join(root, DOCS_MANIFEST_REL);
+  if (!existsSync(manifestPath)) {
+    manifestCache.delete(root);
+    return [];
+  }
+  const st = statSync(manifestPath);
+  const cached = manifestCache.get(root);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.entries;
+  }
+  const raw = readFileSync(manifestPath, "utf8");
+  const parsed = DocsManifestSchema.parse(JSON.parse(raw));
+  const entries: readonly ThermyDocsManifestEntry[] = Object.freeze(
+    parsed.entries
+      .filter((entry) => entry.surfaces.includes("thermy"))
+      .map((entry) =>
+        Object.freeze({
+          slug: entry.slug,
+          aliases: Object.freeze([...(entry.aliases ?? [])]),
+          title: entry.title,
+          ...(entry.description ? { description: entry.description } : {}),
+          section: resolveThermySection(entry),
+          repoPath: entry.repoPath,
+          ...(entry.format ? { format: entry.format } : {}),
+        }),
+      ),
+  );
+  manifestCache.set(root, { mtimeMs: st.mtimeMs, size: st.size, entries });
+  return entries;
+}
 
-  // Tier 2: Packages (7 files)
-  {
-    slug: "packages",
-    title: "Packages Overview",
-    section: "packages",
-    repoPath: "packages/README.md",
-  },
-  {
-    slug: "pkg-core",
-    title: "Core & Policy (@thermite/core)",
-    section: "packages",
-    repoPath: "packages/core/README.md",
-  },
-  {
-    slug: "pkg-control",
-    title: "Control Plane (@thermite/control)",
-    section: "packages",
-    repoPath: "packages/control/README.md",
-  },
-  {
-    slug: "pkg-runner",
-    title: "Compute Runner (@thermite/runner)",
-    section: "packages",
-    repoPath: "packages/runner/README.md",
-  },
-  {
-    slug: "pkg-cli",
-    title: "CLI (@thermite/cli)",
-    section: "packages",
-    repoPath: "packages/cli/README.md",
-  },
-  {
-    slug: "pkg-harness",
-    title: "Agent Harness (@thermite/harness-libfx)",
-    section: "packages",
-    repoPath: "packages/harness-libfx/README.md",
-  },
-  {
-    slug: "pkg-ui",
-    title: "Web UI & Docs Portal (@thermite/ui)",
-    section: "packages",
-    repoPath: "packages/ui/README.md",
-  },
+/**
+ * Returns the count of `surfaces.includes("thermy")` entries in `docs/manifest.json`
+ * synchronously without reading Markdown files.
+ */
+export function getThermyDocsManifestCount(repoRoot?: string): number {
+  return loadThermyDocsManifest(repoRoot).length;
+}
 
-  // Tier 2: Plugins (12 files)
-  {
-    slug: "plugins",
-    title: "Plugins Overview",
-    section: "plugins",
-    repoPath: "plugins/README.md",
-  },
-  {
-    slug: "plugin-nats",
-    title: "NATS Bus (Bundled)",
-    section: "plugins",
-    repoPath: "packages/control/src/plugins/nats/README.md",
-  },
-  {
-    slug: "plugin-notebooks",
-    title: "Notebooks (Bundled)",
-    section: "plugins",
-    repoPath: "packages/control/src/plugins/notebooks/README.md",
-  },
-  {
-    slug: "plugin-p2p-webrtc",
-    title: "WebRTC P2P Pairing",
-    section: "plugins",
-    repoPath: "plugins/p2p-webrtc/README.md",
-  },
-  {
-    slug: "plugin-net-wireguard",
-    title: "WireGuard & Tailscale",
-    section: "plugins",
-    repoPath: "plugins/net-wireguard/README.md",
-  },
-  {
-    slug: "plugin-compute-ssh",
-    title: "SSH Compute",
-    section: "plugins",
-    repoPath: "plugins/compute-ssh/README.md",
-  },
-  {
-    slug: "plugin-compute-runpod",
-    title: "RunPod Compute",
-    section: "plugins",
-    repoPath: "plugins/compute-runpod/README.md",
-  },
-  {
-    slug: "plugin-device-rocm",
-    title: "AMD ROCm Devices",
-    section: "plugins",
-    repoPath: "plugins/device-rocm/README.md",
-  },
-  {
-    slug: "plugin-device-vulkan",
-    title: "Vulkan GPUs",
-    section: "plugins",
-    repoPath: "plugins/device-vulkan/README.md",
-  },
-  {
-    slug: "plugin-knowledge-semantic",
-    title: "Semantic Knowledge",
-    section: "plugins",
-    repoPath: "plugins/knowledge-semantic/README.md",
-  },
-  {
-    slug: "plugin-knowledge-pdf",
-    title: "PDF Ingestion",
-    section: "plugins",
-    repoPath: "plugins/knowledge-ingest-pdf/README.md",
-  },
-  {
-    slug: "plugin-theme-cobalt",
-    title: "Cobalt Theme",
-    section: "plugins",
-    repoPath: "plugins/theme-cobalt/README.md",
-  },
-
-  // Tier 3: Catalogs & Templates (9 files)
-  {
-    slug: "templates-registry",
-    title: "Starter Templates Registry",
-    section: "templates",
-    repoPath: "examples/registry.json",
-  },
-  {
-    slug: "template-cuda-fp8-gemm",
-    title: "Template: FP8 CUDA GEMM Kernel (goal)",
-    section: "templates",
-    repoPath: "examples/gpu-kernels/cuda-fp8-gemm/thermite.yaml",
-  },
-  {
-    slug: "template-kv-cache-survey",
-    title: "Template: KV Cache Quantization Survey (research)",
-    section: "templates",
-    repoPath: "examples/ml-research/kv-cache-survey/thermite.yaml",
-  },
-  {
-    slug: "template-llvm-pass-goal",
-    title: "Template: LLVM Loop Vectorizer Pass (goal)",
-    section: "templates",
-    repoPath: "examples/compilers/llvm-pass-goal/thermite.yaml",
-  },
-  {
-    slug: "template-matmul-cpu",
-    title: "Template: Matrix Multiply CPU (hill_climb)",
-    section: "templates",
-    repoPath: "examples/cpu-systems/matmul-cpu/thermite.yaml",
-  },
-  {
-    slug: "template-rag-eval-synthesis",
-    title: "Template: Retrieval Reranking Study (research)",
-    section: "templates",
-    repoPath: "examples/ml-research/rag-eval-synthesis/thermite.yaml",
-  },
-  {
-    slug: "template-rust-json-parser",
-    title: "Template: Zero-Copy Rust JSON Parser (hill_climb)",
-    section: "templates",
-    repoPath: "examples/cpu-systems/rust-json-parser/thermite.yaml",
-  },
-  {
-    slug: "template-triton-flash-attn",
-    title: "Template: Triton FlashAttention (hill_climb)",
-    section: "templates",
-    repoPath: "examples/gpu-kernels/triton-flash-attn/thermite.yaml",
-  },
-  {
-    slug: "plugins-registry",
-    title: "Plugins Registry Catalog",
-    section: "plugins",
-    repoPath: "plugins/registry.json",
-  },
-] as const;
+/**
+ * Canonical Thermy documentation manifest derived from `docs/manifest.json`
+ * (zero hardcoded file list, zero Markdown reads at load time).
+ */
+export const THERMY_DOCS_MANIFEST: readonly ThermyDocsManifestEntry[] = loadThermyDocsManifest();
 
 export type ThermyDocsSearchInput = Readonly<{
   query: string;
@@ -318,6 +167,7 @@ export type ThermyDocsIndexOptions = Readonly<{
 }>;
 
 export type ThermyDocsIndex = Readonly<{
+  readonly manifestCount: number;
   isBuilt(): boolean;
   stats(): Readonly<{
     manifestCount: number;
@@ -372,6 +222,7 @@ type IndexedChunk = Readonly<{
 }>;
 
 type BuiltIndex = Readonly<{
+  manifestCount: number;
   docsBySlug: ReadonlyMap<string, LoadedDoc>;
   docsByPath: ReadonlyMap<string, LoadedDoc>;
   docs: readonly LoadedDoc[];
@@ -561,12 +412,20 @@ function extractMarkdownHeadings(content: string): HeadingRecord[] {
   });
 }
 
-function resolveDefaultRepoRoot(): string {
-  const fromModule = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../..");
-  if (existsSync(join(fromModule, "package.json")) && existsSync(join(fromModule, "packages"))) {
-    return fromModule;
-  }
-  return process.cwd();
+function isMarkdownManifestEntry(entry: ThermyDocsManifestEntry): boolean {
+  if (entry.format) return entry.format === "markdown";
+  return /\.mdx?$/i.test(entry.repoPath);
+}
+
+/**
+ * Strips a leading YAML frontmatter block (`--- ... ---`) from Markdown content
+ * so frontmatter keys never pollute extracted headings or BM25 chunks.
+ */
+export function stripYamlFrontmatter(content: string): string {
+  const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const match = /^---[ \t]*\r?\n([\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(normalized);
+  if (!match) return content;
+  return normalized.slice(match[0].length).replace(/^(?:\r?\n)+/, "");
 }
 
 function resolveInstalledVersion(repoRoot: string, explicit?: string): string {
@@ -675,28 +534,43 @@ function buildSnippet(
 
 function buildDocsIndex(repoRoot: string, explicitVersion?: string): BuiltIndex {
   const version = resolveInstalledVersion(repoRoot, explicitVersion);
+  const manifestPath = join(repoRoot, DOCS_MANIFEST_REL);
+  const manifest = loadThermyDocsManifest(repoRoot);
   const docs: LoadedDoc[] = [];
   const docsBySlug = new Map<string, LoadedDoc>();
   const docsByPath = new Map<string, LoadedDoc>();
   const missingPaths: string[] = [];
   const chunks: IndexedChunk[] = [];
 
-  for (const entry of THERMY_DOCS_MANIFEST) {
+  if (!existsSync(manifestPath)) {
+    missingPaths.push(DOCS_MANIFEST_REL);
+  }
+
+  for (const entry of manifest) {
     const fullPath = join(repoRoot, entry.repoPath);
     if (!existsSync(fullPath)) {
       missingPaths.push(entry.repoPath);
       continue;
     }
-    const content = readFileSync(fullPath, "utf8");
+    const rawContent = readFileSync(fullPath, "utf8");
+    const content = isMarkdownManifestEntry(entry) ? stripYamlFrontmatter(rawContent) : rawContent;
     const headings = extractMarkdownHeadings(content);
     const doc: LoadedDoc = { entry, content, headings };
     docs.push(doc);
     docsBySlug.set(entry.slug.toLowerCase(), doc);
+    for (const alias of entry.aliases) {
+      const lowerAlias = alias.toLowerCase();
+      if (!docsBySlug.has(lowerAlias)) {
+        docsBySlug.set(lowerAlias, doc);
+      }
+    }
     docsByPath.set(entry.repoPath.toLowerCase(), doc);
 
     const rawChunks = chunkKbDocument(content, { maxChars: 2000, overlapChars: 150 });
     const titleField = buildField(tokenizeText(entry.title));
-    const slugField = buildField(tokenizeText(`${entry.slug} ${entry.repoPath}`));
+    const slugField = buildField(
+      tokenizeText([entry.slug, ...entry.aliases, entry.repoPath].join(" ")),
+    );
 
     for (const chunk of rawChunks) {
       const headingField = buildField(tokenizeText(chunk.headingPath));
@@ -752,6 +626,7 @@ function buildDocsIndex(repoRoot: string, explicitVersion?: string): BuiltIndex 
 
   const count = Math.max(1, chunks.length);
   return {
+    manifestCount: manifest.length,
     docsBySlug,
     docsByPath,
     docs,
@@ -780,8 +655,8 @@ function normalizeSectionFilter(section?: string): ThermyDocsSection | null {
 }
 
 /**
- * Creates a lazy in-process documentation index over Thermite v1's 35 canonical repository files.
- * Zero boot-time disk I/O, zero database tables, and zero network calls.
+ * Creates a lazy in-process documentation index over `docs/manifest.json` (`surfaces: ["thermy"]`).
+ * Zero boot-time Markdown disk I/O, zero database tables, and zero network calls.
  */
 export function createThermyDocsIndex(opts?: ThermyDocsIndexOptions): ThermyDocsIndex {
   const repoRoot = opts?.repoRoot ? resolve(opts.repoRoot) : resolveDefaultRepoRoot();
@@ -795,6 +670,10 @@ export function createThermyDocsIndex(opts?: ThermyDocsIndexOptions): ThermyDocs
   };
 
   return {
+    get manifestCount() {
+      return built ? built.manifestCount : getThermyDocsManifestCount(repoRoot);
+    },
+
     isBuilt() {
       return built !== null;
     },
@@ -802,7 +681,7 @@ export function createThermyDocsIndex(opts?: ThermyDocsIndexOptions): ThermyDocs
     stats() {
       const idx = ensureBuilt();
       return {
-        manifestCount: THERMY_DOCS_MANIFEST.length,
+        manifestCount: idx.manifestCount,
         loadedDocs: idx.docs.length,
         missingPaths: idx.missingPaths,
         totalChunks: idx.chunks.length,

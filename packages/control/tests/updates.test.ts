@@ -9,11 +9,20 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { createUser } from "@nats-io/nkeys";
+import { THERMITE_VERSION } from "@thermite/core";
 import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
 import { createGrantFromProfile } from "@thermite/core/policy";
-import type { PluginsRegistryV1, ReleasesRegistryV1 } from "@thermite/core/registries";
-import { bootControlRuntime, createControlServer } from "../src/index.ts";
+import {
+  type PluginsRegistryV1,
+  type ReleasesRegistryV1,
+  resolveSystemRegistriesSettings,
+} from "@thermite/core/registries";
+import {
+  bootControlRuntime,
+  createControlServer,
+  createSystemRegistryClient,
+} from "../src/index.ts";
 import { BUILTIN_BUNDLED_PLUGIN_SLUGS, resolveEffectivePluginDir } from "../src/plugins/loader.ts";
 import {
   extractSafeTarGz,
@@ -1237,7 +1246,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysPrerelease.control.registrySource, "remote");
       assert.equal(
         sysPrerelease.upgradeCommand,
-        "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+        "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v1.0.0-alpha.0",
       );
       assert.equal(sysPrerelease.controlUpgradeCommand, "thermite update");
 
@@ -1292,7 +1301,12 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysOffline.control.updateAvailable, false);
       assert.equal(sysOffline.control.latest, null);
       assert.equal(sysOffline.control.registrySource, "offline");
+      assert.equal(sysOffline.control.minRunnerVersion, "1.0.0-alpha.0");
       assert.equal(sysOffline.runners.length, 3);
+      assert.equal(
+        sysOffline.runners.find((r) => r.machineId === mAlphaId)?.status,
+        "incompatible",
+      );
       assert.equal(
         sysOffline.runners.find((r) => r.machineId === mBetaId)?.runnerVersion,
         "1.0.0-alpha.0",
@@ -1363,12 +1377,112 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysStable.control.channel, "stable");
       assert.equal(sysStable.control.latest, "1.0.0");
       assert.equal(sysStable.control.updateAvailable, false);
+      assert.equal(
+        sysStable.upgradeCommand,
+        "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v1.0.0",
+      );
       // With Control 1.0.0 (minRunnerVersion "1.0.0"): 1.0.0-alpha.0 < 1.0.0 -> incompatible
       const replayedBeta = sysStable.runners.find((r) => r.machineId === mBetaId);
       assert.equal(replayedBeta?.runnerVersion, "1.0.0-alpha.0");
       assert.equal(replayedBeta?.status, "incompatible");
     } finally {
       await ctl2.close();
+      await sql.end();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("system.updates honors custom THERMITE_INSTALL_URL / installUrl mirrors, appends --version v<controlVersion>, and resolves bundled root releases.json offline", async () => {
+    // 1. Direct registry client offline/fallback loads bundled root releases.json with 0 fetches
+    let directFetches = 0;
+    const regClient = createSystemRegistryClient({
+      settings: resolveSystemRegistriesSettings({ offlineMode: true }),
+      fetch: async () => {
+        directFetches += 1;
+        throw new Error("network must not be called in offlineMode");
+      },
+    });
+    const offlineRel = await regClient.getUpdates();
+    assert.equal(directFetches, 0);
+    assert.equal(offlineRel.source, "offline");
+    assert.ok(offlineRel.data, "bundled root releases.json must load offline");
+    assert.equal(offlineRel.data.latest, THERMITE_VERSION);
+    assert.ok(
+      offlineRel.data.releases.some(
+        (r) => r.version === THERMITE_VERSION && Boolean(r.minRunnerVersion),
+      ),
+    );
+
+    const fallbackClient = createSystemRegistryClient({
+      settings: resolveSystemRegistriesSettings({ offlineMode: false }),
+      resolveHost: async () => [PUBLIC_IP],
+      fetch: async () => {
+        throw new Error("simulated network unreachable");
+      },
+    });
+    const bundledRel = await fallbackClient.getUpdates();
+    assert.equal(bundledRel.source, "bundled");
+    assert.ok(bundledRel.data, "failed remote fetch must fall back to bundled root releases.json");
+    assert.equal(bundledRel.data.latest, THERMITE_VERSION);
+    assert.match(bundledRel.error ?? "", /simulated network unreachable/);
+
+    // 2. Custom mirror via Control options (installUrl + appTarballUrl)
+    const tmp = await mkdtemp(join(tmpdir(), "thermite-mirror-upd-"));
+    const sql = await createTestPgSql();
+    const prevInstallEnv = process.env.THERMITE_INSTALL_URL;
+    const prevTarEnv = process.env.THERMITE_APP_TARBALL_URL;
+    const ctlMirror = await createControlServer({
+      sql,
+      dataDir: join(tmp, "data"),
+      port: 0,
+      noAuthLoopback: true,
+      controlVersion: "1.2.3",
+      installUrl: "https://mirror.example.test/thermite/join.sh",
+      appTarballUrl: "https://mirror.example.test/thermite/app-v1.2.3.tar.gz",
+      registryFetch: async () => {
+        throw new Error("air-gapped");
+      },
+      resolveRegistryHost: async () => [PUBLIC_IP],
+    });
+    try {
+      const client = createThermiteClient({ baseUrl: ctlMirror.url });
+      const res = await client.call("system.updates", {});
+      assert.equal(
+        res.upgradeCommand,
+        "curl -fsSL https://mirror.example.test/thermite/join.sh | THERMITE_APP_TARBALL_URL=https://mirror.example.test/thermite/app-v1.2.3.tar.gz sh -s -- --upgrade --version v1.2.3",
+      );
+      assert.equal(res.control.registrySource, "bundled");
+    } finally {
+      await ctlMirror.close();
+    }
+
+    // 3. Custom mirror via THERMITE_INSTALL_URL environment variable when deps.installUrl is unset
+    process.env.THERMITE_INSTALL_URL = "https://env-mirror.example.test/install";
+    delete process.env.THERMITE_APP_TARBALL_URL;
+    const ctlEnv = await createControlServer({
+      sql,
+      dataDir: join(tmp, "data-env"),
+      port: 0,
+      noAuthLoopback: true,
+      controlVersion: "1.4.0",
+      registryFetch: async () => {
+        throw new Error("air-gapped");
+      },
+      resolveRegistryHost: async () => [PUBLIC_IP],
+    });
+    try {
+      const envClient = createThermiteClient({ baseUrl: ctlEnv.url });
+      const envRes = await envClient.call("system.updates", {});
+      assert.equal(
+        envRes.upgradeCommand,
+        "curl -fsSL https://env-mirror.example.test/install/join.sh | sh -s -- --upgrade --version v1.4.0",
+      );
+    } finally {
+      if (prevInstallEnv === undefined) delete process.env.THERMITE_INSTALL_URL;
+      else process.env.THERMITE_INSTALL_URL = prevInstallEnv;
+      if (prevTarEnv === undefined) delete process.env.THERMITE_APP_TARBALL_URL;
+      else process.env.THERMITE_APP_TARBALL_URL = prevTarEnv;
+      await ctlEnv.close();
       await sql.end();
       await rm(tmp, { recursive: true, force: true });
     }

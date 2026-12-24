@@ -8167,11 +8167,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       let updatesCheckedAtMs: number | undefined;
       let releasesData: ReleasesRegistryV1 | null = null;
 
+      const fetchedUpdates = await registryClient.getUpdates({
+        settings: regSettings,
+        forceRefresh: Boolean(refresh),
+      });
       if (updatesActive) {
-        const fetchedUpdates = await registryClient.getUpdates({
-          settings: regSettings,
-          forceRefresh: Boolean(refresh),
-        });
         updatesCheckedAtMs = fetchedUpdates.fetchedAtMs;
         if (fetchedUpdates.source === "remote") {
           controlRegistrySource =
@@ -8183,6 +8183,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           updatesStale = true;
           updatesWarning = fetchedUpdates.error ?? "Could not reach remote releases registry.";
         }
+      } else {
+        // Offline or updates feed disabled: zero outbound fetches, but still read bundled
+        // `releases.json` so air-gapped Control resolves `minRunnerVersion` locally.
+        releasesData = fetchedUpdates.data;
       }
 
       const resolvedControl = resolveLatestControlVersion(
@@ -8273,12 +8277,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
       const checkedAt = iso(updatesCheckedAtMs ?? nowMs);
 
+      const installUrls = resolveInstallUrls({
+        installUrl: deps.installUrl ?? process.env.THERMITE_INSTALL_URL,
+        appTarballUrl: deps.appTarballUrl ?? process.env.THERMITE_APP_TARBALL_URL,
+      });
+      const tarEnv = installUrls.appTarballUrl
+        ? `THERMITE_APP_TARBALL_URL=${installUrls.appTarballUrl} `
+        : "";
+      const targetRunnerTag = controlVersion.startsWith("v")
+        ? controlVersion
+        : `v${controlVersion}`;
+
       return {
         offlineMode,
         control,
         runners,
         plugins: pluginsMap,
-        upgradeCommand: "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade",
+        upgradeCommand: `curl -fsSL ${installUrls.joinScriptUrl} | ${tarEnv}sh -s -- --upgrade --version ${targetRunnerTag}`,
         controlUpgradeCommand: "thermite update",
         offlineUpgradeHint:
           "Set THERMITE_SOURCE_DIR=/path/to/thermite and re-run join.sh --upgrade for air-gapped runner upgrades.",

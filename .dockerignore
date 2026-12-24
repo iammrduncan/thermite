@@ -1,0 +1,31 @@
+.git
+.github
+.internal
+.dev
+.env
+.env.*
+node_modules
+**/node_modules
+out
+coverage
+*.log
+.DS_Store
+
+# Website, legacy _site, screenshots, and planning mockups/phases are never part of Control images
+packages/website
+docs/_site
+docs/assets
+docs/plan/v1/mockups
+docs/plan/v1/phases
+docs/plan/v1/site
+
+# Build outputs regenerated inside the builder stage
+packages/ui/dist
+packages/ui/dist-mockup
+packages/design-system/dist
+packages/control/src/plugins/notebooks/jupyter-ui/dist
+
+# Test suites and local audit files
+packages/*/tests
+plugins/*/tests
+audit-*.audit
