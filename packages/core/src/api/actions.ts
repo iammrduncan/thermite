@@ -1769,6 +1769,47 @@ const dO = o({
   runtimeWarnings: oss,
   readiness: RuntimeReadinessSummarySchema.optional(),
 });
+const inspectRepoPathS = s
+  .min(1)
+  .max(512)
+  .refine(
+    (v) =>
+      !hasCtrl(v) &&
+      !v.startsWith("/") &&
+      !v.endsWith("/") &&
+      !v.includes("\\") &&
+      !/^[A-Za-z]:/.test(v) &&
+      !v
+        .split("/")
+        .some((seg) => !seg || seg === "." || seg === ".." || seg.toLowerCase() === ".git"),
+    "Invalid repo-relative file path (leading '/', '..', NUL/control chars, backslashes, and '.git' are forbidden).",
+  );
+export const RepoInspectSnippetSchema = o({
+  path: s,
+  content: opt,
+  truncated: ob,
+  binary: ob,
+  sizeBytes: uInt,
+  error: opt,
+});
+export const CampaignInspectRepoInputSchema = o({
+  repoUrl: s.min(1).max(2048),
+  gitCredentialId: opt,
+  ref: s.max(256).optional(),
+  paths: arr(inspectRepoPathS).max(10).optional(),
+  maxFiles: z.number().int().min(1).max(200).default(100),
+  maxBytesPerFile: z.number().int().min(256).max(16384).default(8192),
+});
+export const CampaignInspectRepoOutputSchema = o({
+  ok: b,
+  resolvedBranch: opt,
+  commitSha: opt,
+  totalFiles: nnInt,
+  treeTruncated: b,
+  files: ss,
+  snippets: arr(RepoInspectSnippetSchema),
+  warnings: ss,
+});
 const cI = o({
   name: id,
   yaml: id,
@@ -3043,6 +3084,12 @@ export const CORE_ACTIONS = [
   roScoped("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
   ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
   ro("campaigns.dry_run", "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.", dI, dO),
+  ro(
+    "campaigns.inspect_repo",
+    "POST /campaigns/inspect-repo|runs:read|Inspect repository file tree and text snippets read-only.",
+    CampaignInspectRepoInputSchema,
+    CampaignInspectRepoOutputSchema,
+  ),
   act("campaigns.create", "POST /campaigns|runs:write|Create a campaign.", cI, cO),
   mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
     "events.list",

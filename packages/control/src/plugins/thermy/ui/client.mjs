@@ -158,6 +158,24 @@ const BASE_THERMY_TOOL_LABELS = {
     failed: "Campaign validation failed",
     gist: (i) => i?.name,
   },
+  campaigns_inspect_repo: {
+    doing: "Inspecting repository",
+    done: "Inspected repository",
+    failed: "Could not inspect repository",
+    gist: (i) => i?.repoUrl,
+  },
+  campaign_draft_update: {
+    doing: "Updating live draft",
+    done: "Updated live draft",
+    failed: "Draft update rejected",
+    gist: (i) => i?.name || i?.summary,
+  },
+  open_campaign_setup: {
+    doing: "Opening Campaign Setup",
+    done: "Opened Campaign Setup",
+    failed: "Could not open Campaign Setup",
+    gist: (i) => i?.templateId ?? i?.path,
+  },
   runs_directives_mutate: {
     doing: "Updating steering rule",
     done: "Updated steering rule",
@@ -368,6 +386,278 @@ export function resolveOverlayScope(routeContext, uiView) {
     scopeKey: "general:",
     label: rawLabel.split(" · ")[0]?.trim() || "General",
   };
+}
+
+// =============================================================================
+// Campaign Setup Helpers (URL Builder + Deterministic Zero-Token Briefings)
+// =============================================================================
+
+export function buildCampaignSetupHash(cmd) {
+  const rawPath = String(cmd?.path ?? "").trim();
+  const normPath =
+    rawPath === "template-guided" || rawPath === "template-thermy"
+      ? "template-guided"
+      : rawPath === "guided" || rawPath === "thermy"
+        ? "guided"
+        : typeof cmd?.templateId === "string" && cmd.templateId.trim()
+          ? "template-guided"
+          : "guided";
+  const parts = [`path=${encodeURIComponent(normPath)}`];
+  const templateId = typeof cmd?.templateId === "string" ? cmd.templateId.trim() : "";
+  const prompt = typeof cmd?.prompt === "string" ? cmd.prompt.trim() : "";
+  const repoUrl = typeof cmd?.repoUrl === "string" ? cmd.repoUrl.trim() : "";
+  if (templateId) parts.push(`template=${encodeURIComponent(templateId)}`);
+  if (prompt) parts.push(`prompt=${encodeURIComponent(prompt)}`);
+  if (repoUrl) parts.push(`repo=${encodeURIComponent(repoUrl)}`);
+  return `#/campaigns/new?${parts.join("&")}`;
+}
+
+export function parseRequestedTemplateIdFromHash(hash) {
+  const raw = String(hash ?? "");
+  const qIdx = raw.indexOf("?");
+  if (qIdx < 0) return "";
+  try {
+    const params = new URLSearchParams(raw.slice(qIdx + 1));
+    return (params.get("template") ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function isGuidedTemplateHydrating(ctx, hash) {
+  if (ctx?.entry !== "template_guided") return false;
+  const requestedId = parseRequestedTemplateIdFromHash(hash);
+  if (requestedId) {
+    return ctx.template?.id !== requestedId;
+  }
+  return !ctx.template && !ctx.blankMode;
+}
+
+export function shouldResetGuidedSessionOnContextChange(prevKey, nextKey) {
+  if (!prevKey || prevKey === nextKey) return false;
+  if (
+    prevKey === "template_guided:fresh" &&
+    typeof nextKey === "string" &&
+    nextKey.startsWith("template_guided:") &&
+    nextKey !== "template_guided:fresh"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function stripYamlScalarValue(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  const commentIdx = s.search(/\s+#/);
+  if (commentIdx >= 0) {
+    s = s.slice(0, commentIdx).trim();
+  }
+  return s;
+}
+
+function topLevelYamlScalar(yaml, key) {
+  const norm = String(yaml ?? "").replace(/\r\n/g, "\n");
+  const m = new RegExp(`^${key}[ \\t]*:[ \\t]*(.+)$`, "m").exec(norm);
+  if (!m?.[1]) return "";
+  const val = m[1].trim();
+  if (val === "|" || val === ">" || val === "|-" || val === ">-") return "";
+  return stripYamlScalarValue(val);
+}
+
+function topLevelYamlBlock(yaml, key) {
+  const norm = String(yaml ?? "").replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  const headerRe = new RegExp(`^${key}[ \\t]*:[ \\t]*(?:#.*)?$`);
+  let start = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (headerRe.test(lines[i] ?? "")) {
+      start = i + 1;
+      break;
+    }
+  }
+  if (start < 0) return "";
+  const block = [];
+  for (let i = start; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (!line.trim()) {
+      block.push(line);
+      continue;
+    }
+    if (!/^[ \t]/.test(line)) break;
+    block.push(line);
+  }
+  return block.join("\n");
+}
+
+function topLevelYamlList(yaml, key) {
+  const norm = String(yaml ?? "").replace(/\r\n/g, "\n");
+  const inline = new RegExp(`^${key}[ \\t]*:[ \\t]*\\[([^\\]]+)\\]`, "m").exec(norm);
+  if (inline?.[1]) {
+    return inline[1]
+      .split(",")
+      .map((s) => stripYamlScalarValue(s))
+      .filter(Boolean);
+  }
+  const block = topLevelYamlBlock(norm, key);
+  if (!block) return [];
+  const out = [];
+  for (const line of block.split("\n")) {
+    const m = /^[ \t]+-[ \t]+(.+)$/.exec(line);
+    if (m?.[1]) {
+      const cleaned = stripYamlScalarValue(m[1]);
+      if (cleaned) out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function extractBlockScalar(block, key) {
+  if (!block) return "";
+  const m = new RegExp(`^[ \\t]+${key}[ \\t]*:[ \\t]*(.+)$`, "m").exec(block);
+  return m?.[1] ? stripYamlScalarValue(m[1]) : "";
+}
+
+function extractSectionItemIds(yaml, sectionKey) {
+  const block = topLevelYamlBlock(yaml, sectionKey);
+  if (!block) return [];
+  const matches = [...block.matchAll(/^[ \t]+-[ \t]*id[ \t]*:[ \t]*([^\s,}\n#]+)/gm)];
+  return matches.map((m) => stripYamlScalarValue(m[1] ?? "")).filter(Boolean);
+}
+
+function extractGuardsSummary(yaml) {
+  const block = topLevelYamlBlock(yaml, "guards");
+  if (!block) return [];
+  const guards = [];
+  let cur = null;
+  for (const line of block.split("\n")) {
+    const itemStart = /^[ \t]+-[ \t]+(.*)$/.exec(line);
+    if (itemStart) {
+      if (cur?.metric) guards.push(cur);
+      cur = {};
+      const rest = itemStart[1] ?? "";
+      const kv = /^([a-zA-Z_][a-zA-Z0-9_]*)[ \t]*:[ \t]*(.+)$/.exec(rest);
+      if (kv?.[1] && kv[2]) cur[kv[1]] = stripYamlScalarValue(kv[2]);
+      continue;
+    }
+    if (cur) {
+      const kv = /^[ \t]+([a-zA-Z_][a-zA-Z0-9_]*)[ \t]*:[ \t]*(.+)$/.exec(line);
+      if (kv?.[1] && kv[2]) cur[kv[1]] = stripYamlScalarValue(kv[2]);
+    }
+  }
+  if (cur?.metric) guards.push(cur);
+  return guards
+    .map((g) =>
+      g.metric && g.op && g.value !== undefined && g.value !== ""
+        ? `\`${g.metric} ${g.op} ${g.value}\``
+        : g.metric
+          ? `\`${g.metric}\``
+          : "",
+    )
+    .filter(Boolean);
+}
+
+export function buildPredefinedTemplateBriefing(tpl) {
+  if (!tpl || typeof tpl !== "object") return "";
+  const y = typeof tpl.yaml === "string" ? tpl.yaml : "";
+  const mode = tpl.mode || topLevelYamlScalar(y, "mode") || "hill_climb";
+  const name = tpl.name || topLevelYamlScalar(y, "name") || tpl.id || "Starter template";
+  const summary = typeof tpl.summary === "string" ? tpl.summary.trim() : "";
+  const device = topLevelYamlScalar(y, "device") || tpl.device || "";
+  const editable = topLevelYamlList(y, "editable_paths");
+  const buildCmd = topLevelYamlScalar(y, "build");
+  const checkCmd = topLevelYamlScalar(y, "check");
+  const runCmd = topLevelYamlScalar(y, "run");
+  const scoreBlock = topLevelYamlBlock(y, "score");
+  const metric = extractBlockScalar(scoreBlock, "metric") || topLevelYamlScalar(y, "metric");
+  const direction =
+    extractBlockScalar(scoreBlock, "direction") || topLevelYamlScalar(y, "direction");
+  const guards = extractGuardsSummary(y);
+  const goalIds = extractSectionItemIds(y, "goals");
+  const questionIds = extractSectionItemIds(y, "questions");
+  const objective = topLevelYamlScalar(y, "objective") || topLevelYamlScalar(y, "topic");
+  const thesis = topLevelYamlScalar(y, "thesis");
+
+  const modeUseCase =
+    mode === "goal"
+      ? "This is a **Goal** campaign template — used when your work has discrete pass/fail verification milestones and metric targets that agents must satisfy step-by-step."
+      : mode === "research"
+        ? "This is a **Research** campaign template — used for long-horizon literature review, hypothesis testing, and evidence-graded Q&A running directly on Control (no GPU/CPU runner needed)."
+        : "This is a **Hill-Climb** campaign template — used to iteratively optimize a single benchmark metric while holding strict deterministic correctness guards.";
+
+  const setupLines = [];
+  if (mode === "research") {
+    setupLines.push(
+      "- **Execution:** Runs directly on Control (`wallPolicy: none`, no runner required)",
+    );
+    if (objective) setupLines.push(`- **Objective:** ${objective}`);
+    if (thesis) setupLines.push(`- **Working thesis:** ${thesis}`);
+    if (questionIds.length > 0) {
+      setupLines.push(
+        `- **Graded questions (${questionIds.length}):** ${questionIds.map((id) => `\`${id}\``).join(", ")}`,
+      );
+    }
+  } else {
+    setupLines.push(`- **Target device pool:** \`${device || "cpu"}\``);
+    if (editable.length > 0) {
+      setupLines.push(`- **Editable paths:** ${editable.map((p) => `\`${p}\``).join(", ")}`);
+    }
+    if (buildCmd) setupLines.push(`- **Build:** \`${buildCmd}\``);
+    if (checkCmd) setupLines.push(`- **Check:** \`${checkCmd}\``);
+    if (runCmd) setupLines.push(`- **Measure / run:** \`${runCmd}\``);
+    if (mode === "goal" && goalIds.length > 0) {
+      setupLines.push(
+        `- **Goal milestones (${goalIds.length}):** ${goalIds.map((id) => `\`${id}\``).join(" → ")}`,
+      );
+    }
+    if (mode === "hill_climb" && metric) {
+      setupLines.push(
+        `- **Primary score:** \`${metric}\` (${direction === "max" ? "maximize" : "minimize"})`,
+      );
+    }
+    if (mode === "hill_climb" && guards.length > 0) {
+      setupLines.push(`- **Correctness guards:** ${guards.join(", ")}`);
+    }
+    setupLines.push("- **Repository:** Auto Internal Repo until you connect a Git remote");
+  }
+
+  const headerLine = summary ? `**${name}** — ${summary}` : `**${name}**`;
+  const nextPrompt =
+    mode === "research"
+      ? "**What would you like to do next?** Tell me the research topic, thesis, or questions you want to investigate so I can tailor `thermite.yaml` on the right, or click **Launch campaign** to run it as-is."
+      : "**What would you like to do next?** Paste your Git repository URL above so I can inspect it and adapt these commands to your codebase, tell me which targets, guards, or machines to adjust, or click **Launch campaign** on the right to run it as-is.";
+
+  return [
+    headerLine,
+    modeUseCase,
+    `**How it's currently set up:**\n${setupLines.join("\n")}`,
+    nextPrompt,
+  ].join("\n\n");
+}
+
+export function buildPredefinedBlankModeBriefing(mode) {
+  if (mode === "goal") {
+    return [
+      "You started from a blank **Goal** campaign skeleton — best when you have discrete pass/fail milestones (compile, tests, accuracy, throughput) that agents need to clear in order.",
+      "**How it's currently set up:**\n- **Mode:** `goal` (empty milestone list)\n- **Target device:** `cpu` (change to `cuda`, `metal`, etc. anytime)\n- **Repository:** Auto Internal Repo unless you link a Git remote",
+      "**What would you like to do next?** Paste your repository URL or describe the milestones you want to verify, and I'll draft `thermite.yaml` on the right.",
+    ].join("\n\n");
+  }
+  if (mode === "research") {
+    return [
+      "You started from a blank **Research** campaign skeleton — best for open-ended literature reviews, trade-off studies, and hypothesis grading directly on Control.",
+      "**How it's currently set up:**\n- **Mode:** `research` (runs on Control, no compute runner required)\n- **Objective / questions:** Empty skeleton ready for your topic and questions",
+      "**What would you like to do next?** Tell me the topic, thesis, or questions you want to investigate and I'll draft a structured research plan on the right.",
+    ].join("\n\n");
+  }
+  return [
+    "You started from a blank **Hill-Climb** campaign skeleton — best when you have a single benchmark metric to push faster/higher while keeping strict correctness guards.",
+    "**How it's currently set up:**\n- **Mode:** `hill_climb` (`time_ms` minimize placeholder, no build/run commands yet)\n- **Target device:** `cpu`\n- **Repository:** Auto Internal Repo unless you link a Git remote",
+    "**What would you like to do next?** Paste your Git repository URL or describe what benchmark you want to optimize, and I'll inspect it and draft verified `thermite.yaml` on the right.",
+  ].join("\n\n");
 }
 
 function errMsg(e) {
@@ -766,6 +1056,25 @@ const ICONS = {
       ],
       cls,
     ),
+  folderGit: (h, cls = "size-3.5") =>
+    svgIcon(
+      h,
+      [
+        "M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v5",
+        ["circle", { cx: 13, cy: 12, r: 2 }],
+        "M18 19c-2.8 0-5-2.2-5-5v8",
+        ["circle", { cx: 20, cy: 19, r: 2 }],
+      ],
+      cls,
+    ),
+  wrench: (h, cls = "size-3.5") =>
+    svgIcon(
+      h,
+      [
+        "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+      ],
+      cls,
+    ),
 };
 
 // =============================================================================
@@ -785,6 +1094,8 @@ export function createThermyStore(rt) {
   let uiContextTimer = null;
   let lastUiContextHash = "";
   let overlaySyncSeq = 0;
+  let guidedDraftHandler = null;
+  let cornerCloser = null;
   let disposed = false;
 
   let state = {
@@ -796,6 +1107,7 @@ export function createThermyStore(rt) {
     sessions: [],
     sessionDetails: {},
     activeSessionId: "",
+    guidedSessionId: "",
     overlayScopeKind: "general",
     overlayScopeId: "",
     overlayScopeLabel: "General",
@@ -1162,8 +1474,67 @@ export function createThermyStore(rt) {
     if (!commandId) return;
     if (payload.clientId && payload.clientId !== clientId) return;
 
+    const cmd = payload.command;
     let navResult;
-    if (typeof rt?.dispatchUiNavigation !== "function") {
+    if (cmd && typeof cmd === "object" && cmd.kind === "campaign_setup.apply_draft") {
+      const patch = cmd.patch;
+      if (
+        !patch ||
+        typeof patch !== "object" ||
+        typeof patch.yaml !== "string" ||
+        !patch.yaml.trim()
+      ) {
+        navResult = {
+          ok: false,
+          error: "Invalid campaign_setup.apply_draft patch payload.",
+          view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+        };
+      } else if (typeof guidedDraftHandler !== "function") {
+        navResult = {
+          ok: false,
+          error: "Campaign Setup studio is not mounted in this browser tab.",
+          view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+        };
+      } else {
+        try {
+          guidedDraftHandler(patch);
+          navResult = {
+            ok: true,
+            view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+          };
+        } catch (err) {
+          navResult = {
+            ok: false,
+            error: errMsg(err),
+            view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+          };
+        }
+      }
+    } else if (cmd && typeof cmd === "object" && cmd.kind === "campaign_setup.open") {
+      try {
+        const targetHash = buildCampaignSetupHash(cmd);
+        try {
+          cornerCloser?.();
+        } catch {
+          // Ignore corner close errors during route transition.
+        }
+        if (typeof rt?.navigate === "function") {
+          rt.navigate(targetHash);
+        } else if (typeof window !== "undefined" && window.location) {
+          window.location.hash = targetHash;
+        }
+        navResult = {
+          ok: true,
+          view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+        };
+      } catch (err) {
+        navResult = {
+          ok: false,
+          error: errMsg(err),
+          view: typeof rt?.getUiView === "function" ? rt.getUiView() : undefined,
+        };
+      }
+    } else if (typeof rt?.dispatchUiNavigation !== "function") {
       navResult = {
         ok: false,
         error: "UI navigation bridge is unavailable.",
@@ -1171,7 +1542,7 @@ export function createThermyStore(rt) {
       };
     } else {
       try {
-        navResult = rt.dispatchUiNavigation(payload.command);
+        navResult = rt.dispatchUiNavigation(cmd);
       } catch (err) {
         navResult = {
           ok: false,
@@ -1249,6 +1620,7 @@ export function createThermyStore(rt) {
     const isCompaction = reason !== "fresh" && reason !== "clear" && reason !== "ulid_renew";
     const prevStreamSid = streamSessionId;
     const prevActive = state.activeSessionId;
+    const prevGuided = state.guidedSessionId;
     const prevOverlay = state.overlaySessionId;
     if (fromId && fromId !== toId) {
       supersededSessionIds.add(fromId);
@@ -1259,6 +1631,7 @@ export function createThermyStore(rt) {
       const matchesActive =
         (fromId && prev.activeSessionId === fromId) ||
         (!fromId && scopeKind === "general" && Boolean(prev.activeSessionId));
+      const matchesGuided = Boolean(fromId && prev.guidedSessionId === fromId);
       const matchesOverlay =
         (fromId && prev.overlaySessionId === fromId) ||
         (!fromId && prev.overlayScopeKind === scopeKind && prev.overlayScopeId === scopeId);
@@ -1279,6 +1652,7 @@ export function createThermyStore(rt) {
       return {
         ...prev,
         ...(matchesActive ? { activeSessionId: toId } : {}),
+        ...(matchesGuided ? { guidedSessionId: toId } : {}),
         ...(matchesOverlay ? { overlaySessionId: toId } : {}),
         ...(fromId && fromId !== toId && prev.streamingSessionId === fromId
           ? { streamingSessionId: "" }
@@ -1295,7 +1669,13 @@ export function createThermyStore(rt) {
       };
     });
 
-    if (!fromId || prevStreamSid === fromId || prevActive === fromId || prevOverlay === fromId) {
+    if (
+      !fromId ||
+      prevStreamSid === fromId ||
+      prevActive === fromId ||
+      prevGuided === fromId ||
+      prevOverlay === fromId
+    ) {
       connectStream(toId);
     }
     void refreshSessions();
@@ -1626,6 +2006,7 @@ export function createThermyStore(rt) {
 
   async function startFreshThread(opts) {
     const isOverlay = opts?.target === "overlay";
+    const isGuided = opts?.target === "guided";
     const reqBody = {
       ...(opts?.title ? { title: opts.title } : {}),
       ...(opts?.inboxItemId ? { inboxItemId: opts.inboxItemId } : {}),
@@ -1652,7 +2033,9 @@ export function createThermyStore(rt) {
                   : {}),
                 pendingOverlayScope: null,
               }
-            : { activeSessionId: sid }),
+            : isGuided
+              ? { guidedSessionId: sid }
+              : { activeSessionId: sid }),
           sessionDetails: {
             ...prev.sessionDetails,
             [sid]: {
@@ -1685,14 +2068,18 @@ export function createThermyStore(rt) {
     if (!text && files.length === 0) return null;
 
     const isOverlay = opts?.target === "overlay" || opts?.routeContext?.surface === "corner";
+    const isGuided = opts?.target === "guided" || opts?.routeContext?.surface === "campaign_setup";
     update({ sendingError: "" });
     const targetSessionId =
       opts?.sessionId !== undefined
         ? opts.sessionId
-        : isOverlay
-          ? state.overlaySessionId
-          : state.activeSessionId;
-    const optimisticKey = targetSessionId || (isOverlay ? "__overlay_pending__" : "");
+        : isGuided
+          ? state.guidedSessionId
+          : isOverlay
+            ? state.overlaySessionId
+            : state.activeSessionId;
+    const optimisticKey =
+      targetSessionId || (isGuided ? "__guided_pending__" : isOverlay ? "__overlay_pending__" : "");
     const optimisticId = `opt_${Date.now().toString(36)}`;
     const isSlashFresh = /^\/fresh(?:\s|$)/i.test(text);
     const isSlashCompact = /^\/compact(?:\s|$)/i.test(text);
@@ -1773,6 +2160,10 @@ export function createThermyStore(rt) {
               ? { screenSummary: opts.routeContext.screenSummary || captured?.screenSummary }
               : {}),
             ...(viewObj && typeof viewObj === "object" ? { view: viewObj } : {}),
+            ...(opts.routeContext.campaignSetup &&
+            typeof opts.routeContext.campaignSetup === "object"
+              ? { campaignSetup: opts.routeContext.campaignSetup }
+              : {}),
           }
         : undefined;
       const res = await api.send({
@@ -1793,6 +2184,9 @@ export function createThermyStore(rt) {
           if (nextDetails.__overlay_pending__) {
             delete nextDetails.__overlay_pending__;
           }
+          if (nextDetails.__guided_pending__) {
+            delete nextDetails.__guided_pending__;
+          }
           return {
             ...prev,
             ...(isOverlay
@@ -1802,7 +2196,9 @@ export function createThermyStore(rt) {
                     ? { overlayLoadedScopeKey: `${resolvedScopeKind}:${resolvedScopeId}` }
                     : {}),
                 }
-              : { activeSessionId: sid }),
+              : isGuided
+                ? { guidedSessionId: sid }
+                : { activeSessionId: sid }),
             ...(movedFrom && movedFrom !== sid && isSlashCompact
               ? {
                   compactedSessionIds: {
@@ -1812,7 +2208,9 @@ export function createThermyStore(rt) {
                 }
               : {}),
             streamingSessionId: wasHandled
-              ? prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
+              ? prev.streamingSessionId === sid ||
+                prev.streamingSessionId === "__overlay_pending__" ||
+                prev.streamingSessionId === "__guided_pending__"
                 ? ""
                 : prev.streamingSessionId
               : sid,
@@ -1861,7 +2259,9 @@ export function createThermyStore(rt) {
             ...prev,
             streamingSessionId: stillStreaming
               ? sid
-              : prev.streamingSessionId === sid || prev.streamingSessionId === "__overlay_pending__"
+              : prev.streamingSessionId === sid ||
+                  prev.streamingSessionId === "__overlay_pending__" ||
+                  prev.streamingSessionId === "__guided_pending__"
                 ? ""
                 : prev.streamingSessionId,
             sessionDetails: nextDetails,
@@ -1871,7 +2271,10 @@ export function createThermyStore(rt) {
         update((prev) => ({
           ...prev,
           streamingSessionId:
-            prev.streamingSessionId === "__overlay_pending__" ? "" : prev.streamingSessionId,
+            prev.streamingSessionId === "__overlay_pending__" ||
+            prev.streamingSessionId === "__guided_pending__"
+              ? ""
+              : prev.streamingSessionId,
         }));
       }
       return res;
@@ -1879,6 +2282,7 @@ export function createThermyStore(rt) {
       update((prev) => {
         const nextDetails = { ...prev.sessionDetails };
         if (nextDetails.__overlay_pending__) delete nextDetails.__overlay_pending__;
+        if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
         return {
           ...prev,
           sendingError: errMsg(e),
@@ -1905,9 +2309,12 @@ export function createThermyStore(rt) {
       const targetAsk = (state.permissions?.asks ?? []).find((a) => a && a.id === askId);
       const sessionsToReload = [
         ...new Set(
-          [state.activeSessionId, state.overlaySessionId, targetAsk?.sessionId].filter(
-            (id) => typeof id === "string" && id.length > 0,
-          ),
+          [
+            state.activeSessionId,
+            state.overlaySessionId,
+            state.guidedSessionId,
+            targetAsk?.sessionId,
+          ].filter((id) => typeof id === "string" && id.length > 0),
         ),
       ];
       await api.permissionsResolve(askId, answer, note);
@@ -2110,8 +2517,42 @@ export function createThermyStore(rt) {
     }
   }
 
+  function setGuidedDraftHandler(fn) {
+    guidedDraftHandler = typeof fn === "function" ? fn : null;
+    return () => {
+      if (guidedDraftHandler === fn) guidedDraftHandler = null;
+    };
+  }
+
+  function setCornerCloser(fn) {
+    cornerCloser = typeof fn === "function" ? fn : null;
+    return () => {
+      if (cornerCloser === fn) cornerCloser = null;
+    };
+  }
+
+  function resetGuidedSession() {
+    update((prev) => {
+      const nextDetails = { ...prev.sessionDetails };
+      if (nextDetails.__guided_pending__) delete nextDetails.__guided_pending__;
+      return {
+        ...prev,
+        guidedSessionId: "",
+        streamingSessionId:
+          prev.streamingSessionId === prev.guidedSessionId ||
+          prev.streamingSessionId === "__guided_pending__"
+            ? ""
+            : prev.streamingSessionId,
+        sendingError: "",
+        sessionDetails: nextDetails,
+      };
+    });
+  }
+
   function dispose() {
     disposed = true;
+    guidedDraftHandler = null;
+    cornerCloser = null;
     cancelUiContextPush();
     closeStream();
     listeners.clear();
@@ -2141,6 +2582,9 @@ export function createThermyStore(rt) {
     pushUiContextNow,
     scheduleUiContextPush,
     cancelUiContextPush,
+    setGuidedDraftHandler,
+    setCornerCloser,
+    resetGuidedSession,
     startFreshThread,
     sendMessage,
     stopTurn,
@@ -5285,6 +5729,22 @@ function makeWorkbenchScreen(rt, store, ui) {
           Fragment,
           null,
           h(
+            M.Act,
+            {
+              href: "#/campaigns/new?path=guided",
+              "data-testid": "thermy-workbench-build-campaign",
+              onClick: (e) => {
+                if (navigate) {
+                  e.preventDefault();
+                  navigate("#/campaigns/new?path=guided");
+                }
+              },
+              className: "h-8 gap-1.5 px-2.5 text-xs",
+            },
+            ICONS.plus(h, "size-3.5"),
+            "Build campaign",
+          ),
+          h(
             P.Button,
             {
               ref: toggleBtnRef,
@@ -5418,6 +5878,15 @@ function makeCornerSurface(rt, store, ui) {
         store.cancelUiContextPush();
       };
     }, [open]);
+
+    useEffect(() => {
+      if (!open) {
+        store.setCornerCloser(null);
+        return undefined;
+      }
+      store.setCornerCloser(() => setOpen?.(false));
+      return () => store.setCornerCloser(null);
+    }, [open, setOpen]);
 
     useEffect(() => {
       if (!open) return;
@@ -6675,6 +7144,615 @@ function makeSetupSection(rt, store, ui) {
 }
 
 // =============================================================================
+// Surface 6: Guided Campaign Setup Studio (`campaign.guided`)
+// Step 2A (fresh guided) & Step 2B (template / blank-mode guided)
+// =============================================================================
+
+function makeGuidedCampaignSurface(rt, store, ui) {
+  const { createElement: h, useEffect, useRef } = rt.React;
+  const M = rt.magnesium.parts;
+  const P = rt.magnesium.primitives;
+  const {
+    useThermyState,
+    useChatModule,
+    ThermyAvatar,
+    TurnsStream,
+    MarkdownText,
+    PermissionCallCard,
+    FxbotComposer,
+  } = ui;
+
+  return function ThermyCampaignGuidedPane({ slotCtx }) {
+    const state = useThermyState();
+    const chatMod = useChatModule();
+    const ctx = slotCtx?.guidedCampaignContext;
+    const navigate = slotCtx?.navigate;
+    const viewportRef = useRef(null);
+
+    const onApplyRef = useRef(ctx?.onApplyDraftPatch);
+    onApplyRef.current = ctx?.onApplyDraftPatch;
+
+    const contextKey = ctx
+      ? `${ctx.entry}:${ctx.template?.id ?? ctx.blankMode ?? "fresh"}`
+      : "none";
+    const prevContextKeyRef = useRef(contextKey);
+    const consumedInitialPromptRef = useRef("");
+
+    useEffect(() => {
+      store.setGuidedDraftHandler((patch) => {
+        if (typeof onApplyRef.current === "function") {
+          onApplyRef.current(patch);
+        }
+      });
+      return () => {
+        store.setGuidedDraftHandler(null);
+        store.resetGuidedSession();
+      };
+    }, []);
+
+    useEffect(() => {
+      void store.pushUiContextNow();
+      if (typeof rt?.subscribeUiView !== "function") return undefined;
+      const unsub = rt.subscribeUiView(() => {
+        store.scheduleUiContextPush(250);
+      });
+      return () => {
+        unsub?.();
+        store.cancelUiContextPush();
+      };
+    }, []);
+
+    useEffect(() => {
+      const prev = prevContextKeyRef.current;
+      if (prev !== contextKey) {
+        prevContextKeyRef.current = contextKey;
+        if (shouldResetGuidedSessionOnContextChange(prev, contextKey)) {
+          consumedInitialPromptRef.current = "";
+          store.resetGuidedSession();
+        }
+      }
+    }, [contextKey]);
+
+    if (!ctx) return null;
+
+    const providerList =
+      Array.isArray(ctx.providers) && ctx.providers.length > 0
+        ? ctx.providers
+        : Array.isArray(state.providers)
+          ? state.providers
+          : [];
+    const enabledProviders = state.booted
+      ? providerList.filter((p) => p && p.enabled !== false).length
+      : providerList.length > 0
+        ? providerList.filter((p) => p && p.enabled !== false).length
+        : undefined;
+    const isNoModel = computeIsNoModel(state.status, { enabledProviders });
+
+    const guidedSid = state.guidedSessionId;
+    const activeDetail = guidedSid
+      ? (state.sessionDetails[guidedSid] ?? {
+          id: guidedSid,
+          title: "Campaign setup",
+          current: true,
+          turns: [],
+        })
+      : (state.sessionDetails.__guided_pending__ ?? {
+          id: "",
+          title: "Campaign setup",
+          current: true,
+          turns: [],
+        });
+    const turns = activeDetail.turns ?? [];
+    const isStreaming = Boolean(
+      state.streamingSessionId &&
+        (state.streamingSessionId === activeDetail.id ||
+          (!activeDetail.id && state.streamingSessionId === "__guided_pending__")),
+    );
+    const openAsks = (state.permissions?.asks ?? []).filter(
+      (a) => a.state === "open" && (!activeDetail.id || a.sessionId === activeDetail.id),
+    );
+
+    const buildGuidedRouteContext = () => {
+      const liveView = typeof rt?.getUiView === "function" ? rt.getUiView() : undefined;
+      const dryRunSummary = ctx.dryRun
+        ? ctx.dryRun.valid
+          ? `valid (${(ctx.dryRun.warnings ?? []).length} warnings)`
+          : `invalid: ${(ctx.dryRun.errors ?? []).slice(0, 3).join("; ")}`
+        : ctx.dryRunBusy
+          ? "running"
+          : undefined;
+      const draftYamlTrimmed =
+        typeof ctx.draftYaml === "string" && ctx.draftYaml.trim()
+          ? ctx.draftYaml.slice(0, 31_000)
+          : undefined;
+      const draftRepoTrimmed = typeof ctx.draftRepoUrl === "string" ? ctx.draftRepoUrl.trim() : "";
+      const draftNameTrimmed = typeof ctx.draftName === "string" ? ctx.draftName.trim() : "";
+      const draftDeviceTrimmed = typeof ctx.draftDevice === "string" ? ctx.draftDevice.trim() : "";
+      return {
+        hash:
+          typeof window !== "undefined" && window.location?.hash
+            ? window.location.hash
+            : ctx.entry === "template_guided"
+              ? "#/campaigns/new?path=template-guided"
+              : "#/campaigns/new?path=guided",
+        label: ctx.template?.name
+          ? `Campaign Setup · ${ctx.template.name}`
+          : "Campaign Setup · Build with Thermy",
+        surface: "campaign_setup",
+        ...(liveView ? { view: liveView } : {}),
+        campaignSetup: {
+          entry: ctx.entry,
+          ...(ctx.template?.id ? { templateId: ctx.template.id.slice(0, 128) } : {}),
+          ...(ctx.blankMode ? { blankMode: ctx.blankMode } : {}),
+          ...(draftNameTrimmed ? { draftName: draftNameTrimmed.slice(0, 160) } : {}),
+          ...(ctx.draftMode ? { draftMode: ctx.draftMode } : {}),
+          ...(draftDeviceTrimmed ? { draftDevice: draftDeviceTrimmed.slice(0, 64) } : {}),
+          ...(draftRepoTrimmed ? { draftRepoUrl: draftRepoTrimmed.slice(0, 2048) } : {}),
+          ...(draftYamlTrimmed ? { draftYaml: draftYamlTrimmed } : {}),
+          ...(dryRunSummary ? { dryRunSummary: dryRunSummary.slice(0, 1000) } : {}),
+        },
+      };
+    };
+
+    const sendGuidedPrompt = (rawText, files) => {
+      const clean = String(rawText ?? "").trim();
+      if (!clean && (!Array.isArray(files) || files.length === 0)) return;
+      if (isStreaming) return;
+      void store.sendMessage(clean, {
+        target: "guided",
+        files,
+        sessionId: activeDetail.id || undefined,
+        routeContext: buildGuidedRouteContext(),
+      });
+    };
+
+    const currentHash = typeof window !== "undefined" ? (window.location?.hash ?? "") : "";
+    const templateHydrating = isGuidedTemplateHydrating(ctx, currentHash);
+
+    const latestSendRef = useRef(sendGuidedPrompt);
+    latestSendRef.current = sendGuidedPrompt;
+
+    useEffect(() => {
+      const handed = typeof ctx.initialPrompt === "string" ? ctx.initialPrompt.trim() : "";
+      if (!handed || !state.booted || isNoModel || templateHydrating) return;
+      if (consumedInitialPromptRef.current === handed) return;
+      consumedInitialPromptRef.current = handed;
+      latestSendRef.current(handed);
+    }, [ctx.initialPrompt, state.booted, isNoModel, templateHydrating, ctx.template?.id]);
+
+    const prevCountRef = useRef(turns.length);
+    useEffect(() => {
+      const prev = prevCountRef.current;
+      prevCountRef.current = turns.length;
+      if (turns.length > prev && viewportRef.current) {
+        viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+      }
+    }, [activeDetail.id, turns.length]);
+
+    if (isNoModel) {
+      return h(
+        "div",
+        {
+          "data-testid": "thermy-guided-no-provider",
+          className: "flex min-h-0 flex-1 flex-col items-start justify-center gap-4 p-6",
+        },
+        h(
+          "div",
+          { className: "flex items-center gap-2.5" },
+          h(
+            "span",
+            {
+              className:
+                "inline-flex size-9 items-center justify-center rounded-sm border border-border bg-sidebar",
+            },
+            h(ThermyAvatar, { size: "small", asleep: true }),
+          ),
+          h(
+            "div",
+            { className: "flex flex-col" },
+            h(
+              "strong",
+              { className: "text-sm font-semibold text-foreground" },
+              "Thermy needs a model provider",
+            ),
+            h(
+              "span",
+              { className: "text-xs text-quiet" },
+              "Connect an API key or local endpoint before running guided setup",
+            ),
+          ),
+        ),
+        h(
+          M.Callout,
+          { tone: "needs", className: "w-full max-w-md px-3.5 py-3" },
+          h(
+            "p",
+            { className: "text-xs leading-relaxed text-soft" },
+            state.status?.degradedReason ||
+              "Guided campaign setup uses Thermy to inspect your repository, check lab machines, and draft verified thermite.yaml. Connect a provider first, or continue directly in the full manual editor with your current draft intact.",
+          ),
+        ),
+        h(
+          "div",
+          { className: "flex flex-wrap items-center gap-2" },
+          h(
+            M.Act,
+            {
+              look: "main",
+              type: "button",
+              onClick: () => {
+                if (navigate) navigate("#/setup/providers");
+                else if (typeof window !== "undefined") window.location.hash = "#/setup/providers";
+              },
+              className: "h-8 gap-1.5 px-3 text-xs",
+            },
+            ICONS.wrench(h, "size-3.5"),
+            "Open Setup › Providers",
+          ),
+          h(
+            M.Act,
+            {
+              type: "button",
+              onClick: () => ctx.onOpenManual?.(),
+              className: "h-8 gap-1.5 px-3 text-xs",
+            },
+            ICONS.sliders(h, "size-3.5"),
+            "Continue in manual editor",
+          ),
+        ),
+      );
+    }
+
+    const predefinedBriefing =
+      ctx.entry === "template_guided" && ctx.template
+        ? buildPredefinedTemplateBriefing(ctx.template)
+        : ctx.entry === "template_guided" && ctx.blankMode
+          ? buildPredefinedBlankModeBriefing(ctx.blankMode)
+          : null;
+
+    const repoUrlTrimmed = typeof ctx.draftRepoUrl === "string" ? ctx.draftRepoUrl.trim() : "";
+    const gitCreds = Array.isArray(ctx.gitCredentials) ? ctx.gitCredentials : [];
+    const credChoice = ctx.draftGitCredentialChoice || "auto";
+    const credSuffix =
+      credChoice && credChoice !== "auto" && credChoice !== "none"
+        ? ` using gitCredentialId ${credChoice}`
+        : "";
+
+    const buildInspectPrompt = () =>
+      ctx.template
+        ? `Inspect ${repoUrlTrimmed}${credSuffix} and adapt ${ctx.template.name} to match my repository layout and online lab machines.`
+        : `Inspect ${repoUrlTrimmed}${credSuffix}, check my online lab machines, and draft a verified thermite.yaml campaign for it.`;
+
+    const starterChips =
+      ctx.entry === "template_guided" && ctx.template
+        ? ctx.draftMode === "research"
+          ? [
+              {
+                label: "Tailor questions to my topic",
+                prompt: `Help me tailor ${ctx.template.name}'s objective, working thesis, and graded questions to my research topic.`,
+              },
+              {
+                label: "Adjust runtime floor & cooldown",
+                prompt:
+                  "Adjust the research pacing (minimum runtime floor and no-progress cooldown) for a focused first run.",
+              },
+            ]
+          : [
+              ...(repoUrlTrimmed
+                ? [
+                    {
+                      label: "Inspect repo & adapt template",
+                      prompt: buildInspectPrompt(),
+                    },
+                  ]
+                : []),
+              {
+                label: "Match my online hardware",
+                prompt: `Check my online machines and adapt ${ctx.template.name}'s device pool and commands to match.`,
+              },
+              {
+                label: "Tighten correctness guards",
+                prompt: `Review the verification checks and guards in ${ctx.template.name} and tighten them against shortcutting.`,
+              },
+              {
+                label: "Explain editable paths & scoring",
+                prompt: `Explain what agents can edit and how attempts are scored in ${ctx.template.name}.`,
+              },
+            ]
+        : [
+            {
+              label: "Optimize a benchmark (Hill-Climb)",
+              prompt:
+                "Help me design a Hill-Climb campaign: check my online machines and ask what benchmark metric and correctness guards to use.",
+            },
+            {
+              label: "Verify milestones (Goal mode)",
+              prompt:
+                "Help me design a Goal campaign with ordered compile, test, and metric milestones on my online machines.",
+            },
+            {
+              label: "Literature & hypothesis survey (Research)",
+              prompt:
+                "Help me design a Research campaign running directly on Control with an objective, working thesis, and graded questions.",
+            },
+          ];
+
+    const repoInputBlock =
+      ctx.draftMode !== "research"
+        ? h(
+            "div",
+            {
+              className: "flex flex-col gap-2 rounded-sm border border-border bg-sidebar/50 p-3",
+            },
+            h(
+              "div",
+              { className: "flex flex-wrap items-center justify-between gap-2" },
+              h(
+                "label",
+                {
+                  htmlFor: "thermy-guided-repo-url",
+                  className: "flex items-center gap-1.5 text-xs font-medium text-foreground",
+                },
+                ICONS.folderGit(h, "size-3.5 text-quiet"),
+                h("span", null, "Repository URL"),
+                h("span", { className: "font-normal text-quiet" }, "(optional)"),
+              ),
+            ),
+            h(
+              "div",
+              { className: "flex flex-wrap items-center gap-2" },
+              h(M.TextInput, {
+                id: "thermy-guided-repo-url",
+                placeholder: "https://github.com/org/repo (or leave blank for Auto Internal Repo)",
+                value: ctx.draftRepoUrl ?? "",
+                onChange: (e) => ctx.onChangeRepoUrl?.(e.target.value),
+                className:
+                  "h-8 min-w-[200px] max-w-none flex-1 bg-background font-mono text-base sm:text-xs",
+              }),
+              h(
+                M.Act,
+                {
+                  look: "main",
+                  type: "button",
+                  disabled: isStreaming || !repoUrlTrimmed,
+                  title: repoUrlTrimmed
+                    ? undefined
+                    : "Paste a Git repository URL above to inspect it",
+                  "data-testid": "btn-thermy-inspect-adapt",
+                  onClick: () => {
+                    if (repoUrlTrimmed) sendGuidedPrompt(buildInspectPrompt());
+                  },
+                  className: "h-8 shrink-0 px-3 text-xs",
+                },
+                ctx.template ? "Inspect repo & adapt" : "Inspect repo",
+              ),
+            ),
+            repoUrlTrimmed &&
+              gitCreds.length > 0 &&
+              h(
+                "div",
+                { className: "flex flex-wrap items-center gap-2 pt-0.5" },
+                h(
+                  "label",
+                  {
+                    htmlFor: "thermy-guided-git-credential",
+                    className: "text-[11px] font-medium text-soft",
+                  },
+                  "Git credential",
+                ),
+                h(
+                  M.Select,
+                  {
+                    id: "thermy-guided-git-credential",
+                    "aria-label": "Git credential",
+                    value: credChoice,
+                    onChange: (e) => ctx.onChangeGitCredentialChoice?.(e.target.value),
+                    className:
+                      "max-w-xs flex-1 [&_select]:h-7 [&_select]:text-base sm:[&_select]:text-xs",
+                  },
+                  h(P.NativeSelectOption, { value: "auto" }, "Auto-match saved credential"),
+                  h(P.NativeSelectOption, { value: "none" }, "No credential (public repo)"),
+                  ...gitCreds.map((c) =>
+                    h(
+                      P.NativeSelectOption,
+                      { key: c.id, value: c.id },
+                      `${c.name} (${c.kind === "https_pat" ? "HTTPS PAT" : "SSH Key"})`,
+                    ),
+                  ),
+                ),
+              ),
+          )
+        : null;
+
+    const chipsRow = h(
+      "div",
+      { className: "flex flex-wrap gap-1.5" },
+      ...starterChips.map((chip) =>
+        h(
+          "button",
+          {
+            key: chip.label,
+            type: "button",
+            disabled: isStreaming,
+            onClick: () => sendGuidedPrompt(chip.prompt),
+            className:
+              "cursor-pointer rounded-sm border border-border bg-sidebar/60 px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:border-brand-accent hover:bg-muted/50 disabled:opacity-50",
+          },
+          chip.label,
+        ),
+      ),
+    );
+
+    return h(
+      "div",
+      {
+        "data-testid": "thermy-guided-studio-pane",
+        className: "flex min-h-0 flex-1 flex-col overflow-hidden bg-background",
+      },
+      h(
+        "div",
+        {
+          ref: viewportRef,
+          className: "min-h-0 flex-1 overflow-y-auto p-4 sm:px-5",
+        },
+        h(
+          "div",
+          { className: "mx-auto flex w-full max-w-2xl flex-col gap-5" },
+          templateHydrating
+            ? h(
+                "div",
+                {
+                  "data-testid": "thermy-template-loading",
+                  className:
+                    "flex items-center gap-2.5 rounded-md border border-border bg-card p-4 text-xs text-soft",
+                },
+                h(
+                  "span",
+                  {
+                    className:
+                      "inline-flex size-7 shrink-0 items-center justify-center rounded-sm border border-border bg-sidebar",
+                  },
+                  h(ThermyAvatar, { size: "small" }),
+                ),
+                h("span", null, "Loading starter template…"),
+              )
+            : predefinedBriefing
+              ? h(
+                  "div",
+                  {
+                    "data-testid": "thermy-template-briefing",
+                    className: "flex flex-col gap-3.5",
+                  },
+                  h(
+                    "div",
+                    { className: "flex items-start gap-2.5" },
+                    h(
+                      "span",
+                      {
+                        className:
+                          "mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-sm border border-border bg-sidebar",
+                      },
+                      h(ThermyAvatar, { size: "small" }),
+                    ),
+                    h(
+                      "div",
+                      {
+                        className:
+                          "flex min-w-0 flex-1 flex-col gap-3 rounded-md border border-border bg-card p-4 text-xs leading-relaxed text-foreground",
+                      },
+                      h(MarkdownText, { text: predefinedBriefing, chatMod }),
+                      repoInputBlock,
+                      chipsRow,
+                    ),
+                  ),
+                )
+              : h(
+                  "div",
+                  {
+                    className: "flex flex-col gap-3.5 rounded-md border border-border bg-card p-4",
+                  },
+                  h(
+                    "div",
+                    { className: "flex items-start gap-2.5" },
+                    h(
+                      "span",
+                      {
+                        className:
+                          "mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-sm border border-border bg-sidebar",
+                      },
+                      h(ThermyAvatar, { size: "small" }),
+                    ),
+                    h(
+                      "div",
+                      { className: "flex min-w-0 flex-1 flex-col gap-1" },
+                      h(
+                        "strong",
+                        { className: "text-sm font-semibold text-foreground" },
+                        "What are we building or investigating?",
+                      ),
+                      h(
+                        "p",
+                        { className: "text-xs leading-relaxed text-soft" },
+                        "Describe your benchmark, goal milestones, or research question — or paste a repository URL. I'll inspect the repo, match your online hardware, draft verified ",
+                        h("span", { className: "font-mono text-foreground" }, "thermite.yaml"),
+                        " on the right, and never launch without you.",
+                      ),
+                    ),
+                  ),
+                  repoInputBlock,
+                  chipsRow,
+                ),
+          turns.length > 0 && h(TurnsStream, { turns, chatMod }),
+          ctx.lastPatchSummary &&
+            turns.length > 0 &&
+            h(
+              "div",
+              {
+                "data-testid": "thermy-guided-synced-notice",
+                className:
+                  "inline-flex w-fit items-center gap-1.5 rounded-sm border border-good-edge bg-good-tint/40 px-2.5 py-1 text-[11px] text-good",
+              },
+              ICONS.check(h, "size-3 shrink-0"),
+              h("span", null, `Synced to Live Draft: ${ctx.lastPatchSummary}`),
+            ),
+        ),
+      ),
+      openAsks.length > 0 &&
+        h(
+          "div",
+          { className: "mx-auto grid w-full max-w-2xl gap-2 px-4 pb-2.5 sm:px-5" },
+          ...openAsks.map((ask) =>
+            h(PermissionCallCard, {
+              key: ask.id,
+              ask,
+              compact: true,
+              onResolve: (ans, note) => store.resolveAsk(ask.id, ans, note),
+            }),
+          ),
+        ),
+      h(
+        "div",
+        {
+          className: "flex-none border-t border-border bg-surface-header/60 px-4 py-3 sm:px-5",
+        },
+        h(
+          "div",
+          { className: "mx-auto flex w-full max-w-2xl flex-col gap-1.5" },
+          state.sendingError && h(M.Wrong, { said: state.sendingError }),
+          h(FxbotComposer, {
+            state,
+            composerKind: "campaign-setup",
+            showAttach: true,
+            streaming: isStreaming,
+            onStop: () => void store.stopTurn(activeDetail.id),
+            placeholder:
+              ctx.entry === "template_guided"
+                ? "Ask Thermy to adjust commands, guards, compute pool, or runtime…"
+                : "Describe your repo, benchmark, or research question…",
+            onSend: (text, files) => sendGuidedPrompt(text, files),
+          }),
+          h(
+            "div",
+            {
+              className:
+                "flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-quiet",
+            },
+            h(
+              "span",
+              null,
+              "Thermy drafts & validates ",
+              h("span", { className: "font-mono" }, "thermite.yaml"),
+              " — only you launch the run.",
+            ),
+            h("span", null, "Enter to send · Shift+Enter for newline"),
+          ),
+        ),
+      ),
+    );
+  };
+}
+
+// =============================================================================
 // Plugin Registration Entrypoint
 // =============================================================================
 
@@ -6694,6 +7772,7 @@ export function registerThermyUi(runtime) {
   const WorkbenchScreen = makeWorkbenchScreen(rt, store, ui);
   const CornerSurface = makeCornerSurface(rt, store, ui);
   const SetupSection = makeSetupSection(rt, store, ui);
+  const GuidedCampaignSurface = makeGuidedCampaignSurface(rt, store, ui);
 
   const InboxNavIcon = ({ className }) => ICONS.inbox(h, className || "size-4");
   const FlameNavIcon = ({ className }) => ICONS.flame(h, className || "size-4");
@@ -6746,6 +7825,45 @@ export function registerThermyUi(runtime) {
     render: (slotCtx) => h(CornerSurface, { slotCtx }),
   });
 
+  let lastGuidedReady;
+  let lastGuidedStatusNote;
+  let undoGuided = () => {};
+  const computeGuidedReadiness = (st) => {
+    const enabledCount = st.booted
+      ? (st.providers ?? []).filter((p) => p && p.enabled !== false).length
+      : undefined;
+    const noModel = computeIsNoModel(st.status, { enabledProviders: enabledCount });
+    return noModel
+      ? {
+          ready: false,
+          statusNote:
+            st.status?.degradedReason ||
+            "Connect a model provider in Setup › Providers before running guided setup.",
+        }
+      : { ready: true, statusNote: undefined };
+  };
+  const syncGuidedSlot = () => {
+    const next = computeGuidedReadiness(store.getState());
+    if (next.ready === lastGuidedReady && next.statusNote === lastGuidedStatusNote) return;
+    lastGuidedReady = next.ready;
+    lastGuidedStatusNote = next.statusNote;
+    undoGuided = rt.registerSlot({
+      id: "thermy-campaign-guided",
+      slot: "campaign.guided",
+      pluginName: PLUGIN_NAME,
+      label: "Thermy",
+      iconNode: h(ui.ThermyNavGlyph),
+      order: 10,
+      suppressesCorner: true,
+      composerSelector: '[data-thermy-composer="campaign-setup"]',
+      ready: next.ready,
+      ...(next.statusNote ? { statusNote: next.statusNote } : {}),
+      render: (slotCtx) => h(GuidedCampaignSurface, { slotCtx }),
+    });
+  };
+  syncGuidedSlot();
+  const unsubGuidedReadiness = store.subscribe(syncGuidedSlot);
+
   const undoSetup = rt.registerSlot({
     id: "thermy",
     slot: "setup.section",
@@ -6760,11 +7878,13 @@ export function registerThermyUi(runtime) {
   void store.bootstrap();
 
   return () => {
+    unsubGuidedReadiness?.();
     store.dispose();
     undoInbox?.();
     undoThermy?.();
     undoHome?.();
     undoCorner?.();
+    undoGuided?.();
     undoSetup?.();
   };
 }

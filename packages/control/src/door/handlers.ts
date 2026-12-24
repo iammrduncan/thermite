@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fromPublic } from "@nats-io/nkeys";
 import { THERMITE_VERSION } from "@thermite/core";
@@ -181,6 +182,7 @@ import {
   type TelemetryQueryStore,
   type TelemetryScopeContext,
 } from "../telemetry/index.ts";
+import { createWorktreeManager } from "../walls/worktree.ts";
 import * as LH from "./local-host.ts";
 import * as RD from "./run-data.ts";
 
@@ -1079,6 +1081,28 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         })
       : undefined);
   const gitPreflightCache = deps.gitPreflightCache ?? createGitPreflightCache({ now: deps.now });
+  const inspectMirrorsDir =
+    deps.reposDir ??
+    (deps.dataDir
+      ? join(deps.dataDir, "repos")
+      : join(tmpdir(), `thermite-inspect-repos-${process.pid}`));
+  const inspectWorktreesDir = deps.dataDir
+    ? join(deps.dataDir, "worktrees")
+    : join(tmpdir(), `thermite-inspect-worktrees-${process.pid}`);
+  const inspectWorktreeManager = createWorktreeManager({
+    mirrorsDir: inspectMirrorsDir,
+    worktreesDir: inspectWorktreesDir,
+    ...(deps.gitCredentialStore
+      ? {
+          resolveAuth: (repoUrl: S, explicitCredId?: S | null) =>
+            deps.gitCredentialStore
+              ? deps.gitCredentialStore.resolveAuth(repoUrl, explicitCredId)
+              : Promise.resolve(null),
+        }
+      : {}),
+    allowLoopback: deps.allowLoopbackGit,
+    resolveHost: deps.resolveGitHost,
+  });
   const loadRegistriesSettings = async (): Promise<SystemRegistriesSettings> => {
     const [row] = await q<{ value: unknown }>`
       SELECT value FROM thermite_settings WHERE section = 'registries'
@@ -3460,6 +3484,63 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
         ...(readiness ? { readiness } : {}),
       };
+    },
+    "campaigns.inspect_repo": async ({
+      repoUrl,
+      gitCredentialId,
+      ref,
+      paths,
+      maxFiles,
+      maxBytesPerFile,
+    }) => {
+      const cleanRepoUrl = repoUrl.trim();
+      const validated = validateSafeRepoUrl(cleanRepoUrl);
+      if (!validated.ok) throw new ThermiteError("VALIDATION_ERROR", validated.error);
+      const parsed = validated.parsed;
+
+      const cleanGitCredId = trimOpt(gitCredentialId);
+      let resolvedCredId: S | null = null;
+      if (parsed.transport === "local") {
+        check(
+          !cleanGitCredId,
+          "VALIDATION_ERROR",
+          "Git credentials cannot be used with a local repository.",
+        );
+      } else if (cleanGitCredId) {
+        const cred = deps.gitCredentialStore
+          ? await deps.gitCredentialStore.getSummary(cleanGitCredId)
+          : null;
+        if (!cred) {
+          const [row] = await q`
+            SELECT id FROM thermite_git_credentials WHERE id = ${cleanGitCredId}
+          `;
+          check(row, "NOT_FOUND", `Git credential "${cleanGitCredId}" not found.`);
+        }
+        if (deps.gitCredentialStore) {
+          const match = await deps.gitCredentialStore.matchSummary(cleanRepoUrl, cleanGitCredId);
+          check(!match.error, "VALIDATION_ERROR", match.error ?? "Git credential mismatch.");
+          resolvedCredId = match.matched?.id ?? cleanGitCredId;
+        } else {
+          resolvedCredId = cleanGitCredId;
+        }
+      } else if (deps.gitCredentialStore) {
+        const match = await deps.gitCredentialStore.matchSummary(cleanRepoUrl, null);
+        if (match.error) fail("VALIDATION_ERROR", match.error);
+        resolvedCredId = match.matched?.id ?? null;
+      }
+
+      const regSettings = await loadRegistriesSettings();
+      return inspectWorktreeManager.inspectRepositoryTreeAndFiles({
+        repoUrl: cleanRepoUrl,
+        gitCredentialId: resolvedCredId,
+        ref: trimOpt(ref),
+        paths,
+        maxFiles,
+        maxBytesPerFile,
+        offlineMode: regSettings.offlineMode,
+        allowLoopback: deps.allowLoopbackGit,
+        resolveHost: deps.resolveGitHost,
+      });
     },
     "campaigns.create": async (
       { name, yaml, repoUrl, gitCredentialId, readableCollectionIds },

@@ -11,6 +11,7 @@ import {
   formatEffort,
   hasModelSpecOverride,
 } from "./model-helpers.ts";
+import type { GuidedCampaignDraftPatch } from "./plugin-bridge.ts";
 
 export type CampaignMode = "hill_climb" | "goal" | "research";
 export type GitSyncMode = "push" | "pr" | "tag" | "none";
@@ -311,7 +312,7 @@ export const STANDARD_DEVICE_POOLS: readonly { id: string; label: string }[] = [
 ];
 
 export const INITIAL_RUNTIME_DRAFT: RuntimeDraft = {
-  bootstrap: true,
+  bootstrap: false,
   guidance: "",
   mode: "default",
   image: "",
@@ -1197,6 +1198,32 @@ export function parseYamlToStructured(
         }
         next.goals = parsedGoals;
       }
+      if (next.guards.length === 0 && Array.isArray(raw.guards)) {
+        const parsedGuards: GuardDraft[] = [];
+        for (const item of raw.guards) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const g = item as Record<string, unknown>;
+          const metric = typeof g.metric === "string" ? g.metric.trim() : "";
+          const rawVal = g.value;
+          const value =
+            typeof rawVal === "number" && Number.isFinite(rawVal)
+              ? String(rawVal)
+              : typeof rawVal === "string"
+                ? rawVal.trim()
+                : "";
+          if (!metric || !value) continue;
+          const rawOp = typeof g.op === "string" ? g.op.trim() : "";
+          const op = GUARD_OPS.includes(rawOp as Api.GuardOp) ? (rawOp as Api.GuardOp) : "<=";
+          parsedGuards.push({
+            key: nextRowKey("guard"),
+            metric,
+            op,
+            value,
+            label: typeof g.label === "string" ? g.label : "",
+          });
+        }
+        next.guards = parsedGuards;
+      }
       if (typeof raw.thesis === "string") next.thesis = raw.thesis;
       if (next.mode === "research" && !next.objective && typeof raw.topic === "string") {
         next.objective = raw.topic;
@@ -1311,6 +1338,42 @@ export function parseYamlToStructured(
   }
 
   return next;
+}
+
+export interface AppliedGuidedDraftPatch {
+  readonly draft: StructuredDraft;
+  readonly pools?: readonly Api.ResourcePoolEntry[];
+  readonly parallelism?: Api.RunParallelismConfig;
+  readonly useRawYaml: boolean;
+}
+
+export function applyGuidedDraftPatch(
+  prevDraft: StructuredDraft,
+  patch: GuidedCampaignDraftPatch,
+): AppliedGuidedDraftPatch {
+  const fallbackBase: StructuredDraft = {
+    ...INITIAL_DRAFT,
+    name: prevDraft.name,
+    live: prevDraft.live,
+    ...(patch.name ? { name: patch.name } : {}),
+    ...(patch.repoUrl !== undefined ? { repoUrl: patch.repoUrl } : { repoUrl: prevDraft.repoUrl }),
+    ...(patch.live !== undefined ? { live: patch.live } : {}),
+  };
+  const parsed = parseYamlToStructured(patch.yaml, fallbackBase, {
+    preserveLive: patch.live === undefined,
+  });
+  if (patch.name) parsed.name = patch.name;
+  if (patch.repoUrl !== undefined) parsed.repoUrl = patch.repoUrl;
+  else if (parsed.mode === "research" && !/^\s*repo\s*:/m.test(patch.yaml)) parsed.repoUrl = "";
+  if (patch.live !== undefined) parsed.live = patch.live;
+  const poolExtras = parsePoolsAndParallelismFromYaml(patch.yaml);
+  const useRawYaml = /^\s*(?:cases|limits)\s*:/m.test(patch.yaml);
+  return {
+    draft: parsed,
+    ...(poolExtras.pools ? { pools: poolExtras.pools } : {}),
+    ...(poolExtras.parallelism !== undefined ? { parallelism: poolExtras.parallelism } : {}),
+    useRawYaml,
+  };
 }
 
 export function isDefaultModel(

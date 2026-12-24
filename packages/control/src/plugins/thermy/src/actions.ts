@@ -7,10 +7,32 @@ export const ThermyInboxFilterSchema = z.enum(["inbox", "starred", "done", "all"
 export const ThermyScopeKindSchema = z.enum(["general", "campaign", "inbox"]);
 export const ThermySoulSourceSchema = z.enum(["default", "override", "external_plugin"]);
 
+export const ThermySurfaceSchema = z.enum([
+  "corner",
+  "workbench",
+  "home",
+  "inbox",
+  "campaign_setup",
+]);
+
+export const ThermyCampaignSetupMetaSchema = z
+  .object({
+    entry: z.enum(["guided", "template_guided"]).optional(),
+    templateId: z.string().max(128).optional(),
+    blankMode: z.enum(["hill_climb", "goal", "research"]).optional(),
+    draftName: z.string().max(160).optional(),
+    draftMode: z.enum(["hill_climb", "goal", "research"]).optional(),
+    draftDevice: z.string().max(64).optional(),
+    draftRepoUrl: z.string().max(2048).optional(),
+    draftYaml: z.string().max(32_000).optional(),
+    dryRunSummary: z.string().max(1000).optional(),
+  })
+  .strict();
+
 export const ThermyRouteContextSchema = z.object({
   path: z.string().min(1).max(512),
   label: z.string().max(160).optional(),
-  surface: z.enum(["corner", "workbench", "home", "inbox"]).optional(),
+  surface: ThermySurfaceSchema.optional(),
   runId: z.string().max(128).optional(),
   campaignId: z.string().max(128).optional(),
   campaignName: z.string().max(160).optional(),
@@ -19,6 +41,7 @@ export const ThermyRouteContextSchema = z.object({
   screenSummary: z.string().max(4500).optional(),
   clientId: z.string().max(128).optional(),
   view: z.record(z.string(), z.unknown()).optional(),
+  campaignSetup: ThermyCampaignSetupMetaSchema.optional(),
 });
 
 export const ThermyChatStepSchema = z.discriminatedUnion("type", [

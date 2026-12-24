@@ -471,7 +471,7 @@ test("Wave A templates.{list,get} mock-control parity, ThermiteClient calls, and
   assert.doesNotMatch(campaignsSrc, /examples\/registry\.json/);
   assert.doesNotMatch(campaignsSrc, /Load matmul-cpu sample/);
   assert.doesNotMatch(campaignsSrc, /Campaign mode/);
-  assert.match(campaignsSrc, /Change type \/ template…/);
+  assert.match(campaignsSrc, /data-testid="campaigns-change-template-btn"/);
 
   const vite = await createServer({
     root: uiRoot,

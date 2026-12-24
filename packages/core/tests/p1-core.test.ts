@@ -1690,7 +1690,7 @@ describe("P1.5 Multi-Scope Hierarchical KB, Path/Query/RRF, kb:read/write & 84 C
   });
 
   it("enforces kb:read/kb:write, Door fail-closed collectionIds on deferred non-KB actions, and 84 CORE_ACTIONS contracts", async () => {
-    assert.equal(CORE_ACTIONS.length, 89);
+    assert.equal(CORE_ACTIONS.length, 90);
     assert.equal(THERMITE_HEADERS.idea, "Thermite-Idea");
     assert.ok(CORE_CAPABILITIES.includes("kb:read"));
     assert.ok(CORE_CAPABILITIES.includes("kb:write"));

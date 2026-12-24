@@ -81,7 +81,7 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     minFxbot: "0.12.0",
     server: "./fxbot/server.ts",
   });
-  assert.equal(PLUGIN_UI_SLOTS.length, 13);
+  assert.equal(PLUGIN_UI_SLOTS.length, 14);
   assert.equal(PLUGIN_UI_SLOTS.includes("home.main"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.add_machine"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("run.summary.main"), true);
@@ -89,6 +89,7 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.summary"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.detail"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("campaign.advanced.section"), true);
+  assert.equal(PLUGIN_UI_SLOTS.includes("campaign.guided"), true);
   assert.equal(pluginSchemaName("web-pairing"), "plugin_web_pairing");
   assert.equal(pluginSchemaName("knowledge-semantic"), "plugin_knowledge_semantic");
 

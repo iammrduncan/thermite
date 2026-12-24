@@ -212,6 +212,7 @@ export function resolveCornerSuppression(
   route: Route,
   homeSlots: readonly PluginSlotSpec[],
   pluginTabs: readonly PluginTabSpec[],
+  guidedCampaignSlots: readonly PluginSlotSpec[] = [],
 ): { suppressed: boolean; composerSelector?: string } {
   if (route.kind === "home") {
     const primary = homeSlots[0];
@@ -219,6 +220,14 @@ export function resolveCornerSuppression(
       return { suppressed: true, composerSelector: primary.composerSelector };
     }
     return { suppressed: false };
+  }
+  if (route.kind === "campaigns" && route.isNew) {
+    const guided = guidedCampaignSlots[0];
+    const sp = new URLSearchParams(route.query ?? "");
+    const p = sp.get("path");
+    if (guided?.suppressesCorner && (p === "guided" || p === "template-guided")) {
+      return { suppressed: true, composerSelector: guided.composerSelector };
+    }
   }
   if (route.kind === "plugin") {
     const tab = pluginTabs.find((t) => t.id === route.pluginId);
@@ -249,7 +258,7 @@ export interface ExplorerRouteQuery {
 export type Route =
   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "profile" }
   | { kind: "machine"; machineId: string }
-  | { kind: "campaigns"; isNew?: boolean }
+  | { kind: "campaigns"; isNew?: boolean; query?: string }
   | { kind: "explorer"; runId?: string; query: ExplorerRouteQuery }
   | { kind: "setup"; section?: string }
   | { kind: "run"; runId: string; configSection?: string; attemptId?: string; tab?: string }
@@ -304,7 +313,7 @@ export function parseHash(raw: string): Route {
       : { kind: "explorer", query: parsed };
   }
   if (path === "campaigns/new") {
-    return { kind: "campaigns", isNew: true };
+    return { kind: "campaigns", isNew: true, ...(query ? { query } : {}) };
   }
   if (SIMPLE.has(path)) {
     return {
@@ -517,6 +526,7 @@ export function App() {
   const client = useMemo(() => Api.createAppClient(), []);
   const pluginTabs = usePluginTabs();
   const homeSlots = usePluginSlots("home.main");
+  const guidedCampaignSlots = usePluginSlots("campaign.guided");
   const cornerSlots = usePluginSlots("shell.corner");
   const [cornerOpen, setCornerOpen] = useState(false);
   const [theme, setTheme] = useState(readTheme);
@@ -882,8 +892,8 @@ export function App() {
   }, []);
 
   const cornerSuppression = useMemo(
-    () => resolveCornerSuppression(route, homeSlots, pluginTabs),
-    [route, homeSlots, pluginTabs],
+    () => resolveCornerSuppression(route, homeSlots, pluginTabs, guidedCampaignSlots),
+    [route, homeSlots, pluginTabs, guidedCampaignSlots],
   );
 
   useEffect(() => {
@@ -1231,6 +1241,8 @@ export function App() {
           grant={authMe?.grant ?? null}
           onNavigate={navigate}
           isNew={route.isNew}
+          routeQuery={route.query}
+          onOpenCorner={cornerSlots.length > 0 ? () => setCornerOpen(true) : undefined}
         />
       )}
       {route.kind === "run" && (

@@ -20,8 +20,9 @@ import {
 const NOW = Date.parse("2026-12-22T12:00:00Z");
 
 describe("Thermy Core UI slot & manifest seam", () => {
-  it("expands PLUGIN_UI_SLOTS to 13 including home.main with 0 plugin breaks", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 13);
+  it("expands PLUGIN_UI_SLOTS to 14 including home.main and campaign.guided with 0 plugin breaks", () => {
+    assert.equal(PLUGIN_UI_SLOTS.length, 14);
+    assert.equal(PLUGIN_UI_SLOTS.includes("campaign.guided"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("home.main"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("shell.corner"), true);
     assert.equal(PLUGIN_UI_SLOTS.includes("nav.item"), true);

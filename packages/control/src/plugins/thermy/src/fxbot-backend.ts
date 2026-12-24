@@ -542,11 +542,26 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
   if (activeTab) parts.push(`tab=${JSON.stringify(activeTab)}`);
   if (selectedAttemptId) parts.push(`selectedAttemptId=${selectedAttemptId}`);
   if (inspectorTab) parts.push(`inspectorTab=${inspectorTab}`);
+  const setupMeta = routeContext.campaignSetup;
+  if (setupMeta?.entry) parts.push(`entry=${setupMeta.entry}`);
+  if (setupMeta?.templateId) parts.push(`templateId=${setupMeta.templateId}`);
+  if (setupMeta?.blankMode) parts.push(`blankMode=${setupMeta.blankMode}`);
+  if (setupMeta?.draftName) parts.push(`draftName=${JSON.stringify(setupMeta.draftName)}`);
+  if (setupMeta?.draftMode) parts.push(`draftMode=${setupMeta.draftMode}`);
+  if (setupMeta?.draftDevice) parts.push(`draftDevice=${setupMeta.draftDevice}`);
+  if (setupMeta?.draftRepoUrl) parts.push(`draftRepoUrl=${JSON.stringify(setupMeta.draftRepoUrl)}`);
+  if (setupMeta?.dryRunSummary) {
+    parts.push(`dryRun=${JSON.stringify(setupMeta.dryRunSummary.slice(0, 240))}`);
+  }
   if (routeContext.label && !campaignName) {
     parts.push(`page=${JSON.stringify(routeContext.label)}`);
   }
   const hints: string[] = [];
-  if (routeContext.surface === "corner" || runId) {
+  if (routeContext.surface === "campaign_setup") {
+    hints.push(
+      "guided Campaign Studio; inspect repos with thermite_campaigns_inspect_repo and push validated YAML via thermite_campaign_draft_update (never auto-launch without explicit confirmation)",
+    );
+  } else if (routeContext.surface === "corner" || runId) {
     hints.push(
       "overlay on this Thermite page; use runId/campaignId/tab/selectedAttemptId for Turn-1 tool calls",
     );

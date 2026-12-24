@@ -104,6 +104,9 @@ export interface ThermyStore {
   pushUiContextNow(opts?: { force?: boolean }): Promise<boolean>;
   scheduleUiContextPush(delayMs?: number): void;
   cancelUiContextPush(): void;
+  setGuidedDraftHandler(handler: ((patch: Record<string, unknown>) => void) | null): void;
+  setCornerCloser(closer: (() => void) | null): void;
+  resetGuidedSession(): void;
   startFreshThread(opts?: Record<string, unknown>): Promise<string | null>;
   sendMessage(rawText: string, opts?: Record<string, unknown>): Promise<unknown>;
   stopTurn(sessionId?: string): Promise<void>;
@@ -153,6 +156,39 @@ export declare function resolveOverlayScope(
   routeContext?: Record<string, unknown> | null,
   uiView?: unknown,
 ): ThermyOverlayScope;
+export declare function buildCampaignSetupHash(cmd: {
+  path?: string;
+  templateId?: string;
+  prompt?: string;
+  repoUrl?: string;
+}): string;
+export declare function parseRequestedTemplateIdFromHash(hash?: string): string;
+export declare function isGuidedTemplateHydrating(
+  ctx:
+    | {
+        entry?: string;
+        template?: { id?: string } | null;
+        blankMode?: string | null;
+      }
+    | null
+    | undefined,
+  hash?: string,
+): boolean;
+export declare function shouldResetGuidedSessionOnContextChange(
+  prevKey: string,
+  nextKey: string,
+): boolean;
+export declare function buildPredefinedTemplateBriefing(tpl: {
+  id?: string;
+  name?: string;
+  summary?: string;
+  mode?: string;
+  device?: string;
+  yaml?: string;
+}): string;
+export declare function buildPredefinedBlankModeBriefing(
+  mode: "hill_climb" | "goal" | "research" | string,
+): string;
 export declare function createThermyApi(runtime: unknown): ThermyApiClient;
 export declare function createThermyStore(runtime: unknown): ThermyStore;
 export declare function registerThermyUi(runtime?: unknown): () => void;

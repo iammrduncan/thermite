@@ -1,0 +1,2199 @@
+diff --git a/packages/ui/src/App.tsx b/packages/ui/src/App.tsx
+index c453784..5391af4 100644
+--- a/packages/ui/src/App.tsx
++++ b/packages/ui/src/App.tsx
+@@ -212,6 +212,7 @@ export function resolveCornerSuppression(
+   route: Route,
+   homeSlots: readonly PluginSlotSpec[],
+   pluginTabs: readonly PluginTabSpec[],
++  guidedCampaignSlots: readonly PluginSlotSpec[] = [],
+ ): { suppressed: boolean; composerSelector?: string } {
+   if (route.kind === "home") {
+     const primary = homeSlots[0];
+@@ -220,6 +221,14 @@ export function resolveCornerSuppression(
+     }
+     return { suppressed: false };
+   }
++  if (route.kind === "campaigns" && route.isNew) {
++    const guided = guidedCampaignSlots[0];
++    const sp = new URLSearchParams(route.query ?? "");
++    const p = sp.get("path");
++    if (guided?.suppressesCorner && (p === "thermy" || p === "template-thermy")) {
++      return { suppressed: true, composerSelector: guided.composerSelector };
++    }
++  }
+   if (route.kind === "plugin") {
+     const tab = pluginTabs.find((t) => t.id === route.pluginId);
+     if (tab?.suppressesCorner) {
+@@ -249,7 +258,7 @@ export interface ExplorerRouteQuery {
+ export type Route =
+   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "profile" }
+   | { kind: "machine"; machineId: string }
+-  | { kind: "campaigns"; isNew?: boolean }
++  | { kind: "campaigns"; isNew?: boolean; query?: string }
+   | { kind: "explorer"; runId?: string; query: ExplorerRouteQuery }
+   | { kind: "setup"; section?: string }
+   | { kind: "run"; runId: string; configSection?: string; attemptId?: string; tab?: string }
+@@ -304,7 +313,7 @@ export function parseHash(raw: string): Route {
+       : { kind: "explorer", query: parsed };
+   }
+   if (path === "campaigns/new") {
+-    return { kind: "campaigns", isNew: true };
++    return { kind: "campaigns", isNew: true, ...(query ? { query } : {}) };
+   }
+   if (SIMPLE.has(path)) {
+     return {
+@@ -517,6 +526,7 @@ export function App() {
+   const client = useMemo(() => Api.createAppClient(), []);
+   const pluginTabs = usePluginTabs();
+   const homeSlots = usePluginSlots("home.main");
++  const guidedCampaignSlots = usePluginSlots("campaign.guided");
+   const cornerSlots = usePluginSlots("shell.corner");
+   const [cornerOpen, setCornerOpen] = useState(false);
+   const [theme, setTheme] = useState(readTheme);
+@@ -882,8 +892,8 @@ export function App() {
+   }, []);
+ 
+   const cornerSuppression = useMemo(
+-    () => resolveCornerSuppression(route, homeSlots, pluginTabs),
+-    [route, homeSlots, pluginTabs],
++    () => resolveCornerSuppression(route, homeSlots, pluginTabs, guidedCampaignSlots),
++    [route, homeSlots, pluginTabs, guidedCampaignSlots],
+   );
+ 
+   useEffect(() => {
+@@ -1231,6 +1241,8 @@ export function App() {
+           grant={authMe?.grant ?? null}
+           onNavigate={navigate}
+           isNew={route.isNew}
++          routeQuery={route.query}
++          onOpenCorner={cornerSlots.length > 0 ? () => setCornerOpen(true) : undefined}
+         />
+       )}
+       {route.kind === "run" && (
+diff --git a/packages/ui/src/app/CampaignsView.tsx b/packages/ui/src/app/CampaignsView.tsx
+index 6d0258d..8c59ab4 100644
+--- a/packages/ui/src/app/CampaignsView.tsx
++++ b/packages/ui/src/app/CampaignsView.tsx
+@@ -12,14 +12,17 @@ import {
+ } from "@thermite/core/campaign";
+ import type { ThermiteClient } from "@thermite/core/client";
+ import {
++  ArrowLeftIcon,
+   CheckIcon,
+   ChevronDownIcon,
+   CompassIcon,
+   CopyIcon,
+   LayoutGridIcon,
++  MessageSquareIcon,
+   PlayIcon,
+   PlusIcon,
+   SearchIcon,
++  SlidersHorizontalIcon,
+   XIcon,
+ } from "lucide-react";
+ import {
+@@ -72,8 +75,10 @@ import {
+ import * as MP from "./ModelPicker.tsx";
+ import { NewCampaignTemplateModal } from "./NewCampaignTemplateModal.tsx";
+ import {
++  type GuidedCampaignDraftPatch,
+   normalizeCampaignExtensions,
+   PluginErrorBoundary,
++  type PluginGuidedCampaignContext,
+   PluginSlot,
+   usePluginSlots,
+ } from "./plugin-bridge.ts";
+@@ -394,7 +399,7 @@ export function CampaignGitAuthRow({
+ 
+ export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckSummary }) {
+   const rawWarnings = gitCheck.warnings ?? [];
+-  const summaryTrimmed = gitCheck.summary.trim();
++  const summaryTrimmed = (gitCheck.summary ?? "").trim();
+   const seenWarnings = new Set<string>(summaryTrimmed ? [summaryTrimmed] : []);
+   const warnings: string[] = [];
+   for (const w of rawWarnings) {
+@@ -1387,16 +1392,28 @@ export function CampaignsView({
+   grant,
+   onNavigate,
+   isNew,
++  routeQuery,
++  onOpenCorner,
+ }: {
+   client: ThermiteClient;
+   grant?: Api.CorePolicyGrant | null;
+   onNavigate: (hash: string) => void;
+   isNew?: boolean;
++  routeQuery?: string;
++  onOpenCorner?: () => void;
+ }) {
+   if (!isNew) {
+     return <CampaignsIndexView client={client} grant={grant} />;
+   }
+-  return <NewCampaignWorkbench client={client} onNavigate={onNavigate} isNew={isNew} />;
++  return (
++    <NewCampaignWorkbench
++      client={client}
++      onNavigate={onNavigate}
++      isNew={isNew}
++      routeQuery={routeQuery}
++      onOpenCorner={onOpenCorner}
++    />
++  );
+ }
+ 
+ export function isAdvancedCampaignDeepLink(hash: string): boolean {
+@@ -1404,35 +1421,94 @@ export function isAdvancedCampaignDeepLink(hash: string): boolean {
+   return new URLSearchParams(hashQuery).get("advanced") === "1";
+ }
+ 
++type NewCampaignPathId = "thermy" | "template-thermy" | "manual";
++type NewCampaignStep = "pick" | "guided" | "manual";
++
++function parseNewCampaignQuery(query?: string): {
++  path: NewCampaignPathId | null;
++  modal: "template-thermy" | "manual" | null;
++  templateId: string;
++  prompt: string;
++  raw: boolean;
++  advanced: boolean;
++} {
++  const sp = new URLSearchParams(query ?? "");
++  const rawPath = sp.get("path")?.trim();
++  const path: NewCampaignPathId | null =
++    rawPath === "thermy" || rawPath === "template-thermy" || rawPath === "manual" ? rawPath : null;
++  const rawModal = (sp.get("modal") ?? sp.get("select"))?.trim();
++  const modal: "template-thermy" | "manual" | null =
++    rawModal === "template-thermy" || rawModal === "manual" ? rawModal : null;
++  return {
++    path,
++    modal,
++    templateId: sp.get("template")?.trim() ?? "",
++    prompt: sp.get("prompt")?.trim() ?? "",
++    raw: sp.get("raw") === "1",
++    advanced: sp.get("advanced") === "1",
++  };
++}
++
+ function NewCampaignWorkbench({
+   client,
+   onNavigate,
+   isNew,
++  routeQuery,
++  onOpenCorner,
+ }: {
+   client: ThermiteClient;
+   onNavigate: (hash: string) => void;
+   isNew?: boolean;
++  routeQuery?: string;
++  onOpenCorner?: () => void;
+ }) {
+   const id = useId();
+   const artifactSlots = usePluginSlots("runtime.artifacts");
+-  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() =>
+-    typeof window !== "undefined" ? isAdvancedCampaignDeepLink(window.location.hash) : false,
+-  );
+-  const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(() => {
+-    if (!isNew) return false;
+-    if (typeof window !== "undefined" && isAdvancedCampaignDeepLink(window.location.hash)) {
+-      return false;
++  const guidedSlots = usePluginSlots("campaign.guided");
++  const guidedSlot = guidedSlots[0] ?? null;
++  const guidedName = guidedSlot?.label || "Assistant";
++  const guidedAvailable = Boolean(guidedSlot);
++  const guidedReady = guidedSlot ? guidedSlot.ready !== false : false;
++  const initialQuery = useMemo(() => parseNewCampaignQuery(routeQuery), [routeQuery]);
++
++  const [step, setStep] = useState<NewCampaignStep>(() => {
++    if (initialQuery.advanced) return "manual";
++    if (initialQuery.path === "manual") return "manual";
++    if (initialQuery.path === "thermy" || initialQuery.path === "template-thermy") {
++      return guidedAvailable ? "guided" : "manual";
+     }
+     try {
+-      return !window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY);
++      if (typeof window !== "undefined" && window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY)) {
++        return "manual";
++      }
+     } catch {
+-      return true;
++      // Ignore storage access failures.
+     }
++    return "pick";
+   });
++  const [guidedEntry, setGuidedEntry] = useState<"guided" | "template_guided">(() =>
++    initialQuery.path === "template-thermy" ? "template_guided" : "guided",
++  );
++  const [step1ModalTarget, setStep1ModalTarget] = useState<"template-thermy" | "manual" | null>(
++    () => initialQuery.modal,
++  );
++  const [guidedMobileTab, setGuidedMobileTab] = useState<"chat" | "draft">("chat");
++  const [selectedTemplateDetail, setSelectedTemplateDetail] = useState<Api.TemplateDetail | null>(
++    null,
++  );
++  const [selectedBlankMode, setSelectedBlankMode] = useState<
++    "hill_climb" | "goal" | "research" | null
++  >(null);
++  const [lastPatchSummary, setLastPatchSummary] = useState("");
++  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() =>
++    initialQuery.advanced ||
++    (typeof window !== "undefined" ? isAdvancedCampaignDeepLink(window.location.hash) : false),
++  );
++  const [templatePickerOpen, setTemplatePickerOpen] = useState<boolean>(false);
+   const prevIsNewRef = useRef<boolean>(Boolean(isNew));
+   const [selectedTemplateLabel, setSelectedTemplateLabel] = useState<string>("");
+   const [draft, setDraft] = useState<StructuredDraft>(INITIAL_DRAFT);
+-  const [rawYamlMode, setRawYamlMode] = useState(false);
++  const [rawYamlMode, setRawYamlMode] = useState(initialQuery.raw);
+   const [rawYaml, setRawYaml] = useState("");
+   const [clonedFromRunId, setClonedFromRunId] = useState("");
+   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
+@@ -1454,6 +1530,8 @@ function NewCampaignWorkbench({
+   const allocTouched = useRef(false);
+   const modelTouched = useRef(false);
+   const copyTimer = useRef<number | null>(null);
++  const appliedQueryTemplateRef = useRef("");
++  const preserveDraftOnNextRouteRef = useRef(false);
+ 
+   useEffect(
+     () => () => {
+@@ -1462,12 +1540,98 @@ function NewCampaignWorkbench({
+     [],
+   );
+ 
+-  // Hydrate pre-filled draft when navigated via "Clone as new run", or open template modal on #/campaigns -> #/campaigns/new.
++  // When no guided plugin is available (--no-thermy), jump cleanly to manual + template modal.
++  useEffect(() => {
++    if (!guidedAvailable) {
++      if (step === "guided") {
++        setStep("manual");
++      } else if (step === "pick") {
++        setStep("manual");
++        setTemplatePickerOpen(true);
++      }
++      setStep1ModalTarget(null);
++    }
++  }, [guidedAvailable, step]);
++
++  // React to deep-link route query changes (e.g. mockup tabs or bookmarkable URLs).
++  useEffect(() => {
++    const preserveDraft = preserveDraftOnNextRouteRef.current;
++    preserveDraftOnNextRouteRef.current = false;
++    const parsed = parseNewCampaignQuery(routeQuery);
++    if (parsed.advanced) {
++      setAdvancedOpen(true);
++      setStep1ModalTarget(null);
++      setStep("manual");
++      return;
++    }
++    if (parsed.path === "thermy") {
++      setStep1ModalTarget(null);
++      setGuidedEntry("guided");
++      if (!preserveDraft) {
++        setSelectedTemplateDetail(null);
++        setSelectedTemplateLabel("");
++        setSelectedBlankMode(null);
++        setLastPatchSummary("");
++        setDraft(INITIAL_DRAFT);
++        setRawYaml("");
++        setRawYamlMode(false);
++        setDryRun(null);
++        setFormErr("");
++      }
++      setStep(guidedAvailable ? "guided" : "manual");
++      return;
++    }
++    if (parsed.path === "template-thermy") {
++      setStep1ModalTarget(null);
++      setGuidedEntry("template_guided");
++      setStep(guidedAvailable ? "guided" : "manual");
++      return;
++    }
++    if (parsed.path === "manual") {
++      setStep1ModalTarget(null);
++      setStep("manual");
++      if (parsed.raw) setRawYamlMode(true);
++      return;
++    }
++    if (parsed.modal) {
++      if (guidedAvailable) {
++        setStep("pick");
++        setStep1ModalTarget(parsed.modal);
++      } else {
++        setStep("manual");
++        setTemplatePickerOpen(true);
++      }
++      return;
++    }
++    if (!routeQuery) {
++      try {
++        if (
++          typeof window !== "undefined" &&
++          window.sessionStorage.getItem(CLONE_DRAFT_STORAGE_KEY)
++        ) {
++          return;
++        }
++      } catch {
++        // Ignore storage failures.
++      }
++      setStep1ModalTarget(null);
++      if (guidedAvailable) {
++        setStep("pick");
++      } else {
++        setStep("manual");
++        setTemplatePickerOpen(true);
++      }
++    }
++  }, [routeQuery, guidedAvailable]);
++
++  // Hydrate pre-filled draft when navigated via "Clone as new run".
+   useEffect(() => {
+     const cloned = isNew === false ? null : consumeCloneCampaignDraft();
+     if (cloned) {
+       setTemplatePickerOpen(false);
+       setSelectedTemplateLabel("");
++      setSelectedTemplateDetail(null);
++      setStep("manual");
+       const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
+       if (cloned.name) parsed.name = cloned.name;
+       if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
+@@ -1484,7 +1648,6 @@ function NewCampaignWorkbench({
+           ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
+           : cloned.yaml;
+       setRawYaml(updatedYaml);
+-      // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
+       const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
+       setRawYamlMode(hasComplexSections);
+       setClonedFromRunId(cloned.sourceRunId ?? "");
+@@ -1494,14 +1657,6 @@ function NewCampaignWorkbench({
+       prevIsNewRef.current = Boolean(isNew);
+       return;
+     }
+-    const skipPickerForAdvanced =
+-      typeof window !== "undefined" && isAdvancedCampaignDeepLink(window.location.hash);
+-    if (skipPickerForAdvanced) setAdvancedOpen(true);
+-    if (isNew && !prevIsNewRef.current && !skipPickerForAdvanced) {
+-      setTemplatePickerOpen(true);
+-    } else if (!isNew && prevIsNewRef.current) {
+-      setTemplatePickerOpen(false);
+-    }
+     prevIsNewRef.current = Boolean(isNew);
+   }, [isNew]);
+ 
+@@ -1803,7 +1958,7 @@ function NewCampaignWorkbench({
+       .finally(() => setBusy(null));
+   };
+ 
+-  const onSelectTemplate = (tpl: Api.TemplateDetail) => {
++  const applyTemplateToState = (tpl: Api.TemplateDetail) => {
+     const parsed = parseYamlToStructured(
+       tpl.yaml,
+       {
+@@ -1827,29 +1982,68 @@ function NewCampaignWorkbench({
+     const parsedForYaml: StructuredDraft = parsed.repoUrl.trim()
+       ? parsed
+       : { ...parsed, gitMode: "none" };
+-    setRawYaml(
+-      applyExtensionsToCampaignYaml(
+-        buildStructuredYaml(
+-          parsedForYaml,
+-          nextAlloc,
+-          modelConfig,
+-          providers,
+-          catalog,
+-          knowledge,
+-          parallelism,
+-        ),
+-        tplExtensions,
++    const builtYaml = applyExtensionsToCampaignYaml(
++      buildStructuredYaml(
++        parsedForYaml,
++        nextAlloc,
++        modelConfig,
++        providers,
++        catalog,
++        knowledge,
++        parallelism,
+       ),
++      tplExtensions,
+     );
++    setRawYaml(builtYaml);
++    setSelectedTemplateDetail(tpl);
+     setSelectedTemplateLabel(tpl.name);
++    setSelectedBlankMode(null);
++    setLastPatchSummary("");
+     setClonedFromRunId("");
+     setGitAuthChoice("auto");
+     setDryRun(null);
+     setFormErr("");
+     setTemplatePickerOpen(false);
++    return { parsed, nextAlloc, builtYaml };
+   };
+ 
+-  const onStartBlank = (mode: "goal" | "hill_climb" | "research") => {
++  const runDryRunFor = (yamlText: string, alloc: Api.ResourceAllocation, repoUrlText: string, credChoice: GitAuthChoice) => {
++    const attachedIds = Api.getMachineAllocations(alloc).map((m) => m.machineId);
++    const repo = repoUrlText.trim();
++    const pinnedCredId = resolvePinnedGitCredentialId(credChoice);
++    act("dry", async () => {
++      setDryRun(
++        await client.call("campaigns.dry_run", {
++          yaml: yamlText,
++          ...(attachedIds.length > 0 ? { machineIds: attachedIds } : {}),
++          ...(repo ? { repoUrl: repo } : {}),
++          ...(repo && pinnedCredId ? { gitCredentialId: pinnedCredId } : {}),
++        }),
++      );
++    });
++  };
++
++  const onSelectTemplate = (tpl: Api.TemplateDetail, targetStep?: "guided" | "manual") => {
++    const { parsed, nextAlloc, builtYaml } = applyTemplateToState(tpl);
++    const resolvedStep = targetStep ?? (step === "guided" ? "guided" : "manual");
++    if (resolvedStep === "guided" && guidedAvailable) {
++      appliedQueryTemplateRef.current = `template-thermy:${tpl.id}`;
++      setGuidedEntry("template_guided");
++      setStep("guided");
++      setGuidedMobileTab("chat");
++      onNavigate(`#/campaigns/new?path=template-thermy&template=${encodeURIComponent(tpl.id)}`);
++      runDryRunFor(builtYaml, nextAlloc, parsed.repoUrl, "auto");
++    } else {
++      appliedQueryTemplateRef.current = `manual:${tpl.id}`;
++      setStep("manual");
++      onNavigate(`#/campaigns/new?path=manual&template=${encodeURIComponent(tpl.id)}`);
++    }
++  };
++
++  const onStartBlank = (
++    mode: "goal" | "hill_climb" | "research",
++    targetStep?: "guided" | "manual",
++  ) => {
+     const next = { ...INITIAL_DRAFT, mode, live: draft.live };
+     const nextAlloc =
+       mode === "research"
+@@ -1873,17 +2067,154 @@ function NewCampaignWorkbench({
+         parallelism,
+       ),
+     );
++    setSelectedTemplateDetail(null);
+     setSelectedTemplateLabel("");
++    setSelectedBlankMode(mode);
++    setLastPatchSummary("");
+     setClonedFromRunId("");
+     setDryRun(null);
+     setFormErr("");
+     setTemplatePickerOpen(false);
++    const resolvedStep = targetStep ?? (step === "guided" ? "guided" : "manual");
++    if (resolvedStep === "guided" && guidedAvailable) {
++      setGuidedEntry("template_guided");
++      setStep("guided");
++      setGuidedMobileTab("chat");
++      onNavigate("#/campaigns/new?path=template-thermy");
++    } else {
++      setStep("manual");
++      onNavigate("#/campaigns/new?path=manual");
++    }
++  };
++
++  const onStartRawYamlManual = () => {
++    const next = { ...INITIAL_DRAFT, mode: "hill_climb" as const, live: draft.live };
++    setDraft(next);
++    setRawYaml(
++      buildStructuredYaml(
++        { ...next, gitMode: "none" },
++        allocation,
++        modelConfig,
++        providers,
++        catalog,
++        knowledge,
++        parallelism,
++      ),
++    );
++    setRawYamlMode(true);
++    setSelectedTemplateDetail(null);
++    setSelectedTemplateLabel("");
++    setSelectedBlankMode(null);
++    setStep("manual");
++    onNavigate("#/campaigns/new?path=manual&raw=1");
+   };
+ 
++  const onEnterThermyGuided = () => {
++    setGuidedEntry("guided");
++    setSelectedTemplateDetail(null);
++    setSelectedTemplateLabel("");
++    setSelectedBlankMode(null);
++    setLastPatchSummary("");
++    setDraft(INITIAL_DRAFT);
++    setRawYaml("");
++    setRawYamlMode(false);
++    setDryRun(null);
++    setFormErr("");
++    setStep(guidedAvailable ? "guided" : "manual");
++    setGuidedMobileTab("chat");
++    onNavigate("#/campaigns/new?path=thermy");
++  };
++
++  const onApplyGuidedDraftPatch = (patch: GuidedCampaignDraftPatch) => {
++    const parsed = parseYamlToStructured(patch.yaml, {
++      ...draft,
++      ...(patch.name ? { name: patch.name } : {}),
++      ...(patch.repoUrl !== undefined ? { repoUrl: patch.repoUrl } : {}),
++      ...(patch.live !== undefined ? { live: patch.live } : {}),
++    });
++    if (patch.name) parsed.name = patch.name;
++    if (patch.repoUrl !== undefined) parsed.repoUrl = patch.repoUrl;
++    if (patch.live !== undefined) parsed.live = patch.live;
++    const nextAlloc =
++      parsed.mode === "research"
++        ? {}
++        : compute.data
++          ? defaultMultiMachineAllocation(compute.data.machines, parsed.device, runs.data ?? [])
++          : allocation;
++    allocTouched.current = false;
++    setAllocation(nextAlloc);
++    setDraft(parsed);
++    setRawYaml(patch.yaml);
++    setRawYamlMode(false);
++    if (patch.gitCredentialId !== undefined) {
++      setGitAuthChoice(patch.gitCredentialId || "auto");
++    }
++    setLastPatchSummary(patch.summary?.trim() || "Draft updated");
++    setFormErr("");
++    runDryRunFor(
++      patch.yaml,
++      nextAlloc,
++      parsed.repoUrl,
++      patch.gitCredentialId !== undefined ? patch.gitCredentialId || "auto" : gitAuthChoice,
++    );
++  };
++
++  // Auto-load `?template=<id>` when arriving on a bookmarked Step 2B/2C deep link.
++  useEffect(() => {
++    const parsed = parseNewCampaignQuery(routeQuery);
++    if (!parsed.templateId) {
++      appliedQueryTemplateRef.current = "";
++      return;
++    }
++    const loadKey = `${parsed.path ?? ""}:${parsed.templateId}`;
++    if (appliedQueryTemplateRef.current === loadKey) return;
++    appliedQueryTemplateRef.current = loadKey;
++    let cancelled = false;
++    void client
++      .call("templates.get", { templateId: parsed.templateId })
++      .then((detail) => {
++        if (cancelled) return;
++        const { parsed: nextDraft, nextAlloc, builtYaml } = applyTemplateToState(detail);
++        if (parsed.path === "template-thermy") {
++          runDryRunFor(builtYaml, nextAlloc, nextDraft.repoUrl, "auto");
++        }
++      })
++      .catch(() => {
++        // Ignore unknown template query IDs; user can still pick manually.
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [routeQuery, client]);
++
+   const onOpenTemplatePicker = () => {
+     setTemplatePickerOpen(true);
+   };
+ 
++  const onBackToPaths = () => {
++    setStep1ModalTarget(null);
++    if (guidedAvailable) {
++      setStep("pick");
++      onNavigate("#/campaigns/new");
++    } else {
++      setStep("manual");
++      setTemplatePickerOpen(true);
++    }
++  };
++
++  const onSwitchToManualFromGuided = () => {
++    preserveDraftOnNextRouteRef.current = true;
++    if (selectedTemplateDetail) {
++      appliedQueryTemplateRef.current = `manual:${selectedTemplateDetail.id}`;
++    }
++    setStep("manual");
++    onNavigate(
++      selectedTemplateDetail
++        ? `#/campaigns/new?path=manual&template=${encodeURIComponent(selectedTemplateDetail.id)}`
++        : "#/campaigns/new?path=manual",
++    );
++  };
++
+   const onDry = () => {
+     if (gitAuth.hasRepo && !gitAuth.urlValid) {
+       setFormErr(gitAuth.urlError ?? "Invalid repository URL.");
+@@ -2088,6 +2419,644 @@ function NewCampaignWorkbench({
+   const modeDisplayLabel =
+     draft.mode === "goal" ? "Goal" : draft.mode === "research" ? "Research" : "Hill-Climb";
+ 
++  const attachedMachineNames = Api.getMachineAllocations(allocation).map(
++    (a) => machineNameById.get(a.machineId) ?? a.machineId,
++  );
++  const guidedDraftReady = Boolean(draft.name.trim() && activeYaml.trim());
++
++  const guidedCampaignContext: PluginGuidedCampaignContext = {
++    entry: guidedEntry,
++    template: selectedTemplateDetail,
++    blankMode: selectedBlankMode,
++    ...(initialQuery.prompt ? { initialPrompt: initialQuery.prompt } : {}),
++    draftYaml: activeYaml,
++    draftName: draft.name,
++    draftMode: draft.mode,
++    draftDevice: draft.device,
++    draftRepoUrl: draft.repoUrl,
++    draftGitCredentialChoice: gitAuthChoice,
++    dryRun,
++    dryRunBusy: busy === "dry",
++    machines: compute.data?.machines ?? [],
++    providers,
++    gitCredentials,
++    lastPatchSummary,
++    onChangeRepoUrl: (repoUrl) => patchDraft({ repoUrl }),
++    onChangeGitCredentialChoice: (choice) => {
++      setGitAuthChoice(choice);
++      setDryRun(null);
++    },
++    onApplyDraftPatch: onApplyGuidedDraftPatch,
++    onRunDryRun: onDry,
++    onOpenManual: onSwitchToManualFromGuided,
++    onBackToPaths,
++  };
++
++  // =========================================================================
++  // STEP 1: Pick Your Path (Path 2 & Path 3 open the Template Picker Modal)
++  // =========================================================================
++  if (step === "pick" && guidedAvailable) {
++    const modalForThermy = step1ModalTarget === "template-thermy";
++    return (
++      <M.Workbench>
++        <M.WorkbenchBar
++          crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
++          title="New campaign"
++          meta="Step 1 of 2 · Choose setup path"
++        />
++
++        <NewCampaignTemplateModal
++          open={step1ModalTarget !== null}
++          onOpenChange={(open) => {
++            if (!open) setStep1ModalTarget(null);
++          }}
++          client={client}
++          title={
++            modalForThermy
++              ? `Pick a template to customize with ${guidedName}`
++              : "Pick a template or start blank"
++          }
++          description={
++            modalForThermy
++              ? `Your template loads into the live draft so ${guidedName} can inspect your repo and adapt it interactively.`
++              : "Opens directly in the full manual editor with honest launch defaults."
++          }
++          actionLabel={modalForThermy ? `Customize with ${guidedName}` : "Configure manually"}
++          blankActionLabel={modalForThermy ? `Start blank with ${guidedName}` : "Start blank"}
++          showRawYamlAction={!modalForThermy}
++          onStartRawYaml={() => {
++            setStep1ModalTarget(null);
++            onStartRawYamlManual();
++          }}
++          onSelectTemplate={(tpl) => {
++            setStep1ModalTarget(null);
++            onSelectTemplate(tpl, modalForThermy ? "guided" : "manual");
++          }}
++          onStartBlank={(mode) => {
++            setStep1ModalTarget(null);
++            onStartBlank(mode, modalForThermy ? "guided" : "manual");
++          }}
++        />
++
++        <main
++          data-testid="new-campaign-step-1"
++          data-mg-surface="pane"
++          className="min-h-0 flex-1 overflow-y-auto bg-background"
++        >
++          <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5 px-4 py-8 sm:px-6 sm:py-12">
++            <div className="flex flex-col gap-1">
++              <h2 className="text-base font-semibold tracking-tight text-foreground">
++                How would you like to set up this campaign?
++              </h2>
++              <p className="text-xs text-quiet">
++                Pick a path below — you can switch between guided setup and the full manual editor
++                at any time without losing your draft.
++              </p>
++            </div>
++
++            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-3">
++              {/* Path 1: Guided Setup */}
++              <button
++                type="button"
++                data-testid="new-campaign-path-thermy"
++                onClick={onEnterThermyGuided}
++                className="group flex min-w-0 cursor-pointer flex-col gap-3 rounded-md border border-border bg-card p-4 text-left outline-none transition-colors hover:border-brand-accent hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-ring"
++              >
++                <div className="flex items-center justify-between gap-2">
++                  <span className="inline-flex size-8 items-center justify-center rounded-sm border border-border bg-sidebar">
++                    {guidedSlot?.iconNode ?? (
++                      <MessageSquareIcon
++                        className="size-4 text-brand-accent"
++                        aria-hidden="true"
++                      />
++                    )}
++                  </span>
++                  <span className="font-mono text-[11px] text-quiet">Guided · 1 click</span>
++                </div>
++                <div className="flex flex-1 flex-col gap-1">
++                  <span className="text-sm font-semibold text-foreground">
++                    {guidedName} guided setup
++                  </span>
++                  <p className="text-xs leading-relaxed text-soft">
++                    Describe your goal, repo, or paper. {guidedName} inspects your repository and
++                    lab hardware, picks the right mode, drafts{" "}
++                    <span className="font-mono text-[11px]">thermite.yaml</span>, and verifies
++                    preflight.
++                  </p>
++                </div>
++                {!guidedReady && guidedSlot?.statusNote ? (
++                  <div className="flex items-center gap-1.5 border-t border-border pt-2.5 text-[11.5px] text-needs">
++                    <M.Dot tone="needs" className="size-1.5" />
++                    <span className="truncate">{guidedSlot.statusNote}</span>
++                  </div>
++                ) : (
++                  <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs font-semibold text-brand-accent group-hover:underline">
++                    <span>Start with {guidedName}</span>
++                    <span aria-hidden="true">→</span>
++                  </div>
++                )}
++              </button>
++
++              {/* Path 2: Template + Thermy */}
++              <button
++                type="button"
++                data-testid="new-campaign-path-template-thermy"
++                onClick={() => setStep1ModalTarget("template-thermy")}
++                className="group flex min-w-0 cursor-pointer flex-col gap-3 rounded-md border border-border bg-card p-4 text-left outline-none transition-colors hover:border-brand-accent hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-ring"
++              >
++                <div className="flex items-center justify-between gap-2">
++                  <span className="inline-flex items-center gap-1.5">
++                    <span className="inline-flex size-8 items-center justify-center rounded-sm border border-border bg-sidebar">
++                      <LayoutGridIcon className="size-4 text-soft" aria-hidden="true" />
++                    </span>
++                    <span className="text-xs font-medium text-quiet">+</span>
++                    <span className="inline-flex size-8 items-center justify-center rounded-sm border border-border bg-sidebar">
++                      {guidedSlot?.iconNode ?? (
++                        <MessageSquareIcon
++                          className="size-4 text-brand-accent"
++                          aria-hidden="true"
++                        />
++                      )}
++                    </span>
++                  </span>
++                  <span className="font-mono text-[11px] text-quiet">Template + AI</span>
++                </div>
++                <div className="flex flex-1 flex-col gap-1">
++                  <span className="text-sm font-semibold text-foreground">
++                    Template + {guidedName} setup
++                  </span>
++                  <p className="text-xs leading-relaxed text-soft">
++                    Start from a proven starter template and let {guidedName} tailor build commands,
++                    goals or metrics, container runtime, and compute allocation to your repo.
++                  </p>
++                </div>
++                {!guidedReady && guidedSlot?.statusNote ? (
++                  <div className="flex items-center gap-1.5 border-t border-border pt-2.5 text-[11.5px] text-needs">
++                    <M.Dot tone="needs" className="size-1.5" />
++                    <span className="truncate">{guidedSlot.statusNote}</span>
++                  </div>
++                ) : (
++                  <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs font-semibold text-soft group-hover:text-foreground">
++                    <span>Choose a template</span>
++                    <span aria-hidden="true">→</span>
++                  </div>
++                )}
++              </button>
++
++              {/* Path 3: Template / Full Manual */}
++              <button
++                type="button"
++                data-testid="new-campaign-path-manual"
++                onClick={() => setStep1ModalTarget("manual")}
++                className="group flex min-w-0 cursor-pointer flex-col gap-3 rounded-md border border-border bg-card p-4 text-left outline-none transition-colors hover:border-brand-accent hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-ring"
++              >
++                <div className="flex items-center justify-between gap-2">
++                  <span className="inline-flex size-8 items-center justify-center rounded-sm border border-border bg-sidebar">
++                    <SlidersHorizontalIcon className="size-4 text-soft" aria-hidden="true" />
++                  </span>
++                  <span className="font-mono text-[11px] text-quiet">Go it alone</span>
++                </div>
++                <div className="flex flex-1 flex-col gap-1">
++                  <span className="text-sm font-semibold text-foreground">
++                    Template · full manual setup
++                  </span>
++                  <p className="text-xs leading-relaxed text-soft">
++                    Pick a starter template, start blank, or paste{" "}
++                    <span className="font-mono text-[11px]">thermite.yaml</span> directly. Full
++                    control over commands, compute pools, and models with no AI setup step.
++                  </p>
++                </div>
++                <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs font-semibold text-soft group-hover:text-foreground">
++                  <span>Choose template or blank</span>
++                  <span aria-hidden="true">→</span>
++                </div>
++              </button>
++            </div>
++          </div>
++        </main>
++      </M.Workbench>
++    );
++  }
++
++  // =========================================================================
++  // STEP 2A / 2B: Guided Split Studio (Left: campaign.guided · Right: Live Draft)
++  // =========================================================================
++  if (step === "guided" && guidedSlot) {
++    return (
++      <M.Workbench>
++        <M.WorkbenchBar
++          crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
++          title="New campaign"
++          meta={
++            guidedEntry === "template_guided" && selectedTemplateLabel
++              ? `Step 2 of 2 · Template + ${guidedName} · ${selectedTemplateLabel}`
++              : `Step 2 of 2 · ${guidedName} guided setup`
++          }
++          actions={
++            <>
++              <M.Act
++                look="plain"
++                icon={ArrowLeftIcon}
++                disabled={busy !== null}
++                data-testid="campaigns-back-to-paths-btn"
++                onClick={onBackToPaths}
++              >
++                Change path
++              </M.Act>
++              {guidedEntry === "template_guided" && (
++                <M.Act
++                  disabled={busy !== null}
++                  data-testid="campaigns-change-template-btn"
++                  onClick={onOpenTemplatePicker}
++                >
++                  <LayoutGridIcon className="size-3.5" aria-hidden="true" />
++                  <span>Change template…</span>
++                </M.Act>
++              )}
++              <M.Act
++                disabled={busy !== null}
++                icon={SlidersHorizontalIcon}
++                data-testid="campaigns-open-manual-btn"
++                onClick={onSwitchToManualFromGuided}
++              >
++                Edit manually
++              </M.Act>
++            </>
++          }
++        />
++
++        <NewCampaignTemplateModal
++          open={templatePickerOpen}
++          onOpenChange={setTemplatePickerOpen}
++          client={client}
++          actionLabel={`Customize with ${guidedName}`}
++          blankActionLabel={`Start with ${guidedName}`}
++          onStartBlank={(mode) => onStartBlank(mode, "guided")}
++          onSelectTemplate={(tpl) => onSelectTemplate(tpl, "guided")}
++        />
++
++        {/* Mobile Chat / Draft switcher */}
++        <div className="flex flex-none items-center justify-between gap-2 border-b border-border bg-surface-header px-4 py-2 lg:hidden">
++          <M.Segmented
++            small
++            label="Setup view"
++            chosen={guidedMobileTab}
++            onChoose={(v) => setGuidedMobileTab(v as "chat" | "draft")}
++            options={[
++              { value: "chat", label: `${guidedName} chat` },
++              {
++                value: "draft",
++                label: guidedDraftReady ? `Draft · ${dryStatus.label}` : "Draft",
++              },
++            ]}
++          />
++          {guidedDraftReady && (
++            <M.Act
++              look="main"
++              type="button"
++              icon={PlayIcon}
++              disabled={!canCreate}
++              onClick={() => {
++                setGuidedMobileTab("draft");
++              }}
++              className="h-7 px-2.5 text-xs"
++            >
++              Review &amp; launch
++            </M.Act>
++          )}
++        </div>
++
++        <main
++          data-testid="campaigns-guided-studio"
++          data-mg-surface="pane"
++          className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden bg-background lg:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)]"
++        >
++          {/* Left Pane: campaign.guided plugin slot */}
++          <div
++            className={`min-h-0 min-w-0 flex-col overflow-hidden lg:flex lg:border-r lg:border-border ${
++              guidedMobileTab === "chat" ? "flex" : "hidden"
++            }`}
++          >
++            <PluginErrorBoundary
++              pluginName={guidedSlot.pluginName}
++              fallback={
++                <div className="flex flex-1 flex-col items-start justify-center gap-3 p-6">
++                  <p className="text-sm text-soft">
++                    Guided setup is temporarily unavailable. Your draft is preserved.
++                  </p>
++                  <M.Act look="main" onClick={onSwitchToManualFromGuided}>
++                    Continue in manual editor
++                  </M.Act>
++                </div>
++              }
++            >
++              {guidedSlot.render({
++                client,
++                pluginId: guidedSlot.id,
++                navigate: onNavigate,
++                guidedCampaignContext,
++              })}
++            </PluginErrorBoundary>
++          </div>
++
++          {/* Right Pane: Core-owned Live Draft, YAML, Compute/Models & Preflight */}
++          <aside
++            data-testid="guided-live-draft-pane"
++            className={`min-h-0 min-w-0 flex-col overflow-y-auto bg-surface-header/40 lg:flex ${
++              guidedMobileTab === "draft" ? "flex" : "hidden"
++            }`}
++          >
++            <form
++              onSubmit={onSubmit}
++              className="flex flex-1 flex-col gap-4 p-4 sm:p-5"
++            >
++              <div className="flex flex-col gap-3 rounded-md border border-border bg-card p-4">
++                <div className="flex flex-wrap items-center justify-between gap-2">
++                  <div className="flex min-w-0 items-center gap-2">
++                    <strong className="text-sm font-semibold text-foreground">Live Draft</strong>
++                    <P.Badge variant="secondary" className="text-[10.5px]">
++                      {modeDisplayLabel}
++                    </P.Badge>
++                    {needsDevice && (
++                      <P.Badge variant="outline" className="font-mono text-[10.5px]">
++                        {draft.device}
++                      </P.Badge>
++                    )}
++                  </div>
++                  <M.Status tone={dryStatus.tone}>{dryStatus.label}</M.Status>
++                </div>
++
++                {lastPatchSummary && (
++                  <div
++                    data-testid="guided-draft-patch-note"
++                    className="flex items-center gap-2 rounded-sm border border-good-edge bg-good-tint/40 px-2.5 py-1.5 text-xs text-foreground"
++                  >
++                    <M.Dot tone="good" className="size-1.5 shrink-0" />
++                    <span className="min-w-0 truncate">
++                      <strong className="font-medium">{guidedName}:</strong> {lastPatchSummary}
++                    </span>
++                  </div>
++                )}
++
++                {guidedDraftReady ? (
++                  <div className="grid grid-cols-1 gap-2 border-t border-border pt-3 text-xs sm:grid-cols-2">
++                    <div className="flex flex-col gap-0.5">
++                      <span className="text-[11px] text-quiet">Campaign name</span>
++                      <span className="truncate font-mono font-semibold text-foreground">
++                        {draft.name}
++                      </span>
++                    </div>
++                    <div className="flex flex-col gap-0.5">
++                      <span className="text-[11px] text-quiet">Repository</span>
++                      <span className="truncate font-mono text-soft">
++                        {effectiveRepoUrl || "Auto Internal Repo"}
++                      </span>
++                    </div>
++                    <div className="flex flex-col gap-0.5">
++                      <span className="text-[11px] text-quiet">Compute pool</span>
++                      <span className="truncate font-mono text-soft">
++                        {!needsDevice
++                          ? "Runs on Control"
++                          : attachedMachineNames.length > 0
++                            ? attachedMachineNames.join(", ")
++                            : "No matching online machine"}
++                      </span>
++                    </div>
++                    <div className="flex flex-col gap-0.5">
++                      <span className="text-[11px] text-quiet">
++                        {draft.mode === "goal"
++                          ? "Goals"
++                          : draft.mode === "research"
++                            ? "Questions"
++                            : "Primary metric"}
++                      </span>
++                      <span className="truncate font-mono text-soft">
++                        {draft.mode === "goal"
++                          ? `${draft.goals.length} milestone${draft.goals.length === 1 ? "" : "s"}`
++                          : draft.mode === "research"
++                            ? `${draft.researchQuestions.length} question${draft.researchQuestions.length === 1 ? "" : "s"}`
++                            : `${draft.metric || "time_ms"} (${draft.direction})`}
++                      </span>
++                    </div>
++                  </div>
++                ) : (
++                  <div className="rounded-sm border border-dashed border-border bg-sidebar/40 px-3.5 py-4 text-xs text-quiet">
++                    Chat with {guidedName} on the left to draft your campaign. As soon as{" "}
++                    {guidedName} proposes a verified setup, your{" "}
++                    <span className="font-mono text-foreground">thermite.yaml</span>, matched
++                    machines, and preflight dry-run appear here live.
++                  </div>
++                )}
++
++                {effectiveRepoUrl && (
++                  <GitPreflightStatusBanner
++                    repoUrl={effectiveRepoUrl}
++                    authState={gitAuth}
++                    gitCheck={dryRun?.gitCheck ?? autoGitCheck}
++                    probing={autoGitProbing}
++                    onUseInternalRepo={() => {
++                      patchDraft({ repoUrl: "", requireRemotePush: false });
++                      setAutoGitCheck(null);
++                    }}
++                  />
++                )}
++              </div>
++
++              {guidedDraftReady && (
++                <>
++                  <div className="overflow-hidden rounded-md border border-border bg-card">
++                    <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-header px-3.5 py-2">
++                      <strong className="font-mono text-xs font-semibold text-foreground">
++                        thermite.yaml
++                      </strong>
++                      <P.Button
++                        type="button"
++                        size="xs"
++                        variant="outline"
++                        onClick={onCopyYaml}
++                        className="h-6 gap-1.5 px-2 text-xs"
++                      >
++                        {copiedYaml ? (
++                          <>
++                            <CheckIcon className="size-3 text-good" aria-hidden="true" />
++                            Copied
++                          </>
++                        ) : (
++                          <>
++                            <CopyIcon className="size-3" aria-hidden="true" />
++                            Copy
++                          </>
++                        )}
++                      </P.Button>
++                    </div>
++                    <pre className="m-0 max-h-[260px] overflow-auto bg-sidebar/40 px-3.5 py-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
++                      {activeYaml}
++                    </pre>
++                  </div>
++
++                  <div className="rounded-md border border-border bg-card px-4 py-1">
++                    <M.Fold
++                      title={`Compute & models (${
++                        !needsDevice
++                          ? "Control"
++                          : attachedMachineNames.length > 0
++                            ? `${attachedMachineNames.length} machine${attachedMachineNames.length === 1 ? "" : "s"}`
++                            : "Unmatched"
++                      })`}
++                    >
++                      <div className="flex flex-col gap-4 pb-3">
++                        <MP.ModelPicker
++                          providers={providers}
++                          catalog={catalog}
++                          value={modelConfig}
++                          onChange={onModelChange}
++                          teacherIntervalMs={draft.teacherIntervalMs}
++                          onTeacherIntervalMsChange={(teacherIntervalMs) =>
++                            patchDraft({ teacherIntervalMs })
++                          }
++                          disabled={busy !== null}
++                          statusLabel={
++                            providers.some((p) => p.enabled)
++                              ? isDefaultModel(modelConfig, providers, catalog)
++                                ? "Workspace default"
++                                : "Custom override"
++                              : undefined
++                          }
++                        />
++                        {needsDevice && (
++                          <ResourceAllocationPicker
++                            multiMachine
++                            mode={draft.mode}
++                            targetDevice={draft.device}
++                            machines={compute.data?.machines ?? []}
++                            fallbackDevices={compute.data?.localHost?.host?.devices}
++                            runs={runs.data ?? []}
++                            value={allocation}
++                            onChange={onAllocationChange}
++                            pools={allocation.pools}
++                            onPoolsChange={onPoolsChange}
++                            parallelism={parallelism}
++                            onParallelismChange={onParallelismChange}
++                            disabled={busy !== null}
++                            validationError={poolValidationError}
++                          />
++                        )}
++                      </div>
++                    </M.Fold>
++                  </div>
++                </>
++              )}
++
++              <div className="flex flex-col gap-3 rounded-md border border-border bg-card p-4">
++                <div className="flex items-center justify-between gap-2">
++                  <strong className="text-xs font-semibold text-foreground">
++                    Preflight Dry Run
++                  </strong>
++                  <M.Status tone={dryStatus.tone}>{dryStatus.label}</M.Status>
++                </div>
++
++                {dryRun && (
++                  <ul className="flex flex-col gap-1.5 border-t border-border pt-2.5 text-xs">
++                    <li className="flex items-start gap-2">
++                      <M.Dot
++                        tone={dryRun.valid && dryErrors.length === 0 ? "good" : "wrong"}
++                        className="mt-1 size-1.5 shrink-0"
++                      />
++                      <span className="min-w-0 text-foreground">
++                        {dryRun.valid && dryErrors.length === 0
++                          ? "Manifest valid"
++                          : "Manifest invalid"}{" "}
++                        <span className="font-mono text-quiet">({dryRun.mode})</span>
++                      </span>
++                    </li>
++                    <li className="flex items-start gap-2">
++                      <M.Dot
++                        tone={
++                          (dryRun.modeRequirements?.devicePolicy ?? modeReqs.devicePolicy) ===
++                          "none"
++                            ? "good"
++                            : dryRun.matchedMachines.length > 0
++                              ? "good"
++                              : "needs"
++                        }
++                        className="mt-1 size-1.5 shrink-0"
++                      />
++                      <span className="min-w-0 text-soft">
++                        {(dryRun.modeRequirements?.devicePolicy ?? modeReqs.devicePolicy) ===
++                        "none" ? (
++                          "No runner required — executes on Control"
++                        ) : dryRun.matchedMachines.length > 0 ? (
++                          <>
++                            Matched{" "}
++                            <span className="font-mono text-foreground">
++                              {dryRun.matchedMachines
++                                .map((mid) => machineNameById.get(mid) ?? mid)
++                                .join(", ")}
++                            </span>
++                          </>
++                        ) : (
++                          "No online machines match target device"
++                        )}
++                      </span>
++                    </li>
++                    {dryRun.gitCheck && <DryRunGitCheckItems gitCheck={dryRun.gitCheck} />}
++                    {dryErrors.map((err) => (
++                      <li key={err} className="flex items-start gap-2">
++                        <M.Dot tone="wrong" className="mt-1 size-1.5 shrink-0" />
++                        <span className="min-w-0 text-wrong">{err}</span>
++                      </li>
++                    ))}
++                    {dryWarnings.map((w) => (
++                      <li key={w} className="flex items-start gap-2">
++                        <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />
++                        <span className="min-w-0 text-needs">{w}</span>
++                      </li>
++                    ))}
++                  </ul>
++                )}
++
++                {poolValidationError && (
++                  <M.Callout tone="wrong" className="px-3 py-2">
++                    <span className="text-xs text-wrong">{poolValidationError}</span>
++                  </M.Callout>
++                )}
++                {formErr && <M.Wrong said={formErr} />}
++
++                <div className="flex flex-wrap gap-2 pt-1">
++                  <M.Act
++                    type="button"
++                    disabled={
++                      busy !== null ||
++                      !guidedDraftReady ||
++                      (gitAuth.hasRepo && !gitAuth.urlValid)
++                    }
++                    onClick={onDry}
++                    className="flex-1"
++                  >
++                    {busy === "dry" ? "Checking..." : "Dry-run check"}
++                  </M.Act>
++                  <M.Act
++                    look="main"
++                    type="submit"
++                    icon={PlayIcon}
++                    disabled={!canCreate}
++                    data-testid="guided-launch-campaign-btn"
++                    className="flex-1"
++                  >
++                    {busy === "create" ? "Launching..." : "Launch campaign"}
++                  </M.Act>
++                </div>
++              </div>
++            </form>
++          </aside>
++        </main>
++      </M.Workbench>
++    );
++  }
++
++  // =========================================================================
++  // STEP 2C: Full Manual Workbench ("Go it alone")
++  // =========================================================================
+   return (
+     <M.Workbench>
+       <M.WorkbenchBar
+@@ -2095,21 +3064,44 @@ function NewCampaignWorkbench({
+         title="New campaign"
+         meta={
+           selectedTemplateLabel
+-            ? `${modeDisplayLabel} · Template: ${selectedTemplateLabel}`
+-            : `${modeDisplayLabel} · Blank campaign`
++            ? `Manual · ${selectedTemplateLabel}`
++            : `Manual · ${modeDisplayLabel}`
+         }
+         actions={
+           <>
++            <M.Act
++              look="plain"
++              icon={ArrowLeftIcon}
++              disabled={busy !== null}
++              data-testid="campaigns-back-to-paths-btn"
++              onClick={onBackToPaths}
++            >
++              Change path
++            </M.Act>
++            {onOpenCorner && (
++              <M.Act
++                disabled={busy !== null}
++                data-testid="campaigns-ask-guided-btn"
++                onClick={onOpenCorner}
++              >
++                <span className="inline-flex size-4 items-center justify-center">
++                  {guidedSlot?.iconNode ?? (
++                    <MessageSquareIcon className="size-3.5" aria-hidden="true" />
++                  )}
++                </span>
++                <span>Ask {guidedName}</span>
++              </M.Act>
++            )}
+             <M.Act
+               disabled={busy !== null}
+               data-testid="campaigns-change-template-btn"
+               onClick={onOpenTemplatePicker}
+             >
+               <LayoutGridIcon className="size-3.5" aria-hidden="true" />
+-              <span>Change type / template…</span>
++              <span>Template…</span>
+             </M.Act>
+             <M.Act look="plain" onClick={toggleRawMode}>
+-              {rawYamlMode ? "Structured form" : "Edit raw YAML"}
++              {rawYamlMode ? "Form" : "Raw YAML"}
+             </M.Act>
+           </>
+         }
+@@ -2119,8 +3111,14 @@ function NewCampaignWorkbench({
+         open={templatePickerOpen}
+         onOpenChange={setTemplatePickerOpen}
+         client={client}
+-        onStartBlank={onStartBlank}
+-        onSelectTemplate={onSelectTemplate}
++        title="Pick a template or start blank"
++        description="Opens directly in the full manual editor with honest launch defaults."
++        actionLabel="Configure manually"
++        blankActionLabel="Start blank"
++        showRawYamlAction
++        onStartRawYaml={onStartRawYamlManual}
++        onStartBlank={(mode) => onStartBlank(mode, "manual")}
++        onSelectTemplate={(tpl) => onSelectTemplate(tpl, "manual")}
+       />
+ 
+       <div data-testid="campaigns-create-view" className="min-h-0 flex-1 overflow-y-auto">
+diff --git a/packages/ui/src/app/NewCampaignTemplateModal.tsx b/packages/ui/src/app/NewCampaignTemplateModal.tsx
+index bfd215c..31b8f57 100644
+--- a/packages/ui/src/app/NewCampaignTemplateModal.tsx
++++ b/packages/ui/src/app/NewCampaignTemplateModal.tsx
+@@ -1,7 +1,14 @@
+ import * as M from "@iammrduncan/magnesium/parts";
+ import * as P from "@iammrduncan/magnesium/primitives";
+ import type { ThermiteClient } from "@thermite/core/client";
+-import { BookOpenIcon, SearchIcon, TargetIcon, TrendingUpIcon, XIcon } from "lucide-react";
++import {
++  BookOpenIcon,
++  FileCode2Icon,
++  SearchIcon,
++  TargetIcon,
++  TrendingUpIcon,
++  XIcon,
++} from "lucide-react";
+ import { useCallback, useEffect, useMemo, useState } from "react";
+ import * as Api from "./api.ts";
+ 
+@@ -50,7 +57,7 @@ function formatDynamicCategoryLabel(id: string): string {
+   return id
+     .split("-")
+     .filter(Boolean)
+-    .map((part) => (part[0] ? part[0].toUpperCase() + part.slice(1) : part))
++    .map((part) => (part[0] ? part[0].toUpperCase() + part[0].slice(1) : part))
+     .join(" ");
+ }
+ 
+@@ -116,18 +123,30 @@ export function filterBlankStarters(opts: Readonly<{ mode: string; query: string
+   });
+ }
+ 
+-export function NewCampaignTemplateModal({
+-  open,
+-  onOpenChange,
++export function CampaignTemplateGallery({
+   client,
++  active = true,
++  heading,
++  subheading,
++  actionLabel = "Use template",
++  blankActionLabel = "Start blank",
++  showRawYamlAction = false,
++  onStartRawYaml,
+   onStartBlank,
+   onSelectTemplate,
++  layout = "inline",
+ }: {
+-  open: boolean;
+-  onOpenChange: (next: boolean) => void;
+   client: ThermiteClient;
++  active?: boolean;
++  heading?: string;
++  subheading?: string;
++  actionLabel?: string;
++  blankActionLabel?: string;
++  showRawYamlAction?: boolean;
++  onStartRawYaml?: () => void;
+   onStartBlank: (mode: TemplateMode) => void;
+   onSelectTemplate: (tpl: Api.TemplateDetail) => void;
++  layout?: "inline" | "dialog";
+ }) {
+   const [category, setCategory] = useState<string>("all");
+   const [mode, setMode] = useState<string>("all");
+@@ -155,7 +174,7 @@ export function NewCampaignTemplateModal({
+   );
+ 
+   useEffect(() => {
+-    if (!open) return;
++    if (!active) return;
+     setSelectErr("");
+     let cancelled = false;
+     setLoading(true);
+@@ -176,7 +195,7 @@ export function NewCampaignTemplateModal({
+     return () => {
+       cancelled = true;
+     };
+-  }, [open, client]);
++  }, [active, client]);
+ 
+   const templates = catalog?.templates ?? [];
+   const offlineMode = Boolean(catalog?.offlineMode);
+@@ -221,7 +240,7 @@ export function NewCampaignTemplateModal({
+   const activeCatLabel =
+     categoryItems.find((c) => c.id === category)?.label ?? "Standard templates";
+   const countLabel = showBlanks
+-    ? `${filteredBlanks.length} blank · ${filtered.length} templates`
++    ? `${filtered.length} templates · ${filteredBlanks.length} blank`
+     : `${filtered.length} template${filtered.length === 1 ? "" : "s"}`;
+ 
+   const resetFilters = () => {
+@@ -243,299 +262,405 @@ export function NewCampaignTemplateModal({
+     }
+   };
+ 
++  const isInline = layout === "inline";
++
+   return (
+-    <P.Dialog open={open} onOpenChange={onOpenChange}>
+-      <P.DialogContent
+-        data-testid="new-campaign-template-modal"
+-        onOpenAutoFocus={(e) => {
+-          e.preventDefault();
+-          (e.currentTarget as HTMLElement).focus({ preventScroll: true });
+-        }}
+-        className="flex h-[min(86dvh,720px)] w-[min(94vw,60rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[960px]"
+-      >
+-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header px-5 py-3.5 pr-12">
+-          <div>
+-            <P.DialogTitle className="text-sm font-semibold text-foreground">
+-              New Campaign — Start Blank or Choose a Template
+-            </P.DialogTitle>
+-            <P.DialogDescription className="text-xs text-muted-foreground">
+-              Start from scratch or pick a starter template
+-              {offlineMode ? " · Offline mode (bundled starter templates)" : "."}
+-            </P.DialogDescription>
++    <section
++      data-testid="campaign-template-gallery"
++      className={
++        isInline
++          ? "flex min-w-0 flex-col overflow-hidden rounded-md border border-border bg-card"
++          : "grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[212px_minmax(0,1fr)]"
++      }
++    >
++      {isInline && (heading || subheading) && (
++        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header px-4 py-3 sm:px-5">
++          <div className="min-w-0">
++            {heading && <h2 className="text-sm font-semibold text-foreground">{heading}</h2>}
++            {subheading && <p className="text-xs text-quiet">{subheading}</p>}
++          </div>
++          <div className="flex flex-wrap items-center gap-2">
++            {showRawYamlAction && onStartRawYaml && (
++              <P.Button
++                type="button"
++                size="xs"
++                variant="outline"
++                data-testid="start-raw-yaml-btn"
++                onClick={onStartRawYaml}
++                className="h-7 gap-1.5 px-2.5 text-xs"
++              >
++                <FileCode2Icon className="size-3.5 text-quiet" aria-hidden="true" />
++                <span>Paste raw YAML</span>
++              </P.Button>
++            )}
++            {catalog && (
++              <P.Badge
++                variant="outline"
++                data-testid="template-source-pill"
++                className="shrink-0 font-mono text-[10.5px] text-muted-foreground"
++              >
++                {sourceStatus.pill}
++              </P.Badge>
++            )}
+           </div>
+-          {catalog && (
+-            <P.Badge
+-              variant="outline"
+-              data-testid="template-source-pill"
+-              className="shrink-0 font-mono text-[10.5px] text-muted-foreground"
+-            >
+-              {sourceStatus.pill}
+-            </P.Badge>
+-          )}
+         </div>
+-
+-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[212px_minmax(0,1fr)]">
+-          {/* Left Rail: Categories + Campaign Type */}
+-          <aside
+-            aria-label="Template categories and campaign types"
+-            className="flex flex-row gap-2 overflow-x-auto border-b border-border bg-sidebar p-2.5 md:flex-col md:gap-4 md:overflow-y-auto md:border-r md:border-b-0 md:px-2 md:py-3"
+-          >
+-            <div className="flex shrink-0 flex-row gap-1 md:flex-col md:gap-0.5">
+-              <div className="hidden px-2 pb-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase md:block">
+-                Categories
+-              </div>
+-              {categoryItems.map((cat) => {
+-                const selected = category === cat.id;
+-                return (
+-                  <button
+-                    key={cat.id}
+-                    type="button"
+-                    aria-pressed={selected}
+-                    onClick={() => setCategory(cat.id)}
+-                    className={`flex shrink-0 items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring md:w-full ${
+-                      selected
+-                        ? "bg-muted font-semibold text-foreground md:shadow-[inset_2px_0_0_var(--brand-accent)]"
+-                        : "text-soft hover:bg-muted/50 hover:text-foreground"
+-                    }`}
+-                  >
+-                    <span className="truncate">{cat.label}</span>
+-                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+-                      {countForCat(cat.id)}
+-                    </span>
+-                  </button>
+-                );
+-              })}
++      )}
++
++      <div
++        className={
++          isInline
++            ? "grid min-w-0 grid-cols-1 md:grid-cols-[204px_minmax(0,1fr)]"
++            : "contents"
++        }
++      >
++        {/* Left Rail: Categories + Campaign Type */}
++        <aside
++          aria-label="Template categories and campaign types"
++          className="flex flex-row gap-2 overflow-x-auto border-b border-border bg-sidebar/70 p-2.5 md:flex-col md:gap-4 md:overflow-y-auto md:border-r md:border-b-0 md:px-2 md:py-3"
++        >
++          <div className="flex shrink-0 flex-row gap-1 md:flex-col md:gap-0.5">
++            <div className="hidden px-2 pb-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase md:block">
++              Categories
+             </div>
++            {categoryItems.map((cat) => {
++              const selected = category === cat.id;
++              return (
++                <button
++                  key={cat.id}
++                  type="button"
++                  aria-pressed={selected}
++                  onClick={() => setCategory(cat.id)}
++                  className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring md:w-full ${
++                    selected
++                      ? "bg-chosen font-semibold text-foreground md:shadow-[inset_2px_0_0_var(--brand-accent)]"
++                      : "text-soft hover:bg-chosen/60 hover:text-foreground"
++                  }`}
++                >
++                  <span className="truncate">{cat.label}</span>
++                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
++                    {countForCat(cat.id)}
++                  </span>
++                </button>
++              );
++            })}
++          </div>
+ 
+-            <div className="hidden flex-col gap-0.5 md:flex" data-testid="tpl-rail-modes">
+-              <div className="px-2 pb-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
+-                Campaign type
+-              </div>
+-              {TEMPLATE_MODES.map((m) => {
+-                const selected = mode === m.id;
+-                return (
+-                  <button
+-                    key={m.id}
+-                    type="button"
+-                    aria-pressed={selected}
+-                    onClick={() => setMode(m.id)}
+-                    className={`flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+-                      selected
+-                        ? "bg-muted font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
+-                        : "text-soft hover:bg-muted/50 hover:text-foreground"
+-                    }`}
+-                  >
+-                    <span>{m.label}</span>
+-                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+-                      {countForMode(m.id)}
+-                    </span>
+-                  </button>
+-                );
+-              })}
++          <div className="hidden flex-col gap-0.5 md:flex" data-testid="tpl-rail-modes">
++            <div className="px-2 pb-1 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
++              Campaign type
++            </div>
++            {TEMPLATE_MODES.map((m) => {
++              const selected = mode === m.id;
++              return (
++                <button
++                  key={m.id}
++                  type="button"
++                  aria-pressed={selected}
++                  onClick={() => setMode(m.id)}
++                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
++                    selected
++                      ? "bg-chosen font-semibold text-foreground shadow-[inset_2px_0_0_var(--brand-accent)]"
++                      : "text-soft hover:bg-chosen/60 hover:text-foreground"
++                  }`}
++                >
++                  <span>{m.label}</span>
++                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
++                    {countForMode(m.id)}
++                  </span>
++                </button>
++              );
++            })}
++          </div>
++        </aside>
++
++        {/* Right Pane: Search Bar + Curated Templates + Blank Starters */}
++        <div
++          className={
++            isInline
++              ? "flex min-w-0 flex-col bg-background"
++              : "flex min-h-0 min-w-0 flex-col overflow-hidden bg-popover"
++          }
++        >
++          <div className="flex flex-none flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
++            <div className="relative min-w-[200px] flex-1">
++              <SearchIcon
++                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
++                aria-hidden="true"
++              />
++              <P.Input
++                value={query}
++                onChange={(e) => setQuery(e.target.value)}
++                placeholder="Search templates (e.g. CUDA, matmul, research, LLVM)…"
++                aria-label="Search curated templates"
++                className="h-8 pr-7 pl-8 text-base sm:text-xs"
++              />
++              {query ? (
++                <button
++                  type="button"
++                  aria-label="Clear search"
++                  onClick={() => setQuery("")}
++                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
++                >
++                  <XIcon className="size-3" aria-hidden="true" />
++                </button>
++              ) : null}
+             </div>
+-          </aside>
+-
+-          {/* Right Pane: Pinned Search Bar + Scrollable Start Blank & Templates */}
+-          <div className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-popover">
+-            <div className="flex flex-none flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+-              <div className="relative min-w-[200px] flex-1">
+-                <SearchIcon
+-                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+-                  aria-hidden="true"
+-                />
+-                <P.Input
+-                  value={query}
+-                  onChange={(e) => setQuery(e.target.value)}
+-                  placeholder="Search templates (e.g. CUDA, matmul, research, LLVM)…"
+-                  aria-label="Search curated templates"
+-                  className="h-8 pr-7 pl-8 text-base sm:text-xs"
+-                />
+-                {query ? (
+-                  <button
+-                    type="button"
+-                    aria-label="Clear search"
+-                    onClick={() => setQuery("")}
+-                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+-                  >
+-                    <XIcon className="size-3" aria-hidden="true" />
+-                  </button>
+-                ) : null}
+-              </div>
+-
+-              {/* Mobile-only mode filter (on desktop, Campaign type lives in the left rail) */}
+-              <div className="md:hidden">
+-                <M.Segmented
+-                  small
+-                  label="Filter template mode"
+-                  chosen={mode}
+-                  onChoose={setMode}
+-                  options={[
+-                    { value: "all", label: "All" },
+-                    { value: "hill_climb", label: "Hill-Climb" },
+-                    { value: "goal", label: "Goal" },
+-                    { value: "research", label: "Research" },
+-                  ]}
+-                />
+-              </div>
+ 
+-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+-                {countLabel}
+-              </span>
++            {/* Mobile-only mode filter */}
++            <div className="md:hidden">
++              <M.Segmented
++                small
++                label="Filter template mode"
++                chosen={mode}
++                onChoose={setMode}
++                options={[
++                  { value: "all", label: "All" },
++                  { value: "hill_climb", label: "Hill-Climb" },
++                  { value: "goal", label: "Goal" },
++                  { value: "research", label: "Research" },
++                ]}
++              />
+             </div>
+ 
+-            <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-3.5">
+-              {selectErr ? <M.Wrong said={selectErr} /> : null}
++            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
++              {countLabel}
++            </span>
++          </div>
+ 
+-              {showBlanks ? (
+-                <div>
+-                  <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+-                    <h3 className="text-xs font-semibold text-foreground">Start blank</h3>
+-                    <span className="font-mono text-[11px] text-muted-foreground">
+-                      Pick a campaign type from scratch
+-                    </span>
+-                  </div>
+-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+-                    {filteredBlanks.map((b) => {
+-                      const ModeIcon =
+-                        b.mode === "hill_climb"
+-                          ? TrendingUpIcon
+-                          : b.mode === "goal"
+-                            ? TargetIcon
+-                            : BookOpenIcon;
+-                      return (
+-                        <button
+-                          key={b.mode}
+-                          type="button"
+-                          disabled={selectingId !== null}
+-                          data-testid={`start-blank-${b.mode}`}
+-                          onClick={() => onStartBlank(b.mode)}
+-                          className="group flex min-w-0 flex-col gap-1.5 rounded-md border border-dashed border-input bg-sidebar p-3 text-left outline-none transition-colors hover:border-solid hover:border-brand-accent hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+-                        >
+-                          <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+-                            <ModeIcon className="size-3.5 shrink-0 text-soft" aria-hidden="true" />
+-                            <span>{b.title}</span>
+-                          </div>
+-                          <p className="flex-1 text-[11.5px] leading-relaxed text-muted-foreground">
+-                            {b.desc}
+-                          </p>
+-                          <span className="pt-1 text-[11px] font-semibold text-brand-accent group-hover:underline">
+-                            Start blank
+-                          </span>
+-                        </button>
+-                      );
+-                    })}
+-                  </div>
+-                </div>
+-              ) : null}
++          <div
++            className={
++              isInline
++                ? "flex flex-col gap-5 px-4 py-4"
++                : "flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-3.5"
++            }
++          >
++            {selectErr ? <M.Wrong said={selectErr} /> : null}
+ 
++            {showBlanks ? (
+               <div>
+                 <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+-                  <h3 className="text-xs font-semibold text-foreground">
+-                    {category === "all" ? "Standard templates" : activeCatLabel}
+-                  </h3>
++                  <h3 className="text-xs font-semibold text-foreground">Start blank</h3>
+                   <span className="font-mono text-[11px] text-muted-foreground">
+-                    {sourceStatus.sectionHint}
++                    Pick a campaign type from scratch
+                   </span>
+                 </div>
+-
+-                {loading && templates.length === 0 ? (
+-                  <M.Loading what="Loading starter templates" />
+-                ) : loadErr && templates.length === 0 ? (
+-                  <M.Callout
+-                    tone="needs"
+-                    action={
+-                      <P.Button
++                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
++                  {filteredBlanks.map((b) => {
++                    const ModeIcon =
++                      b.mode === "hill_climb"
++                        ? TrendingUpIcon
++                        : b.mode === "goal"
++                          ? TargetIcon
++                          : BookOpenIcon;
++                    return (
++                      <button
++                        key={b.mode}
+                         type="button"
+-                        size="xs"
+-                        variant="outline"
+-                        onClick={() => void fetchTemplates(true)}
++                        disabled={selectingId !== null}
++                        data-testid={`start-blank-${b.mode}`}
++                        onClick={() => onStartBlank(b.mode)}
++                        className="group flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-md border border-dashed border-input bg-sidebar/60 p-3 text-left outline-none transition-colors hover:border-solid hover:border-brand-accent hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                       >
+-                        Retry
+-                      </P.Button>
+-                    }
+-                  >
+-                    <div className="text-xs">
+-                      <strong className="text-foreground">Could not load starter templates</strong>
+-                      <p className="mt-0.5 text-muted-foreground">{loadErr}</p>
+-                    </div>
+-                  </M.Callout>
+-                ) : filtered.length === 0 ? (
+-                  <M.Callout
+-                    tone="info"
+-                    action={
+-                      <P.Button type="button" size="xs" variant="outline" onClick={resetFilters}>
+-                        Reset filters
+-                      </P.Button>
+-                    }
+-                  >
+-                    <div className="text-xs">
+-                      <strong className="text-foreground">
+-                        {query.trim()
+-                          ? `No templates match "${query.trim()}"`
+-                          : "No templates match the current filters"}
+-                      </strong>
+-                      <p className="mt-0.5 text-muted-foreground">
+-                        Try clearing your search, switching categories, or starting from a blank
+-                        campaign.
+-                      </p>
+-                    </div>
+-                  </M.Callout>
+-                ) : (
+-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+-                    {filtered.map((tpl) => {
+-                      const tags = tpl.tags.length > 0 ? tpl.tags : tpl.device ? [tpl.device] : [];
+-                      const isSelecting = selectingId === tpl.id;
+-                      return (
+-                        <div
+-                          key={tpl.id}
+-                          data-testid={`template-card-${tpl.id}`}
+-                          className="flex min-w-0 flex-col gap-2 rounded-md border border-border bg-card p-3 transition-colors hover:border-input hover:bg-muted/30"
+-                        >
+-                          <div className="flex items-start justify-between gap-2">
+-                            <strong className="text-[13px] leading-snug font-semibold text-foreground">
+-                              {tpl.name}
+-                            </strong>
+-                            <P.Badge variant="secondary" className="shrink-0 text-[10.5px]">
+-                              {templateModeLabel(tpl.mode)}
+-                            </P.Badge>
+-                          </div>
+-                          <p className="flex-1 text-[11.5px] leading-relaxed text-muted-foreground">
+-                            {tpl.summary}
+-                          </p>
+-                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+-                            <div className="flex flex-wrap items-center gap-1">
+-                              {tags.map((tg) => (
+-                                <P.Badge
+-                                  key={tg}
+-                                  variant="outline"
+-                                  className="px-1.5 py-0 font-mono text-[10px] text-muted-foreground"
+-                                >
+-                                  {tg}
+-                                </P.Badge>
+-                              ))}
+-                            </div>
+-                            <P.Button
+-                              type="button"
+-                              size="xs"
+-                              variant="outline"
+-                              disabled={selectingId !== null}
+-                              data-testid={`use-template-${tpl.id}`}
+-                              onClick={() => void handleSelectTemplate(tpl)}
+-                            >
+-                              {isSelecting ? "Loading…" : "Use template"}
+-                            </P.Button>
+-                          </div>
++                        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
++                          <ModeIcon className="size-3.5 shrink-0 text-soft" aria-hidden="true" />
++                          <span>{b.title}</span>
+                         </div>
+-                      );
+-                    })}
+-                  </div>
+-                )}
++                        <p className="flex-1 text-[11.5px] leading-relaxed text-muted-foreground">
++                          {b.desc}
++                        </p>
++                        <span className="pt-1 text-[11px] font-semibold text-brand-accent group-hover:underline">
++                          {blankActionLabel}
++                        </span>
++                      </button>
++                    );
++                  })}
++                </div>
++              </div>
++            ) : null}
++
++            <div>
++              <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
++                <h3 className="text-xs font-semibold text-foreground">
++                  {category === "all" ? "Starter templates" : activeCatLabel}
++                </h3>
++                <span className="font-mono text-[11px] text-muted-foreground">
++                  {sourceStatus.sectionHint}
++                </span>
+               </div>
++
++              {loading && templates.length === 0 ? (
++                <M.Loading what="Loading starter templates" />
++              ) : loadErr && templates.length === 0 ? (
++                <M.Callout
++                  tone="needs"
++                  action={
++                    <P.Button
++                      type="button"
++                      size="xs"
++                      variant="outline"
++                      onClick={() => void fetchTemplates(true)}
++                    >
++                      Retry
++                    </P.Button>
++                  }
++                >
++                  <div className="text-xs">
++                    <strong className="text-foreground">Could not load starter templates</strong>
++                    <p className="mt-0.5 text-muted-foreground">{loadErr}</p>
++                  </div>
++                </M.Callout>
++              ) : filtered.length === 0 ? (
++                <M.Callout
++                  tone="info"
++                  action={
++                    <P.Button type="button" size="xs" variant="outline" onClick={resetFilters}>
++                      Reset filters
++                    </P.Button>
++                  }
++                >
++                  <div className="text-xs">
++                    <strong className="text-foreground">
++                      {query.trim()
++                        ? `No templates match "${query.trim()}"`
++                        : "No templates match the current filters"}
++                    </strong>
++                    <p className="mt-0.5 text-muted-foreground">
++                      Try clearing your search, switching categories, or starting from a blank mode
++                      below.
++                    </p>
++                  </div>
++                </M.Callout>
++              ) : (
++                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
++                  {filtered.map((tpl) => {
++                    const tags = tpl.tags.length > 0 ? tpl.tags : tpl.device ? [tpl.device] : [];
++                    const isSelecting = selectingId === tpl.id;
++                    return (
++                      <div
++                        key={tpl.id}
++                        data-testid={`template-card-${tpl.id}`}
++                        className="flex min-w-0 flex-col gap-2 rounded-md border border-border bg-card p-3.5 transition-colors hover:border-edge hover:bg-muted/30"
++                      >
++                        <div className="flex items-start justify-between gap-2">
++                          <strong className="text-[13px] leading-snug font-semibold text-foreground">
++                            {tpl.name}
++                          </strong>
++                          <P.Badge variant="secondary" className="shrink-0 text-[10.5px]">
++                            {templateModeLabel(tpl.mode)}
++                          </P.Badge>
++                        </div>
++                        <p className="flex-1 text-xs leading-relaxed text-muted-foreground">
++                          {tpl.summary}
++                        </p>
++                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
++                          <div className="flex flex-wrap items-center gap-1">
++                            {tags.map((tg) => (
++                              <P.Badge
++                                key={tg}
++                                variant="outline"
++                                className="px-1.5 py-0 font-mono text-[10px] text-muted-foreground"
++                              >
++                                {tg}
++                              </P.Badge>
++                            ))}
++                          </div>
++                          <P.Button
++                            type="button"
++                            size="xs"
++                            variant="outline"
++                            disabled={selectingId !== null}
++                            data-testid={`use-template-${tpl.id}`}
++                            onClick={() => void handleSelectTemplate(tpl)}
++                          >
++                            {isSelecting ? "Loading…" : actionLabel}
++                          </P.Button>
++                        </div>
++                      </div>
++                    );
++                  })}
++                </div>
++              )}
+             </div>
+           </div>
+         </div>
++      </div>
++    </section>
++  );
++}
+ 
+-        <div className="flex flex-none items-center justify-end gap-2 border-t border-border bg-surface-header px-4 py-2.5">
++export function NewCampaignTemplateModal({
++  open,
++  onOpenChange,
++  client,
++  title = "Switch template or campaign type",
++  description = "Choose a starter template or blank campaign mode.",
++  actionLabel = "Use template",
++  blankActionLabel = "Start blank",
++  showRawYamlAction = false,
++  onStartRawYaml,
++  onStartBlank,
++  onSelectTemplate,
++}: {
++  open: boolean;
++  onOpenChange: (next: boolean) => void;
++  client: ThermiteClient;
++  title?: string;
++  description?: string;
++  actionLabel?: string;
++  blankActionLabel?: string;
++  showRawYamlAction?: boolean;
++  onStartRawYaml?: () => void;
++  onStartBlank: (mode: TemplateMode) => void;
++  onSelectTemplate: (tpl: Api.TemplateDetail) => void;
++}) {
++  return (
++    <P.Dialog open={open} onOpenChange={onOpenChange}>
++      <P.DialogContent
++        data-testid="new-campaign-template-modal"
++        onOpenAutoFocus={(e) => {
++          e.preventDefault();
++          (e.currentTarget as HTMLElement).focus({ preventScroll: true });
++        }}
++        className="flex h-[min(86dvh,720px)] w-[min(94vw,60rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[960px]"
++      >
++        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-header px-5 py-3.5 pr-12">
++          <div>
++            <P.DialogTitle className="text-sm font-semibold text-foreground">{title}</P.DialogTitle>
++            <P.DialogDescription className="text-xs text-muted-foreground">
++              {description}
++            </P.DialogDescription>
++          </div>
++        </div>
++
++        <CampaignTemplateGallery
++          client={client}
++          active={open}
++          layout="dialog"
++          actionLabel={actionLabel}
++          blankActionLabel={blankActionLabel}
++          onStartBlank={onStartBlank}
++          onSelectTemplate={onSelectTemplate}
++        />
++
++        <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-t border-border bg-surface-header px-4 py-2.5">
++          <div>
++            {showRawYamlAction && onStartRawYaml && (
++              <P.Button
++                type="button"
++                size="sm"
++                variant="outline"
++                data-testid="start-raw-yaml-btn"
++                onClick={() => {
++                  onOpenChange(false);
++                  onStartRawYaml();
++                }}
++                className="gap-1.5"
++              >
++                <FileCode2Icon className="size-3.5 text-quiet" aria-hidden="true" />
++                <span>Paste raw YAML</span>
++              </P.Button>
++            )}
++          </div>
+           <P.Button type="button" size="sm" variant="outline" onClick={() => onOpenChange(false)}>
+             Cancel
+           </P.Button>
+diff --git a/packages/ui/src/app/campaign-draft.ts b/packages/ui/src/app/campaign-draft.ts
+index 1ee4d2c..5b48076 100644
+--- a/packages/ui/src/app/campaign-draft.ts
++++ b/packages/ui/src/app/campaign-draft.ts
+@@ -311,7 +311,7 @@ export const STANDARD_DEVICE_POOLS: readonly { id: string; label: string }[] = [
+ ];
+ 
+ export const INITIAL_RUNTIME_DRAFT: RuntimeDraft = {
+-  bootstrap: true,
++  bootstrap: false,
+   guidance: "",
+   mode: "default",
+   image: "",
+diff --git a/packages/ui/src/app/plugin-bridge.ts b/packages/ui/src/app/plugin-bridge.ts
+index 7c77307..e7a818e 100644
+--- a/packages/ui/src/app/plugin-bridge.ts
++++ b/packages/ui/src/app/plugin-bridge.ts
+@@ -42,8 +42,42 @@ export type PluginTabSpec = {
+   render: (ctx: PluginTabContext) => ReactNode;
+ };
+ export { type CampaignExtensionOverride, type CampaignExtensions, PLUGIN_UI_SLOTS };
+-export type PluginSlotName = PluginUiSlot;
++export type PluginSlotName = PluginUiSlot | "campaign.guided";
+ export type CampaignExtensionsChangeHandler = (next: CampaignExtensions | null | undefined) => void;
++
++export type GuidedCampaignDraftPatch = Readonly<{
++  yaml: string;
++  name?: string;
++  repoUrl?: string;
++  gitCredentialId?: string;
++  live?: boolean;
++  summary?: string;
++}>;
++
++export type PluginGuidedCampaignContext = Readonly<{
++  entry: "guided" | "template_guided";
++  template: Api.TemplateDetail | null;
++  blankMode: "hill_climb" | "goal" | "research" | null;
++  initialPrompt?: string;
++  draftYaml: string;
++  draftName: string;
++  draftMode: "hill_climb" | "goal" | "research";
++  draftDevice: string;
++  draftRepoUrl: string;
++  draftGitCredentialChoice: string;
++  dryRun: Api.DryRunOut | null;
++  dryRunBusy: boolean;
++  machines: readonly Api.MachineSummary[];
++  providers: readonly Api.ProviderRecord[];
++  gitCredentials: readonly Api.GitCredentialSummary[];
++  lastPatchSummary: string;
++  onChangeRepoUrl: (repoUrl: string) => void;
++  onChangeGitCredentialChoice: (choice: string) => void;
++  onApplyDraftPatch: (patch: GuidedCampaignDraftPatch) => void;
++  onRunDryRun: () => void;
++  onOpenManual: () => void;
++  onBackToPaths: () => void;
++}>;
+ export type PluginRunSlotContext = Readonly<{
+   run: Api.RunDetail;
+   attempts: readonly Api.AttemptSummary[];
+@@ -199,6 +233,7 @@ type SlotCbs = {
+   onRefresh?: () => void;
+   runContext?: PluginRunSlotContext;
+   homeContext?: PluginHomeSlotContext;
++  guidedCampaignContext?: PluginGuidedCampaignContext;
+   routeContext?: PluginRouteContext;
+   cornerOpen?: boolean;
+   onCornerOpenChange?: (open: boolean) => void;
+@@ -267,9 +302,14 @@ export function normalizeCampaignExtensions(
+ type SlotMeta = {
+   slot: PluginSlotName;
+   label?: string;
++  description?: string;
+   order?: number;
+   campaignMode?: string;
+   width?: "default" | "wide";
++  /** Optional readiness status badge or note for assistant/guided slots. */
++  statusNote?: string;
++  /** True when the guided slot is configured and ready (e.g. has an active model provider). */
++  ready?: boolean;
+   /** When true on a route-owning slot (e.g. `home.main`), suppresses `shell.corner` on that route. */
+   suppressesCorner?: boolean;
+   /** Optional CSS selector for an inline composer to focus on `⌘J` / `Ctrl+J` while corner is suppressed. */
+@@ -618,7 +658,7 @@ const emit = () => {
+     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
+   );
+   slotSnaps = { "": all };
+-  for (const k of PLUGIN_UI_SLOTS) {
++  for (const k of [...PLUGIN_UI_SLOTS, "campaign.guided"] as const) {
+     slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
+   }
+   for (const fn of listeners) fn();

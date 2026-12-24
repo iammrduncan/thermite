@@ -566,7 +566,7 @@ describe("PluginManifestSchema additive fields & existing repo manifests", () =>
 
 describe("settings.update patch.registries validation & CORE_ACTIONS count", () => {
   it("keeps CORE_ACTIONS.length === 86 and validates patch.registries on settings.update", () => {
-    assert.equal(CORE_ACTIONS.length, 89);
+    assert.equal(CORE_ACTIONS.length, 90);
 
     const updateAction = getCoreAction("settings.update");
     assert.equal(updateAction.http.method, "PATCH");
@@ -1083,7 +1083,7 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
   });
 
   it("registers widened plugins.list, plugins.update, and system.updates (CORE_ACTIONS 84) with PolicyGrant & MCP/CLI parity", async () => {
-    assert.equal(CORE_ACTIONS.length, 89);
+    assert.equal(CORE_ACTIONS.length, 90);
 
     const listDef = getCoreAction("plugins.list");
     assert.equal(listDef.http.method, "GET");

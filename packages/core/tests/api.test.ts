@@ -111,6 +111,18 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       matchedMachines: ["m-1"],
       warnings: [],
     }),
+    "campaigns.inspect_repo": () => ({
+      ok: true,
+      resolvedBranch: "main",
+      commitSha: "abc1234",
+      totalFiles: 2,
+      treeTruncated: false,
+      files: ["README.md", "kernel.c"],
+      snippets: [
+        { path: "README.md", content: "# Demo\n", truncated: false, binary: false, sizeBytes: 7 },
+      ],
+      warnings: [],
+    }),
     "campaigns.create": (i) => ({
       campaignId: "camp-1",
       name: i.name,
@@ -915,6 +927,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "campaigns.list": {},
   "campaigns.validate": { yaml: "name: matmul\nmode: hill_climb\n" },
   "campaigns.dry_run": { yaml: "name: matmul\nmode: hill_climb\n", machineIds: ["m-1"] },
+  "campaigns.inspect_repo": { repoUrl: "https://example.test/matmul.git", paths: ["README.md"] },
   "campaigns.create": { name: "matmul", yaml: "name: matmul\nmode: hill_climb\n" },
   "events.list": { runId: "run-1", sinceSeq: 0, limit: 10 },
   "logs.query": { runId: "run-1", sources: ["attempt_log"], limit: 50 },
@@ -1052,7 +1065,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 89);
+    assert.equal(CORE_ACTIONS.length, 90);
 
     const names = new Set<string>();
     const routes = new Set<string>();

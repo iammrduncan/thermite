@@ -44,6 +44,40 @@ export type PluginTabSpec = {
 export { type CampaignExtensionOverride, type CampaignExtensions, PLUGIN_UI_SLOTS };
 export type PluginSlotName = PluginUiSlot;
 export type CampaignExtensionsChangeHandler = (next: CampaignExtensions | null | undefined) => void;
+
+export type GuidedCampaignDraftPatch = Readonly<{
+  yaml: string;
+  name?: string;
+  repoUrl?: string;
+  gitCredentialId?: string;
+  live?: boolean;
+  summary?: string;
+}>;
+
+export type PluginGuidedCampaignContext = Readonly<{
+  entry: "guided" | "template_guided";
+  template: Api.TemplateDetail | null;
+  blankMode: "hill_climb" | "goal" | "research" | null;
+  initialPrompt?: string;
+  draftYaml: string;
+  draftName: string;
+  draftMode: "hill_climb" | "goal" | "research";
+  draftDevice: string;
+  draftRepoUrl: string;
+  draftGitCredentialChoice: string;
+  dryRun: Api.DryRunOut | null;
+  dryRunBusy: boolean;
+  machines: readonly Api.MachineSummary[];
+  providers: readonly Api.ProviderRecord[];
+  gitCredentials: readonly Api.GitCredentialSummary[];
+  lastPatchSummary: string;
+  onChangeRepoUrl: (repoUrl: string) => void;
+  onChangeGitCredentialChoice: (choice: string) => void;
+  onApplyDraftPatch: (patch: GuidedCampaignDraftPatch) => void;
+  onRunDryRun: () => void;
+  onOpenManual: () => void;
+  onBackToPaths: () => void;
+}>;
 export type PluginRunSlotContext = Readonly<{
   run: Api.RunDetail;
   attempts: readonly Api.AttemptSummary[];
@@ -131,9 +165,23 @@ export type UiRunViewSnapshot = Readonly<{
   configSection?: string;
   filters?: UiRunViewFilters;
 }>;
+export type UiCampaignSetupSnapshot = Readonly<{
+  step: "pick" | "guided" | "manual";
+  entry?: "guided" | "template_guided";
+  templateId?: string;
+  templateName?: string;
+  blankMode?: "hill_climb" | "goal" | "research";
+  draftName?: string;
+  draftMode: "hill_climb" | "goal" | "research";
+  draftDevice?: string;
+  draftRepoUrl?: string;
+  dryRunStatus?: string;
+  dryRunValid?: boolean;
+}>;
 export type UiViewSnapshot = Readonly<{
   route: UiRouteSnapshot;
   run?: UiRunViewSnapshot;
+  campaignSetup?: UiCampaignSetupSnapshot;
   updatedAtMs: number;
 }>;
 export type UiNavigationCommand =
@@ -199,6 +247,7 @@ type SlotCbs = {
   onRefresh?: () => void;
   runContext?: PluginRunSlotContext;
   homeContext?: PluginHomeSlotContext;
+  guidedCampaignContext?: PluginGuidedCampaignContext;
   routeContext?: PluginRouteContext;
   cornerOpen?: boolean;
   onCornerOpenChange?: (open: boolean) => void;
@@ -267,9 +316,14 @@ export function normalizeCampaignExtensions(
 type SlotMeta = {
   slot: PluginSlotName;
   label?: string;
+  description?: string;
   order?: number;
   campaignMode?: string;
   width?: "default" | "wide";
+  /** Optional readiness status badge or note for assistant/guided slots. */
+  statusNote?: string;
+  /** True when the guided slot is configured and ready (e.g. has an active model provider). */
+  ready?: boolean;
   /** When true on a route-owning slot (e.g. `home.main`), suppresses `shell.corner` on that route. */
   suppressesCorner?: boolean;
   /** Optional CSS selector for an inline composer to focus on `⌘J` / `Ctrl+J` while corner is suppressed. */
@@ -366,6 +420,7 @@ const nextSetup: string[] = [];
 
 let activeRouteSnapshot: UiRouteSnapshot = Object.freeze({ kind: "home", path: "#/" });
 let activeRunSnapshot: UiRunViewSnapshot | undefined;
+let activeCampaignSetupSnapshot: UiCampaignSetupSnapshot | undefined;
 let activeRunController: {
   token: symbol;
   dispatch: (command: UiNavigationCommand) => RunViewControllerOutcome;
@@ -406,13 +461,15 @@ function emitUiView(): void {
       : activeRouteSnapshot;
   if (
     sameSnapshot(uiViewSnapshot.route, mergedRoute) &&
-    sameSnapshot(uiViewSnapshot.run, activeRunSnapshot)
+    sameSnapshot(uiViewSnapshot.run, activeRunSnapshot) &&
+    sameSnapshot(uiViewSnapshot.campaignSetup, activeCampaignSetupSnapshot)
   ) {
     return;
   }
   uiViewSnapshot = Object.freeze({
     route: mergedRoute,
     ...(activeRunSnapshot ? { run: activeRunSnapshot } : {}),
+    ...(activeCampaignSetupSnapshot ? { campaignSetup: activeCampaignSetupSnapshot } : {}),
     updatedAtMs: Date.now(),
   });
   for (const fn of [...uiViewListeners]) fn();
@@ -422,6 +479,13 @@ export function publishRouteView(route: UiRouteSnapshot): void {
   const next = freezeDefined(route);
   if (sameSnapshot(activeRouteSnapshot, next)) return;
   activeRouteSnapshot = next;
+  emitUiView();
+}
+
+export function publishCampaignSetupView(snapshot: UiCampaignSetupSnapshot | undefined): void {
+  const next = snapshot ? freezeDefined(snapshot) : undefined;
+  if (sameSnapshot(activeCampaignSetupSnapshot, next)) return;
+  activeCampaignSetupSnapshot = next;
   emitUiView();
 }
 

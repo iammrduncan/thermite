@@ -68,10 +68,24 @@ export function isAllowedBotPlugin(
   return true;
 }
 
+export type ThermySurface = "corner" | "workbench" | "home" | "inbox" | "campaign_setup";
+
+export type ThermyCampaignSetupMeta = Readonly<{
+  entry?: "guided" | "template_guided";
+  templateId?: string;
+  blankMode?: "hill_climb" | "goal" | "research";
+  draftName?: string;
+  draftMode?: "hill_climb" | "goal" | "research";
+  draftDevice?: string;
+  draftRepoUrl?: string;
+  draftYaml?: string;
+  dryRunSummary?: string;
+}>;
+
 export type ThermyRouteContext = Readonly<{
   path: string;
   label?: string;
-  surface?: "corner" | "workbench" | "home" | "inbox";
+  surface?: ThermySurface;
   runId?: string;
   campaignId?: string;
   campaignName?: string;
@@ -80,6 +94,7 @@ export type ThermyRouteContext = Readonly<{
   screenSummary?: string;
   clientId?: string;
   view?: Readonly<Record<string, unknown>>;
+  campaignSetup?: ThermyCampaignSetupMeta;
 }>;
 
 export type ThermyChatStep =

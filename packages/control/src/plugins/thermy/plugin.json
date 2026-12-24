@@ -14,10 +14,10 @@
       "uiEntry": "/v1/plugins/thermy/ui.js",
       "ui": {
         "entry": "/v1/plugins/thermy/ui.js",
-        "slots": ["home.main", "nav.item", "shell.corner", "setup.section"]
+        "slots": ["home.main", "nav.item", "shell.corner", "setup.section", "campaign.guided"]
       },
       "migrations": "./migrations",
-      "uiSlots": ["home.main", "nav.item", "shell.corner", "setup.section"],
+      "uiSlots": ["home.main", "nav.item", "shell.corner", "setup.section", "campaign.guided"],
       "provides": ["thermy:read", "thermy:chat", "thermy:approve", "thermy:manage"]
     }
   }

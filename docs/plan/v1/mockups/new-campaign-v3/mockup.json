@@ -1,0 +1,201 @@
+{
+  "id": "new-campaign-v3",
+  "title": "New Campaign v3 (2-Step)",
+  "summary": "Calm two-step workflow on #/campaigns/new: Step 1 presents 3 setup paths (Thermy guided setup, Template + Thermy setup, Template · full manual setup). Clicking Path 2 or Path 3 opens the familiar template modal (with Start blank at top + Starter templates); Step 2B greets you with a predefined zero-token explanation of the template; Step 2C's Ask Thermy opens the floating corner hover overlay; and Main Thermy Chat can trigger Build with Thermy directly.",
+  "phaseDoc": "docs/plan/v1/phases/new-campaign-v3.md",
+  "baseCommit": "9d965dfd2fc088213541d616a68ac1e1d00e38c0",
+  "defaultScenario": "active-lab",
+  "tabs": [
+    {
+      "id": "step1-pick",
+      "label": "1. Paths",
+      "hash": "#/campaigns/new"
+    },
+    {
+      "id": "step1-modal",
+      "label": "2. Modal",
+      "hash": "#/campaigns/new?modal=template-thermy"
+    },
+    {
+      "id": "step2-thermy",
+      "label": "3. Guided",
+      "hash": "#/campaigns/new?path=thermy"
+    },
+    {
+      "id": "step2-template-thermy",
+      "label": "4. Split",
+      "hash": "#/campaigns/new?path=template-thermy&template=cuda-fp8-gemm"
+    },
+    {
+      "id": "step2-manual",
+      "label": "5. Manual",
+      "hash": "#/campaigns/new?path=manual&template=matmul-cpu"
+    },
+    {
+      "id": "main-chat",
+      "label": "6. Main Chat",
+      "hash": "#/plugins/thermy"
+    }
+  ],
+  "toggles": [
+    {
+      "id": "thermyState",
+      "label": "Thermy",
+      "options": [
+        {
+          "value": "ready",
+          "label": "Ready"
+        },
+        {
+          "value": "no-model",
+          "label": "No Key"
+        },
+        {
+          "value": "disabled",
+          "label": "Off"
+        }
+      ],
+      "defaultValue": "ready"
+    },
+    {
+      "id": "surfaceStyle",
+      "label": "Style",
+      "options": [
+        {
+          "value": "cozy",
+          "label": "Cozy"
+        },
+        {
+          "value": "glass",
+          "label": "Glass"
+        },
+        {
+          "value": "crisp",
+          "label": "Crisp"
+        }
+      ],
+      "defaultValue": "cozy"
+    }
+  ],
+  "notes": [
+    {
+      "tabId": "step1-pick",
+      "when": {
+        "thermyState": "disabled"
+      },
+      "title": "Step 1 (--no-thermy) — Direct Template Picker Modal + Manual Editor",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · NewCampaignTemplateModal.tsx",
+      "slots": [
+        "campaign.guided (unregistered)"
+      ],
+      "whatChanges": "When Thermy is disabled (--no-thermy) and zero plugins register campaign.guided, #/campaigns/new skips the 3-path cards cleanly and opens the familiar Template Picker Modal (Start blank + Starter templates) directly over the Full Manual editor — zero dead AI cards.",
+      "why": "Preserves Core + Plugin separation and familiar pre-Thermy UX when running headless or without Thermy.",
+      "checks": [
+        "Verify zero AI buttons appear when Thermy is Off.",
+        "Confirm Start blank (Hill-Climb, Goal, Research) sits right at the top above Starter templates."
+      ]
+    },
+    {
+      "tabId": "step1-pick",
+      "when": {
+        "thermyState": "no-model"
+      },
+      "title": "Step 1 (No Provider) — Honest Status Before Entering Guided Setup",
+      "surface": "packages/ui/src/app/CampaignsView.tsx",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Path 1 and Path 2 cards show a quiet needs-attention status line ('Connect a provider in Setup › Providers') while Path 3 (Full Manual) stays immediately ready.",
+      "why": "Avoids surprising the user with a broken chat after they click a guided path.",
+      "checks": [
+        "Click Path 1 to see the No-Provider setup callout with 1-click links to Setup › Providers or Manual editor."
+      ]
+    },
+    {
+      "tabId": "step1-pick",
+      "title": "Step 1 of 2 — Pick Your Setup Path (3 Clean Cards)",
+      "surface": "packages/ui/src/app/CampaignsView.tsx",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Clicking New campaign lands on a calm Step 1 screen with 3 balanced path cards: (1) Thermy guided setup, (2) Template + Thermy setup, and (3) Template · full manual setup. Clicking Path 2 or Path 3 opens the familiar Template Picker Modal immediately (Start blank at top + Starter templates below).",
+      "why": "Zero surprise modal on initial arrival, while keeping the focused Template Modal the instant you choose a template path.",
+      "checks": [
+        "Click Path 1 to jump in 1 click to Step 2A Split Studio.",
+        "Click Path 2 or Path 3 to open the Template Modal and verify Start blank appears at the top above Starter templates."
+      ]
+    },
+    {
+      "tabId": "step1-modal",
+      "title": "Template Picker Modal (Start Blank at Top + Starter Templates)",
+      "surface": "packages/ui/src/app/NewCampaignTemplateModal.tsx",
+      "slots": [
+        "campaign.guided"
+      ],
+      "whatChanges": "Restores the 3 Start blank campaign mode cards (Hill-Climb, Goal, Research) to the top of the modal right above Starter templates, with path-specific CTAs ('Customize with Thermy' / 'Start blank with Thermy' for Path 2; 'Configure manually' / 'Start blank' + 'Paste raw YAML' for Path 3).",
+      "why": "Keeps both blank modes and curated templates immediately visible on open without scrolling past 7 cards.",
+      "checks": [
+        "Confirm Start blank (Hill-Climb, Goal, Research) is visible at the top without scrolling.",
+        "Click any template card to jump into Step 2B and read Thermy's predefined template briefing."
+      ]
+    },
+    {
+      "tabId": "step2-thermy",
+      "title": "Step 2A — Thermy Guided Setup (Split Studio)",
+      "surface": "packages/ui/src/app/CampaignsView.tsx (campaign.guided + Live Draft)",
+      "slots": [
+        "campaign.guided",
+        "shell.corner (auto-suppressed)"
+      ],
+      "whatChanges": "Left pane mounts the campaign.guided plugin slot with an immediate zero-token greeting, inline repo URL box, and 3 starter chips. Right pane is Core-owned Live Draft + thermite.yaml + Compute & models + Preflight Dry Run + sole Launch campaign CTA. shell.corner auto-suppresses here so there are never two overlapping Thermy chats.",
+      "why": "Thermy inspects your repo and lab machines to propose verified YAML, while Core strictly owns launch authority.",
+      "checks": [
+        "Click any starter chip to watch Thermy run its tool trace and populate the right-hand YAML and Verified Preflight live.",
+        "Click 'Edit manually' in the top bar to carry your draft seamlessly into Step 2C."
+      ]
+    },
+    {
+      "tabId": "step2-template-thermy",
+      "title": "Step 2B — Template + Thermy Split Studio (Predefined Template Briefing)",
+      "surface": "packages/ui/src/app/CampaignsView.tsx (campaign.guided + Live Draft)",
+      "slots": [
+        "campaign.guided",
+        "shell.corner (auto-suppressed)"
+      ],
+      "whatChanges": "The moment you pick a template, Thermy opens with a predefined, zero-token briefing describing what the template is, what it's used for, exactly how it is currently set up (device, editable paths, commands, metrics/goals/questions), and asking what you'd like to do next — with zero LLM calls until you reply.",
+      "why": "Gives immediate orientation on every template (same deterministic summary every time, $0 tokens) and replaces the old hidden Teacher-bootstrap flow.",
+      "checks": [
+        "Read Thermy's predefined briefing on the left — verify it explains the template, its current setup, and asks what to do next.",
+        "Click 'Change template…' to pick a different template (e.g. Matrix Multiply or KV Cache Survey) and watch the predefined briefing update instantly."
+      ]
+    },
+    {
+      "tabId": "step2-manual",
+      "title": "Step 2C — Full Manual Workbench ('Ask Thermy' Opens Floating Hover)",
+      "surface": "packages/ui/src/app/CampaignsView.tsx · App.tsx (shell.corner)",
+      "slots": [
+        "shell.corner (opened on Ask Thermy)"
+      ],
+      "whatChanges": "Full manual editor with honest 'Launch campaign' default (runtime.bootstrap = false). Clicking 'Ask Thermy' in the top bar opens the floating hover version of Thermy (shell.corner) right over the manual page instead of navigating away to the Split Studio.",
+      "why": "Respects the user's choice to 'go it alone' — quick help floats above the form without tearing down the manual editor.",
+      "checks": [
+        "Click 'Ask Thermy' in the top bar — watch the floating hover Thermy panel open over the manual form without changing pages.",
+        "Ask a question in the hover panel or close it to keep editing manually."
+      ]
+    },
+    {
+      "tabId": "main-chat",
+      "title": "Main Thermy Chat → Trigger 'Build with Thermy' Directly",
+      "surface": "packages/control/src/plugins/thermy/ · App.tsx (#/plugins/thermy → #/campaigns/new?path=thermy)",
+      "slots": [
+        "nav.item (#/plugins/thermy)",
+        "campaign.guided"
+      ],
+      "whatChanges": "From a main Thermy chat (or the floating corner hover), asking Thermy to build or set up a campaign lets Thermy call thermite_open_campaign_setup (via ui_command) to jump straight into Step 2A/2B ('Build with Thermy') carrying your request along.",
+      "why": "Users already chatting with Thermy don't have to leave chat, click Campaigns → New campaign, and repeat themselves.",
+      "checks": [
+        "Click 'Build a CUDA FP8 GEMM campaign' (or type 'build a campaign for my repo') in Main Thermy Chat — watch Thermy trigger Build with Thermy and hand off straight into the Split Studio."
+      ]
+    }
+  ]
+}

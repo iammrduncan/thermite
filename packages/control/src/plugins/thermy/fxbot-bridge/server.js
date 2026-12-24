@@ -319,6 +319,125 @@ export default async function setup(fx) {
     });
   }
 
+  if (!seen.has("campaign_draft_update")) {
+    seen.add("campaign_draft_update");
+    fx.tool({
+      name: "campaign_draft_update",
+      description:
+        '[ui.campaign_draft_update] Inside Campaign Setup (surface="campaign_setup"), strictly validate thermite.yaml + run campaigns.dry_run and push the verified draft to the live side-by-side Draft pane. Never mutates Postgres or launches runs; returns validation/dry-run errors for self-correction if invalid.',
+      inputSchema: {
+        type: "object",
+        properties: {
+          yaml: {
+            type: "string",
+            description:
+              "Complete candidate thermite.yaml document to validate and apply to the live draft.",
+          },
+          name: {
+            type: "string",
+            description: "Optional campaign name override.",
+          },
+          repoUrl: {
+            type: "string",
+            description: "Optional Git repository URL (empty string for Auto Internal Repo).",
+          },
+          gitCredentialId: {
+            type: "string",
+            description: "Optional Git credential ID for private repositories.",
+          },
+          live: {
+            type: "boolean",
+            description: "Optional live web flag for research campaigns.",
+          },
+          summary: {
+            type: "string",
+            description: "Concise 1-line summary of what changed in this draft update.",
+          },
+          machineIds: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional list of target machine IDs to check during dry-run.",
+          },
+        },
+        required: ["yaml"],
+        additionalProperties: false,
+      },
+      idempotent: true,
+      safe: true,
+      execute: async (input, call) => {
+        if (typeof handoff.doorBridge.applyCampaignDraftUpdate !== "function") {
+          return {
+            ok: false,
+            offline: true,
+            reason: "Campaign draft update bridge is unavailable.",
+          };
+        }
+        return handoff.doorBridge.applyCampaignDraftUpdate(
+          {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          },
+          input,
+          { signal: call.signal },
+        );
+      },
+    });
+  }
+
+  if (!seen.has("open_campaign_setup")) {
+    seen.add("open_campaign_setup");
+    fx.tool({
+      name: "open_campaign_setup",
+      description:
+        "[ui.open_campaign_setup] Open the side-by-side Guided Campaign Studio (#/campaigns/new) from main Thermy chat, Home, or Corner overlay with an optional starter template, prompt handoff, and repository URL. Read-only navigation; never creates or launches runs.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            enum: ["guided", "template-guided", "thermy", "template-thermy"],
+            description:
+              'Target Campaign Studio entry: "guided" (from scratch) or "template-guided" (starting from a template).',
+          },
+          templateId: {
+            type: "string",
+            description: "Optional starter template ID (e.g. matmul-cpu, cuda-fp8-gemm).",
+          },
+          prompt: {
+            type: "string",
+            description: "Optional user goal or instructions to carry into Campaign Studio.",
+          },
+          repoUrl: {
+            type: "string",
+            description: "Optional Git repository URL to pre-fill in Campaign Studio.",
+          },
+        },
+        additionalProperties: false,
+      },
+      idempotent: true,
+      safe: true,
+      execute: async (input, call) => {
+        if (typeof handoff.doorBridge.openCampaignSetup !== "function") {
+          return {
+            ok: false,
+            offline: true,
+            reason: "Campaign setup navigation bridge is unavailable.",
+          };
+        }
+        return handoff.doorBridge.openCampaignSetup(
+          {
+            sessionId: call.session,
+            messageId: call.messageId,
+            botId: call.bot,
+          },
+          input,
+          { signal: call.signal },
+        );
+      },
+    });
+  }
+
   // Zod + Policy preflight BEFORE permissions queues an ask card or invokes auto reviewer.
   fx.on("tool.before", (ev) => {
     if (!ev || typeof ev.tool !== "string" || !ev.tool.startsWith("thermite_")) return;

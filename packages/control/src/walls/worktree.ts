@@ -1,14 +1,26 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isPathBlockedByRuntime } from "@thermite/core/campaign";
-import { ThermiteError } from "@thermite/core/errors";
-import { parseGitRemoteUrl, validateSafeRepoUrl } from "@thermite/core/git";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
+import { parseGitRemoteUrl, validateGitRef, validateSafeRepoUrl } from "@thermite/core/git";
 import type { CampaignRuntimeSpec, RunGitMode } from "@thermite/core/machine";
-import { type GitAuthProvider, runGitWithAuth, scrubGitOutput } from "../git/exec.ts";
+import { isIpLiteral, normalizeHostname, parseIpv4, parseIpv6 } from "@thermite/core/net";
+import {
+  assertSafeGitRemoteHost,
+  type GitAuthProvider,
+  isLoopbackGitHost,
+  runGitWithAuth,
+  scrubGitOutput,
+} from "../git/exec.ts";
+import {
+  isBlockedProviderIp,
+  type ResolveProviderHost,
+  verifySafeProviderHost,
+} from "../providers/ssrf.ts";
 import { isInsideRoot } from "./jail.ts";
 
 const execFileP = promisify(execFile);
@@ -20,10 +32,52 @@ export type WorktreeManagerOptions = R<{
   worktreesDir: string;
   resolveAuth?: GitAuthProvider;
   allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
 }>;
 export type EnsureBareMirrorOptions = R<{
   gitCredentialId?: string | null;
   allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
+  timeoutMs?: number;
+}>;
+export const INSPECT_REPO_MAX_TOTAL_SNIPPET_BYTES = 32_768;
+export const INSPECT_REPO_TIMEOUT_MS = 30_000;
+export type InspectRepositorySnippet = R<{
+  path: string;
+  content?: string;
+  truncated?: boolean;
+  binary?: boolean;
+  sizeBytes?: number;
+  error?: string;
+}>;
+export type InspectRepositoryRequest = R<{
+  repoUrl: string;
+  gitCredentialId?: string | null;
+  ref?: string;
+  paths?: readonly string[];
+  maxFiles?: number;
+  maxBytesPerFile?: number;
+  offlineMode?: boolean;
+  allowLoopback?: boolean;
+  resolveHost?: ResolveProviderHost;
+  timeoutMs?: number;
+}>;
+export type InspectRepositoryStandaloneOptions = R<
+  InspectRepositoryRequest & {
+    mirrorsDir: string;
+    worktreesDir?: string;
+    resolveAuth?: GitAuthProvider;
+  }
+>;
+export type InspectRepositoryResult = R<{
+  ok: boolean;
+  resolvedBranch?: string;
+  commitSha?: string;
+  totalFiles: number;
+  treeTruncated: boolean;
+  files: string[];
+  snippets: InspectRepositorySnippet[];
+  warnings: string[];
 }>;
 export type InitManagedRunRepoOptions = R<{
   campaignYaml: string;
@@ -203,6 +257,309 @@ const buildCommitEnv = (author?: R<{ name: string; email: string }>) => {
 };
 const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
 const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
+const GINSPECT = [
+  ...GSAFE,
+  "-c",
+  "filter.lfs.smudge=",
+  "-c",
+  "filter.lfs.process=",
+  "-c",
+  "core.autocrlf=false",
+];
+const INSPECT_ENV = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GCM_INTERACTIVE: "never",
+  GIT_OPTIONAL_LOCKS: "0",
+} as const;
+const META_HOSTS = new Set([
+  "0.0.0.0",
+  "::",
+  "fd00:ec2::254",
+  "metadata",
+  "metadata.goog",
+  "metadata.google.internal",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
+const hasCtrl = (v: string) => [...v].some((c) => c.charCodeAt(0) < 32 || c === "\x7f");
+
+export function validateInspectRepoPath(
+  p: string,
+): R<{ ok: true; path: string } | { ok: false; error: string }> {
+  if (!p || p.length > 512) return { ok: false, error: "File path must be 1..512 characters." };
+  if (p.includes("\0") || hasCtrl(p))
+    return { ok: false, error: "File path must not contain NUL or control characters." };
+  if (p.startsWith("/") || p.endsWith("/") || p.includes("\\") || /^[A-Za-z]:/.test(p))
+    return { ok: false, error: `Invalid repo-relative file path "${p}".` };
+  for (const seg of p.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg.toLowerCase() === ".git")
+      return { ok: false, error: `Forbidden segment "${seg}" in file path "${p}".` };
+  }
+  return { ok: true, path: p };
+}
+
+function isLanIp(raw: string): boolean {
+  const ip = normalizeHostname(raw).split("%")[0] ?? "";
+  const isV4Lan = ([a, b]: readonly [number, number, number, number]) =>
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && (b & 0xc0) === 64);
+  const v4 = parseIpv4(ip);
+  if (v4) return isV4Lan(v4);
+  const v6 = parseIpv6(ip);
+  if (!v6) return false;
+  if (!v6[0] && !v6[1] && !v6[2] && !v6[3] && !v6[4] && v6[5] === 0xffff) {
+    return isV4Lan([(v6[6] >> 8) & 0xff, v6[6] & 0xff, (v6[7] >> 8) & 0xff, v6[7] & 0xff]);
+  }
+  return (v6[0] & 0xfe00) === 0xfc00;
+}
+
+const isLanName = (h: string) =>
+  !h.includes(".") ||
+  [".local", ".lan", ".internal", ".localdomain", ".home.arpa"].some((s) => h.endsWith(s));
+
+async function assertInspectNetPolicy(
+  repoUrl: string,
+  o: R<{ offlineMode?: boolean; allowLoopback?: boolean; resolveHost?: ResolveProviderHost }>,
+): Promise<void> {
+  const v = validateSafeRepoUrl(repoUrl);
+  if (!v.ok) throw valE(v.error);
+  if (v.parsed.transport === "local") return;
+  const raw = v.parsed.host.replace(/\.+$/, "");
+  const host = normalizeHostname(
+    URL.parse(`http://${raw.includes(":") ? `[${raw}]` : raw}/`)?.hostname ?? raw,
+  );
+  if (!host) throw valE("Git remote hostname is empty.");
+  if (
+    META_HOSTS.has(host) ||
+    host.endsWith(".metadata.google.internal") ||
+    isBlockedProviderIp(host)
+  ) {
+    throw valE(`Blocked metadata/reserved Git host "${host}".`);
+  }
+  if (isLoopbackGitHost(host)) {
+    if (!o.allowLoopback) throw valE(`Blocked loopback Git host "${host}".`);
+    return;
+  }
+  if (!o.offlineMode) {
+    await assertSafeGitRemoteHost(repoUrl, {
+      allowLoopback: o.allowLoopback,
+      resolveHost: o.resolveHost,
+    });
+    return;
+  }
+  const offErr = (detail: string) =>
+    new ThermiteError(
+      "FORBIDDEN",
+      `OFFLINE_MODE: ${detail} while settings.offlineMode is active. Use a local path or LAN repo, or disable offline mode in Setup › System.`,
+    );
+  if (isIpLiteral(host)) {
+    if (!isLanIp(host)) throw offErr(`Remote repository "${host}" cannot be inspected`);
+    return;
+  }
+  if (!isLanName(host)) throw offErr(`Remote repository "${host}" cannot be inspected`);
+  const dnsRes = await verifySafeProviderHost(host, o.resolveHost);
+  if (dnsRes.ok) {
+    for (const ip of dnsRes.addresses) {
+      if (!o.allowLoopback && isLoopbackGitHost(ip))
+        throw valE(`Blocked loopback IP "${ip}" for "${host}".`);
+      if (!isLoopbackGitHost(ip) && !isLanIp(ip))
+        throw offErr(`Host "${host}" resolved to non-LAN IP "${ip}"`);
+    }
+  }
+}
+
+const bareInspectText = async (cacheDir: string, args: readonly string[], timeoutMs: number) =>
+  (
+    await execFileP("git", [...GINSPECT, "--git-dir", cacheDir, ...args], {
+      timeout: timeoutMs,
+      maxBuffer: 32 * 1024 * 1024,
+      env: { ...process.env, ...INSPECT_ENV },
+    }).catch((err: unknown) => {
+      const raw =
+        (err instanceof Error && "stderr" in err ? String(err.stderr).trim() : "") ||
+        (err instanceof Error ? err.message : String(err));
+      throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${scrubGitOutput(raw)}`);
+    })
+  ).stdout;
+
+function readBareBlob(
+  cacheDir: string,
+  spec: string,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<R<{ bytes: Buffer; truncatedByRead: boolean }>> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", [...GINSPECT, "--git-dir", cacheDir, "cat-file", "-p", spec], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...INSPECT_ENV },
+    });
+    const out: Buffer[] = [];
+    const errBuf: Buffer[] = [];
+    let got = 0;
+    let errLen = 0;
+    let stopped = false;
+    let done = false;
+    const settle = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(() =>
+        reject(new ThermiteError("INTERNAL", `git cat-file timed out after ${timeoutMs}ms.`)),
+      );
+    }, timeoutMs);
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+    child.stdout.on("data", (c: Buffer) => {
+      if (stopped || done) return;
+      const rem = maxBytes - got;
+      if (c.length >= rem) {
+        if (rem > 0) out.push(c.subarray(0, rem));
+        got = maxBytes;
+        stopped = true;
+        child.stdout.destroy();
+        child.kill("SIGTERM");
+        return;
+      }
+      out.push(c);
+      got += c.length;
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      if (errLen < 4096) {
+        const take = c.subarray(0, 4096 - errLen);
+        errBuf.push(take);
+        errLen += take.length;
+      }
+    });
+    child.on("error", (e) =>
+      settle(() =>
+        reject(new ThermiteError("INTERNAL", `git cat-file failed: ${scrubGitOutput(e.message)}`)),
+      ),
+    );
+    child.on("close", (code) => {
+      if (stopped)
+        return settle(() => resolve({ bytes: Buffer.concat(out), truncatedByRead: true }));
+      if (code !== 0) {
+        const msg = Buffer.concat(errBuf).toString("utf8").trim() || `exit code ${String(code)}`;
+        return settle(() =>
+          reject(new ThermiteError("INTERNAL", `git cat-file failed: ${scrubGitOutput(msg)}`)),
+        );
+      }
+      settle(() => resolve({ bytes: Buffer.concat(out), truncatedByRead: false }));
+    });
+  });
+}
+
+type TreeEnt = R<{ mode: string; type: string; sizeBytes?: number; path: string }>;
+
+function parseLsTreeLongZ(raw: string): TreeEnt[] {
+  const out: TreeEnt[] = [];
+  for (const rec of raw.split("\0")) {
+    const tab = rec.indexOf("\t");
+    if (tab <= 0) continue;
+    const [mode = "", type = "", , rawSize = "-"] = rec.slice(0, tab).trim().split(/\s+/);
+    const p = rec.slice(tab + 1);
+    const sz = rawSize === "-" ? undefined : Number.parseInt(rawSize, 10);
+    if (p)
+      out.push({
+        mode,
+        type,
+        sizeBytes: sz !== undefined && Number.isFinite(sz) ? sz : undefined,
+        path: p,
+      });
+  }
+  return out;
+}
+
+function decodeUtf8Bounded(buf: Buffer, maxBytes: number): R<{ text: string; truncated: boolean }> {
+  let truncated = buf.length > maxBytes;
+  let end = truncated ? maxBytes : buf.length;
+  if (truncated && end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+    let b = end - 1;
+    while (b > 0 && end - b < 4 && ((buf[b] ?? 0) & 0xc0) === 0x80) b -= 1;
+    end = b;
+  }
+  let text = buf.subarray(0, end).toString("utf8");
+  while (Buffer.byteLength(text, "utf8") > maxBytes && text.length > 0) {
+    truncated = true;
+    text = text.slice(0, -1);
+  }
+  return { text, truncated };
+}
+
+async function resolveInspectBlob(
+  cacheDir: string,
+  sha: string,
+  reqPath: string,
+  tree: ReadonlyMap<string, TreeEnt>,
+  dirs: ReadonlySet<string>,
+  timeoutMs: number,
+): Promise<
+  R<
+    | { ok: true; entry: TreeEnt; resolvedPath: string }
+    | { ok: false; error: string; symlinkEscape?: boolean }
+  >
+> {
+  let cur = reqPath;
+  const seen = new Set<string>([reqPath]);
+  const followLink = async (linkPath: string, suffix?: string) => {
+    const raw = await readBareBlob(cacheDir, `${sha}:${linkPath}`, 4_097, timeoutMs);
+    if (raw.truncatedByRead || raw.bytes.includes(0)) return null;
+    const tgt = raw.bytes.toString("utf8");
+    if (!tgt || tgt.startsWith("/") || tgt.includes("\\") || /^[A-Za-z]:/.test(tgt) || hasCtrl(tgt))
+      return null;
+    const dir = path.posix.dirname(linkPath);
+    const joined = [dir === "." ? "" : dir, tgt, suffix ?? ""].filter(Boolean).join("/");
+    const norm = path.posix.normalize(joined);
+    return validateInspectRepoPath(norm).ok ? norm : null;
+  };
+  for (let hop = 0; hop <= 4; hop += 1) {
+    const segs = cur.split("/");
+    let linkAt: { p: string; suffix?: string } | null = null;
+    for (let i = 1; i < segs.length; i += 1) {
+      const p = segs.slice(0, i).join("/");
+      if (tree.get(p)?.mode === "120000") {
+        linkAt = { p, suffix: segs.slice(i).join("/") };
+        break;
+      }
+    }
+    const ent = linkAt ? undefined : tree.get(cur);
+    if (!linkAt && ent?.mode === "120000") linkAt = { p: cur };
+    if (linkAt) {
+      const next = await followLink(linkAt.p, linkAt.suffix);
+      if (!next)
+        return { ok: false, error: "Symlink escapes repository tree.", symlinkEscape: true };
+      if (hop >= 4 || seen.has(next)) {
+        return {
+          ok: false,
+          error: "Symlink exceeded hop limit or contains a cycle.",
+          symlinkEscape: true,
+        };
+      }
+      seen.add(next);
+      cur = next;
+      continue;
+    }
+    if (!ent)
+      return {
+        ok: false,
+        error: dirs.has(cur)
+          ? "Path is a directory, not a regular file."
+          : "File not found in repository.",
+      };
+    if (ent.type !== "blob" || (ent.mode !== "100644" && ent.mode !== "100755")) {
+      return { ok: false, error: "Path is not a regular file blob." };
+    }
+    return { ok: true, entry: ent, resolvedPath: cur };
+  }
+  return { ok: false, error: "Symlink exceeded hop limit.", symlinkEscape: true };
+}
 const git = async (args: readonly string[], cwd?: string, env?: R<Record<string, string>>) => {
   const e = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env };
   const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
@@ -1234,6 +1591,24 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     throw valE("Upstream repository has no commit refs to mirror.");
   };
 
+  const syncLocks = new Map<string, Promise<unknown>>();
+  const withSyncLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = syncLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const chained = prev.then(() => next);
+    syncLocks.set(key, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (syncLocks.get(key) === chained) syncLocks.delete(key);
+    }
+  };
+
   const syncUpstreamCache = async (
     src: string,
     mirrorOpts?: EnsureBareMirrorOptions,
@@ -1241,39 +1616,253 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
     const validated = validateSafeRepoUrl(src);
     if (!validated.ok) throw valE(validated.error);
     const mirrorKey = computeMirrorCacheKey(src, mirrorOpts?.gitCredentialId);
-    await fs.mkdir(cacheRoot, { recursive: true });
-    const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
-    if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
-    const auth = opts.resolveAuth ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId) : null;
-    const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
+    return withSyncLock(mirrorKey, async () => {
+      await fs.mkdir(cacheRoot, { recursive: true });
+      const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
+      if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
+      const auth = opts.resolveAuth
+        ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId)
+        : null;
+      const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
+      const resolveHost = mirrorOpts?.resolveHost ?? opts.resolveHost;
+      const timeoutMs = mirrorOpts?.timeoutMs;
 
-    if ((await fs.stat(path.join(cacheDir, "HEAD")).catch(() => null))?.isFile()) {
-      await gDir(cacheDir, "remote", "set-url", "origin", "--", src);
-      await runGitWithAuth(["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs], {
-        remoteUrl: src,
-        auth,
-        allowLoopback,
-      });
-    } else {
-      await runGitWithAuth(["clone", "--bare", "--", src, cacheDir], {
-        remoteUrl: src,
-        auth,
-        allowLoopback,
-      });
-      await runGitWithAuth(
-        ["--git-dir", cacheDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        {
+      if ((await fs.stat(path.join(cacheDir, "HEAD")).catch(() => null))?.isFile()) {
+        await gDir(cacheDir, "remote", "set-url", "origin", "--", src);
+        await runGitWithAuth(["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs], {
           remoteUrl: src,
           auth,
           allowLoopback,
-        },
-      ).catch(() => undefined);
+          resolveHost,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+      } else {
+        await fs.rm(cacheDir, { recursive: true, force: true }).catch(() => undefined);
+        await runGitWithAuth(["clone", "--bare", "--", src, cacheDir], {
+          remoteUrl: src,
+          auth,
+          allowLoopback,
+          resolveHost,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        await runGitWithAuth(
+          ["--git-dir", cacheDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+          {
+            remoteUrl: src,
+            auth,
+            allowLoopback,
+            resolveHost,
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+        ).catch(() => undefined);
+      }
+
+      // Protect shared object cache against background GC and pruning while alternates depend on it.
+      await gDir(cacheDir, "config", "gc.auto", "0");
+      await gDir(cacheDir, "config", "gc.pruneExpire", "never");
+      return { cacheDir, mirrorKey };
+    });
+  };
+
+  const resolveInspectCommit = async (
+    cacheDir: string,
+    requestedRef: string | undefined,
+    timeoutMs: number,
+  ): Promise<R<{ resolvedBranch?: string; commitSha: string }> | null> => {
+    const rev = async (spec: string) =>
+      (
+        await bareInspectText(cacheDir, ["rev-parse", "--verify", spec], timeoutMs).catch(() => "")
+      ).trim();
+    if (requestedRef && requestedRef !== "HEAD") {
+      for (const [spec, branch] of [
+        [`refs/heads/${requestedRef}^{commit}`, requestedRef],
+        [`refs/remotes/origin/${requestedRef}^{commit}`, requestedRef],
+        [`refs/tags/${requestedRef}^{commit}`, undefined],
+        [
+          `${requestedRef}^{commit}`,
+          requestedRef.startsWith("refs/heads/") ? requestedRef.slice(11) : undefined,
+        ],
+      ] as const) {
+        const sha = await rev(spec);
+        if (sha) return { ...(branch ? { resolvedBranch: branch } : {}), commitSha: sha };
+      }
+      return null;
+    }
+    const sym = (
+      await bareInspectText(cacheDir, ["symbolic-ref", "HEAD"], timeoutMs).catch(() => "")
+    ).trim();
+    if (sym.startsWith("refs/heads/")) {
+      const sha = await rev(`${sym}^{commit}`);
+      if (sha) return { resolvedBranch: sym.slice(11), commitSha: sha };
+    }
+    for (const b of ["main", "master"]) {
+      const sha = await rev(`refs/heads/${b}^{commit}`);
+      if (sha) return { resolvedBranch: b, commitSha: sha };
+    }
+    const first = (
+      await bareInspectText(
+        cacheDir,
+        ["for-each-ref", "--count=1", "--format=%(refname) %(objectname)", "refs/heads/"],
+        timeoutMs,
+      ).catch(() => "")
+    ).trim();
+    const sp = first.indexOf(" ");
+    if (sp > 0 && first.startsWith("refs/heads/")) {
+      return { resolvedBranch: first.slice(11, sp), commitSha: first.slice(sp + 1).trim() };
+    }
+    const detached = await rev("HEAD^{commit}");
+    return detached ? { commitSha: detached } : null;
+  };
+
+  const inspectRepositoryTreeAndFiles = async (
+    req: InspectRepositoryRequest,
+  ): Promise<InspectRepositoryResult> => {
+    const repoUrl = req.repoUrl.trim();
+    const allowLoopback = req.allowLoopback ?? opts.allowLoopback;
+    const resolveHost = req.resolveHost ?? opts.resolveHost;
+    const timeoutMs =
+      req.timeoutMs && req.timeoutMs > 0 ? Math.trunc(req.timeoutMs) : INSPECT_REPO_TIMEOUT_MS;
+    await assertInspectNetPolicy(repoUrl, {
+      offlineMode: req.offlineMode,
+      allowLoopback,
+      resolveHost,
+    });
+
+    const rawRef = req.ref?.trim();
+    const validRef = rawRef ? validateGitRef(rawRef) : null;
+    if (validRef && !validRef.ok) throw valE(validRef.error);
+    const cleanRef = validRef?.ok ? validRef.ref : undefined;
+
+    const rawPaths = req.paths ?? [];
+    if (rawPaths.length > 10) throw valE("At most 10 paths may be inspected per request.");
+    const validatedPaths = rawPaths.map((p) => {
+      const cp = validateInspectRepoPath(p);
+      if (!cp.ok) throw valE(cp.error);
+      return cp.path;
+    });
+
+    const maxFiles =
+      req.maxFiles === undefined ? 100 : Math.min(Math.max(1, Math.trunc(req.maxFiles)), 200);
+    const maxBytes =
+      req.maxBytesPerFile === undefined
+        ? 8_192
+        : Math.min(Math.max(256, Math.trunc(req.maxBytesPerFile)), 16_384);
+
+    let cacheDir: string;
+    try {
+      cacheDir = (
+        await syncUpstreamCache(repoUrl, {
+          gitCredentialId: req.gitCredentialId,
+          allowLoopback,
+          resolveHost,
+          timeoutMs,
+        })
+      ).cacheDir;
+    } catch (err) {
+      if (isThermiteError(err) && ["VALIDATION_ERROR", "FORBIDDEN", "NOT_FOUND"].includes(err.code))
+        throw err;
+      return {
+        ok: false,
+        totalFiles: 0,
+        treeTruncated: false,
+        files: [],
+        snippets: [],
+        warnings: [scrubGitOutput(err instanceof Error ? err.message : String(err))],
+      };
     }
 
-    // Protect shared object cache against background GC and pruning while alternates depend on it.
-    await gDir(cacheDir, "config", "gc.auto", "0");
-    await gDir(cacheDir, "config", "gc.pruneExpire", "never");
-    return { cacheDir, mirrorKey };
+    const resolvedCommit = await resolveInspectCommit(cacheDir, cleanRef, timeoutMs);
+    if (!resolvedCommit) {
+      return {
+        ok: false,
+        totalFiles: 0,
+        treeTruncated: false,
+        files: [],
+        snippets: [],
+        warnings: [
+          cleanRef
+            ? `Ref "${cleanRef}" was not found in repository.`
+            : "Repository has no commits to inspect.",
+        ],
+      };
+    }
+
+    const { resolvedBranch, commitSha } = resolvedCommit;
+    const entries = parseLsTreeLongZ(
+      await bareInspectText(cacheDir, ["ls-tree", "-r", "-l", "-z", commitSha], timeoutMs),
+    );
+    const treeMap = new Map<string, TreeEnt>();
+    const dirs = new Set<string>();
+    const blobPaths: string[] = [];
+    for (const e of entries) {
+      treeMap.set(e.path, e);
+      if (e.type === "blob") blobPaths.push(e.path);
+      const segs = e.path.split("/");
+      for (let i = 1; i < segs.length; i += 1) dirs.add(segs.slice(0, i).join("/"));
+    }
+    blobPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    const snippets: InspectRepositorySnippet[] = [];
+    const warnings: string[] = [];
+    let totalBytes = 0;
+    let hitCap = false;
+    for (const reqPath of validatedPaths) {
+      const res = await resolveInspectBlob(cacheDir, commitSha, reqPath, treeMap, dirs, timeoutMs);
+      if (!res.ok) {
+        snippets.push({ path: reqPath, error: res.error });
+        if (res.symlinkEscape)
+          warnings.push(`Blocked symlink escape on "${reqPath}": ${res.error}`);
+        continue;
+      }
+      const { entry, resolvedPath } = res;
+      const sz = entry.sizeBytes !== undefined ? { sizeBytes: entry.sizeBytes } : {};
+      const rem = INSPECT_REPO_MAX_TOTAL_SNIPPET_BYTES - totalBytes;
+      if (rem <= 0) {
+        hitCap = true;
+        snippets.push({
+          path: reqPath,
+          truncated: true,
+          ...sz,
+          error: "Total snippet payload cap (32 KiB) reached.",
+        });
+        continue;
+      }
+      const cap = Math.min(maxBytes, rem);
+      const probeMax = Math.max(cap, 8_192);
+      const blob = await readBareBlob(
+        cacheDir,
+        `${commitSha}:${resolvedPath}`,
+        probeMax + 1,
+        timeoutMs,
+      );
+      if (blob.bytes.subarray(0, Math.min(blob.bytes.length, probeMax)).includes(0)) {
+        snippets.push({ path: reqPath, binary: true, ...sz });
+        continue;
+      }
+      const dec = decodeUtf8Bounded(blob.bytes, cap);
+      const used = Buffer.byteLength(dec.text, "utf8");
+      totalBytes += used;
+      const truncated =
+        dec.truncated ||
+        blob.truncatedByRead ||
+        (entry.sizeBytes !== undefined && entry.sizeBytes > used);
+      if (truncated && cap < maxBytes) hitCap = true;
+      snippets.push({ path: reqPath, content: dec.text, truncated, binary: false, ...sz });
+    }
+    if (hitCap)
+      warnings.push(
+        "Total snippet payload reached the 32 KiB cap; remaining snippet content was truncated or skipped.",
+      );
+    return {
+      ok: true,
+      ...(resolvedBranch ? { resolvedBranch } : {}),
+      commitSha,
+      totalFiles: blobPaths.length,
+      treeTruncated: blobPaths.length > maxFiles,
+      files: blobPaths.slice(0, maxFiles),
+      snippets,
+      warnings,
+    };
   };
 
   const ensureAlternatesRunRepo = async (
@@ -1443,6 +2032,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       return cacheDir;
     },
     initManagedRunRepo,
+    inspectRepositoryTreeAndFiles,
     ensureInternalMirrorRunRepo(runId: string, src: string, mirrorOpts?: EnsureRunMirrorOptions) {
       return ensureAlternatesRunRepo("internal_mirror", runId, src, mirrorOpts);
     },
@@ -1722,4 +2312,17 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
         .filter(Boolean);
     },
   };
+}
+
+export function inspectRepositoryTreeAndFiles(
+  opts: InspectRepositoryStandaloneOptions,
+): Promise<InspectRepositoryResult> {
+  const manager = createWorktreeManager({
+    mirrorsDir: opts.mirrorsDir,
+    worktreesDir: opts.worktreesDir ?? path.join(opts.mirrorsDir, "_unused_worktrees"),
+    resolveAuth: opts.resolveAuth,
+    allowLoopback: opts.allowLoopback,
+    resolveHost: opts.resolveHost,
+  });
+  return manager.inspectRepositoryTreeAndFiles(opts);
 }

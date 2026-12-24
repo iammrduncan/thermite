@@ -47,10 +47,11 @@ describe("Core UI additive seams for home.main, shell.corner, and plugin bridge"
     await vite?.close();
   });
 
-  it("exposes home.main as the 13th slot and falls back verbatim to built-in HomeView when unregistered or via renderDefault()", () => {
-    assert.equal(PLUGIN_UI_SLOTS.length, 13);
+  it("exposes home.main and campaign.guided in PLUGIN_UI_SLOTS and falls back verbatim to built-in HomeView when unregistered or via renderDefault()", () => {
+    assert.equal(PLUGIN_UI_SLOTS.length, 14);
     assert.ok(PLUGIN_UI_SLOTS.includes("home.main"));
-    assert.equal(pluginBridgeMod.PLUGIN_UI_SLOTS.length, 13);
+    assert.ok(PLUGIN_UI_SLOTS.includes("campaign.guided"));
+    assert.equal(pluginBridgeMod.PLUGIN_UI_SLOTS.length, 14);
     assert.equal(pluginBridgeMod.getSlots("home.main").length, 0);
 
     // 1. Unregistered home.main renders the built-in HomeView workbench

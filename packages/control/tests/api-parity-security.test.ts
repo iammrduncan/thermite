@@ -273,6 +273,7 @@ test("promoted CORE_ACTIONS parity: REST + ThermiteClient + MCP + 202/cache-cont
     assert.equal(ownerTools.size, CORE_ACTIONS.length);
     for (const roTool of [
       "campaigns_list",
+      "campaigns_inspect_repo",
       "events_list",
       "attempts_diff",
       "attempts_logs",

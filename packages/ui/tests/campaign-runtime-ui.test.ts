@@ -24,13 +24,13 @@ import {
 } from "../src/app/campaign-draft.ts";
 
 describe("Campaign runtime draft & YAML round-trip", () => {
-  it("defaults runtime.bootstrap to true inside Advanced with empty manual dockerfile_inline", () => {
-    assert.equal(INITIAL_RUNTIME_DRAFT.bootstrap, true);
+  it("defaults runtime.bootstrap to false inside Advanced (honest manual launch) while round-tripping explicit opt-in bootstrap", () => {
+    assert.equal(INITIAL_RUNTIME_DRAFT.bootstrap, false);
     assert.equal(INITIAL_RUNTIME_DRAFT.dockerfileInline, "");
     assert.equal(INITIAL_RUNTIME_DRAFT.tmpfsMb, "512");
     assert.equal(INITIAL_RUNTIME_DRAFT.maxProcs, "1024");
     assert.equal(INITIAL_RUNTIME_DRAFT.tmpfsExec, false);
-    assert.equal(summarizeRuntimeDraft(INITIAL_DRAFT.runtime), "Runtime: Auto (Bootstrap)");
+    assert.equal(summarizeRuntimeDraft(INITIAL_DRAFT.runtime), "Runtime: Default");
 
     const guidedDraft = {
       ...INITIAL_DRAFT,

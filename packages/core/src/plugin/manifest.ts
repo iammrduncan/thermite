@@ -14,6 +14,7 @@ const S3 = [
   "compute.machine.summary",
   "compute.machine.detail",
   "campaign.advanced.section",
+  "campaign.guided",
 ] as const;
 export const PLUGIN_UI_SLOTS = [...S1, ...S2, ...S3] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];

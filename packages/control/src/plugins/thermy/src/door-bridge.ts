@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ActionDef, DoorExecutor } from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import {
   type Capability,
@@ -16,6 +17,7 @@ import {
   assertSafePublicHttpsUrl,
   type SafePublicHttpsUrlOptions,
 } from "../../../providers/ssrf.ts";
+import type { ThermyCampaignSetupMeta, ThermySurface } from "./backend.ts";
 
 export const THERMY_AGENT_PRINCIPAL_ID = "agent:thermy" as const;
 
@@ -122,6 +124,34 @@ const UI_CONFIG_SECTIONS = [
   "git",
 ] as const;
 
+export const GuidedCampaignDraftPatchSchema = z
+  .object({
+    yaml: z.string().min(1).max(65_536),
+    name: z.string().trim().min(1).max(160).optional(),
+    repoUrl: z.string().trim().max(2048).optional(),
+    gitCredentialId: z.string().trim().max(128).optional(),
+    live: z.boolean().optional(),
+    summary: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const CampaignDraftUpdateInputSchema = GuidedCampaignDraftPatchSchema.extend({
+  machineIds: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+}).strict();
+
+export const OpenCampaignSetupInputSchema = z
+  .object({
+    path: z.enum(["guided", "template-guided", "thermy", "template-thermy"]).optional(),
+    templateId: z.string().trim().min(1).max(128).optional(),
+    prompt: z.string().trim().min(1).max(4000).optional(),
+    repoUrl: z.string().trim().min(1).max(2048).optional(),
+  })
+  .strict();
+
+export type GuidedCampaignDraftPatch = z.infer<typeof GuidedCampaignDraftPatchSchema>;
+export type CampaignDraftUpdateInput = z.infer<typeof CampaignDraftUpdateInputSchema>;
+export type OpenCampaignSetupInput = z.infer<typeof OpenCampaignSetupInputSchema>;
+
 const UiNavigationCommandSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -173,9 +203,51 @@ const UiNavigationCommandSchema = z.discriminatedUnion("kind", [
       section: z.enum(UI_CONFIG_SECTIONS).optional(),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal("campaign_setup.apply_draft"),
+      patch: GuidedCampaignDraftPatchSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("campaign_setup.open"),
+      path: z.enum(["guided", "template-guided", "thermy", "template-thermy"]),
+      templateId: z.string().trim().min(1).max(128).optional(),
+      prompt: z.string().trim().min(1).max(4000).optional(),
+      repoUrl: z.string().trim().min(1).max(2048).optional(),
+    })
+    .strict(),
 ]);
 
 export type ThermyUiNavigationCommand = z.infer<typeof UiNavigationCommandSchema>;
+
+export type ThermyCampaignDraftUpdateResult = Readonly<{
+  ok: boolean;
+  applied?: boolean;
+  offline?: boolean;
+  stage?: "surface" | "policy" | "input" | "yaml_validation" | "dry_run" | "dispatch";
+  mode?: string;
+  name?: string;
+  errors?: readonly string[];
+  warnings?: readonly string[];
+  dryRun?: unknown;
+  reason?: string;
+  error?: string;
+  view?: Readonly<Record<string, unknown>>;
+  visibleSummary?: string;
+}>;
+
+export type ThermyOpenCampaignSetupResult = Readonly<{
+  ok: boolean;
+  offline?: boolean;
+  path?: "guided" | "template-guided";
+  templateId?: string;
+  reason?: string;
+  error?: string;
+  view?: Readonly<Record<string, unknown>>;
+  visibleSummary?: string;
+}>;
 
 export type ThermyUiCommandDispatchResult = Readonly<{
   ok: boolean;
@@ -372,7 +444,7 @@ export type ThermyDoorBridgeOptions = Readonly<{
 export type ThermyScreenSnapshot = Readonly<{
   path: string;
   label?: string;
-  surface?: "corner" | "workbench" | "home" | "inbox";
+  surface?: ThermySurface;
   runId?: string;
   campaignId?: string;
   campaignName?: string;
@@ -381,6 +453,7 @@ export type ThermyScreenSnapshot = Readonly<{
   screenSummary?: string;
   clientId?: string;
   view?: Readonly<Record<string, unknown>>;
+  campaignSetup?: ThermyCampaignSetupMeta;
   capturedAt: string;
 }>;
 
@@ -415,6 +488,16 @@ export type ThermyDoorBridge = Readonly<{
     rawCommand: unknown,
     opts?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<ThermyUiCommandDispatchResult>;
+  applyCampaignDraftUpdate(
+    ctx: ThermyToolCallContext,
+    rawInput: unknown,
+    opts?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<ThermyCampaignDraftUpdateResult>;
+  openCampaignSetup(
+    ctx: ThermyToolCallContext,
+    rawInput: unknown,
+    opts?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<ThermyOpenCampaignSetupResult>;
   resolveUiCommandResult(ownerPrincipalId: string, result: ThermyUiCommandResultInput): void;
   hasWebTools(): boolean;
   hasAction(actionName: string): boolean;
@@ -741,16 +824,19 @@ function isActionExposedToThermy(
   return checkPolicyAccess(baseGrant, action.capability, nowMs, mOpts).ok;
 }
 
+export const UNTRUSTED_ACTIONS: ReadonlySet<string> = new Set([
+  "campaigns.inspect_repo",
+  "kb.search",
+  "kb.item_get",
+  "attempts.logs",
+  "attempts.diff",
+  "attempts.artifact_get",
+  "llm_requests.get",
+  "runs.bootstrap_log",
+]);
+
 export function isUntrustedDataAction(actionName: string): boolean {
-  if (
-    actionName === "kb.search" ||
-    actionName === "kb.item_get" ||
-    actionName === "attempts.logs" ||
-    actionName === "attempts.diff" ||
-    actionName === "attempts.artifact_get" ||
-    actionName === "llm_requests.get" ||
-    actionName === "runs.bootstrap_log"
-  ) {
+  if (UNTRUSTED_ACTIONS.has(actionName)) {
     return true;
   }
   return actionName.startsWith("logs.") || actionName.startsWith("web.");
@@ -951,8 +1037,43 @@ function trimObjectToBudget(
     }
   }
 
+  // Trim large `snippets[].content` entries (e.g. `campaigns.inspect_repo`) before dropping entries.
+  if (Array.isArray(copy.snippets) && copy.snippets.length > 0) {
+    let changed = false;
+    const perSnippetMax = Math.max(
+      512,
+      Math.floor((maxBytes - 4_096) / Math.max(1, copy.snippets.length)),
+    );
+    copy.snippets = copy.snippets.map((entry) => {
+      if (
+        isPlainObj(entry) &&
+        typeof entry.content === "string" &&
+        entry.content.length > perSnippetMax
+      ) {
+        changed = true;
+        return {
+          ...entry,
+          content: safeUtf16Slice(entry.content, perSnippetMax),
+          truncated: true,
+        };
+      }
+      return entry;
+    });
+    if (changed) {
+      copy.truncated = true;
+      copy.totalChars = totalChars;
+      copy.hint =
+        "Repository snippet content truncated to 20 KiB bridge budget; request fewer paths or lower maxBytesPerFile.";
+      if (Buffer.byteLength(JSON.stringify(copy), "utf8") <= maxBytes) {
+        return copy;
+      }
+    }
+  }
+
   // 2. Trim large array payloads cleanly while keeping metadata.
   const arrayKeys = [
+    "snippets",
+    "files",
     "entries",
     "hits",
     "attempts",
@@ -1416,12 +1537,14 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         if (!set || set.size === 0) {
           activeTurnsBySession.delete(ctx.sessionId);
           sessionGrants.delete(ctx.sessionId);
+          sessionClients.delete(ctx.sessionId);
         }
       } else if (ctx.messageId) {
         for (const [sid, set] of activeTurnsBySession.entries()) {
           if (set.delete(ctx.messageId) && set.size === 0) {
             activeTurnsBySession.delete(sid);
             sessionGrants.delete(sid);
+            sessionClients.delete(sid);
           }
         }
       }
@@ -1433,12 +1556,14 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         if (!set || set.size === 0) {
           activeTurnsByBot.delete(ctx.botId);
           botGrants.delete(ctx.botId);
+          botClients.delete(ctx.botId);
         }
       } else if (ctx.messageId) {
         for (const [bid, set] of activeTurnsByBot.entries()) {
           if (set.delete(ctx.messageId) && set.size === 0) {
             activeTurnsByBot.delete(bid);
             botGrants.delete(bid);
+            botClients.delete(bid);
           }
         }
       }
@@ -1573,6 +1698,17 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
         return { ok: false, error: validated.error };
       }
 
+      if (validated.command.kind === "campaign_setup.apply_draft") {
+        const snap = getScreenContext(ctx);
+        if (snap?.surface !== "campaign_setup") {
+          return {
+            ok: false,
+            error:
+              'campaign_setup.apply_draft is only allowed when active surface is "campaign_setup".',
+          };
+        }
+      }
+
       const callerGrant = resolveBoundGrant(ctx);
       if (!callerGrant) {
         return { ok: false, error: "No active caller PolicyGrant bound for navigation." };
@@ -1684,6 +1820,205 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
           });
         }
       });
+    },
+    async applyCampaignDraftUpdate(ctx, rawInput, dispatchOpts) {
+      const screen = getScreenContext(ctx);
+      if (screen?.surface !== "campaign_setup") {
+        return {
+          ok: false,
+          stage: "surface",
+          error:
+            'thermite_campaign_draft_update is only available inside Campaign Setup (surface="campaign_setup"). Use thermite_open_campaign_setup to open the guided Campaign Studio first.',
+        };
+      }
+
+      const clientBinding = resolveTurnClient(ctx);
+      if (!clientBinding) {
+        return {
+          ok: false,
+          offline: true,
+          stage: "dispatch",
+          reason: "No live Thermite browser tab is attached to this Campaign Setup session.",
+        };
+      }
+
+      const callerGrant = resolveBoundGrant(ctx);
+      if (!callerGrant) {
+        return {
+          ok: false,
+          stage: "policy",
+          error: "No active caller PolicyGrant bound for campaign draft update.",
+        };
+      }
+      const installedPluginPrefixes = opts.resolveInstalledPluginPrefixes?.();
+      const mOpts = installedPluginPrefixes ? { installedPluginPrefixes } : undefined;
+      const effectiveGrant = getEffectiveGrant(callerGrant);
+      const capCheck = checkPolicyAccess(effectiveGrant, "runs:read", now(), mOpts);
+      if (!capCheck.ok) {
+        return {
+          ok: false,
+          stage: "policy",
+          error: `Campaign draft update denied (runs:read required): ${capCheck.reason}`,
+        };
+      }
+
+      const parsedInput = CampaignDraftUpdateInputSchema.safeParse(rawInput);
+      if (!parsedInput.success) {
+        const errors = parsedInput.error.issues.map(
+          (i) => `${i.path.length ? `${i.path.join(".")}: ` : ""}${i.message}`,
+        );
+        return {
+          ok: false,
+          stage: "input",
+          errors,
+          error: errors.join("; ") || "Invalid campaign draft update input.",
+        };
+      }
+
+      const data = parsedInput.data;
+      const yamlCheck = parseCampaignYaml(data.yaml, { strict: true });
+      if (!yamlCheck.valid || yamlCheck.errors.length > 0 || !yamlCheck.manifest) {
+        const errors = yamlCheck.errors.length > 0 ? yamlCheck.errors : ["Invalid campaign YAML."];
+        return {
+          ok: false,
+          stage: "yaml_validation",
+          mode: yamlCheck.mode,
+          errors,
+          ...(yamlCheck.warnings.length ? { warnings: yamlCheck.warnings } : {}),
+          error: `Campaign YAML validation failed: ${errors.join("; ")}`,
+        };
+      }
+
+      const effectiveRepoUrl =
+        data.repoUrl !== undefined ? data.repoUrl : (yamlCheck.manifest.repo ?? "");
+      let dryRunResult: Record<string, unknown> | undefined;
+      if (this.hasAction("campaigns.dry_run")) {
+        try {
+          const rawDry = await executeAction(
+            "campaigns.dry_run",
+            {
+              yaml: data.yaml,
+              ...(data.machineIds?.length ? { machineIds: data.machineIds } : {}),
+              ...(effectiveRepoUrl ? { repoUrl: effectiveRepoUrl } : {}),
+              ...(effectiveRepoUrl && data.gitCredentialId
+                ? { gitCredentialId: data.gitCredentialId }
+                : {}),
+            },
+            callerGrant,
+          );
+          if (isPlainObj(rawDry)) {
+            dryRunResult = rawDry;
+            const dryErrors = Array.isArray(rawDry.errors)
+              ? rawDry.errors.filter((e): e is string => typeof e === "string" && e.length > 0)
+              : [];
+            const dryWarnings = Array.isArray(rawDry.warnings)
+              ? rawDry.warnings.filter((w): w is string => typeof w === "string" && w.length > 0)
+              : [];
+            if (rawDry.valid === false || dryErrors.length > 0) {
+              const errList = dryErrors.length > 0 ? dryErrors : ["Campaign dry-run failed."];
+              return {
+                ok: false,
+                stage: "dry_run",
+                mode: yamlCheck.mode,
+                errors: errList,
+                ...(dryWarnings.length ? { warnings: dryWarnings } : {}),
+                dryRun: rawDry,
+                error: `Campaign dry-run failed: ${errList.join("; ")}`,
+              };
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            stage: "dry_run",
+            mode: yamlCheck.mode,
+            errors: [msg],
+            error: `Campaign dry-run error: ${msg}`,
+          };
+        }
+      }
+
+      const resolvedName = data.name ?? yamlCheck.manifest.name;
+      const patch: GuidedCampaignDraftPatch = {
+        yaml: data.yaml,
+        ...(resolvedName ? { name: resolvedName } : {}),
+        ...(data.repoUrl !== undefined ? { repoUrl: data.repoUrl } : {}),
+        ...(data.gitCredentialId !== undefined ? { gitCredentialId: data.gitCredentialId } : {}),
+        ...(data.live !== undefined ? { live: data.live } : {}),
+        ...(data.summary ? { summary: data.summary } : {}),
+      };
+
+      const uiRes = await this.dispatchUiCommand(
+        ctx,
+        { kind: "campaign_setup.apply_draft", patch },
+        dispatchOpts,
+      );
+      if (!uiRes.ok) {
+        return {
+          ok: false,
+          stage: "dispatch",
+          ...(uiRes.offline ? { offline: true } : {}),
+          ...(uiRes.reason ? { reason: uiRes.reason } : {}),
+          ...(uiRes.error ? { error: uiRes.error } : {}),
+          ...(dryRunResult ? { dryRun: dryRunResult } : {}),
+        };
+      }
+
+      const combinedWarnings = [
+        ...yamlCheck.warnings,
+        ...(Array.isArray(dryRunResult?.warnings)
+          ? dryRunResult.warnings.filter(
+              (w): w is string => typeof w === "string" && !yamlCheck.warnings.includes(w),
+            )
+          : []),
+      ];
+
+      return {
+        ok: true,
+        applied: true,
+        mode: yamlCheck.mode,
+        ...(resolvedName ? { name: resolvedName } : {}),
+        ...(combinedWarnings.length ? { warnings: combinedWarnings } : {}),
+        ...(dryRunResult ? { dryRun: dryRunResult } : {}),
+        ...(uiRes.view ? { view: uiRes.view } : {}),
+        ...(uiRes.visibleSummary ? { visibleSummary: uiRes.visibleSummary } : {}),
+      };
+    },
+    async openCampaignSetup(ctx, rawInput, dispatchOpts) {
+      const parsed = OpenCampaignSetupInputSchema.safeParse(rawInput ?? {});
+      if (!parsed.success) {
+        const msg = parsed.error.issues
+          .map((i) => `${i.path.length ? `${i.path.join(".")}: ` : ""}${i.message}`)
+          .join("; ");
+        return { ok: false, error: msg || "Invalid campaign setup navigation input." };
+      }
+      const raw = parsed.data;
+      const normalizedPath: "guided" | "template-guided" =
+        raw.path === "template-guided" || raw.path === "template-thermy"
+          ? "template-guided"
+          : raw.path === "guided" || raw.path === "thermy"
+            ? "guided"
+            : raw.templateId
+              ? "template-guided"
+              : "guided";
+
+      const uiRes = await this.dispatchUiCommand(
+        ctx,
+        {
+          kind: "campaign_setup.open",
+          path: normalizedPath,
+          ...(raw.templateId ? { templateId: raw.templateId } : {}),
+          ...(raw.prompt ? { prompt: raw.prompt } : {}),
+          ...(raw.repoUrl ? { repoUrl: raw.repoUrl } : {}),
+        },
+        dispatchOpts,
+      );
+      return {
+        ...uiRes,
+        path: normalizedPath,
+        ...(raw.templateId ? { templateId: raw.templateId } : {}),
+      };
     },
     resolveUiCommandResult(ownerPrincipalId, result) {
       const pending = pendingUiCommands.get(result.commandId);
