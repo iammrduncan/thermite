@@ -1,0 +1,155 @@
+---
+title: Configure runtimes and artifacts
+description: Declare campaign container runtimes (image, dockerfile, or dockerfile_inline), use two-phase online prepare and offline execution, pass through GPUs via CDI, and mount read-only host or ML model artifacts.
+diataxis: how-to
+---
+
+Keep your compute runners generic (`git`, `podman`, CDI drivers, and `thermite-runner`) and declare per-campaign compilers, SDKs, GPU libraries, and read-only weights directly inside `thermite.yaml` under `runtime:`.
+
+## Declare a campaign `runtime:` block
+
+Pick at most **one** container source in `runtime:` — `image`, `dockerfile`, or `dockerfile_inline` (mutually exclusive):
+
+- **`image`** — pull a prebuilt OCI image (pin `@sha256:...` digests when runner policy sets `requireDigestPin: true`).
+- **`dockerfile`** — build from a `Dockerfile` inside the campaign repository (Control automatically excludes `runtime.dockerfile` from worker `editable_paths` and builds from the epoch's immutable Judge snapshot). Optional `context` defaults to `"."`.
+- **`dockerfile_inline`** — embed a compact Dockerfile directly in `thermite.yaml` (`<= 16 KiB` UTF-8).
+
+You can also tune container limits (`tmpfs_mb`, `tmpfs_exec`, `max_procs`), non-secret runtime `env`, and read-only `mounts`:
+
+```yaml title="thermite.yaml"
+name: kernel-bench-v1
+mode: goal
+repo: https://github.com/org/kernel-bench.git
+device: cuda
+editable_paths:
+  - src/**
+runtime:
+  dockerfile_inline: |
+    FROM nvidia/cuda:12.9.0-devel-ubuntu24.04
+    RUN apt-get update && apt-get install -y --no-install-recommends python3
+  tmpfs_mb: 1024
+  max_procs: 1024
+  mounts:
+    - { artifact: models/llama-3, target: /models/llama-3, env: MODEL_PATH }
+  env:
+    OPTIMIZE_ARCH: sm_70
+build: zig build -Doptimize=fast
+check: zig build test
+goals:
+  - { id: smoke, run: "python3 bench.py smoke --out $THERMITE_ATTEMPT_ARTIFACTS/smoke.json" }
+  - { id: verify, run: "python3 bench.py verify --dir $THERMITE_ATTEMPT_ARTIFACTS", review: true }
+```
+
+Defaults when omitted: `tmpfs_mb: 512` (`64`–`16384`), `tmpfs_exec: false`, `max_procs: 1024` (`64`–`8192`). Set `tmpfs_exec: true` only when a build tool must execute binaries out of `/tmp`.
+
+### Optional: Let Teacher propose the runtime (`runtime.bootstrap: true`)
+
+Full Manual setup in **Campaigns › New campaign** defaults to `runtime.bootstrap: false` so your declared `runtime:` (or the runner's default container) runs as written. To let Teacher inspect your repository and matched runner capabilities and propose an OCI image or Dockerfile during bootstrap instead, enable **Let bootstrap choose runtime** (`runtime.bootstrap: true`) with an optional `guidance` hint (up to `2,000` characters, for example `"CUDA 12.9 sm_70, Zig 0.14, Python 3.11"`). Review, switch modes, or edit the proposed Dockerfile on the **Bootstrap Confirmation** screen (`thermite runs confirm-bootstrap <runId> --runtime ...`) before any container image builds.
+
+## Run two-phase online prepare and offline execution
+
+Under `--wall container`, runners strictly separate network-enabled preparation from network-isolated candidate and Judge execution:
+
+1. **Phase 1 — Online `prepare_runtime` (zero secrets, zero GPU devices):** Runs on fresh starts, bootstrap confirmation, and Tier 3 runtime edits (with a `30`-minute minimum upfront staging timeout floor). Pulls/inspects `runtime.image`, builds the Judge-snapshotted `Dockerfile` / `dockerfile_inline` into a content-addressed local digest (`localhost/thermite-rt:<hash16>`), and stages pinned `runtime.mounts` while streaming progress to the Run Initialization screen before workers start.
+2. **Phase 2 — Offline execution (`--network=none`):** Every worker build, correctness check, and Judge evaluation runs strictly offline against the pinned `@sha256:...` image digest with `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`.
+
+Under `--wall host` (such as macOS Apple Silicon), container builds are skipped and `runtime.host_env_allowlist` forwards non-secret host environment variables only when also permitted by the runner's local `allowedHostEnv` list in `runner.json`.
+
+## Configure CDI GPU passthrough on Linux runners
+
+Container jobs never mount the host Docker/Podman socket; device plugins pass only leased GPUs into the offline container:
+
+- **NVIDIA CUDA (`device-cuda`, built-in):** Generate the Container Device Interface spec once on the Linux runner host (`join.sh` runs this automatically when invoked with `sudo` and `nvidia-ctk` is installed):
+
+  ```sh
+  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+  ```
+
+- **AMD ROCm (`device-rocm`) and Vulkan (`device-vulkan`):** Join with `--device-plugin device-rocm` or `--device-plugin device-vulkan`, ensure the runner user belongs to the host `video` and `render` groups, and verify `/dev/kfd` or `/dev/dri` readiness with `thermite detect-devices`.
+
+Check **Compute › Machine Detail** to confirm each GPU shows **Ready** before attaching it to a campaign.
+
+## Mount named read-only host artifacts
+
+Campaign manifests never reference arbitrary host filesystem paths. Instead, map logical artifact names on each runner in `/var/lib/thermite/runner/runner.json`:
+
+```json
+{
+  "artifacts": {
+    "models/llama-3": "/srv/artifacts/llama-3",
+    "datasets/imagenet-val": "/srv/datasets/imagenet-val"
+  }
+}
+```
+
+Runners advertise only logical metadata (`name`, `kind`, `sizeBytes`, `available`) to Control. Reference those aliases in `runtime.mounts[]`:
+
+- **`target`** must sit under `/artifacts/`, `/models/`, or `/data/` with no path traversal (`..`).
+- **`env`** (optional, uppercase `ENV_VAR`) injects the mounted container path into job commands.
+- **`optional: true`** allows a job to run if a runner does not advertise that artifact; otherwise `campaigns.dry_run` blocks launch until every target machine has the artifact ready.
+
+All mounts attach `:ro` (read-only) inside the offline execution container.
+
+## Provision pinned weights with `machinelearning-models`
+
+To fetch and cache Hugging Face or direct-URL model weights declaratively with SHA-256 verification instead of copying files onto every runner by hand, enable the optional [`plugins/machinelearning-models`](../../plugins/machinelearning-models/README.md) plugin under **Setup › Plugins**.
+
+### Pin weights directly in `runtime.mounts[]`
+
+Declare `provider: machinelearning-models` alongside the Hugging Face `source`, pinned `revision` commit, `files` glob filter, and `sha256` `digest`:
+
+```yaml title="thermite.yaml"
+name: quant-bench
+mode: hill_climb
+repo: https://github.com/org/quant-bench.git
+device: cuda
+editable_paths:
+  - src/quant.cu
+runtime:
+  image: nvcr.io/nvidia/pytorch:24.10-py3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  mounts:
+    - artifact: ml/qwen2.5-7b-q4
+      target: /models/qwen2.5-7b-q4
+      env: MODEL_PATH
+      provider: machinelearning-models
+      source: "hf:Qwen/Qwen2.5-7B-Instruct-GGUF"
+      revision: "a1b2c3d4e5f60123456789abcdef0123456789ab"
+      files: ["*Q4_K_M*.gguf", "config.json"]
+      digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+build: make quant
+run: ./bench --model "$MODEL_PATH" --out {out}/res.json
+check: ./check.sh {out}/res.json
+score: { metric: tok_s, direction: max }
+```
+
+### Manage runner storage mode and weight cache
+
+The plugin supports two per-machine storage targets (configurable in **Compute › Machine Detail** or via `thermite machines set-artifact-storage`):
+
+- **`container_volume`** *(default for `--wall container`)* — stages verified weights into container-managed `thermite-art-*` volumes isolated from the host filesystem.
+- **`runner_host`** *(default for `--wall host`)* — caches weights on the runner host and can scan local `$HF_HOME`, Ollama, and configured `scanRoots` directories for existing safetensors/GGUF models.
+
+Manage pinned models and prewarm runners from the **Models** sidebar view (`Setup › ML Models`) or via dynamic plugin CLI commands (`thermite plugin ml.models.list`, `resolve`, `pin`, `prewarm`, `verify`, `scan`, `prune`). By default, the ML artifact cache budget is `200 GiB` (separate from the `40 GiB` OCI runtime image cache) with a `10 GiB` minimum free-disk guard.
+
+## Update a runtime mid-run and prune runner caches
+
+Editing `runtime.*` on an active run is a **Tier 3 (Judge)** edit — Control stages the new image or mounts, bumps `judgeEpoch`, and re-baselines cleanly:
+
+```sh
+# Switch an active run to a pinned OCI image digest (Tier 3 edit)
+thermite edit <runId> \
+  --image ghcr.io/org/cuda-env@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --confirm-comparability-break
+
+# Reclaim unused runtime images, build caches, or artifacts without disrupting active jobs
+thermite machines prune-cache <machineId>
+```
+
+You are done when `thermite run thermite.yaml --dry-run` confirms image/artifact readiness on your target machines and Phase 1 preparation completes cleanly at run start.
+
+## Next steps
+
+- [Campaign YAML reference](../reference/campaign-yaml.md) — complete `runtime:` and `build_cache` field schema.
+- [Add a runner](add-a-runner.md) — enroll Linux GPU and Apple Silicon machines.
+- [ML Models plugin README](../../plugins/machinelearning-models/README.md) — full `ml.models.*` action and settings reference.
+- [Security and isolation](../explanation/security-and-isolation.md) — how two-phase container walls and digest pinning protect runners.

@@ -1,0 +1,121 @@
+---
+title: Create a campaign
+description: Author, validate, and launch a campaign against your own repository using Campaign Setup v3 (Thermy guided, Template + Thermy, or Full Manual) or the CLI.
+diataxis: how-to
+---
+
+Create a campaign from the Control Web UI (**Campaigns › New campaign**) or from the `thermite` CLI. Control validates your manifest against your repository and compute pool before starting any worker turns.
+
+## Choose a setup path in the Web UI
+
+Open **Campaigns › New campaign** (`#/campaigns/new`). Step 1 (**Choose setup path**) offers three paths — you can switch between guided setup and the full manual editor at any time (**Edit manually** / **Change path**) without losing your draft:
+
+| Path | Card label | When to use it |
+| --- | --- | --- |
+| **1. Thermy guided** | **Thermy guided setup** (`Guided · 1 click`) | Describe your goal and paste a repository URL. Thermy inspects your repo read-only, checks your online machines, drafts `thermite.yaml`, and runs dry-run checks live. |
+| **2. Template + Thermy** | **Template + Thermy setup** (`Template + AI`) | Pick a starter template from the modal (**Customize with Thermy**), then let Thermy adapt commands, metrics or goals, runtime, and compute allocation to your repository. |
+| **3. Full Manual** | **Template · full manual setup** (`Go it alone`) | Pick a template (**Configure manually**), **Start blank**, or paste raw `thermite.yaml` directly with no AI setup step. |
+
+### Path 1 & 2: Draft in the Guided Split Studio
+
+1. Click **Start with Thermy** (or **Choose a template** under **Template + Thermy setup**).
+2. In the left chat pane, provide your repository URL (plus a Git credential from **Setup › Git** if the repository is private) and state what you want to optimize, build, or investigate.
+3. Thermy calls `campaigns.inspect_repo` (read-only file tree and bounded text snippets) and inspects your enrolled machines, then updates the right-hand **Live Draft** pane via `thermite_campaign_draft_update` without writing to the database.
+4. Review the parsed fields, `editable_paths`, commands, compute allocation, and dry-run status on the right. Click **Edit manually** if you want to adjust any field directly before launching.
+
+### Path 3: Configure in the Full Manual Editor
+
+1. Click **Choose template or blank** under **Template · full manual setup**, then choose a starter template, **Start blank**, or raw YAML.
+2. Fill in the campaign identity, mode (`hill_climb`, `goal`, or `research`), repository URL, and target `device` pool (`cpu`, `cuda`, `metal`, `rocm`, or `vulkan-gpu`).
+3. Set **`editable_paths`** to the exact files or globs agents are allowed to modify. Keep build/check/benchmark scripts and reference fixtures outside `editable_paths` so agents cannot alter their own grading harness.
+4. Configure **Commands & score** (or **Goals** for `goal` mode; **Topic & questions** for `research` mode).
+5. Expand **Runtime Environment** if your campaign needs a custom OCI image, repo `Dockerfile`, inline Dockerfile, or named `:ro` mounts. Full Manual defaults to **`runtime.bootstrap: false`** (use the runner's default runtime or your explicit `runtime:` block rather than running a Teacher bootstrap container-selection pass). See [Configure runtimes and artifacts](configure-runtimes-and-artifacts.md) for details.
+6. Under **Compute allocation**, attach one or more online machines (`+ Add machine`) and assign CPU, RAM, and GPU slices (`resources.machines[]`). Both the UI and Control block launch if an attached machine is offline, lacks the target device pool, allocates `0` GPUs for a GPU pool, or lacks remaining headroom. *(Research campaigns run on Control and skip runner pool checks.)*
+7. Optionally select per-run models under **Model** (see [Configure models and providers](configure-models-and-providers.md)) and attach readable KB collections or a briefing under **Knowledge & briefing** (see [Use Knowledge Base and web research](use-knowledge-and-web-research.md)).
+
+## Write `thermite.yaml` directly (CLI workflow)
+
+To scaffold a starter manifest in your repository checkout:
+
+```sh
+thermite init --mode hill_climb --name my-kernel
+```
+
+You can also author `thermite.yaml` by hand. The example below optimizes one C kernel while holding the benchmark harness, verification check, accuracy guard, and a hidden test case outside `editable_paths`:
+
+```yaml title="thermite.yaml"
+name: my-kernel
+mode: hill_climb
+repo: https://github.com/org/my-kernel.git
+device: cpu
+editable_paths:
+  - src/kernel.c
+build: cc -O2 -o bench bench.c src/kernel.c
+run: ./bench --size {size} --out {out}/res.json
+check: ./check.sh {out}/res.json
+cases:
+  small: { size: 128 }
+  large: { size: 512 }
+  held: { size: 384, hidden: true }
+score: { metric: time_ms, direction: min, min_effect: 0.02 }
+secondary_metrics:
+  - { metric: peak_mb, direction: min, unit: MiB }
+guards:
+  - { metric: max_err, op: "<=", value: 1e-6, label: "Accuracy guard" }
+git: { onChampion: push, branch: thermite/my-kernel }
+```
+
+### Optional: Objective-first bootstrap
+
+For `hill_climb` or `goal` runs, you can omit `run` (and `goals` in `goal` mode) and supply only `repo` and a plain-English `objective`:
+
+```yaml title="thermite.yaml"
+name: my-kernel
+mode: hill_climb
+repo: https://github.com/org/my-kernel.git
+device: cpu
+objective: "Minimize p99 latency on the benchmark suite without degrading numerical accuracy."
+```
+
+When launched, the run enters `bootstrapping`: Teacher 1 inspects the mirrored repository inside a read-only wall zone and streams progress to the Run Workspace (`GET /v1/runs/:runId/bootstrap/log`). When Teacher submits its proposal, the run enters `awaiting_confirmation` with an editable form and live YAML preview. Review or adjust the commands and runtime, then click **Approve & Start Run** (`thermite runs confirm-bootstrap <runId>`) or **Ask Teacher to revise** (`thermite runs retry-bootstrap <runId>`).
+
+## Dry-run validate before spending tokens
+
+Always validate syntax, `editable_paths`, provider readiness, runtime artifact availability, and matched compute capacity before launching:
+
+```sh
+thermite run thermite.yaml --dry-run
+```
+
+In the Web UI, the **Dry-run** check runs the same `campaigns.dry_run` endpoint (`POST /v1/campaigns/dry-run`) and lists any blocking errors or warnings (for example offline machines, missing `:ro` artifacts, or machine-local `prv_*` IDs in a committed manifest).
+
+Fix any reported issues and repeat the dry run until it reports ready.
+
+## Launch the campaign and retrieve champions
+
+In the Web UI, click **Create & Start Run** (or **Launch** from the Guided Studio). From the CLI:
+
+```sh
+# Create the campaign and start a run
+thermite run thermite.yaml
+
+# Check run status and find the runId
+thermite status
+thermite runs list --json
+```
+
+When `git.onChampion` is `push`, `pr`, or `tag`, Control syncs confirmed champions automatically using your configured Git credential. At any time — including when `git.onChampion` is `none` — you can fetch confirmed commits over Control's authenticated read-only Git Smart HTTP endpoint:
+
+```sh
+thermite pull <runId> --out champion.bundle
+git fetch ./champion.bundle HEAD:refs/heads/thermite-champion
+```
+
+You are done when the run appears in **Campaigns** with a measured baseline and active worker lanes.
+
+## Next steps
+
+- [Campaign YAML reference](../reference/campaign-yaml.md) — full schema for `hill_climb`, `goal`, `research`, guards, and limits.
+- [Campaign modes](../explanation/campaign-modes.md) — choose between `hill_climb`, `goal`, and `research`.
+- [Steer and edit a run](steer-and-edit-a-run.md) — inspect live traces, steer lanes, and adjust configuration after launch.
+- [API, MCP, and CLI reference](../reference/api-mcp-cli.md#campaigns) — `campaigns.*` endpoints and flags.

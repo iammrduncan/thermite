@@ -1,0 +1,120 @@
+---
+title: Steer and edit a run
+description: Watch Live trace, steer active lanes or save persistent rules, edit a running campaign in place across all 4 mutability tiers, switch models mid-run, and recover paused runs.
+diataxis: how-to
+---
+
+Monitor active lanes from the Run Workspace (`#/runs/<runId>`), steer workers without restarting the run, edit campaign settings in place under Control's 4-tier mutability contract, or recover runs paused by path, build, or model errors.
+
+## Monitor lanes in `Live trace`
+
+Open the **Live trace** tab on any active or completed run. The header KPI strip hides on `Live trace` to maximize vertical reading height, and your view toggle persists in browser `localStorage`:
+
+- **Agent view (`Agent`):** Focuses on **one lane or actor at a time** (`lane-1`, `lane-2`, `teacher`, `reviewer`, `auditor`, `combiner`, etc., each with a live status dot — never an interleaved mixed stream). Renders streaming Markdown, single-line tool rows with durations, folded reasoning blocks, and left-aligned `> ...` operator steers. Rehydrates cleanly across page reloads from persisted domain events plus Control's bounded in-memory `RunLiveBuffer` (`25` turns / `256 KiB` per active run) delivered in the initial SSE `snapshot` frame on `GET /v1/runs/:runId/live`.
+- **Events view (`Events`):** Shows a chronological `tail -f` stream with `All` and per-lane/category filters (`Agent`, `Jobs`, `Control`, `KB`, `Needs`, `Machines`), consecutive delta coalescing (`×N`), a 300-row windowed tail (**Show earlier**), and a **Jump to latest** button when scrolled up.
+
+While you are on **Live trace**, the right-hand Inspector drawer deduplicates itself to show only **Diff**; click **Rules** in the topbar to view or dismiss active steering rules in place. On **Summary**, **Attempts**, **Results**, and **Journal**, the Inspector shows read-only **Trace**, **Diff**, **Queue**, and **Steer & rules**.
+
+## Steer lanes live or save persistent rules
+
+Use the bottom-docked steering composer anchored across both **Agent** and **Events** views. Selecting a lane tab in Agent view automatically targets that lane; switch the dropdown to **All lanes** to broadcast across every lane.
+
+- **One-shot live steer (default):** Leave **Keep as active rule** unchecked and press `Enter` (desktop; `Shift+Enter` for a newline) or click **Send**. Control calls `terminal.input` (`POST /v1/runs/:runId/terminal`):
+  - Active lanes receive the message live inside the current turn (`delivery: "live"`).
+  - Idle lanes or paused runs queue the steer for their next turn (`delivery: "queued"`).
+  - Selecting **All lanes** delivers live to active lanes and queues idle lanes. Completed or closed runs reject input with HTTP `409`.
+- **Persistent rule:** Check **Keep as active rule**, choose a kind (**Focus**, **Avoid**, or **Constraint**), and send. Control persists the directive via `runs.directives_mutate` (`POST /v1/runs/:runId/directives`) and resets the checkbox to OFF after saving so subsequent one-shot steers do not accumulate accidentally.
+
+From the CLI:
+
+```sh
+# Send a one-shot steer to one lane (omit --lane-id to target all lanes)
+thermite terminal input --run-id <runId> --lane-id lane-1 \
+  --data "Focus on register tiling next"
+
+# Persist a scoped steering directive
+thermite runs directives-mutate --run-id <runId> \
+  --action add --kind avoid --instruction "Avoid unaligned loads"
+```
+
+## Edit a run in place (`⋯ → Config` and `thermite edit`)
+
+Every run snapshots its own authoritative manifest (`campaignYaml`, `campaignRevision`, `judgeEpoch`, and pinned `repoId`) in `thermite_events`, so editing one run never mutates `thermite_campaigns.yaml` or sibling runs.
+
+Open **`⋯ → Config`** in the Run Workspace topbar — or **`⋯ → Git & Mirror`** to jump directly to Git sync settings, or deep-link `#/runs/<runId>?config=git|paths|commands|limits|yaml|history`. The slide-over drawer offers lossless **Structured**, **Raw YAML**, and **History** tabs (read-only `viewer` grants and `completed`/`closed` runs open an **Overview | YAML | History** inspection drawer).
+
+### Check mutability tiers before editing
+
+Control classifies every edit automatically via `@thermite/core/campaign`:
+
+| Tier | Fields | Comparability & behavior |
+| --- | --- | --- |
+| **Tier 1 (`runtime`)** | `models`, `resources`, `parallelism`, `limits.{maxTurns,maxAttempts,maxDurationMs,maxSpendUsd,maxFailedAttempts}`, `live`, `teacherIntervalMs`, `git.*` | Preserves numerical comparability. Saves immediately; choose **Graceful drain (next attempt)** *(default)* or **Cancel turn & apply now** (aborts only in-flight worker turns, never an active Judge job). |
+| **Tier 2 (`scope`)** | `editable_paths`, `objective` (non-research), `limits.{timeoutMs,memoryMb}`, `score.{minEffect,equivalenceBand,maxBlocks}`, informational metrics, `knowledge` grants/briefings, `extensions`, `requireRemotePush` | Preserves numerical comparability. Saves in one step without bumping `judgeEpoch`. |
+| **Tier 3 (`judge`)** | `build`, `run`, `check`, `score.{metric,direction,scale,deterministic,target}`, `goals`, `guards`, `cases`, `reviewPanel`, `device`, `runtime.*`, `judge.*`, research `topic`/`questions`/`seeds` | Requires `runs:edit_judge` (included in `autonomous_delegate` and `owner`; denied to default `operator` unless granted) and `confirmComparabilityBreak: true` once attempts exist. Bumps `judgeEpoch`, rebuilds the read-only Judge snapshot outside worker worktrees, carries forward champion code, scopes KPI rollups to the new epoch, and runs an Epoch Baseline (1 paired block by default, or 3-block A/A calibration with `--calibrate-aa`). |
+| **Tier 4 (`immutable`)** | `mode`, `repo`, `campaignId`, `repoId`, `knowledge.collectionId`, `base_ref` (after attempts exist) | Cannot be changed in place. Click **`⋯ → Clone as new run`** to start a new run pre-hydrated with your modified YAML. |
+
+### Edit from the CLI
+
+```sh
+# Open $VISUAL / $EDITOR with live --dry-run diff preview and confirmation
+thermite edit <runId>
+
+# Inspect effective YAML, field mutability, and revision history
+thermite runs get-campaign <runId> --json
+
+# Apply a Tier 3 Judge edit from a file (or stdin via --yaml -) with A/A recalibration
+thermite edit <runId> \
+  --yaml updated.yaml \
+  --confirm-comparability-break \
+  --calibrate-aa \
+  --reason "Fix benchmark compiler flags"
+```
+
+## Switch models mid-run
+
+Open **`⋯ → Model`** in the Run Workspace topbar to change the worker, teacher, combiner, reviewer, auditor, or fallback model across any connected provider:
+
+1. Pick the target provider, model, and effort level.
+2. Choose when to apply:
+   - **Apply on next attempt** *(default, `next_attempt`)* — preserves warm prompt caches and lets the current turn finish. Shows an auto-clearing `Next attempt` status strip with **Undo**.
+   - **Cancel turn & apply now** (`apply_now`) — cancels only the in-flight worker turn and restarts immediately on the new model without interrupting any running Judge evaluation.
+
+From the CLI:
+
+```sh
+# Apply on the next attempt (default)
+thermite runs update-config <runId> \
+  --patch '{"models":{"default":{"providerId":"<providerId>","modelId":"claude-sonnet-4-5","effort":"high"}}}'
+
+# Cancel the in-flight worker turn and switch immediately
+thermite runs update-config <runId> \
+  --patch '{"models":{"default":{"modelId":"claude-sonnet-4-5","effort":"xhigh"}}}' \
+  --apply-mode apply_now
+```
+
+## Recover a paused run
+
+When a run pauses on a recoverable configuration or provider error, Control surfaces a targeted recovery banner at the top of the Run Workspace:
+
+- **Disallowed editable paths, `build_loop`, or `invalid_yaml`:** Click **Edit editable paths** in the recovery banner, click **`+ Add <path>`** for the blocked file (or update the command), and click **Save & resume**. Control applies the edit, resolves eligible non-audit blocker needs (never silently dismissing `audit_hold` or `approval` holds), and resumes the run.
+- **Invalid or retired model (`model_not_found`):** Click **Change model** in the recovery banner, pick a valid model, and click **Save & resume**.
+
+To perform the same paused-run path recovery non-interactively from the CLI:
+
+```sh
+thermite edit <runId> \
+  --editable-paths "src/**,build.zig" \
+  --resume \
+  --resolve-blocking-needs \
+  --json
+```
+
+You are done when the run's status returns to active, your revision appears under **`⋯ → Revision history`**, and lanes resume executing under the updated settings.
+
+## Next steps
+
+- [Judging and statistics](../explanation/judging-and-statistics.md) — how Judge epochs preserve comparability after Tier 3 edits.
+- [Configure models and providers](configure-models-and-providers.md) — set defaults and split teacher/advisor roles.
+- [Troubleshoot](troubleshoot.md) — diagnose stuck runs, circuit breakers, and build loops.
+- [API, MCP, and CLI reference](../reference/api-mcp-cli.md#runs) — full `runs.*` and `terminal.input` contracts.

@@ -1,0 +1,114 @@
+---
+title: Use Thermy and Pages
+description: Work with Thermy across Morning Desk Home, Gmail-style Inbox, the ⌘J contextual overlay, bundled $skill playbooks, slash commands, Thermy Pages, Soul override, and permission modes.
+diataxis: how-to
+---
+
+**Thermy** is Thermite Control's bundled AI assistant (`packages/control/src/plugins/thermy/`). Use it to review morning run status, resolve escalated holds from the Inbox, investigate active runs in place with `⌘J` / `Ctrl+J`, draft campaigns, and inspect versioned **Thermy Pages** (Markdown notes and sandboxed HTML artifacts).
+
+*(If Control was installed with `setup.sh --no-thermy` or `THERMITE_DISABLE_THERMY=1`, re-enable Thermy without that flag before following this guide.)*
+
+## Work from Morning Desk Home and the Workbench
+
+- **Morning Desk Home (`#/home`):** Opens with a zero-token deterministic briefing summarizing active runs, open needs, unread Inbox items, and pending permission asks alongside a Blue Flame Thermy composer. Asking about a failing attempt or stalled run triggers read-only tool calls immediately before Thermy replies.
+- **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs.
+
+## Triage holds in the Gmail-style Inbox
+
+Open **Inbox** (`#/plugins/inbox`) to handle `needs` escalations, promotion approvals, audit holds, and breaker pauses in one queue:
+
+1. Filter items with **Inbox**, **Starred**, **Done**, or **All**, or search by campaign or run ID.
+2. Select an item to read the structured evidence, diff/code excerpt, and recommended resolution buttons (**Approve**, **Decline**, **Override**, **Resume**, or **Dismiss**).
+3. Resolve the hold directly with one click, or reply inline (`thermy.inbox_reply`) to open a linked Thermy thread scoped to that Inbox item before deciding.
+4. Batch-archive, star, or mark items read/unread from the list toolbar.
+
+## Use the `⌘J` / `Ctrl+J` contextual overlay
+
+Press **`⌘J`** (macOS) or **`Ctrl+J`** (Linux/Windows) on any Control page to open Thermy alongside your current view:
+
+- **Isolated per-campaign and per-page sessions:** Opening `⌘J` on a run loads that campaign's dedicated overlay thread (`scopeKind: "campaign"`). Non-run views use page-scoped threads (`scopeKind: "page"`). Browsing creates zero empty threads — a session is persisted only when you send your first message.
+- **Pinned streaming across navigation:** If you navigate to another campaign while Thermy is mid-reply, the active stream stays pinned until it finishes and shows an inline **Switch to `<campaign>` thread** button so you never lose an in-flight answer.
+- **Start a clean overlay thread:** Click the **Start fresh thread** button in the overlay header to reset only the active scope without clearing other campaigns or Workbench sessions.
+- **Read-only screen inspection and navigation:** Thermy reads structured view state (`thermite_screen_read`) on Turn 1 and can switch allowlisted read-only Run Workspace tabs (`Summary`, `Live trace`, `Attempts`, `Results`, `Journal`), toggle the Inspector, open an Attempt diff, adjust Attempts/Journal filters, or preview Config sections (`thermite_screen_navigate`) without clicking mutating buttons.
+
+## Invoke bundled `$skill` playbooks
+
+Type `$` (or a leading `/`) in any Thermy composer to autocomplete and load a bundled zero-network `SKILL.md` playbook:
+
+| Playbook | Purpose |
+| --- | --- |
+| `$campaign-setup` | Author, validate, and dry-run `thermite.yaml` campaigns |
+| `$inspect-run` | Fast health and status briefing on active, paused, or finished runs |
+| `$goal-diagnosis` | Triage stalled, build-looping, or non-converging `goal` runs |
+| `$experiment-review` | Scientific audit of candidate diffs, A/A noise, guards, and Inbox holds |
+| `$compute-triage` | Debug runner joins, wall proofs, GPU pools, P2P/overlay links, and quarantine |
+| `$template-guide` | Choose a campaign mode (`hill_climb`, `goal`, `research`) and adapt starter templates |
+| `$kb-research` | Search across Knowledge Base collections, inspect grants, and blend optional web results |
+
+Leading `/<slug>` (for example `/experiment-review`) automatically normalizes into `$<slug>` unless the command is a reserved slash command (`/compact`, `/fresh`). Enable or disable individual bundled playbooks per owner under **Setup › Thermy › Bot plugins**.
+
+## Manage thread context with slash commands and compaction
+
+Type `/` in any Thermy composer (Home, Workbench, or `⌘J` overlay; move with `↑`/`↓`, accept with `Tab` or `Enter`, dismiss with `Esc`):
+
+| Command | Behavior |
+| --- | --- |
+| `/clear [next]` | Start a clean thread with no prior summary in the current scope (optional immediate next message). |
+| `/new [next]` | Alias for `/clear [next]`. |
+| `/fresh [next]` | Roll over into a new thread seeded with a targeted summary of the current conversation. |
+| `/compact [keep]` | Summarize the current thread into a fresh compacted session (the UI rebinds automatically via `session_moved` SSE). |
+| `/stop` | Cancel the active Thermy turn immediately. |
+
+To tune automatic idle compaction, open **Setup › Thermy › General › Compaction** (or call `thermite plugin thermy config-update`):
+
+- **Idle timeout:** defaults to `30` minutes (`0` disables idle compaction; valid range `5`–`1440` minutes).
+- **Minimum tokens:** defaults to `30,000` tokens (`1,000`–`1,000,000`).
+- **Compaction model:** optional `compactProvider` and `compactModel` override via `thermy.config_update`.
+
+## Open and manage Thermy Pages
+
+When Thermy saves a report, comparison table, or interactive visualization, it renders an inline **Saved Page Card** directly in the chat turn and stores it under **Workbench › Library**:
+
+1. Click any inline page card or library item to open the in-app **Page Viewer** dialog.
+2. **Versioned Markdown and sandboxed HTML:**
+   - **Markdown pages (`text/markdown`)** render cleanly in-app with **Copy**, **Download**, and **Delete** controls.
+   - **Interactive HTML pages (`text/html`)** render inside a double-framed sandboxed iframe connected over a bounded `MessageChannel` (`fxpage` protocol) so untrusted page scripts never share Control's origin or cookies.
+3. **Switch or restore versions:** Use the version selector (`v1`, `v2 (latest)`, …) in the viewer toolbar to inspect earlier revisions, and click **Restore v`<n>`** to promote an older version back to latest.
+4. **Approve updated page data:** When Thermy pushes updated structured data to an interactive HTML page, the viewer shows a banner (**"Thermy sent updated data for this page. Allow this version to read it?"**). Click **Allow** to release the snapshot to that specific page version.
+
+## Customize Thermy Soul and instructions
+
+Open **Setup › Thermy › General** to configure Thermy's model, thinking effort, optional daily spend cap, and persona:
+
+1. Expand the collapsed **Thermy Soul** fold.
+2. Enter custom persona instructions (`soulOverride`, preserved across Thermite upgrades) and save.
+3. Click **Reset to default** (or clear the override) at any time to return to Thermite's auto-updating default Blue Flame Soul.
+
+Thermy's bundled offline documentation search (`thermite_docs_search` / `thermite_docs_read`) works with zero network calls, including when Control runs in `offlineMode`.
+
+## Choose a permission mode (`Ask`, `Auto`, `Yolo`)
+
+Thermy runs inside the intersection of your `PolicyGrant` and Thermy's own grant (`callerGrant ∩ thermyGrant`). Read-only lookups run automatically; mutating actions follow the permission mode shown in the composer toolbar or **Setup › Thermy**:
+
+| Mode | Behavior |
+| --- | --- |
+| **`Ask`** *(default)* | Prompts with an inline approval card (**Once**, **Always**, **Deny**, or **Dismiss**) before any mutating tool call. |
+| **`Auto`** | A separate reviewer model checks proposed mutations against your request and asks you only when uncertain. |
+| **`Yolo`** | Executes any action permitted by `callerGrant ∩ thermyGrant` without interactive confirmation. |
+
+Review or delete saved **Always** allow rules under **Setup › Thermy** or via the CLI:
+
+```sh
+thermite plugin thermy permissions --json
+thermite plugin thermy permissions-mode --mode ask
+thermite plugin thermy permissions-rule-delete --rule-id <ruleId>
+```
+
+You are ready when Thermy responds in `⌘J` with live evidence from your active page and your chosen permission mode is active.
+
+## Next steps
+
+- [Create a campaign](create-a-campaign.md) — draft and dry-run campaigns interactively in Guided Studio.
+- [Steer and edit a run](steer-and-edit-a-run.md) — act on Thermy's findings with live steers or in-place config edits.
+- [Security and isolation](../explanation/security-and-isolation.md) — how `callerGrant ∩ thermyGrant`, owner-session routes, and the Pages sandbox work.
+- [Thermy plugin README](../../packages/control/src/plugins/thermy/README.md) — full action list and configuration details.
