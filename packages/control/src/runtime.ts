@@ -230,9 +230,13 @@ import {
   loadPluginFromDisk,
   PLUGIN_SLUG_STRICT_RE,
   parseEnablePluginsEnv,
+  partitionPluginSecretSettings,
   removePluginOverlay,
   resolveEffectivePluginDir,
   resolvePluginsDir,
+  restorePluginSecrets,
+  scrubPlaintextPluginSettingsRow,
+  sealAndStripPluginSecretSettings,
   verifyRegisteredJudges,
 } from "./plugins/loader.ts";
 import {
@@ -9451,6 +9455,11 @@ export async function bootControlRuntime(
     ) => {
       if (!realPluginHost) return null;
       const def = spec.create();
+      const sealed = await sealAndStripPluginSecretSettings({
+        manifest: def.manifest,
+        settings,
+        secrets,
+      });
       const usesSql = Boolean(def.manifest.extensions["com.usethermite"].migrations);
       const pluginSql = usesSql
         ? sql.begin && sql.unsafe
@@ -9458,15 +9467,27 @@ export async function bootControlRuntime(
           : sql
         : undefined;
       const prevJudgeIds = new Set(realPluginHost.judges.keys());
-      await realPluginHost.load({
-        manifest: def.manifest,
-        setup: def.setup,
-        ...(pluginSql ? { sql: pluginSql } : {}),
-        secrets: secrets.forPlugin(def.manifest.name),
-        settings: toStringSettings(settings),
-        log: (...parts: unknown[]) =>
-          log(`[plugin:${def.manifest.name}] ${parts.map(String).join(" ")}`),
-      });
+      try {
+        await realPluginHost.load({
+          manifest: def.manifest,
+          setup: def.setup,
+          ...(pluginSql ? { sql: pluginSql } : {}),
+          secrets: secrets.forPlugin(def.manifest.name),
+          settings: toStringSettings(sealed.publicSettings),
+          log: (...parts: unknown[]) =>
+            log(`[plugin:${def.manifest.name}] ${parts.map(String).join(" ")}`),
+        });
+      } catch (loadErr) {
+        await restorePluginSecrets({
+          pluginName: def.manifest.name,
+          secrets,
+          previousSecrets: sealed.previousSecrets,
+        }).catch(() => {});
+        throw loadErr;
+      }
+      if (sealed.hadSecretKeys) {
+        await scrubPlaintextPluginSettingsRow(sql, def.manifest.name, sealed.publicSettings);
+      }
       await verifyRegisteredJudges(realPluginHost, prevJudgeIds, (...parts) =>
         log(parts.map(String).join(" ")),
       );
@@ -9474,6 +9495,7 @@ export async function bootControlRuntime(
         name: def.manifest.name,
         version: def.manifest.version,
         description: def.manifest.description,
+        persistedSettings: sealed.publicSettings,
       };
     };
 
@@ -9506,7 +9528,7 @@ export async function bootControlRuntime(
       if (realPluginHost.getPlugin(effective.manifest.name)) {
         await realPluginHost.unload(effective.manifest.name);
       }
-      return loadPluginFromDisk({
+      const loaded = await loadPluginFromDisk({
         pluginsDir: effective.pluginsRoot,
         slug,
         sql,
@@ -9515,6 +9537,12 @@ export async function bootControlRuntime(
         settings,
         onLog: log,
       });
+      const activeManifest = realPluginHost.getPlugin(loaded.name) ?? effective.manifest;
+      const { publicSettings } = partitionPluginSecretSettings(activeManifest, settings);
+      return {
+        ...loaded,
+        persistedSettings: publicSettings,
+      };
     };
     const onPluginUninstall = async (pluginName: string) => {
       if (BUNDLED_PLUGINS.get(pluginName)?.core === true) {

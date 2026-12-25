@@ -8,31 +8,48 @@ import {
 import { z } from "zod";
 
 export const DashboardsListInputSchema = z.object({
-  scope: DashboardScopeSchema.optional(),
-  scopeId: z.string().min(1).max(128).optional(),
-  includeBuiltin: z.boolean().optional(),
+  scope: DashboardScopeSchema.optional().describe(
+    "Filter dashboards by visibility scope (workspace, run, or campaign).",
+  ),
+  scopeId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter dashboards attached to this run or campaign scope ID."),
+  includeBuiltin: z
+    .boolean()
+    .optional()
+    .describe("Include built-in read-only starter dashboards (defaults to true)."),
 });
 export type DashboardsListInput = z.output<typeof DashboardsListInputSchema>;
 
 export const DashboardsListOutputSchema = z.object({
-  dashboards: z.array(DashboardSchema),
-  editable: z.boolean(),
+  dashboards: z
+    .array(DashboardSchema)
+    .describe("Built-in and custom telemetry dashboards visible to the caller."),
+  editable: z
+    .boolean()
+    .describe("Whether custom dashboard editing is enabled on this Control instance."),
 });
 export type DashboardsListOutput = z.output<typeof DashboardsListOutputSchema>;
 
 export const DashboardsSaveOutputSchema = z.object({
-  dashboard: DashboardSchema,
+  dashboard: DashboardSchema.describe("Created or updated telemetry dashboard record."),
 });
 export type DashboardsSaveOutput = z.output<typeof DashboardsSaveOutputSchema>;
 
 export const DashboardsDeleteInputSchema = z.object({
-  dashboardId: z.string().regex(DASHBOARD_ID_RE),
+  dashboardId: z
+    .string()
+    .regex(DASHBOARD_ID_RE)
+    .describe("Identifier of the custom telemetry dashboard to delete."),
 });
 export type DashboardsDeleteInput = z.output<typeof DashboardsDeleteInputSchema>;
 
 export const DashboardsDeleteOutputSchema = z.object({
-  deleted: z.literal(true),
-  dashboardId: z.string().regex(DASHBOARD_ID_RE),
+  deleted: z.literal(true).describe("Confirmation that the custom dashboard was deleted."),
+  dashboardId: z.string().regex(DASHBOARD_ID_RE).describe("Deleted dashboard identifier."),
 });
 export type DashboardsDeleteOutput = z.output<typeof DashboardsDeleteOutputSchema>;
 

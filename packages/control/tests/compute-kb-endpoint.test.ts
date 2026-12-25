@@ -943,7 +943,7 @@ test("Runtime multi-machine dispatch: concurrent lanes across resources.machines
             const writeTool = spec.tools.find((t) => t.name === "write_file");
             if (writeTool) {
               await writeTool.execute(
-                { path: "matmul.mjs", content: `export const tag = "${spec.sessionId}";\n` },
+                { path: "src/matmul.mjs", content: `export const tag = "${spec.sessionId}";\n` },
                 { signal: new AbortController().signal, callId: "c1" },
               );
             }

@@ -16,7 +16,7 @@
         {
           "name": "defaultImage",
           "description": "Default container image for RunPod runner pods",
-          "default": "ghcr.io/usethermite/thermite-runner:1.0.0"
+          "default": "ghcr.io/iammrduncan/thermite"
         },
         {
           "name": "cloudType",

@@ -13,6 +13,7 @@ const GSAFE = [...G1, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
 export const MATMUL_CPU_SAMPLE_YAML = `name: matmul-cpu
 mode: hill_climb
 device: cpu
+editable_paths: ["src/matmul.mjs"]
 run: node bench.mjs --size {size} --out {out}/res.json
 check: node check.mjs {out}/res.json
 cases:

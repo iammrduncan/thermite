@@ -5,7 +5,6 @@ import { hostsMatchWithAliases, parseGitRemoteUrl, validateSafeRepoUrl } from "@
 import type { AttemptState, DomainEvent, RunGitMode, RunState } from "@thermite/core/machine";
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
 import { parsePluginManifest } from "@thermite/core/plugin";
-import { z } from "zod";
 import {
   assertSafeGitRemoteHost,
   extractAuthSecrets,
@@ -16,6 +15,7 @@ import {
   scrubGitOutput,
 } from "../../git/exec.ts";
 import type { ResolveProviderHost } from "../../providers/ssrf.ts";
+import { GIT_SYNC_PLUGIN_ACTIONS } from "../bundled-action-specs.ts";
 import * as GT from "./gitea.ts";
 import * as G from "./github.ts";
 import * as GL from "./gitlab.ts";
@@ -25,6 +25,7 @@ export * from "./gitea.ts";
 export * from "./github.ts";
 export * from "./gitlab.ts";
 export * from "./pull.ts";
+export { GIT_SYNC_PLUGIN_ACTIONS };
 
 export type GitForge = "github" | "gitlab" | "gitea";
 
@@ -859,70 +860,10 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       };
     }
 
-    const [s1, str, opt, n0] = [
-      z.string().min(1),
-      z.string(),
-      z.string().optional(),
-      z.number().int().nonnegative(),
-    ];
-    const runGitModeS = z.enum(["remote_push", "internal_mirror", "internal_managed"]).optional();
-    const scope = (i: { runId: string }) => ({ runId: i.runId });
     t.registerActions([
-      definePluginAction(
-        {
-          name: "git-sync.sync_now",
-          summary: "Sync the champion commit of a run according to its git policy.",
-          capability: "git-sync:write",
-          http: { method: "POST", path: "/v1/plugins/git-sync/sync" },
-          input: z.object({ runId: s1, attemptId: s1.optional() }),
-          output: z.object({
-            ok: z.boolean(),
-            mode: runGitModeS,
-            ref: opt,
-            prUrl: opt,
-            error: opt,
-          }),
-          extractScope: scope,
-        },
-        syncChampion,
-      ),
-      definePluginAction(
-        {
-          name: "git-sync.pull_bundle",
-          summary: "Create a full or incremental git bundle for fast thermite pull.",
-          capability: "git-sync:read",
-          http: { method: "POST", path: "/v1/plugins/git-sync/pull" },
-          input: z.object({ runId: s1, sinceCommit: s1.optional(), outputPath: s1 }),
-          output: z.object({ bundlePath: str, commit: str, incremental: z.boolean(), bytes: n0 }),
-          extractScope: scope,
-        },
-        pullRun,
-      ),
-      definePluginAction(
-        {
-          name: "git-sync.push_to_remote",
-          summary:
-            "Push a run's champion, frontier, or branch to an explicit remote repository URL.",
-          capability: "git-sync:write",
-          http: { method: "POST", path: "/v1/plugins/git-sync/push-to-remote" },
-          input: z.object({
-            runId: s1,
-            targetRemoteUrl: s1,
-            branch: s1.optional(),
-            gitCredentialId: s1.optional(),
-          }),
-          output: z.object({
-            ok: z.literal(true),
-            runId: str,
-            remoteUrl: str,
-            ref: str,
-            branch: str,
-            commit: str,
-          }),
-          extractScope: scope,
-        },
-        pushToRemote,
-      ),
+      definePluginAction(GIT_SYNC_PLUGIN_ACTIONS.sync_now, syncChampion),
+      definePluginAction(GIT_SYNC_PLUGIN_ACTIONS.pull_bundle, pullRun),
+      definePluginAction(GIT_SYNC_PLUGIN_ACTIONS.push_to_remote, pushToRemote),
     ]);
     const provided: GitSyncProvidedApi = { syncChampion, pullRun, pushToRemote };
     t.provide(provided);

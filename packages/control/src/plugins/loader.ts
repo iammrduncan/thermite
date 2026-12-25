@@ -260,6 +260,128 @@ function toPluginStringSettings(raw?: Readonly<Record<string, unknown>>): Record
   return out;
 }
 
+/**
+ * Returns the set of setting names declared `secret: true` in a plugin manifest.
+ */
+export function getManifestSecretSettingKeys(
+  manifest: PluginManifest | null | undefined,
+): ReadonlySet<string> {
+  const settings = manifest?.extensions["com.usethermite"].settings;
+  if (!settings || settings.length === 0) return new Set();
+  const keys = new Set<string>();
+  for (const item of settings) {
+    if (item.secret === true) keys.add(item.name);
+  }
+  return keys;
+}
+
+export type PartitionedPluginSettings = Readonly<{
+  publicSettings: Record<string, unknown>;
+  secretEntries: readonly (readonly [string, string | null])[];
+  hadSecretKeys: boolean;
+}>;
+
+/**
+ * Splits plugin settings into non-secret `publicSettings` (safe for `thermite_plugins.settings`
+ * and `t.settings`) and `secret: true` manifest entries to seal into `t.secrets`.
+ * Blank strings or `null` clear the sealed secret (`null`) without leaving plaintext behind.
+ */
+export function partitionPluginSecretSettings(
+  manifest: PluginManifest | null | undefined,
+  settings?: Readonly<Record<string, unknown>>,
+): PartitionedPluginSettings {
+  const secretKeys = getManifestSecretSettingKeys(manifest);
+  const publicSettings: Record<string, unknown> = {};
+  const secretEntries: Array<readonly [string, string | null]> = [];
+  let hadSecretKeys = false;
+  if (!settings) return { publicSettings, secretEntries, hadSecretKeys };
+  for (const [key, val] of Object.entries(settings)) {
+    if (val === undefined) continue;
+    if (secretKeys.has(key)) {
+      hadSecretKeys = true;
+      if (val === null) {
+        secretEntries.push([key, null]);
+      } else {
+        const strVal = typeof val === "string" ? val : JSON.stringify(val);
+        secretEntries.push([key, strVal.trim() === "" ? null : strVal]);
+      }
+    } else {
+      publicSettings[key] = val;
+    }
+  }
+  return { publicSettings, secretEntries, hadSecretKeys };
+}
+
+export type SealPluginSettingsResult = Readonly<{
+  publicSettings: Record<string, unknown>;
+  sealedKeys: readonly string[];
+  clearedKeys: readonly string[];
+  hadSecretKeys: boolean;
+  previousSecrets: ReadonlyMap<string, string | null>;
+}>;
+
+/**
+ * Seals any `secret: true` manifest settings into the plugin's AES-256-GCM `t.secrets` store
+ * and returns stripped non-secret `publicSettings` plus prior secret snapshots for rollback.
+ */
+export async function sealAndStripPluginSecretSettings(
+  opts: Readonly<{
+    manifest: PluginManifest;
+    settings?: Readonly<Record<string, unknown>>;
+    secrets: SecretsStore;
+  }>,
+): Promise<SealPluginSettingsResult> {
+  const { publicSettings, secretEntries, hadSecretKeys } = partitionPluginSecretSettings(
+    opts.manifest,
+    opts.settings,
+  );
+  const sealedKeys: string[] = [];
+  const clearedKeys: string[] = [];
+  const previousSecrets = new Map<string, string | null>();
+  if (secretEntries.length > 0) {
+    const pluginSecrets = opts.secrets.forPlugin(opts.manifest.name);
+    for (const [key, val] of secretEntries) {
+      previousSecrets.set(key, await pluginSecrets.get(key));
+      await pluginSecrets.set(key, val);
+      if (val === null) clearedKeys.push(key);
+      else sealedKeys.push(key);
+    }
+  }
+  return { publicSettings, sealedKeys, clearedKeys, hadSecretKeys, previousSecrets };
+}
+
+export async function restorePluginSecrets(
+  opts: Readonly<{
+    pluginName: string;
+    secrets: SecretsStore;
+    previousSecrets: ReadonlyMap<string, string | null>;
+  }>,
+): Promise<void> {
+  if (opts.previousSecrets.size === 0) return;
+  const pluginSecrets = opts.secrets.forPlugin(opts.pluginName);
+  for (const [key, prev] of opts.previousSecrets) {
+    await pluginSecrets.set(key, prev);
+  }
+}
+
+export async function scrubPlaintextPluginSettingsRow(
+  sql: PluginSql,
+  pluginName: string,
+  publicSettings: Readonly<Record<string, unknown>>,
+): Promise<void> {
+  await sql`
+    UPDATE thermite_plugins
+    SET settings = ${JSON.stringify(publicSettings)}::jsonb
+    WHERE name = ${pluginName}
+  `.catch((err: unknown) => {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code !== "42P01") throw err;
+  });
+}
+
 function resolveInside(rootDir: string, relPath: string, label: string): string {
   const base = resolve(rootDir);
   const full = resolve(base, relPath);
@@ -735,22 +857,40 @@ export async function loadPluginFromDisk(
       }
     : baseSetup;
 
+  const sealed = await sealAndStripPluginSecretSettings({
+    manifest,
+    settings,
+    secrets,
+  });
   const pluginSql = sql.begin && sql.unsafe ? await createPluginSql(sql, manifest.name) : sql;
   const pluginSecrets = secrets.forPlugin(manifest.name);
-  const pluginSettings = toPluginStringSettings(settings);
+  const pluginSettings = toPluginStringSettings(sealed.publicSettings);
   const log = onLog
     ? (...parts: unknown[]) => onLog(`[plugin:${manifest.name}] ${parts.map(String).join(" ")}`)
     : undefined;
 
   const beforeJudges = new Set(pluginHost.judges.keys());
-  await pluginHost.load({
-    manifest,
-    setup,
-    sql: pluginSql,
-    secrets: pluginSecrets,
-    settings: pluginSettings,
-    ...(log ? { log } : {}),
-  });
+  try {
+    await pluginHost.load({
+      manifest,
+      setup,
+      sql: pluginSql,
+      secrets: pluginSecrets,
+      settings: pluginSettings,
+      ...(log ? { log } : {}),
+    });
+  } catch (loadErr) {
+    await restorePluginSecrets({
+      pluginName: manifest.name,
+      secrets,
+      previousSecrets: sealed.previousSecrets,
+    }).catch(() => {});
+    throw loadErr;
+  }
+
+  if (sealed.hadSecretKeys) {
+    await scrubPlaintextPluginSettingsRow(sql, manifest.name, sealed.publicSettings);
+  }
 
   await verifyRegisteredJudges(pluginHost, beforeJudges, log);
 

@@ -70,7 +70,7 @@ export const COMPUTE_RUNPOD_MANIFEST: PluginManifest = parsePluginManifest(
 );
 
 const DEF_URL = "https://api.runpod.io/graphql";
-const DEF_IMG = "ghcr.io/usethermite/thermite-runner:1.0.0";
+const DEF_IMG = "ghcr.io/iammrduncan/thermite";
 const CLOUD_TYPES = new Set<RunPodCloudType>(["SECURE", "COMMUNITY", "ALL"]);
 const GPU_RE = /^[a-zA-Z0-9][a-zA-Z0-9 ._+:-]{0,95}$/;
 const POD_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;

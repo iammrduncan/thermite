@@ -284,6 +284,13 @@ test("compute-runpod loads via PluginHost, waits for async wall probe without de
 
   const deployed = mock.activePods.get("rp-pod-1");
   assert.ok(deployed);
+  assert.equal(
+    COMPUTE_RUNPOD_MANIFEST.extensions["com.usethermite"].settings?.find(
+      (s) => s.name === "defaultImage",
+    )?.default,
+    "ghcr.io/iammrduncan/thermite",
+  );
+  assert.equal(deployed.imageName, "ghcr.io/iammrduncan/thermite");
   assert.equal(deployed.cloudType, "SECURE");
   assert.equal(deployed.gpuCount, 2);
   assert.equal(deployed.ports, "");

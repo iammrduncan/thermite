@@ -3463,7 +3463,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
             if (wr) {
               await wr.execute(
                 {
-                  path: "kernel.mjs",
+                  path: "src/matmul.mjs",
                   content: `// spend turn ${turns}\nexport const v = ${turns};\n`,
                 },
                 { callId: "w-sp", signal: new AbortController().signal },

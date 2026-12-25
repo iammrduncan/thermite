@@ -2,11 +2,21 @@ import { defineAction } from "@thermite/core/api";
 import { z } from "zod";
 import { MAX_ALLOWED_BODY_BYTES, WEB_PROVIDER_IDS } from "./catalog.ts";
 
-export const WebProviderIdSchema = z.enum(WEB_PROVIDER_IDS);
-export const WebCapabilitySchema = z.enum(["search", "fetch", "research"]);
-export const WebCategorySchema = z.enum(["builtin", "ai-native", "serp", "self-hosted"]);
-export const WebAuthKindSchema = z.enum(["none", "free_mcp", "api_key", "endpoint"]);
-export const WebHealthSchema = z.enum(["ready", "unreachable", "untested"]);
+export const WebProviderIdSchema = z
+  .enum(WEB_PROVIDER_IDS)
+  .describe("Supported web search, fetch, or deep-research provider identifier.");
+export const WebCapabilitySchema = z
+  .enum(["search", "fetch", "research"])
+  .describe("Web operation supported by a provider (search, fetch, or research).");
+export const WebCategorySchema = z
+  .enum(["builtin", "ai-native", "serp", "self-hosted"])
+  .describe("Provider category (builtin, ai-native, serp, or self-hosted).");
+export const WebAuthKindSchema = z
+  .enum(["none", "free_mcp", "api_key", "endpoint"])
+  .describe("Authentication mechanism required by the web provider.");
+export const WebHealthSchema = z
+  .enum(["ready", "unreachable", "untested"])
+  .describe("Last recorded health status of the web provider.");
 
 export const WebFallbackAttemptSchema = z.object({
   providerId: WebProviderIdSchema,
@@ -46,106 +56,210 @@ export const WebProviderSummarySchema = z.object({
 });
 
 export const WebStatusOutputSchema = z.object({
-  enabled: z.literal(true),
-  offlineMode: z.boolean(),
-  searchOrder: z.array(WebProviderIdSchema),
-  fetchOrder: z.array(WebProviderIdSchema),
-  activeSearchProviders: z.array(WebProviderIdSchema),
-  activeFetchProviders: z.array(WebProviderIdSchema),
-  parallelFreeEnabled: z.boolean(),
-  allowNonAirGappedWorkers: z.boolean(),
-  maxCallsPerTurn: z.number().int().positive(),
-  requestTimeoutMs: z.number().int().positive(),
-  maxBodyBytes: z.number().int().positive(),
-  allowDomains: z.array(z.string()),
-  blockDomains: z.array(z.string()),
-  providerCount: z.number().int().positive(),
-  configuredCount: z.number().int().nonnegative(),
+  enabled: z.literal(true).describe("Whether the bundled web plugin is active."),
+  offlineMode: z
+    .boolean()
+    .describe("Whether Control offlineMode blocks all outbound web requests."),
+  searchOrder: z
+    .array(WebProviderIdSchema)
+    .describe("Configured provider failover order for search."),
+  fetchOrder: z
+    .array(WebProviderIdSchema)
+    .describe("Configured provider failover order for fetch."),
+  activeSearchProviders: z
+    .array(WebProviderIdSchema)
+    .describe("Enabled and configured search providers currently eligible for failover."),
+  activeFetchProviders: z
+    .array(WebProviderIdSchema)
+    .describe("Enabled and configured fetch providers currently eligible for failover."),
+  parallelFreeEnabled: z
+    .boolean()
+    .describe("Whether the built-in Parallel Free MCP provider is enabled."),
+  allowNonAirGappedWorkers: z
+    .boolean()
+    .describe("Whether non-air-gapped workers may invoke web tools."),
+  maxCallsPerTurn: z
+    .number()
+    .int()
+    .positive()
+    .describe("Maximum web tool calls permitted per agent turn."),
+  requestTimeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .describe("Per-request HTTP timeout in milliseconds."),
+  maxBodyBytes: z
+    .number()
+    .int()
+    .positive()
+    .describe("Maximum downloaded response body size in bytes."),
+  allowDomains: z
+    .array(z.string())
+    .describe("Explicit domain allowlist (empty allows all non-blocked public domains)."),
+  blockDomains: z.array(z.string()).describe("Blocked domain list denied for search and fetch."),
+  providerCount: z.number().int().positive().describe("Total supported web providers in catalog."),
+  configuredCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe("Number of web providers currently configured."),
 });
 
 export const WebProvidersListOutputSchema = z.object({
-  offlineMode: z.boolean(),
-  searchOrder: z.array(WebProviderIdSchema),
-  fetchOrder: z.array(WebProviderIdSchema),
-  parallelFreeEnabled: z.boolean(),
-  allowNonAirGappedWorkers: z.boolean(),
-  maxCallsPerTurn: z.number().int().positive(),
-  requestTimeoutMs: z.number().int().positive(),
-  maxBodyBytes: z.number().int().positive(),
-  allowDomains: z.array(z.string()),
-  blockDomains: z.array(z.string()),
-  providers: z.array(WebProviderSummarySchema),
+  offlineMode: z.boolean().describe("Whether offlineMode currently disables outbound web access."),
+  searchOrder: z.array(WebProviderIdSchema).describe("Configured failover order for web search."),
+  fetchOrder: z.array(WebProviderIdSchema).describe("Configured failover order for web fetch."),
+  parallelFreeEnabled: z.boolean().describe("Whether Parallel Free MCP is enabled."),
+  allowNonAirGappedWorkers: z.boolean().describe("Whether workers may use web search/fetch."),
+  maxCallsPerTurn: z.number().int().positive().describe("Maximum web calls per agent turn."),
+  requestTimeoutMs: z.number().int().positive().describe("Per-request timeout in milliseconds."),
+  maxBodyBytes: z.number().int().positive().describe("Maximum fetched response body bytes."),
+  allowDomains: z.array(z.string()).describe("Allowed domain rules."),
+  blockDomains: z.array(z.string()).describe("Blocked domain rules."),
+  providers: z
+    .array(WebProviderSummarySchema)
+    .describe("All supported web providers with configuration and health state."),
 });
 
 export const WebSearchInputSchema = z.object({
-  query: z.string().trim().min(1).max(512),
-  count: z.number().int().min(1).max(20).optional(),
-  domains: z.array(z.string().trim().min(1).max(255)).max(32).optional(),
-  excludeDomains: z.array(z.string().trim().min(1).max(255)).max(32).optional(),
-  recency: z.enum(["day", "week", "month", "year"]).optional(),
-  topic: z.enum(["general", "news", "academic"]).optional(),
-  provider: WebProviderIdSchema.optional(),
+  query: z.string().trim().min(1).max(512).describe("Search query string."),
+  count: z
+    .number()
+    .int()
+    .min(1)
+    .max(20)
+    .optional()
+    .describe("Maximum number of search results to return (1-20)."),
+  domains: z
+    .array(z.string().trim().min(1).max(255))
+    .max(32)
+    .optional()
+    .describe("Restrict search hits to these hostnames or domains."),
+  excludeDomains: z
+    .array(z.string().trim().min(1).max(255))
+    .max(32)
+    .optional()
+    .describe("Exclude search hits from these hostnames or domains."),
+  recency: z
+    .enum(["day", "week", "month", "year"])
+    .optional()
+    .describe("Optional publication recency window (day, week, month, or year)."),
+  topic: z
+    .enum(["general", "news", "academic"])
+    .optional()
+    .describe("Optional search vertical hint (general, news, or academic)."),
+  provider: WebProviderIdSchema.optional().describe(
+    "Pin a specific configured search provider instead of following searchOrder.",
+  ),
 });
 
 export const WebSearchOutputSchema = z.object({
-  notice: z.string(),
-  query: z.string(),
-  providerUsed: WebProviderIdSchema,
-  fallbackAttempts: z.array(WebFallbackAttemptSchema),
-  results: z.array(WebSearchHitSchema),
+  notice: z.string().describe("Untrusted external data notice attached to web results."),
+  query: z.string().describe("Executed search query string."),
+  providerUsed: WebProviderIdSchema.describe("Provider that fulfilled the search request."),
+  fallbackAttempts: z
+    .array(WebFallbackAttemptSchema)
+    .describe("Earlier provider errors encountered before succeeding."),
+  results: z.array(WebSearchHitSchema).describe("Returned search result hits."),
 });
 
 export const WebFetchInputSchema = z.object({
-  url: z.string().trim().min(1).max(4096),
-  maxChars: z.number().int().min(500).max(55_000).optional(),
-  format: z.enum(["markdown", "text"]).optional(),
-  onlyMainContent: z.boolean().optional(),
-  provider: WebProviderIdSchema.optional(),
+  url: z.string().trim().min(1).max(4096).describe("Public HTTP(S) URL to fetch and extract."),
+  maxChars: z
+    .number()
+    .int()
+    .min(500)
+    .max(55_000)
+    .optional()
+    .describe("Maximum character length of returned content (500-55000)."),
+  format: z
+    .enum(["markdown", "text"])
+    .optional()
+    .describe("Desired extracted text format (markdown or text)."),
+  onlyMainContent: z
+    .boolean()
+    .optional()
+    .describe("Strip page chrome and boilerplate to keep primary article content."),
+  provider: WebProviderIdSchema.optional().describe(
+    "Pin a specific configured fetch provider instead of following fetchOrder.",
+  ),
 });
 
 export const WebFetchOutputSchema = z.object({
-  notice: z.string(),
-  url: z.string(),
-  finalUrl: z.string(),
-  title: z.string(),
-  providerUsed: WebProviderIdSchema,
-  contentType: z.string(),
-  truncated: z.boolean(),
-  sha256: z.string(),
-  markdown: z.string(),
-  fallbackAttempts: z.array(WebFallbackAttemptSchema),
+  notice: z.string().describe("Untrusted external data notice attached to fetched content."),
+  url: z.string().describe("Requested URL."),
+  finalUrl: z.string().describe("Final resolved URL after following safe redirects."),
+  title: z.string().describe("Extracted page title."),
+  providerUsed: WebProviderIdSchema.describe("Provider that fetched the URL."),
+  contentType: z.string().describe("HTTP Content-Type returned by the origin."),
+  truncated: z.boolean().describe("True when extracted output was truncated to maxChars."),
+  sha256: z.string().describe("SHA-256 digest of the fetched content for citation provenance."),
+  markdown: z.string().describe("Extracted Markdown or plain-text content."),
+  fallbackAttempts: z
+    .array(WebFallbackAttemptSchema)
+    .describe("Earlier provider errors encountered before succeeding."),
 });
 
 export const WebResearchInputSchema = z.object({
-  question: z.string().trim().min(1).max(1024),
-  queries: z.array(z.string().trim().min(1).max(512)).max(3).optional(),
-  maxSources: z.number().int().min(1).max(6).optional(),
-  maxCharsPerSource: z.number().int().min(500).max(14_000).optional(),
-  mode: z.enum(["auto", "native_deep", "local_orchestration"]).optional(),
-  provider: WebProviderIdSchema.optional(),
+  question: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1024)
+    .describe("Research question to investigate across primary web sources."),
+  queries: z
+    .array(z.string().trim().min(1).max(512))
+    .max(3)
+    .optional()
+    .describe("Optional explicit search queries (up to 3) overriding auto-generated queries."),
+  maxSources: z
+    .number()
+    .int()
+    .min(1)
+    .max(6)
+    .optional()
+    .describe("Maximum number of sources to fetch and cite (1-6)."),
+  maxCharsPerSource: z
+    .number()
+    .int()
+    .min(500)
+    .max(14_000)
+    .optional()
+    .describe("Maximum excerpt character length retained per fetched source (500-14000)."),
+  mode: z
+    .enum(["auto", "native_deep", "local_orchestration"])
+    .optional()
+    .describe(
+      "Execution strategy: auto, native_deep provider API, or local_orchestration fan-out.",
+    ),
+  provider: WebProviderIdSchema.optional().describe("Pin a specific research or search provider."),
 });
 
 export const WebResearchSourceSchema = z.object({
-  url: z.string(),
-  finalUrl: z.string(),
-  title: z.string(),
-  providerUsed: WebProviderIdSchema,
-  sha256: z.string(),
-  excerpt: z.string(),
-  truncated: z.boolean(),
+  url: z.string().describe("Original source URL."),
+  finalUrl: z.string().describe("Final resolved source URL."),
+  title: z.string().describe("Extracted source page title."),
+  providerUsed: WebProviderIdSchema.describe("Provider used to retrieve this source."),
+  sha256: z.string().describe("SHA-256 hash of the archived source content."),
+  excerpt: z.string().describe("Bounded extracted text excerpt from the source."),
+  truncated: z.boolean().describe("True when the excerpt was truncated to maxCharsPerSource."),
 });
 
 export const WebResearchOutputSchema = z.object({
-  notice: z.string(),
-  question: z.string(),
-  modeUsed: z.enum(["native_deep", "local_orchestration"]),
-  providerUsed: WebProviderIdSchema,
-  queriesRun: z.array(z.string()),
-  sources: z.array(WebResearchSourceSchema),
-  synthesis: z.string().optional(),
-  dossier: z.string(),
-  truncated: z.boolean(),
-  fallbackAttempts: z.array(WebFallbackAttemptSchema),
+  notice: z.string().describe("Untrusted external data notice attached to the research dossier."),
+  question: z.string().describe("Original research question."),
+  modeUsed: z
+    .enum(["native_deep", "local_orchestration"])
+    .describe("Actual research execution strategy used."),
+  providerUsed: WebProviderIdSchema.describe("Primary provider used to run the research."),
+  queriesRun: z.array(z.string()).describe("Search queries executed during research."),
+  sources: z.array(WebResearchSourceSchema).describe("Fetched and hashed primary sources."),
+  synthesis: z.string().optional().describe("Provider-generated synthesis when native_deep ran."),
+  dossier: z.string().describe("Combined cited Markdown research dossier."),
+  truncated: z.boolean().describe("True when the combined dossier hit output bounds."),
+  fallbackAttempts: z
+    .array(WebFallbackAttemptSchema)
+    .describe("Earlier provider errors encountered during fallback."),
 });
 
 // Owner route payload schemas

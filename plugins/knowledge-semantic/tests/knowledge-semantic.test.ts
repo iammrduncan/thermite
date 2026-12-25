@@ -1469,10 +1469,12 @@ test("P1 SCOPE_FILT: pathPrefix + all-run excludeWorkerSlots BEFORE LIMIT (pgvec
     assert.ok(res.hits[0]?.lanes.includes("semantic"));
     assert.ok(!res.hits.some((h) => h.itemId === siblingItem.itemId));
 
-    // 4. Verify manifest uiSlots/uiEntry, public /ui.js route, and UI slot registration.
+    // 4. Verify manifest uiSlots/uiEntry, secret embedder_api_key declaration, public /ui.js route, and UI slot registration.
     const ext = KNOWLEDGE_SEMANTIC_MANIFEST.extensions["com.usethermite"];
     assert.deepEqual(ext.uiSlots, ["knowledge.toolbar"]);
     assert.equal(ext.uiEntry, "/v1/plugins/knowledge-semantic/ui.js");
+    const apiKeySetting = ext.settings?.find((s) => s.name === "embedder_api_key");
+    assert.equal(apiKeySetting?.secret, true);
     const route = host.routes.get("GET /v1/plugins/knowledge-semantic/ui.js");
     assert.equal(route?.auth, "public");
     const uiMod = (await import("../ui/client.mjs")) as {

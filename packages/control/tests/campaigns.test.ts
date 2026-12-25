@@ -22,7 +22,11 @@ import {
   parseSimpleYaml,
 } from "../src/campaigns/index.ts";
 import { createControlServer } from "../src/index.ts";
-import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import {
+  createWallToolsPlugin,
+  createWorktreeManager,
+  matchesEditablePaths,
+} from "../src/walls/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -403,6 +407,12 @@ test("campaigns matmul-cpu sample: bare repo excludes judge scripts, baseline & 
     const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML, { strict: true });
     assert.equal(parsed.valid, true);
     assert.ok(parsed.manifest);
+    assert.deepEqual(parsed.manifest.editable_paths, ["src/matmul.mjs"]);
+    assert.equal(matchesEditablePaths("src/matmul.mjs", parsed.manifest.editable_paths), true);
+    assert.equal(matchesEditablePaths("bench.mjs", parsed.manifest.editable_paths), false);
+    assert.equal(matchesEditablePaths("check.mjs", parsed.manifest.editable_paths), false);
+    assert.equal(matchesEditablePaths("README.md", parsed.manifest.editable_paths), false);
+    assert.equal(matchesEditablePaths("thermite.yaml", parsed.manifest.editable_paths), false);
     assert.ok(
       MATMUL_CPU_FILES["src/matmul.mjs"] &&
         MATMUL_CPU_FILES["bench.mjs"] &&

@@ -4,321 +4,697 @@ import type { PluginApi } from "@thermite/core/plugin";
 import { checkPolicyAccess } from "@thermite/core/policy";
 import { z } from "zod";
 import { NOTEBOOK_ID_RE, renderNotebookToMarkdown, StarterTemplateSchema } from "./nbformat.ts";
-import { MAX_CELL_EXECUTE_TIMEOUT_MS, type NotebookSessionManager } from "./session-manager.ts";
+import type { NotebookSessionManager } from "./session-manager.ts";
 import type { NotebooksStore } from "./store.ts";
 
-const NotebookIdSchema = z.string().regex(NOTEBOOK_ID_RE, "Invalid notebookId.");
-const SessionIdSchema = z.string().min(1).max(128);
-const NotebookScopeSchema = z.enum(["workspace", "run", "campaign"]);
-const NetworkModeSchema = z.enum(["offline", "egress"]);
-const WorkspaceModeSchema = z.enum(["persistent", "ephemeral"]);
-const KernelSessionStateSchema = z.enum([
-  "starting",
-  "idle",
-  "busy",
-  "restarting",
-  "disconnected",
-  "stopped",
-]);
-const ClientKindSchema = z.enum(["web", "vscode", "mcp", "cli", "api"]);
+const MAX_CELL_EXECUTE_TIMEOUT_MS = 300_000;
 
-export const NotebookAttachRunSchema = z.object({
-  runId: z.string().min(1).max(128),
-  commitRef: z.string().min(1).max(256).optional(),
-});
+const NotebookIdSchema = z
+  .string()
+  .regex(NOTEBOOK_ID_RE, "Invalid notebookId.")
+  .describe("Unique notebook slug or identifier.");
+const SessionIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .describe("Live notebook kernel session identifier.");
+const NotebookScopeSchema = z
+  .enum(["workspace", "run", "campaign"])
+  .describe("Visibility scope for the notebook (workspace, run, or campaign).");
+const NetworkModeSchema = z
+  .enum(["offline", "egress"])
+  .describe("Kernel container network mode (offline blocks outbound network; egress allows it).");
+const WorkspaceModeSchema = z
+  .enum(["persistent", "ephemeral"])
+  .describe("Workspace storage mode (persistent volume vs. ephemeral per session).");
+const KernelSessionStateSchema = z
+  .enum(["starting", "idle", "busy", "restarting", "disconnected", "stopped"])
+  .describe("Current lifecycle state of the kernel session.");
+const ClientKindSchema = z
+  .enum(["web", "vscode", "mcp", "cli", "api"])
+  .describe("Client surface that initiated the kernel session.");
 
-export const NotebookMountSchema = z.object({
-  artifact: z.string().min(1).max(256),
-  target: z.string().min(1).max(512),
-  env: z.string().min(1).max(128).optional(),
-  optional: z.boolean().optional(),
-  provider: z.string().min(1).max(128).optional(),
-  source: z.string().min(1).max(256).optional(),
-  revision: z.string().min(1).max(256).optional(),
-  files: z.array(z.string().min(1).max(512)).max(64).optional(),
-  digest: z.string().min(1).max(256).optional(),
-});
+export const NotebookAttachRunSchema = z
+  .object({
+    runId: z
+      .string()
+      .min(1)
+      .max(128)
+      .describe("Run ID whose repository snapshot is attached read-only into the kernel."),
+    commitRef: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Optional Git commit SHA or ref to check out (defaults to latest champion/HEAD)."),
+  })
+  .describe("Read-only run repository checkout mounted inside the kernel workspace.");
 
-export const NotebookTargetDefaultsSchema = z.object({
-  machineId: z.string().min(1).max(128).optional(),
-  deviceIds: z.array(z.string().min(1).max(128)).max(16).optional(),
-  gpuMilliShare: z.number().int().min(0).max(16_000).optional(),
-  cpuCores: z.number().min(0).max(512).optional(),
-  memoryMb: z.number().int().min(64).max(4_194_304).optional(),
-  exclusive: z.boolean().optional(),
-  image: z.string().min(1).max(512).optional(),
-  kernelSpec: z.string().min(1).max(128).optional(),
-  networkMode: NetworkModeSchema.optional(),
-  workspaceMode: WorkspaceModeSchema.optional(),
-  idleTimeoutSec: z.number().int().min(0).max(86_400).optional(),
-  attachRun: NotebookAttachRunSchema.nullable().optional(),
-  mounts: z.array(NotebookMountSchema).max(32).optional(),
-});
+export const NotebookMountSchema = z
+  .object({
+    artifact: z
+      .string()
+      .min(1)
+      .max(256)
+      .describe("Logical artifact name or model/dataset identifier to mount."),
+    target: z
+      .string()
+      .min(1)
+      .max(512)
+      .describe("Destination mount path inside the kernel container."),
+    env: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Optional environment variable populated with the mounted path."),
+    optional: z
+      .boolean()
+      .optional()
+      .describe("When true, kernel start continues if this artifact is unavailable."),
+    provider: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Artifact provider plugin ID (e.g. machinelearning-models)."),
+    source: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Provider-specific source repository or URI for the artifact."),
+    revision: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Pinned artifact revision, tag, or commit."),
+    files: z
+      .array(z.string().min(1).max(512))
+      .max(64)
+      .optional()
+      .describe("Optional allowlist of relative file patterns to stage from the artifact."),
+    digest: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe("Expected content digest (e.g. sha256:...) verifying staged files."),
+  })
+  .describe("Read-only artifact or model mount specification for a notebook kernel.");
+
+export const NotebookTargetDefaultsSchema = z
+  .object({
+    machineId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Preferred enrolled machine ID to run the kernel on."),
+    deviceIds: z
+      .array(z.string().min(1).max(128))
+      .max(16)
+      .optional()
+      .describe("Specific device IDs on the target machine to allocate to the kernel."),
+    gpuMilliShare: z
+      .number()
+      .int()
+      .min(0)
+      .max(16_000)
+      .optional()
+      .describe("GPU share in milli-devices (1000 = 1 full GPU; 0 for CPU-only)."),
+    cpuCores: z
+      .number()
+      .min(0)
+      .max(512)
+      .optional()
+      .describe("CPU core limit allocated to the kernel container."),
+    memoryMb: z
+      .number()
+      .int()
+      .min(64)
+      .max(4_194_304)
+      .optional()
+      .describe("Memory limit in MiB allocated to the kernel container."),
+    exclusive: z
+      .boolean()
+      .optional()
+      .describe("Reserve target device(s) exclusively without sharing across jobs."),
+    image: z
+      .string()
+      .min(1)
+      .max(512)
+      .optional()
+      .describe("Container image used to launch the notebook kernel."),
+    kernelSpec: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Jupyter kernelspec name inside the container (e.g. python3)."),
+    networkMode: NetworkModeSchema.optional().describe(
+      "Container network policy for the kernel (offline or egress).",
+    ),
+    workspaceMode: WorkspaceModeSchema.optional().describe(
+      "Workspace persistence mode for /workspace (persistent or ephemeral).",
+    ),
+    idleTimeoutSec: z
+      .number()
+      .int()
+      .min(0)
+      .max(86_400)
+      .optional()
+      .describe("Seconds of inactivity before automatically stopping the kernel (0 disables)."),
+    attachRun: NotebookAttachRunSchema.nullable()
+      .optional()
+      .describe("Run repository checkout attached read-only into the kernel (null clears)."),
+    mounts: z
+      .array(NotebookMountSchema)
+      .max(32)
+      .optional()
+      .describe("Read-only artifact mounts attached when launching the kernel."),
+  })
+  .describe("Default hardware, image, isolation, and mount settings for launching a kernel.");
 
 export const SessionSummarySchema = z.object({
-  sessionId: z.string(),
-  notebookId: z.string().nullable(),
-  machineId: z.string(),
-  runnerBootId: z.string().nullable(),
-  deviceIds: z.array(z.string()),
-  milliShare: z.number().int(),
-  wallId: z.string().nullable(),
-  image: z.string().nullable(),
+  sessionId: z.string().describe("Unique kernel session identifier."),
+  notebookId: z.string().nullable().describe("Notebook ID bound to this session, if any."),
+  machineId: z.string().describe("Enrolled machine ID hosting the kernel."),
+  runnerBootId: z.string().nullable().describe("Runner boot generation ID, if reported."),
+  deviceIds: z.array(z.string()).describe("Device IDs leased by the kernel."),
+  milliShare: z.number().int().describe("GPU milli-device share allocated (1000 = 1 GPU)."),
+  wallId: z.string().nullable().describe("Execution wall plugin ID enforcing kernel isolation."),
+  image: z.string().nullable().describe("Container image running the kernel."),
   networkMode: NetworkModeSchema,
-  attachRunId: z.string().nullable(),
-  attachCommitRef: z.string().nullable(),
-  mounts: z.array(z.record(z.string(), z.unknown())),
-  clientKind: z.string(),
+  attachRunId: z.string().nullable().describe("Attached read-only run ID, if any."),
+  attachCommitRef: z.string().nullable().describe("Checked-out commit ref for attachRun, if any."),
+  mounts: z.array(z.record(z.string(), z.unknown())).describe("Active read-only artifact mounts."),
+  clientKind: z.string().describe("Client surface that launched the kernel."),
   state: KernelSessionStateSchema,
-  idleTimeoutSec: z.number().int(),
-  startedBy: z.string().nullable(),
-  startedAt: z.string(),
-  lastActivityAt: z.string(),
-  stoppedAt: z.string().nullable(),
-  stopReason: z.string().nullable(),
-  kernelSpec: z.string(),
+  idleTimeoutSec: z.number().int().describe("Configured inactivity auto-stop timeout in seconds."),
+  startedBy: z.string().nullable().describe("Principal ID that started the kernel."),
+  startedAt: z.string().describe("ISO-8601 timestamp when the kernel started."),
+  lastActivityAt: z.string().describe("ISO-8601 timestamp of most recent execution or message."),
+  stoppedAt: z.string().nullable().describe("ISO-8601 timestamp when the kernel stopped, or null."),
+  stopReason: z.string().nullable().describe("Recorded stop reason, or null while running."),
+  kernelSpec: z.string().describe("Jupyter kernelspec name."),
   workspaceMode: WorkspaceModeSchema,
-  wallProofDigest: z.string().optional(),
-  imageDigest: z.string().optional(),
-  connections: z.number().int().min(0),
+  wallProofDigest: z
+    .string()
+    .optional()
+    .describe("SHA-256 digest of the runner wall self-test proof."),
+  imageDigest: z.string().optional().describe("Resolved container image digest."),
+  connections: z.number().int().min(0).describe("Active WebSocket client connections attached."),
   telemetry: z
     .object({
-      at: z.number(),
-      rssBytes: z.number().optional(),
-      vramUsedBytes: z.number().optional(),
-      vramTotalBytes: z.number().optional(),
-      idleSec: z.number(),
+      at: z.number().describe("Telemetry sample epoch timestamp in milliseconds."),
+      rssBytes: z.number().optional().describe("Kernel resident memory usage in bytes."),
+      vramUsedBytes: z.number().optional().describe("Observed GPU VRAM used in bytes."),
+      vramTotalBytes: z.number().optional().describe("Total GPU VRAM available in bytes."),
+      idleSec: z.number().describe("Seconds since last kernel execution."),
     })
-    .optional(),
+    .optional()
+    .describe("Latest memory, VRAM, and idle telemetry sample."),
 });
 
 export const NotebookSummarySchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  description: z.string(),
+  id: z.string().describe("Unique notebook identifier."),
+  title: z.string().describe("Notebook display title."),
+  description: z.string().describe("Notebook summary text."),
   scope: NotebookScopeSchema,
-  scopeId: z.string().nullable(),
-  scopeRunIds: z.array(z.string()).nullable(),
-  scopeCampaignIds: z.array(z.string()).nullable(),
+  scopeId: z.string().nullable().describe("Primary run or campaign scope ID, or null."),
+  scopeRunIds: z.array(z.string()).nullable().describe("Additional scoped run IDs, if any."),
+  scopeCampaignIds: z
+    .array(z.string())
+    .nullable()
+    .describe("Additional scoped campaign IDs, if any."),
   defaultTarget: NotebookTargetDefaultsSchema,
-  revision: z.number().int().min(1),
-  htmlTrusted: z.boolean(),
-  workspaceVolume: z.string(),
-  cellCount: z.number().int().min(0),
-  createdBy: z.string().nullable(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  activeSession: SessionSummarySchema.nullable().optional(),
+  revision: z.number().int().min(1).describe("Monotonic optimistic-concurrency revision number."),
+  htmlTrusted: z.boolean().describe("Whether rich HTML outputs are marked trusted."),
+  workspaceVolume: z.string().describe("Persistent workspace volume identifier on runners."),
+  cellCount: z.number().int().min(0).describe("Number of cells in the notebook."),
+  createdBy: z.string().nullable().describe("Principal ID that created the notebook."),
+  createdAt: z.string().describe("ISO-8601 creation timestamp."),
+  updatedAt: z.string().describe("ISO-8601 last-update timestamp."),
+  activeSession: SessionSummarySchema.nullable()
+    .optional()
+    .describe("Currently running kernel session, if any."),
 });
 
 export const NotebookRecordSchema = NotebookSummarySchema.extend({
-  doc: z.record(z.string(), z.unknown()),
+  doc: z.record(z.string(), z.unknown()).describe("Full nbformat v4.5 JSON notebook document."),
 });
 
 export const WorkspaceFileEntrySchema = z.object({
-  path: z.string(),
-  name: z.string(),
-  kind: z.enum(["file", "dir"]),
-  sizeBytes: z.number().int().min(0),
-  modifiedAt: z.string().optional(),
+  path: z.string().describe("Relative file path inside /workspace."),
+  name: z.string().describe("Basename of the file or directory."),
+  kind: z.enum(["file", "dir"]).describe("Entry kind (file or dir)."),
+  sizeBytes: z.number().int().min(0).describe("File size in bytes (0 for directories)."),
+  modifiedAt: z.string().optional().describe("ISO-8601 last-modified timestamp."),
 });
 
 // Input & output schemas for all 15 notebooks.* actions
 export const NotebooksListInputSchema = z.object({
-  scope: NotebookScopeSchema.optional(),
-  scopeId: z.string().min(1).max(128).optional(),
-  runId: z.string().min(1).max(128).optional(),
-  machineId: z.string().min(1).max(128).optional(),
+  scope: NotebookScopeSchema.optional().describe("Filter notebooks by visibility scope."),
+  scopeId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter notebooks matching this run or campaign scope ID."),
+  runId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter notebooks linked to a specific run ID."),
+  machineId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter notebooks whose default target or active session uses this machine ID."),
 });
 export const NotebooksListOutputSchema = z.object({
-  notebooks: z.array(NotebookSummarySchema),
+  notebooks: z
+    .array(NotebookSummarySchema)
+    .describe("Notebooks visible to the caller with active kernel summaries."),
 });
 
 export const NotebooksGetInputSchema = z.object({
   notebookId: NotebookIdSchema,
 });
 export const NotebooksGetOutputSchema = z.object({
-  notebook: NotebookRecordSchema,
-  activeSession: SessionSummarySchema.nullable(),
+  notebook: NotebookRecordSchema.describe("Full notebook metadata and nbformat v4.5 document."),
+  activeSession: SessionSummarySchema.nullable().describe(
+    "Currently running kernel session for this notebook, or null.",
+  ),
 });
 
 export const NotebooksCreateInputSchema = z.object({
-  id: NotebookIdSchema.optional(),
-  title: z.string().trim().min(1).max(200),
-  description: z.string().max(2000).optional(),
-  template: StarterTemplateSchema.optional(),
-  scope: NotebookScopeSchema.optional(),
-  scopeId: z.string().min(1).max(128).nullable().optional(),
-  scopeRunIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  scopeCampaignIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  defaultTarget: NotebookTargetDefaultsSchema.optional(),
-  doc: z.record(z.string(), z.unknown()).optional(),
+  id: NotebookIdSchema.optional().describe(
+    "Optional custom notebook slug (auto-generated when omitted).",
+  ),
+  title: z.string().trim().min(1).max(200).describe("Display title for the new notebook."),
+  description: z
+    .string()
+    .max(2000)
+    .optional()
+    .describe("Optional summary describing the notebook's purpose."),
+  template: StarterTemplateSchema.optional().describe(
+    "Starter template used to seed initial cells (blank, champion_inspect, or gpu_benchmark).",
+  ),
+  scope: NotebookScopeSchema.optional().describe("Visibility scope (defaults to workspace)."),
+  scopeId: z
+    .string()
+    .min(1)
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Run or campaign ID when scope is run or campaign."),
+  scopeRunIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Additional run IDs granted scoped access to this notebook."),
+  scopeCampaignIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Additional campaign IDs granted scoped access to this notebook."),
+  defaultTarget: NotebookTargetDefaultsSchema.optional().describe(
+    "Default compute target, container image, and mounts for kernel launches.",
+  ),
+  doc: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe("Optional initial nbformat v4.5 JSON document."),
 });
 export const NotebooksCreateOutputSchema = z.object({
-  notebook: NotebookRecordSchema,
+  notebook: NotebookRecordSchema.describe("Newly created notebook record."),
 });
 
 export const NotebooksSaveInputSchema = z.object({
   notebookId: NotebookIdSchema,
-  expectedRevision: z.number().int().min(1).optional(),
-  title: z.string().trim().min(1).max(200).optional(),
-  description: z.string().max(2000).optional(),
-  scope: NotebookScopeSchema.optional(),
-  scopeId: z.string().min(1).max(128).nullable().optional(),
-  scopeRunIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  scopeCampaignIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  defaultTarget: NotebookTargetDefaultsSchema.optional(),
-  doc: z.record(z.string(), z.unknown()).optional(),
-  trustHtml: z.boolean().optional(),
+  expectedRevision: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Expected current revision number for optimistic compare-and-swap protection."),
+  title: z.string().trim().min(1).max(200).optional().describe("Updated notebook display title."),
+  description: z.string().max(2000).optional().describe("Updated notebook description."),
+  scope: NotebookScopeSchema.optional().describe("Updated visibility scope."),
+  scopeId: z
+    .string()
+    .min(1)
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Updated primary run or campaign scope ID."),
+  scopeRunIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Updated list of scoped run IDs."),
+  scopeCampaignIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Updated list of scoped campaign IDs."),
+  defaultTarget: NotebookTargetDefaultsSchema.optional().describe(
+    "Updated default hardware, image, and mount configuration.",
+  ),
+  doc: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe("Updated nbformat v4.5 notebook JSON document."),
+  trustHtml: z
+    .boolean()
+    .optional()
+    .describe("Mark rich HTML cell outputs as trusted (requires notebooks:execute capability)."),
 });
 export const NotebooksSaveOutputSchema = z.object({
-  notebook: NotebookRecordSchema,
+  notebook: NotebookRecordSchema.describe("Saved notebook record at its incremented revision."),
 });
 
 export const NotebooksDeleteInputSchema = z.object({
   notebookId: NotebookIdSchema,
 });
 export const NotebooksDeleteOutputSchema = z.object({
-  deleted: z.literal(true),
+  deleted: z.literal(true).describe("Confirmation that the notebook was deleted."),
   notebookId: NotebookIdSchema,
-  workspaceVolume: z.string(),
+  workspaceVolume: z.string().describe("Persistent workspace volume name queued for cleanup."),
 });
 
 export const NotebooksImportInputSchema = z.object({
-  id: NotebookIdSchema.optional(),
-  title: z.string().trim().min(1).max(200),
-  description: z.string().max(2000).optional(),
-  scope: NotebookScopeSchema.optional(),
-  scopeId: z.string().min(1).max(128).nullable().optional(),
-  scopeRunIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  scopeCampaignIds: z.array(z.string().min(1).max(128)).max(64).nullable().optional(),
-  defaultTarget: NotebookTargetDefaultsSchema.optional(),
-  ipynb: z.record(z.string(), z.unknown()),
+  id: NotebookIdSchema.optional().describe(
+    "Optional custom notebook slug (auto-generated when omitted).",
+  ),
+  title: z.string().trim().min(1).max(200).describe("Display title for the imported notebook."),
+  description: z.string().max(2000).optional().describe("Optional notebook description."),
+  scope: NotebookScopeSchema.optional().describe("Visibility scope (defaults to workspace)."),
+  scopeId: z
+    .string()
+    .min(1)
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Run or campaign ID when scope is run or campaign."),
+  scopeRunIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Additional run IDs granted scoped access."),
+  scopeCampaignIds: z
+    .array(z.string().min(1).max(128))
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Additional campaign IDs granted scoped access."),
+  defaultTarget: NotebookTargetDefaultsSchema.optional().describe(
+    "Default compute target and mounts for kernel launches.",
+  ),
+  ipynb: z
+    .record(z.string(), z.unknown())
+    .describe("Raw nbformat v4.x .ipynb JSON payload to normalize and import as untrusted."),
 });
 export const NotebooksImportOutputSchema = z.object({
-  notebook: NotebookRecordSchema,
+  notebook: NotebookRecordSchema.describe("Imported and normalized notebook record."),
 });
 
 export const NotebooksSessionsListInputSchema = z.object({
-  notebookId: NotebookIdSchema.optional(),
-  machineId: z.string().min(1).max(128).optional(),
-  state: KernelSessionStateSchema.optional(),
-  activeOnly: z.boolean().optional(),
+  notebookId: NotebookIdSchema.optional().describe(
+    "Filter sessions belonging to this notebook ID.",
+  ),
+  machineId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter sessions running on this machine ID."),
+  state: KernelSessionStateSchema.optional().describe("Filter sessions by kernel lifecycle state."),
+  activeOnly: z.boolean().optional().describe("When true, exclude stopped kernel sessions."),
 });
 export const NotebooksSessionsListOutputSchema = z.object({
-  sessions: z.array(SessionSummarySchema),
+  sessions: z.array(SessionSummarySchema).describe("Matching notebook kernel session summaries."),
 });
 
 export const NotebooksKernelStartInputSchema = z.object({
   notebookId: NotebookIdSchema,
-  machineId: z.string().min(1).max(128).optional(),
-  deviceIds: z.array(z.string().min(1).max(128)).max(16).optional(),
-  gpuMilliShare: z.number().int().min(0).max(16_000).optional(),
-  cpuCores: z.number().min(0).max(512).optional(),
-  memoryMb: z.number().int().min(64).max(4_194_304).optional(),
-  exclusive: z.boolean().optional(),
-  image: z.string().min(1).max(512).optional(),
-  kernelSpec: z.string().min(1).max(128).optional(),
-  networkMode: NetworkModeSchema.optional(),
-  workspaceMode: WorkspaceModeSchema.optional(),
-  idleTimeoutSec: z.number().int().min(0).max(86_400).optional(),
-  attachRun: NotebookAttachRunSchema.nullable().optional(),
-  mounts: z.array(NotebookMountSchema).max(32).optional(),
-  clientKind: ClientKindSchema.optional(),
+  machineId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Override target machine ID (defaults to notebook's defaultTarget.machineId)."),
+  deviceIds: z
+    .array(z.string().min(1).max(128))
+    .max(16)
+    .optional()
+    .describe("Specific device IDs on the target machine to lease for this kernel."),
+  gpuMilliShare: z
+    .number()
+    .int()
+    .min(0)
+    .max(16_000)
+    .optional()
+    .describe("GPU share in milli-devices (1000 = 1 GPU; 0 for CPU-only)."),
+  cpuCores: z
+    .number()
+    .min(0)
+    .max(512)
+    .optional()
+    .describe("CPU cores allocated to the kernel container."),
+  memoryMb: z
+    .number()
+    .int()
+    .min(64)
+    .max(4_194_304)
+    .optional()
+    .describe("Memory limit in MiB for the kernel container."),
+  exclusive: z
+    .boolean()
+    .optional()
+    .describe("Request exclusive device reservation for this kernel session."),
+  image: z
+    .string()
+    .min(1)
+    .max(512)
+    .optional()
+    .describe("Container image reference for launching the kernel."),
+  kernelSpec: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Jupyter kernelspec name to launch inside the container."),
+  networkMode: NetworkModeSchema.optional().describe("Container network policy override."),
+  workspaceMode: WorkspaceModeSchema.optional().describe("Workspace volume persistence override."),
+  idleTimeoutSec: z
+    .number()
+    .int()
+    .min(0)
+    .max(86_400)
+    .optional()
+    .describe("Idle auto-shutdown timeout in seconds (0 disables)."),
+  attachRun: NotebookAttachRunSchema.nullable()
+    .optional()
+    .describe("Run repository checkout to mount read-only (null disables attachment)."),
+  mounts: z
+    .array(NotebookMountSchema)
+    .max(32)
+    .optional()
+    .describe("Artifact or model mounts to attach for this session."),
+  clientKind: ClientKindSchema.optional().describe(
+    "Originating client surface (web, vscode, mcp, cli, or api).",
+  ),
 });
 export const NotebooksKernelStartOutputSchema = z.object({
-  session: SessionSummarySchema,
+  session: SessionSummarySchema.describe("Started notebook kernel session summary."),
 });
 
 export const NotebooksKernelStopInputSchema = z.object({
   sessionId: SessionIdSchema,
-  reason: z.string().max(128).optional(),
+  reason: z
+    .string()
+    .max(128)
+    .optional()
+    .describe("Optional audit reason recorded for stopping the kernel."),
 });
 export const NotebooksKernelStopOutputSchema = z.object({
-  stopped: z.literal(true),
-  sessionId: z.string(),
+  stopped: z.literal(true).describe("Confirmation that the kernel session was stopped."),
+  sessionId: z.string().describe("Stopped kernel session identifier."),
 });
 
 export const NotebooksKernelRestartInputSchema = z.object({
   sessionId: SessionIdSchema,
 });
 export const NotebooksKernelRestartOutputSchema = z.object({
-  session: SessionSummarySchema,
+  session: SessionSummarySchema.describe("Restarted kernel session summary."),
 });
 
 export const NotebooksKernelInterruptInputSchema = z.object({
   sessionId: SessionIdSchema,
 });
 export const NotebooksKernelInterruptOutputSchema = z.object({
-  interrupted: z.literal(true),
-  sessionId: z.string(),
+  interrupted: z.literal(true).describe("Confirmation that SIGINT was dispatched to the kernel."),
+  sessionId: z.string().describe("Interrupted kernel session identifier."),
 });
 
 export const NotebooksCellExecuteInputSchema = z.object({
   sessionId: SessionIdSchema,
-  code: z.string().max(512 * 1024),
-  cellId: z.string().min(1).max(64).optional(),
-  timeoutMs: z.number().int().min(1_000).max(MAX_CELL_EXECUTE_TIMEOUT_MS).optional(),
-  storeHistory: z.boolean().optional(),
-  stopOnError: z.boolean().optional(),
+  code: z
+    .string()
+    .max(512 * 1024)
+    .describe("Source code string to execute on the kernel."),
+  cellId: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Optional notebook cell ID to persist execution outputs onto."),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(1_000)
+    .max(MAX_CELL_EXECUTE_TIMEOUT_MS)
+    .optional()
+    .describe("Maximum synchronous execution timeout in milliseconds (1000-300000)."),
+  storeHistory: z
+    .boolean()
+    .optional()
+    .describe("Record this execution in the kernel's IPython history."),
+  stopOnError: z
+    .boolean()
+    .optional()
+    .describe("Abort queued executions if this cell raises an unhandled error."),
 });
 export const NotebooksCellExecuteOutputSchema = z.object({
-  sessionId: z.string(),
-  msgId: z.string(),
-  executionCount: z.number().int().nullable(),
-  status: z.enum(["ok", "error", "abort"]),
-  durationMs: z.number().min(0),
-  outputs: z.array(z.record(z.string(), z.unknown())),
+  sessionId: z.string().describe("Kernel session ID where code executed."),
+  msgId: z.string().describe("Jupyter protocol message ID for this execution."),
+  executionCount: z
+    .number()
+    .int()
+    .nullable()
+    .describe("Monotonic kernel execution counter, or null if not incremented."),
+  status: z
+    .enum(["ok", "error", "abort"])
+    .describe("Execution outcome status (ok, error, or abort)."),
+  durationMs: z.number().min(0).describe("Wall-clock execution duration in milliseconds."),
+  outputs: z
+    .array(z.record(z.string(), z.unknown()))
+    .describe("Captured Jupyter nbformat output objects (streams, display data, errors)."),
   error: z
     .object({
-      ename: z.string(),
-      evalue: z.string(),
-      traceback: z.array(z.string()),
+      ename: z.string().describe("Exception class or error name."),
+      evalue: z.string().describe("Exception message value."),
+      traceback: z.array(z.string()).describe("Formatted traceback lines."),
     })
-    .optional(),
-  notebookRevision: z.number().int().min(1).optional(),
+    .optional()
+    .describe("Structured error payload when status is error."),
+  notebookRevision: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Updated notebook revision if cell outputs were saved to cellId."),
 });
 
 export const NotebooksFilesListInputSchema = z.object({
   sessionId: SessionIdSchema,
-  path: z.string().max(512).optional(),
-  maxDepth: z.number().int().min(1).max(4).optional(),
-  maxEntries: z.number().int().min(1).max(500).optional(),
+  path: z
+    .string()
+    .max(512)
+    .optional()
+    .describe("Relative directory path inside /workspace to list (defaults to workspace root)."),
+  maxDepth: z
+    .number()
+    .int()
+    .min(1)
+    .max(4)
+    .optional()
+    .describe("Maximum directory traversal depth (1-4)."),
+  maxEntries: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .optional()
+    .describe("Maximum number of file/directory entries to return (1-500)."),
 });
 export const NotebooksFilesListOutputSchema = z.object({
-  sessionId: z.string(),
-  path: z.string(),
-  files: z.array(WorkspaceFileEntrySchema),
-  truncated: z.boolean(),
+  sessionId: z.string().describe("Kernel session ID queried."),
+  path: z.string().describe("Resolved relative directory path listed."),
+  files: z.array(WorkspaceFileEntrySchema).describe("Entries found under the requested directory."),
+  truncated: z.boolean().describe("True when additional entries exceeded maxEntries."),
 });
 
 export const NotebooksResetWorkspaceInputSchema = z.object({
   notebookId: NotebookIdSchema,
-  machineId: z.string().min(1).max(128).optional(),
+  machineId: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Target machine ID whose persistent workspace volume should be removed."),
 });
 export const NotebooksResetWorkspaceOutputSchema = z.object({
-  reset: z.literal(true),
+  reset: z.literal(true).describe("Confirmation that workspace reset was accepted."),
   notebookId: NotebookIdSchema,
-  workspaceVolume: z.string(),
-  queued: z.boolean(),
+  workspaceVolume: z.string().describe("Name of the workspace volume reset or queued for removal."),
+  queued: z
+    .boolean()
+    .describe("True when volume deletion was queued for the runner rather than completed inline."),
 });
 
 export const NotebooksSnapshotKbInputSchema = z.object({
   notebookId: NotebookIdSchema,
-  collectionId: z.string().min(1).max(128),
-  title: z.string().trim().min(1).max(200).optional(),
-  path: z.string().max(512).optional(),
-  tags: z.array(z.string().min(1).max(64)).max(32).optional(),
-  includeOutputs: z.boolean().optional(),
+  collectionId: z
+    .string()
+    .min(1)
+    .max(128)
+    .describe("Destination Knowledge Base collection ID for the rendered snapshot."),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe("Optional KB item title (defaults to notebook title and revision)."),
+  path: z
+    .string()
+    .max(512)
+    .optional()
+    .describe("Optional virtual path inside the destination KB collection."),
+  tags: z
+    .array(z.string().min(1).max(64))
+    .max(32)
+    .optional()
+    .describe("Optional tags attached to the created KB item."),
+  includeOutputs: z
+    .boolean()
+    .optional()
+    .describe("Include rendered cell outputs in the Markdown snapshot (defaults to true)."),
 });
 export const NotebooksSnapshotKbOutputSchema = z.object({
-  itemId: z.string(),
-  versionId: z.string(),
-  collectionId: z.string(),
-  path: z.string().optional(),
-  version: z.number().int().min(1),
+  itemId: z.string().describe("Created or updated KB item ID."),
+  versionId: z.string().describe("Created KB item version ID."),
+  collectionId: z.string().describe("Destination KB collection ID."),
+  path: z.string().optional().describe("Stored virtual path inside the KB collection."),
+  version: z.number().int().min(1).describe("KB item version number."),
   notebookId: NotebookIdSchema,
-  notebookRevision: z.number().int().min(1),
+  notebookRevision: z
+    .number()
+    .int()
+    .min(1)
+    .describe("Notebook revision that was rendered into the snapshot."),
 });
 
 export const NOTEBOOKS_PLUGIN_ACTIONS = {

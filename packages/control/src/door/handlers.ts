@@ -127,15 +127,18 @@ import {
   createPluginSlugMutex,
   derivePluginSlugFromSource,
   getLoadedPluginCssEntry,
+  getManifestSecretSettingKeys,
   isBundledPluginSlug,
   isMinThermiteCompatible,
   PLUGIN_SLUG_STRICT_RE,
   type PluginSlugMutex,
+  partitionPluginSecretSettings,
   readLocalPluginManifest,
   removePluginOverlay,
   resolveEffectivePluginDir,
   resolvePluginOverlayRoot,
   resolvePluginsDir,
+  sealAndStripPluginSecretSettings,
 } from "../plugins/loader.ts";
 import { applyLocalPluginUpdate, applyRemotePluginUpdate } from "../plugins/updater.ts";
 import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
@@ -222,7 +225,12 @@ export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 export type GetActiveCampaignRevision = (runId: S) => number | undefined;
 export type GetActiveWorkerLaneIds = (runId: S) => readonly S[] | undefined;
-export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
+export type PluginInstallHookResult = Readonly<{
+  name: S;
+  version: S;
+  description: S;
+  persistedSettings?: Readonly<Record<S, unknown>>;
+}>;
 export type OnPluginInstall = (input: {
   source: S;
   settings?: Readonly<Record<S, S>>;
@@ -7532,7 +7540,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           allowLoopback: deps.allowLoopbackGit,
           resolveHost: deps.resolveGitHost,
         });
-        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${outcome.manifest.name},${outcome.manifest.version},${outcome.manifest.description},${trimmedSource},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        const { publicSettings: gitPersistedSettings } = pluginHost
+          ? partitionPluginSecretSettings(outcome.manifest, settings)
+          : await sealAndStripPluginSecretSettings({
+              manifest: outcome.manifest,
+              settings,
+              secrets: getPluginSecrets(),
+            });
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${outcome.manifest.name},${outcome.manifest.version},${outcome.manifest.description},${trimmedSource},${JSON.stringify(gitPersistedSettings)}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
         if (outcome.restartRecommended) {
           restartRecommendedPlugins.add(outcome.manifest.name);
         } else {
@@ -7603,8 +7618,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           `Plugin "${commercial.name}" is a Thermite ${tierLabel} plugin and is not available for direct install in Thermite OSS.`,
         );
       };
+      const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
+      const assertNotWebPairingForSecrets = (manifest: PluginManifest | null | undefined) => {
+        if (!isWebPaired || !settings) return;
+        const secretKeys = getManifestSecretSettingKeys(manifest);
+        for (const key of Object.keys(settings)) {
+          if (secretKeys.has(key)) {
+            fail("FORBIDDEN", "Setting plugin secrets is blocked via web pairing.");
+          }
+        }
+      };
       return pluginMutex.withLock(lockSlug, async () => {
         if (deps.onPluginInstall) {
+          if (isWebPaired && settings) {
+            const preManifest =
+              bundledManifestsByName.get(lockSlug) ??
+              (
+                await resolveEffectivePluginDir(lockSlug, {
+                  pluginsDir: resolvedPluginsDir,
+                  dataDir: deps.dataDir,
+                  bundledSlugs: bundledPluginSlugs,
+                })
+              )?.manifest;
+            assertNotWebPairingForSecrets(preManifest);
+          }
           const loaded = await deps.onPluginInstall({ source, settings });
           if (!loaded) {
             await failIfCommercialPlaceholder(lockSlug);
@@ -7613,7 +7650,31 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               `Unknown or missing plugin source "${source}". Use a bundled plugin slug or a Git URL (https://... or git@host:org/repo.git).`,
             );
           }
-          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+          let persistedSettings: Readonly<Record<S, unknown>>;
+          if (loaded.persistedSettings !== undefined) {
+            persistedSettings = loaded.persistedSettings;
+          } else {
+            const manifest =
+              pluginHost?.getPlugin(loaded.name) ??
+              bundledManifestsByName.get(loaded.name) ??
+              (
+                await resolveEffectivePluginDir(loaded.name, {
+                  pluginsDir: resolvedPluginsDir,
+                  dataDir: deps.dataDir,
+                  bundledSlugs: bundledPluginSlugs,
+                })
+              )?.manifest;
+            persistedSettings = manifest
+              ? (
+                  await sealAndStripPluginSecretSettings({
+                    manifest,
+                    settings,
+                    secrets: getPluginSecrets(),
+                  })
+                ).publicSettings
+              : (settings ?? {});
+          }
+          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(persistedSettings)}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
           return { name: loaded.name, version: loaded.version, installed: true };
         }
         if (deps.pluginsDir || deps.dataDir) {
@@ -7633,13 +7694,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             );
           }
           const { manifest } = effective;
-          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+          assertNotWebPairingForSecrets(manifest);
+          const { publicSettings } = await sealAndStripPluginSecretSettings({
+            manifest,
+            settings,
+            secrets: getPluginSecrets(),
+          });
+          await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(publicSettings)}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
           return { name: manifest.name, version: manifest.version, installed: true };
         }
         await failIfCommercialPlaceholder(lockSlug);
         const tail = source.split("/").pop() ?? "";
         const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
-        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        const fallbackManifest = bundledManifestsByName.get(name);
+        assertNotWebPairingForSecrets(fallbackManifest);
+        const fallbackSettings = fallbackManifest
+          ? (
+              await sealAndStripPluginSecretSettings({
+                manifest: fallbackManifest,
+                settings,
+                secrets: getPluginSecrets(),
+              })
+            ).publicSettings
+          : (settings ?? {});
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(fallbackSettings)}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
         return { name, version: "1.0.0", installed: true };
       });
     },
@@ -7727,11 +7805,27 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           updateSource: PluginUpdateSource,
           outcome: Awaited<ReturnType<typeof applyLocalPluginUpdate>>,
         ) => {
-          await q`
-            UPDATE thermite_plugins
-            SET version=${outcome.manifest.version}, description=${outcome.manifest.description}
-            WHERE name=${name}
-          `;
+          const { publicSettings, hadSecretKeys } =
+            wasEnabled && pluginHost
+              ? partitionPluginSecretSettings(outcome.manifest, rawSettings)
+              : await sealAndStripPluginSecretSettings({
+                  manifest: outcome.manifest,
+                  settings: rawSettings,
+                  secrets: getPluginSecrets(),
+                });
+          if (hadSecretKeys) {
+            await q`
+              UPDATE thermite_plugins
+              SET version=${outcome.manifest.version}, description=${outcome.manifest.description}, settings=${JSON.stringify(publicSettings)}::jsonb
+              WHERE name=${name}
+            `;
+          } else {
+            await q`
+              UPDATE thermite_plugins
+              SET version=${outcome.manifest.version}, description=${outcome.manifest.description}
+              WHERE name=${name}
+            `;
+          }
           if (outcome.restartRecommended) {
             restartRecommendedPlugins.add(name);
           }

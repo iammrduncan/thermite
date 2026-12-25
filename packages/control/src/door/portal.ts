@@ -577,7 +577,7 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
 ];
 
 const YAML = "name: matmul-cpu-demo\nmode: hill_climb\n";
-const EXAMPLES: Readonly<Record<S, Obj>> = {
+export const EXAMPLES: Readonly<Record<S, Obj>> = {
   "campaigns.validate": { yaml: YAML },
   "campaigns.dry_run": { yaml: YAML },
   "campaigns.create": { name: "matmul-cpu-demo", yaml: YAML },
