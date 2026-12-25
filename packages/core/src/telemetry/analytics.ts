@@ -191,21 +191,35 @@ export function analyticsMeasureSqlAlias(index: number): AnalyticsMeasureSqlAlia
 }
 
 export const MeasureSpecSchema = z.object({
-  agg: MeasureAggSchema,
-  field: z.string().regex(ANALYTICS_IDENTIFIER_RE).optional(),
-  alias: z.string().regex(ANALYTICS_IDENTIFIER_RE),
+  agg: MeasureAggSchema.describe("Aggregation function (count, sum, avg, min, max, p50, or p95)."),
+  field: z
+    .string()
+    .regex(ANALYTICS_IDENTIFIER_RE)
+    .optional()
+    .describe("Numeric dataset measure column to aggregate; optional when agg is count."),
+  alias: z
+    .string()
+    .regex(ANALYTICS_IDENTIFIER_RE)
+    .describe("Output column alias for this aggregated measure in returned rows."),
 });
 export type MeasureSpec = z.output<typeof MeasureSpecSchema>;
 
 export const AnalyticsFilterSchema = z
   .object({
-    field: z.string().regex(ANALYTICS_IDENTIFIER_RE),
-    op: AnalyticsFilterOpSchema,
-    value: z.union([
-      z.string().max(200),
-      z.number().finite(),
-      z.array(z.string().max(200)).min(1).max(50),
-    ]),
+    field: z
+      .string()
+      .regex(ANALYTICS_IDENTIFIER_RE)
+      .describe("Allowlisted dataset dimension or numeric measure column to filter on."),
+    op: AnalyticsFilterOpSchema.describe(
+      "Comparison operator (eq, neq, in, not_in, gte, lte, or contains).",
+    ),
+    value: z
+      .union([
+        z.string().max(200),
+        z.number().finite(),
+        z.array(z.string().max(200)).min(1).max(50),
+      ])
+      .describe("Scalar comparison value, or non-empty string array for in/not_in operators."),
   })
   .superRefine((f, ctx) => {
     if (f.op === "in" || f.op === "not_in") {
@@ -235,8 +249,11 @@ export const AnalyticsFilterSchema = z
 export type AnalyticsFilter = z.output<typeof AnalyticsFilterSchema>;
 
 export const AnalyticsOrderBySchema = z.object({
-  field: z.string().regex(ANALYTICS_IDENTIFIER_RE),
-  dir: z.enum(["asc", "desc"]).default("desc"),
+  field: z
+    .string()
+    .regex(ANALYTICS_IDENTIFIER_RE)
+    .describe('Column to sort by ("bucket_ms", a groupBy dimension, or a measure alias).'),
+  dir: z.enum(["asc", "desc"]).default("desc").describe("Sort direction (asc or desc)."),
 });
 export type AnalyticsOrderBy = z.output<typeof AnalyticsOrderBySchema>;
 
@@ -376,21 +393,60 @@ export function validateAnalyticsQueryConstraints(
 
 export const QuerySpecSchema = z
   .object({
-    dataset: AnalyticsDatasetSchema,
-    measures: z.array(MeasureSpecSchema).min(1).max(ANALYTICS_MAX_MEASURES),
-    groupBy: z.array(AnalyticsDimensionSchema).max(ANALYTICS_MAX_GROUP_BY).default([]),
+    dataset: AnalyticsDatasetSchema.describe(
+      "Telemetry dataset to aggregate (llm_requests, logs, attempts, events, or machines).",
+    ),
+    measures: z
+      .array(MeasureSpecSchema)
+      .min(1)
+      .max(ANALYTICS_MAX_MEASURES)
+      .describe("One to six metric aggregations to compute over the dataset."),
+    groupBy: z
+      .array(AnalyticsDimensionSchema)
+      .max(ANALYTICS_MAX_GROUP_BY)
+      .default([])
+      .describe("Up to three allowlisted dataset dimensions to group rows by."),
     timeBucketSec: z
       .number()
       .int()
       .min(ANALYTICS_MIN_BUCKET_SEC)
       .max(ANALYTICS_MAX_BUCKET_SEC)
-      .optional(),
-    filters: z.array(AnalyticsFilterSchema).max(ANALYTICS_MAX_FILTERS).default([]),
-    timeRange: AnalyticsTimeRangeSchema.optional(),
-    fromMs: z.number().int().nonnegative().optional(),
-    toMs: z.number().int().nonnegative().optional(),
-    orderBy: z.array(AnalyticsOrderBySchema).max(ANALYTICS_MAX_ORDER_BY).default([]),
-    limit: z.number().int().min(1).max(ANALYTICS_MAX_LIMIT).default(ANALYTICS_DEFAULT_LIMIT),
+      .optional()
+      .describe("Time-series bucket width in seconds (60–86400); auto-widened if >240 buckets."),
+    filters: z
+      .array(AnalyticsFilterSchema)
+      .max(ANALYTICS_MAX_FILTERS)
+      .default([])
+      .describe("Up to 16 field filter predicates applied before aggregation."),
+    timeRange: AnalyticsTimeRangeSchema.optional().describe(
+      "Relative lookback window preset (15m–90d) used when explicit timestamps are omitted.",
+    ),
+    fromMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Inclusive start of time window in Unix epoch milliseconds."),
+    toMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Inclusive end of time window in Unix epoch milliseconds (max 90-day span)."),
+    orderBy: z
+      .array(AnalyticsOrderBySchema)
+      .max(ANALYTICS_MAX_ORDER_BY)
+      .default([])
+      .describe(
+        "Up to three sort clauses referencing bucket_ms, groupBy keys, or measure aliases.",
+      ),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(ANALYTICS_MAX_LIMIT)
+      .default(ANALYTICS_DEFAULT_LIMIT)
+      .describe("Maximum number of aggregated rows to return (1–500, default 100)."),
   })
   .superRefine(validateAnalyticsQueryConstraints);
 
@@ -405,12 +461,23 @@ export const AnalyticsRowSchema = z.record(z.string(), AnalyticsRowValueSchema);
 export type AnalyticsRow = z.output<typeof AnalyticsRowSchema>;
 
 export const AnalyticsQueryOutputSchema = z.object({
-  dataset: AnalyticsDatasetSchema,
-  effectiveBucketSec: z.number().int().nullable(),
-  fromMs: z.number().int(),
-  toMs: z.number().int(),
-  rows: z.array(AnalyticsRowSchema),
-  truncated: z.boolean(),
+  dataset: AnalyticsDatasetSchema.describe("Dataset that was queried."),
+  effectiveBucketSec: z
+    .number()
+    .int()
+    .nullable()
+    .describe("Actual time bucket width in seconds after auto-widening, or null if unbucketed."),
+  fromMs: z
+    .number()
+    .int()
+    .describe("Resolved inclusive start timestamp in Unix epoch milliseconds."),
+  toMs: z.number().int().describe("Resolved inclusive end timestamp in Unix epoch milliseconds."),
+  rows: z
+    .array(AnalyticsRowSchema)
+    .describe("Aggregated result rows keyed by dimension and measure aliases."),
+  truncated: z
+    .boolean()
+    .describe("True when additional matching rows exceeded the requested limit."),
 });
 export type AnalyticsQueryOutput = z.output<typeof AnalyticsQueryOutputSchema>;
 

@@ -1500,5 +1500,64 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
     assert.ok(installEntry?.aliases?.includes("quickstart"));
     const devEntry = manifest.entries.find((e) => e.slug === "develop-from-source");
     assert.ok(devEntry?.aliases?.includes("local-development"));
+
+    // 6. Additive websitePath validation (e.g. /plugins/<slug>/ parity without /docs/ route duplication)
+    const pluginWithPath = DocsManifestEntrySchema.parse({
+      slug: "plugin-thermy",
+      title: "Thermy",
+      section: "Plugins",
+      repoPath: "packages/control/src/plugins/thermy/README.md",
+      surfaces: ["website", "portal", "thermy"],
+      websitePath: "/plugins/thermy/",
+    });
+    assert.equal(pluginWithPath.websitePath, "/plugins/thermy/");
+
+    for (const badPath of [
+      "",
+      "plugins/thermy/",
+      "https://usethermite.com/plugins/thermy/",
+      "/plugins/../etc/passwd",
+      "/plugins//thermy/",
+      "/Plugins/Thermy/",
+    ]) {
+      assert.equal(
+        DocsManifestEntrySchema.safeParse({
+          slug: "plugin-bad",
+          title: "Bad Plugin Path",
+          section: "Plugins",
+          repoPath: "plugins/p2p-webrtc/README.md",
+          surfaces: ["portal"],
+          websitePath: badPath,
+        }).success,
+        false,
+        `Expected invalid websitePath to be rejected: ${JSON.stringify(badPath)}`,
+      );
+    }
+
+    assert.equal(
+      DocsManifestSchema.safeParse({
+        schemaVersion: 1,
+        entries: [
+          {
+            slug: "plugin-one",
+            title: "One",
+            section: "Plugins",
+            repoPath: "plugins/p2p-webrtc/README.md",
+            surfaces: ["website", "portal"],
+            websitePath: "/plugins/p2p-webrtc/",
+          },
+          {
+            slug: "plugin-two",
+            title: "Two",
+            section: "Plugins",
+            repoPath: "plugins/net-wireguard/README.md",
+            surfaces: ["website", "portal"],
+            websitePath: "/plugins/p2p-webrtc",
+          },
+        ],
+      }).success,
+      false,
+      "Duplicate websitePath values (ignoring trailing slash) must be rejected",
+    );
   });
 });

@@ -141,9 +141,19 @@ const nonZeroInt = () =>
 
 export const StreamOverridePatchSchema = z
   .object({
-    maxAgeSec: z.number().int().min(0).max(MAX_STREAM_AGE_SEC).optional(),
-    maxBytes: nonZeroInt().optional(),
-    maxMsgsPerSubject: nonZeroInt().optional(),
+    maxAgeSec: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_STREAM_AGE_SEC)
+      .optional()
+      .describe("Maximum message retention age in seconds (0 for unlimited, up to 10 years)."),
+    maxBytes: nonZeroInt()
+      .optional()
+      .describe("Maximum total stream size in bytes (-1 for unlimited)."),
+    maxMsgsPerSubject: nonZeroInt()
+      .optional()
+      .describe("Maximum retained messages per subject (-1 for unlimited)."),
     maxMsgSizeBytes: z
       .number()
       .int()
@@ -151,13 +161,32 @@ export const StreamOverridePatchSchema = z
         (v) => v === -1 || (v >= MIN_MSG_SIZE_BYTES && v <= MAX_MSG_SIZE_BYTES),
         "Must be -1 (server default) or 1 KiB..64 MiB",
       )
-      .optional(),
-    discard: z.enum(["old", "new"]).optional(),
-    discardNewPerSubject: z.boolean().optional(),
-    duplicateWindowSec: z.number().int().min(0).max(MAX_DUPLICATE_WINDOW_SEC).optional(),
-    compression: z.enum(["none", "s2"]).optional(),
+      .optional()
+      .describe("Maximum single message size in bytes (-1 for server default, or 1 KiB–64 MiB)."),
+    discard: z
+      .enum(["old", "new"])
+      .optional()
+      .describe("Overflow policy when stream limits are reached (old or new)."),
+    discardNewPerSubject: z
+      .boolean()
+      .optional()
+      .describe("Apply discard-new limits independently per subject."),
+    duplicateWindowSec: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_DUPLICATE_WINDOW_SEC)
+      .optional()
+      .describe(
+        "Deduplication tracking window in seconds (0 for NATS 120s default, up to 30 days).",
+      ),
+    compression: z
+      .enum(["none", "s2"])
+      .optional()
+      .describe("On-disk stream storage compression algorithm (none or s2)."),
   })
-  .strict();
+  .strict()
+  .describe("Mutable JetStream stream configuration overrides.");
 
 const normLim = (v: number | undefined) => (v === undefined || v === 0 ? -1 : v);
 const nsToSec = (ns: number | undefined) => (ns && ns > 0 ? Math.round(ns / NS_PER_SEC) : 0);

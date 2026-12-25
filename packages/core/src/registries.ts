@@ -77,18 +77,27 @@ const RegistryUrlSchema = z
 
 export const RegistryEntrySettingSchema = z
   .object({
-    enabled: z.boolean(),
-    url: RegistryUrlSchema,
+    enabled: z.boolean().describe("Enable fetching this remote registry feed."),
+    url: RegistryUrlSchema.describe(
+      "HTTP(S) URL for this registry JSON feed without embedded credentials.",
+    ),
   })
-  .strict();
+  .strict()
+  .describe("Remote registry feed toggle and URL.");
 export type RegistryEntrySetting = z.output<typeof RegistryEntrySettingSchema>;
 
 export const RegistryEntrySettingPatchSchema = z
   .object({
-    enabled: z.boolean().optional(),
-    url: RegistryUrlSchema.optional(),
+    enabled: z
+      .boolean()
+      .optional()
+      .describe("Enable or disable fetching this remote registry feed."),
+    url: RegistryUrlSchema.optional().describe(
+      "Override the HTTP(S) URL for this registry JSON feed.",
+    ),
   })
-  .strict();
+  .strict()
+  .describe("Partial update to a single registry feed setting.");
 export type RegistryEntrySettingPatch = z.output<typeof RegistryEntrySettingPatchSchema>;
 
 function makeDefaultEntry(key: SystemRegistryKey): RegistryEntrySetting {
@@ -97,22 +106,42 @@ function makeDefaultEntry(key: SystemRegistryKey): RegistryEntrySetting {
 
 export const SystemRegistriesSettingsSchema = z
   .object({
-    offlineMode: z.boolean().default(false),
-    templates: RegistryEntrySettingSchema.default(() => makeDefaultEntry("templates")),
-    plugins: RegistryEntrySettingSchema.default(() => makeDefaultEntry("plugins")),
-    updates: RegistryEntrySettingSchema.default(() => makeDefaultEntry("updates")),
+    offlineMode: z
+      .boolean()
+      .default(false)
+      .describe("Disable all outbound registry fetches and rely only on bundled or cached feeds."),
+    templates: RegistryEntrySettingSchema.default(() => makeDefaultEntry("templates")).describe(
+      "Campaign starter template registry configuration.",
+    ),
+    plugins: RegistryEntrySettingSchema.default(() => makeDefaultEntry("plugins")).describe(
+      "Plugin catalog and update registry configuration.",
+    ),
+    updates: RegistryEntrySettingSchema.default(() => makeDefaultEntry("updates")).describe(
+      "Control release manifest registry configuration.",
+    ),
   })
-  .strict();
+  .strict()
+  .describe("Control system registry and offline-mode settings.");
 export type SystemRegistriesSettings = z.output<typeof SystemRegistriesSettingsSchema>;
 
 export const SystemRegistriesSettingsPatchSchema = z
   .object({
-    offlineMode: z.boolean().optional(),
-    templates: RegistryEntrySettingPatchSchema.optional(),
-    plugins: RegistryEntrySettingPatchSchema.optional(),
-    updates: RegistryEntrySettingPatchSchema.optional(),
+    offlineMode: z
+      .boolean()
+      .optional()
+      .describe("Enable or disable strict offline mode across all system registries."),
+    templates: RegistryEntrySettingPatchSchema.optional().describe(
+      "Partial update to the campaign templates registry setting.",
+    ),
+    plugins: RegistryEntrySettingPatchSchema.optional().describe(
+      "Partial update to the plugins registry setting.",
+    ),
+    updates: RegistryEntrySettingPatchSchema.optional().describe(
+      "Partial update to the Control release updates registry setting.",
+    ),
   })
-  .strict();
+  .strict()
+  .describe("Partial update to Control system registry and offline-mode settings.");
 export type SystemRegistriesSettingsPatch = z.output<typeof SystemRegistriesSettingsPatchSchema>;
 
 function resolveRegistryEntry(rawEntry: unknown, key: SystemRegistryKey): RegistryEntrySetting {

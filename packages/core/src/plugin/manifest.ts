@@ -41,24 +41,28 @@ const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const hexColor = z.string().regex(HEX_COLOR_RE, "Expected #hex color");
 const themeMode = z.enum(["light", "dark"]);
 
-export const ThemeMetaSchema = z.object({
-  label: z.string().trim().min(1).max(64),
-  modes: z
-    .array(themeMode)
-    .min(1)
-    .max(2)
-    .refine((ms) => new Set(ms).size === ms.length, "Duplicate theme mode")
-    .optional(),
-  swatches: z
-    .object({
-      bg: hexColor,
-      fg: hexColor,
-      accent: hexColor,
-      card: hexColor.optional(),
-    })
-    .optional(),
-  author: z.string().trim().min(1).max(80).optional(),
-});
+export const ThemeMetaSchema = z
+  .object({
+    label: z.string().trim().min(1).max(64).describe("Display name of the theme preset."),
+    modes: z
+      .array(themeMode)
+      .min(1)
+      .max(2)
+      .refine((ms) => new Set(ms).size === ms.length, "Duplicate theme mode")
+      .optional()
+      .describe("Supported color modes (light and/or dark)."),
+    swatches: z
+      .object({
+        bg: hexColor.describe("Background swatch hex color."),
+        fg: hexColor.describe("Foreground text swatch hex color."),
+        accent: hexColor.describe("Brand accent swatch hex color."),
+        card: hexColor.optional().describe("Optional surface card swatch hex color."),
+      })
+      .optional()
+      .describe("Preview color swatches for the theme picker."),
+    author: z.string().trim().min(1).max(80).optional().describe("Theme author or attribution."),
+  })
+  .describe("Theme plugin display metadata.");
 export type ThemeMeta = z.infer<typeof ThemeMetaSchema>;
 
 const s = z.string().min(1);

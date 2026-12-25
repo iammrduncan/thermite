@@ -143,8 +143,10 @@ const ItemKindBase = e([
   "transcript",
 ]);
 const ItemKind = ItemKindBase.default("note");
-const aBase = { attemptId: s, runId: s };
-const wall = { wallPlugin: id, wallVersion: id };
+const wall = {
+  wallPlugin: id.describe("Execution wall plugin name (for example wall-container or wall-host)."),
+  wallVersion: id.describe("Semantic version of the execution wall plugin."),
+};
 const pNum = z.number().positive().optional();
 const pInt = z.number().int().positive().optional();
 const utf8 = new TextEncoder();
@@ -153,7 +155,14 @@ const isMid = (v: string) =>
 const mIdStr = s.trim().min(1).max(1024).refine(isMid, "Invalid modelId");
 const pIdStr = s.trim().min(1).max(128);
 const rolesOf = <V extends z.ZodType>(v: V) =>
-  o({ worker: v, advisor: v, research: v, judge: v }).strict();
+  o({
+    worker: v.describe("Model override for worker agents executing code or research turns."),
+    advisor: v.describe("Model override for Teacher and advisor rounds."),
+    research: v.describe("Model override for research-mode agents."),
+    judge: v.describe("Model override for LLM rubric judges and reviewers."),
+  })
+    .strict()
+    .describe("Per-role model overrides (worker, advisor, research, judge).");
 export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh", "max"]);
 export const ModelRoleSchema = e(["worker", "advisor", "research", "judge"]);
 export const ModelApplyModeSchema = e(["next_attempt", "apply_now"]);
@@ -165,85 +174,139 @@ const topPO = z.number().gt(0).lte(1).optional();
 const tempN = z.number().min(0).max(2).nullable().optional();
 const topPN = z.number().gt(0).lte(1).nullable().optional();
 const msS = o({
-  providerId: pO,
-  providerKind: pO,
-  modelId: mO,
-  effort: efO,
-  temperature: tempO,
-  topP: topPO,
-}).strict();
+  providerId: pO.describe(
+    "Configured provider ID (for example anthropic, openai, or a custom ID).",
+  ),
+  providerKind: pO.describe("Provider kind identifier (for example anthropic, openai, ollama)."),
+  modelId: mO.describe("Model identifier exposed by the selected provider."),
+  effort: efO.describe("Reasoning effort level (default, off, low, medium, high, xhigh, or max)."),
+  temperature: tempO.describe("Sampling temperature between 0 and 2."),
+  topP: topPO.describe("Nucleus sampling cumulative probability threshold (0 < topP <= 1)."),
+})
+  .strict()
+  .describe("Model provider, model ID, reasoning effort, and sampling selection.");
 const msP = o({
-  providerId: pN,
-  providerKind: pN,
-  modelId: mN,
-  effort: efN,
-  temperature: tempN,
-  topP: topPN,
-}).strict();
+  providerId: pN.describe("Configured provider ID, or null to inherit default."),
+  providerKind: pN.describe("Provider kind identifier, or null to inherit default."),
+  modelId: mN.describe("Model identifier, or null to inherit default."),
+  effort: efN.describe("Reasoning effort level, or null to clear."),
+  temperature: tempN.describe("Sampling temperature (0–2), or null to clear."),
+  topP: topPN.describe("Nucleus sampling top-p (0 < topP <= 1), or null to clear."),
+})
+  .strict()
+  .describe("Partial model specification patch; pass null on any field to clear it.");
 export const [ModelSpecSchema, ModelSpecPatchSchema] = [msS, msP];
 const [mOpt, mPOpt] = [msS.optional(), msP.nullable().optional()];
 const [rS, rP] = [rolesOf(mOpt).optional(), rolesOf(mPOpt).nullable().optional()];
 const [lS, lP] = [z.record(id, msS).optional(), z.record(id, msP.nullable()).nullable().optional()];
 export const AdvisorModelsConfigSchema = o({
-  teachers: arr(msS).max(5).readonly().optional(),
-  combiner: mOpt,
-  combinerEnabled: ob,
-  auditor: mOpt,
-  reviewer: mOpt,
-}).strict();
+  teachers: arr(msS)
+    .max(5)
+    .readonly()
+    .optional()
+    .describe("Up to five Teacher advisor models consulted in parallel."),
+  combiner: mOpt.describe("Model used to synthesize multiple Teacher outputs into directives."),
+  combinerEnabled: ob.describe("Enable the combiner model when multiple Teachers are configured."),
+  auditor: mOpt.describe("Model used for independent audit-hold review."),
+  reviewer: mOpt.describe("Model used for rubric and code review checks."),
+})
+  .strict()
+  .describe("Advisor model routing for Teachers, combiner, auditor, and reviewer.");
 export const AdvisorModelsConfigPatchSchema = o({
-  teachers: arr(msS).max(5).readonly().nullable().optional(),
-  combiner: mPOpt,
-  combinerEnabled: b.nullable().optional(),
-  auditor: mPOpt,
-  reviewer: mPOpt,
-}).strict();
+  teachers: arr(msS)
+    .max(5)
+    .readonly()
+    .nullable()
+    .optional()
+    .describe("Up to five Teacher models, or null to reset to default."),
+  combiner: mPOpt.describe("Combiner model patch, or null to clear."),
+  combinerEnabled: b
+    .nullable()
+    .optional()
+    .describe("Enable or disable the combiner model, or null to inherit default."),
+  auditor: mPOpt.describe("Auditor model patch, or null to clear."),
+  reviewer: mPOpt.describe("Reviewer model patch, or null to clear."),
+})
+  .strict()
+  .describe("Partial patch for advisor model routing.");
 export const RunModelConfigSchema = o({
-  default: mOpt,
-  fallback: mOpt,
-  roles: rS,
-  lanes: lS,
-  advisors: AdvisorModelsConfigSchema.optional(),
-}).strict();
+  default: mOpt.describe("Default model used whenever no role or lane override matches."),
+  fallback: mOpt.describe("Fallback model used if the primary provider fails or is unavailable."),
+  roles: rS.describe("Per-role model overrides (worker, advisor, research, judge)."),
+  lanes: lS.describe("Per-lane model overrides keyed by laneId."),
+  advisors: AdvisorModelsConfigSchema.optional().describe(
+    "Model routing for Teachers, combiner, auditor, and reviewer.",
+  ),
+})
+  .strict()
+  .describe("Model routing configuration for a run.");
 export const RunModelConfigPatchSchema = o({
-  default: mPOpt,
-  fallback: mPOpt,
-  roles: rP,
-  lanes: lP,
-  advisors: AdvisorModelsConfigPatchSchema.nullable().optional(),
-}).strict();
+  default: mPOpt.describe("Patch default model selection, or null to clear."),
+  fallback: mPOpt.describe("Patch fallback model selection, or null to clear."),
+  roles: rP.describe("Patch per-role model overrides, or null to clear all role overrides."),
+  lanes: lP.describe("Patch per-lane model overrides keyed by laneId, or null to clear."),
+  advisors: AdvisorModelsConfigPatchSchema.nullable()
+    .optional()
+    .describe("Patch advisor model routing, or null to clear."),
+})
+  .strict()
+  .describe("Partial patch for run model routing configuration.");
 const pvMeta = { providerId: opt, providerKind: opt, providerName: opt };
 const attProv = o({ ...pvMeta, modelId: id, effort: opt, harness: opt });
 export const AttemptModelProvenanceSchema = attProv;
 const nnInt = z.number().int().nonnegative();
 export const UsageTotalsSchema = o({
-  inputTokens: nnInt,
-  outputTokens: nnInt,
-  cacheReadTokens: nnInt,
-  cacheWriteTokens: nnInt,
-  reasoningTokens: nnInt.optional(),
-  costUsd: z.number().nonnegative().nullable(),
-  calls: nnInt,
-});
+  inputTokens: nnInt.describe("Total prompt input tokens consumed."),
+  outputTokens: nnInt.describe("Total completion output tokens generated."),
+  cacheReadTokens: nnInt.describe("Total prompt tokens served from provider cache."),
+  cacheWriteTokens: nnInt.describe("Total prompt tokens written into provider cache."),
+  reasoningTokens: nnInt.optional().describe("Total reasoning tokens billed, when reported."),
+  costUsd: z.number().nonnegative().nullable().describe("Estimated cumulative USD cost, or null."),
+  calls: nnInt.describe("Total number of LLM API requests made."),
+}).describe("Aggregated token usage, cost, and request count.");
 export const ModelCatalogSourceSchema = e(["live", "cache", "stale", "stale_cache", "static"]);
-const pv1 = { id: s, kind: s, name: s, authKind: s, apiShape: s, baseUrl: s.nullable() };
-const pv2 = { enabled: b, hasSecret: b, isDefault: b, defaultModel: opt, defaultEffort: efO };
+const pv1 = {
+  id: s.describe("Unique provider identifier."),
+  kind: s.describe("Provider kind slug (for example anthropic, openai, ollama)."),
+  name: s.describe("Human-readable provider display name."),
+  authKind: s.describe("Authentication method (api_key, oauth, or none)."),
+  apiShape: s.describe("Wire API protocol shape."),
+  baseUrl: s.nullable().describe("Custom or default API base URL, or null."),
+};
+const pv2 = {
+  enabled: b.describe("True when this provider is enabled for runs."),
+  hasSecret: b.describe("True when a sealed API key or OAuth token is stored."),
+  isDefault: b.describe("True when this is the workspace default provider."),
+  defaultModel: opt.describe("Default model ID for this provider."),
+  defaultEffort: efO.describe("Default reasoning effort level for this provider."),
+};
 const pv3 = {
-  modelIds: oss,
-  contextWindow: pInt,
-  temperature: tempO,
-  topP: topPO,
-  authStatus: ProviderAuthStatusSchema.optional(),
-  tokenExpiresAt: opt,
-  canRefresh: ob,
-  authError: opt,
-  authCheckedAt: opt,
-  createdAt: s,
-  updatedAt: s,
+  modelIds: oss.describe("Optional explicit allowlist of model IDs."),
+  contextWindow: pInt.describe("Overridden context window size in tokens."),
+  temperature: tempO.describe("Default sampling temperature."),
+  topP: topPO.describe("Default nucleus sampling top-p."),
+  authStatus: ProviderAuthStatusSchema.optional().describe("Derived credential health status."),
+  tokenExpiresAt: opt.describe("ISO-8601 OAuth token expiration timestamp, if applicable."),
+  canRefresh: ob.describe("True when stored OAuth credentials support automatic refresh."),
+  authError: opt.describe("Latest scrubbed authentication error message, if any."),
+  authCheckedAt: opt.describe("ISO-8601 timestamp of the latest credential health check."),
+  createdAt: s.describe("ISO-8601 creation timestamp."),
+  updatedAt: s.describe("ISO-8601 last-modified timestamp."),
 };
 export const ProviderSummarySchema = o({ ...pv1, ...pv2, ...pv3 });
-const pm1 = { id: s, name: opt, contextWindow: pInt, supportsToolUse: ob, supportsVision: ob };
-const pm2 = { supportsReasoning: ob, supportedEfforts: arr(ReasoningEffortSchema).optional() };
+const pm1 = {
+  id: s.describe("Model identifier passed to the provider API."),
+  name: opt.describe("Human-readable model display name."),
+  contextWindow: pInt.describe("Maximum context window in tokens."),
+  supportsToolUse: ob.describe("True when the model supports tool/function calling."),
+  supportsVision: ob.describe("True when the model accepts image inputs."),
+};
+const pm2 = {
+  supportsReasoning: ob.describe("True when the model supports configurable reasoning effort."),
+  supportedEfforts: arr(ReasoningEffortSchema)
+    .optional()
+    .describe("Supported reasoning effort levels for this model."),
+};
 export const ProviderModelOptionSchema = o({ ...pm1, ...pm2 });
 const mc1 = { ok: b, source: e(["yaml", "workspace_default", "none"]), ...pvMeta };
 const ModelCheck = o({ ...mc1, modelId: opt, effort: efO, summary: s });
@@ -286,106 +349,205 @@ export const GitCheckSchema = o({
 });
 export const GpuIsolationModeSchema = e(["exclusive", "mig", "mps_soft", "unisolated_time_slice"]);
 export const FractionalCapabilitiesSchema = o({
-  supported: b,
-  modes: arr(GpuIsolationModeSchema).max(8).readonly(),
-  minMilliShare: z.number().int().min(100).max(WHOLE_GPU_MILLI_SHARE).optional(),
-  migInstance: ob,
-  parentDeviceId: opt,
-  mpsPipeDir: opt,
-  notice: opt,
-});
+  supported: b.describe("Whether the device supports fractional GPU sharing."),
+  modes: arr(GpuIsolationModeSchema)
+    .max(8)
+    .readonly()
+    .describe("Supported GPU isolation modes (exclusive, mig, mps_soft, unisolated_time_slice)."),
+  minMilliShare: z
+    .number()
+    .int()
+    .min(100)
+    .max(WHOLE_GPU_MILLI_SHARE)
+    .optional()
+    .describe("Smallest schedulable GPU slice in milli-shares (100–1000)."),
+  migInstance: ob.describe("True when this device represents a hardware MIG partition."),
+  parentDeviceId: opt.describe("Parent physical GPU device ID for partitioned instances."),
+  mpsPipeDir: opt.describe("Host CUDA MPS pipe directory path when MPS sharing is active."),
+  notice: opt.describe("Optional operator note describing device sharing caveats."),
+}).describe("Fractional GPU allocation and isolation capabilities reported by the runner.");
 export const PoolIsolationPreferenceSchema = e(["auto", "exclusive", "mig", "mps", "time_slice"]);
-export const ResourcePoolRoleSchema = z.union([
-  e(["judge", "worker", "shared"]),
-  o({ laneId: id }).strict(),
-]);
+export const ResourcePoolRoleSchema = z
+  .union([
+    e(["judge", "worker", "shared"]).describe(
+      "Pool role: judge (measurement only), worker (code/preview only), or shared.",
+    ),
+    o({
+      laneId: id.describe("Worker lane ID that exclusively owns this resource pool."),
+    })
+      .strict()
+      .describe("Bind this pool exclusively to one worker lane."),
+  ])
+  .describe("Execution role or specific worker lane bound to this resource pool.");
 export const DeviceFractionSpecSchema = o({
-  deviceId: id,
-  gpuShare: z.number().positive().max(1).optional(),
-  gpuMilliShare: z.number().int().min(100).max(WHOLE_GPU_MILLI_SHARE).optional(),
-  gpuMemoryMb: pInt,
-  isolationPreference: PoolIsolationPreferenceSchema.optional(),
-}).superRefine((v, ctx) => {
-  if (v.gpuShare !== undefined) {
-    const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare));
-    if (!check.ok) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["gpuShare"],
-        message: check.error ?? "Invalid gpuShare",
-      });
+  deviceId: id.describe("Runner device identifier to allocate from (for example cuda-0)."),
+  gpuShare: z
+    .number()
+    .positive()
+    .max(1)
+    .optional()
+    .describe("Fractional GPU share between 0.1 and 1.0 (in 0.1 increments)."),
+  gpuMilliShare: z
+    .number()
+    .int()
+    .min(100)
+    .max(WHOLE_GPU_MILLI_SHARE)
+    .optional()
+    .describe("Fractional GPU share in milli-shares (100–1000; 1000 equals one full GPU)."),
+  gpuMemoryMb: pInt.describe("VRAM cap in MiB requested on this device."),
+  isolationPreference: PoolIsolationPreferenceSchema.optional().describe(
+    "Preferred GPU isolation mode (auto, exclusive, mig, mps, or time_slice).",
+  ),
+})
+  .superRefine((v, ctx) => {
+    if (v.gpuShare !== undefined) {
+      const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare));
+      if (!check.ok) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["gpuShare"],
+          message: check.error ?? "Invalid gpuShare",
+        });
+      }
     }
-  }
-  if (v.gpuMilliShare !== undefined) {
-    const check = validateGpuMilliShare(v.gpuMilliShare);
-    if (!check.ok) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["gpuMilliShare"],
-        message: check.error ?? "Invalid gpuMilliShare",
-      });
+    if (v.gpuMilliShare !== undefined) {
+      const check = validateGpuMilliShare(v.gpuMilliShare);
+      if (!check.ok) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["gpuMilliShare"],
+          message: check.error ?? "Invalid gpuMilliShare",
+        });
+      }
     }
-  }
-});
+  })
+  .describe("Per-device fractional GPU slice specification.");
 export const ResourcePoolEntrySchema = o({
-  poolId: id,
-  role: ResourcePoolRoleSchema,
-  machineId: opt,
-  cpuCores: z.number().positive().max(1024).optional(),
-  memoryMb: pInt,
-  diskMb: pInt,
-  gpuShare: z.number().nonnegative().max(64).optional(),
-  gpuMemoryMb: pInt,
-  deviceIds: arr(id).max(64).readonly().optional(),
-  devices: arr(DeviceFractionSpecSchema).max(64).readonly().optional(),
-  attachedDevices: arr(id).max(64).readonly().optional(),
-  isolationPreference: PoolIsolationPreferenceSchema.optional(),
-}).superRefine((v, ctx) => {
-  if (v.gpuShare !== undefined && v.gpuShare > 0) {
-    const milli = toGpuMilliShare(v.gpuShare);
-    if (!Number.isInteger(milli) || milli < 100) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["gpuShare"],
-        message: "Pool gpuShare must be 0 or >= 0.1 (100 milli-share).",
-      });
+  poolId: id.describe("Unique identifier for this resource pool within the run."),
+  role: ResourcePoolRoleSchema.describe(
+    'Pool role ("judge", "worker", "shared", or { laneId }) controlling which jobs use it.',
+  ),
+  machineId: opt.describe("Pin this pool to a specific enrolled machine ID."),
+  cpuCores: z.number().positive().max(1024).optional().describe("CPU core budget for this pool."),
+  memoryMb: pInt.describe("Host RAM budget in MiB for this pool."),
+  diskMb: pInt.describe("Scratch disk budget in MiB for this pool."),
+  gpuShare: z
+    .number()
+    .nonnegative()
+    .max(64)
+    .optional()
+    .describe("Total GPU share budget across this pool (0 or >= 0.1)."),
+  gpuMemoryMb: pInt.describe("VRAM budget in MiB for this pool."),
+  deviceIds: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Explicit device IDs pinned to this pool (for example cuda-0)."),
+  devices: arr(DeviceFractionSpecSchema)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Explicit per-device fractional GPU allocations for this pool."),
+  attachedDevices: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Additional hardware device IDs attached alongside primary compute."),
+  isolationPreference: PoolIsolationPreferenceSchema.optional().describe(
+    "Preferred GPU isolation mode (auto, exclusive, mig, mps, or time_slice).",
+  ),
+})
+  .superRefine((v, ctx) => {
+    if (v.gpuShare !== undefined && v.gpuShare > 0) {
+      const milli = toGpuMilliShare(v.gpuShare);
+      if (!Number.isInteger(milli) || milli < 100) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["gpuShare"],
+          message: "Pool gpuShare must be 0 or >= 0.1 (100 milli-share).",
+        });
+      }
     }
-  }
-});
+  })
+  .describe("Role-scoped compute resource pool allocation.");
 export const ExperimentDemandSchema = o({
-  cpuCores: z.number().positive().max(1024).optional(),
-  memoryMb: pInt,
-  diskMb: pInt,
-  gpuShare: z.number().nonnegative().max(64).optional(),
-  gpuMemoryMb: pInt,
-  attachedDevices: arr(id).max(64).readonly().optional(),
-  exclusiveDevice: ob,
-}).superRefine((v, ctx) => {
-  if (v.gpuShare !== undefined) {
-    const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare), { allowZero: true });
-    if (!check.ok) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["gpuShare"],
-        message: check.error ?? "Invalid experimentDemand.gpuShare",
-      });
+  cpuCores: z.number().positive().max(1024).optional().describe("CPU cores required per job."),
+  memoryMb: pInt.describe("Host RAM required per job in MiB."),
+  diskMb: pInt.describe("Scratch disk space required per job in MiB."),
+  gpuShare: z
+    .number()
+    .nonnegative()
+    .max(64)
+    .optional()
+    .describe("GPU share required per job (0 for CPU-only, or >= 0.1)."),
+  gpuMemoryMb: pInt.describe("GPU VRAM required per job in MiB."),
+  attachedDevices: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Specific extra device IDs required per job."),
+  exclusiveDevice: ob.describe("Require exclusive ownership of the assigned GPU or accelerator."),
+})
+  .superRefine((v, ctx) => {
+    if (v.gpuShare !== undefined) {
+      const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare), { allowZero: true });
+      if (!check.ok) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["gpuShare"],
+          message: check.error ?? "Invalid experimentDemand.gpuShare",
+        });
+      }
     }
-  }
-});
+  })
+  .describe("Per-job hardware demand used by the scheduler to pack concurrent jobs.");
 export const LaneSubmitPolicySchema = e(["await_verdict", "async_continue"]);
 export const SubmissionGateModeSchema = e(["verified_preview", "explicit_only"]);
 export const RunParallelismConfigSchema = o({
-  workerLanes: z.number().int().min(1).max(64).optional(),
-  judgeConcurrency: z.number().int().min(1).max(32).optional(),
-  experimentDemand: ExperimentDemandSchema.optional(),
-  workerDemand: ExperimentDemandSchema.optional(),
-  judgeDemand: ExperimentDemandSchema.optional(),
-  laneSubmitPolicy: LaneSubmitPolicySchema.optional(),
-  allowSharedJudgeTiming: ob,
-  submissionGate: SubmissionGateModeSchema.optional(),
-  workerMaxRegressionPct: z.number().min(0).max(1).optional(),
-  workerProbe: ob,
-});
+  workerLanes: z
+    .number()
+    .int()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Number of concurrent worker lanes proposing attempts (1–64)."),
+  judgeConcurrency: z
+    .number()
+    .int()
+    .min(1)
+    .max(32)
+    .optional()
+    .describe("Maximum concurrent judge measurement jobs (1–32)."),
+  experimentDemand: ExperimentDemandSchema.optional().describe(
+    "Default per-job hardware demand when role-specific demands are unset.",
+  ),
+  workerDemand: ExperimentDemandSchema.optional().describe(
+    "Per-job hardware demand for worker preview and build jobs.",
+  ),
+  judgeDemand: ExperimentDemandSchema.optional().describe(
+    "Per-job hardware demand for independent judge measurement jobs.",
+  ),
+  laneSubmitPolicy: LaneSubmitPolicySchema.optional().describe(
+    "Whether a worker lane waits for its verdict (await_verdict) or continues asynchronously (async_continue).",
+  ),
+  allowSharedJudgeTiming: ob.describe(
+    "Allow timing-sensitive judge jobs on shared fractional GPUs (off by default to protect benchmark hygiene).",
+  ),
+  submissionGate: SubmissionGateModeSchema.optional().describe(
+    "Submission requirement: verified_preview (worker preview must pass) or explicit_only.",
+  ),
+  workerMaxRegressionPct: z
+    .number()
+    .min(0)
+    .max(1)
+    .optional()
+    .describe(
+      "Maximum tolerated fractional regression (0–1) during worker preview before blocking submission.",
+    ),
+  workerProbe: ob.describe(
+    "Enable lightweight worker hardware probe runs before full judge dispatch.",
+  ),
+}).describe("Multi-lane concurrency, scheduling demand, and submission-gate settings.");
 export const ResourceLeaseSchema = o({
   gpuMilliShare: nnInt,
   cpuCores: z.number().positive().max(1024).optional(),
@@ -399,32 +561,47 @@ export const ResourceLeaseSchema = o({
 export const AnswerGradeSchema = e(["unanswered", "minimal", "solid", "thorough", "verified"]);
 export const ResearchQuestionKindSchema = e(["question", "hypothesis", "claim"]);
 export const ResearchQuestionSpecSchema = o({
-  id,
-  text: id,
-  kind: ResearchQuestionKindSchema.optional(),
-  targetGrade: AnswerGradeSchema.optional(),
-  grade: AnswerGradeSchema.optional(),
-  proposedBy: opt,
-});
+  id: id.describe("Unique identifier for the research question."),
+  text: id.describe("Full text of the research question, hypothesis, or claim."),
+  kind: ResearchQuestionKindSchema.optional().describe(
+    "Entry classification (question, hypothesis, or claim).",
+  ),
+  targetGrade: AnswerGradeSchema.optional().describe(
+    "Evidence grade required to consider this question answered (unanswered to verified).",
+  ),
+  grade: AnswerGradeSchema.optional().describe("Current achieved evidence grade."),
+  proposedBy: opt.describe("Originating role or principal that proposed this question."),
+}).describe("Structured research question with evidence grading criteria.");
 export const ResearchProgressClockSchema = o({
-  activeElapsedMs: nnInt,
-  lastResumedAt: uInt,
-  lastProgressAt: nnInt,
-  minDurationMs: uInt,
-  noProgressCooldownMs: uInt,
-  wrapUpRequestedAt: uInt,
-});
+  activeElapsedMs: nnInt.describe("Active wall-clock research time elapsed in milliseconds."),
+  lastResumedAt: uInt.describe("Unix epoch milliseconds when the research clock last resumed."),
+  lastProgressAt: nnInt.describe("Unix epoch milliseconds of the last recorded progress event."),
+  minDurationMs: uInt.describe("Minimum active research duration before auto-completion."),
+  noProgressCooldownMs: uInt.describe("Inactivity cooldown before triggering research wrap-up."),
+  wrapUpRequestedAt: uInt.describe("Unix epoch milliseconds when wrap-up was requested, if any."),
+}).describe("Research-mode duration and progress tracking clock.");
 export const ResearchOutputKindSchema = e(["paper", "report", "brief", "notes"]);
 export const ResearchConfigSchema = o({
-  minDurationMs: uInt,
-  noProgressCooldownMs: uInt,
-  targetGrade: AnswerGradeSchema.optional(),
-  allowAgentProposedQuestions: ob,
-  outputKind: ResearchOutputKindSchema.optional(),
+  minDurationMs: uInt.describe("Minimum active duration in milliseconds before completion."),
+  noProgressCooldownMs: uInt.describe(
+    "Idle window in milliseconds without new findings before wrap-up.",
+  ),
+  targetGrade: AnswerGradeSchema.optional().describe(
+    "Default target evidence grade across research questions.",
+  ),
+  allowAgentProposedQuestions: ob.describe(
+    "Allow research agents to propose new follow-up questions via operator Needs.",
+  ),
+  outputKind: ResearchOutputKindSchema.optional().describe(
+    "Target final deliverable format (paper, report, brief, or notes).",
+  ),
   questions: arr(z.union([id, ResearchQuestionSpecSchema]))
     .max(64)
-    .optional(),
-}).strict();
+    .optional()
+    .describe("Up to 64 research questions as plain strings or structured question objects."),
+})
+  .strict()
+  .describe("Research-mode pacing, grading, and output format configuration.");
 export const PoolCheckEntrySchema = o({
   poolId: s,
   role: s,
@@ -465,19 +642,45 @@ export const PoolUtilizationSchema = o({
   pools: arr(PoolUtilizationEntrySchema).optional(),
 });
 const MachineResAlloc = o({
-  machineId: id,
-  cpuCores: z.number().positive().max(1024).optional(),
-  memoryMb: pInt,
-  gpuCount: z.number().int().nonnegative().max(64).optional(),
-  gpuMemoryMb: pInt,
-  deviceIds: arr(id).max(64).readonly().optional(),
-});
+  machineId: id.describe("Enrolled machine ID to include in this run's compute allocation."),
+  cpuCores: z
+    .number()
+    .positive()
+    .max(1024)
+    .optional()
+    .describe("CPU cores allocated on this machine."),
+  memoryMb: pInt.describe("Host RAM allocated on this machine in MiB."),
+  gpuCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(64)
+    .optional()
+    .describe("Number of GPUs allocated on this machine."),
+  gpuMemoryMb: pInt.describe("GPU VRAM cap in MiB on this machine."),
+  deviceIds: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Explicit device IDs pinned on this machine (for example cuda-0)."),
+}).describe("Per-machine hardware share allocation.");
 const ResAlloc = o({
-  cpuCores: z.number().positive().max(1024).optional(),
-  memoryMb: pInt,
-  gpuCount: z.number().int().nonnegative().max(64).optional(),
-  gpuMemoryMb: pInt,
-  machineId: opt,
+  cpuCores: z
+    .number()
+    .positive()
+    .max(1024)
+    .optional()
+    .describe("Total CPU cores allocated to the run."),
+  memoryMb: pInt.describe("Host RAM limit in MiB for the run."),
+  gpuCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(64)
+    .optional()
+    .describe("Number of GPUs allocated to the run."),
+  gpuMemoryMb: pInt.describe("GPU VRAM cap in MiB."),
+  machineId: opt.describe("Pin the run to a single enrolled machine ID."),
   machines: arr(MachineResAlloc)
     .min(1)
     .max(64)
@@ -486,7 +689,8 @@ const ResAlloc = o({
       "Duplicate machineId in resources.machines",
     )
     .readonly()
-    .optional(),
+    .optional()
+    .describe("Explicit per-machine resource allocations across multiple enrolled runners."),
   pools: arr(ResourcePoolEntrySchema)
     .min(1)
     .max(64)
@@ -495,23 +699,24 @@ const ResAlloc = o({
       "Duplicate poolId in resources.pools",
     )
     .readonly()
-    .optional(),
-});
+    .optional()
+    .describe("Explicit role-scoped compute pools (judge, worker, shared, or per-lane)."),
+}).describe("Compute resource and machine/pool allocation for a run.");
 export const ResourceAllocationSchema = ResAlloc;
 const MetricDir = e(["min", "max"]);
 const GuardOpS = e(["<", "<=", ">", ">=", "=="]);
 const MetricSpecS = o({
-  metric: id,
-  direction: MetricDir.optional(),
-  unit: opt,
-  label: opt,
-});
+  metric: id.describe("Metric key reported by the campaign benchmark command."),
+  direction: MetricDir.optional().describe("Optimization direction (min or max)."),
+  unit: opt.describe("Display unit label (for example ms, tflops, MB)."),
+  label: opt.describe("Human-readable label for the metric."),
+}).describe("Secondary, tertiary, or informational metric definition.");
 const GuardMetricS = o({
-  metric: id,
-  op: GuardOpS,
-  value: z.number().finite(),
-  label: opt,
-});
+  metric: id.describe("Metric key checked by this hard guard constraint."),
+  op: GuardOpS.describe("Comparison operator (<, <=, >, >=, or ==)."),
+  value: z.number().finite().describe("Numeric threshold value the guard enforces."),
+  label: opt.describe("Optional human-readable label for the guard."),
+}).describe("Hard numeric guard constraint enforced by the judge.");
 export const DEFAULT_RUNTIME_TMPFS_MB = 512;
 export const DEFAULT_RUNTIME_TMPFS_EXEC = false;
 export const DEFAULT_RUNTIME_MAX_PROCS = 1024;
@@ -686,20 +891,30 @@ const rtMountFilePatternS = s
     "Invalid runtime mount file pattern.",
   );
 export const CampaignRuntimeMountSchema = o({
-  artifact: s.refine(isValidRuntimeArtifactName, "Invalid logical runtime artifact name."),
-  target: s.refine(
-    (v) => isValidRuntimeMountTarget(v),
-    "Mount target must stay under /artifacts/, /data/, or /models/ without traversal.",
-  ),
-  env: rtEnvKeyS.optional(),
-  optional: ob,
-  provider: s.regex(ARTIFACT_PROVIDER_ID_RE, "Invalid artifact provider id.").optional(),
+  artifact: s
+    .refine(isValidRuntimeArtifactName, "Invalid logical runtime artifact name.")
+    .describe("Logical name of the read-only artifact or dataset to mount."),
+  target: s
+    .refine(
+      (v) => isValidRuntimeMountTarget(v),
+      "Mount target must stay under /artifacts/, /data/, or /models/ without traversal.",
+    )
+    .describe("Container mount target path under /artifacts/, /data/, or /models/."),
+  env: rtEnvKeyS
+    .optional()
+    .describe("Optional uppercase environment variable exported with the mounted path."),
+  optional: ob.describe("Allow the run to proceed if this mount is absent on the runner."),
+  provider: s
+    .regex(ARTIFACT_PROVIDER_ID_RE, "Invalid artifact provider id.")
+    .optional()
+    .describe("Artifact provider plugin slug used to fetch this asset (for example huggingface)."),
   source: s
     .trim()
     .min(1)
     .max(1024)
     .refine((v) => !hasCtrl(v), "Control characters are forbidden in runtime mount source.")
-    .optional(),
+    .optional()
+    .describe("Provider-specific source locator (for example a Hugging Face repo ID)."),
   revision: s
     .trim()
     .min(1)
@@ -708,10 +923,19 @@ export const CampaignRuntimeMountSchema = o({
       (v) => !hasCtrl(v) && !/\s/.test(v),
       "Whitespace and control characters are forbidden in runtime mount revision.",
     )
-    .optional(),
-  files: arr(rtMountFilePatternS).max(64).optional(),
-  digest: s.regex(ARTIFACT_DIGEST_RE, 'Mount digest must be "sha256:<64-hex>".').optional(),
-}).strict();
+    .optional()
+    .describe("Pinned upstream revision, tag, or commit hash for the artifact."),
+  files: arr(rtMountFilePatternS)
+    .max(64)
+    .optional()
+    .describe("Optional relative file patterns to fetch from the source artifact."),
+  digest: s
+    .regex(ARTIFACT_DIGEST_RE, 'Mount digest must be "sha256:<64-hex>".')
+    .optional()
+    .describe("Expected SHA-256 content digest (sha256:<64-hex>) verified before mounting."),
+})
+  .strict()
+  .describe("Read-only runtime artifact or dataset mount specification.");
 const rtMountsS = arr(CampaignRuntimeMountSchema)
   .max(16)
   .superRefine((ms, ctx) => {
@@ -792,7 +1016,7 @@ export function isValidHiddenMountAt(v: string): boolean {
 }
 
 export const CampaignBuildCacheSchema = o({
-  enabled: ob,
+  enabled: ob.describe("Enable persistent build cache directories across attempts."),
   paths: arr(
     s.refine(
       isValidBuildCacheMountPath,
@@ -800,13 +1024,16 @@ export const CampaignBuildCacheSchema = o({
     ),
   )
     .max(16)
-    .optional(),
-  env: rtEnvS.optional(),
-  maxGb: z.number().positive().max(1024).optional(),
-}).strict();
+    .optional()
+    .describe("Up to 16 absolute container paths mounted as writable build caches."),
+  env: rtEnvS.optional().describe("Non-secret uppercase environment variables for build caching."),
+  maxGb: z.number().positive().max(1024).optional().describe("Maximum cache volume size in GiB."),
+})
+  .strict()
+  .describe("Persistent container build cache settings.");
 
 export const CampaignBuildCacheInputSchema = o({
-  enabled: ob,
+  enabled: ob.describe("Enable persistent build cache directories across attempts."),
   paths: arr(
     s.refine(
       isValidBuildCacheMountPath,
@@ -814,10 +1041,21 @@ export const CampaignBuildCacheInputSchema = o({
     ),
   )
     .max(16)
-    .optional(),
-  env: rtEnvS.optional(),
-  maxGb: z.number().positive().max(1024).optional(),
-  max_gb: z.number().positive().max(1024).optional(),
+    .optional()
+    .describe("Up to 16 absolute container paths mounted as writable build caches."),
+  env: rtEnvS.optional().describe("Non-secret uppercase environment variables for build caching."),
+  maxGb: z
+    .number()
+    .positive()
+    .max(1024)
+    .optional()
+    .describe("Maximum cache volume size in GiB (mutually exclusive with max_gb)."),
+  max_gb: z
+    .number()
+    .positive()
+    .max(1024)
+    .optional()
+    .describe("Snake-case alias for maxGb (maximum cache size in GiB)."),
 })
   .strict()
   .superRefine((v, ctx) => {
@@ -828,12 +1066,13 @@ export const CampaignBuildCacheInputSchema = o({
         message: 'Provide either "maxGb" or "max_gb", not both.',
       });
     }
-  });
+  })
+  .describe("Persistent container build cache configuration.");
 
 export const JudgeHiddenRepoSchema = o({
-  url: id.max(2048),
-  ref: opt,
-  credentialId: opt,
+  url: id.max(2048).describe("Git URL of the private held-out judge repository."),
+  ref: opt.describe("Pinned Git branch, tag, or commit ref for the hidden judge repository."),
+  credentialId: opt.describe("Saved Git credential ID used to clone the hidden repository."),
   mountAt: s
     .trim()
     .min(1)
@@ -842,21 +1081,52 @@ export const JudgeHiddenRepoSchema = o({
       isValidHiddenMountAt,
       "judge.hidden.repo.mountAt must be an absolute path outside /workspace and system directories.",
     )
-    .optional(),
-}).strict();
+    .optional()
+    .describe(
+      "Absolute container path where the held-out repo is mounted read-only for the judge.",
+    ),
+})
+  .strict()
+  .describe("Private held-out Git repository visible only to judge jobs.");
 
 export const JudgeHiddenSchema = o({
-  repo: JudgeHiddenRepoSchema.optional(),
-  mounts: rtMountsS.optional(),
-  hiddenFeedback: e(["binary", "category"]).optional(),
-}).strict();
+  repo: JudgeHiddenRepoSchema.optional().describe(
+    "Held-out Git repository mounted read-only during judge execution.",
+  ),
+  mounts: rtMountsS
+    .optional()
+    .describe("Read-only artifact mounts exposed exclusively to judge jobs."),
+  hiddenFeedback: e(["binary", "category"])
+    .optional()
+    .describe(
+      "Feedback granularity returned to workers when hidden checks fail (binary or category).",
+    ),
+})
+  .strict()
+  .describe("Held-out evaluation assets kept strictly invisible to workers and planners.");
 
 export const JudgeSystem1Schema = o({
-  mode: e(["prejudge", "replace"]),
-  target: e(["reviewer", "auditor", "both"]),
-  judgeId: opt,
-  passThreshold: z.number().min(0).max(1).optional(),
-  failThreshold: z.number().min(0).max(1).optional(),
+  mode: e(["prejudge", "replace"]).describe(
+    "Whether the fast System-1 judge screens before LLM review (prejudge) or replaces it (replace).",
+  ),
+  target: e(["reviewer", "auditor", "both"]).describe(
+    "Which judge stage System-1 applies to (reviewer, auditor, or both).",
+  ),
+  judgeId: opt.describe("Registered System-1 judge plugin identifier."),
+  passThreshold: z
+    .number()
+    .min(0)
+    .max(1)
+    .optional()
+    .describe("Confidence score threshold (0–1) above which candidates auto-pass."),
+  failThreshold: z
+    .number()
+    .min(0)
+    .max(1)
+    .optional()
+    .describe(
+      "Confidence score threshold (0–1) below which candidates auto-fail (<= passThreshold).",
+    ),
 })
   .strict()
   .superRefine((v, ctx) => {
@@ -871,12 +1141,19 @@ export const JudgeSystem1Schema = o({
         message: "judge.system1.failThreshold cannot exceed passThreshold.",
       });
     }
-  });
+  })
+  .describe("Fast System-1 pre-judge or replacement judge policy.");
 
 export const JudgeConfigSchema = o({
-  hidden: JudgeHiddenSchema.optional(),
-  system1: JudgeSystem1Schema.optional(),
-}).strict();
+  hidden: JudgeHiddenSchema.optional().describe(
+    "Held-out test repositories, mounts, and worker feedback policy.",
+  ),
+  system1: JudgeSystem1Schema.optional().describe(
+    "Optional System-1 judge screening configuration.",
+  ),
+})
+  .strict()
+  .describe("Judge-only hidden evaluation and System-1 configuration.");
 
 type RuntimeLike = Readonly<{
   image?: string;
@@ -949,52 +1226,94 @@ function refineRuntimeSpec(v: RuntimeLike, ctx: z.RefinementCtx) {
 }
 
 export const CampaignRuntimeSchema = o({
-  image: rtImageS.optional(),
-  dockerfile: rtDfS.optional(),
-  dockerfileInline: rtDfInlineS.optional(),
-  context: rtCtxS.optional(),
-  buildArgs: rtBuildArgsS.optional(),
-  bootstrap: ob,
-  guidance: rtGuidanceS.optional(),
-  tmpfsMb: rtTmpfsMbS.default(DEFAULT_RUNTIME_TMPFS_MB),
-  tmpfsExec: b.default(DEFAULT_RUNTIME_TMPFS_EXEC),
-  maxProcs: rtMaxProcsS.default(DEFAULT_RUNTIME_MAX_PROCS),
-  prepareTimeoutMs: rtPrepToS.default(DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS),
-  mounts: rtMountsS.optional(),
-  env: rtEnvS.optional(),
-  hostEnvAllowlist: rtHostAllowS.optional(),
-  buildCache: CampaignBuildCacheSchema.optional(),
+  image: rtImageS.optional().describe("Pre-built OCI container image reference."),
+  dockerfile: rtDfS.optional().describe("Repo-relative path to a Dockerfile or Containerfile."),
+  dockerfileInline: rtDfInlineS.optional().describe("Inline Dockerfile source (up to 16 KiB)."),
+  context: rtCtxS.optional().describe("Repo-relative Docker build context directory."),
+  buildArgs: rtBuildArgsS.optional().describe("Up to 32 non-secret Docker build arguments."),
+  bootstrap: ob.describe("Let the Teacher propose a runtime Dockerfile during bootstrap."),
+  guidance: rtGuidanceS.optional().describe("Runtime bootstrap instructions for the Teacher."),
+  tmpfsMb: rtTmpfsMbS
+    .default(DEFAULT_RUNTIME_TMPFS_MB)
+    .describe("Writable /tmp tmpfs size in MiB (64–16384, default 512)."),
+  tmpfsExec: b
+    .default(DEFAULT_RUNTIME_TMPFS_EXEC)
+    .describe("Allow executing binaries stored inside /tmp tmpfs (default false)."),
+  maxProcs: rtMaxProcsS
+    .default(DEFAULT_RUNTIME_MAX_PROCS)
+    .describe("Container PID limit (64–8192, default 1024)."),
+  prepareTimeoutMs: rtPrepToS
+    .default(DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS)
+    .describe("Timeout in milliseconds for image build and artifact preparation (default 600000)."),
+  mounts: rtMountsS.optional().describe("Up to 16 read-only artifact/dataset/model mounts."),
+  env: rtEnvS.optional().describe("Up to 32 non-secret uppercase container environment variables."),
+  hostEnvAllowlist: rtHostAllowS
+    .optional()
+    .describe(
+      "Up to 16 non-secret runner host environment variables forwarded when using --wall host.",
+    ),
+  buildCache: CampaignBuildCacheSchema.optional().describe(
+    "Persistent container build cache settings.",
+  ),
 })
   .strict()
-  .superRefine(refineRuntimeSpec);
+  .superRefine(refineRuntimeSpec)
+  .describe("Normalized container execution runtime configuration.");
 
 export const CampaignRuntimeInputSchema = o({
-  image: rtImageS.optional(),
-  dockerfile: rtDfS.optional(),
-  dockerfileInline: rtDfInlineS.optional(),
-  dockerfile_inline: rtDfInlineS.optional(),
-  context: rtCtxS.optional(),
-  buildArgs: rtBuildArgsS.optional(),
-  build_args: rtBuildArgsS.optional(),
-  bootstrap: ob,
-  guidance: rtGuidanceS.optional(),
-  tmpfsMb: rtTmpfsMbS.optional(),
-  tmpfs_mb: rtTmpfsMbS.optional(),
-  tmpfsExec: ob,
-  tmpfs_exec: ob,
-  maxProcs: rtMaxProcsS.optional(),
-  max_procs: rtMaxProcsS.optional(),
-  prepareTimeoutMs: rtPrepToS.optional(),
-  prepare_timeout_ms: rtPrepToS.optional(),
-  mounts: rtMountsS.optional(),
-  env: rtEnvS.optional(),
-  hostEnvAllowlist: rtHostAllowS.optional(),
-  host_env_allowlist: rtHostAllowS.optional(),
-  buildCache: CampaignBuildCacheInputSchema.optional(),
-  build_cache: CampaignBuildCacheInputSchema.optional(),
+  image: rtImageS
+    .optional()
+    .describe("Pre-built OCI container image reference (mutually exclusive with dockerfile)."),
+  dockerfile: rtDfS
+    .optional()
+    .describe("Repo-relative path to a Dockerfile/Containerfile (mutually exclusive with image)."),
+  dockerfileInline: rtDfInlineS
+    .optional()
+    .describe("Inline Dockerfile source containing a FROM instruction (up to 16 KiB)."),
+  dockerfile_inline: rtDfInlineS.optional().describe("Snake-case alias for dockerfileInline."),
+  context: rtCtxS
+    .optional()
+    .describe(
+      "Repo-relative Docker build context path (only valid with dockerfile/dockerfileInline).",
+    ),
+  buildArgs: rtBuildArgsS
+    .optional()
+    .describe("Up to 32 non-secret build-time ARG key/value pairs."),
+  build_args: rtBuildArgsS.optional().describe("Snake-case alias for buildArgs."),
+  bootstrap: ob.describe("Request Teacher runtime bootstrap discovery before starting attempts."),
+  guidance: rtGuidanceS
+    .optional()
+    .describe("Hints for Teacher runtime bootstrap (requires bootstrap: true)."),
+  tmpfsMb: rtTmpfsMbS
+    .optional()
+    .describe("Writable /tmp tmpfs size in MiB (64–16384; default 512)."),
+  tmpfs_mb: rtTmpfsMbS.optional().describe("Snake-case alias for tmpfsMb."),
+  tmpfsExec: ob.describe("Permit executing binaries inside /tmp tmpfs (default false)."),
+  tmpfs_exec: ob.describe("Snake-case alias for tmpfsExec."),
+  maxProcs: rtMaxProcsS.optional().describe("Container PID limit (64–8192; default 1024)."),
+  max_procs: rtMaxProcsS.optional().describe("Snake-case alias for maxProcs."),
+  prepareTimeoutMs: rtPrepToS
+    .optional()
+    .describe("Timeout in milliseconds for image/artifact prepare step (10000–3600000)."),
+  prepare_timeout_ms: rtPrepToS.optional().describe("Snake-case alias for prepareTimeoutMs."),
+  mounts: rtMountsS
+    .optional()
+    .describe("Up to 16 read-only mounts under /artifacts/, /data/, or /models/."),
+  env: rtEnvS.optional().describe("Up to 32 non-secret uppercase container environment variables."),
+  hostEnvAllowlist: rtHostAllowS
+    .optional()
+    .describe("Up to 16 non-secret host env var names forwarded under --wall host."),
+  host_env_allowlist: rtHostAllowS.optional().describe("Snake-case alias for hostEnvAllowlist."),
+  buildCache: CampaignBuildCacheInputSchema.optional().describe(
+    "Persistent build cache configuration across attempts.",
+  ),
+  build_cache: CampaignBuildCacheInputSchema.optional().describe(
+    "Snake-case alias for buildCache.",
+  ),
 })
   .strict()
-  .superRefine(refineRuntimeSpec);
+  .superRefine(refineRuntimeSpec)
+  .describe("Container or host runtime environment configuration.");
 
 export type CampaignRuntimeInput = z.input<typeof CampaignRuntimeInputSchema>;
 
@@ -1167,32 +1486,44 @@ export const RuntimeReadinessSummarySchema = o({
 
 export const GoalKindSchema = e(["deterministic", "llm", "hybrid"]);
 const BootstrapGoalSpecS = o({
-  id,
-  run: id,
-  metric: opt,
-  op: GuardOpS.optional(),
-  value: z.number().finite().optional(),
-  review: ob,
-  watchPaths: arr(id).max(64).readonly().optional(),
-  dependsOn: arr(id).max(64).readonly().optional(),
-  kind: GoalKindSchema.optional(),
-  rubric: s.max(8_000).optional(),
-  judgeId: opt,
-  hidden: ob,
-  timeoutMs: pInt,
-  continueOnFail: ob,
-}).superRefine((g, ctx) => {
-  const count = [g.metric !== undefined, g.op !== undefined, g.value !== undefined].filter(
-    Boolean,
-  ).length;
-  if (count !== 0 && count !== 3) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["metric"],
-      message: 'Goal threshold requires all three of "metric", "op", and "value", or none.',
-    });
-  }
-});
+  id: id.describe("Unique identifier for this goal within the campaign."),
+  run: id.describe("Shell command executed by the judge to evaluate this goal."),
+  metric: opt.describe("Optional metric key checked alongside op and value."),
+  op: GuardOpS.optional().describe(
+    "Comparison operator (<, <=, >, >=, or ==) for metric threshold.",
+  ),
+  value: z.number().finite().optional().describe("Target numeric threshold for the goal metric."),
+  review: ob.describe("Require LLM reviewer sign-off after deterministic checks pass."),
+  watchPaths: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Repo file globs whose changes trigger re-running this goal."),
+  dependsOn: arr(id)
+    .max(64)
+    .readonly()
+    .optional()
+    .describe("Prerequisite goal IDs that must pass before this goal runs."),
+  kind: GoalKindSchema.optional().describe("Evaluation kind (deterministic, llm, or hybrid)."),
+  rubric: s.max(8_000).optional().describe("Grading rubric text for llm or hybrid goals."),
+  judgeId: opt.describe("Optional custom judge identifier for this goal."),
+  hidden: ob.describe("Keep this goal's command and details hidden from workers."),
+  timeoutMs: pInt.describe("Per-goal execution timeout in milliseconds."),
+  continueOnFail: ob.describe("Continue evaluating remaining goals even if this goal fails."),
+})
+  .superRefine((g, ctx) => {
+    const count = [g.metric !== undefined, g.op !== undefined, g.value !== undefined].filter(
+      Boolean,
+    ).length;
+    if (count !== 0 && count !== 3) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["metric"],
+        message: 'Goal threshold requires all three of "metric", "op", and "value", or none.',
+      });
+    }
+  })
+  .describe("Goal-mode verification check specification.");
 export const CAMPAIGN_HANDOFF_V1_PATH = "handoff/campaign-output.v1.json" as const;
 export const CampaignHandoffV1Schema = o({
   schemaVersion: lit("thermite.handoff.v1"),
@@ -1396,43 +1727,63 @@ export type GoalCheckSummary = z.output<typeof GoalCheckSummarySchema>;
 export type ResearchProgress = z.output<typeof ResearchProgressSchema>;
 export type CampaignProgressOut = z.output<typeof CampaignProgressOutSchema>;
 const Run = o({
-  runId: s,
-  campaignId: s,
-  campaignName: opt,
-  mode: RunModeOut,
-  status: RunSt,
-  live: b,
-  createdAt: s,
-  archivedAt: opt,
-  resources: ResAlloc.optional(),
-  metricName: opt,
-  metricDirection: MetricDir.optional(),
-  gitOnChampion: opt,
-  gitBranch: opt,
-  attemptsCount: uInt,
-  promotedCount: uInt,
-  heldCount: uInt,
-  invalidCount: uInt,
-  openNeedsCount: uInt,
-  championMetric: z.number().optional(),
-  baselineMetric: z.number().optional(),
-  championDeltaPct: z.number().optional(),
-  sparkline: arr(z.number()).optional(),
-  assignedMachineName: opt,
-  assignedDeviceLabel: opt,
-  models: RunModelConfigSchema.optional(),
-  activeModel: AttemptModelProvenanceSchema.optional(),
-  usage: UsageTotalsSchema.optional(),
-  bootstrap: RunBootstrapStateS.optional(),
-  campaignRevision: uInt,
-  judgeEpoch: pInt,
-  judgeContractDigest: opt,
-  progressSummary: s.max(160).optional(),
-  hasRepository: ob,
-  goalSummary: GoalSummarySchema.optional(),
-  startup: RunStartupStateSchema.optional(),
-  runtimePrepare: RunRuntimePrepareStateSchema.optional(),
-  runtimeImageDigest: opt,
+  runId: s.describe("Unique run identifier."),
+  campaignId: s.describe("Parent campaign identifier."),
+  campaignName: opt.describe("Parent campaign display name."),
+  mode: RunModeOut.describe(
+    "Active campaign mode slug (hill_climb, goal, research, or plugin mode).",
+  ),
+  status: RunSt.describe("Current run lifecycle status."),
+  live: b.describe("True when live streaming is enabled on the run."),
+  createdAt: s.describe("ISO-8601 run creation timestamp."),
+  archivedAt: opt.describe("ISO-8601 archive timestamp when archived."),
+  resources: ResAlloc.optional().describe("Effective compute resource allocation."),
+  metricName: opt.describe("Primary scored metric key for hill_climb runs."),
+  metricDirection: MetricDir.optional().describe(
+    "Primary metric optimization direction (min or max).",
+  ),
+  gitOnChampion: opt.describe("Configured champion Git delivery action (push, pr, tag, or none)."),
+  gitBranch: opt.describe("Configured target Git branch for champion delivery."),
+  attemptsCount: uInt.describe("Total recorded attempts in this run."),
+  promotedCount: uInt.describe("Number of attempts promoted to champion."),
+  heldCount: uInt.describe("Number of attempts currently held pending operator review."),
+  invalidCount: uInt.describe("Number of attempts with invalidated or failed-infra verdicts."),
+  openNeedsCount: uInt.describe("Count of currently open operator Needs on this run."),
+  championMetric: z.number().optional().describe("Current champion primary metric value."),
+  baselineMetric: z
+    .number()
+    .optional()
+    .describe("Current judge epoch baseline primary metric value."),
+  championDeltaPct: z
+    .number()
+    .optional()
+    .describe("Percentage improvement of champion over baseline."),
+  sparkline: arr(z.number())
+    .optional()
+    .describe("Recent judged primary metric series for trend plotting."),
+  assignedMachineName: opt.describe("Display name of the primary assigned compute machine."),
+  assignedDeviceLabel: opt.describe("Human-readable label of the assigned compute device."),
+  models: RunModelConfigSchema.optional().describe("Effective run model routing configuration."),
+  activeModel: AttemptModelProvenanceSchema.optional().describe(
+    "Most recently active model provenance.",
+  ),
+  usage: UsageTotalsSchema.optional().describe(
+    "Cumulative token usage and cost totals for the run.",
+  ),
+  bootstrap: RunBootstrapStateS.optional().describe(
+    "Teacher bootstrap progress and proposal state.",
+  ),
+  campaignRevision: uInt.describe("Current campaign manifest revision number."),
+  judgeEpoch: pInt.describe("Current judge comparability epoch number."),
+  judgeContractDigest: opt.describe("SHA-256 digest of the active judge contract."),
+  progressSummary: s.max(160).optional().describe("Short human-readable progress summary."),
+  hasRepository: ob.describe("True when the run is backed by a Git repository."),
+  goalSummary: GoalSummarySchema.optional().describe("Goal-mode pass/fail progress counts."),
+  startup: RunStartupStateSchema.optional().describe("Current run startup stage and timestamps."),
+  runtimePrepare: RunRuntimePrepareStateSchema.optional().describe(
+    "Latest runtime image and artifact prepare status.",
+  ),
+  runtimeImageDigest: opt.describe("Resolved OCI image digest for the active runtime."),
 });
 export const RunSummarySchema = Run;
 export const LaneWorkingPhaseSchema = e([
@@ -1540,59 +1891,94 @@ const RunDirective = o({
   createdAt: uInt,
 });
 const Att = o({
-  ...aBase,
-  laneId: s,
-  commitRef: s,
-  summary: s,
-  status: s,
-  promoted: b,
-  parentId: opt,
-  baseCommitRef: opt,
-  judgePlugin: opt,
-  verdictOutcome: opt,
-  metricDelta: z.number().optional(),
-  baselinePrimary: z.number().optional(),
-  candidatePrimary: z.number().optional(),
-  verdictSummary: opt,
-  createdAt: opt,
-  model: AttemptModelProvenanceSchema.optional(),
-  usage: UsageTotalsSchema.optional(),
-  campaignRevision: uInt,
-  judgeEpoch: pInt,
-  judgeDigest: opt,
-  runtimeImageDigest: opt,
-  extraMetrics: capRec(z.number().finite(), 32, "extra metrics").optional(),
-  goalChecks: arr(GoalCheckSummarySchema).max(50).optional(),
-  jobOutcome: JobOutcomeSchema.optional(),
-  abortedReason: opt,
-  durationMs: uInt,
-  stepResults: arr(JobStepResultSchema).max(64).optional(),
-  jobError: opt,
-  ideaId: opt,
-  targetGoalIds: arr(s).max(64).optional(),
-  isFrontier: ob,
-  frontierStage: GoalFrontierStageSchema.optional(),
+  attemptId: s.describe("Unique attempt identifier."),
+  runId: s.describe("Parent run identifier."),
+  laneId: s.describe("Worker lane ID that produced this attempt."),
+  commitRef: s.describe("Git commit ref of the candidate submission."),
+  summary: s.describe("Short worker summary of the proposed change."),
+  status: s.describe(
+    "Attempt lifecycle status (submitted, judged, held, promoted, declined, invalidated, aborted).",
+  ),
+  promoted: b.describe("True when this attempt was promoted to champion."),
+  parentId: opt.describe("Parent attempt ID this candidate branched from."),
+  baseCommitRef: opt.describe("Git base commit ref this candidate was diffed against."),
+  judgePlugin: opt.describe("Judge plugin identifier that scored this attempt."),
+  verdictOutcome: opt.describe("Judge verdict classification."),
+  metricDelta: z.number().optional().describe("Primary metric delta relative to baseline."),
+  baselinePrimary: z
+    .number()
+    .optional()
+    .describe("Baseline primary metric measured for comparison."),
+  candidatePrimary: z
+    .number()
+    .optional()
+    .describe("Candidate primary metric measured by the judge."),
+  verdictSummary: opt.describe("Human-readable judge verdict summary."),
+  createdAt: opt.describe("ISO-8601 attempt submission timestamp."),
+  model: AttemptModelProvenanceSchema.optional().describe(
+    "Model and harness provenance for this attempt.",
+  ),
+  usage: UsageTotalsSchema.optional().describe("Token usage and estimated cost for this attempt."),
+  campaignRevision: uInt.describe("Campaign manifest revision active when evaluated."),
+  judgeEpoch: pInt.describe("Judge comparability epoch under which this attempt was judged."),
+  judgeDigest: opt.describe("SHA-256 digest of the judge contract used."),
+  runtimeImageDigest: opt.describe("Pinned container image digest used during measurement."),
+  extraMetrics: capRec(z.number().finite(), 32, "extra metrics")
+    .optional()
+    .describe("Additional numeric metrics captured by the judge."),
+  goalChecks: arr(GoalCheckSummarySchema)
+    .max(50)
+    .optional()
+    .describe("Per-goal pass/fail outcomes for Goal-mode attempts."),
+  jobOutcome: JobOutcomeSchema.optional().describe("Underlying runner job execution outcome."),
+  abortedReason: opt.describe("Reason if the attempt was aborted prior to verdict."),
+  durationMs: uInt.describe("Total judge measurement duration in milliseconds."),
+  stepResults: arr(JobStepResultSchema)
+    .max(64)
+    .optional()
+    .describe("Per-step build, check, and goal execution results."),
+  jobError: opt.describe("Error detail if the runner job failed."),
+  ideaId: opt.describe("Ideas Queue entry ID that motivated this attempt, if any."),
+  targetGoalIds: arr(s).max(64).optional().describe("Goal IDs targeted by this attempt."),
+  isFrontier: ob.describe("True when this attempt advanced or defines the Goal frontier."),
+  frontierStage: GoalFrontierStageSchema.optional().describe(
+    "Highest Goal progression stage achieved.",
+  ),
 });
 const Need = o({
-  needId: s,
-  runId: s,
-  kind: s,
-  summary: s,
-  status: NeedSt,
-  scope: NeedScopeSchema.optional(),
-  questionProposal: ResearchQuestionSpecSchema.optional(),
-  blocker: NeedBlockerDetailSchema.optional(),
+  needId: s.describe("Unique operator Need identifier."),
+  runId: s.describe("Run identifier that raised this Need."),
+  kind: s.describe(
+    "Need classification (for example audit_hold, build_loop, worker_blocked, research_question_proposal).",
+  ),
+  summary: s.describe("Human-readable summary of why operator attention is requested."),
+  status: NeedSt.describe("Current Need status (open or resolved)."),
+  scope: NeedScopeSchema.optional().describe(
+    "Optional attempt, lane, hypothesis, question, or goal scope.",
+  ),
+  questionProposal: ResearchQuestionSpecSchema.optional().describe(
+    "Proposed research question awaiting operator approval, when applicable.",
+  ),
+  blocker: NeedBlockerDetailSchema.optional().describe(
+    "Structured worker blocker details and evidence, when applicable.",
+  ),
 });
 const Dev = o({
-  id,
-  kind: id,
-  name: id,
-  cpuCores: pNum,
-  memoryBytes: uInt,
-  capabilities: oss,
-  fractionalCapabilities: FractionalCapabilitiesSchema.optional(),
-  parentDeviceId: opt,
-});
+  id: id.describe("Runner-local device identifier (for example cpu-0 or cuda-0)."),
+  kind: id.describe("Device driver kind (for example cpu, cuda, metal, rocm, vulkan)."),
+  name: id.describe("Human-readable hardware model name."),
+  cpuCores: pNum.describe("Logical CPU core count for CPU devices."),
+  memoryBytes: uInt.describe("Total device memory or host RAM in bytes."),
+  capabilities: oss.describe(
+    "Detected hardware capabilities or instruction sets (for example avx2, fp8).",
+  ),
+  fractionalCapabilities: FractionalCapabilitiesSchema.optional().describe(
+    "Fractional GPU sharing and isolation capabilities, when supported.",
+  ),
+  parentDeviceId: opt.describe(
+    "Parent physical GPU ID for partitioned devices such as MIG slices.",
+  ),
+}).describe("Compute device reported by a hardware runner.");
 export const DeviceInfoSchema = Dev;
 const DevTelemetry = o({
   id: s,
@@ -1607,33 +1993,52 @@ const DevTelemetry = o({
 });
 export const DevTelemetrySchema = DevTelemetry;
 const devs = arr(Dev);
-const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
+const mBase = {
+  machineId: s.describe("Unique enrolled compute machine identifier."),
+  name: s.describe("Human-readable machine name."),
+  status: MachSt.describe("Machine lifecycle status (online, draining, offline, or retired)."),
+  ...wall,
+  wallPassed: b.describe("True when the execution wall self-test passed on this runner."),
+  devices: devs.describe("Probed CPU and accelerator devices available on this machine."),
+};
 const Mach = o({
   ...mBase,
-  degraded: ob,
-  degradedReason: opt,
-  infraCrashStreak: uInt,
-  transport: s.max(64).optional(),
-  runnerVersion: s.max(64).optional(),
-  wallDetail: opt,
-  wallProofDigest: opt,
-  lastHeartbeatAt: opt,
-  activeJobs: oss,
-  telemetry: arr(DevTelemetry).optional(),
-  deviceProbes: arr(MachineDeviceProbeSchema).optional(),
-  runtimeCapabilities: MachineRuntimeCapabilitiesSchema.optional(),
-  artifacts: arr(MachineArtifactInfoSchema).optional(),
+  degraded: ob.describe(
+    "True when the runner is marked degraded after repeated infrastructure crashes.",
+  ),
+  degradedReason: opt.describe("Explanation for the degraded health flag."),
+  infraCrashStreak: uInt.describe("Consecutive infrastructure crash count."),
+  transport: s.max(64).optional().describe("Active NATS transport mode (tcp or wss)."),
+  runnerVersion: s.max(64).optional().describe("Reported thermite-runner semantic version."),
+  wallDetail: opt.describe("Detailed execution wall self-test report."),
+  wallProofDigest: opt.describe("SHA-256 digest of the latest verified wall self-test proof."),
+  lastHeartbeatAt: opt.describe("ISO-8601 timestamp of the latest runner heartbeat."),
+  activeJobs: oss.describe("IDs of jobs currently executing on this machine."),
+  telemetry: arr(DevTelemetry)
+    .optional()
+    .describe("Latest per-device utilization, memory, and temperature telemetry."),
+  deviceProbes: arr(MachineDeviceProbeSchema)
+    .optional()
+    .describe("Device driver self-probe diagnostics."),
+  runtimeCapabilities: MachineRuntimeCapabilitiesSchema.optional().describe(
+    "Container engine, image policy, cache usage, and notebook capabilities.",
+  ),
+  artifacts: arr(MachineArtifactInfoSchema)
+    .optional()
+    .describe("Cached runtime artifacts present on this machine."),
 });
 const KbCol = o({
-  collectionId: s,
-  name: s,
-  kind: KbKind,
-  campaignId: opt,
-  description: opt,
-  autoGrantNewCampaigns: ob,
-  itemCount: uInt,
-  updatedAt: opt,
-});
+  collectionId: s.describe("Unique Knowledge Base collection identifier."),
+  name: s.describe("Display name of the Knowledge Base collection."),
+  kind: KbKind.describe("Collection visibility scope (campaign, shared, or private)."),
+  campaignId: opt.describe("Owning campaign ID when kind is campaign."),
+  description: opt.describe("Optional summary describing what this collection stores."),
+  autoGrantNewCampaigns: ob.describe(
+    "Automatically grant read access to this collection for newly created campaigns.",
+  ),
+  itemCount: uInt.describe("Number of stored items in this collection."),
+  updatedAt: opt.describe("ISO-8601 timestamp of the latest modification."),
+}).describe("Knowledge Base collection metadata.");
 const KbHit = o({
   itemId: s,
   collectionId: s,
@@ -1699,38 +2104,53 @@ const KbGrant = o({
   grantedBy: s,
   grantedAt: s,
 });
-const Scope = o({ campaignIds: oss, runIds: oss, collectionIds: oss });
+const Scope = o({
+  campaignIds: oss.describe("Restrict the grant to these campaign IDs."),
+  runIds: oss.describe("Restrict the grant to these run IDs."),
+  collectionIds: oss.describe("Restrict Knowledge Base access to these collection IDs."),
+}).describe("Optional resource allowlist constraining a PolicyGrant token.");
 const oScope = Scope.optional();
-const gBase = { id: s, label: s, principalKind: Prin, capabilities: ss };
-const Grant = o({ ...gBase, scope: oScope, grantedBy: s, expiresAt: opt, revoked: ob });
+const gBase = {
+  id: s.describe("Unique PolicyGrant identifier."),
+  label: s.describe("Human-readable token or grant label."),
+  principalKind: Prin.describe("Principal classification for this grant."),
+  capabilities: ss.describe("Granted capability strings (for example runs:read, runs:write, *)."),
+};
+const Grant = o({
+  ...gBase,
+  scope: oScope.describe("Optional campaign, run, or collection allowlist restricting this grant."),
+  grantedBy: s.describe("Principal ID that minted this grant."),
+  expiresAt: opt.describe("ISO-8601 expiration timestamp, if set."),
+  revoked: ob.describe("True when this grant has been revoked."),
+});
 export const PluginUpdateSourceSchema = e(["remote", "bundled", "local", "none"]);
 export type PluginUpdateSource = z.output<typeof PluginUpdateSourceSchema>;
 export const RegistrySourceSchema = e(["remote", "cache", "bundled", "offline"]);
 export type RegistrySource = z.output<typeof RegistrySourceSchema>;
 
 const Plug = o({
-  name: s,
-  version: s,
-  description: s,
-  enabled: b,
-  uiEntry: opt,
-  cssEntry: opt,
-  theme: ThemeMetaSchema.optional(),
-  seededByDefault: ob,
-  core: ob,
-  bundled: ob,
-  tier: PluginTierSchema.optional(),
-  bundledVersion: opt,
-  overlayVersion: opt,
-  latestVersion: opt,
-  updateAvailable: ob,
-  updateSource: PluginUpdateSourceSchema.optional(),
-  updateSummary: opt,
-  changelogUrl: opt,
-  registrySource: RegistrySourceSchema.optional(),
-  minThermite: opt,
-  compatible: ob,
-  restartRecommended: ob,
+  name: s.describe("Unique lowercase plugin slug."),
+  version: s.describe("Installed semantic version."),
+  description: s.describe("Short plain-English summary of what the plugin provides."),
+  enabled: b.describe("True when the plugin is currently active."),
+  uiEntry: opt.describe("Control HTTP path serving the plugin's UI bundle, if any."),
+  cssEntry: opt.describe("Control HTTP path serving the plugin's theme CSS, if any."),
+  theme: ThemeMetaSchema.optional().describe("Theme display metadata for CSS theme plugins."),
+  seededByDefault: ob.describe("True when enabled automatically in fresh workspaces."),
+  core: ob.describe("True for core bundled Control plugins."),
+  bundled: ob.describe("True when shipped inside the Control distribution."),
+  tier: PluginTierSchema.optional().describe("License tier (oss, pro, or enterprise)."),
+  bundledVersion: opt.describe("Version shipped inside the Control bundle."),
+  overlayVersion: opt.describe("Installed user overlay version overriding the bundled version."),
+  latestVersion: opt.describe("Latest compatible version reported by the plugin registry."),
+  updateAvailable: ob.describe("True when a newer compatible version is available."),
+  updateSource: PluginUpdateSourceSchema.optional().describe("Source of the available update."),
+  updateSummary: opt.describe("Short release note for the available update."),
+  changelogUrl: opt.describe("Public changelog URL for the plugin."),
+  registrySource: RegistrySourceSchema.optional().describe("Registry feed source used."),
+  minThermite: opt.describe("Minimum required Thermite semantic version."),
+  compatible: ob.describe("True when compatible with the running Control version."),
+  restartRecommended: ob.describe("True when restarting Control is recommended after changes."),
 });
 const PluginCatalogItem = o({
   name: s,
@@ -1749,25 +2169,51 @@ const PluginCatalogItem = o({
   minThermite: opt,
   compatible: ob,
 });
-const vI = o({ yaml: id, repoUrl: opt });
-const vO = o({
-  valid: b,
-  errors: ss,
-  warnings: ss,
-  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
-  runtimeWarnings: oss,
+const vI = o({
+  yaml: id.describe("Campaign YAML document to parse and validate."),
+  repoUrl: opt.describe("Optional repository URL used to validate Git and runtime references."),
 });
-const dI = o({ yaml: id, machineIds: oss, repoUrl: opt, gitCredentialId: opt });
-const d1 = { valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss };
+const vO = o({
+  valid: b.describe("True when the campaign YAML passes schema and policy validation."),
+  errors: ss.describe("Blocking validation errors that must be fixed before running."),
+  warnings: ss.describe("Non-blocking advisory warnings about the campaign configuration."),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional().describe(
+    "Device, wall, and runtime support rules required by the campaign mode.",
+  ),
+  runtimeWarnings: oss.describe("Runtime image, mount, or environment advisories."),
+});
+const dI = o({
+  yaml: id.describe("Campaign YAML document to dry-run against current workspace state."),
+  machineIds: oss.describe(
+    "Optional subset of enrolled machine IDs to evaluate scheduling against.",
+  ),
+  repoUrl: opt.describe("Optional Git repository URL to preflight alongside the campaign."),
+  gitCredentialId: opt.describe("Optional saved Git credential ID used for repository preflight."),
+});
+const d1 = {
+  valid: b.describe("True when the campaign can be scheduled and executed."),
+  mode: Mode.describe("Resolved campaign mode (hill_climb, goal, or research)."),
+  planSummary: s.describe(
+    "Human-readable summary of the planned execution lanes and compute match.",
+  ),
+  matchedMachines: ss.describe("Enrolled machine IDs eligible to execute jobs for this campaign."),
+  warnings: ss.describe("Non-blocking preflight warnings."),
+};
 const dO = o({
   ...d1,
-  errors: oss,
-  modelCheck: ModelCheck.optional(),
-  gitCheck: GitCheckSchema.optional(),
-  poolCheck: PoolCheckSchema.optional(),
-  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
-  runtimeWarnings: oss,
-  readiness: RuntimeReadinessSummarySchema.optional(),
+  errors: oss.describe("Blocking preflight errors preventing run launch."),
+  modelCheck: ModelCheck.optional().describe("Resolved model provider readiness check."),
+  gitCheck: GitCheckSchema.optional().describe("Repository clone and push preflight check."),
+  poolCheck: PoolCheckSchema.optional().describe(
+    "Resource pool slot capacity and timing guard check.",
+  ),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional().describe(
+    "Device and execution wall requirements for the campaign mode.",
+  ),
+  runtimeWarnings: oss.describe("Runtime container or mount warnings."),
+  readiness: RuntimeReadinessSummarySchema.optional().describe(
+    "Per-machine artifact and device readiness breakdown.",
+  ),
 });
 const inspectRepoPathS = s
   .min(1)
@@ -1793,45 +2239,90 @@ export const RepoInspectSnippetSchema = o({
   error: opt,
 });
 export const CampaignInspectRepoInputSchema = o({
-  repoUrl: s.min(1).max(2048),
-  gitCredentialId: opt,
-  ref: s.max(256).optional(),
-  paths: arr(inspectRepoPathS).max(10).optional(),
-  maxFiles: z.number().int().min(1).max(200).default(100),
-  maxBytesPerFile: z.number().int().min(256).max(16384).default(8192),
+  repoUrl: s.min(1).max(2048).describe("Git repository HTTPS, SSH, or local URL to inspect."),
+  gitCredentialId: opt.describe(
+    "Optional saved Git credential ID for authenticating private repos.",
+  ),
+  ref: s
+    .max(256)
+    .optional()
+    .describe("Optional Git branch, tag, or commit ref (defaults to HEAD)."),
+  paths: arr(inspectRepoPathS)
+    .max(10)
+    .optional()
+    .describe("Up to 10 repo-relative file paths whose bounded text contents should be returned."),
+  maxFiles: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .default(100)
+    .describe(
+      "Maximum number of file paths returned from the repository tree (1–200, default 100).",
+    ),
+  maxBytesPerFile: z
+    .number()
+    .int()
+    .min(256)
+    .max(16384)
+    .default(8192)
+    .describe("Maximum UTF-8 bytes returned per requested snippet (256–16384, default 8192)."),
 });
 export const CampaignInspectRepoOutputSchema = o({
-  ok: b,
-  resolvedBranch: opt,
-  commitSha: opt,
-  totalFiles: nnInt,
-  treeTruncated: b,
-  files: ss,
-  snippets: arr(RepoInspectSnippetSchema),
-  warnings: ss,
+  ok: b.describe("True when the repository was read successfully."),
+  resolvedBranch: opt.describe("Resolved default or requested branch name."),
+  commitSha: opt.describe("Resolved HEAD commit SHA inspected."),
+  totalFiles: nnInt.describe("Total file count in the repository tree."),
+  treeTruncated: b.describe("True when files[] was truncated to maxFiles."),
+  files: ss.describe("Sorted list of repo-relative file paths."),
+  snippets: arr(RepoInspectSnippetSchema).describe("Requested file content snippets."),
+  warnings: ss.describe("Non-fatal inspection warnings."),
 });
 const cI = o({
-  name: id,
-  yaml: id,
-  repoUrl: opt,
-  gitCredentialId: opt,
-  readableCollectionIds: arr(id).optional(),
+  name: id.describe("Human-readable campaign name."),
+  yaml: id.describe(
+    "Campaign YAML manifest defining mode, commands, metrics, goals, or research config.",
+  ),
+  repoUrl: opt.describe("Optional Git repository URL attached to this campaign."),
+  gitCredentialId: opt.describe(
+    "Optional saved Git credential ID used for cloning and champion delivery.",
+  ),
+  readableCollectionIds: arr(id)
+    .optional()
+    .describe(
+      "Existing Knowledge Base collection IDs granted read access to runs of this campaign.",
+    ),
 });
-const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s, collectionId: opt });
+const cO = o({
+  campaignId: s.describe("Unique ID of the newly created campaign."),
+  name: s.describe("Saved campaign display name."),
+  mode: Mode.describe("Campaign execution mode (hill_climb, goal, or research)."),
+  createdAt: s.describe("ISO-8601 creation timestamp."),
+  collectionId: opt.describe(
+    "Campaign-scoped Knowledge Base collection ID created for this campaign.",
+  ),
+});
 const rlI = o({
-  campaignId: opt,
-  status: RunSt.optional(),
-  mode: Mode.optional(),
-  q: s.max(200).optional(),
-  archived: ob,
-  limit: lim,
+  campaignId: opt.describe("Filter runs belonging to a specific campaign ID."),
+  status: RunSt.optional().describe(
+    "Filter by lifecycle status (bootstrapping, awaiting_confirmation, running, paused, completed, closed).",
+  ),
+  mode: Mode.optional().describe("Filter by campaign mode (hill_climb, goal, or research)."),
+  q: s
+    .max(200)
+    .optional()
+    .describe("Case-insensitive search substring matched against run and campaign names."),
+  archived: ob.describe(
+    "Include archived runs when true; omit or false to show active navigation runs.",
+  ),
+  limit: lim.describe("Maximum number of runs to return (1–200)."),
 });
 const rO = Run.extend({
-  config: rec,
-  championAttemptId: opt,
-  infraCrashStreak: uInt,
-  lanes: arr(RunLane).optional(),
-  directives: arr(RunDirective).optional(),
+  config: rec.describe("Effective merged run configuration map."),
+  championAttemptId: opt.describe("Attempt ID of the current promoted champion."),
+  infraCrashStreak: uInt.describe("Consecutive infrastructure failure count on this run."),
+  lanes: arr(RunLane).optional().describe("Per-lane worker execution and WIP state."),
+  directives: arr(RunDirective).optional().describe("Active steering directives on this run."),
   gitSync: o({
     attemptId: s,
     ok: b,
@@ -1839,66 +2330,140 @@ const rO = Run.extend({
     prUrl: opt,
     error: opt,
     syncedAt: uInt,
-  }).optional(),
-  objective: opt,
-  scoreMinEffect: z.number().finite().optional(),
-  guards: arr(GuardMetricS).max(20).optional(),
-  secondaryMetrics: arr(MetricSpecS).max(20).optional(),
-  goals: arr(GoalProgressSchema).max(50).optional(),
-  goalFrontier: GoalFrontierSummarySchema.optional(),
-  research: ResearchProgressSchema.optional(),
-  campaignProgress: CampaignProgressOutSchema.optional(),
-  runtime: CampaignRuntimeSchema.optional(),
-  extensions: CampaignExtensionsSchema.optional(),
-  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
-  activeCampaignRevision: uInt,
-  teacherIntervalMs: uInt,
-  teacherLastStartedAt: uInt,
+  })
+    .optional()
+    .describe("Latest champion Git sync or pull request delivery result."),
+  objective: opt.describe("Campaign objective text shown to agents."),
+  scoreMinEffect: z
+    .number()
+    .finite()
+    .optional()
+    .describe("Minimum relative effect size required for promotion."),
+  guards: arr(GuardMetricS).max(20).optional().describe("Active hard numeric guard constraints."),
+  secondaryMetrics: arr(MetricSpecS)
+    .max(20)
+    .optional()
+    .describe("Secondary metrics tracked per attempt."),
+  goals: arr(GoalProgressSchema)
+    .max(50)
+    .optional()
+    .describe("Current per-goal pass/fail progress in Goal mode."),
+  goalFrontier: GoalFrontierSummarySchema.optional().describe(
+    "Goal-mode frontier and WIP tracking summary.",
+  ),
+  research: ResearchProgressSchema.optional().describe(
+    "Research-mode hypotheses, sources, and verified quotes.",
+  ),
+  campaignProgress: CampaignProgressOutSchema.optional().describe(
+    "Plugin-reported campaign progress summary.",
+  ),
+  runtime: CampaignRuntimeSchema.optional().describe(
+    "Effective container or host runtime configuration.",
+  ),
+  extensions: CampaignExtensionsSchema.optional().describe(
+    "Effective per-plugin campaign extension overrides.",
+  ),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional().describe(
+    "Device and wall requirements for the campaign mode.",
+  ),
+  activeCampaignRevision: uInt.describe("Active campaign manifest revision number."),
+  teacherIntervalMs: uInt.describe("Configured periodic Teacher review interval in milliseconds."),
+  teacherLastStartedAt: uInt.describe(
+    "Unix epoch milliseconds when the last Teacher round started.",
+  ),
   teacherRun: o({
     token: s,
     startedAt: nnInt,
     leaseUntil: nnInt,
     reason: s,
-  }).optional(),
-  queuedIdeasCount: uInt,
-  gitMode: RunGitModeSchema.optional(),
-  gitPreflight: GitPreflightResultSchema.optional(),
-  poolUtilization: PoolUtilizationSchema.optional(),
-  researchProgressClock: ResearchProgressClockSchema.optional(),
-  handoffRef: opt,
-  parentRunId: opt,
-  workflowGroupId: opt,
-  researchQuestions: arr(ResearchQuestionSpecSchema).max(64).optional(),
-  consecutiveFailedAttempts: uInt,
+  })
+    .optional()
+    .describe("Active in-flight Teacher round lease metadata."),
+  queuedIdeasCount: uInt.describe("Count of currently queued Ideas waiting for worker lanes."),
+  gitMode: RunGitModeSchema.optional().describe(
+    "Resolved Git delivery mode (remote_push, internal_mirror, or internal_managed).",
+  ),
+  gitPreflight: GitPreflightResultSchema.optional().describe(
+    "Latest Git read/push preflight check result.",
+  ),
+  poolUtilization: PoolUtilizationSchema.optional().describe(
+    "Live worker and judge resource pool utilization.",
+  ),
+  researchProgressClock: ResearchProgressClockSchema.optional().describe(
+    "Research-mode elapsed time and cooldown clock.",
+  ),
+  handoffRef: opt.describe("Path or ref to this run's emitted campaign handoff artifact."),
+  parentRunId: opt.describe("Upstream run ID this run chained from."),
+  workflowGroupId: opt.describe("Workflow identifier grouping chained runs."),
+  researchQuestions: arr(ResearchQuestionSpecSchema)
+    .max(64)
+    .optional()
+    .describe("Structured research questions and current evidence grades."),
+  consecutiveFailedAttempts: uInt.describe(
+    "Consecutive failed attempts count tracked by safety breakers.",
+  ),
 });
 export const RunDetailSchema = rO;
 const stI = o({
-  campaignId: id,
-  live: ob,
-  resources: ResAlloc.optional(),
-  parallelism: RunParallelismConfigSchema.optional(),
-  models: RunModelConfigSchema.optional(),
-  configOverrides: rec.optional(),
-  readableCollectionIds: arr(id).optional(),
-  briefingItemIds: arr(z.number().int().positive()).max(50).optional(),
-  briefingText: s.max(16_000).optional(),
-  ownRunOnly: ob,
-  parentRunId: opt,
-  parentHandoffRef: opt,
-  workflowGroupId: opt,
-  requireRemotePush: ob,
+  campaignId: id.describe("Saved campaign ID to launch a run from."),
+  live: ob.describe("Enable live streaming updates for this run."),
+  resources: ResAlloc.optional().describe(
+    "Override compute resource limits, pinned machine(s), or role-scoped GPU pools.",
+  ),
+  parallelism: RunParallelismConfigSchema.optional().describe(
+    "Override worker lane count, judge concurrency, per-job demand, and submission policy.",
+  ),
+  models: RunModelConfigSchema.optional().describe(
+    "Override default, fallback, per-role, per-lane, or advisor model routing.",
+  ),
+  configOverrides: rec
+    .optional()
+    .describe("Additional run-level configuration key/value overrides merged at launch."),
+  readableCollectionIds: arr(id)
+    .optional()
+    .describe("Additional Knowledge Base collection IDs readable by agents in this run."),
+  briefingItemIds: arr(z.number().int().positive())
+    .max(50)
+    .optional()
+    .describe("Up to 50 Knowledge Base item IDs injected into the run's initial briefing."),
+  briefingText: s
+    .max(16_000)
+    .optional()
+    .describe(
+      "Free-form operator briefing text provided to workers at run startup (up to 16,000 chars).",
+    ),
+  ownRunOnly: ob.describe("Restrict agent Knowledge Base reads strictly to this run's own items."),
+  parentRunId: opt.describe("Optional upstream run ID this run chains from."),
+  parentHandoffRef: opt.describe("Optional handoff artifact path or ref produced by parentRunId."),
+  workflowGroupId: opt.describe("Optional workflow identifier grouping related chained runs."),
+  requireRemotePush: ob.describe(
+    "Fail preflight if the remote Git repository cannot be pushed to when champion delivery is configured.",
+  ),
 });
-const stO = o({ runId: s, campaignId: s, status: RunSt });
+const stO = o({
+  runId: s.describe("Unique ID of the newly started run."),
+  campaignId: s.describe("Parent campaign ID."),
+  status: RunSt.describe("Initial run lifecycle status (running or bootstrapping)."),
+});
 const cbI = o({
-  runId: id,
-  yaml: opt,
-  runtime: CampaignRuntimeInputSchema.nullable().optional(),
+  runId: id.describe("Run ID currently in awaiting_confirmation status."),
+  yaml: opt.describe("Optional edited campaign YAML replacing the Teacher-proposed draft."),
+  runtime: CampaignRuntimeInputSchema.nullable()
+    .optional()
+    .describe(
+      "Optional resolved runtime override (bootstrap cannot remain true), or null to clear.",
+    ),
   patch: z
     .looseObject({
-      models: RunModelConfigPatchSchema.nullable().optional(),
-      runtime: CampaignRuntimeInputSchema.nullable().optional(),
+      models: RunModelConfigPatchSchema.nullable()
+        .optional()
+        .describe("Optional model routing patch applied on confirmation, or null to clear."),
+      runtime: CampaignRuntimeInputSchema.nullable()
+        .optional()
+        .describe("Optional runtime configuration patch (bootstrap cannot remain true), or null."),
     })
-    .optional(),
+    .optional()
+    .describe("Optional config patch applied when confirming bootstrap."),
 }).superRefine((v, ctx) => {
   if (v.runtime?.bootstrap === true) {
     ctx.addIssue({
@@ -1915,30 +2480,84 @@ const cbI = o({
     });
   }
 });
-const cbO = o({ runId: s, status: RunSt, yaml: opt });
+const cbO = o({
+  runId: s.describe("Confirmed run ID."),
+  status: RunSt.describe("Updated run lifecycle status."),
+  yaml: opt.describe("Final confirmed campaign YAML snapshot."),
+});
 const rbI = o({
-  runId: id,
-  feedback: s.max(8_000).optional(),
-  models: RunModelConfigPatchSchema.nullable().optional(),
+  runId: id.describe("Run ID currently in awaiting_confirmation or failed bootstrap state."),
+  feedback: s
+    .max(8_000)
+    .optional()
+    .describe("Operator revision notes telling the Teacher what to change in the proposal."),
+  models: RunModelConfigPatchSchema.nullable()
+    .optional()
+    .describe("Optional model routing override for the next Teacher bootstrap attempt."),
 });
-const rbO = o({ runId: s, status: RunSt, attempt: z.number().int().positive() });
-const rWhy = o({ runId: id, reason: opt });
-const rSt = o({ runId: s, status: RunSt });
-const rCl = o({ runId: s, status: lit("closed") });
-const rArchI = o({ runId: id });
-const rArchO = o({ runId: s, archived: b, archivedAt: s.nullable() });
+const rbO = o({
+  runId: s.describe("Run ID returned to bootstrapping."),
+  status: RunSt.describe("Updated run lifecycle status (bootstrapping)."),
+  attempt: z.number().int().positive().describe("Incremented bootstrap attempt counter."),
+});
+const rWhy = o({
+  runId: id.describe("Unique run identifier."),
+  reason: opt.describe("Optional audit reason recorded with this lifecycle transition."),
+});
+const rSt = o({
+  runId: s.describe("Run identifier."),
+  status: RunSt.describe("Updated run lifecycle status."),
+});
+const rCl = o({
+  runId: s.describe("Closed run identifier."),
+  status: lit("closed").describe('Terminal status ("closed").'),
+});
+const rArchI = o({ runId: id.describe("Unique run identifier.") });
+const rArchO = o({
+  runId: s.describe("Run identifier."),
+  archived: b.describe("Whether the run is now archived."),
+  archivedAt: s.nullable().describe("ISO-8601 archive timestamp, or null when unarchived."),
+});
 const cfI = o({
-  runId: id,
-  patch: z.looseObject({
-    models: RunModelConfigPatchSchema.nullable().optional(),
-    resources: ResAlloc.nullable().optional(),
-    pools: arr(ResourcePoolEntrySchema).min(1).max(64).readonly().nullable().optional(),
-    parallelism: RunParallelismConfigSchema.nullable().optional(),
-    goalWipRepairLimit: z.number().int().min(0).max(100).nullable().optional(),
-  }),
-  applyMode: ModelApplyModeSchema.optional(),
+  runId: id.describe("Run ID whose live runtime configuration will be patched."),
+  patch: z
+    .looseObject({
+      models: RunModelConfigPatchSchema.nullable()
+        .optional()
+        .describe("Partial model routing override, or null to reset."),
+      resources: ResAlloc.nullable()
+        .optional()
+        .describe("Replacement compute resource allocation, or null to reset."),
+      pools: arr(ResourcePoolEntrySchema)
+        .min(1)
+        .max(64)
+        .readonly()
+        .nullable()
+        .optional()
+        .describe("Replacement role-scoped compute pools, or null to clear."),
+      parallelism: RunParallelismConfigSchema.nullable()
+        .optional()
+        .describe("Replacement worker/judge parallelism and demand settings, or null to reset."),
+      goalWipRepairLimit: z
+        .number()
+        .int()
+        .min(0)
+        .max(100)
+        .nullable()
+        .optional()
+        .describe(
+          "Maximum consecutive WIP repair turns before shelving (0–100), or null for default.",
+        ),
+    })
+    .describe("Live runtime configuration fields to merge into the run config."),
+  applyMode: ModelApplyModeSchema.optional().describe(
+    "When to apply model changes: next_attempt (default) or apply_now.",
+  ),
 });
-const cfO = o({ runId: s, config: rec });
+const cfO = o({
+  runId: s.describe("Updated run identifier."),
+  config: rec.describe("Full effective run configuration after applying the patch."),
+});
 export const CampaignEditTierSchema = e(["none", "runtime", "scope", "judge", "immutable"]);
 export const CampaignRevisionSummarySchema = o({
   revision: nnInt,
@@ -1978,134 +2597,366 @@ export const CampaignMutabilityInfoSchema = o({
   immutableFields: ss,
 });
 export const CampaignManifestPatchSchema = o({
-  name: s.trim().min(1).max(200).optional(),
-  device: s.trim().min(1).max(64).optional(),
-  runtime: CampaignRuntimeInputSchema.nullable().optional(),
-  objective: s.max(16_000).nullable().optional(),
-  editable_paths: arr(id).max(200).nullable().optional(),
-  build: s.max(8_000).nullable().optional(),
-  run: s.max(8_000).nullable().optional(),
-  check: s.max(8_000).nullable().optional(),
-  buildWatchPaths: arr(id).max(64).nullable().optional(),
-  checkWatchPaths: arr(id).max(64).nullable().optional(),
+  name: s.trim().min(1).max(200).optional().describe("Updated campaign display name."),
+  device: s
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Target compute device kind (for example cpu, cuda, metal)."),
+  runtime: CampaignRuntimeInputSchema.nullable()
+    .optional()
+    .describe("Updated container or host runtime spec, or null to clear."),
+  objective: s
+    .max(16_000)
+    .nullable()
+    .optional()
+    .describe("High-level campaign objective prompt given to agents, or null to clear."),
+  editable_paths: arr(id)
+    .max(200)
+    .nullable()
+    .optional()
+    .describe("Repo-relative glob patterns workers are allowed to edit, or null to reset."),
+  build: s
+    .max(8_000)
+    .nullable()
+    .optional()
+    .describe("Judge-executed build command, or null to clear."),
+  run: s
+    .max(8_000)
+    .nullable()
+    .optional()
+    .describe("Judge-executed benchmark/run command, or null to clear."),
+  check: s
+    .max(8_000)
+    .nullable()
+    .optional()
+    .describe("Judge-executed correctness check command, or null to clear."),
+  buildWatchPaths: arr(id)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("File globs whose modification triggers rebuilding before checks, or null."),
+  checkWatchPaths: arr(id)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("File globs whose modification triggers running the check command, or null."),
   score: o({
-    metric: s.trim().min(1).max(128).optional(),
-    direction: MetricDir.optional(),
-    minEffect: z.number().nonnegative().optional(),
-    equivalenceBand: z.number().nonnegative().nullable().optional(),
+    metric: s
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Primary numeric metric key optimized in hill_climb mode."),
+    direction: MetricDir.optional().describe(
+      "Optimization direction for the primary metric (min or max).",
+    ),
+    minEffect: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe("Minimum relative effect size required to promote a candidate."),
+    equivalenceBand: z
+      .number()
+      .nonnegative()
+      .nullable()
+      .optional()
+      .describe("Noise equivalence band around the baseline score, or null to clear."),
     maxBlocks: z
       .union([z.literal(4), z.literal(6), z.literal(8)])
       .nullable()
-      .optional(),
-    target: z.number().finite().nullable().optional(),
-    targetOp: GuardOpS.nullable().optional(),
+      .optional()
+      .describe("Maximum interleaved A/B+B/A confirmation blocks (4, 6, or 8), or null."),
+    target: z
+      .number()
+      .finite()
+      .nullable()
+      .optional()
+      .describe("Optional numeric stop target for the primary metric, or null."),
+    targetOp: GuardOpS.nullable()
+      .optional()
+      .describe("Comparison operator applied to score.target (<, <=, >, >=, ==), or null."),
   })
     .strict()
-    .optional(),
-  goals: arr(BootstrapGoalSpecS).max(64).nullable().optional(),
-  goalValidation: e(["affected", "all"]).nullable().optional(),
-  globalTriggerPaths: arr(id).max(64).nullable().optional(),
-  judge: JudgeConfigSchema.nullable().optional(),
+    .optional()
+    .describe("Primary score metric, statistical judging parameters, and stop target."),
+  goals: arr(BootstrapGoalSpecS)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Goal-mode verification goals list, or null to clear."),
+  goalValidation: e(["affected", "all"])
+    .nullable()
+    .optional()
+    .describe("Whether Goal mode re-runs only affected goals or all goals on each attempt."),
+  globalTriggerPaths: arr(id)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("File globs that trigger re-validating every goal when modified."),
+  judge: JudgeConfigSchema.nullable()
+    .optional()
+    .describe("Hidden judge repo/mounts and System-1 judge configuration, or null."),
   teacherIntervalMs: z
     .number()
     .int()
     .nonnegative()
     .max(7 * 86_400_000)
     .nullable()
-    .optional(),
-  reviewPanel: b.nullable().optional(),
-  guards: arr(GuardMetricS).max(64).nullable().optional(),
-  secondaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
-  tertiaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
-  informationalMetrics: arr(MetricSpecS).max(64).nullable().optional(),
-  cases: z
-    .record(id, z.looseObject({ hidden: ob }))
+    .optional()
+    .describe("Periodic Teacher review interval in milliseconds (0 disables), or null."),
+  reviewPanel: b
     .nullable()
-    .optional(),
-  topic: s.max(2_000).nullable().optional(),
-  thesis: s.max(4_000).nullable().optional(),
+    .optional()
+    .describe("Enable multi-model review panel on judge checks, or null."),
+  guards: arr(GuardMetricS)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Hard numeric guard constraints that candidates must satisfy, or null."),
+  secondaryMetrics: arr(MetricSpecS)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Secondary metrics tracked alongside the primary metric, or null."),
+  tertiaryMetrics: arr(MetricSpecS)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Tertiary diagnostic metrics recorded per attempt, or null."),
+  informationalMetrics: arr(MetricSpecS)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Informational metrics logged without affecting promotion verdicts, or null."),
+  cases: z
+    .record(
+      id,
+      z
+        .looseObject({
+          hidden: ob.describe("Keep this evaluation case hidden from worker agents and planners."),
+        })
+        .describe("Named benchmark or test case configuration."),
+    )
+    .nullable()
+    .optional()
+    .describe("Map of named evaluation cases, or null to clear."),
+  topic: s.max(2_000).nullable().optional().describe("Research-mode topic statement, or null."),
+  thesis: s
+    .max(4_000)
+    .nullable()
+    .optional()
+    .describe("Research-mode thesis or central claim, or null."),
   questions: arr(z.union([id, ResearchQuestionSpecSchema]))
     .max(64)
     .nullable()
-    .optional(),
-  research: ResearchConfigSchema.nullable().optional(),
-  seeds: arr(id).max(64).nullable().optional(),
-  maxRounds: z.number().int().positive().nullable().optional(),
+    .optional()
+    .describe("Top-level research questions (strings or structured specs), or null."),
+  research: ResearchConfigSchema.nullable()
+    .optional()
+    .describe("Research-mode pacing, grading, and output format configuration, or null."),
+  seeds: arr(id)
+    .max(64)
+    .nullable()
+    .optional()
+    .describe("Initial primary-source URLs or seeds for research mode, or null."),
+  maxRounds: z
+    .number()
+    .int()
+    .positive()
+    .nullable()
+    .optional()
+    .describe("Explicit maximum research rounds cap, or null for unbounded."),
   limits: o({
-    memoryMb: z.number().positive().nullable().optional(),
-    timeoutMs: z.number().positive().nullable().optional(),
-    maxTurns: z.number().int().positive().nullable().optional(),
-    maxAttempts: z.number().int().positive().nullable().optional(),
-    maxDurationMs: z.number().positive().nullable().optional(),
-    maxSpendUsd: z.number().positive().nullable().optional(),
-    maxFailedAttempts: z.number().int().positive().nullable().optional(),
+    memoryMb: z
+      .number()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Per-job container RAM cap in MiB, or null."),
+    timeoutMs: z
+      .number()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Per-job execution timeout in milliseconds, or null."),
+    maxTurns: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Explicit max worker turns budget, or null."),
+    maxAttempts: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Explicit max attempts budget, or null."),
+    maxDurationMs: z
+      .number()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Explicit max wall-clock duration in milliseconds, or null."),
+    maxSpendUsd: z
+      .number()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Explicit max LLM spend budget in USD, or null."),
+    maxFailedAttempts: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Explicit cap on failed attempts before pausing, or null."),
   })
     .strict()
     .nullable()
-    .optional(),
+    .optional()
+    .describe("Explicit user-configured resource, timeout, attempt, duration, and spend limits."),
   git: o({
-    onChampion: e(["push", "pr", "tag", "none"]).optional(),
-    branch: s.trim().min(1).max(256).nullable().optional(),
-    base: s.trim().min(1).max(256).nullable().optional(),
+    onChampion: e(["push", "pr", "tag", "none"])
+      .optional()
+      .describe(
+        "Automatic delivery action when a new champion is promoted (push, pr, tag, or none).",
+      ),
+    branch: s
+      .trim()
+      .min(1)
+      .max(256)
+      .nullable()
+      .optional()
+      .describe("Target Git branch for champion delivery, or null."),
+    base: s
+      .trim()
+      .min(1)
+      .max(256)
+      .nullable()
+      .optional()
+      .describe("Base Git branch for pull requests, or null."),
   })
     .strict()
-    .optional(),
-  requireRemotePush: b.nullable().optional(),
-  live: ob,
-  resources: ResAlloc.nullable().optional(),
-  parallelism: RunParallelismConfigSchema.nullable().optional(),
-  models: RunModelConfigPatchSchema.nullable().optional(),
+    .optional()
+    .describe("Git champion delivery settings."),
+  requireRemotePush: b
+    .nullable()
+    .optional()
+    .describe("Require remote Git push verification before starting/running, or null."),
+  live: ob.describe("Enable or disable live streaming updates on the run."),
+  resources: ResAlloc.nullable()
+    .optional()
+    .describe("Updated compute resource allocation, or null to reset."),
+  parallelism: RunParallelismConfigSchema.nullable()
+    .optional()
+    .describe("Updated worker/judge parallelism configuration, or null to reset."),
+  models: RunModelConfigPatchSchema.nullable()
+    .optional()
+    .describe("Updated model routing patch, or null to reset."),
   knowledge: o({
-    readableCollections: arr(id).max(64).nullable().optional(),
-    ownRunOnly: ob,
-    briefingItemIds: arr(z.number().int().positive()).max(50).optional(),
-    briefingText: s.max(16_000).nullable().optional(),
+    readableCollections: arr(id)
+      .max(64)
+      .nullable()
+      .optional()
+      .describe("Knowledge Base collection IDs readable by agents, or null."),
+    ownRunOnly: ob.describe("Restrict agent Knowledge Base reads to this run's own entries."),
+    briefingItemIds: arr(z.number().int().positive())
+      .max(50)
+      .optional()
+      .describe("Up to 50 Knowledge Base item IDs pinned into the run briefing."),
+    briefingText: s
+      .max(16_000)
+      .nullable()
+      .optional()
+      .describe("Free-form operator briefing text (up to 16,000 chars), or null to clear."),
   })
     .strict()
-    .optional(),
-  extensions: CampaignExtensionsPatchSchema.nullable().optional(),
-}).strict();
+    .optional()
+    .describe("Run Knowledge Base visibility and briefing settings."),
+  extensions: CampaignExtensionsPatchSchema.nullable()
+    .optional()
+    .describe("Per-plugin agent extension overrides, or null to reset."),
+})
+  .strict()
+  .describe("Structured partial patch against a run's campaign manifest.");
 export type CampaignManifestPatch = z.output<typeof CampaignManifestPatchSchema>;
 export const FieldDiffSchema = o({
   field: s,
   tier: e(["runtime", "scope", "judge", "immutable"]),
   reason: s,
 });
-const rgcI = o({ runId: id, includeHistory: ob });
+const rgcI = o({
+  runId: id.describe("Unique run identifier."),
+  includeHistory: ob.describe("Include past campaign manifest revisions in the response."),
+});
 const rgcO = o({
-  runId: s,
-  campaignId: s,
-  campaignName: s,
-  mode: Mode,
-  status: RunSt,
-  repoUrl: s.nullable(),
-  revision: nnInt,
-  judgeEpoch: z.number().int().positive(),
-  judgeContractDigest: s,
-  source: e(["run_snapshot", "campaign_template"]),
-  yaml: s,
-  yamlSha256: s,
-  manifest: rec,
-  mutability: CampaignMutabilityInfoSchema,
-  epochBaseline: EpochBaselineSummarySchema.optional(),
-  revisions: arr(CampaignRevisionSummarySchema).optional(),
-  runtime: CampaignRuntimeSchema.optional(),
-  runtimeImageDigest: opt,
-  runtimePrepare: RunRuntimePrepareStateSchema.optional(),
-  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
+  runId: s.describe("Run identifier."),
+  campaignId: s.describe("Parent campaign identifier."),
+  campaignName: s.describe("Campaign display name."),
+  mode: Mode.describe("Campaign mode (hill_climb, goal, or research)."),
+  status: RunSt.describe("Current run lifecycle status."),
+  repoUrl: s.nullable().describe("Configured repository URL, or null for repo-less campaigns."),
+  revision: nnInt.describe("Current monotonic campaign revision number on this run."),
+  judgeEpoch: z.number().int().positive().describe("Current judge comparability epoch counter."),
+  judgeContractDigest: s.describe("SHA-256 digest of the active judge contract."),
+  source: e(["run_snapshot", "campaign_template"]).describe(
+    "Origin of the returned YAML snapshot.",
+  ),
+  yaml: s.describe("Active campaign YAML document."),
+  yamlSha256: s.describe("SHA-256 digest of the active YAML text."),
+  manifest: rec.describe("Parsed campaign manifest object."),
+  mutability: CampaignMutabilityInfoSchema.describe("Tiered mutability permissions for this run."),
+  epochBaseline: EpochBaselineSummarySchema.optional().describe(
+    "Current judge epoch baseline measurement.",
+  ),
+  revisions: arr(CampaignRevisionSummarySchema)
+    .optional()
+    .describe("Revision audit trail when includeHistory is true."),
+  runtime: CampaignRuntimeSchema.optional().describe("Effective normalized runtime spec."),
+  runtimeImageDigest: opt.describe("Pinned OCI image digest resolved for this run."),
+  runtimePrepare: RunRuntimePrepareStateSchema.optional().describe(
+    "Latest runtime preparation status.",
+  ),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional().describe(
+    "Device and execution wall requirements for the mode.",
+  ),
 });
 const rucI = o({
-  runId: id,
-  yaml: s.min(1).max(65_536).optional(),
-  patch: CampaignManifestPatchSchema.optional(),
-  expectedRevision: uInt,
-  applyMode: ModelApplyModeSchema.optional(),
-  confirmComparabilityBreak: ob,
-  calibrateAA: ob,
-  resume: ob,
-  resolveBlockingNeeds: ob,
-  reason: s.trim().max(500).optional(),
-  dryRun: ob,
+  runId: id.describe("Unique run identifier."),
+  yaml: s
+    .min(1)
+    .max(65_536)
+    .optional()
+    .describe("Full replacement campaign YAML (mutually exclusive with patch)."),
+  patch: CampaignManifestPatchSchema.optional().describe(
+    "Structured partial campaign manifest patch (mutually exclusive with yaml).",
+  ),
+  expectedRevision: uInt.describe(
+    "Optional optimistic concurrency check against the run's current campaign revision.",
+  ),
+  applyMode: ModelApplyModeSchema.optional().describe(
+    "When to apply model edits: next_attempt or apply_now.",
+  ),
+  confirmComparabilityBreak: ob.describe(
+    "Required true for judge-tier edits once attempts exist in the current judge epoch.",
+  ),
+  calibrateAA: ob.describe("Run A/A noise floor calibration after bumping the judge epoch."),
+  resume: ob.describe("Automatically resume a paused run after applying the campaign edit."),
+  resolveBlockingNeeds: ob.describe(
+    "Automatically resolve open blocking Needs addressed by this edit.",
+  ),
+  reason: s
+    .trim()
+    .max(500)
+    .optional()
+    .describe("Short operator rationale recorded in the campaign revision history."),
+  dryRun: ob.describe(
+    "Preview tier classification, unified diff, and warnings without persisting changes.",
+  ),
 }).superRefine((v, ctx) => {
   if ((v.yaml !== undefined) === (v.patch !== undefined)) {
     ctx.addIssue({
@@ -2116,27 +2967,35 @@ const rucI = o({
   }
 });
 const rucO = o({
-  runId: s,
-  dryRun: b,
-  changed: b,
-  revision: nnInt,
-  previousRevision: nnInt,
-  judgeEpoch: z.number().int().positive(),
-  previousJudgeEpoch: z.number().int().positive(),
-  epochBumped: b,
-  requiresRebaseline: b,
-  appliedTier: CampaignEditTierSchema,
-  changedFields: ss,
-  diff: arr(FieldDiffSchema),
-  unifiedDiff: s,
-  yaml: s,
-  yamlSha256: s,
-  judgeContractDigest: s,
-  status: RunSt,
-  resumed: b,
-  resolvedNeedIds: ss,
-  warnings: ss,
-  artifactSyncPreview: arr(RunArtifactSyncPreviewSchema).optional(),
+  runId: s.describe("Updated run identifier."),
+  dryRun: b.describe("True when this call was a non-mutating preview."),
+  changed: b.describe("True when at least one manifest field changed."),
+  revision: nnInt.describe("New (or unchanged) campaign revision number."),
+  previousRevision: nnInt.describe("Campaign revision before this edit."),
+  judgeEpoch: z
+    .number()
+    .int()
+    .positive()
+    .describe("Effective judge comparability epoch after the edit."),
+  previousJudgeEpoch: z.number().int().positive().describe("Judge epoch before this edit."),
+  epochBumped: b.describe("True when a judge-tier edit started a new judge epoch."),
+  requiresRebaseline: b.describe("True when the new judge epoch must re-measure its baseline."),
+  appliedTier: CampaignEditTierSchema.describe(
+    "Highest mutability tier touched (none, runtime, scope, judge, immutable).",
+  ),
+  changedFields: ss.describe("List of changed manifest field paths."),
+  diff: arr(FieldDiffSchema).describe("Per-field tier classification and rationale."),
+  unifiedDiff: s.describe("Unified diff between previous and updated campaign YAML."),
+  yaml: s.describe("Resulting campaign YAML document."),
+  yamlSha256: s.describe("SHA-256 digest of the resulting YAML."),
+  judgeContractDigest: s.describe("SHA-256 digest of the resulting judge contract."),
+  status: RunSt.describe("Current run lifecycle status."),
+  resumed: b.describe("True when the run was automatically resumed."),
+  resolvedNeedIds: ss.describe("Need IDs resolved automatically during this edit."),
+  warnings: ss.describe("Non-blocking advisories about the edit."),
+  artifactSyncPreview: arr(RunArtifactSyncPreviewSchema)
+    .optional()
+    .describe("Per-machine artifact download preview when runtime mounts changed."),
 });
 const AttemptStatusFilterSchema = e([
   "submitted",
@@ -2148,36 +3007,80 @@ const AttemptStatusFilterSchema = e([
   "aborted",
 ]);
 const alI = o({
-  runId: id,
-  limit: lim,
-  offset: uInt,
-  order: e(["asc", "desc"]).optional(),
-  status: AttemptStatusFilterSchema.optional(),
-  epoch: pInt,
+  runId: id.describe("Unique run identifier."),
+  limit: lim.describe("Maximum number of attempts to return (1–200)."),
+  offset: uInt.describe("Zero-based pagination offset."),
+  order: e(["asc", "desc"]).optional().describe("Chronological sort order (asc or desc)."),
+  status: AttemptStatusFilterSchema.optional().describe(
+    "Filter by attempt status (submitted, judged, held, promoted, declined, invalidated, aborted).",
+  ),
+  epoch: pInt.describe("Filter attempts to a specific positive judge epoch number."),
 });
-const alO = o({ attempts: arr(Att) });
-const aW = o({ runId: id, attemptId: id, reason: id });
-const rjO = o({ ...aBase, jobId: s });
-const iv = o({ ...aBase, invalidated: lit(true) });
-const pmI = o({ runId: id, attemptId: id, note: opt });
-const pmO = o({ ...aBase, promoted: lit(true) });
-const nlI = o({ runId: opt, status: NeedSt.optional() });
-const nlO = o({ needs: arr(Need) });
-const nrI = o({ needId: id, runId: opt, resolution: Res, note: opt });
-const nrO = o({ needId: s, resolution: Res, resolvedAt: s });
-const mlI = o({ status: MachSt.optional() });
-const mlO = o({ machines: arr(Mach) });
-const mId = o({ machineId: id });
-const mWhy = o({ machineId: id, reason: opt });
-const mtI = o({ label: id, ttlSeconds: ttl });
+const alO = o({ attempts: arr(Att).describe("Matching attempts for the run.") });
+const aW = o({
+  runId: id.describe("Run ID owning the attempt."),
+  attemptId: id.describe("Target attempt identifier."),
+  reason: id.describe("Required operator explanation recorded in audit and verdict history."),
+});
+const rjO = o({
+  attemptId: s.describe("Rejudged attempt identifier."),
+  runId: s.describe("Run identifier."),
+  jobId: s.describe("Queued judge measurement job identifier."),
+});
+const iv = o({
+  attemptId: s.describe("Invalidated attempt identifier."),
+  runId: s.describe("Run identifier."),
+  invalidated: lit(true).describe("Confirmation flag (always true)."),
+});
+const pmI = o({
+  runId: id.describe("Run ID owning the held candidate attempt."),
+  attemptId: id.describe("Candidate attempt ID to approve for promotion."),
+  note: opt.describe("Optional operator note recorded with the promotion approval."),
+});
+const pmO = o({
+  attemptId: s.describe("Promoted attempt identifier."),
+  runId: s.describe("Run identifier."),
+  promoted: lit(true).describe("Confirmation flag (always true)."),
+});
+const nlI = o({
+  runId: opt.describe("Restrict Needs to a specific run ID."),
+  status: NeedSt.optional().describe("Filter by Need status (open or resolved)."),
+});
+const nlO = o({ needs: arr(Need).describe("Matching operator Needs.") });
+const nrI = o({
+  needId: id.describe("Unique Need identifier to resolve."),
+  runId: opt.describe("Optional run ID for disambiguation or scoped token enforcement."),
+  resolution: Res.describe("Resolution action (approve, decline, override, resume, or dismiss)."),
+  note: opt.describe("Optional operator note explaining the resolution decision."),
+});
+const nrO = o({
+  needId: s.describe("Resolved Need identifier."),
+  resolution: Res.describe("Applied resolution action."),
+  resolvedAt: s.describe("ISO-8601 resolution timestamp."),
+});
+const mlI = o({
+  status: MachSt.optional().describe(
+    "Filter machines by lifecycle status (online, draining, offline, or retired).",
+  ),
+});
+const mlO = o({ machines: arr(Mach).describe("Matching enrolled compute machines.") });
+const mId = o({ machineId: id.describe("Unique enrolled machine identifier.") });
+const mWhy = o({
+  machineId: id.describe("Unique enrolled machine identifier."),
+  reason: opt.describe("Optional operator reason recorded in the machine audit trail."),
+});
+const mtI = o({
+  label: id.describe("Human-readable label for the runner machine joining with this token."),
+  ttlSeconds: ttl.describe("Token lifetime in seconds (60–86400)."),
+});
 const mtO = o({
-  tokenId: s,
-  token: s,
-  expiresAt: s,
-  installBaseUrl: opt,
-  setupScriptUrl: opt,
-  joinScriptUrl: opt,
-  appTarballUrl: opt,
+  tokenId: s.describe("Unique identifier of the minted join token."),
+  token: s.describe("Single-use join secret passed to thermite-runner join (shown once)."),
+  expiresAt: s.describe("ISO-8601 expiration timestamp for the join token."),
+  installBaseUrl: opt.describe("Resolved base URL for Thermite install scripts."),
+  setupScriptUrl: opt.describe("Resolved setup.sh script URL."),
+  joinScriptUrl: opt.describe("Resolved join.sh script URL for runner onboarding."),
+  appTarballUrl: opt.describe("Optional air-gapped runner tarball URL when configured."),
 });
 
 export const DEFAULT_INSTALL_BASE_URL = "https://usethermite.com";
@@ -2220,123 +3123,241 @@ export function resolveInstallUrls(opts?: {
   };
 }
 const enI = o({
-  token: id,
-  publicKey: id,
-  name: id,
+  token: id.describe("Single-use join token minted by machines.token_create."),
+  publicKey: id.describe("Runner Ed25519 NKey user public key authorized on NATS JetStream."),
+  name: id.describe("Human-readable hostname or label for this compute runner."),
   ...wall,
-  devices: devs,
-  runnerVersion: s.trim().min(1).max(64).optional(),
+  devices: devs.describe("Hardware devices (CPU, CUDA, Metal, ROCm, Vulkan) probed by the runner."),
+  runnerVersion: s
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Semantic version reported by the enrolling thermite-runner daemon."),
 });
 const enO = o({
-  machineId: s,
-  natsUrl: s,
-  status: MachSt.default("online"),
-  wsFallbackUrl: opt,
-  busCaPem: opt,
+  machineId: s.describe("Assigned persistent machine identifier."),
+  natsUrl: s.describe("Primary NATS JetStream broker URL for runner connection."),
+  status: MachSt.default("online").describe("Initial enrolled machine status."),
+  wsFallbackUrl: opt.describe("Optional Control WSS /nats fallback URL when TCP NATS is blocked."),
+  busCaPem: opt.describe("Optional PEM-encoded CA certificate pinning the NATS TLS server."),
 });
-const drO = o({ machineId: s, status: lit("draining") });
-const udO = o({ machineId: s, status: e(["online", "offline"]) });
-const rtO = o({ machineId: s, status: lit("retired") });
-const kcI = o({ kind: KbKind.optional(), campaignId: opt });
-const kcO = o({ collections: arr(KbCol) });
+const drO = o({
+  machineId: s.describe("Draining machine identifier."),
+  status: lit("draining").describe('Updated machine status ("draining").'),
+});
+const udO = o({
+  machineId: s.describe("Restored machine identifier."),
+  status: e(["online", "offline"]).describe("Restored machine status based on heartbeat recency."),
+});
+const rtO = o({
+  machineId: s.describe("Retired machine identifier."),
+  status: lit("retired").describe('Terminal machine status ("retired").'),
+});
+const kcI = o({
+  kind: KbKind.optional().describe("Filter by collection kind (campaign, shared, or private)."),
+  campaignId: opt.describe("Filter collections linked to a specific campaign ID."),
+});
+const kcO = o({ collections: arr(KbCol).describe("Matching Knowledge Base collections.") });
 const knI = KbCol.omit({ collectionId: true, itemCount: true, updatedAt: true }).extend({
-  name: id,
+  name: id.describe("Display name for the new Knowledge Base collection."),
 });
 const kcuI = o({
-  collectionId: id,
-  name: s.trim().min(1).max(200).optional(),
-  description: s.max(2_000).nullable().optional(),
-  autoGrantNewCampaigns: ob,
+  collectionId: id.describe("Knowledge Base collection ID to update."),
+  name: s.trim().min(1).max(200).optional().describe("Updated display name for the collection."),
+  description: s
+    .max(2_000)
+    .nullable()
+    .optional()
+    .describe("Updated collection summary, or null to clear."),
+  autoGrantNewCampaigns: ob.describe(
+    "Automatically grant read access to newly created campaigns when true.",
+  ),
 });
 const ktI = o({
-  collectionId: id,
-  runId: opt,
-  prefix: opt,
-  depth: z.number().int().min(1).max(16).optional(),
+  collectionId: id.describe("Knowledge Base collection ID to browse."),
+  runId: opt.describe("Optional run ID to include virtual per-run attempt logs in the tree."),
+  prefix: opt.describe("Optional POSIX folder path prefix to list beneath."),
+  depth: z
+    .number()
+    .int()
+    .min(1)
+    .max(16)
+    .optional()
+    .describe("Maximum folder traversal depth (1–16)."),
 });
 const ktO = o({
-  collectionId: s,
-  prefix: s,
-  entries: arr(KbTreeEntrySchema),
+  collectionId: s.describe("Browsed Knowledge Base collection ID."),
+  prefix: s.describe("Normalized path prefix that was listed."),
+  entries: arr(KbTreeEntrySchema).describe("Folders, documents, and virtual entries under prefix."),
 });
-const kbMeta = { collectionIds: oss, campaignId: opt, runId: opt };
-const ksI = o({
-  query: s.default(""),
-  ...kbMeta,
-  collectionKind: KbKind.optional(),
-  includeGranted: ob,
-  pathPrefix: opt,
-  includeAttemptLog: ob,
-  include_transcripts: b.default(false),
-  limit: kbLim,
-});
-const ksO = o({ hits: arr(KbHit), suggestions: oss });
-const itemMeta = {
-  kind: ItemKind,
-  campaignId: opt,
-  runId: opt,
-  path: s.max(512).optional(),
-  ref: opt,
-  mime: opt,
-  expectedVersion: pInt,
-  tags: oss,
+const kbMeta = {
+  collectionIds: oss.describe("Restrict search to these Knowledge Base collection IDs."),
+  campaignId: opt.describe("Scope search to collections readable by this campaign ID."),
+  runId: opt.describe("Scope search to collections and run-local items readable by this run ID."),
 };
-const kiI = o({ collectionId: id, title: id, content: s, ...itemMeta });
-const kiO = o({ itemId: s, versionId: s, collectionId: s, path: opt, version: pInt });
-const kiuI = o({
-  itemId: id,
-  title: s.trim().min(1).max(400).optional(),
-  content: s.optional(),
-  path: s.max(512).nullable().optional(),
-  kind: ItemKindBase.optional(),
-  tags: oss,
-  expectedVersion: pInt,
+const ksI = o({
+  query: s.default("").describe("Full-text search query string (empty string lists recent items)."),
+  ...kbMeta,
+  collectionKind: KbKind.optional().describe(
+    "Filter results to a collection kind (campaign, shared, or private).",
+  ),
+  includeGranted: ob.describe("Include items from collections granted read access to the scope."),
+  pathPrefix: opt.describe("Restrict hits to items whose logical path starts with this prefix."),
+  includeAttemptLog: ob.describe("Include synthetic attempt-log summary entries in search hits."),
+  include_transcripts: b
+    .default(false)
+    .describe("Include raw agent transcripts in search results (false by default)."),
+  limit: kbLim.describe("Maximum number of search hits to return (1–100, default 10)."),
 });
-const kiuO = o({ item: KbItemDetail });
-const kidI = o({ itemId: id });
-const kidO = o({ itemId: s, collectionId: s, deleted: lit(true) });
+const ksO = o({
+  hits: arr(KbHit).describe("Ranked Knowledge Base search matches."),
+  suggestions: oss.describe("Optional query refinement suggestions."),
+});
+const itemMeta = {
+  kind: ItemKind.describe(
+    "Semantic item kind (note, lesson, plan, finding, decision, experiment, attempt, verdict, doc, source, or transcript).",
+  ),
+  campaignId: opt.describe("Optional campaign ID associated with this item."),
+  runId: opt.describe("Optional run ID associated with this item."),
+  path: s
+    .max(512)
+    .optional()
+    .describe("Optional logical POSIX path within the collection (for example lessons/cache.md)."),
+  ref: opt.describe("Optional external reference URI, commit SHA, or citation key."),
+  mime: opt.describe("Optional MIME media type (for example text/markdown)."),
+  expectedVersion: pInt.describe(
+    "Optional expected current version number for optimistic concurrency control.",
+  ),
+  tags: oss.describe("Optional searchable keyword tags attached to the item."),
+};
+const kiI = o({
+  collectionId: id.describe("Target Knowledge Base collection ID."),
+  title: id.describe("Short human-readable item title."),
+  content: s.describe("UTF-8 Markdown or plain-text body content of the item."),
+  ...itemMeta,
+});
+const kiO = o({
+  itemId: s.describe("Stable identifier of the created or updated KB item."),
+  versionId: s.describe("Unique identifier of the appended item version."),
+  collectionId: s.describe("Owning Knowledge Base collection ID."),
+  path: opt.describe("Stored logical path inside the collection."),
+  version: pInt.describe("Monotonic version number of the written item."),
+});
+const kiuI = o({
+  itemId: id.describe("Knowledge Base item ID to update."),
+  title: s.trim().min(1).max(400).optional().describe("Updated item title."),
+  content: s.optional().describe("Updated UTF-8 text content appended as a new version."),
+  path: s
+    .max(512)
+    .nullable()
+    .optional()
+    .describe("New logical POSIX path to move the item to, or null to clear."),
+  kind: ItemKindBase.optional().describe("Updated semantic item kind."),
+  tags: oss.describe("Replacement list of keyword tags."),
+  expectedVersion: pInt.describe(
+    "Optional expected current version number for optimistic concurrency control.",
+  ),
+});
+const kiuO = o({ item: KbItemDetail.describe("Updated Knowledge Base item details.") });
+const kidI = o({ itemId: id.describe("Knowledge Base item ID to permanently delete.") });
+const kidO = o({
+  itemId: s.describe("Deleted item identifier."),
+  collectionId: s.describe("Collection that owned the deleted item."),
+  deleted: lit(true).describe("Confirmation flag (always true)."),
+});
 export const MAX_KB_UPLOAD_BODY_BYTES = 14 * 1024 * 1024;
 const kupI = o({
-  collectionId: id,
-  filename: s.trim().min(1).max(256),
-  mime: s.trim().min(1).max(128).optional(),
-  contentBase64: id,
-  path: s.max(512).optional(),
-  title: s.trim().min(1).max(400).optional(),
-  kind: ItemKindBase.optional(),
-  tags: oss,
-  runId: opt,
+  collectionId: id.describe("Target Knowledge Base collection ID."),
+  filename: s
+    .trim()
+    .min(1)
+    .max(256)
+    .describe("Original filename with extension (for example paper.pdf)."),
+  mime: s
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Optional explicit MIME type of the uploaded file."),
+  contentBase64: id.describe(
+    "Base64-encoded raw file bytes (total request body capped at 14 MiB).",
+  ),
+  path: s.max(512).optional().describe("Optional logical destination path inside the collection."),
+  title: s
+    .trim()
+    .min(1)
+    .max(400)
+    .optional()
+    .describe("Optional display title overriding the filename."),
+  kind: ItemKindBase.optional().describe(
+    "Optional semantic item kind (defaults by MIME/extension).",
+  ),
+  tags: oss.describe("Optional searchable keyword tags attached to the uploaded item."),
+  runId: opt.describe("Optional run ID associated with the uploaded document."),
 });
 const kupO = o({
-  itemId: s,
-  versionId: s,
-  collectionId: s,
-  path: s,
-  filename: s,
-  mime: s,
-  rawSha256: s,
-  sizeBytes: nnInt,
-  extractedChars: nnInt,
-  pages: uInt,
+  itemId: s.describe("Created Knowledge Base item ID."),
+  versionId: s.describe("Initial item version ID."),
+  collectionId: s.describe("Owning collection ID."),
+  path: s.describe("Stored logical path inside the collection."),
+  filename: s.describe("Sanitized uploaded filename."),
+  mime: s.describe("Detected or supplied MIME type."),
+  rawSha256: s.describe("Hex SHA-256 digest of the stored raw bytes."),
+  sizeBytes: nnInt.describe("Raw uploaded file size in bytes."),
+  extractedChars: nnInt.describe("Indexed text character count extracted from the document."),
+  pages: uInt.describe("Page count when extracted from a paged document such as PDF."),
 });
 const kgI = o({
-  itemId: id,
-  maxChars: z.number().int().min(200).max(5_000_000).optional(),
-  offset: z.number().int().min(0).optional(),
-  includeVersions: ob,
+  itemId: id.describe("Knowledge Base item ID to fetch."),
+  maxChars: z
+    .number()
+    .int()
+    .min(200)
+    .max(5_000_000)
+    .optional()
+    .describe("Maximum content characters returned in this slice (200–5,000,000)."),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe("Zero-based character offset for reading long items in chunks."),
+  includeVersions: ob.describe("Include historical item version snapshots in the response."),
 });
 const kgO = o({
-  item: KbItemDetail,
-  truncated: ob,
-  totalChars: uInt,
-  nextOffset: z.number().int().nonnegative().nullable().optional(),
+  item: KbItemDetail.describe("Full Knowledge Base item record and requested content slice."),
+  truncated: ob.describe("True when additional content remains beyond offset + maxChars."),
+  totalChars: uInt.describe("Total character length of the full item content."),
+  nextOffset: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullable()
+    .optional()
+    .describe("Next character offset to request, or null if at the end."),
 });
-const kglI = o({ granteeCollection: opt, targetCollection: opt });
-const kglO = o({ grants: arr(KbGrant) });
-const kgcI = o({ granteeCollection: id, targetCollection: id });
-const kgcO = o({ grant: KbGrant });
-const kgrI = o({ granteeCollection: id, targetCollection: id });
-const kgrO = o({ granteeCollection: s, targetCollection: s, revoked: lit(true) });
+const kglI = o({
+  granteeCollection: opt.describe("Filter grants received by this collection ID."),
+  targetCollection: opt.describe("Filter grants pointing to this target collection ID."),
+});
+const kglO = o({ grants: arr(KbGrant).describe("Matching cross-collection read grants.") });
+const kgcI = o({
+  granteeCollection: id.describe(
+    "Collection ID receiving read access (usually a campaign collection).",
+  ),
+  targetCollection: id.describe("Target Knowledge Base collection ID being shared read-only."),
+});
+const kgcO = o({ grant: KbGrant.describe("Created or existing collection read grant.") });
+const kgrI = o({
+  granteeCollection: id.describe("Collection ID losing read access."),
+  targetCollection: id.describe("Target collection ID whose grant is revoked."),
+});
+const kgrO = o({
+  granteeCollection: s.describe("Collection ID whose access was revoked."),
+  targetCollection: s.describe("Target collection ID."),
+  revoked: lit(true).describe("Confirmation flag (always true)."),
+});
 
 export const IdeaPrioritySchema = e(["urgent", "high", "normal", "low"]);
 export const IdeaStatusSchema = e([
@@ -2358,31 +3379,44 @@ export const IdeaProducerKindSchema = e([
   "system",
 ]);
 export const IdeaResearchStanceSchema = e(["support", "refute", "explore", "verify"]);
-export const IdeaPayloadSchema = z.discriminatedUnion("mode", [
-  o({
-    mode: lit("goal"),
-    targetGoalIds: arr(id).max(64).optional(),
-    baseAttemptId: id.optional(),
-    forceBase: ob,
-    filesHint: arr(id).max(64).optional(),
-    strategyTag: opt,
-  }),
-  o({
-    mode: lit("hill_climb"),
-    hypothesis: s.max(2_000).optional(),
-    expectedDirection: MetricDir.optional(),
-    baseAttemptId: id.optional(),
-    filesHint: arr(id).max(64).optional(),
-  }),
-  o({
-    mode: lit("research"),
-    questionId: opt,
-    hypothesisId: opt,
-    researchPath: s.max(2_000).optional(),
-    seedUrls: arr(id).max(32).optional(),
-    stance: IdeaResearchStanceSchema.optional(),
-  }),
-]);
+export const IdeaPayloadSchema = z
+  .discriminatedUnion("mode", [
+    o({
+      mode: lit("goal").describe('Mode discriminator ("goal").'),
+      targetGoalIds: arr(id).max(64).optional().describe("Specific goal IDs this idea targets."),
+      baseAttemptId: id
+        .optional()
+        .describe("Optional attempt ID to branch from instead of the current frontier."),
+      forceBase: ob.describe("Force branching from baseAttemptId even if a newer frontier exists."),
+      filesHint: arr(id)
+        .max(64)
+        .optional()
+        .describe("Suggested repo-relative file paths to inspect or edit."),
+      strategyTag: opt.describe("Optional short tag categorizing the implementation strategy."),
+    }).describe("Goal-mode idea payload."),
+    o({
+      mode: lit("hill_climb").describe('Mode discriminator ("hill_climb").'),
+      hypothesis: s.max(2_000).optional().describe("Optimization hypothesis to test."),
+      expectedDirection: MetricDir.optional().describe(
+        "Expected primary metric direction (min or max).",
+      ),
+      baseAttemptId: id
+        .optional()
+        .describe("Optional attempt ID to branch from instead of the current champion."),
+      filesHint: arr(id).max(64).optional().describe("Suggested repo-relative file paths to edit."),
+    }).describe("Hill-climb mode idea payload."),
+    o({
+      mode: lit("research").describe('Mode discriminator ("research").'),
+      questionId: opt.describe("Target research question ID."),
+      hypothesisId: opt.describe("Target research hypothesis ID."),
+      researchPath: s.max(2_000).optional().describe("Specific investigation angle or query path."),
+      seedUrls: arr(id).max(32).optional().describe("Up to 32 primary-source URLs to inspect."),
+      stance: IdeaResearchStanceSchema.optional().describe(
+        "Investigation stance (support, refute, explore, or verify).",
+      ),
+    }).describe("Research-mode idea payload."),
+  ])
+  .describe("Mode-specific structured payload for a queued work idea.");
 export const IdeaProvenanceSchema = o({
   producerKind: IdeaProducerKindSchema,
   producerId: s,
@@ -2421,223 +3455,463 @@ export const IdeaItemSchema = o({
   dismissedAt: uInt,
 });
 const sfI = o({
-  runId: id,
-  attemptId: id.nullable(),
-  laneId: id.optional(),
-  reason: s.trim().max(500).optional(),
+  runId: id.describe("Goal-mode run identifier."),
+  attemptId: id
+    .nullable()
+    .describe(
+      "Attempt ID to pin as the working base commit, or null to unpin and follow the frontier.",
+    ),
+  laneId: id
+    .optional()
+    .describe("Optional single worker lane ID to pin; omit to apply across all lanes."),
+  reason: s
+    .trim()
+    .max(500)
+    .optional()
+    .describe("Optional operator note recorded with the frontier change."),
 });
 const sfO = o({
-  runId: s,
-  pinnedBaseAttemptId: s.nullable(),
-  frontierAttemptId: s.nullable(),
-  frontierGeneration: nnInt,
-  laneId: opt,
+  runId: s.describe("Updated run identifier."),
+  pinnedBaseAttemptId: s
+    .nullable()
+    .describe("Currently pinned base attempt ID, or null if unpinned."),
+  frontierAttemptId: s.nullable().describe("Effective frontier attempt ID."),
+  frontierGeneration: nnInt.describe("Monotonic frontier generation counter."),
+  laneId: opt.describe("Lane ID affected if scoped to a single lane."),
 });
 const ilI = o({
-  runId: id,
-  status: IdeaStatusSchema.optional(),
-  priority: IdeaPrioritySchema.optional(),
-  producerKind: IdeaProducerKindSchema.optional(),
-  targetGoalId: id.optional(),
-  laneId: id.optional(),
-  limit: lim,
-  order: e(["priority", "newest", "oldest"]).optional(),
+  runId: id.describe("Run identifier whose Ideas Queue to list."),
+  status: IdeaStatusSchema.optional().describe(
+    "Filter by idea status (queued, claimed, completed, dismissed, superseded, or stalled).",
+  ),
+  priority: IdeaPrioritySchema.optional().describe(
+    "Filter by priority level (urgent, high, normal, or low).",
+  ),
+  producerKind: IdeaProducerKindSchema.optional().describe(
+    "Filter by originator role (owner, worker, teacher, reviewer, auditor, mcp, thermy, system).",
+  ),
+  targetGoalId: id.optional().describe("Filter Goal-mode ideas targeting a specific goal ID."),
+  laneId: id.optional().describe("Filter ideas pinned to or claimed by a specific worker lane ID."),
+  limit: lim.describe("Maximum number of ideas to return (1–200)."),
+  order: e(["priority", "newest", "oldest"])
+    .optional()
+    .describe("Sort order (priority, newest, or oldest)."),
 });
-const ilO = o({ runId: s, ideas: arr(IdeaItemSchema), total: nnInt });
+const ilO = o({
+  runId: s.describe("Run identifier."),
+  ideas: arr(IdeaItemSchema).describe("Matching Ideas Queue entries."),
+  total: nnInt.describe("Total matching idea count."),
+});
 const ieI = o({
-  runId: id,
-  ideaId: id.optional(),
-  title: s.trim().min(1).max(200),
-  body: s.max(8_000).optional(),
-  priority: IdeaPrioritySchema.default("normal"),
-  score: z.number().min(0).max(1000).optional(),
-  laneId: id.optional(),
-  payload: IdeaPayloadSchema.optional(),
-  targetGoalIds: arr(id).max(64).optional(),
-  baseAttemptId: id.optional(),
-  forceBase: ob,
-  filesHint: arr(id).max(64).optional(),
-  strategyTag: opt,
-  hypothesis: s.max(2_000).optional(),
-  expectedDirection: MetricDir.optional(),
-  questionId: opt,
-  hypothesisId: opt,
-  researchPath: s.max(2_000).optional(),
-  seedUrls: arr(id).max(32).optional(),
-  stance: IdeaResearchStanceSchema.optional(),
-  producerKind: IdeaProducerKindSchema.optional(),
-  novel: ob,
+  runId: id.describe("Run identifier whose Ideas Queue will receive this idea."),
+  ideaId: id.optional().describe("Optional client-supplied unique idea ID."),
+  title: s.trim().min(1).max(200).describe("Concise one-line title of the work idea."),
+  body: s
+    .max(8_000)
+    .optional()
+    .describe("Optional detailed rationale, plan, or implementation notes."),
+  priority: IdeaPrioritySchema.default("normal").describe(
+    "Queue priority tier (urgent, high, normal, or low; default normal).",
+  ),
+  score: z
+    .number()
+    .min(0)
+    .max(1000)
+    .optional()
+    .describe("Optional numeric tie-break score (0–1000) within the same priority tier."),
+  laneId: id.optional().describe("Optional worker lane ID pinned to claim this idea."),
+  payload: IdeaPayloadSchema.optional().describe(
+    "Optional explicit mode-discriminated idea payload (otherwise derived from shorthand fields).",
+  ),
+  targetGoalIds: arr(id)
+    .max(64)
+    .optional()
+    .describe("Shorthand: Goal IDs targeted by this idea (Goal mode)."),
+  baseAttemptId: id
+    .optional()
+    .describe("Shorthand: attempt ID to branch from instead of current champion/frontier."),
+  forceBase: ob.describe(
+    "Shorthand: require branching from baseAttemptId even if a newer frontier exists.",
+  ),
+  filesHint: arr(id).max(64).optional().describe("Shorthand: suggested repo-relative file paths."),
+  strategyTag: opt.describe("Shorthand: short strategy label (Goal mode)."),
+  hypothesis: s
+    .max(2_000)
+    .optional()
+    .describe("Shorthand: optimization hypothesis (Hill-climb mode)."),
+  expectedDirection: MetricDir.optional().describe(
+    "Shorthand: expected primary metric direction (min or max).",
+  ),
+  questionId: opt.describe("Shorthand: target research question ID (Research mode)."),
+  hypothesisId: opt.describe("Shorthand: target research hypothesis ID (Research mode)."),
+  researchPath: s
+    .max(2_000)
+    .optional()
+    .describe("Shorthand: specific research angle (Research mode)."),
+  seedUrls: arr(id)
+    .max(32)
+    .optional()
+    .describe("Shorthand: up to 32 primary-source URLs (Research mode)."),
+  stance: IdeaResearchStanceSchema.optional().describe(
+    "Shorthand: research stance (support, refute, explore, or verify).",
+  ),
+  producerKind: IdeaProducerKindSchema.optional().describe(
+    "Originating producer classification (defaults to caller role).",
+  ),
+  novel: ob.describe("Flag marking this idea as a novel exploratory direction."),
 });
-const ieO = o({ idea: IdeaItemSchema, deduplicated: b });
+const ieO = o({
+  idea: IdeaItemSchema.describe("Enqueued or deduplicated idea record."),
+  deduplicated: b.describe(
+    "True when an equivalent queued idea was endorsed instead of creating a duplicate.",
+  ),
+});
 const iuI = o({
-  runId: id,
-  ideaId: id,
-  title: s.trim().min(1).max(200).optional(),
-  body: s.max(8_000).nullable().optional(),
-  priority: IdeaPrioritySchema.optional(),
-  score: z.number().min(0).max(1000).nullable().optional(),
-  laneId: id.nullable().optional(),
-  targetGoalIds: arr(id).max(64).optional(),
-  filesHint: arr(id).max(64).optional(),
-  payload: IdeaPayloadSchema.optional(),
+  runId: id.describe("Run identifier owning the idea."),
+  ideaId: id.describe("Queued idea identifier to update."),
+  title: s.trim().min(1).max(200).optional().describe("Updated concise idea title."),
+  body: s.max(8_000).nullable().optional().describe("Updated detailed notes, or null to clear."),
+  priority: IdeaPrioritySchema.optional().describe(
+    "Updated priority tier (urgent, high, normal, or low).",
+  ),
+  score: z
+    .number()
+    .min(0)
+    .max(1000)
+    .nullable()
+    .optional()
+    .describe("Updated numeric tie-break score (0–1000), or null to clear."),
+  laneId: id.nullable().optional().describe("Pin to a worker lane ID, or pass null to unpin."),
+  targetGoalIds: arr(id).max(64).optional().describe("Updated target goal IDs (Goal mode)."),
+  filesHint: arr(id).max(64).optional().describe("Updated suggested repo-relative file paths."),
+  payload: IdeaPayloadSchema.optional().describe("Replacement mode-specific structured payload."),
 });
-const iuO = o({ idea: IdeaItemSchema });
+const iuO = o({ idea: IdeaItemSchema.describe("Updated idea record.") });
 const idI = o({
-  runId: id,
-  ideaId: id,
-  reason: s.trim().min(1).max(500).default("dismissed"),
-  supersededByIdeaId: id.optional(),
+  runId: id.describe("Run identifier owning the idea."),
+  ideaId: id.describe("Idea identifier to dismiss or supersede."),
+  reason: s
+    .trim()
+    .min(1)
+    .max(500)
+    .default("dismissed")
+    .describe('Reason recorded for dismissing the idea (default "dismissed").'),
+  supersededByIdeaId: id
+    .optional()
+    .describe("Optional replacement idea ID that supersedes this one."),
 });
-const idO = o({ idea: IdeaItemSchema });
-const setI = o({ section: opt });
+const idO = o({ idea: IdeaItemSchema.describe("Dismissed or superseded idea record.") });
+const setI = o({
+  section: opt.describe(
+    "Optional settings section key (for example observability, registries, theme).",
+  ),
+});
 const upI = o({
-  patch: z.looseObject({
-    observability: ObservabilitySettingsPatchSchema.optional(),
-    registries: SystemRegistriesSettingsPatchSchema.optional(),
-  }),
+  patch: z
+    .looseObject({
+      observability: ObservabilitySettingsPatchSchema.optional().describe(
+        "Partial update to log retention and LLM telemetry capture settings.",
+      ),
+      registries: SystemRegistriesSettingsPatchSchema.optional().describe(
+        "Partial update to system template/plugin/update registry URLs and offlineMode.",
+      ),
+    })
+    .describe(
+      "Partial settings object merged into workspace settings (supports section keys such as theme, observability, registries).",
+    ),
 });
-const setO = o({ settings: rec });
-const tlI = o({ includeRevoked: ob });
-const tlO = o({ grants: arr(Grant) });
-const tOpt = { profile: Prof.optional(), capabilities: arr(id).optional(), scope: oScope };
-const tnI = o({ label: id, principalKind: Prin, ...tOpt, expiresAt: opt });
-const tnO = o({ grant: Grant, token: s });
-const trI = o({ grantId: id });
-const trO = o({ grantId: s, revoked: lit(true) });
-const plI = o({ refresh: ob });
+const setO = o({ settings: rec.describe("Effective workspace settings key/value map.") });
+const tlI = o({
+  includeRevoked: ob.describe("Include previously revoked PolicyGrant records when true."),
+});
+const tlO = o({
+  grants: arr(Grant).describe("Workspace PolicyGrant token records (secrets never returned)."),
+});
+const tOpt = {
+  profile: Prof.optional().describe(
+    "Named preset capability profile (viewer, operator, autonomous_delegate, or owner).",
+  ),
+  capabilities: arr(id)
+    .optional()
+    .describe("Explicit PolicyGrant capability strings (combined with or overriding profile)."),
+  scope: oScope.describe(
+    "Optional campaignIds, runIds, and collectionIds allowlist scoping this token.",
+  ),
+};
+const tnI = o({
+  label: id.describe(
+    "Human-readable label identifying the client, user, or CI pipeline using this token.",
+  ),
+  principalKind: Prin.describe(
+    "Token principal kind (owner_session, delegated_agent, operator_token, or ci_token).",
+  ),
+  ...tOpt,
+  expiresAt: opt.describe("Optional ISO-8601 expiration timestamp; omit for non-expiring token."),
+});
+const tnO = o({
+  grant: Grant.describe("Persisted PolicyGrant metadata record."),
+  token: s.describe("Raw Bearer secret token (thm_tok_...); shown only once at creation time."),
+});
+const trI = o({ grantId: id.describe("PolicyGrant identifier to revoke immediately.") });
+const trO = o({
+  grantId: s.describe("Revoked PolicyGrant identifier."),
+  revoked: lit(true).describe("Confirmation flag (always true)."),
+});
+const plI = o({
+  refresh: ob.describe(
+    "Bypass cached plugin registry metadata and fetch fresh update info when online.",
+  ),
+});
 const plO = o({
-  plugins: arr(Plug),
-  available: arr(PluginCatalogItem).optional(),
-  offlineMode: ob,
-  registrySource: RegistrySourceSchema.optional(),
-  checkedAt: opt,
-  stale: ob,
-  warning: opt,
+  plugins: arr(Plug).describe(
+    "Installed bundled and optional plugins with enablement and update state.",
+  ),
+  available: arr(PluginCatalogItem)
+    .optional()
+    .describe("Catalog plugins available to install or inspect."),
+  offlineMode: ob.describe("True when Control is running in strict offline registry mode."),
+  registrySource: RegistrySourceSchema.optional().describe(
+    "Origin of the plugin catalog metadata.",
+  ),
+  checkedAt: opt.describe("ISO-8601 timestamp of the last registry check."),
+  stale: ob.describe("True when cached registry metadata is past its freshness TTL."),
+  warning: opt.describe("Optional non-fatal warning from registry refresh."),
 });
 const paI = o({
-  source: s.min(1).max(2048),
-  ref: s.min(1).max(256).optional(),
-  gitCredentialId: id.optional(),
-  settings: z.record(s, s).optional(),
+  source: s
+    .min(1)
+    .max(2048)
+    .describe(
+      "Plugin registry slug (for example knowledge-semantic), Git URL, or local package path.",
+    ),
+  ref: s
+    .min(1)
+    .max(256)
+    .optional()
+    .describe("Optional Git branch, tag, or commit SHA when installing from Git."),
+  gitCredentialId: id
+    .optional()
+    .describe("Optional saved Git credential ID for private plugin repositories."),
+  settings: z
+    .record(s, s)
+    .optional()
+    .describe(
+      "Optional initial string settings map (manifest secret:true keys are sealed in encrypted storage).",
+    ),
 });
 const paO = o({
-  name: s,
-  version: s,
-  installed: lit(true),
-  commitSha: opt,
-  reloadedLive: ob,
-  restartRecommended: ob,
-  note: opt,
+  name: s.describe("Installed plugin slug."),
+  version: s.describe("Installed plugin semantic version."),
+  installed: lit(true).describe("Confirmation flag (always true)."),
+  commitSha: opt.describe("Resolved Git commit SHA when installed from a repository."),
+  reloadedLive: ob.describe(
+    "True when the plugin activated immediately without restarting Control.",
+  ),
+  restartRecommended: ob.describe("True when restarting Control is recommended to finish loading."),
+  note: opt.describe("Optional installation or reload notice."),
 });
-const pseI = o({ name: id, enabled: b });
-const pseO = o({ name: s, enabled: b });
+const pseI = o({
+  name: id.describe("Installed plugin slug."),
+  enabled: b.describe("Desired enabled state (true to enable, false to disable)."),
+});
+const pseO = o({
+  name: s.describe("Plugin slug."),
+  enabled: b.describe("Resulting enabled state."),
+});
 const pluginSlug = s.regex(PLUGIN_NAME_RE, "Expected lowercase plugin slug");
 const plugUpI = o({
-  name: pluginSlug,
-  version: s.regex(SEMVER_RE, "Expected semantic version").optional(),
-  source: e(["auto", "remote", "bundled", "local"]).optional(),
+  name: pluginSlug.describe("Installed plugin slug to upgrade."),
+  version: s
+    .regex(SEMVER_RE, "Expected semantic version")
+    .optional()
+    .describe("Optional target semantic version; omit to upgrade to latest compatible."),
+  source: e(["auto", "remote", "bundled", "local"])
+    .optional()
+    .describe("Preferred package source (auto, remote, bundled, or local)."),
 });
 export const PluginUpdateOutputSchema = o({
-  name: s,
-  previousVersion: opt,
-  version: s,
-  updated: b,
-  source: PluginUpdateSourceSchema.optional(),
-  reloadedLive: b,
-  restartRecommended: b,
-  note: opt,
-  uiEntry: opt,
-  cssEntry: opt,
-  sha256: opt,
+  name: s.describe("Updated plugin slug."),
+  previousVersion: opt.describe("Version installed prior to the update."),
+  version: s.describe("Resulting installed semantic version."),
+  updated: b.describe("True if the plugin version changed."),
+  source: PluginUpdateSourceSchema.optional().describe("Source used for the update."),
+  reloadedLive: b.describe("True if the updated plugin reloaded in-process."),
+  restartRecommended: b.describe("True if a Control restart is recommended."),
+  note: opt.describe("Optional upgrade note."),
+  uiEntry: opt.describe("Updated plugin UI bundle URL, if any."),
+  cssEntry: opt.describe("Updated plugin CSS entry URL, if any."),
+  sha256: opt.describe("Verified SHA-256 digest of the installed package."),
 });
 export type PluginUpdateOutput = z.output<typeof PluginUpdateOutputSchema>;
-const pdI = o({ pluginName: id });
-const pdO = o({ name: s, uninstalled: lit(true) });
-const tmI = o({ runId: id, laneId: opt, data: id });
-const tmO = o({ runId: s, accepted: lit(true), delivery: e(["live", "queued"]).optional() });
-const pvLO = o({ providers: arr(ProviderSummarySchema) });
-const pvMI = o({ providerId: id, refresh: ob });
+const pdI = o({ pluginName: id.describe("Installed plugin slug to uninstall.") });
+const pdO = o({
+  name: s.describe("Uninstalled plugin slug."),
+  uninstalled: lit(true).describe("Confirmation flag (always true)."),
+});
+const tmI = o({
+  runId: id.describe("Active run identifier receiving terminal input."),
+  laneId: opt.describe("Optional specific worker lane ID."),
+  data: id.describe(
+    "Raw UTF-8 terminal input text to deliver (include trailing newline if executing a command).",
+  ),
+});
+const tmO = o({
+  runId: s.describe("Target run identifier."),
+  accepted: lit(true).describe("Confirmation flag (always true)."),
+  delivery: e(["live", "queued"])
+    .optional()
+    .describe("Whether input delivered immediately or was queued."),
+});
+const pvLO = o({
+  providers: arr(ProviderSummarySchema).describe("Connected workspace model providers."),
+});
+const pvMI = o({
+  providerId: id.describe("Connected model provider ID."),
+  refresh: ob.describe("Bypass cached model list and query the provider API live."),
+});
 const pvM1 = {
-  providerId: s,
-  models: arr(ProviderModelOptionSchema),
-  source: ModelCatalogSourceSchema,
+  providerId: s.describe("Provider identifier."),
+  models: arr(ProviderModelOptionSchema).describe("Available model entries for this provider."),
+  source: ModelCatalogSourceSchema.describe(
+    "Origin of the returned model list (live, cache, stale, or static).",
+  ),
 };
 const pvMO = o({
   ...pvM1,
-  cachedAt: opt,
-  stale: ob,
-  warning: opt,
-  authStatus: ProviderAuthStatusSchema.optional(),
+  cachedAt: opt.describe("ISO-8601 timestamp when the model list was cached."),
+  stale: ob.describe("True when returning stale cached model metadata."),
+  warning: opt.describe("Optional non-fatal warning from provider model discovery."),
+  authStatus: ProviderAuthStatusSchema.optional().describe(
+    "Current credential authentication status.",
+  ),
 });
 const cwNull = z.number().int().positive().nullable().optional();
-const pu1 = { providerId: id, name: s.trim().min(1).max(200).optional(), enabled: ob };
-const pu2 = { defaultModel: mN, defaultEffort: efN, modelIds: arr(mIdStr).max(200).optional() };
+const pu1 = {
+  providerId: id.describe("Connected model provider ID to update."),
+  name: s.trim().min(1).max(200).optional().describe("Updated display name for the provider."),
+  enabled: ob.describe("Enable or disable this provider for new runs."),
+};
+const pu2 = {
+  defaultModel: mN.describe("Default model ID for this provider, or null to clear."),
+  defaultEffort: efN.describe("Default reasoning effort for this provider, or null to clear."),
+  modelIds: arr(mIdStr)
+    .max(200)
+    .optional()
+    .describe("Explicit custom allowlist of up to 200 model IDs for this provider."),
+};
 const pvUI = o({
   ...pu1,
   ...pu2,
-  contextWindow: cwNull,
-  temperature: tempN,
-  topP: topPN,
-  setAsWorkspaceDefault: ob,
+  contextWindow: cwNull.describe(
+    "Override context window size in tokens, or null for model default.",
+  ),
+  temperature: tempN.describe("Default sampling temperature (0–2), or null for provider default."),
+  topP: topPN.describe("Default nucleus sampling top-p (0 < topP <= 1), or null for default."),
+  setAsWorkspaceDefault: ob.describe(
+    "Set this provider as the workspace default provider when true.",
+  ),
 }).strict();
-const pvUO = o({ provider: ProviderSummarySchema });
+const pvUO = o({ provider: ProviderSummarySchema.describe("Updated model provider summary.") });
 const CampItem = o({
-  campaignId: s,
-  name: s,
-  mode: s,
-  repoUrl: s.nullable(),
-  yaml: s,
-  createdAt: s,
+  campaignId: s.describe("Unique campaign identifier."),
+  name: s.describe("Campaign display name."),
+  mode: s.describe("Campaign mode (hill_climb, goal, or research)."),
+  repoUrl: s.nullable().describe("Configured Git repository URL, or null."),
+  yaml: s.describe("Stored campaign YAML definition."),
+  createdAt: s.describe("ISO-8601 creation timestamp."),
 });
-const clO = o({ campaigns: arr(CampItem) });
+const clO = o({ campaigns: arr(CampItem).describe("Saved campaign definitions.") });
 const evI = o({
-  runId: opt,
-  type: opt,
-  sinceSeq: uInt,
-  limit: z.number().finite().optional(),
+  runId: opt.describe("Restrict events to a specific run ID."),
+  type: opt.describe("Filter by domain event type (for example run.created, attempt.judged)."),
+  sinceSeq: uInt.describe(
+    "Return only events with sequence number strictly greater than sinceSeq.",
+  ),
+  limit: z.number().finite().optional().describe("Maximum number of events to return."),
 });
 const EvItem = o({
-  seq: z.number(),
-  at: z.number(),
-  type: s,
-  runId: s.nullable(),
-  machineId: s.nullable(),
-  payload: rec,
+  seq: z.number().describe("Monotonic global event sequence number."),
+  at: z.number().describe("Event timestamp in Unix epoch milliseconds."),
+  type: s.describe("Domain event type identifier."),
+  runId: s.nullable().describe("Associated run ID, or null."),
+  machineId: s.nullable().describe("Associated compute machine ID, or null."),
+  payload: rec.describe("Structured event payload."),
 });
-const evO = o({ events: arr(EvItem) });
+const evO = o({ events: arr(EvItem).describe("Matching Control domain events.") });
 const logsQueryI = LogsFilterBase.extend({
-  order: e(["desc", "asc"]).default("desc"),
-  sort: LogSortSchema.optional(),
-  limit: z.number().int().min(1).max(500).default(100),
-  cursor: s.max(256).optional(),
-  includeHistogram: b.default(false),
-  buckets: z.number().int().min(6).max(60).default(24),
-  includeContentPreview: ob,
+  order: e(["desc", "asc"]).default("desc").describe("Sort direction (desc or asc, default desc)."),
+  sort: LogSortSchema.optional().describe("Sort key (time or duration)."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .default(100)
+    .describe("Maximum entries per page (1–500, default 100)."),
+  cursor: s.max(256).optional().describe("Opaque pagination cursor returned by the previous page."),
+  includeHistogram: b
+    .default(false)
+    .describe("Include bucketed log volume histogram in the response."),
+  buckets: z
+    .number()
+    .int()
+    .min(6)
+    .max(60)
+    .default(24)
+    .describe(
+      "Number of time-series histogram buckets when includeHistogram is true (6–60, default 24).",
+    ),
+  includeContentPreview: ob.describe("Include bounded message preview snippets for each entry."),
 });
 const logsQueryO = o({
-  entries: arr(LogEntrySchema),
-  nextCursor: s.nullable(),
-  totalMatched: nnInt.optional(),
+  entries: arr(LogEntrySchema).describe("Matching unified log and telemetry entries."),
+  nextCursor: s
+    .nullable()
+    .describe("Opaque cursor for fetching the next page, or null if no more rows."),
+  totalMatched: nnInt.optional().describe("Optional total count of matching entries."),
   truncatedStreams: arr(
     o({
-      streamId: s,
-      jobId: s.nullable(),
-      keptBytes: nnInt,
-      droppedBytes: nnInt,
-      retainedUntilMs: z.number().int(),
+      streamId: s.describe("Truncated log stream identifier."),
+      jobId: s.nullable().describe("Associated job ID, or null."),
+      keptBytes: nnInt.describe("Retained bytes stored for the stream."),
+      droppedBytes: nnInt.describe("Bytes dropped due to stream retention caps."),
+      retainedUntilMs: z
+        .number()
+        .int()
+        .describe("Retention expiry timestamp in Unix epoch milliseconds."),
     }),
-  ).optional(),
-  histogram: arr(HistogramBucketSchema).optional(),
-  retentionDays: z.number().int().positive(),
-  maxJobLogBytes: z.number().int().positive(),
-  backend: e(["pg", "external"]),
+  )
+    .optional()
+    .describe("Metadata for any matched job log streams that exceeded byte caps."),
+  histogram: arr(HistogramBucketSchema)
+    .optional()
+    .describe("Time-bucketed severity counts when includeHistogram is true."),
+  retentionDays: z
+    .number()
+    .int()
+    .positive()
+    .describe("Active workspace log retention period in days."),
+  maxJobLogBytes: z.number().int().positive().describe("Active per-job log byte ceiling."),
+  backend: e(["pg", "external"]).describe("Storage backend that served the query."),
 });
 const logsFacetsI = LogsFilterBase.extend({
-  buckets: z.number().int().min(6).max(60).default(24),
-  topN: z.number().int().min(1).max(50).default(12),
+  buckets: z
+    .number()
+    .int()
+    .min(6)
+    .max(60)
+    .default(24)
+    .describe("Number of time-series histogram buckets to compute (6–60, default 24)."),
+  topN: z
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .default(12)
+    .describe("Maximum top values returned per facet dimension (1–50, default 12)."),
 });
 const logsFacetsO = o({
-  totalMatched: nnInt,
+  totalMatched: nnInt.describe("Total entries matching the filter."),
   facets: o({
     source: arr(FacetBucketSchema),
     stream: arr(FacetBucketSchema),
@@ -2649,36 +3923,72 @@ const logsFacetsO = o({
     stepId: arr(FacetBucketSchema),
     machineId: arr(FacetBucketSchema),
     outcome: arr(FacetBucketSchema),
-  }),
-  histogram: arr(HistogramBucketSchema),
+  }).describe("Top value counts grouped by each telemetry dimension."),
+  histogram: arr(HistogramBucketSchema).describe(
+    "Time-bucketed severity histogram across the window.",
+  ),
 });
 const logsContextI = o({
-  entryId: s.min(1).max(128),
-  before: z.number().int().min(0).max(200).default(20),
-  after: z.number().int().min(0).max(200).default(20),
+  entryId: s.min(1).max(128).describe("Target log entry ID to fetch surrounding lines around."),
+  before: z
+    .number()
+    .int()
+    .min(0)
+    .max(200)
+    .default(20)
+    .describe("Number of preceding lines to include (0–200, default 20)."),
+  after: z
+    .number()
+    .int()
+    .min(0)
+    .max(200)
+    .default(20)
+    .describe("Number of following lines to include (0–200, default 20)."),
 });
 const logsContextO = o({
-  targetId: s,
-  streamId: s.nullable(),
-  truncated: b,
-  droppedBytes: nnInt,
-  retainedUntilMs: z.number().int().nullable(),
-  lines: arr(LogEntrySchema.extend({ isTarget: b })),
+  targetId: s.describe("Requested target log entry ID."),
+  streamId: s.nullable().describe("Owning log stream ID, or null."),
+  truncated: b.describe("True if the underlying log stream was truncated."),
+  droppedBytes: nnInt.describe("Bytes dropped from the underlying stream."),
+  retainedUntilMs: z
+    .number()
+    .int()
+    .nullable()
+    .describe("Stream retention expiry in Unix epoch milliseconds."),
+  lines: arr(
+    LogEntrySchema.extend({ isTarget: b.describe("True for the requested target entry.") }),
+  ).describe("Ordered context lines surrounding the target entry."),
 });
 const attLogsI = o({
-  runId: id,
-  attemptId: id,
-  jobId: id.optional(),
-  stepId: id.optional(),
-  stream: e(["stdout", "stderr"]).optional(),
-  includeAgentTrace: b.default(false),
-  tailLines: z.number().int().min(1).max(1000).optional(),
-  limit: z.number().int().min(1).max(500).default(200),
-  cursor: s.max(256).optional(),
+  runId: id.describe("Run identifier owning the attempt."),
+  attemptId: id.describe("Attempt identifier whose logs to inspect."),
+  jobId: id.optional().describe("Restrict logs to a specific runner job ID."),
+  stepId: id.optional().describe("Restrict logs to a specific build, check, or goal step ID."),
+  stream: e(["stdout", "stderr"])
+    .optional()
+    .describe("Filter by output stream (stdout or stderr)."),
+  includeAgentTrace: b
+    .default(false)
+    .describe("Include worker agent reasoning/tool trace lines alongside runner output."),
+  tailLines: z
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .optional()
+    .describe("Return only the trailing N lines (1–1000)."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .default(200)
+    .describe("Maximum log entries per page (1–500, default 200)."),
+  cursor: s.max(256).optional().describe("Opaque pagination cursor returned by the previous page."),
 });
 const attLogsO = o({
-  runId: s,
-  attemptId: s,
+  runId: s.describe("Run identifier."),
+  attemptId: s.describe("Attempt identifier."),
   streams: arr(
     o({
       streamId: s,
@@ -2693,108 +4003,198 @@ const attLogsO = o({
       truncated: b,
       retainedUntilMs: z.number().int(),
     }),
-  ),
-  entries: arr(LogEntrySchema),
-  nextCursor: s.nullable(),
-  retentionDays: z.number().int().positive(),
-  maxJobLogBytes: z.number().int().positive(),
+  ).describe("Log stream summaries captured for this attempt."),
+  entries: arr(LogEntrySchema).describe("Matching log lines for the attempt."),
+  nextCursor: s.nullable().describe("Opaque cursor for the next page, or null."),
+  retentionDays: z
+    .number()
+    .int()
+    .positive()
+    .describe("Active workspace log retention period in days."),
+  maxJobLogBytes: z.number().int().positive().describe("Active per-job log byte ceiling."),
 });
 export const AttemptArtifactSummarySchema = o({
-  name: s,
-  sha256: s,
-  bytes: nnInt,
-  mime: s,
-  createdAt: s,
+  name: s.describe("Artifact filename captured by the judge."),
+  sha256: s.describe("Hex SHA-256 digest of the artifact bytes."),
+  bytes: nnInt.describe("Artifact size in bytes."),
+  mime: s.describe("Detected MIME content type."),
+  createdAt: s.describe("ISO-8601 capture timestamp."),
 });
 export type AttemptArtifactSummary = z.output<typeof AttemptArtifactSummarySchema>;
-const attArtsI = o({ runId: id, attemptId: id });
-const attArtsO = o({ artifacts: arr(AttemptArtifactSummarySchema) });
+const attArtsI = o({
+  runId: id.describe("Run identifier owning the attempt."),
+  attemptId: id.describe("Attempt identifier whose judge artifacts to list."),
+});
+const attArtsO = o({
+  artifacts: arr(AttemptArtifactSummarySchema).describe("Judge-captured attempt artifacts."),
+});
 const attArtGetI = o({
-  runId: id,
-  attemptId: id,
-  name: s.refine(isValidAttemptArtifactName, "Invalid attempt artifact filename."),
+  runId: id.describe("Run identifier owning the attempt."),
+  attemptId: id.describe("Attempt identifier owning the artifact."),
+  name: s
+    .refine(isValidAttemptArtifactName, "Invalid attempt artifact filename.")
+    .describe("Exact filename of the judge-captured artifact to download."),
 });
 const attArtGetO = o({
-  runId: s,
-  attemptId: s,
-  name: s,
-  sha256: s,
-  bytes: nnInt,
-  mime: s,
-  encoding: lit("base64"),
-  contentBase64: s,
-  createdAt: s,
+  runId: s.describe("Run identifier."),
+  attemptId: s.describe("Attempt identifier."),
+  name: s.describe("Artifact filename."),
+  sha256: s.describe("Hex SHA-256 digest of the artifact bytes."),
+  bytes: nnInt.describe("Artifact size in bytes."),
+  mime: s.describe("Detected MIME content type."),
+  encoding: lit("base64").describe('Payload encoding for JSON responses ("base64").'),
+  contentBase64: s.describe("Base64-encoded artifact bytes."),
+  createdAt: s.describe("ISO-8601 capture timestamp."),
 });
 const llmReqListI = o({
-  runId: s.min(1).max(128).optional(),
-  campaignId: s.min(1).max(128).optional(),
-  attemptId: s.min(1).max(128).optional(),
-  laneId: s.min(1).max(128).optional(),
-  role: s.min(1).max(32).optional(),
-  providerId: s.min(1).max(128).optional(),
-  modelId: s.min(1).max(128).optional(),
-  httpStatus: z.number().int().min(100).max(599).optional(),
-  errorsOnly: b.default(false),
-  fromMs: z.number().int().nonnegative().optional(),
-  toMs: z.number().int().nonnegative().optional(),
-  limit: z.number().int().min(1).max(200).default(50),
-  cursor: s.max(256).optional(),
+  runId: s.min(1).max(128).optional().describe("Filter exchanges to a specific run ID."),
+  campaignId: s.min(1).max(128).optional().describe("Filter exchanges to a specific campaign ID."),
+  attemptId: s.min(1).max(128).optional().describe("Filter exchanges to a specific attempt ID."),
+  laneId: s.min(1).max(128).optional().describe("Filter exchanges to a specific worker lane ID."),
+  role: s
+    .min(1)
+    .max(32)
+    .optional()
+    .describe("Filter by agent role (for example worker, teacher, auditor, reviewer)."),
+  providerId: s.min(1).max(128).optional().describe("Filter by configured model provider ID."),
+  modelId: s.min(1).max(128).optional().describe("Filter by resolved model identifier."),
+  httpStatus: z
+    .number()
+    .int()
+    .min(100)
+    .max(599)
+    .optional()
+    .describe("Filter by exact HTTP status code returned by the provider (100–599)."),
+  errorsOnly: b
+    .default(false)
+    .describe("Return only failed LLM requests when true (default false)."),
+  fromMs: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("Inclusive start timestamp in Unix epoch milliseconds."),
+  toMs: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("Inclusive end timestamp in Unix epoch milliseconds."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .default(50)
+    .describe("Maximum records per page (1–200, default 50)."),
+  cursor: s.max(256).optional().describe("Opaque pagination cursor returned by the previous page."),
 });
 const llmReqListO = o({
-  requests: arr(LlmRequestSummarySchema),
-  nextCursor: s.nullable(),
-  captureLlmPayloads: LlmPayloadCaptureModeSchema,
-  maxLlmPayloadBytes: z.number().int().positive(),
+  requests: arr(LlmRequestSummarySchema).describe(
+    "Captured LLM request/response metadata records.",
+  ),
+  nextCursor: s.nullable().describe("Opaque pagination cursor for the next page, or null."),
+  captureLlmPayloads: LlmPayloadCaptureModeSchema.describe(
+    "Active workspace LLM payload capture mode.",
+  ),
+  maxLlmPayloadBytes: z.number().int().positive().describe("Active per-payload capture byte cap."),
 });
-const llmReqGetI = o({ requestId: s.min(1).max(128) });
+const llmReqGetI = o({
+  requestId: s.min(1).max(128).describe("Captured LLM request identifier."),
+});
 const llmReqGetO = LlmRequestSummarySchema.extend({
-  requestBody: rec.nullable(),
-  responseBody: rec.nullable(),
-  retainedUntilMs: z.number().int(),
+  requestBody: rec.nullable().describe("Scrubbed request payload JSON, or null if metadata_only."),
+  responseBody: rec
+    .nullable()
+    .describe("Scrubbed response payload JSON, or null if metadata_only."),
+  retainedUntilMs: z
+    .number()
+    .int()
+    .describe("Payload retention expiry timestamp in Unix epoch milliseconds."),
 });
 const expViewsListI = o({
-  runId: s.min(1).max(128).optional(),
-  campaignId: s.min(1).max(128).optional(),
+  runId: s
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter saved views applicable to a specific run ID."),
+  campaignId: s
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Filter saved views applicable to a specific campaign ID."),
 });
 const expViewsListO = o({
-  views: arr(ExplorerViewSchema),
+  views: arr(ExplorerViewSchema).describe("Built-in and user-saved Explorer views."),
 });
 const expViewsSaveI = ExplorerViewSaveInputSchema;
 const expViewsSaveO = o({
-  view: ExplorerViewSchema,
+  view: ExplorerViewSchema.describe("Created or updated Explorer saved view."),
 });
 const expViewsDeleteI = o({
-  viewId: s.regex(EXPLORER_VIEW_ID_RE),
+  viewId: s.regex(EXPLORER_VIEW_ID_RE).describe("Saved Explorer view identifier to delete."),
 });
 const expViewsDeleteO = o({
-  viewId: s,
-  deleted: lit(true),
+  viewId: s.describe("Deleted Explorer view identifier."),
+  deleted: lit(true).describe("Confirmation flag (always true)."),
 });
 const adI = o({
-  runId: id,
-  attemptId: id,
-  compareTo: e(["parent", "epoch_base"]).optional(),
+  runId: id.describe("Run identifier owning the attempt."),
+  attemptId: id.describe("Attempt identifier whose unified Git diff to inspect."),
+  compareTo: e(["parent", "epoch_base"])
+    .optional()
+    .describe("Diff base commit: immediate parent attempt (default) or current judge epoch_base."),
 });
 const adO = o({
-  attemptId: s,
-  runId: s,
-  commitRef: s,
-  parentRef: s.nullable(),
-  parentCommitRef: s.nullable().optional(),
-  files: ss,
-  diffText: s,
+  attemptId: s.describe("Inspected attempt identifier."),
+  runId: s.describe("Run identifier."),
+  commitRef: s.describe("Git commit ref of the attempt."),
+  parentRef: s.nullable().describe("Git commit ref compared against, or null."),
+  parentCommitRef: s
+    .nullable()
+    .optional()
+    .describe("Resolved full SHA of the comparison base commit."),
+  files: ss.describe("List of changed repo-relative file paths."),
+  diffText: s.describe("Unified Git diff text."),
 });
 const DirAct = e(["add", "remove"]);
 const DirKind = e(["avoid", "focus", "constraint"]);
 const dmI = o({
-  runId: id,
-  action: DirAct,
-  kind: DirKind.optional(),
-  instruction: s.trim().min(1).max(2000).optional(),
-  laneId: s.trim().min(1).max(128).optional(),
-  pathPattern: s.trim().min(1).max(256).optional(),
-  condition: s.trim().min(1).max(512).optional(),
-  directiveId: s.trim().min(1).max(128).optional(),
+  runId: id.describe("Run identifier whose steering directives to mutate."),
+  action: DirAct.describe('Mutation action: "add" a new directive or "remove" an existing one.'),
+  kind: DirKind.optional().describe(
+    'Directive type ("avoid", "focus", or "constraint"); required when action is "add".',
+  ),
+  instruction: s
+    .trim()
+    .min(1)
+    .max(2000)
+    .optional()
+    .describe('Natural-language steering rule (1–2000 chars); required when action is "add".'),
+  laneId: s
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Optional worker lane ID to scope the directive to."),
+  pathPattern: s
+    .trim()
+    .min(1)
+    .max(256)
+    .optional()
+    .describe("Optional repo-relative glob pattern the directive applies to."),
+  condition: s
+    .trim()
+    .min(1)
+    .max(512)
+    .optional()
+    .describe("Optional situational condition describing when the directive triggers."),
+  directiveId: s
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe('Existing directive ID to dismiss; required when action is "remove".'),
 }).superRefine((v, ctx) => {
   if (v.action === "add") {
     if (!v.kind)
@@ -2813,36 +4213,70 @@ const dmI = o({
     });
   }
 });
-const dmO = o({ runId: s, directives: arr(RunDirective) });
+const dmO = o({
+  runId: s.describe("Run identifier."),
+  directives: arr(RunDirective).describe("Active steering directives remaining on the run."),
+});
 const rttI = o({
-  runId: id,
-  topic: s.trim().min(1).max(2_000).optional(),
-  laneId: s.trim().min(1).max(128).optional(),
+  runId: id.describe("Running campaign run ID to trigger a Teacher round on."),
+  topic: s
+    .trim()
+    .min(1)
+    .max(2_000)
+    .optional()
+    .describe("Optional specific question or focus topic for the Teacher review."),
+  laneId: s
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Optional specific worker lane ID to focus the Teacher on."),
 });
 const rttO = o({
-  triggered: b,
-  runId: s,
-  reason: opt,
-  token: opt,
+  triggered: b.describe("True when a Teacher round was queued or started."),
+  runId: s.describe("Target run identifier."),
+  reason: opt.describe("Explanation if a Teacher round was skipped or coalesced."),
+  token: opt.describe("Lease token for the active Teacher round."),
 });
-const blO = o({ runId: s, entries: arr(rec) });
-const rvO = o({ queued: lit(true), machineId: s });
+const blO = o({
+  runId: s.describe("Bootstrapping run identifier."),
+  entries: arr(rec).describe("Buffered live Teacher bootstrap progress entries."),
+});
+const rvO = o({
+  queued: lit(true).describe("Confirmation flag (always true)."),
+  machineId: s.describe("Machine queued for wall self-test reverification."),
+});
 const prcI = o({
-  machineId: id,
-  maxCacheGb: z.number().nonnegative().max(10_000).optional(),
-  all: ob,
-  scope: RuntimeCachePruneScopeSchema.optional(),
+  machineId: id.describe("Enrolled compute machine ID whose runtime cache to prune."),
+  maxCacheGb: z
+    .number()
+    .nonnegative()
+    .max(10_000)
+    .optional()
+    .describe("Target maximum retained cache size in GiB."),
+  all: ob.describe("Prune all unused cached images, artifacts, or build caches when true."),
+  scope: RuntimeCachePruneScopeSchema.optional().describe(
+    "Cache subsystem to prune (images, artifacts, build_cache, or all).",
+  ),
 });
-const prcO = o({ queued: lit(true), machineId: s, jobId: opt });
+const prcO = o({
+  queued: lit(true).describe("Confirmation flag (always true)."),
+  machineId: s.describe("Target machine identifier."),
+  jobId: opt.describe("Queued runner maintenance job ID."),
+});
 const masI = o({
-  machineId: id,
-  artifactStorage: ArtifactStorageTargetSchema,
+  machineId: id.describe("Enrolled compute machine ID to configure."),
+  artifactStorage: ArtifactStorageTargetSchema.describe(
+    "Target artifact storage backend (container_volume or runner_host).",
+  ),
 });
 const masO = o({
-  machineId: s,
-  artifactStorage: ArtifactStorageTargetSchema,
-  previousStorage: ArtifactStorageTargetSchema.optional(),
-  updatedAt: s,
+  machineId: s.describe("Configured machine identifier."),
+  artifactStorage: ArtifactStorageTargetSchema.describe("Active artifact storage target."),
+  previousStorage: ArtifactStorageTargetSchema.optional().describe(
+    "Prior artifact storage target.",
+  ),
+  updatedAt: s.describe("ISO-8601 update timestamp."),
 });
 const ProvCatEntry = z.looseObject({
   id: s,
@@ -2861,7 +4295,9 @@ const ProvCatEntry = z.looseObject({
   hint: opt,
   defaultModels: oss,
 });
-const pvCatO = o({ providers: arr(ProvCatEntry) });
+const pvCatO = o({
+  providers: arr(ProvCatEntry).describe("Bundled model provider catalog definitions."),
+});
 const LocalHostWallModeS = e(["host", "container"]);
 const LocalHostInfoS = o({
   hostname: s,
@@ -2877,64 +4313,91 @@ const LocalHostMachS = o({
   runnerVersion: s.max(64).optional(),
 });
 const lhGetO = o({
-  available: b,
-  canConfigure: b,
-  host: LocalHostInfoS.optional(),
-  machine: LocalHostMachS.nullable(),
-  allowedDevices: ss.nullable(),
+  available: b.describe(
+    "True when local host runner management is available on this Control node.",
+  ),
+  canConfigure: b.describe("True when the caller can configure or enroll the local host runner."),
+  host: LocalHostInfoS.optional().describe(
+    "Detected local host OS, architecture, wall mode, and devices.",
+  ),
+  machine: LocalHostMachS.nullable().describe("Currently enrolled local machine record, or null."),
+  allowedDevices: ss
+    .nullable()
+    .describe("Explicit allowed device IDs on the local host, or null for all."),
 });
 const LH_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const LH_DEV_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const lhCfgI = o({
-  name: s.regex(LH_NAME_RE).optional(),
-  devices: arr(s.regex(LH_DEV_RE)).nullable().optional(),
-  wall: LocalHostWallModeS.optional(),
+  name: s
+    .regex(LH_NAME_RE)
+    .optional()
+    .describe("Optional machine display name for the local host runner (1–64 chars)."),
+  devices: arr(s.regex(LH_DEV_RE))
+    .nullable()
+    .optional()
+    .describe("Explicit list of allowed local device IDs, or null to allow all detected devices."),
+  wall: LocalHostWallModeS.optional().describe(
+    "Execution wall mode for the local runner (host or container).",
+  ),
 });
-const lhCfgO = o({ queued: lit(true), requestId: s, devices: ss.nullable() });
-const smO = o({ name: s, yaml: s });
+const lhCfgO = o({
+  queued: lit(true).describe("Confirmation flag (always true)."),
+  requestId: s.describe("Queued local runner configuration request ID."),
+  devices: ss.nullable().describe("Requested allowed device ID list, or null for all."),
+});
+const smO = o({
+  name: s.describe("Sample campaign name."),
+  yaml: s.describe("Bundled starter campaign YAML document."),
+});
 export const TemplateSourceSchema = e(["remote", "cache", "bundled"]);
 export type TemplateSource = z.output<typeof TemplateSourceSchema>;
 const tplId = s.regex(TEMPLATE_ID_RE, "Expected lowercase template slug");
 const tplSha256 = s.regex(SHA256_HEX_RE, "Expected 64-character lowercase hex SHA-256 digest");
 export const TemplateSummarySchema = o({
-  id: tplId,
-  name: id,
-  mode: Mode,
-  categories: arr(id),
-  tags: arr(id),
-  summary: id,
-  yamlUrl: id,
-  sha256: tplSha256,
-  device: opt,
+  id: tplId.describe("Unique lowercase kebab-case template slug."),
+  name: id.describe("Human-readable template title."),
+  mode: Mode.describe("Campaign execution mode (hill_climb, goal, or research)."),
+  categories: arr(id).describe("Template directory categories."),
+  tags: arr(id).describe("Searchable technology and domain tags."),
+  summary: id.describe("Short plain-English description of the template."),
+  yamlUrl: id.describe("Canonical URL to the template thermite.yaml."),
+  sha256: tplSha256.describe("Verified 64-char hex SHA-256 digest of the template YAML."),
+  device: opt.describe("Target hardware device kind (for example cpu, cuda)."),
 });
 export type TemplateSummary = z.output<typeof TemplateSummarySchema>;
 export const TemplateDetailSchema = TemplateSummarySchema.extend({
-  yaml: id,
-  source: TemplateSourceSchema,
-  offlineMode: b,
-  stale: ob,
-  cachedAt: opt,
-  warning: opt,
+  yaml: id.describe("Full verified starter campaign YAML content."),
+  source: TemplateSourceSchema.describe("Origin of the returned YAML (remote, cache, or bundled)."),
+  offlineMode: b.describe("True when Control is running in offline registry mode."),
+  stale: ob.describe("True when cached template metadata is past its TTL."),
+  cachedAt: opt.describe("ISO-8601 timestamp when the template was cached."),
+  warning: opt.describe("Optional non-fatal warning from template fetch."),
 });
 export type TemplateDetail = z.output<typeof TemplateDetailSchema>;
 const tplListI = o({
-  category: s.trim().max(64).optional(),
-  mode: Mode.optional(),
-  q: s.trim().max(200).optional(),
-  refresh: ob,
+  category: s.trim().max(64).optional().describe("Filter templates by category slug."),
+  mode: Mode.optional().describe(
+    "Filter templates by campaign mode (hill_climb, goal, or research).",
+  ),
+  q: s
+    .trim()
+    .max(200)
+    .optional()
+    .describe("Case-insensitive search substring matched against title, summary, and tags."),
+  refresh: ob.describe("Bypass cached template registry and fetch fresh entries when online."),
 });
 const tplListO = o({
-  templates: arr(TemplateSummarySchema),
-  categories: ss,
-  source: TemplateSourceSchema,
-  offlineMode: b,
-  stale: ob,
-  cachedAt: opt,
-  warning: opt,
+  templates: arr(TemplateSummarySchema).describe("Matching curated starter campaign templates."),
+  categories: ss.describe("Available template category slugs."),
+  source: TemplateSourceSchema.describe("Origin of the returned template catalog."),
+  offlineMode: b.describe("True when Control is operating in offline registry mode."),
+  stale: ob.describe("True when cached catalog metadata is stale."),
+  cachedAt: opt.describe("ISO-8601 timestamp of last catalog cache write."),
+  warning: opt.describe("Optional non-fatal warning from registry refresh."),
 });
 const tplGetI = o({
-  templateId: tplId,
-  refresh: ob,
+  templateId: tplId.describe("Lowercase template slug to fetch (for example matmul-cpu)."),
+  refresh: ob.describe("Bypass cached template YAML and fetch fresh content when online."),
 });
 const tplGetO = TemplateDetailSchema;
 
@@ -2978,19 +4441,27 @@ export const SystemPluginUpdateEntrySchema = o({
 });
 export type SystemPluginUpdateEntry = z.output<typeof SystemPluginUpdateEntrySchema>;
 const sysUpI = o({
-  refresh: ob,
+  refresh: ob.describe(
+    "Bypass cached release and plugin feeds and check upstream registries live.",
+  ),
 });
 export const SystemUpdatesOutputSchema = o({
-  offlineMode: b,
-  control: SystemControlUpdateSchema,
-  runners: arr(SystemRunnerUpdateSchema),
-  plugins: z.record(s, SystemPluginUpdateEntrySchema),
-  upgradeCommand: s,
-  controlUpgradeCommand: opt,
-  offlineUpgradeHint: opt,
-  checkedAt: opt,
-  stale: ob,
-  warning: opt,
+  offlineMode: b.describe("True when Control is operating in offline registry mode."),
+  control: SystemControlUpdateSchema.describe("Control release version and upgrade availability."),
+  runners: arr(SystemRunnerUpdateSchema).describe(
+    "Per-machine runner daemon version drift status.",
+  ),
+  plugins: z
+    .record(s, SystemPluginUpdateEntrySchema)
+    .describe("Per-plugin update availability keyed by plugin slug."),
+  upgradeCommand: s.describe("Recommended shell command for upgrading hardware runners."),
+  controlUpgradeCommand: opt.describe(
+    "Recommended shell command for upgrading host-installed Control.",
+  ),
+  offlineUpgradeHint: opt.describe("Guidance for upgrading when offlineMode is enabled."),
+  checkedAt: opt.describe("ISO-8601 timestamp of the latest update check."),
+  stale: ob.describe("True when cached update metadata is past its freshness TTL."),
+  warning: opt.describe("Optional non-fatal warning from upstream registry check."),
 });
 export type SystemUpdatesOutput = z.output<typeof SystemUpdatesOutputSchema>;
 
@@ -2999,7 +4470,7 @@ type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
 type HttpExtra = Partial<Pick<ActionDef["http"], "status" | "cacheControl" | "maxBodyBytes">>;
 type Extra = Pick<
   ActionDef,
-  "idempotent" | "mcp" | "cli" | "deferScopeToHandler" | "extractScope"
+  "description" | "idempotent" | "mcp" | "cli" | "deferScopeToHandler" | "extractScope"
 > & {
   readonly http?: HttpExtra;
 };
@@ -3032,16 +4503,27 @@ const mk =
     spec: Spec,
     input: I,
     output: O,
+    description?: string,
   ): ActionDef<N, I, O> => {
     const [route, capability, summary] = spec.split("|") as [string, Cap, string];
     const sp = route.indexOf(" ");
-    const { http: httpExtra, ...restExtra } = extra ?? {};
+    const { http: httpExtra, description: extraDesc, ...restExtra } = extra ?? {};
     const http = {
       method: route.slice(0, sp) as HttpMethod,
       path: `/v1${route.slice(sp + 1)}`,
       ...httpExtra,
     };
-    const base = { name, summary, capability, http, input, output, extractScope: autoScope };
+    const resolvedDesc = description ?? extraDesc;
+    const base = {
+      name,
+      summary,
+      ...(resolvedDesc ? { description: resolvedDesc } : {}),
+      capability,
+      http,
+      input,
+      output,
+      extractScope: autoScope,
+    };
     return defineAction({ ...base, ...restExtra });
   };
 
@@ -3082,15 +4564,34 @@ const PR = "/providers/:providerId" as const;
 
 export const CORE_ACTIONS = [
   roScoped("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
-  ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
-  ro("campaigns.dry_run", "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.", dI, dO),
+  ro(
+    "campaigns.validate",
+    "POST /campaigns/validate|runs:read|Validate campaign yaml.",
+    vI,
+    vO,
+    "Parses and validates a campaign YAML string without saving it or touching runners, returning structural errors, warnings, and mode runtime requirements.",
+  ),
+  ro(
+    "campaigns.dry_run",
+    "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.",
+    dI,
+    dO,
+    "Simulates scheduling a campaign YAML against enrolled machines, model defaults, Git credentials, and runtime artifacts without creating a campaign or launching a run.",
+  ),
   ro(
     "campaigns.inspect_repo",
     "POST /campaigns/inspect-repo|runs:read|Inspect repository file tree and text snippets read-only.",
     CampaignInspectRepoInputSchema,
     CampaignInspectRepoOutputSchema,
+    "Reads a Git repository tree and bounded text snippets read-only using an optional saved Git credential.",
   ),
-  act("campaigns.create", "POST /campaigns|runs:write|Create a campaign.", cI, cO),
+  act(
+    "campaigns.create",
+    "POST /campaigns|runs:write|Create a campaign.",
+    cI,
+    cO,
+    "Saves a named campaign YAML definition with optional repository and Knowledge Base bindings. Does not start execution; call runs.start with the returned campaignId to launch a run.",
+  ),
   mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
     "events.list",
     "GET /events|runs:read|Query persisted control domain events.",
@@ -3107,6 +4608,7 @@ export const CORE_ACTIONS = [
     "GET /logs|runs:read|Query unified logs, agent traces, LLM requests, events, and system records.",
     logsQueryI,
     logsQueryO,
+    "Queries persisted telemetry across attempt logs, LLM exchanges, agent traces, prepare logs, domain events, and system logs with structured filters, Explorer syntax, optional histograms, and cursor pagination.",
   ),
   mk({
     idempotent: true,
@@ -3152,17 +4654,46 @@ export const CORE_ACTIONS = [
     llmReqGetI,
     llmReqGetO,
   ),
-  roScoped("runs.list", "GET /runs|runs:read|List campaign runs.", rlI, o({ runs: arr(Run) })),
+  roScoped(
+    "runs.list",
+    "GET /runs|runs:read|List campaign runs.",
+    rlI,
+    o({ runs: arr(Run).describe("Matching campaign runs.") }),
+  ),
   roScoped(
     "runs.get",
     "GET /runs/:runId|runs:read|Get run details and config.",
-    o({ runId: id }),
+    o({ runId: id.describe("Unique run identifier.") }),
     rO,
   ),
-  act("runs.start", `POST ${CP}/runs|runs:write|Start a campaign run.`, stI, stO),
-  idem("runs.pause", "POST /runs/:runId/pause|runs:write|Pause an active run.", rWhy, rSt),
-  idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
-  ds("runs.close", "POST /runs/:runId/close|runs:close|Permanently close a run.", rWhy, rCl),
+  act(
+    "runs.start",
+    `POST ${CP}/runs|runs:write|Start a campaign run.`,
+    stI,
+    stO,
+    "Launches a new run from a saved campaignId with optional overrides for compute resources, worker/judge parallelism, model routing, and briefing context. Bootstrap-enabled runs pause in awaiting_confirmation until confirmed via runs.confirm_bootstrap.",
+  ),
+  idem(
+    "runs.pause",
+    "POST /runs/:runId/pause|runs:write|Pause an active run.",
+    rWhy,
+    rSt,
+    "Pauses dispatching new worker turns and jobs while preserving state, frontier, and queued ideas. Call runs.resume to continue.",
+  ),
+  idem(
+    "runs.resume",
+    "POST /runs/:runId/resume|runs:write|Resume a paused run.",
+    rWhy,
+    rSt,
+    "Resumes a paused run so worker lanes and judges continue from the last persisted state and frontier.",
+  ),
+  ds(
+    "runs.close",
+    "POST /runs/:runId/close|runs:close|Permanently close a run.",
+    rWhy,
+    rCl,
+    "Permanently terminates a run, cancels active jobs, and blocks future turns or resumes while keeping recorded attempts, diffs, logs, and knowledge items readable.",
+  ),
   idem(
     "runs.archive",
     "POST /runs/:runId/archive|runs:write|Archive a run to hide it from the left navigation rail.",
@@ -3175,36 +4706,47 @@ export const CORE_ACTIONS = [
     rArchI,
     rArchO,
   ),
-  idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
+  idem(
+    "runs.update_config",
+    "PATCH /runs/:runId/config|runs:write|Patch run config.",
+    cfI,
+    cfO,
+    "Applies a live runtime patch to models, compute resources, resource pools, parallelism, or WIP repair limits without bumping judgeEpoch. Use applyMode to apply model changes on the next attempt or immediately.",
+  ),
   roNoStoreScoped(
     "runs.get_campaign",
     "GET /runs/:runId/campaign|runs:read|Inspect run campaign manifest, mutability, and history.",
     rgcI,
     rgcO,
+    "Returns the active campaign YAML snapshot, parsed manifest, tiered mutability flags (runtime, scope, judge, immutable), current judge epoch baseline, and optional revision history.",
   ),
   idem(
     "runs.update_campaign",
     "PATCH /runs/:runId/campaign|runs:write|Edit a run campaign manifest in place with tiered mutability.",
     rucI,
     rucO,
+    "Updates a run's campaign manifest using either a full YAML document or a structured patch (mutually exclusive). Judge-tier edits bump judgeEpoch and require confirmComparabilityBreak=true once attempts exist in the current epoch; set dryRun=true to preview tier classification and unified diff.",
   ),
   act(
     "runs.directives_mutate",
     "POST /runs/:runId/directives|runs:write|Add or dismiss scoped steering directives on a run.",
     dmI,
     dmO,
+    "Adds a steering directive (avoid, focus, or constraint) scoped to the run, a lane, or a path pattern, or removes an existing directive by directiveId.",
   ),
   idem(
     "runs.set_frontier",
     "POST /runs/:runId/frontier|runs:write|Pin, advance, or revert the Goal working base without terminating the run.",
     sfI,
     sfO,
+    "Pins the Goal-mode working base commit to a specific attemptId (or clears the pin with null) across all lanes or a single laneId without discarding recorded history.",
   ),
   idem(
     "runs.trigger_teacher",
     "POST /runs/:runId/trigger-teacher|runs:write|Trigger an on-demand Teacher research and review round on a run.",
     rttI,
     rttO,
+    "Queues an immediate out-of-band Teacher review round on an active run, optionally focused on a specific topic or laneId.",
   ),
   ro(
     "ideas.list",
@@ -3217,6 +4759,7 @@ export const CORE_ACTIONS = [
     "POST /runs/:runId/ideas|runs:write|Enqueue a prioritized work idea on a run.",
     ieI,
     ieO,
+    "Adds a prioritized work item to the run's Ideas Queue, deduplicating equivalent pending ideas and optionally pinning a lane, base attempt, or target goals.",
   ),
   idem(
     "ideas.update",
@@ -3235,17 +4778,19 @@ export const CORE_ACTIONS = [
     "POST /runs/:runId/bootstrap/confirm|runs:write|Confirm Teacher bootstrap config and start run.",
     cbI,
     cbO,
+    "Approves the Teacher-proposed campaign YAML and resolved runtime (with optional edits) to move a run from awaiting_confirmation to running. Runtime bootstrap must be resolved.",
   ),
   act(
     "runs.retry_bootstrap",
     "POST /runs/:runId/bootstrap/retry|runs:write|Ask Teacher to revise the bootstrap config.",
     rbI,
     rbO,
+    "Returns an awaiting_confirmation run to bootstrapping so the Teacher revises its proposed YAML using optional operator feedback and model overrides.",
   ),
   roNoStore(
     "runs.bootstrap_log",
     "GET /runs/:runId/bootstrap/log|runs:read|Fetch buffered Teacher bootstrap live log entries.",
-    o({ runId: id }),
+    o({ runId: id.describe("Unique run identifier.") }),
     blO,
   ),
   roScoped("attempts.list", "GET /runs/:runId/attempts|runs:read|List run attempts.", alI, alO),
@@ -3254,6 +4799,7 @@ export const CORE_ACTIONS = [
     `GET ${AP}/diff|runs:read|Inspect unified git diff for an attempt.`,
     adI,
     adO,
+    "Returns the unified Git diff and changed file list for an attempt compared against its parent commit (default) or the current judge epoch baseline.",
   ),
   mk({
     idempotent: true,
@@ -3265,6 +4811,7 @@ export const CORE_ACTIONS = [
     `GET ${AP}/logs|runs:read|Inspect durable stdout, stderr, and optional agent trace logs for an attempt.`,
     attLogsI,
     attLogsO,
+    "Reads durable runner stdout, stderr, and optional agent-trace lines for an attempt, filterable by jobId, stepId, or stream with cursor pagination.",
   ),
   mk({
     idempotent: true,
@@ -3286,14 +4833,27 @@ export const CORE_ACTIONS = [
     attArtGetI,
     attArtGetO,
   ),
-  act("attempts.rejudge", `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`, aW, rjO),
+  act(
+    "attempts.rejudge",
+    `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`,
+    aW,
+    rjO,
+    "Queues a fresh independent judge measurement job for an existing attempt commit without re-running the worker, recording the operator reason in audit and attempt history.",
+  ),
   ds(
     "attempts.invalidate",
     `POST ${AP}/invalidate|attempts:invalidate|Invalidate verdict.`,
     aW,
     iv,
+    "Marks an attempt's verdict invalid (for example after detecting corrupted measurements or hardware faults) and propagates invalidation downstream without deleting the commit or logs.",
   ),
-  act("promotions.approve", `POST ${AP}/promote|promotions:approve|Approve promotion.`, pmI, pmO),
+  act(
+    "promotions.approve",
+    `POST ${AP}/promote|promotions:approve|Approve promotion.`,
+    pmI,
+    pmO,
+    "Approves promoting a held candidate attempt to run champion and triggers configured champion delivery (such as Git push, pull request, or tag).",
+  ),
   mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
     "needs.list",
     "GET /needs|runs:read|List open or resolved needs.",
@@ -3305,6 +4865,7 @@ export const CORE_ACTIONS = [
     "POST /needs/:needId/resolve|needs:resolve|Resolve open need.",
     nrI,
     nrO,
+    "Resolves an open operator Need (such as an audit hold, build loop, worker blocker, or research question proposal) with approve, decline, override, resume, or dismiss and an optional note.",
   ),
   ro("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
   roNoStore(
@@ -3320,8 +4881,20 @@ export const CORE_ACTIONS = [
     lhCfgO,
   ),
   ro("machines.get", `GET ${MP}|compute:read|Get machine details.`, mId, Mach),
-  tok("machines.token_create", "POST /machines/tokens|compute:manage|Mint join token.", mtI, mtO),
-  act("machines.enroll", "POST /machines/enroll|compute:manage|Enroll machine runner.", enI, enO),
+  tok(
+    "machines.token_create",
+    "POST /machines/tokens|compute:manage|Mint join token.",
+    mtI,
+    mtO,
+    "Mints a short-lived single-use runner join token (TTL 60–86400s) and returns resolved setup.sh/join.sh URLs for enrolling a remote hardware runner.",
+  ),
+  act(
+    "machines.enroll",
+    "POST /machines/enroll|compute:manage|Enroll machine runner.",
+    enI,
+    enO,
+    "Exchanges a single-use join token and runner Ed25519 NKey public key for a registered machineId, NATS JetStream URL, optional WSS fallback URL, and bus CA certificate.",
+  ),
   idem202(
     "machines.reverify",
     `POST ${MP}/reverify|compute:manage|Queue immediate wall self-test reverification on a runner.`,
@@ -3348,14 +4921,26 @@ export const CORE_ACTIONS = [
     masI,
     masO,
   ),
-  idem("machines.drain", `POST ${MP}/drain|compute:manage|Drain compute machine.`, mWhy, drO),
+  idem(
+    "machines.drain",
+    `POST ${MP}/drain|compute:manage|Drain compute machine.`,
+    mWhy,
+    drO,
+    "Marks an enrolled machine as draining so no new jobs are dispatched to it while in-flight jobs finish.",
+  ),
   idem(
     "machines.undrain",
     `POST ${MP}/undrain|compute:manage|Restore a draining compute machine to online or offline without clearing degraded state.`,
     mWhy,
     udO,
   ),
-  ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),
+  ds(
+    "machines.retire",
+    `DELETE ${MP}|compute:manage|Retire compute machine.`,
+    mWhy,
+    rtO,
+    "Permanently retires a machine from the compute pool and revokes its NATS runner credentials.",
+  ),
   kbRo("kb.collections_list", "GET /kb/collections|kb:read|List KB collections.", kcI, kcO),
   kbAct("kb.collection_create", "POST /kb/collections|kb:write|Create KB collection.", knI, KbCol),
   kbIdem(
@@ -3370,8 +4955,20 @@ export const CORE_ACTIONS = [
     ktI,
     ktO,
   ),
-  kbRo("kb.search", "POST /kb/search|kb:read|Search knowledge collections.", ksI, ksO),
-  kbIdem("kb.item_write", `POST ${KP}/items|kb:write|Write knowledge item.`, kiI, kiO),
+  kbRo(
+    "kb.search",
+    "POST /kb/search|kb:read|Search knowledge collections.",
+    ksI,
+    ksO,
+    "Runs PostgreSQL full-text search (plus any enabled semantic search plugins) across accessible Knowledge Base collections; raw transcripts stay excluded unless include_transcripts=true.",
+  ),
+  kbIdem(
+    "kb.item_write",
+    `POST ${KP}/items|kb:write|Write knowledge item.`,
+    kiI,
+    kiO,
+    "Creates a Knowledge Base item or appends a new version in the target collection, supporting optimistic concurrency via expectedVersion.",
+  ),
   kbRo("kb.item_get", "GET /kb/items/:itemId|kb:read|Get knowledge item details.", kgI, kgO),
   kbIdem(
     "kb.item_update",
@@ -3390,12 +4987,19 @@ export const CORE_ACTIONS = [
     `POST ${KP}/upload|kb:write|Upload a bounded binary or text document into a KB collection.`,
     kupI,
     kupO,
+    "Uploads a base64-encoded binary or text document (such as Markdown, text, or PDF when an ingest plugin is enabled) into a Knowledge Base collection up to the 14 MiB body cap.",
   ),
   kbRo("kb.grants_list", "GET /kb/grants|kb:read|List knowledge collection grants.", kglI, kglO),
   kbIdem("kb.grant_create", "POST /kb/grants|kb:write|Grant collection read access.", kgcI, kgcO),
   kbDs("kb.grant_revoke", "DELETE /kb/grants|kb:write|Revoke collection read access.", kgrI, kgrO),
   ro("settings.get", "GET /settings|settings:read|Read control settings.", setI, setO),
-  idem("settings.update", "PATCH /settings|settings:write|Update control settings.", upI, setO),
+  idem(
+    "settings.update",
+    "PATCH /settings|settings:write|Update control settings.",
+    upI,
+    setO,
+    "Applies a partial patch to workspace settings such as observability retention limits, system registry URLs and offlineMode, or theme preferences.",
+  ),
   ro("providers.list", "GET /providers|settings:read|List connected model providers.", o({}), pvLO),
   ro(
     "providers.catalog",
@@ -3414,16 +5018,30 @@ export const CORE_ACTIONS = [
     `PATCH ${PR}|settings:write|Update non-secret provider defaults.`,
     pvUI,
     pvUO,
+    "Updates non-secret settings for a connected model provider (name, enabled state, default model/effort, sampling defaults, or workspace default). Secret API keys and OAuth sign-in require an owner browser session.",
   ),
   ro("tokens.list", "GET /tokens|tokens:manage|List policy grants.", tlI, tlO),
-  act("tokens.create", "POST /tokens|tokens:manage|Mint policy grant token.", tnI, tnO),
-  ds("tokens.revoke", "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.", trI, trO),
+  act(
+    "tokens.create",
+    "POST /tokens|tokens:manage|Mint policy grant token.",
+    tnI,
+    tnO,
+    "Mints a scoped Bearer PolicyGrant token for CLI, CI, or external MCP clients from a preset profile (viewer, operator, autonomous_delegate, owner) or explicit capabilities and optional scope. The raw secret token is returned only once.",
+  ),
+  ds(
+    "tokens.revoke",
+    "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.",
+    trI,
+    trO,
+    "Immediately revokes a PolicyGrant token by grantId so future REST, CLI, and MCP calls using that token fail with 401.",
+  ),
   roNoStore("plugins.list", "GET /plugins|settings:read|List installed plugins.", plI, plO),
   act(
     "plugins.install",
     "POST /plugins/install|plugins:manage|Install plugin package from slug or Git URL.",
     paI,
     paO,
+    "Installs an optional plugin from a registry slug, Git URL, or local source with optional initial settings; manifest settings marked secret are sealed in encrypted storage.",
   ),
   idem(
     "plugins.set_enabled",
@@ -3436,9 +5054,16 @@ export const CORE_ACTIONS = [
     "POST /plugins/:name/update|plugins:manage|Upgrade an installed plugin package safely in place.",
     plugUpI,
     PluginUpdateOutputSchema,
+    "Upgrades an installed plugin package to the requested or latest compatible semantic version from remote, bundled, or local sources.",
   ),
   ds("plugins.uninstall", `DELETE ${PP}|plugins:manage|Uninstall plugin package.`, pdI, pdO),
-  act("terminal.input", "POST /runs/:runId/terminal|terminal:input|Send terminal input.", tmI, tmO),
+  act(
+    "terminal.input",
+    "POST /runs/:runId/terminal|terminal:input|Send terminal input.",
+    tmI,
+    tmO,
+    "Delivers raw UTF-8 terminal input to an active run session or lane, returning whether input delivered live or was queued.",
+  ),
   ro(
     "samples.matmul_cpu",
     "GET /samples/matmul-cpu|runs:read|Fetch bundled matmul-cpu starter campaign YAML.",
@@ -3505,6 +5130,7 @@ export const CORE_ACTIONS = [
     "POST /analytics/query|runs:read|Run an allowlisted parameterized analytics aggregation query.",
     AnalyticsQueryInputSchema,
     AnalyticsQueryOutputSchema,
+    "Executes a parameterized, allowlisted aggregation query over llm_requests, logs, attempts, events, or machines with optional time bucketing (auto-widened above 240 buckets) and up to a 90-day span.",
   ),
 ] as const;
 

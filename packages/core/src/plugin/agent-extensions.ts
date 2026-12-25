@@ -150,10 +150,24 @@ const NonCombinerOverrideKeySchema = ExtensionEntryIdSchema.refine(
  */
 export const CampaignExtensionOverrideSchema = z
   .object({
-    enabled: z.boolean().optional(),
-    inheritWorkspaceDefaults: z.boolean().optional(),
-    disabledIds: z.array(ExtensionEntryIdSchema).max(128).optional(),
-    enabledIds: z.array(ExtensionEntryIdSchema).max(128).optional(),
+    enabled: z
+      .boolean()
+      .optional()
+      .describe("Enable or disable this extension plugin for the campaign."),
+    inheritWorkspaceDefaults: z
+      .boolean()
+      .optional()
+      .describe("Inherit workspace-level extension defaults before applying campaign overrides."),
+    disabledIds: z
+      .array(ExtensionEntryIdSchema)
+      .max(128)
+      .optional()
+      .describe("Allowlisted workspace extension entry IDs to disable for this campaign."),
+    enabledIds: z
+      .array(ExtensionEntryIdSchema)
+      .max(128)
+      .optional()
+      .describe("Allowlisted workspace extension entry IDs to enable for this campaign."),
     roleOverrides: z
       .record(
         NonCombinerOverrideKeySchema,
@@ -165,9 +179,13 @@ export const CampaignExtensionOverrideSchema = z
           ),
       )
       .refine((outer) => Object.keys(outer).length <= 128, "Too many keys in roleOverrides.")
-      .optional(),
+      .optional()
+      .describe(
+        "Per-role boolean enablement map for extension entries (combiner is always denied).",
+      ),
   })
-  .strict();
+  .strict()
+  .describe("Per-plugin campaign extension override settings.");
 export type CampaignExtensionOverride = z.output<typeof CampaignExtensionOverrideSchema>;
 
 export const CampaignExtensionsSchema = z
@@ -175,7 +193,8 @@ export const CampaignExtensionsSchema = z
     z.string().regex(PLUGIN_NAME_RE, "Invalid plugin slug in extensions."),
     CampaignExtensionOverrideSchema,
   )
-  .refine((rec) => Object.keys(rec).length <= 32, "Too many plugin entries in extensions.");
+  .refine((rec) => Object.keys(rec).length <= 32, "Too many plugin entries in extensions.")
+  .describe("Map of plugin slug to campaign extension override.");
 export type CampaignExtensions = z.output<typeof CampaignExtensionsSchema>;
 
 export const CampaignExtensionsPatchSchema = z
@@ -183,7 +202,8 @@ export const CampaignExtensionsPatchSchema = z
     z.string().regex(PLUGIN_NAME_RE, "Invalid plugin slug in extensions."),
     CampaignExtensionOverrideSchema.nullable(),
   )
-  .refine((rec) => Object.keys(rec).length <= 32, "Too many plugin entries in extensions.");
+  .refine((rec) => Object.keys(rec).length <= 32, "Too many plugin entries in extensions.")
+  .describe("Patch map of plugin slug to campaign extension override, or null to clear.");
 export type CampaignExtensionsPatch = z.output<typeof CampaignExtensionsPatchSchema>;
 
 /**

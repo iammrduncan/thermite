@@ -12,6 +12,8 @@ export type ActionScope = {
 export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = Z> = {
   readonly name: N;
   readonly summary: string;
+  /** Optional richer multi-sentence guidance beyond the one-line `summary`. */
+  readonly description?: string;
   readonly capability: P.Capability;
   readonly idempotent?: boolean;
   readonly http: {

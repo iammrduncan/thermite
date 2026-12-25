@@ -39,6 +39,7 @@ export type ThermyExternalDocsLinks = typeof THERMY_EXTERNAL_DOCS_LINKS;
 
 const DOC_SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
 const WEBSITE_SLUG_RE = /^(?:[a-z0-9][a-z0-9-]*(?:\/[a-z0-9][a-z0-9-]*)*)?$/;
+const WEBSITE_PATH_RE = /^\/(?:[a-z0-9][a-z0-9-]*(?:\/[a-z0-9][a-z0-9-]*)*\/?)?$/;
 
 function hasControlChars(raw: string): boolean {
   for (let i = 0; i < raw.length; i += 1) {
@@ -77,6 +78,13 @@ export const DocsManifestEntrySchema = z
     websiteSlug: z
       .string()
       .regex(WEBSITE_SLUG_RE, "Expected lowercase slash-separated website slug")
+      .optional(),
+    websitePath: z
+      .string()
+      .regex(
+        WEBSITE_PATH_RE,
+        "Expected lowercase root-relative website path (for example /plugins/<slug>/)",
+      )
       .optional(),
     order: z.number().int().nonnegative().optional(),
   })
@@ -123,6 +131,7 @@ export const DocsManifestSchema = z
     const seenSlugs = new Set<string>();
     const seenRepoPaths = new Set<string>();
     const seenWebsiteSlugs = new Set<string>();
+    const seenWebsitePaths = new Set<string>();
 
     for (let i = 0; i < manifest.entries.length; i += 1) {
       const entry = manifest.entries[i];
@@ -165,7 +174,20 @@ export const DocsManifestSchema = z
         seenRepoPaths.add(normRepoPath);
       }
 
-      if (entry.surfaces.includes("website")) {
+      if (entry.websitePath) {
+        const normPath = entry.websitePath.replace(/\/+$/, "") || "/";
+        if (seenWebsitePaths.has(normPath)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["entries", i, "websitePath"],
+            message: `Duplicate websitePath "${entry.websitePath}"`,
+          });
+        } else {
+          seenWebsitePaths.add(normPath);
+        }
+      }
+
+      if (entry.surfaces.includes("website") && !entry.websitePath) {
         const rawWSlug = (entry.websiteSlug ?? entry.slug).replace(/^\/+|\/+$/g, "");
         const wSlug = rawWSlug === "index" ? "" : rawWSlug;
         if (seenWebsiteSlugs.has(wSlug)) {

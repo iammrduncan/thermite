@@ -1,30 +1,17 @@
 import { z } from "zod";
 import {
-  ANALYTICS_DEFAULT_LIMIT,
-  ANALYTICS_MAX_BUCKET_SEC,
-  ANALYTICS_MAX_FILTERS,
   ANALYTICS_MAX_GROUP_BY,
-  ANALYTICS_MAX_LIMIT,
-  ANALYTICS_MAX_MEASURES,
-  ANALYTICS_MAX_ORDER_BY,
-  ANALYTICS_MIN_BUCKET_SEC,
-  AnalyticsDatasetSchema,
   AnalyticsDimensionSchema,
-  AnalyticsFilterSchema,
-  AnalyticsOrderBySchema,
-  AnalyticsTimeRangeSchema,
-  MeasureSpecSchema,
   type QuerySpec,
+  QuerySpecSchema,
   validateAnalyticsQueryConstraints,
 } from "./analytics.ts";
 import {
-  LOG_EXCLUDE_SPEC_RE,
-  LogLevelSchema,
   type LogSort,
   LogSortSchema,
   type LogSource,
   LogSourceSchema,
-  LogStreamSchema,
+  LogsFilterBase,
 } from "./types.ts";
 
 export const WIDGET_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -70,11 +57,26 @@ export type DashboardWindow = z.output<typeof DashboardWindowSchema>;
 
 export const DASHBOARD_MAX_WIDGETS = 24;
 
-export const DashboardDrilldownSchema = z.object({
-  mode: z.enum(["logs", "inspector"]).default("logs"),
-  source: LogSourceSchema.optional(),
-  passDimensions: z.array(AnalyticsDimensionSchema).max(ANALYTICS_MAX_GROUP_BY).optional(),
-});
+const D = <T extends z.ZodType>(t: T, m: string): T => t.describe(m);
+const widgetIdS = D(z.string().regex(WIDGET_ID_RE), "Unique widget ID within the dashboard.");
+const widgetTitleS = D(z.string().trim().min(1).max(120), "Widget card heading.");
+const widgetSubS = D(z.string().trim().max(160).optional(), "Optional secondary subtitle.");
+const { fromMs: _dropFrom, toMs: _dropTo, ...widgetQueryFields } = QuerySpecSchema.shape;
+
+export const DashboardDrilldownSchema = D(
+  z.object({
+    mode: D(
+      z.enum(["logs", "inspector"]).default("logs"),
+      "Target view on click (logs or inspector).",
+    ),
+    source: D(LogSourceSchema.optional(), "Optional log source pre-selected on drilldown."),
+    passDimensions: D(
+      z.array(AnalyticsDimensionSchema).max(ANALYTICS_MAX_GROUP_BY).optional(),
+      "Dimensions forwarded from the clicked row into the drilldown filter.",
+    ),
+  }),
+  "Interactive click-through drilldown behavior for a dashboard widget.",
+);
 export type DashboardDrilldown = z.output<typeof DashboardDrilldownSchema>;
 
 /**
@@ -82,25 +84,28 @@ export type DashboardDrilldown = z.output<typeof DashboardDrilldownSchema>;
  * Renders live raw Explorer rows with optional bounded content preview and click-to-drill-down.
  */
 export const ExplorerQueryTableWidgetSchema = z.object({
-  id: z.string().regex(WIDGET_ID_RE),
-  title: z.string().trim().min(1).max(120),
-  subtitle: z.string().trim().max(160).optional(),
-  type: z.literal("table"),
-  tableMode: z.literal("query"),
-  colSpan: DashboardColSpanSchema.default(12),
-  savedViewId: z.string().regex(EXPLORER_VIEW_ID_RE).optional(),
-  explorerQuery: z.string().max(500).optional(),
-  sources: z.array(LogSourceSchema).max(6).optional(),
-  rowLimit: DashboardTableRowLimitSchema.default(20),
-  rowSort: DashboardTableRowSortSchema.default("newest"),
-  columns: z
-    .array(DashboardTableColumnSchema)
-    .min(1)
-    .max(DASHBOARD_TABLE_COLUMNS.length)
-    .refine((cols) => new Set(cols).size === cols.length, "Duplicate table columns")
-    .default(["time", "source", "run", "metrics", "content"]),
-  includeContentPreview: z.boolean().optional(),
-  drilldown: DashboardDrilldownSchema.optional(),
+  id: widgetIdS,
+  title: widgetTitleS,
+  subtitle: widgetSubS,
+  type: D(z.literal("table"), 'Widget type ("table").'),
+  tableMode: D(z.literal("query"), 'Live Explorer log table mode ("query").'),
+  colSpan: D(DashboardColSpanSchema.default(12), "Grid width in 12-column units (4, 6, or 12)."),
+  savedViewId: D(z.string().regex(EXPLORER_VIEW_ID_RE).optional(), "Saved Explorer view ID."),
+  explorerQuery: D(z.string().max(500).optional(), "Inline Explorer search query string."),
+  sources: D(z.array(LogSourceSchema).max(6).optional(), "Telemetry sources to include."),
+  rowLimit: D(DashboardTableRowLimitSchema.default(20), "Max rows shown (10, 20, 50, or 100)."),
+  rowSort: D(DashboardTableRowSortSchema.default("newest"), "Row order (newest, oldest, slowest)."),
+  columns: D(
+    z
+      .array(DashboardTableColumnSchema)
+      .min(1)
+      .max(DASHBOARD_TABLE_COLUMNS.length)
+      .refine((cols) => new Set(cols).size === cols.length, "Duplicate table columns")
+      .default(["time", "source", "run", "metrics", "content"]),
+    "Ordered visible columns (time, source, run, metrics, content).",
+  ),
+  includeContentPreview: D(z.boolean().optional(), "Include bounded message previews per row."),
+  drilldown: D(DashboardDrilldownSchema.optional(), "Optional click-through drilldown target."),
 });
 export type ExplorerQueryTableWidget = z.output<typeof ExplorerQueryTableWidgetSchema>;
 
@@ -110,27 +115,15 @@ export type ExplorerQueryTableWidget = z.output<typeof ExplorerQueryTableWidgetS
  */
 export const AnalyticsDashboardWidgetSchema = z
   .object({
-    id: z.string().regex(WIDGET_ID_RE),
-    title: z.string().trim().min(1).max(120),
-    subtitle: z.string().trim().max(160).optional(),
-    type: DashboardWidgetTypeSchema,
-    tableMode: z.literal("rollup").optional(),
-    colSpan: DashboardColSpanSchema.default(6),
-    dataset: AnalyticsDatasetSchema,
-    measures: z.array(MeasureSpecSchema).min(1).max(ANALYTICS_MAX_MEASURES),
-    groupBy: z.array(AnalyticsDimensionSchema).max(ANALYTICS_MAX_GROUP_BY).default([]),
-    timeBucketSec: z
-      .number()
-      .int()
-      .min(ANALYTICS_MIN_BUCKET_SEC)
-      .max(ANALYTICS_MAX_BUCKET_SEC)
-      .optional(),
-    filters: z.array(AnalyticsFilterSchema).max(ANALYTICS_MAX_FILTERS).default([]),
-    orderBy: z.array(AnalyticsOrderBySchema).max(ANALYTICS_MAX_ORDER_BY).default([]),
-    limit: z.number().int().min(1).max(ANALYTICS_MAX_LIMIT).default(ANALYTICS_DEFAULT_LIMIT),
-    timeRange: AnalyticsTimeRangeSchema.optional(),
-    unit: z.string().trim().min(1).max(32).optional(),
-    drilldown: DashboardDrilldownSchema.optional(),
+    id: widgetIdS,
+    title: widgetTitleS,
+    subtitle: widgetSubS,
+    type: D(DashboardWidgetTypeSchema, "Visualization type (bar, stacked_bar, line, stat, table)."),
+    tableMode: D(z.literal("rollup").optional(), 'Required "rollup" when type is "table".'),
+    colSpan: D(DashboardColSpanSchema.default(6), "Grid width in 12-column units (4, 6, or 12)."),
+    ...widgetQueryFields,
+    unit: D(z.string().trim().min(1).max(32).optional(), "Display unit (for example ms, USD)."),
+    drilldown: D(DashboardDrilldownSchema.optional(), "Optional click-through drilldown target."),
   })
   .superRefine((w, ctx) => {
     if (w.type === "table" && w.tableMode !== "rollup") {
@@ -215,62 +208,137 @@ export type Dashboard = z.output<typeof DashboardSchema>;
 
 export const DashboardSaveInputSchema = z
   .object({
-    id: z.string().regex(DASHBOARD_ID_RE).optional(),
-    name: z.string().trim().min(1).max(120),
-    description: z.string().trim().max(500).default(""),
-    scope: DashboardScopeSchema.default("workspace"),
-    scopeId: z.string().min(1).max(128).nullable().optional(),
-    scopeRunIds: z.array(z.string().min(1).max(128)).max(50).nullable().optional(),
-    scopeCampaignIds: z.array(z.string().min(1).max(128)).max(50).nullable().optional(),
-    defaultWindow: DashboardWindowSchema.default("24h"),
-    widgets: WidgetsListSchema,
+    id: z
+      .string()
+      .regex(DASHBOARD_ID_RE)
+      .optional()
+      .describe(
+        "Optional dashboard slug; omit to create a new dashboard or pass an existing ID to update.",
+      ),
+    name: z.string().trim().min(1).max(120).describe("Human-readable dashboard name."),
+    description: z
+      .string()
+      .trim()
+      .max(500)
+      .default("")
+      .describe("Short summary of what the dashboard tracks."),
+    scope: DashboardScopeSchema.default("workspace").describe(
+      "Visibility scope (workspace, run, or campaign).",
+    ),
+    scopeId: z
+      .string()
+      .min(1)
+      .max(128)
+      .nullable()
+      .optional()
+      .describe(
+        "Target run or campaign ID when scope is run/campaign; omit or null for workspace.",
+      ),
+    scopeRunIds: z
+      .array(z.string().min(1).max(128))
+      .max(50)
+      .nullable()
+      .optional()
+      .describe("Optional list of run IDs pinned to this dashboard, or null."),
+    scopeCampaignIds: z
+      .array(z.string().min(1).max(128))
+      .max(50)
+      .nullable()
+      .optional()
+      .describe("Optional list of campaign IDs pinned to this dashboard, or null."),
+    defaultWindow: DashboardWindowSchema.default("24h").describe(
+      "Default relative time window applied to dashboard widgets (15m–30d).",
+    ),
+    widgets: WidgetsListSchema.describe("Ordered list of up to 24 chart, stat, or table widgets."),
   })
   .superRefine(validateDashboardScope);
 export type DashboardSaveInput = z.output<typeof DashboardSaveInputSchema>;
 
-export const ExplorerViewQuerySpecSchema = z.object({
-  sources: z.array(LogSourceSchema).max(6).optional(),
-  streams: z.array(LogStreamSchema).max(7).optional(),
-  levels: z.array(LogLevelSchema).max(4).optional(),
-  runId: z.string().min(1).max(128).optional(),
-  campaignId: z.string().min(1).max(128).optional(),
-  attemptId: z.string().min(1).max(128).optional(),
-  jobId: z.string().min(1).max(200).optional(),
-  stepId: z.string().min(1).max(128).optional(),
-  machineId: z.string().min(1).max(128).optional(),
-  laneId: z.string().min(1).max(128).optional(),
-  modelId: z.string().min(1).max(128).optional(),
-  providerId: z.string().min(1).max(128).optional(),
-  outcome: z.string().min(1).max(64).optional(),
-  exclude: z.array(z.string().regex(LOG_EXCLUDE_SPEC_RE)).max(20).optional(),
-  q: z.string().max(500).optional(),
-  window: DashboardWindowSchema.optional(),
-  sort: LogSortSchema.optional(),
-  order: z.enum(["desc", "asc"]).optional(),
-});
+export const ExplorerViewQuerySpecSchema = LogsFilterBase.omit({
+  fromMs: true,
+  toMs: true,
+})
+  .extend({
+    window: DashboardWindowSchema.optional().describe(
+      "Default relative lookback window (15m–30d).",
+    ),
+    sort: LogSortSchema.optional().describe("Sort key for matched entries (time or duration)."),
+    order: z.enum(["desc", "asc"]).optional().describe("Sort direction (desc or asc)."),
+  })
+  .describe("Structured Explorer filter, search, time window, and sort specification.");
 export type ExplorerViewQuerySpec = z.output<typeof ExplorerViewQuerySpecSchema>;
 
 export const ExplorerViewSchema = z.object({
-  id: z.string().regex(EXPLORER_VIEW_ID_RE),
-  name: z.string().trim().min(1).max(120),
-  description: z.string().trim().max(500).default(""),
-  builtin: z.boolean().optional(),
-  scopeRunIds: z.array(z.string().min(1).max(128)).max(50).nullable(),
-  scopeCampaignIds: z.array(z.string().min(1).max(128)).max(50).nullable(),
-  querySpec: ExplorerViewQuerySpecSchema,
-  createdBy: z.string().min(1).max(128).nullable().optional(),
-  createdAt: z.string().min(1).max(64),
-  updatedAt: z.string().min(1).max(64),
+  id: z.string().regex(EXPLORER_VIEW_ID_RE).describe("Unique saved Explorer view identifier."),
+  name: z.string().trim().min(1).max(120).describe("Human-readable view name."),
+  description: z
+    .string()
+    .trim()
+    .max(500)
+    .default("")
+    .describe("Short summary of what this view filters."),
+  builtin: z
+    .boolean()
+    .optional()
+    .describe("True for read-only built-in views shipped with Control."),
+  scopeRunIds: z
+    .array(z.string().min(1).max(128))
+    .max(50)
+    .nullable()
+    .describe("Run IDs this view is scoped to, or null for workspace-wide."),
+  scopeCampaignIds: z
+    .array(z.string().min(1).max(128))
+    .max(50)
+    .nullable()
+    .describe("Campaign IDs this view is scoped to, or null for workspace-wide."),
+  querySpec: ExplorerViewQuerySpecSchema.describe("Saved Explorer filter and sort specification."),
+  createdBy: z
+    .string()
+    .min(1)
+    .max(128)
+    .nullable()
+    .optional()
+    .describe("Principal ID that created the view."),
+  createdAt: z.string().min(1).max(64).describe("ISO-8601 creation timestamp."),
+  updatedAt: z.string().min(1).max(64).describe("ISO-8601 last-modified timestamp."),
 });
 export type ExplorerView = z.output<typeof ExplorerViewSchema>;
 
 export const ExplorerViewSaveInputSchema = z.object({
-  id: z.string().regex(EXPLORER_VIEW_ID_RE).optional(),
-  name: z.string().trim().min(1).max(120),
-  description: z.string().trim().max(500).default(""),
-  scopeRunIds: z.array(z.string().min(1).max(128)).max(50).nullable().optional(),
-  scopeCampaignIds: z.array(z.string().min(1).max(128)).max(50).nullable().optional(),
-  querySpec: ExplorerViewQuerySpecSchema,
+  id: z
+    .string()
+    .regex(EXPLORER_VIEW_ID_RE)
+    .optional()
+    .describe(
+      "Optional saved view slug; omit to create a new view or pass an existing ID to update.",
+    ),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .describe("Human-readable display name for the saved view."),
+  description: z
+    .string()
+    .trim()
+    .max(500)
+    .default("")
+    .describe("Short summary of what this saved view inspects."),
+  scopeRunIds: z
+    .array(z.string().min(1).max(128))
+    .max(50)
+    .nullable()
+    .optional()
+    .describe("Optional list of run IDs this view is scoped to, or null for workspace-wide."),
+  scopeCampaignIds: z
+    .array(z.string().min(1).max(128))
+    .max(50)
+    .nullable()
+    .optional()
+    .describe("Optional list of campaign IDs this view is scoped to, or null for workspace-wide."),
+  querySpec: ExplorerViewQuerySpecSchema.describe(
+    "Structured Explorer filter, search, time window, and sort specification.",
+  ),
 });
 export type ExplorerViewSaveInput = z.output<typeof ExplorerViewSaveInputSchema>;
 

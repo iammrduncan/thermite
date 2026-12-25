@@ -72,179 +72,180 @@ export const SAFE_LLM_HEADERS = ["x-request-id", "anthropic-request-id", "retry-
 export type SafeLlmHeader = (typeof SAFE_LLM_HEADERS)[number];
 const SAFE_LLM_HEADER_SET = new Set<string>(SAFE_LLM_HEADERS);
 
+const obsRetentionDays = z
+  .number()
+  .int()
+  .min(MIN_LOG_RETENTION_DAYS)
+  .max(MAX_LOG_RETENTION_DAYS)
+  .describe("Days to retain logs and telemetry (1–365).");
+const obsMaxJobLogBytes = z
+  .number()
+  .int()
+  .min(MIN_MAX_JOB_LOG_BYTES)
+  .max(MAX_MAX_JOB_LOG_BYTES)
+  .describe("Max UTF-8 bytes per runner job log stream.");
+const obsMaxTotalLogBytes = z
+  .number()
+  .int()
+  .min(MIN_MAX_TOTAL_LOG_BYTES)
+  .max(MAX_MAX_TOTAL_LOG_BYTES)
+  .describe("Workspace storage ceiling in bytes for logs.");
+const obsMaxTotalLlmBytes = z
+  .number()
+  .int()
+  .min(MIN_MAX_TOTAL_LLM_BYTES)
+  .max(MAX_MAX_TOTAL_LLM_BYTES)
+  .describe("Workspace storage ceiling in bytes for LLM payloads.");
+const obsCapturePayloads = LlmPayloadCaptureModeSchema.describe(
+  "LLM payload capture mode (metadata_only, truncated, full).",
+);
+const obsMaxLlmPayloadBytes = z
+  .number()
+  .int()
+  .min(MIN_LLM_PAYLOAD_BYTES)
+  .max(MAX_TRUNCATED_LLM_PAYLOAD_BYTES)
+  .describe("Max captured bytes per LLM payload in truncated mode.");
+
 export const ObservabilitySettingsSchema = z
   .object({
-    logRetentionDays: z
-      .number()
-      .int()
-      .min(MIN_LOG_RETENTION_DAYS)
-      .max(MAX_LOG_RETENTION_DAYS)
-      .default(DEFAULT_LOG_RETENTION_DAYS),
-    maxJobLogBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_JOB_LOG_BYTES)
-      .max(MAX_MAX_JOB_LOG_BYTES)
-      .default(DEFAULT_MAX_JOB_LOG_BYTES),
-    maxTotalLogBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_TOTAL_LOG_BYTES)
-      .max(MAX_MAX_TOTAL_LOG_BYTES)
-      .default(DEFAULT_MAX_TOTAL_LOG_BYTES),
-    maxTotalLlmBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_TOTAL_LLM_BYTES)
-      .max(MAX_MAX_TOTAL_LLM_BYTES)
-      .default(DEFAULT_MAX_TOTAL_LLM_BYTES),
-    captureLlmPayloads: LlmPayloadCaptureModeSchema.default(DEFAULT_LLM_PAYLOAD_CAPTURE_MODE),
-    maxLlmPayloadBytes: z
-      .number()
-      .int()
-      .min(MIN_LLM_PAYLOAD_BYTES)
-      .max(MAX_TRUNCATED_LLM_PAYLOAD_BYTES)
-      .default(DEFAULT_LLM_PAYLOAD_BYTES),
+    logRetentionDays: obsRetentionDays.default(DEFAULT_LOG_RETENTION_DAYS),
+    maxJobLogBytes: obsMaxJobLogBytes.default(DEFAULT_MAX_JOB_LOG_BYTES),
+    maxTotalLogBytes: obsMaxTotalLogBytes.default(DEFAULT_MAX_TOTAL_LOG_BYTES),
+    maxTotalLlmBytes: obsMaxTotalLlmBytes.default(DEFAULT_MAX_TOTAL_LLM_BYTES),
+    captureLlmPayloads: obsCapturePayloads.default(DEFAULT_LLM_PAYLOAD_CAPTURE_MODE),
+    maxLlmPayloadBytes: obsMaxLlmPayloadBytes.default(DEFAULT_LLM_PAYLOAD_BYTES),
   })
-  .strict();
+  .strict()
+  .describe("Workspace log retention and LLM payload capture settings.");
 export type ObservabilitySettings = z.output<typeof ObservabilitySettingsSchema>;
 
 export const ObservabilitySettingsPatchSchema = z
   .object({
-    logRetentionDays: z
-      .number()
-      .int()
-      .min(MIN_LOG_RETENTION_DAYS)
-      .max(MAX_LOG_RETENTION_DAYS)
-      .optional(),
-    maxJobLogBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_JOB_LOG_BYTES)
-      .max(MAX_MAX_JOB_LOG_BYTES)
-      .optional(),
-    maxTotalLogBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_TOTAL_LOG_BYTES)
-      .max(MAX_MAX_TOTAL_LOG_BYTES)
-      .optional(),
-    maxTotalLlmBytes: z
-      .number()
-      .int()
-      .min(MIN_MAX_TOTAL_LLM_BYTES)
-      .max(MAX_MAX_TOTAL_LLM_BYTES)
-      .optional(),
-    captureLlmPayloads: LlmPayloadCaptureModeSchema.optional(),
-    maxLlmPayloadBytes: z
-      .number()
-      .int()
-      .min(MIN_LLM_PAYLOAD_BYTES)
-      .max(MAX_TRUNCATED_LLM_PAYLOAD_BYTES)
-      .optional(),
+    logRetentionDays: obsRetentionDays.optional(),
+    maxJobLogBytes: obsMaxJobLogBytes.optional(),
+    maxTotalLogBytes: obsMaxTotalLogBytes.optional(),
+    maxTotalLlmBytes: obsMaxTotalLlmBytes.optional(),
+    captureLlmPayloads: obsCapturePayloads.optional(),
+    maxLlmPayloadBytes: obsMaxLlmPayloadBytes.optional(),
   })
-  .strict();
+  .strict()
+  .describe("Partial update to workspace observability settings.");
 export type ObservabilitySettingsPatch = z.output<typeof ObservabilitySettingsPatchSchema>;
 
 export const LOG_EXCLUDE_SPEC_RE = /^[a-zA-Z0-9_.-]{1,32}:.{1,200}$/;
 
+const optId128 = z.string().min(1).max(128).optional();
 export const LogsFilterBase = z.object({
-  sources: z.array(LogSourceSchema).max(6).optional(),
-  streams: z.array(LogStreamSchema).max(7).optional(),
-  levels: z.array(LogLevelSchema).max(4).optional(),
-  runId: z.string().min(1).max(128).optional(),
-  campaignId: z.string().min(1).max(128).optional(),
-  attemptId: z.string().min(1).max(128).optional(),
-  jobId: z.string().min(1).max(200).optional(),
-  stepId: z.string().min(1).max(128).optional(),
-  machineId: z.string().min(1).max(128).optional(),
-  laneId: z.string().min(1).max(128).optional(),
-  modelId: z.string().min(1).max(128).optional(),
-  providerId: z.string().min(1).max(128).optional(),
-  outcome: z.string().min(1).max(64).optional(),
-  exclude: z.array(z.string().regex(LOG_EXCLUDE_SPEC_RE)).max(20).optional(),
-  q: z.string().max(500).optional(),
-  fromMs: z.number().int().nonnegative().optional(),
-  toMs: z.number().int().nonnegative().optional(),
+  sources: z.array(LogSourceSchema).max(6).optional().describe("Telemetry sources to include."),
+  streams: z.array(LogStreamSchema).max(7).optional().describe("Output streams to include."),
+  levels: z.array(LogLevelSchema).max(4).optional().describe("Severity levels to include."),
+  runId: optId128.describe("Filter to a single run ID."),
+  campaignId: optId128.describe("Filter to a single campaign ID."),
+  attemptId: optId128.describe("Filter to a single attempt ID."),
+  jobId: z.string().min(1).max(200).optional().describe("Filter to a single runner job ID."),
+  stepId: optId128.describe("Filter to a build, check, or goal step ID."),
+  machineId: optId128.describe("Filter to a compute machine ID."),
+  laneId: optId128.describe("Filter to a worker lane ID."),
+  modelId: optId128.describe("Filter to a model identifier."),
+  providerId: optId128.describe("Filter to a model provider ID."),
+  outcome: z.string().min(1).max(64).optional().describe("Filter by job or verdict outcome."),
+  exclude: z
+    .array(z.string().regex(LOG_EXCLUDE_SPEC_RE))
+    .max(20)
+    .optional()
+    .describe("Up to 20 field:value exclusion filters."),
+  q: z.string().max(500).optional().describe("Explorer full-text or structured search query."),
+  fromMs: z.number().int().nonnegative().optional().describe("Inclusive start epoch ms."),
+  toMs: z.number().int().nonnegative().optional().describe("Inclusive end epoch ms."),
 });
 export type LogsFilter = z.output<typeof LogsFilterBase>;
 
 export const LogEntrySchema = z.object({
-  id: z.string(),
-  atMs: z.number().int(),
-  seq: z.number().int(),
-  source: LogSourceSchema,
-  stream: LogStreamSchema,
-  level: LogLevelSchema,
-  runId: z.string().nullable(),
-  campaignId: z.string().nullable(),
-  attemptId: z.string().nullable(),
-  jobId: z.string().nullable(),
-  stepId: z.string().nullable(),
-  machineId: z.string().nullable(),
-  laneId: z.string().nullable(),
-  modelId: z.string().nullable(),
-  providerId: z.string().nullable(),
-  requestId: z.string().nullable(),
-  outcome: z.string().nullable(),
-  message: z.string(),
-  contentPreview: z.string().max(MAX_LOG_CONTENT_PREVIEW_CHARS).nullable().optional(),
-  durationMs: z.number().nonnegative().nullable().optional(),
-  truncated: z.boolean().optional(),
-  meta: z.record(z.string(), z.unknown()).optional(),
+  id: z.string().describe("Stable log entry ID."),
+  atMs: z.number().int().describe("Event timestamp in epoch ms."),
+  seq: z.number().int().describe("Monotonic stream sequence number."),
+  source: LogSourceSchema.describe("Telemetry source."),
+  stream: LogStreamSchema.describe("Output stream."),
+  level: LogLevelSchema.describe("Severity level."),
+  runId: z.string().nullable().describe("Run ID, or null."),
+  campaignId: z.string().nullable().describe("Campaign ID, or null."),
+  attemptId: z.string().nullable().describe("Attempt ID, or null."),
+  jobId: z.string().nullable().describe("Runner job ID, or null."),
+  stepId: z.string().nullable().describe("Step ID, or null."),
+  machineId: z.string().nullable().describe("Machine ID, or null."),
+  laneId: z.string().nullable().describe("Worker lane ID, or null."),
+  modelId: z.string().nullable().describe("Model identifier, or null."),
+  providerId: z.string().nullable().describe("Provider ID, or null."),
+  requestId: z.string().nullable().describe("Captured LLM request ID, or null."),
+  outcome: z.string().nullable().describe("Job or verdict outcome, or null."),
+  message: z.string().describe("Primary log message text."),
+  contentPreview: z
+    .string()
+    .max(MAX_LOG_CONTENT_PREVIEW_CHARS)
+    .nullable()
+    .optional()
+    .describe("Bounded inline message preview."),
+  durationMs: z.number().nonnegative().nullable().optional().describe("Operation duration in ms."),
+  truncated: z.boolean().optional().describe("True if truncated by retention byte cap."),
+  meta: z.record(z.string(), z.unknown()).optional().describe("Structured log attributes."),
 });
 export type LogEntry = z.output<typeof LogEntrySchema>;
 
 export const HistogramBucketSchema = z.object({
-  startMs: z.number().int(),
-  endMs: z.number().int(),
-  total: z.number().int().nonnegative(),
-  normal: z.number().int().nonnegative(),
-  warn: z.number().int().nonnegative(),
-  error: z.number().int().nonnegative(),
+  startMs: z.number().int().describe("Inclusive bucket start epoch ms."),
+  endMs: z.number().int().describe("Exclusive bucket end epoch ms."),
+  total: z.number().int().nonnegative().describe("Total entries in bucket."),
+  normal: z.number().int().nonnegative().describe("Debug and info entry count."),
+  warn: z.number().int().nonnegative().describe("Warn entry count."),
+  error: z.number().int().nonnegative().describe("Error entry count."),
 });
 export type HistogramBucket = z.output<typeof HistogramBucketSchema>;
 
 export const FacetBucketSchema = z.object({
-  value: z.string(),
-  label: z.string().optional(),
-  count: z.number().int().nonnegative(),
+  value: z.string().describe("Facet value."),
+  label: z.string().optional().describe("Optional display label."),
+  count: z.number().int().nonnegative().describe("Matching entry count."),
 });
 export type FacetBucket = z.output<typeof FacetBucketSchema>;
 
 export const LlmRequestSummarySchema = z.object({
-  requestId: z.string(),
-  runId: z.string(),
-  campaignId: z.string().nullable(),
-  attemptId: z.string().nullable(),
-  laneId: z.string().nullable(),
-  role: z.string(),
-  sessionId: z.string(),
-  turnId: z.string().nullable(),
-  providerId: z.string(),
-  modelId: z.string(),
-  apiShape: z.string(),
-  purpose: z.string(),
-  retryAttempt: z.number().int().nonnegative(),
-  httpStatus: z.number().int().nullable(),
-  startedAtMs: z.number().int(),
-  ttftMs: z.number().int().nullable(),
-  durationMs: z.number().int().nonnegative(),
-  serverCompletionMs: z.number().positive().nullable().optional(),
-  tokensIn: z.number().int().nonnegative(),
-  tokensOut: z.number().int().nonnegative(),
-  totalTokens: z.number().int().nonnegative(),
-  cacheReadTokens: z.number().int().nonnegative(),
-  cacheWriteTokens: z.number().int().nonnegative(),
-  reasoningTokens: z.number().int().nonnegative(),
-  costUsd: z.number().nullable(),
-  stopReason: z.string().nullable(),
-  errorMessage: z.string().nullable(),
-  payloadMode: LlmPayloadCaptureModeSchema,
-  requestBytes: z.number().int().nonnegative(),
-  responseBytes: z.number().int().nonnegative(),
-  requestTruncated: z.boolean(),
-  responseTruncated: z.boolean(),
+  requestId: z.string().describe("Unique captured LLM request ID."),
+  runId: z.string().describe("Owning run ID."),
+  campaignId: z.string().nullable().describe("Campaign ID, or null."),
+  attemptId: z.string().nullable().describe("Attempt ID, or null."),
+  laneId: z.string().nullable().describe("Worker lane ID, or null."),
+  role: z.string().describe("Agent role (worker, teacher, auditor, reviewer)."),
+  sessionId: z.string().describe("Agent harness session ID."),
+  turnId: z.string().nullable().describe("Agent turn ID, or null."),
+  providerId: z.string().describe("Model provider ID."),
+  modelId: z.string().describe("Resolved model identifier."),
+  apiShape: z.string().describe("Provider wire API protocol."),
+  purpose: z.string().describe("Request purpose category."),
+  retryAttempt: z.number().int().nonnegative().describe("Zero-based retry counter."),
+  httpStatus: z.number().int().nullable().describe("Provider HTTP status code, or null."),
+  startedAtMs: z.number().int().describe("Request start epoch ms."),
+  ttftMs: z.number().int().nullable().describe("Time to first token in ms, or null."),
+  durationMs: z.number().int().nonnegative().describe("Total wall-clock duration in ms."),
+  serverCompletionMs: z
+    .number()
+    .positive()
+    .nullable()
+    .optional()
+    .describe("Provider-reported completion time in ms."),
+  tokensIn: z.number().int().nonnegative().describe("Input prompt tokens."),
+  tokensOut: z.number().int().nonnegative().describe("Output completion tokens."),
+  totalTokens: z.number().int().nonnegative().describe("Combined input and output tokens."),
+  cacheReadTokens: z.number().int().nonnegative().describe("Prompt cache read tokens."),
+  cacheWriteTokens: z.number().int().nonnegative().describe("Prompt cache write tokens."),
+  reasoningTokens: z.number().int().nonnegative().describe("Reported reasoning tokens."),
+  costUsd: z.number().nullable().describe("Estimated USD cost, or null."),
+  stopReason: z.string().nullable().describe("Provider completion stop reason, or null."),
+  errorMessage: z.string().nullable().describe("Scrubbed failure detail, or null."),
+  payloadMode: LlmPayloadCaptureModeSchema.describe("Applied payload capture mode."),
+  requestBytes: z.number().int().nonnegative().describe("Serialized request bytes."),
+  responseBytes: z.number().int().nonnegative().describe("Serialized response bytes."),
+  requestTruncated: z.boolean().describe("True if stored request payload was truncated."),
+  responseTruncated: z.boolean().describe("True if stored response payload was truncated."),
 });
 export type LlmRequestSummary = z.output<typeof LlmRequestSummarySchema>;
 

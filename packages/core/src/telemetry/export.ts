@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ThermiteError } from "../errors.ts";
 import { EXPLORER_VIEW_ID_RE } from "./dashboards.ts";
-import { LOG_EXCLUDE_SPEC_RE, LogLevelSchema, LogSourceSchema, LogStreamSchema } from "./types.ts";
+import { LogLevelSchema, LogSourceSchema, LogStreamSchema, LogsFilterBase } from "./types.ts";
 
 export const EXPORT_FORMATS = ["jsonl", "csv"] as const;
 export const ExportFormatSchema = z.enum(EXPORT_FORMATS);
@@ -47,48 +47,42 @@ export const EXPLORER_EXPORT_CSV_COLUMNS_WITH_PAYLOADS = [
   "responseBody",
 ] as const;
 
-export const ExplorerExportRequestSchema = z
-  .object({
-    format: ExportFormatSchema.default("jsonl"),
-    query: z.string().max(500).optional(),
-    q: z.string().max(500).optional(),
-    savedViewId: z.string().regex(EXPLORER_VIEW_ID_RE).optional(),
-    source: LogSourceSchema.optional(),
-    sources: z.array(LogSourceSchema).max(6).optional(),
-    stream: LogStreamSchema.optional(),
-    streams: z.array(LogStreamSchema).max(7).optional(),
-    level: LogLevelSchema.optional(),
-    levels: z.array(LogLevelSchema).max(4).optional(),
-    runId: z.string().min(1).max(128).optional(),
-    campaignId: z.string().min(1).max(128).optional(),
-    attemptId: z.string().min(1).max(128).optional(),
-    jobId: z.string().min(1).max(200).optional(),
-    stepId: z.string().min(1).max(128).optional(),
-    machineId: z.string().min(1).max(128).optional(),
-    laneId: z.string().min(1).max(128).optional(),
-    modelId: z.string().min(1).max(128).optional(),
-    providerId: z.string().min(1).max(128).optional(),
-    outcome: z.string().min(1).max(64).optional(),
-    exclude: z.array(z.string().regex(LOG_EXCLUDE_SPEC_RE)).max(20).optional(),
-    sinceMs: z.number().int().nonnegative().optional(),
-    untilMs: z.number().int().nonnegative().optional(),
-    fromMs: z.number().int().nonnegative().optional(),
-    toMs: z.number().int().nonnegative().optional(),
-    order: z.enum(["desc", "asc"]).default("desc"),
-    includePayloads: z.boolean().default(false),
-    maxRows: z.number().int().min(1).max(MAX_EXPORT_ROWS).default(MAX_EXPORT_ROWS),
-  })
-  .superRefine((req, ctx) => {
-    const effectiveFrom = req.sinceMs ?? req.fromMs;
-    const effectiveTo = req.untilMs ?? req.toMs;
-    if (effectiveFrom !== undefined && effectiveTo !== undefined && effectiveFrom > effectiveTo) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["untilMs"],
-        message: "End timestamp must be greater than or equal to start timestamp.",
-      });
-    }
-  });
+export const ExplorerExportRequestSchema = LogsFilterBase.extend({
+  format: ExportFormatSchema.default("jsonl").describe("Output format (jsonl or csv)."),
+  query: z.string().max(500).optional().describe("Explorer search query (alias for q)."),
+  savedViewId: z
+    .string()
+    .regex(EXPLORER_VIEW_ID_RE)
+    .optional()
+    .describe("Optional saved Explorer view ID seeding filters."),
+  source: LogSourceSchema.optional().describe("Single telemetry source filter."),
+  stream: LogStreamSchema.optional().describe("Single output stream filter."),
+  level: LogLevelSchema.optional().describe("Single severity level filter."),
+  sinceMs: z.number().int().nonnegative().optional().describe("Start epoch ms (alias for fromMs)."),
+  untilMs: z.number().int().nonnegative().optional().describe("End epoch ms (alias for toMs)."),
+  order: z.enum(["desc", "asc"]).default("desc").describe("Row timestamp order (desc or asc)."),
+  includePayloads: z
+    .boolean()
+    .default(false)
+    .describe("Include scrubbed LLM request/response payloads when permitted."),
+  maxRows: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_EXPORT_ROWS)
+    .default(MAX_EXPORT_ROWS)
+    .describe("Maximum rows to export (bounded by tier and 50,000 cap)."),
+}).superRefine((req, ctx) => {
+  const effectiveFrom = req.sinceMs ?? req.fromMs;
+  const effectiveTo = req.untilMs ?? req.toMs;
+  if (effectiveFrom !== undefined && effectiveTo !== undefined && effectiveFrom > effectiveTo) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["untilMs"],
+      message: "End timestamp must be greater than or equal to start timestamp.",
+    });
+  }
+});
 export type ExplorerExportRequest = z.output<typeof ExplorerExportRequestSchema>;
 
 export const ExplorerExportTruncationNoticeSchema = z.object({
