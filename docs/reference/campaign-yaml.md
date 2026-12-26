@@ -29,6 +29,9 @@ guards:
   - metric: max_abs_err
     op: "<="
     value: 1e-5
+limits:
+  timeout_ms: 120000
+  max_spend_usd: 10
 ```
 
 ### `goal`
@@ -91,6 +94,23 @@ questions:
 | `live` | `boolean` | `false` | Enables public live trace streaming for the run. |
 | `teacher_interval_ms` | `integer >= 0` (max `7d`) | *(unset)* | Periodic Teacher cadence in milliseconds. |
 | `require_remote_push` | `boolean` | *(unset)* | Requires remote Git push verification before launch. |
+
+## Metric-reporting contract (`build`, `run`, `check`, and `goals[].run`)
+
+Runners execute commands via `sh -c` and extract metrics without requiring any language SDK (`packages/control/src/runtime.ts`, `packages/runner/src/devices/device-cpu.ts`):
+
+| Contract aspect | Behavior |
+| --- | --- |
+| **Execution order (`hill_climb`)** | Chained in one shell under `set -e`: `OUT=$(mktemp -d) && build && run && check` (with `trap 'rm -rf "$OUT"' EXIT`). Any non-zero exit code aborts and marks the run/check failed. |
+| **Execution order (`goal`)** | `build`, `check`, and each entry in `goals[]` execute as individual `JobStepSpec` steps, each checked for its own exit code and last-line stdout JSON metrics. |
+| **Placeholders** | `{out}` expands to `"$OUT"`, a per-job temporary directory cleaned automatically on exit (use `{out}/res.json` to pass data from `run` to `check` without writing to the worktree). `{<key>}` (e.g. `{size}`) expands to the shell-quoted value from the active `cases.<name>` object. |
+| **Stdout JSON parsing** | On exit code `0`, `parseLastLineMetrics` reads the **last non-empty line of `stdout`**, parses it as a flat JSON object (`{ ... }`), and retains every finite numeric value (`typeof v === "number" && Number.isFinite(v)`). `NaN`, `Infinity`, booleans, and strings are ignored as numeric metrics. |
+| **`check` stdout interaction (`hill_climb`)** | Because `check` runs after `run` in the same chained script, `check` must either emit nothing to `stdout` or re-emit the metric JSON object (primary score + guard + secondary metrics) as its final `stdout` line. Trailing non-JSON text on `stdout` hides `run`'s metrics. |
+| **Metric lookup** | Control selects `extra[score.metric]` (or `extra[goal.metric]`), falling back to `extra.primary` or the first numeric key. Every `guards[]`, `secondary_metrics[]`, and `informational_metrics[]` key is read from the same JSON object. |
+| **Hidden feedback category** | For hidden cases/goals with `judge.hidden.hidden_feedback: "category"`, the runner also reads `hidden_feedback_category` or `feedback_category` (string) from the last-line JSON object. |
+| **Injected environment** | `THERMITE_JOB_ROLE`, `THERMITE_CASE` (when cases exist), `THERMITE_DEVICE_IDS`, `CUDA_VISIBLE_DEVICES` (CUDA), `THERMITE_CPU_CORES`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS`, `THERMITE_MEMORY_LIMIT_MB`, `THERMITE_MEMORY_LIMIT_BYTES`, `THERMITE_GPU_COUNT`, `THERMITE_GPU_MEMORY_LIMIT_MB`. |
+
+For how Control applies A/A noise calibration and interleaved A/B + B/A timing blocks to reported metrics, see [Judging and statistics](../explanation/judging-and-statistics.md).
 
 ## `hill_climb` scoring, cases, and guards
 

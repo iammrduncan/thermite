@@ -1,6 +1,6 @@
 ---
 title: Back up, update, and operate Thermite Control
-description: Run day-2 host lifecycle commands, back up and restore PostgreSQL (including thermy_fxbot), perform rollback-safe updates, rotate sealed secret keys, and disable Thermy or uninstall cleanly.
+description: Run day-2 host lifecycle commands, manage your owner profile and password, back up and restore PostgreSQL (including thermy_fxbot), perform updates with honest rollback and runner steps, rotate sealed secret keys, and disable Thermy or uninstall cleanly.
 diataxis: how-to
 ---
 
@@ -59,25 +59,89 @@ sudo thermite restore --in /var/lib/thermite/backups/manual-backup.sql.gz
 1. Confirm `thermite restore` exits with `0` and prints `restore complete from ... (and ...thermy.sql.gz)` when a companion dump was present.
 2. Start Control (`sudo thermite up`), sign in, and compare a known run's baseline, verdicts, and Knowledge items against your inventory before reconnecting runners.
 
-## Update Control with automatic rollback
+## Manage your owner profile and password (`#/profile`)
 
-`thermite update [version]` automates safe upgrades without leaving Control half-updated:
+Open **Profile** (`#/profile`) from the bottom-left account menu in an interactive owner browser session (Bearer tokens cannot call `/v1/auth/profile` or `/v1/auth/password`):
+
+- **Profile details:** Upload or remove an avatar photo (PNG, JPEG, or WebP up to `10 MiB`, center-cropped to `160×160`), change your display name (up to `80` chars), or update your sign-in username (`[A-Za-z0-9._-]+`, up to `64` chars).
+- **Rotate owner password:** Enter your current password and a new password (`>= 8` characters), then click **Update password** (`POST /v1/auth/password`). Rotating the password automatically signs out all other active browser sessions and emits an `auth.password_change` entry in `thermite_audit`.
+
+> **Forgotten owner password recovery:** Thermite v1 does not currently ship a self-service email reset flow or a built-in `thermite reset-password` CLI command. If you lose the owner password on a self-hosted Control host, either restore a known-good backup (`sudo thermite restore`) or use direct PostgreSQL admin access on the host (`db` service) to clear active sessions and reset the `thermite_owner` row so the onboarding bootstrap flow (`POST /v1/auth/bootstrap`) can create a fresh owner password without wiping campaigns or runs.
+
+## Update Control and runners
+
+### Check release status and update channels (`#/setup/system`)
+
+Open **Setup › System** (`#/setup/system`) and inspect the **Control updates** card (or click **Check now**), or run from the CLI:
+
+```sh
+thermite system updates --json
+```
+
+Control selects its update channel automatically from its running semantic version (`packages/core/src/registries.ts`):
+
+- **`prerelease` channel:** Installs running a prerelease (such as `1.0.0-alpha.0`) or `< 1.0.0` compare against `releases.latest` so the `1.0.0` cutover is detected automatically.
+- **`stable` channel:** Installs on stable `>= 1.0.0` compare strictly against `releases.channels.stable`.
+
+When `offlineMode: true` is active, external release checks pause (`0` outbound calls) while Control still resolves `minRunnerVersion` locally from its bundled `releases.json`.
+
+### Prepare in-flight runs before restarting
+
+Before running `thermite update` or `thermite down`:
+
+1. Pause active runs (`thermite runs pause <runId>`) or wait for active Judge evaluation blocks to finish so measurements are not aborted mid-block.
+2. Runners stay running independently and automatically reconnect to NATS JetStream once Control restarts.
+
+### Update a `setup.sh` host stack (`thermite update`)
 
 ```sh
 # Update to a pinned release tag (or omit the tag to re-pull the current THERMITE_IMAGE)
 sudo thermite update v1.0.1
 ```
 
-What `thermite update` does:
+What `thermite update` (`deploy/thermite`) does:
 
 1. Runs an automatic pre-update backup to `/var/lib/thermite/backups/pre-update-<timestamp>.sql.gz` (plus `.thermy.sql.gz` if `thermy_fxbot` exists).
 2. Atomically updates `THERMITE_IMAGE` in `/opt/thermite/.env`.
 3. Pulls the new `control` image, verifies NATS auth config and `thermy_fxbot` DB readiness, and restarts Compose.
-4. Polls `http://127.0.0.1:<port>/v1/health` (controlled by `THERMITE_HEALTH_TIMEOUT`, default `60s`). If Control does not return `200`, `thermite update` **automatically rolls back `/opt/thermite/.env` and restarts the previous image**.
+4. Polls `http://127.0.0.1:<port>/v1/health` (controlled by `THERMITE_HEALTH_TIMEOUT`, default `60s`). If Control does not return `200`, `thermite update` rolls back `THERMITE_IMAGE` in `/opt/thermite/.env` and restarts the previous image.
+
+> **Warning — automatic rollback is image-only:** When a post-update health check fails (`deploy/thermite`), `thermite update` reverts **`THERMITE_IMAGE` only** — it does **not** automatically restore `/var/lib/thermite/backups/pre-update-<timestamp>.sql.gz`. If the newer Control image applied forward-only PostgreSQL migrations before failing health checks, you must manually restore that pre-update backup (`sudo thermite restore --in /var/lib/thermite/backups/pre-update-<timestamp>.sql.gz`) before starting the older image.
+
+### Upgrade the host CLI (`/opt/thermite/app`), local runner, and remote runners
+
+`thermite update` updates only the `control` container image — it does **not** overwrite the host Node bundle at `/opt/thermite/app` or restart `thermite-runner.service`.
+
+After updating Control, inspect `thermite system updates --json` for any `outdated` or `incompatible` runners (including the local host runner) and run the printed upgrade command on each runner machine:
+
+```sh
+curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v<controlVersion>
+```
+
+For air-gapped runner hosts, set `THERMITE_SOURCE_DIR=/path/to/thermite` and run `join.sh --upgrade` locally ([operate NATS and air-gapped](operate-nats-and-airgapped.md)).
+
+### Upgrade a custom Docker / Podman Compose stack (without `setup.sh`)
+
+If you run `deploy/compose.yaml` directly without the `/usr/local/bin/thermite` host wrapper:
+
+```sh
+# 1. Back up both databases first (thermite and thermy_fxbot if enabled)
+docker compose -f deploy/compose.yaml exec -T db pg_dump -U thermite thermite | gzip > pre-update.sql.gz
+docker compose -f deploy/compose.yaml exec -T db pg_dump -U thermite --clean --if-exists thermy_fxbot | gzip > pre-update.thermy.sql.gz
+
+# 2. Update THERMITE_IMAGE in .env to the target release tag or digest, then pull and recreate
+docker compose -f deploy/compose.yaml pull control
+docker compose -f deploy/compose.yaml up -d --no-build control
+
+# 3. Verify health
+curl -fsS http://127.0.0.1:8800/v1/health
+```
+
+### Migrating from `v0.2.x` to `v1`
+
+Thermite `v1` is a cleanroom architecture built on PostgreSQL 18 and NATS JetStream (retiring `v0.2` SQLite state and the `rig` model). There is **no in-place `v0.2.x → v1` database migration**: install `v1` on a fresh host or volumes, re-enroll runners with `join.sh`, and port existing campaign manifests to `v1` `thermite.yaml` ([Campaign YAML reference](../reference/campaign-yaml.md)).
 
 Because the Control container never mounts the host Docker/Podman socket, host `systemd` (`thermite-control.path` → `thermite-control.service`) watches `/var/lib/thermite/control/requests/*.json` and runs `thermite apply` for allowlisted host actions (`update`, `backup`, `enroll-local-runner`), isolating each request into root-owned `0700` `processed/` before parsing with `O_NOFOLLOW` and writing `0600` JSON receipts to `/var/lib/thermite/control/receipts/`.
-
-To check whether connected runners also need an upgrade after updating Control, run `thermite system updates --json` and follow any printed `join.sh --upgrade --version v<controlVersion>` command.
 
 ## Rotate the sealed secret master key
 
@@ -94,7 +158,7 @@ sudo thermite rotate-key --force
 sudo thermite down && sudo thermite up
 ```
 
-After restarting, re-save your model provider keys and Git credentials in **Setup › Providers** and **Setup › Git**, then verify each connection with **Test**.
+After restarting, re-save your model provider keys and Git credentials in **Setup › Providers** and **Setup › Git & Sync**, then verify each connection with **Test**.
 
 ## Run Control without Thermy (`--no-thermy`)
 

@@ -70,6 +70,47 @@ Core KB search uses PostgreSQL 18 full-text search and `pg_trgm` with zero exter
 
 See [`plugins/knowledge-semantic/README.md`](../../plugins/knowledge-semantic/README.md) and [`plugins/knowledge-ingest-pdf/README.md`](../../plugins/knowledge-ingest-pdf/README.md) for full plugin settings.
 
+## Walkthrough: Literature review with `research` mode and `knowledge-ingest-pdf`
+
+You can run structured literature reviews over local PDFs, clinical/policy briefs, or archived web papers with strict quote provenance and optional zero-cloud data privacy:
+
+1. **Install `knowledge-ingest-pdf`:** Enable **PDF Ingestion** under **Setup › Plugins** (`thermite plugins install --source knowledge-ingest-pdf`).
+2. **Create a collection and upload source documents:** Open **Knowledge** (`#/knowledge`), create a shared collection (for example `policy-lit-review`), and upload `.pdf`, `.docx`, or `.html` papers via the **Knowledge** toolbar (or `thermite kb item-upload`). Each file is extracted in a bounded isolated process and stored as searchable text with full provenance metadata.
+3. **Launch a `research` campaign:** Research runs execute directly on Control (no GPU runner required). Attach your collection under `knowledge.readable_collections`, define your thesis and concrete `questions` with target grades (`solid`, `thorough`, or `verified`), and set an explicit spend cap:
+
+```yaml thermite-validate
+name: policy-lit-review
+mode: research
+objective: Synthesize empirical evidence on hospital readmission reduction interventions across uploaded trial PDFs.
+thesis: Transitional care nurse follow-up within 7 days reduces 30-day readmissions more consistently than automated SMS reminders.
+questions:
+  - id: q_effect_size
+    text: What 30-day readmission effect sizes and confidence intervals do randomized trials report?
+    kind: question
+    target_grade: thorough
+  - id: q_null_findings
+    text: Which studies report null or contradictory effects, and under what sample constraints?
+    kind: claim
+    target_grade: verified
+knowledge:
+  readable_collections:
+    - col_policy_lit_review
+limits:
+  max_spend_usd: 10
+```
+
+4. **Review verified quote provenance and null findings:** In `research` mode, claims count toward grades only when verbatim quotes verify against archived primary sources, and contradictory or null results are recorded alongside supporting evidence in the Run Workspace **Journal** and campaign Knowledge collection. If a worker proposes a follow-up question (`research_question_proposal`), approve or dismiss it from its inline `NeedCard` or **Inbox** ([review attempts, Ideas Queue, and holds](review-attempts-ideas-and-holds.md)).
+
+### Keep restricted documents strictly local-only (zero cloud or web egress)
+
+When working with restricted manuscripts, health records, or confidential policy datasets that must never leave your own hardware:
+
+1. Enable **Fully offline mode** (`offlineMode: true`) in **Setup › System** (`thermite settings update --patch '{"registries":{"offlineMode":true}}'`). Control blocks all `web.*` actions (`403 FORBIDDEN`) and removes external web tools from agents and Thermy.
+2. Leave **Parallel Free MCP** and all external search backends OFF in **Setup › Web**.
+3. Connect only a local inference server (**Ollama**, **llama.cpp**, or **vLLM**) in **Setup › Providers** (and if using `knowledge-semantic`, set `mode: "local"` pointing to a local `/v1/embeddings` endpoint).
+
+See [Operate NATS JetStream and run air-gapped or offline](operate-nats-and-airgapped.md) for the complete outbound host inventory.
+
 ## Configure the bundled `web` plugin
 
 The bundled `web` plugin (`packages/control/src/plugins/web/`) is enabled by default with a privacy-strict baseline:

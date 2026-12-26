@@ -15,21 +15,31 @@ You finish with a running Control instance at `http://127.0.0.1:8800`, ready to 
 - No snap-installed Docker (`setup.sh` rejects `/snap/bin/docker`; it reuses Docker CE or Podman, or installs distro Podman + Compose v2).
 - Credentials for one model provider — an API key (such as Anthropic, OpenAI, or OpenRouter), an OAuth-supported provider account, or a local server such as Ollama on `http://127.0.0.1:11434/v1`.
 
-Check the [release registry](../../releases.json) before running the installer. If you want to build directly from a Git checkout instead of installing a published release, follow [Develop from source](../how-to/develop-from-source.md).
+Check the [changelog](../changelog.md) for current release highlights.
 
-## 1. Run the installer
+> **Evaluating on macOS or without `sudo` / `systemd`?** The production `setup.sh` installer below requires Linux with `systemd`. If you are evaluating on a MacBook or a host where `curl | sudo bash` is restricted, you have two alternatives without modifying host services:
+> - **Zero-container live preview (`npm run dev:portal`):** Clone the repository with Node.js `>= 22.19` and run `npm ci && npm run dev:portal` to launch an in-process PGlite + JetStream playground on `http://127.0.0.1:8800` ([Develop from source](../how-to/develop-from-source.md)).
+> - **Direct Compose stack:** Run `deploy/compose.yaml` (or `deploy/compose.dev.yaml`) directly with Docker Desktop, OrbStack, or Podman — no `setup.sh` or `systemd` required ([Operate NATS and air-gapped](../how-to/operate-nats-and-airgapped.md)).
 
-Run the Linux installer from a shell on your target host:
+## 1. Run the preflight check and installer
+
+To inspect host readiness without modifying anything or using `sudo`, run `--check-only` first:
+
+```sh
+curl -fsSL https://usethermite.com/setup.sh | bash -s -- --check-only
+```
+
+When you are ready to install on your Linux host, run the interactive installer:
 
 ```sh
 curl -fsSL https://usethermite.com/setup.sh | sudo bash
 ```
 
-Before downloading images or writing host files, `setup.sh` runs a non-destructive preflight check and prints the exact install plan: system packages (if Podman needs installation), Node.js (`>= 22.19`, installed under `/opt/thermite/node` if absent), the host CLI/runner bundle (`/opt/thermite/app`), Compose images (`control`, `nats`, `db`), directories (`/etc/thermite`, `/opt/thermite`, `/var/lib/thermite`), `/usr/local/bin/thermite`, and `systemd` units (`thermite.service`, `thermite-control.path`, `thermite-control.service`, and `thermite-runner.service`).
+Before downloading images or writing host files, `setup.sh` prints the exact install plan: system packages (if Podman needs installation), Node.js (`>= 22.19`, installed under `/opt/thermite/node` if absent), the host CLI/runner bundle (`/opt/thermite/app`), Compose images (`control`, `nats`, `db`), directories (`/etc/thermite`, `/opt/thermite`, `/var/lib/thermite`), `/usr/local/bin/thermite`, and `systemd` units (`thermite.service`, `thermite-control.path`, `thermite-control.service`, and `thermite-runner.service`).
 
 Enter `y` to confirm the plan.
 
-> **Tip:** To inspect host readiness without mutating anything first, run `curl -fsSL https://usethermite.com/setup.sh | bash -s -- --check-only`. For unattended installs, pass `-y` (`bash -s -- --yes`). To pass a custom port, container engine, or skip optional components, use `--port <port>`, `--engine docker|podman`, `--no-runner`, or `--no-thermy`. If you prefer letting an AI coding agent run setup, point it at [`agent-setup.txt`](../../agent-setup.txt).
+> **Tip:** For unattended installs, pass `-y` (`bash -s -- --yes`). To customize ports, container engine, or optional components, pass `--port <port>`, `--engine docker|podman`, `--no-runner`, or `--no-thermy`. If you prefer letting an AI coding agent run setup, point it at [`agent-setup.txt`](../../agent-setup.txt).
 
 When `setup.sh` finishes, it prints the local Control URL and the enrollment status of your local host runner.
 

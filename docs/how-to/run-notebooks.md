@@ -54,7 +54,7 @@ thermite notebooks kernel-stop <sessionId> --json
 
 Because Control exposes a standard Jupyter Server REST and WebSocket API (`/v1/plugins/notebooks/jupyter-api`), you can attach local `.ipynb` files in VS Code to any remote Thermite runner:
 
-1. Open **Setup › Access tokens** in Control and create a `PolicyGrant` token with the `operator` profile (or explicit `notebooks:read`, `notebooks:write`, and `notebooks:execute` capabilities).
+1. Open **Setup › Policy & Grants** (`#/setup/tokens`) in Control and create a `PolicyGrant` token with the `operator` profile (or explicit `notebooks:read`, `notebooks:write`, and `notebooks:execute` capabilities) — see [Manage policy tokens and connect MCP clients](manage-tokens-and-mcp.md).
 2. In VS Code with the Jupyter extension installed, open an `.ipynb` file and click **Select Kernel → Select Another Kernel → Existing Jupyter Server**.
 3. Enter your Control Jupyter API URL:
    ```text

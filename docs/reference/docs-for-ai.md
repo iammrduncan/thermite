@@ -13,7 +13,7 @@ Every guide and API page on [usethermite.com](https://usethermite.com/docs/) exp
 | Endpoint | Contents |
 | --- | --- |
 | [`https://usethermite.com/llms.txt`](https://usethermite.com/llms.txt) | Index of documentation and API pages with one-line descriptions. |
-| [`https://usethermite.com/llms-small.txt`](https://usethermite.com/llms-small.txt) | Compact index sized for small context windows. |
+| [`https://usethermite.com/llms-small.txt`](https://usethermite.com/llms-small.txt) | Compact index (`< 150 KiB`, excluding verbose per-endpoint JSON schemas) sized for small context windows. |
 | [`https://usethermite.com/_llms-txt/docs.txt`](https://usethermite.com/_llms-txt/docs.txt) | Concatenated Markdown of all Tutorials, How-to guides, Reference pages, and Explanations. |
 | [`https://usethermite.com/_llms-txt/api.txt`](https://usethermite.com/_llms-txt/api.txt) | Concatenated Markdown of all core actions, input/output schemas, HTTP routes, MCP tool names, CLI invocations, and required capabilities. |
 | [`https://usethermite.com/llms-full.txt`](https://usethermite.com/llms-full.txt) | Complete combined text of both Docs and API collections (**Copy all docs**). |
@@ -39,7 +39,7 @@ Inside Control, Thermy queries canonical documentation locally with **zero netwo
 
 | Tool | Inputs | Behavior and limits |
 | --- | --- | --- |
-| `thermite_docs_search` | `{ query, section?, limit? }` | BM25 search across title, slug, heading path, code identifiers, and chunked body text. `section` filters to `core`, `packages`, `plugins`, or `templates`. `limit` defaults to `5` (max `10`); snippets capped at `350` chars. |
-| `thermite_docs_read` | `{ slug, heading?, offset?, maxChars? }` | Reads a manifest entry by canonical `slug` or backwards-compatible `alias` (e.g. `quickstart`, `api-mcp-cli`, `pkg-runner`), optionally jumping to a heading. Returns `headings[]`, `content`, `nextOffset`, and `truncated`. `maxChars` defaults to `6,000` (clamped `200..12,000`). |
+| `thermite_docs_search` | `{ query, section?, limit? }` | BM25 search across title, slug, heading path, code identifiers, and chunked body text. `section` filters to `core`, `plugins`, or `templates`. `limit` defaults to `5` (max `10`); snippets capped at `350` chars. |
+| `thermite_docs_read` | `{ slug, heading?, offset?, maxChars? }` | Reads a manifest entry by canonical `slug` or backwards-compatible `alias` (e.g. `quickstart`, `architecture`, `api-mcp-cli`, `template-matmul-cpu`), optionally jumping to a heading. Returns `headings[]`, `content`, `nextOffset`, and `truncated`. `maxChars` defaults to `6,000` (clamped `200..12,000`). |
 
 The index builds lazily on first tool invocation (zero boot-time file reads) and strips YAML frontmatter before heading extraction and chunking.

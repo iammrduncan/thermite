@@ -1,0 +1,9 @@
+{
+  "id": "postgres-query-opt",
+  "name": "PostgreSQL Query & Index Optimization",
+  "mode": "hill_climb",
+  "device": "cpu",
+  "categories": ["cpu-systems"],
+  "tags": ["postgres", "sql", "cpu", "backend", "latency"],
+  "summary": "Minimize p99 reporting query latency with strict exact-row parity and spend limits, opening a PR on verified wins."
+}

@@ -80,9 +80,9 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
     ```
   - `--resolve-blocking-needs` clears eligible non-audit `trial_err` blockers while leaving `audit_hold` and `approval` holds untouched.
 
-### Symptom: Lane pauses with `build_loop` or `goal_stalled`, or repeats the same error
+### Symptom: Lane pauses with `worker_blocked`, `build_loop`, or `goal_stalled`, or repeats the same error
 
-- **Cause:** By default Thermite has no automatic pause caps and triggers periodic Teacher rescue after repeated identical preview/build failures. If you configured an explicit `identicalBuildLimit` or `goalStallLimit`, or a command/dependency in `thermite.yaml` is broken, the lane pauses with a `build_loop` or `goal_stalled` Need.
+- **Cause:** By default Thermite imposes zero automatic research pause caps (`limits.*` budgets in `thermite.yaml` such as `limits.max_failed_attempts`, `limits.max_turns`, `limits.max_attempts`, and `limits.max_spend_usd` are strictly opt-in) and instead triggers non-blocking Teacher rescue automatically after 3 identical worker preview errors, 4 non-submitting turns, or 5 identical invalid Judge failures. A lane pauses with `worker_blocked` when a worker explicitly calls `escalate_blocker` for an external dependency/environment/toolchain problem outside `editable_paths` (at 0 Judge jobs wasted), or pauses with `build_loop` / `goal_stalled` if a run-level breaker override (`runs.update_config`) was explicitly enabled and tripped on a broken build/check command. See [Review attempts, Ideas Queue, and holds](review-attempts-ideas-and-holds.md) for all 11 Need kinds.
 - **Fix:**
   1. Inspect the failing command output in **Explorer** (`source:attempt_log run:<runId>`) or on the run's **Live trace** tab.
   2. If the issue is a steering hint, send guidance in the bottom steering composer (or `thermite terminal input --run-id <runId> --data "..."`) and trigger Teacher if needed (`runs.trigger_teacher`).
@@ -137,7 +137,7 @@ Use this symptom-to-fix checklist when a runner fails to join or pass its wall s
 ### Symptom: A Bearer token (even `autonomous_delegate`) receives `403 FORBIDDEN` on provider secret or Git credential routes
 
 - **Cause:** By design, routes that ingest, rotate, test, or delete owner credentials or sealed provider/Git secrets require an interactive owner browser session (`isOwnerSessionAuth`) and reject Bearer tokens.
-- **Fix:** Perform provider key rotation, endpoint edits (`PATCH /v1/providers/:providerId/endpoint`), OAuth sign-in, and Git credential management from an interactive owner browser session under **Setup › Providers** or **Setup › Git**. See [Security and isolation](../explanation/security-and-isolation.md).
+- **Fix:** Perform provider key rotation, endpoint edits (`PATCH /v1/providers/:providerId/endpoint`), OAuth sign-in, and Git credential management from an interactive owner browser session under **Setup › Providers** or **Setup › Git & Sync** (`#/setup/git`). See [Security and isolation](../explanation/security-and-isolation.md).
 
 ## Verify recovery
 

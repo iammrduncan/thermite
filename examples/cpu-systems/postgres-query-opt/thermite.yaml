@@ -1,0 +1,31 @@
+name: postgres-query-opt
+mode: hill_climb
+device: cpu
+editable_paths:
+  - sql/report_query.sql
+  - sql/indexes.sql
+run: python3 bench/run_bench.py --scale {scale} --out {out}/res.json
+check: python3 bench/check_parity.py {out}/res.json
+cases:
+  small: { scale: 10000 }
+  large: { scale: 100000 }
+  held: { scale: 50000, hidden: true }
+score:
+  metric: p99_ms
+  direction: min
+  min_effect: 0.03
+secondary_metrics:
+  - metric: shared_blks_read
+    direction: min
+guards:
+  - metric: row_mismatch_count
+    op: "=="
+    value: 0
+    label: "Exact result parity"
+limits:
+  timeout_ms: 120000
+  max_spend_usd: 15
+git:
+  on_champion: pr
+  branch: thermite/postgres-query-opt
+  base: main

@@ -8,7 +8,7 @@ In this tutorial you run Thermite's pre-bundled CPU matrix-multiplication sample
 
 Complete [Install Thermite](install.md) first so Control, your local CPU runner, and at least one connected model provider are online.
 
-> **Cost note:** Launching a live campaign makes LLM calls through your connected provider (which may incur provider charges unless you connected a local model such as Ollama). Decide when you want to pause the run before launching.
+> **Cost note:** Launching a live campaign makes LLM calls through your connected provider (which may incur provider charges unless you connected a local model such as Ollama). Thermite imposes **zero hidden default spend caps** — pause the run when finished, or set an explicit budget (`limits.max_spend_usd`) in **`⋯ → Config`** or `thermite.yaml` before leaving a campaign running unattended.
 
 ## 1. Launch the bundled sample
 
@@ -17,9 +17,11 @@ On Onboarding Step 3 (**Start your first campaign**):
 1. Confirm your local CPU runner is online and the default compute slice is selected.
 2. Click **Launch matmul-cpu sample**.
 
-Control creates a `hill_climb` campaign backed by its pre-bundled JavaScript repository (`src/matmul.mjs` contains the naive `i-j-k` baseline kernel; `bench.mjs` and `check.mjs` stay outside the worker's editable path), starts the run, and opens the Run Workspace (`#/runs/<runId>`).
+Control creates a `hill_climb` campaign backed by its pre-bundled **JavaScript** repository (`editable_paths: ["src/matmul.mjs"]` — the naive `i-j-k` baseline kernel in `src/matmul.mjs` is worker-editable while `bench.mjs` and `check.mjs` stay outside `editable_paths` with `max_err <= 1e-9`), starts the run, and opens the Run Workspace (`#/runs/<runId>`).
 
-*(If you skipped onboarding earlier, you can fetch the same sample YAML via `thermite samples matmul-cpu` or start from the `matmul-cpu` template in **Campaigns › New campaign**.)*
+> Note: This onboarding sample uses Node.js (`src/matmul.mjs`, `max_err <= 1e-9`) so it runs immediately with zero C compiler setup. The separate native C template at [`examples/cpu-systems/matmul-cpu/thermite.yaml`](../../examples/cpu-systems/matmul-cpu/thermite.yaml) optimizes `src/matmul.c` (`max_abs_err <= 1e-5`) with `cc -O3`.
+
+*(If you skipped onboarding earlier, you can fetch this JavaScript sample YAML via `thermite samples matmul-cpu` after setting `THERMITE_TOKEN`, or start from any template in **Campaigns › New campaign**.)*
 
 ## 2. Read the baseline `time_ms`
 

@@ -41,6 +41,17 @@ flowchart LR
   R2 -.->|"Scoped thm_git_* fetch"| GIT
 ```
 
+## Roles: Thermy vs. Worker vs. Teacher vs. Judge
+
+Thermite splits operator assistance, candidate authoring, strategic advice, and scoring into four distinct roles with enforced boundaries:
+
+| Role | Job | Can edit repo code? | Can judge or promote? | Where it runs |
+| --- | --- | --- | --- | --- |
+| **Thermy** | Built-in operator copilot across Home, Inbox, `⌘J`, and Campaign Setup; inspects live runs, answers docs questions offline, drafts manifests, and opens UI screens under `callerGrant ∩ thermyGrant`. | No | No *(cannot self-approve actions)* | Control (`thermy` bundled plugin) |
+| **Worker** | Proposes code edits (within `editable_paths`) or research findings in an isolated lane worktree, runs previews, and submits attempts; structurally blocked (`403`) from Control Door. | Yes (`editable_paths` only) | No | Control harness + runner wall |
+| **Teacher** | Strategic advisor triggered periodically, on demand, or on worker research requests/stagnation; consults KB/web and writes directives or `research/*.md` notes without touching candidate files. | No | No | Control advisor loop |
+| **Judge** | Independent deterministic/statistical evaluator (plus read-only **Auditor** / **Reviewer**) running read-only snapshots, held-out suites, A/A calibration, and interleaved A/B + B/A blocks. | No | **Yes** *(sole authority on verdicts & promotion)* | Control + isolated runner wall |
+
 ## Central Control plane vs. thin hardware runners
 
 In Thermite v1, a **run** owns its agents, model configuration, campaign snapshot, and compute share, while **machines and devices** (`machine › device`) form a shared hardware pool.
@@ -85,7 +96,7 @@ Thermite never stops a campaign behind your back with a hidden default turn, att
 
 1. **The campaign mode's completion rule is satisfied** (for example, all `goal` checks pass, a `hill_climb` `score.target` is met, or `research` questions reach their target grades), decided strictly by Control — never by a worker claiming it is done.
 2. **An explicit user-configured budget** (`limits.max_turns`, `limits.max_attempts`, `limits.max_duration_ms`, `limits.max_spend_usd`, or `limits.max_failed_attempts`) is reached.
-3. **A safety circuit breaker intervenes** — such as repeated runner infrastructure crashes (`infra_paused`), an Auditor defect/gaming flag (`audit_hold`), or an explicit user-configured `identicalBuildLimit` / `goalStallLimit` — always with a durable Need explaining why.
+3. **A safety circuit breaker intervenes** — such as repeated runner infrastructure crashes (`infra_paused` after `infraCrashLimit`, default `3`), an Auditor defect/gaming flag (`audit_hold`), or a worker escalating an external blocker outside `editable_paths` (`worker_blocked`) — always with a durable Need explaining why.
 
 **The trade-off:** When running against paid model APIs, you are responsible for setting `limits.max_spend_usd` or `limits.max_duration_ms` whenever you want an unattended spend ceiling. In exchange, long multi-hour kernel optimizations and deep literature investigations never silently halt halfway through productive work.
 

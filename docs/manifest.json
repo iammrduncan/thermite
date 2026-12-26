@@ -41,7 +41,7 @@
       "slug": "create-a-campaign",
       "aliases": ["your-repository"],
       "title": "Create a Campaign",
-      "description": "Author, validate, and launch a campaign against your own repository using Campaign Setup v3 (Thermy guided, Template + Thermy, or Full Manual) or the CLI.",
+      "description": "Author, validate, and launch a campaign against your own repository using guided, template, or manual setup in the Web UI or via the CLI, including the metric-reporting contract, THERMITE_TOKEN bootstrap, and spend caps.",
       "section": "How-to",
       "repoPath": "docs/how-to/create-a-campaign.md",
       "format": "markdown",
@@ -73,6 +73,30 @@
       "order": 12
     },
     {
+      "slug": "review-attempts-ideas-and-holds",
+      "title": "Review Attempts, Ideas Queue, and Holds",
+      "description": "Inspect attempt diffs, durable logs, artifacts, and Results in the Run Workspace; queue and prioritize ideas in Inspector › Queue; resolve all 11 Need kinds and audit holds; approve promotions; and rejudge or invalidate verdicts.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/review-attempts-ideas-and-holds.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/review-attempts-ideas-and-holds",
+      "order": 13
+    },
+    {
+      "slug": "connect-git-and-deliver-champions",
+      "title": "Connect Git Repositories and Deliver Champions",
+      "description": "Configure sealed SSH deploy keys and HTTPS PATs in Setup › Git & Sync for GitHub, GitLab Enterprise, and Gitea; understand PR token requirements, read-only Git mirrors, git.onChampion modes, thermite pull bundles, and complete non-AI and RAG PR workflows.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/connect-git-and-deliver-champions.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/connect-git-and-deliver-champions",
+      "order": 14
+    },
+    {
       "slug": "add-a-runner",
       "aliases": ["pkg-runner"],
       "title": "Add a Runner",
@@ -82,7 +106,19 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/add-a-runner",
-      "order": 13
+      "order": 15
+    },
+    {
+      "slug": "allocate-compute-and-gpu-pools",
+      "title": "Allocate Compute, Pin GPUs, and Tune Multi-Lane Pools",
+      "description": "Configure ResourceAllocationPicker, multi-machine scheduling, fractional GPU shares, exclusive GPU and physical testbench pinning, YAML-to-API field mappings, role-scoped pools, noise-free benchmarking, container wall limits, and the local host runner.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/allocate-compute-and-gpu-pools.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/allocate-compute-and-gpu-pools",
+      "order": 16
     },
     {
       "slug": "configure-models-and-providers",
@@ -94,7 +130,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/configure-models-and-providers",
-      "order": 14
+      "order": 17
     },
     {
       "slug": "configure-runtimes-and-artifacts",
@@ -105,7 +141,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/configure-runtimes-and-artifacts",
-      "order": 15
+      "order": 18
     },
     {
       "slug": "use-knowledge-and-web-research",
@@ -116,7 +152,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/use-knowledge-and-web-research",
-      "order": 16
+      "order": 19
     },
     {
       "slug": "explore-logs-and-dashboards",
@@ -127,7 +163,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/explore-logs-and-dashboards",
-      "order": 17
+      "order": 20
     },
     {
       "slug": "run-notebooks",
@@ -138,7 +174,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/run-notebooks",
-      "order": 18
+      "order": 21
     },
     {
       "slug": "manage-plugins-and-themes",
@@ -150,7 +186,19 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/manage-plugins-and-themes",
-      "order": 19
+      "order": 22
+    },
+    {
+      "slug": "use-cloud-and-hardware-plugins",
+      "title": "Use Optional Cloud, Hardware, Networking, and Extension Plugins",
+      "description": "Install and operate optional compute (compute-ssh, compute-runpod), GPU device (device-rocm, device-vulkan), ML weight caching (machinelearning-models), networking (p2p-webrtc, net-wireguard), and agent/KB plugins (skills-mcp, knowledge-ingest-pdf), plus current platform and HPC boundaries.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/use-cloud-and-hardware-plugins.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/use-cloud-and-hardware-plugins",
+      "order": 23
     },
     {
       "slug": "author-a-plugin",
@@ -161,19 +209,43 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/author-a-plugin",
-      "order": 20
+      "order": 24
+    },
+    {
+      "slug": "manage-tokens-and-mcp",
+      "title": "Manage Policy Tokens and Connect MCP Clients",
+      "description": "Mint scoped PolicyGrant tokens in Setup › Policy & Grants, bootstrap THERMITE_TOKEN for the CLI, wire Claude Code, Cursor, Codex, and Antigravity to POST /mcp, audit and revoke grants, and respect the owner-session credential boundary.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/manage-tokens-and-mcp.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/manage-tokens-and-mcp",
+      "order": 25
+    },
+    {
+      "slug": "operate-nats-and-airgapped",
+      "title": "Operate NATS JetStream and Run Air-Gapped or Offline",
+      "description": "Inspect and tune NATS JetStream streams in Setup › NATS Bus, route runners over the WSS /nats proxy, enable offlineMode, audit every outbound host, and deploy Control and runners in air-gapped or local-only privacy environments.",
+      "section": "How-to",
+      "thermySection": "core",
+      "repoPath": "docs/how-to/operate-nats-and-airgapped.md",
+      "format": "markdown",
+      "surfaces": ["website", "portal", "thermy"],
+      "websiteSlug": "how-to/operate-nats-and-airgapped",
+      "order": 26
     },
     {
       "slug": "backup-update-and-operate",
       "aliases": ["backup"],
       "title": "Back Up, Update, and Operate Thermite Control",
-      "description": "Run day-2 host lifecycle commands, back up and restore PostgreSQL (including thermy_fxbot), perform rollback-safe updates, rotate sealed secret keys, and disable Thermy or uninstall cleanly.",
+      "description": "Run day-2 host lifecycle commands, manage your owner profile and password, back up and restore PostgreSQL (including thermy_fxbot), perform updates with honest rollback and runner steps, rotate sealed secret keys, and disable Thermy or uninstall cleanly.",
       "section": "How-to",
       "repoPath": "docs/how-to/backup-update-and-operate.md",
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/backup-update-and-operate",
-      "order": 21
+      "order": 27
     },
     {
       "slug": "troubleshoot",
@@ -184,7 +256,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/troubleshoot",
-      "order": 22
+      "order": 28
     },
     {
       "slug": "develop-from-source",
@@ -196,7 +268,7 @@
       "format": "markdown",
       "surfaces": ["website", "portal", "thermy"],
       "websiteSlug": "how-to/develop-from-source",
-      "order": 23
+      "order": 29
     },
     {
       "slug": "campaign-yaml",
@@ -616,6 +688,16 @@
       "format": "yaml",
       "surfaces": ["thermy"],
       "order": 97
+    },
+    {
+      "slug": "template-postgres-query-opt",
+      "title": "Template: PostgreSQL Query & Index Optimization (hill_climb)",
+      "section": "Templates",
+      "thermySection": "templates",
+      "repoPath": "examples/cpu-systems/postgres-query-opt/thermite.yaml",
+      "format": "yaml",
+      "surfaces": ["thermy"],
+      "order": 98
     }
   ]
 }
