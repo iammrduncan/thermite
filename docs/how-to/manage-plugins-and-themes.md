@@ -64,6 +64,8 @@ Thermite ships **Thermite (Default)** (warm flame accents paired with Blue Flame
 - `theme-slate` — neutral cool blue-slate Light and Dark palette.
 - `theme-high-contrast` — WCAG AAA high-contrast tokens (intentionally locks opaque surfaces even when `Glass` is selected).
 
+A theme can also run JavaScript in your browser to draw behind the app. **Setup › Appearance** marks such a theme **Canvas / GPU effect**. The effect uses the GPU of the machine showing the page: pick another theme while a run measures on that same machine. None of the bundled themes do this.
+
 To activate a bundled theme:
 
 1. In **Setup › Appearance**, locate the theme card and click **Install & apply** (or **Apply** if already installed).

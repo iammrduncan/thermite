@@ -279,6 +279,13 @@ describe("ui-feedback-20261220 Batch 2 ui-views: Appearance, Avatar Studio, Floa
       "cat",
     );
 
+    // A theme that runs browser JavaScript says so on its card; a CSS-only one does not.
+    assert.equal(setupMod.formatThemeTraits({ label: "Slate" }), "Light & Dark");
+    assert.equal(
+      setupMod.formatThemeTraits({ label: "Black Glass", modes: ["dark"], gpuEffect: true }),
+      "Dark only · Canvas / GPU effect",
+    );
+
     // Source verification: Warm Orange swatches preserved, settings.update merges theme, LookEditor + setThermyAvatarLook wired
     const setupSrc = readSrc("src/app/SetupView.tsx");
     assert.match(setupSrc, /#b83c0a/);

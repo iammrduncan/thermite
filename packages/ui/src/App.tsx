@@ -760,12 +760,18 @@ export function App() {
             : entry;
           everLoadedEntries.current.add(entry);
           loads.push(
-            loadModule(moduleUrl).catch((err) => {
-              if (activePluginUi.current.get(name) === entry) {
-                activePluginUi.current.delete(name);
-              }
-              console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
-            }),
+            loadModule(moduleUrl).then(
+              () => {
+                // Disabled while the module was still loading: undo what it just registered.
+                if (!activePluginUi.current.has(name)) unregisterPlugin(name);
+              },
+              (err) => {
+                if (activePluginUi.current.get(name) === entry) {
+                  activePluginUi.current.delete(name);
+                }
+                console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
+              },
+            ),
           );
         }
         if (loads.length > 0) {

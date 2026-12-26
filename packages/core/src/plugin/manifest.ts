@@ -61,6 +61,10 @@ export const ThemeMetaSchema = z
       .optional()
       .describe("Preview color swatches for the theme picker."),
     author: z.string().trim().min(1).max(80).optional().describe("Theme author or attribution."),
+    gpuEffect: z
+      .boolean()
+      .optional()
+      .describe("True when the theme also draws a canvas or GPU effect with browser JavaScript."),
   })
   .describe("Theme plugin display metadata.");
 export type ThemeMeta = z.infer<typeof ThemeMetaSchema>;
@@ -94,6 +98,8 @@ const thermiteExt = z
     provides: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
     defaultEnabled: optB,
     core: optB,
+    /** `false`: the plugin stores nothing, so Control creates no `plugin_<name>` schema for it. */
+    database: optB,
     ui: z.union([relPath, PluginUiSchema]).optional(),
     theme: ThemeMetaSchema.optional(),
     settings: z.array(setting).optional(),

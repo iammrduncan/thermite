@@ -1098,7 +1098,13 @@ export async function loadPluginFromDisk(
     settings,
     secrets,
   });
-  const pluginSql = sql.begin && sql.unsafe ? await createPluginSql(sql, manifest.name) : sql;
+  // `database: false` leaves `sql` out, so the host's rejecting stub stands in: never the core handle.
+  const pluginSql =
+    diskExt.database === false
+      ? undefined
+      : sql.begin && sql.unsafe
+        ? await createPluginSql(sql, manifest.name)
+        : sql;
   const pluginSecrets = secrets.forPlugin(manifest.name);
   const pluginSettings = toPluginStringSettings(sealed.publicSettings);
   const log = onLog
@@ -1110,7 +1116,7 @@ export async function loadPluginFromDisk(
     await pluginHost.load({
       manifest,
       setup,
-      sql: pluginSql,
+      ...(pluginSql ? { sql: pluginSql } : {}),
       secrets: pluginSecrets,
       settings: pluginSettings,
       ...(log ? { log } : {}),

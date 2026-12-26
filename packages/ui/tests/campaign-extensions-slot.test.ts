@@ -212,6 +212,28 @@ describe("Wave C REQ-103: 12th plugin UI slot campaign.advanced.section & extens
     assert.equal(pluginBridgeMod.getSlots("campaign.advanced.section").length, 0);
   });
 
+  it("unregisterPlugin runs a plugin's cleanups once, past a faulty one, and leaves other plugins alone", (t) => {
+    const errors = t.mock.method(console, "error", () => {});
+    const ran: string[] = [];
+    const { registerCleanup, unregisterPlugin } = pluginBridgeMod;
+    registerCleanup("temp-ext", () => {
+      ran.push("faulty");
+      throw new Error("boom");
+    });
+    registerCleanup("temp-ext", () => ran.push("second"));
+    registerCleanup("temp-ext", () => ran.push("undone"))();
+    registerCleanup("other-ext", () => ran.push("other"));
+
+    unregisterPlugin("temp-ext");
+    assert.deepEqual(ran, ["faulty", "second"]);
+    assert.equal(errors.mock.callCount(), 1);
+
+    unregisterPlugin("temp-ext");
+    assert.equal(ran.length, 2, "a second disable must not run them again");
+    unregisterPlugin("other-ext");
+    assert.deepEqual(ran, ["faulty", "second", "other"]);
+  });
+
   it("serializes campaign extensions into thermite.yaml across all 3 modes when overridden and omits them when inheriting defaults", () => {
     const modeDrafts = [
       {

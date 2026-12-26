@@ -216,6 +216,11 @@ function isDefaultThermyLook(look: AvatarLook): boolean {
   );
 }
 
+export function formatThemeTraits(theme?: Api.ThemeMeta): string {
+  const modes = formatThemeModes(theme?.modes);
+  return theme?.gpuEffect ? `${modes} · Canvas / GPU effect` : modes;
+}
+
 function formatThemeModes(modes?: readonly ("light" | "dark")[]): string {
   if (!modes || modes.length === 0 || (modes.includes("light") && modes.includes("dark"))) {
     return "Light & Dark";
@@ -4239,7 +4244,7 @@ export function AppearanceTab({
       <P.Separator />
       <M.Group
         title="Color theme"
-        about="Workspace color palette applied across all browsers and Docs & API. Theme plugins are pure CSS tokens with zero JavaScript."
+        about="Workspace color palette applied across all browsers and Docs & API. Theme plugins are CSS tokens; one marked Canvas / GPU effect also runs JavaScript in your browser to draw behind the app."
       >
         {view.loading ? (
           <M.Loading what="Loading themes" />
@@ -4325,7 +4330,7 @@ export function AppearanceTab({
                     <div className="flex items-center justify-between gap-2">
                       <ThemeSwatches swatches={swatches} />
                       <span className="text-[11px] text-quiet">
-                        {applyingSlug === p.name ? "Applying..." : formatThemeModes(p.theme?.modes)}
+                        {applyingSlug === p.name ? "Applying..." : formatThemeTraits(p.theme)}
                       </span>
                     </div>
                   </button>
@@ -4366,7 +4371,7 @@ export function AppearanceTab({
                           <div className="flex flex-col gap-1">
                             <ThemeSwatches swatches={swatches} />
                             <span className="whitespace-nowrap text-[11px] text-quiet">
-                              {formatThemeModes(a.theme?.modes)}
+                              {formatThemeTraits(a.theme)}
                             </span>
                           </div>
                           <P.Button

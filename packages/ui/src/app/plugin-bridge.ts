@@ -403,6 +403,8 @@ export interface ThermitePluginRuntime {
   registerSlot(spec: PluginSlotSpec): () => void;
   unregisterSlot(id: string): void;
   unregisterPlugin(pluginName: string): void;
+  /** Runs `cleanup` once when the plugin is disabled, updated or uninstalled. Returns an undo. */
+  registerCleanup(pluginName: string, cleanup: () => void): () => void;
   getSlots(slot?: PluginSlotName): readonly PluginSlotSpec[];
   usePluginSlots(slot: PluginSlotName): readonly PluginSlotSpec[];
   subscribe(listener: () => void): () => void;
@@ -421,6 +423,7 @@ declare global {
 const tabMap = new Map<string, PluginTabSpec>();
 const tabNavOverrides = new Map<string, boolean>();
 const slotMap = new Map<string, PluginSlotSpec>();
+const cleanupMap = new Map<string, Set<() => void>>();
 const listeners = new Set<() => void>();
 const emptySlots: readonly PluginSlotSpec[] = Object.freeze([]);
 let snapshot: readonly PluginTabSpec[] = Object.freeze([]);
@@ -763,7 +766,26 @@ export function registerSlot(spec: PluginSlotSpec): () => void {
   return () => unregisterSlot(spec.id);
 }
 export const unregisterSlot = (id: string) => void (slotMap.delete(id) && emit());
+export function registerCleanup(pluginName: string, cleanup: () => void): () => void {
+  const cleanups = cleanupMap.get(pluginName) ?? new Set();
+  cleanups.add(cleanup);
+  cleanupMap.set(pluginName, cleanups);
+  return () => void cleanups.delete(cleanup);
+}
+function runCleanups(pluginName: string): void {
+  const cleanups = cleanupMap.get(pluginName);
+  cleanupMap.delete(pluginName);
+  for (const cleanup of cleanups ?? []) {
+    try {
+      cleanup();
+    } catch (err) {
+      // One plugin's faulty cleanup must not stop the rest, or the disable itself.
+      console.error(`Plugin "${pluginName}" cleanup failed:`, err);
+    }
+  }
+}
 export function unregisterPlugin(pluginName: string): void {
+  runCleanups(pluginName);
   let changed = false;
   for (const [id, spec] of [...tabMap.entries()]) {
     if (spec.pluginName === pluginName) {
@@ -1005,6 +1027,7 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     registerSlot,
     unregisterSlot,
     unregisterPlugin,
+    registerCleanup,
     getSlots,
     usePluginSlots,
     subscribe,

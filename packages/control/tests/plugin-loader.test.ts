@@ -173,6 +173,57 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
     }
   });
 
+  test("a plugin with database: false gets no schema and no way to run SQL", async () => {
+    const pluginsDir = await mkdtemp(join(tmpdir(), "thermite-plg-nodb-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const dir = join(pluginsDir, "no-db");
+      await mkdir(dir);
+      await writeFile(
+        join(dir, "plugin.json"),
+        JSON.stringify({
+          name: "no-db",
+          version: "1.0.0",
+          description: "Stores nothing.",
+          extensions: {
+            "com.usethermite": { minThermite: "1.0.0", control: "./index.js", database: false },
+          },
+        }),
+      );
+      await writeFile(
+        join(dir, "index.js"),
+        `export function setup(t) {
+          t.route("GET", "/peek", async () => {
+            const rows = await t.sql\`SELECT name FROM thermite_plugins\`;
+            return { status: 200, body: JSON.stringify(rows) };
+          }, { auth: "public" });
+        }`,
+      );
+      const pluginHost = createPluginHost({
+        thermiteVersion: "1.0.0",
+        callAction: async (name) => assert.fail(`unexpected ${name}`),
+      });
+      await loadPluginFromDisk({
+        pluginsDir,
+        slug: "no-db",
+        sql,
+        secrets: await createSecretsStore(sql, join(pluginsDir, "secret.key")),
+        pluginHost,
+      });
+
+      const schemas = await sql`SELECT nspname FROM pg_namespace WHERE nspname = 'plugin_no_db'`;
+      assert.equal(schemas.length, 0);
+      const route = pluginHost.routes.get("GET /v1/plugins/no-db/peek");
+      assert.ok(route);
+      const req = { query: {}, headers: {} } as Parameters<typeof route.handler>[0];
+      await assert.rejects(async () => route.handler(req), /No SQL configured/);
+    } finally {
+      await sql.end();
+      await rm(pluginsDir, { recursive: true, force: true });
+    }
+  });
+
   test("bootControlRuntime seeds & loads enablePlugins (p2p-webrtc, net-wireguard), serves UI/actions, and cleanly unloads on close()", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "thermite-plg-boot-"));
     const sql = await createTestPgSql();
