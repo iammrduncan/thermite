@@ -2,9 +2,7 @@ import type * as P from "@thermite/core/plugin";
 import { resolveModelFamilyMetadata } from "@thermite/core/providers";
 
 export type SessionRotateReason =
-  | "compaction_thrash"
-  | "compaction_ineffective"
-  | "context_saturated";
+  "compaction_thrash" | "compaction_ineffective" | "context_saturated";
 
 export type SessionContextHealthSnapshot = Readonly<{
   contextWindow: number | null;

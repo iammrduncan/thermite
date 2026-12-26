@@ -111,13 +111,7 @@ export type PoolSlotDeviceCapacity = R<{
 }>;
 
 export type PoolSlotBottleneck =
-  | "gpu"
-  | "cpu"
-  | "memory"
-  | "disk"
-  | "vram"
-  | "runner_cap"
-  | "attached_devices";
+  "gpu" | "cpu" | "memory" | "disk" | "vram" | "runner_cap" | "attached_devices";
 
 export type PoolSlotComputationInput = R<{
   pool: ResourcePoolEntry;

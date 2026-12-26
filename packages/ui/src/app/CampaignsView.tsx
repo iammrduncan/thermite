@@ -480,12 +480,7 @@ export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckSummar
 }
 
 export type GitPreflightDisplayState =
-  | "internal_managed"
-  | "probing"
-  | "remote_push"
-  | "internal_mirror"
-  | "error"
-  | "idle";
+  "internal_managed" | "probing" | "remote_push" | "internal_mirror" | "error" | "idle";
 
 export function resolveGitPreflightState(
   input: Readonly<{

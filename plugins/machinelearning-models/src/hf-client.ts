@@ -15,13 +15,7 @@ export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const MAX_TREE_FILES = 2_000;
 
 export type ModelFormat =
-  | "gguf"
-  | "safetensors"
-  | "mlx"
-  | "tffp6"
-  | "pickle_legacy"
-  | "mixed"
-  | "unknown";
+  "gguf" | "safetensors" | "mlx" | "tffp6" | "pickle_legacy" | "mixed" | "unknown";
 
 export type ResolvedModelFile = Readonly<{
   path: string;

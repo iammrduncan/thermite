@@ -21,11 +21,7 @@ export const DEFAULT_TOOL_OUTPUT_BUFFER_MAX_ENTRIES = 32;
 export const DEFAULT_TOOL_OUTPUT_BUFFER_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_TOOL_OUTPUT_READ_LIMIT = 200;
 export type GuardStopReason =
-  | "turns_limit"
-  | "token_limit"
-  | "wall_limit"
-  | "context_full"
-  | "error";
+  "turns_limit" | "token_limit" | "wall_limit" | "context_full" | "error";
 export type ProviderWaitInfo = Readonly<{ untilIso: string; reason: string }>;
 export type ToolOutputBufferMeta = Readonly<{
   bufferId: string;

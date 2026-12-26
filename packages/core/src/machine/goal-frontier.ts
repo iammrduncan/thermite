@@ -1085,12 +1085,7 @@ export function resolveGoalBaseCommitRef(
 }
 
 export type GoalExecutionBaseSource =
-  | "pinned"
-  | "idea_forced"
-  | "wip_head"
-  | "idea_base"
-  | "frontier"
-  | "epoch_base";
+  "pinned" | "idea_forced" | "wip_head" | "idea_base" | "frontier" | "epoch_base";
 
 export type GoalExecutionBase = Readonly<{
   baseCommitRef: string;

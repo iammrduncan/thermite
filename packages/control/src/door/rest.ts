@@ -154,12 +154,7 @@ export type TestProviderResult = Readonly<{
 }>;
 export type { ResolveProviderHost };
 export type RestNonActionBucket =
-  | "owner_session_credential"
-  | "auth_session"
-  | "transport"
-  | "static_ui"
-  | "meta"
-  | "plugin_mount";
+  "owner_session_credential" | "auth_session" | "transport" | "static_ui" | "meta" | "plugin_mount";
 export type RestNonActionEntry = Readonly<{
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "*";
   path: S;

@@ -20,7 +20,7 @@
   "dependencies": {
     "@thermite/core": "*",
     "node-datachannel": "^0.33.7",
-    "ws": "^8.18.0",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   }
 }

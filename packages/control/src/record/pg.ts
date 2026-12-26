@@ -26,7 +26,7 @@ function wrapPg(raw: PgQueryable): PluginSql {
   ): Promise<T[]> =>
     Array.from(await raw.unsafe<T[]>(query, params ? ([...params] as PgUnsafeParams) : undefined));
   exec.begin = <T>(fn: (tx: PluginSql) => Promise<T>): Promise<T> =>
-    raw.begin((tx) => fn(wrapPg(tx))) as Promise<T>;
+    (raw as postgres.Sql).begin((tx) => fn(wrapPg(tx))) as Promise<T>;
   return exec;
 }
 

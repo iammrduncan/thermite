@@ -37,7 +37,9 @@ COPY docs/reference ./docs/reference
 COPY docs/explanation ./docs/explanation
 COPY docs/assets/screenshots ./docs/assets/screenshots
 
-RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui
+RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist \
+  && npm run build:ui \
+  && rm -rf packages/*/node_modules
 
 FROM node:22-trixie-slim AS deps
 
@@ -52,7 +54,8 @@ COPY packages/cli/package.json ./packages/cli/
 COPY packages/ui/package.json ./packages/ui/
 COPY packages/design-system/package.json ./packages/design-system/
 
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev \
+  && test -z "$(find packages -maxdepth 2 -name node_modules)"
 
 FROM node:22-trixie-slim AS runtime
 

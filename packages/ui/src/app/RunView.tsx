@@ -503,14 +503,7 @@ export function deltaColorClass(delta: number | undefined, _direction?: "min" | 
 }
 
 export type AttemptStatusFilter =
-  | "all"
-  | "frontier"
-  | "partial"
-  | "failed"
-  | "aborted"
-  | "promoted"
-  | "held"
-  | "regressed";
+  "all" | "frontier" | "partial" | "failed" | "aborted" | "promoted" | "held" | "regressed";
 
 const GOAL_ATTEMPT_FILTERS: readonly { value: AttemptStatusFilter; label: string }[] = [
   { value: "all", label: "All" },

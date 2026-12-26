@@ -14,12 +14,7 @@ export type NotebookCtrlErrorCode =
   | "INTERNAL";
 
 export type NotebookRunnerSessionState =
-  | "starting"
-  | "idle"
-  | "busy"
-  | "restarting"
-  | "stopped"
-  | "disconnected";
+  "starting" | "idle" | "busy" | "restarting" | "stopped" | "disconnected";
 
 export type NotebookAttachRunSpec = R<{
   runId: string;
@@ -172,6 +167,4 @@ export type NotebookSessionStoppedFrame = R<{
 }>;
 
 export type NotebookIoEnvelope =
-  | NotebookJupyterFrame
-  | NotebookKernelTelemetryFrame
-  | NotebookSessionStoppedFrame;
+  NotebookJupyterFrame | NotebookKernelTelemetryFrame | NotebookSessionStoppedFrame;

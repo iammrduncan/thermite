@@ -23,6 +23,6 @@
     "@nats-io/nkeys": "^2.1.0",
     "@nats-io/transport-node": "^3.5.0",
     "@thermite/core": "*",
-    "ws": "^8.23.1"
+    "ws": "^8.23.4"
   }
 }

@@ -6,8 +6,7 @@ type Lim1 = { memoryMb: number; diskMb: number; cpuCores?: number };
 export type ZoneLimits = Lim1 & { maxProcs?: number; timeoutMs?: number };
 export type ReadOnlyMountKind = "bind" | "volume";
 export type ReadOnlyMount =
-  | string
-  | Readonly<{ kind?: ReadOnlyMountKind; source: string; target: string }>;
+  string | Readonly<{ kind?: ReadOnlyMountKind; source: string; target: string }>;
 export const SAFE_BUILD_CACHE_VOLUME_RE = /^thermite-bcache-[a-z0-9][a-z0-9._-]{0,111}$/;
 export function isSafeBuildCacheVolumeName(name: string): boolean {
   return typeof name === "string" && !name.includes("..") && SAFE_BUILD_CACHE_VOLUME_RE.test(name);

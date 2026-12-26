@@ -220,6 +220,9 @@ export default defineConfig({
   site,
   outDir: "../../out",
   trailingSlash: "always",
+  // Keep Starlight <=0.42 specificity so docs.css overrides of third-party unlayered
+  // plugin styles (e.g. starlight-page-actions PageTitle) keep winning at 390px.
+  scopedStyleStrategy: "where",
   integrations: [
     starlight({
       title: "Thermite",

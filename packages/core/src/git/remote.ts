@@ -13,8 +13,7 @@ export type ParsedGitRemote = Readonly<{
 }>;
 
 export type ValidateGitRemoteResult =
-  | Readonly<{ ok: true; parsed: ParsedGitRemote }>
-  | Readonly<{ ok: false; error: string }>;
+  Readonly<{ ok: true; parsed: ParsedGitRemote }> | Readonly<{ ok: false; error: string }>;
 
 export type GitCredentialSummary = Readonly<{
   id: string;

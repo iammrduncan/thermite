@@ -348,10 +348,7 @@ type Camp1 = {
 export type CampaignPlugin = IdVer &
   R<Camp1 & { summarizeRun(ctx: CampaignSummaryContext): CampaignProgress | P<CampaignProgress> }>;
 export type PluginEndpointAuth =
-  | "public"
-  | "authenticated"
-  | "owner"
-  | { readonly capability: Capability };
+  "public" | "authenticated" | "owner" | { readonly capability: Capability };
 export type PluginEndpointOptions = R<{
   readonly auth?: PluginEndpointAuth;
   readonly acceptJupyterToken?: boolean;

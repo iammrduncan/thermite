@@ -180,12 +180,7 @@ export type NotebookCtrlErrorCode =
   | "TIMEOUT"
   | "INTERNAL";
 export type NotebookRunnerSessionState =
-  | "starting"
-  | "idle"
-  | "busy"
-  | "restarting"
-  | "stopped"
-  | "disconnected";
+  "starting" | "idle" | "busy" | "restarting" | "stopped" | "disconnected";
 export type NotebookAttachRunSpec = R<{
   runId: string;
   repoId: string;
@@ -327,9 +322,7 @@ export type NotebookSessionStoppedFrame = R<{
   exitCode?: number | null;
 }>;
 export type NotebookIoEnvelope =
-  | NotebookJupyterFrame
-  | NotebookKernelTelemetryFrame
-  | NotebookSessionStoppedFrame;
+  NotebookJupyterFrame | NotebookKernelTelemetryFrame | NotebookSessionStoppedFrame;
 export type NotebookWireChunk = R<{
   v: 1;
   kind: "chunk";

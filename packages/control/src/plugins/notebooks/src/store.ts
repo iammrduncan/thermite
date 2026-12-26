@@ -25,12 +25,7 @@ export type NotebookScope = "workspace" | "run" | "campaign";
 export type NotebookNetworkMode = "offline" | "egress";
 export type NotebookWorkspaceMode = "persistent" | "ephemeral";
 export type KernelSessionState =
-  | "starting"
-  | "idle"
-  | "busy"
-  | "restarting"
-  | "disconnected"
-  | "stopped";
+  "starting" | "idle" | "busy" | "restarting" | "disconnected" | "stopped";
 export type KernelClientKind = "web" | "vscode" | "mcp" | "cli" | "api";
 
 export interface NotebookAttachRun {

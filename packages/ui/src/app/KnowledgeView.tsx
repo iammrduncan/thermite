@@ -41,23 +41,12 @@ import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { useAsync, useForm } from "./ui.tsx";
 
 export type KbScopeSelection =
-  | "all"
-  | "kind:campaign"
-  | "kind:shared"
-  | "kind:private"
-  | `col:${string}`;
+  "all" | "kind:campaign" | "kind:shared" | "kind:private" | `col:${string}`;
 
 export type KbViewMode = "folder" | "doc";
 
 export type KbProducerFilter =
-  | "all"
-  | "owner"
-  | "teacher"
-  | "reviewer"
-  | "auditor"
-  | "worker"
-  | "records"
-  | "thermy";
+  "all" | "owner" | "teacher" | "reviewer" | "auditor" | "worker" | "records" | "thermy";
 
 export const KB_PRODUCER_OPTIONS: readonly { value: KbProducerFilter; label: string }[] = [
   { value: "all", label: "All producers" },

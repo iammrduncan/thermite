@@ -10,12 +10,7 @@ import type {
 
 export type RunMode = "hill_climb" | "goal" | "research";
 export type RunStatus =
-  | "bootstrapping"
-  | "awaiting_confirmation"
-  | "running"
-  | "paused"
-  | "completed"
-  | "closed";
+  "bootstrapping" | "awaiting_confirmation" | "running" | "paused" | "completed" | "closed";
 export type BootstrapStatus = "running" | "proposed" | "confirmed" | "failed";
 export type MetricDirection = "min" | "max";
 export type GuardOp = "<" | "<=" | ">" | ">=" | "==";
@@ -42,19 +37,11 @@ export type RunStartupStage =
   | "ready";
 export type RuntimePrepareStatus = "preparing" | "ready" | "failed";
 export type RuntimePrepareStage =
-  | "prepare_artifacts"
-  | "prepare_image"
-  | "allocate_device"
-  | "verify_wall"
-  | "ready";
+  "prepare_artifacts" | "prepare_image" | "allocate_device" | "verify_wall" | "ready";
 export type ArtifactStorageTarget = "container_volume" | "runner_host";
 export type MachineArtifactSource = "static" | "local" | "cached";
 export type RuntimePrepareArtifactStage =
-  | "pending"
-  | "downloading"
-  | "verifying"
-  | "cached"
-  | "failed";
+  "pending" | "downloading" | "verifying" | "cached" | "failed";
 export type RuntimeMountDeltaKind = "added" | "modified" | "removed";
 export type ModeRuntimePolicy = "none" | "optional" | "required";
 export type ModeRuntimeRequirements = Readonly<{
@@ -92,11 +79,7 @@ export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutab
 export type CampaignRevisionTier = "initial" | "bootstrap" | "runtime" | "scope" | "judge";
 export type EpochBaselineStatus = "pending" | "measured" | "failed";
 export type GoalFrontierStage =
-  | "build_fail"
-  | "build_ok_check_fail"
-  | "check_ok_partial_goals"
-  | "all_det_pass"
-  | "pass";
+  "build_fail" | "build_ok_check_fail" | "check_ok_partial_goals" | "all_det_pass" | "pass";
 export const GOAL_STAGE_RANK: Readonly<Record<GoalFrontierStage, number>> = {
   build_fail: 0,
   build_ok_check_fail: 1,
@@ -128,12 +111,7 @@ export type WorkerResearchRequest = Readonly<{
 }>;
 
 export type LaneWorkingPhase =
-  | "idle"
-  | "working"
-  | "previewing"
-  | "ready"
-  | "blocked"
-  | "awaiting_verdict";
+  "idle" | "working" | "previewing" | "ready" | "blocked" | "awaiting_verdict";
 
 export type SubmissionGateMode = "verified_preview" | "explicit_only";
 

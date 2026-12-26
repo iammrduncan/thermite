@@ -34,23 +34,11 @@ export const EVENT_CATEGORIES: readonly EventCategory[] = [
 export type ThreadTone = "good" | "working" | "needs" | "wrong" | "none";
 export type ThreadTurnKind = "agent" | "operator" | "milestone";
 export type ThreadTurnStatus =
-  | "streaming"
-  | "waiting"
-  | "done"
-  | "error"
-  | "cancelled"
-  | "interrupted";
+  "streaming" | "waiting" | "done" | "error" | "cancelled" | "interrupted";
 export type LaneStatus = "streaming" | "waiting" | "idle";
 export type SseStatus = "connecting" | "open" | "error";
 export type ThreadNoticeKind =
-  | "compacted"
-  | "provider_wait"
-  | "control"
-  | "advisor"
-  | "kb"
-  | "bootstrap"
-  | "error"
-  | "live";
+  "compacted" | "provider_wait" | "control" | "advisor" | "kb" | "bootstrap" | "error" | "live";
 
 export type LiveMessage = R<{
   id?: string | number;
@@ -237,8 +225,7 @@ export type PersistedEventInput =
   | (DomainEvent & R<{ seq?: number; at?: number | string; id?: string }>);
 
 export type SnapshotInput =
-  | readonly LiveMessage[]
-  | R<{ entries?: readonly LiveMessage[]; events?: readonly LiveMessage[] }>;
+  readonly LiveMessage[] | R<{ entries?: readonly LiveMessage[]; events?: readonly LiveMessage[] }>;
 
 export type SelectEventRowsOptions = R<{
   category?: "all" | EventCategory;
