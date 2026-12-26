@@ -16,9 +16,9 @@
   },
   "dependencies": {
     "@thermite/core": "*",
-    "libfx": "0.0.18"
+    "libfx": "0.0.21"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.1"
+    "@electric-sql/pglite": "^0.6.4"
   }
 }

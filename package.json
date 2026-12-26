@@ -38,12 +38,12 @@
     "check": "node scripts/check.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.6",
-    "@types/node": "22.20.5",
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "22.20.8",
     "parse5": "8.1.1",
-    "playwright-core": "1.65.0",
+    "playwright-core": "1.66.1",
     "sharp": "0.35.6",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "optionalDependencies": {
     "node-datachannel": "^0.33.7"
