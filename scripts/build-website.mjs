@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ERGONOMIC_CLI_COMMANDS } from "@thermite/cli";
+import { ERGONOMIC_CLI_COMMANDS, ERGONOMIC_COMMANDS } from "@thermite/cli";
 import { buildApiCatalog, buildOpenApiSpec, EXAMPLES } from "@thermite/control";
 import {
   API_RESOURCE_GROUPS,
@@ -40,7 +40,14 @@ import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
 import { checkWebsite } from "./check-website.mjs";
-import { HOST_WRAPPER_COMMANDS } from "./generate-api-docs.mjs";
+import {
+  HOST_WRAPPER_COMMANDS,
+  JOIN_FLAG_DESCRIPTIONS,
+  JOIN_SH_OPTIONS,
+  resolveCliLayer,
+  SETUP_SH_OPTIONS,
+  THERMITE_RUNNER_OPTIONS,
+} from "./generate-api-docs.mjs";
 
 /** @typedef {import("@thermite/core/api").ActionDef} ActionDef */
 /** @typedef {import("@thermite/core/api").JsonSchema} JsonSchema */
@@ -174,7 +181,6 @@ const HTTP_STATUS_TEXT = {
   204: "No Content",
 };
 
-const HOST_BRIDGE_CMDS = new Set(["status", "up", "down", "logs", "update", "backup", "restore"]);
 const PUBLISHED_ROOT_FILES = new Set([
   "setup.sh",
   "join.sh",
@@ -462,13 +468,6 @@ const FIELD_STRING_HINTS = {
 const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 /** @param {string} s */
 const escCell = (s) => s.replaceAll("|", "\\|").replaceAll("\r", "").replaceAll("\n", " ").trim();
-/** @param {string} cmd */
-const resolveCliLayer = (cmd) =>
-  cmd === "runner"
-    ? "CLI / Daemon"
-    : HOST_BRIDGE_CMDS.has(cmd)
-      ? "CLI / Host"
-      : "CLI (`packages/cli`)";
 /** @param {{ name: string }} a */
 export const actionSlug = (a) => a.name.replaceAll(".", "/").replaceAll("_", "-");
 /** @param {string} key */
@@ -1994,39 +1993,183 @@ function generateApiPages(apiDir, catalog) {
     sidebar: { label: "Overview", order: 0 },
   });
 
-  // 3. `/api/cli/` — ergonomic CLI & host wrapper commands
-  page(
-    "cli",
-    "CLI & Host Commands",
+  // 3. `/api/cli/` — ergonomic CLI, runner join CLI, installer scripts & host wrapper commands
+  page("cli", "CLI & Host Commands", renderCliPageSections(catalog, coreCount, bundledCount), {
+    description:
+      "First-class ergonomic CLI workflows, thermite join / join.sh runner enrollment CLI, setup.sh host installer, thermite-runner daemon flags, and host lifecycle wrapper commands.",
+    sidebar: { label: "CLI & Host Commands", order: 2 },
+  });
+}
+
+/**
+ * Formats a CLI flag schema entry from `@thermite/cli`'s `ERGONOMIC_COMMANDS` for Markdown tables.
+ * @param {string} key
+ * @param {{ type?: string; enum?: readonly unknown[]; items?: { type?: string } }} prop
+ * @returns {{ flag: string; type: string }}
+ */
+function formatErgonomicFlag(key, prop) {
+  const kebab = toKebab(key);
+  if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+    return {
+      flag: `\`--${kebab}\``,
+      type: prop.enum.map((v) => `\`${String(v)}\``).join(" \\| "),
+    };
+  }
+  if (prop.type === "boolean") return { flag: `\`--${kebab}\``, type: "boolean" };
+  if (prop.type === "integer") return { flag: `\`--${kebab}\``, type: "integer" };
+  if (prop.type === "array") {
+    return { flag: `\`--${kebab}\``, type: `${prop.items?.type ?? "string"}[]` };
+  }
+  return { flag: `\`--${kebab}\``, type: prop.type ?? "string" };
+}
+
+/**
+ * Builds the Markdown sections for `/api/cli/` directly from `@thermite/cli` (`ERGONOMIC_COMMANDS`
+ * & `ERGONOMIC_CLI_COMMANDS`) and the shared host/installer definitions in `generate-api-docs.mjs`.
+ * @param {ReturnType<typeof buildApiCatalog>} catalog
+ * @param {number} [coreCount]
+ * @param {number} [bundledCount]
+ * @returns {string[]}
+ */
+export function renderCliPageSections(
+  catalog,
+  coreCount = CORE_ACTIONS.length,
+  bundledCount = BUNDLED_PLUGIN_ACTION_SPECS.length,
+) {
+  const joinCmd = ERGONOMIC_COMMANDS.find((c) => c.path.join(" ") === "join");
+  const joinFlagRows = [
+    "| `<controlUrl>` | positional (direct join) | `THERMITE_URL` | Control base URL (e.g. `https://control.example.com`) when joining with `--token`. |",
+    "| `--token <tok>` | string (global flag) | `THERMITE_JOIN_TOKEN` | Single-use `thm_join_...` token minted by **Compute › Add machine** or `thermite machine token`. Prefer `THERMITE_JOIN_TOKEN` in automation so secrets stay out of `ps` argv. |",
+    ...Object.entries(joinCmd?.flags ?? {}).map(([key, prop]) => {
+      const formatted = formatErgonomicFlag(key, prop);
+      const meta = JOIN_FLAG_DESCRIPTIONS[key];
+      const envCell = meta?.env ? `\`${meta.env}\`` : "—";
+      const desc = meta?.description ?? "Optional CLI flag.";
+      return `| ${formatted.flag} | ${formatted.type} | ${envCell} | ${escCell(desc)} |`;
+    }),
+  ];
+
+  const ergonomicFlagRows = ERGONOMIC_COMMANDS.map((cmd) => {
+    const entries = Object.entries(cmd.flags);
+    const reqSet = new Set(cmd.required ?? []);
+    const flagSummary =
+      entries.length === 0
+        ? "*(no command-specific flags)*"
+        : entries
+            .map(([key, prop]) => {
+              const kebab = toKebab(key);
+              const reqMark = reqSet.has(key) ? " *(required)*" : "";
+              const enumHint =
+                Array.isArray(prop.enum) && prop.enum.length > 0
+                  ? ` (\`${prop.enum.join("|")}\`)`
+                  : prop.type === "boolean"
+                    ? ""
+                    : prop.type === "array"
+                      ? " `...`"
+                      : "";
+              return `\`--${kebab}\`${enumHint}${reqMark}`;
+            })
+            .join(", ");
+    return `| **\`thermite ${cmd.path.join(" ")}\`** | ${flagSummary} |`;
+  });
+
+  return [
+    `In addition to auto-generated commands for all ${catalog.summary.totalActions} default-on actions (${coreCount} Core + ${bundledCount} Bundled Plugins) in the [REST, MCP and CLI reference](/api/), Thermite ships four CLI layers: the unified \`thermite\` CLI (\`packages/cli\`), the runner enrollment CLI (\`thermite join\` / \`thermite pair\` and standalone [join.sh](/join.sh)), the host lifecycle wrapper (\`deploy/thermite\`, installed by [setup.sh](/setup.sh)), and the \`thermite-runner\` daemon binary (\`packages/runner\`). Pass \`--json\` to CLI commands for machine-readable output. See [Authentication & Protocols](/api/authentication-and-protocols/) for \`THERMITE_TOKEN\` setup.`,
+    "## Global flags & environment",
     [
-      `In addition to auto-generated commands for all ${summary.totalActions} default-on actions (${coreCount} Core + ${bundledCount} Bundled Plugins) in the [REST, MCP and CLI reference](/api/), the \`thermite\` CLI (\`packages/cli\`) and the host lifecycle wrapper (\`deploy/thermite\`, installed by [setup.sh](/setup.sh)) ship first-class workflows for campaign authoring, runner enrollment, and day-2 operations. Pass \`--json\` to CLI commands for machine-readable output. See [Authentication & Protocols](/api/authentication-and-protocols/) for \`THERMITE_TOKEN\` setup.`,
-      "## Ergonomic CLI commands",
-      [
-        "| Command | Usage | Layer | Purpose |",
-        "| --- | --- | --- | --- |",
-        ...ERGONOMIC_CLI_COMMANDS.map(
-          (row) =>
-            `| **\`thermite ${row.command}\`** | \`${escCell(row.usage)}\` | ${resolveCliLayer(row.command)} | ${escCell(row.summary)} |`,
-        ),
-      ].join("\n"),
-      "## Host wrapper commands",
-      "Installed to `/usr/local/bin/thermite` on systemd Linux hosts by `/setup.sh`.",
-      [
-        "| Command | Usage | Layer | Purpose |",
-        "| --- | --- | --- | --- |",
-        ...HOST_WRAPPER_COMMANDS.map(
-          (row) =>
-            `| **\`thermite ${row.command}\`** | \`${escCell(row.usage)}\` | ${row.layer} | ${escCell(row.summary)} |`,
-        ),
-      ].join("\n"),
-      "## Dynamic plugin commands",
-      "Run `thermite plugin <group> <action>` (or `thermite plugin list`) to discover and invoke actions from all enabled bundled and optional plugins via Control's live `/v1/catalog.json` (static snapshot at [API Catalog JSON](/api/catalog.json)).",
-    ],
-    {
-      description: "First-class ergonomic CLI workflows and host lifecycle wrapper commands.",
-      sidebar: { label: "CLI & Host Commands", order: 2 },
-    },
-  );
+      "| Flag | Environment Fallback | Purpose |",
+      "| --- | --- | --- |",
+      "| `--url <url>` | `THERMITE_URL` (default `http://127.0.0.1:8800`) | Target Thermite Control base URL. |",
+      "| `--token <token>` | `THERMITE_TOKEN` (API) / `THERMITE_JOIN_TOKEN` (`join`) | Scoped `PolicyGrant` Bearer token for Control actions, or one-time join token for `thermite join`. |",
+      "| `--json` / `--no-json` | — | Emit pure JSON to stdout for scripts and CI pipelines. |",
+      "| `-h`, `--help` | — | Show root, group, or command help (`thermite <command> --help`). |",
+      "| `-v`, `--version` | — | Print the installed Thermite version. |",
+    ].join("\n"),
+    "## Runner join & enrollment CLI",
+    "Enroll Linux (`x86_64`/`arm64`) or macOS Apple Silicon compute runners with `thermite join` (when the CLI is installed), [join.sh](/join.sh) (on fresh machines or for in-place upgrades), or `thermite-runner --auto-join` (in container/cloud pods). See [Add a runner](/docs/how-to/add-a-runner/) for a step-by-step walkthrough.",
+    "### `thermite join` & `thermite pair`",
+    [
+      "```sh",
+      "# 1. Direct enrollment over LAN, VPN, or HTTPS reverse proxy",
+      "thermite join https://control.example.com --token thm_join_example --wall container --name gpu-workstation",
+      "",
+      "# 2. Keep join tokens out of process argv via THERMITE_JOIN_TOKEN",
+      "THERMITE_JOIN_TOKEN=thm_join_example thermite join https://control.example.com --wall container --devices cpu-0,cuda-0",
+      "",
+      "# 3. NAT / P2P / overlay pairing (or shorthand: thermite pair thm_pair_v1_example)",
+      "thermite join --pair thm_pair_v1_example --via auto",
+      "",
+      "# 4. Explicit Tailscale overlay with 0600 auth-key file and ROCm device plugin",
+      "thermite join --pair thm_pair_v1_example --via tailscale --tailscale-auth-key-file /etc/thermite/tailscale.key --device-plugin device-rocm",
+      "```",
+    ].join("\n"),
+    [
+      "| Flag / Argument | Type | Env Fallback | Purpose |",
+      "| --- | --- | --- | --- |",
+      ...joinFlagRows,
+    ].join("\n"),
+    "### Standalone runner bootstrapper (`join.sh`)",
+    "On fresh Linux or macOS machines without `thermite` installed, run [`/join.sh`](/join.sh). It verifies Control reachability (`GET /v1/health`) and token validity (`POST /v1/machines/preflight`) **before** modifying disk or burning the token, installs Node `22.23.4` + the thin runner bundle + `/usr/local/bin/thermite` CLI wrapper, invokes `thermite join`, and installs or restarts `systemd` / `launchd`.",
+    [
+      "```sh",
+      "# Fresh Linux runner (container wall + systemd)",
+      "curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- https://control.example.com --token thm_join_example --wall container --name gpu-workstation",
+      "",
+      "# Fresh macOS Apple Silicon runner (native host wall + launchd)",
+      "curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_example --wall host --name apple-silicon-mac",
+      "",
+      "# Fresh machine across NAT with WebRTC P2P pairing",
+      "curl -fsSL https://usethermite.com/join.sh | sh -s -- --pair thm_pair_v1_example",
+      "",
+      "# Upgrade an already-enrolled runner in place (preserves runner.json/runner.nk; no token needed)",
+      "curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0",
+      "```",
+    ].join("\n"),
+    [
+      "| Option | Purpose |",
+      "| --- | --- |",
+      ...JOIN_SH_OPTIONS.map((opt) => `| ${opt.flag} | ${escCell(opt.description)} |`),
+    ].join("\n"),
+    "### Runner daemon binary (`thermite-runner`)",
+    "For containerized or ephemeral cloud runners (such as RunPod pods using `ghcr.io/iammrduncan/thermite`), boot `thermite-runner` directly with `--auto-join` or `THERMITE_CONTROL_URL` + `THERMITE_JOIN_TOKEN`:",
+    [
+      "| Flag | Environment Variable | Purpose |",
+      "| --- | --- | --- |",
+      ...THERMITE_RUNNER_OPTIONS.map(
+        (opt) => `| ${opt.flag} | ${opt.env} | ${escCell(opt.description)} |`,
+      ),
+    ].join("\n"),
+    "## Ergonomic CLI commands",
+    [
+      "| Command | Usage | Layer | Purpose |",
+      "| --- | --- | --- | --- |",
+      ...ERGONOMIC_CLI_COMMANDS.map(
+        (row) =>
+          `| **\`thermite ${row.command}\`** | \`${escCell(row.usage)}\` | ${resolveCliLayer(row.command)} | ${escCell(row.summary)} |`,
+      ),
+    ].join("\n"),
+    "### Ergonomic command flags",
+    "Generated directly from `ERGONOMIC_COMMANDS` in `@thermite/cli`. Run `thermite <command> --help` for full syntax.",
+    ["| Command | Accepted Flags |", "| --- | --- |", ...ergonomicFlagRows].join("\n"),
+    "## Host wrapper & installer commands",
+    "On systemd Linux hosts, [`/setup.sh`](/setup.sh) installs `deploy/thermite` to `/usr/local/bin/thermite`. It implements Compose lifecycle commands (`up`, `down`, `status`, `logs`, `backup`, `restore`, `update`) and the host-only commands below, while passing `init`, `run`, `join`, `pair`, `leave`, `runner`, `detect-devices`, and all API commands through to the host Node CLI (or Control container).",
+    [
+      "| Command | Usage | Layer | Purpose |",
+      "| --- | --- | --- | --- |",
+      ...HOST_WRAPPER_COMMANDS.map(
+        (row) =>
+          `| **\`thermite ${row.command}\`** | \`${escCell(row.usage)}\` | ${row.layer} | ${escCell(row.summary)} |`,
+      ),
+    ].join("\n"),
+    "### Host installer options (`setup.sh`)",
+    [
+      "| Option | Purpose |",
+      "| --- | --- |",
+      ...SETUP_SH_OPTIONS.map((opt) => `| ${opt.flag} | ${escCell(opt.description)} |`),
+    ].join("\n"),
+    "## Dynamic plugin commands",
+    "Run `thermite plugin list` or `thermite plugin <group> <action>` (or directly `thermite <group> <action>`) to discover and invoke actions from all enabled bundled and optional plugins via Control's live `/v1/catalog.json` (static snapshot at [API Catalog JSON](/api/catalog.json)).",
+  ];
 }
 
 const LLMS_SMALL_FULL_DOC_SLUGS = new Set([

@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ERGONOMIC_CLI_COMMANDS } from "@thermite/cli";
+import { ERGONOMIC_CLI_COMMANDS, ERGONOMIC_COMMANDS } from "@thermite/cli";
 import { buildApiCatalog } from "@thermite/control";
 import { API_RESOURCE_GROUPS, actionInputJsonSchema, CORE_ACTIONS } from "@thermite/core/api";
 import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
@@ -90,6 +90,8 @@ const HOST_BRIDGE_CLI_COMMANDS = new Set([
   "restore",
 ]);
 
+const RUNNER_CLI_COMMANDS = new Set(["join", "pair", "leave", "detect-devices"]);
+
 /**
  * Host-only lifecycle commands provided exclusively by the `deploy/thermite` wrapper
  * installed to `/usr/local/bin/thermite` by `setup.sh`.
@@ -102,6 +104,13 @@ export const HOST_WRAPPER_COMMANDS = [
     layer: "Host (`deploy/thermite`)",
     summary:
       "Atomically process validated JSON control requests (`update`, `backup`, `enroll-local-runner`) in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (`O_NOFOLLOW`; triggered by `thermite-control.path`).",
+  },
+  {
+    command: "mint-local-token",
+    usage: "thermite mint-local-token",
+    layer: "Host (`deploy/thermite`)",
+    summary:
+      "Mint a short-lived single-use local runner join token via Control (`--mint-local-join-token`) for host runner enrollment.",
   },
   {
     command: "rotate-key",
@@ -120,12 +129,221 @@ export const HOST_WRAPPER_COMMANDS = [
 ];
 
 /**
+ * Descriptions and env fallbacks for `thermite join` / `thermite pair` flags (paired with
+ * `ERGONOMIC_COMMANDS` in `@thermite/cli` so every live flag stays documented).
+ * @type {Readonly<Record<string, { env?: string; description: string }>>}
+ */
+export const JOIN_FLAG_DESCRIPTIONS = {
+  name: {
+    description: "Friendly machine label shown in Compute (defaults to the host's hostname).",
+  },
+  configDir: {
+    env: "THERMITE_RUNNER_CONFIG_DIR",
+    description:
+      "Directory for `runner.json` and Ed25519 NKey `runner.nk` (default `~/.config/thermite/runner`; `join.sh` defaults to `/var/lib/thermite/runner`).",
+  },
+  wall: {
+    env: "THERMITE_RUNNER_WALL",
+    description:
+      "Execution isolation wall (`container` for OS-level Podman/Docker isolation on Linux, `host` for native Apple Silicon/MLX or explicit host execution).",
+  },
+  devices: {
+    description:
+      "Optional allowlist of runner-local device IDs to expose (repeatable or comma-separated, e.g. `cpu-0,cuda-0`).",
+  },
+  devicePlugin: {
+    description:
+      "Optional runner hardware device plugin slug to enable (repeatable, e.g. `device-rocm`, `device-vulkan`).",
+  },
+  skipService: {
+    description:
+      "Write `runner.json` and `runner.nk` without generating OS `systemd` or `launchd` service units.",
+  },
+  pair: {
+    env: "THERMITE_PAIR_TOKEN",
+    description:
+      "One-time `thm_pair_v1_...` pairing token for NAT traversal / P2P / overlay enrollment (alternative to `<url> --token`).",
+  },
+  via: {
+    description:
+      "Transport selection order when pairing with `--pair` (`auto` tries Direct → Tailscale/WireGuard → WebRTC P2P).",
+  },
+  signalUrl: {
+    description:
+      "Override the stateless WebRTC signaling server WebSocket URL (default `wss://signal.usethermite.com`).",
+  },
+  turn: {
+    description:
+      "Optional user-controlled TURN server URL (e.g. `turns:turn.example:5349`) for strict symmetric NATs.",
+  },
+  tailscaleAuthKeyFile: {
+    description:
+      "Path to a `0600` file holding a Tailscale auth key when joining with `--via tailscale` (never passed in argv).",
+  },
+};
+
+/**
+ * Standalone `join.sh` runner bootstrapper options (POSIX sh, Linux & macOS).
+ * Kept in lockstep with `join.sh`'s `usage()` block.
+ * @type {readonly { flag: string; description: string }[]}
+ */
+export const JOIN_SH_OPTIONS = [
+  {
+    flag: "`--token <tok>`",
+    description:
+      "One-time join token minted by Control (required without `--pair` or `--upgrade`).",
+  },
+  {
+    flag: "`--pair <tok>`",
+    description:
+      "One-time P2P pairing token (or `THERMITE_PAIR_TOKEN`); pairs with `--via`, `--signal-url`, `--turn`, and `--tailscale-auth-key-file`.",
+  },
+  {
+    flag: "`--via <mode>`",
+    description:
+      "Transport preference for `--pair`: `auto`, `direct`, `tailscale`, `wireguard`, or `webrtc`.",
+  },
+  {
+    flag: "`--signal-url <url>`",
+    description: "Custom WebRTC signaling server URL for `--pair`.",
+  },
+  {
+    flag: "`--turn <url>`",
+    description: "Optional user-owned TURN server URL for symmetric NATs.",
+  },
+  {
+    flag: "`--tailscale-auth-key-file <path>`",
+    description: "`0600` file containing a Tailscale auth key for `--via tailscale`.",
+  },
+  {
+    flag: "`--name <label>`",
+    description: "Friendly machine label in Compute (default: hostname).",
+  },
+  {
+    flag: "`--wall <container|host>`",
+    description: "Execution wall mode (default: `container` on Linux, `host` on macOS).",
+  },
+  {
+    flag: "`--config-dir <dir>`",
+    description:
+      "Directory for `runner.json` and `runner.nk` (default: `/var/lib/thermite/runner`).",
+  },
+  {
+    flag: "`--device-plugin <slug>`",
+    description: "Enable a runner device plugin (repeatable, e.g. `device-rocm`, `device-vulkan`).",
+  },
+  {
+    flag: "`--upgrade`",
+    description:
+      "Upgrade an already-enrolled runner bundle in place (preserves `runner.json`/`runner.nk`; no token required).",
+  },
+  {
+    flag: "`--version <tag>`",
+    description: "Release tag to install or upgrade to (default: `THERMITE_VERSION` or `v1.0.0`).",
+  },
+  {
+    flag: "`--refresh-cli`",
+    description:
+      "Re-install/refresh the thin runner CLI bundle instead of reusing an existing CLI.",
+  },
+  {
+    flag: "`--dry-run`",
+    description: "Print preflight and join/upgrade plan without mutating disk or burning tokens.",
+  },
+  {
+    flag: "`-y`, `--yes`",
+    description: "Auto-approve the join/upgrade plan without prompting (or `THERMITE_YES=1`).",
+  },
+];
+
+/**
+ * Standalone `setup.sh` Linux Control installer options.
+ * Kept in lockstep with `setup.sh`'s `usage()` block.
+ * @type {readonly { flag: string; description: string }[]}
+ */
+export const SETUP_SH_OPTIONS = [
+  {
+    flag: "`--port <port>`",
+    description: "Loopback HTTP port for Control UI, REST, and MCP (default: `8800`).",
+  },
+  {
+    flag: "`--engine <docker|podman>`",
+    description: "Container runtime engine for the 3-service Compose stack (default: auto-detect).",
+  },
+  {
+    flag: "`--install-url <url>`",
+    description:
+      "Override base URL for `setup.sh` / `join.sh` links generated by Control (default: `https://usethermite.com`).",
+  },
+  {
+    flag: "`--no-runner`",
+    description: "Skip installing and auto-enrolling the local host `thermite-runner.service`.",
+  },
+  {
+    flag: "`--no-thermy`",
+    description: "Disable the bundled Thermy copilot and skip `thermy_fxbot` DB provisioning.",
+  },
+  {
+    flag: "`--dry-run`",
+    description: "Run preflight checks and print planned steps without modifying the host.",
+  },
+  {
+    flag: "`--check-only`",
+    description: "Run non-destructive preflight checks and exit.",
+  },
+  {
+    flag: "`-y`, `--yes`",
+    description: "Auto-approve the install plan without prompting (or `THERMITE_YES=1`).",
+  },
+  {
+    flag: "`[version]`",
+    description: "Optional positional release tag to install (default: `v1.0.0`).",
+  },
+];
+
+/**
+ * Direct `thermite-runner` daemon binary flags and container auto-join environment variables
+ * (`packages/runner/src/bootstrap.ts`).
+ * @type {readonly { flag: string; env: string; description: string }[]}
+ */
+export const THERMITE_RUNNER_OPTIONS = [
+  {
+    flag: "`--config-dir <dir>`",
+    env: "`THERMITE_RUNNER_CONFIG_DIR` / `THERMITE_RUNNER_DIR`",
+    description:
+      "Directory holding `runner.json` and `runner.nk` (default `~/.config/thermite/runner`).",
+  },
+  {
+    flag: "`--work-dir <dir>`",
+    env: "`THERMITE_RUNNER_WORK_DIR`",
+    description: "Scratch work directory root for candidate job workspaces.",
+  },
+  {
+    flag: "`--wall <container|host>`",
+    env: "`THERMITE_RUNNER_WALL`",
+    description: "Execution isolation wall (`container` or `host`).",
+  },
+  {
+    flag: "`--heartbeat-ms <ms>`",
+    env: "`THERMITE_RUNNER_HEARTBEAT_MS`",
+    description: "Runner heartbeat interval in milliseconds (`>= 100`).",
+  },
+  {
+    flag: "`--auto-join`",
+    env: "`THERMITE_CONTROL_URL` + `THERMITE_JOIN_TOKEN`",
+    description:
+      "Enroll automatically on first start when credentials do not yet exist (scrubs `THERMITE_JOIN_TOKEN` from `process.env` immediately before subprocesses start; optional `THERMITE_RUNNER_NAME`, `THERMITE_WS_FALLBACK_URL`).",
+  },
+];
+
+/**
  * Resolves the display layer label for an ergonomic command exported from `@thermite/cli`.
  * @param {string} command
  * @returns {string}
  */
-function resolveCliLayer(command) {
+export function resolveCliLayer(command) {
   if (command === "runner") return "CLI / Daemon";
+  if (RUNNER_CLI_COMMANDS.has(command)) return "CLI / Runner";
   if (HOST_BRIDGE_CLI_COMMANDS.has(command)) return "CLI / Host";
   return "CLI (`packages/cli`)";
 }
@@ -439,6 +657,36 @@ export function generateApiDocsMarkdown() {
   out.push("");
   out.push(
     "Host installs provisioned by `setup.sh` bootstrap authenticated NATS credentials via `thermite-control --init-nats-config` before first NATS startup so `nats` never starts unauthenticated, and back up/restore both the Control PostgreSQL database and companion Thermy `thermy_fxbot` database when enabled.",
+  );
+  out.push("");
+
+  const joinCmd = ERGONOMIC_COMMANDS.find((c) => c.path.join(" ") === "join");
+  const joinFlagsList = joinCmd
+    ? Object.entries(joinCmd.flags)
+        .map(([key, prop]) => {
+          const kebab = key
+            .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+            .replaceAll("_", "-")
+            .toLowerCase();
+          const vals = Array.isArray(prop.enum) ? ` (${prop.enum.join("\\|")})` : "";
+          return `\`--${kebab}\`${vals}`;
+        })
+        .join(", ")
+    : "";
+
+  out.push("### Runner Join CLI (`thermite join`, `thermite pair`, `join.sh`, `thermite-runner`)");
+  out.push("");
+  out.push(
+    `- **Direct CLI enrollment:** \`thermite join <controlUrl> --token <tok> [flags]\` (or set \`THERMITE_JOIN_TOKEN\` to keep tokens out of process argv). Global \`--token\` plus flags: ${joinFlagsList}.`,
+  );
+  out.push(
+    "- **NAT / P2P / overlay pairing:** `thermite join --pair <thm_pair_v1_...> [--via auto|direct|tailscale|wireguard|webrtc]` (alias: `thermite pair <thm_pair_v1_...>`).",
+  );
+  out.push(
+    "- **Standalone host/runner bootstrapper (`join.sh`):** `curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- <controlUrl> --token <tok> [options]` (or `--pair <tok>`, or `--upgrade --version <tag>` to upgrade in place without burning a new token). Runs non-destructive `/v1/health` and `/v1/machines/preflight` checks, installs the thin runner CLI bundle at `/usr/local/bin/thermite`, executes `thermite join`, and configures `systemd` / `launchd`.",
+  );
+  out.push(
+    "- **Container / daemon runner binary (`thermite-runner`):** `thermite-runner [--config-dir <dir>] [--work-dir <dir>] [--wall container|host] [--heartbeat-ms <ms>] [--auto-join]` (auto-joins on first boot when `THERMITE_CONTROL_URL` and `THERMITE_JOIN_TOKEN` are set, scrubbing `THERMITE_JOIN_TOKEN` from `process.env` immediately).",
   );
   out.push("");
 

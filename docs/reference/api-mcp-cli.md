@@ -15,7 +15,7 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 | MCP tool coverage | **146 / 146 (100%)** |
 | Special non-MCP endpoints | **33** |
 | First-class ergonomic CLI commands | **20** |
-| Host wrapper lifecycle commands | **3** |
+| Host wrapper lifecycle commands | **4** |
 
 ## Policy Profile Coverage Matrix
 
@@ -567,7 +567,7 @@ The Control server exposes 33 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `GET/POST /git/runs/:runId.git/*`<br>(`runs.git`) | `runs` | `runs:read` | Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository. | Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403). |
 | `WS /nats`<br>(`system.nats`) | `system` | `nats_nkey` | WebSocket fallback tunnel proxying runner NATS/JetStream frames. | Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action. |
 
-## First-Class Ergonomic CLI & Host Commands (20 CLI + 3 Host)
+## First-Class Ergonomic CLI & Host Commands (20 CLI + 4 Host)
 
 In addition to auto-generating commands for all 146 default-on actions (90 Core + 56 Bundled Plugins), the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
@@ -581,11 +581,11 @@ In addition to auto-generating commands for all 146 default-on actions (90 Core 
 | **`thermite logs tail`** | `thermite logs tail [flags]` | CLI (`packages/cli`) | Stream live unified logs, traces, LLM metadata, and events over SSE. |
 | **`thermite explorer export`** | `thermite explorer export [flags]` | CLI (`packages/cli`) | Stream scrubbed Explorer logs, LLM metadata, and events as JSONL or CSV (up to 1,000 rows in OSS; up to 50,000 rows / 100 MiB and --include-payloads with Pro distill-sft). |
 | **`thermite machine token`** | `thermite machine token --label <l> [flags]` | CLI (`packages/cli`) | Mint runner join token. |
-| **`thermite detect-devices`** | `thermite detect-devices` | CLI (`packages/cli`) | Probe local host hardware devices. |
-| **`thermite leave`** | `thermite leave [flags]` | CLI (`packages/cli`) | Remove runner files / retire. |
+| **`thermite detect-devices`** | `thermite detect-devices` | CLI / Runner | Probe local host hardware devices. |
+| **`thermite leave`** | `thermite leave [flags]` | CLI / Runner | Remove runner files / retire. |
 | **`thermite runner`** | `thermite runner [flags]` | CLI / Daemon | Run compute runner daemon. |
-| **`thermite join`** | `thermite join [<url> --token <tok> \| --pair <tok>] [flags]` | CLI (`packages/cli`) | Enroll compute runner. |
-| **`thermite pair`** | `thermite pair [<pairToken>] [flags]` | CLI (`packages/cli`) | Pair compute runner via P2P. |
+| **`thermite join`** | `thermite join [<url> --token <tok> \| --pair <tok>] [flags]` | CLI / Runner | Enroll compute runner. |
+| **`thermite pair`** | `thermite pair [<pairToken>] [flags]` | CLI / Runner | Pair compute runner via P2P. |
 | **`thermite up`** | `thermite up [flags]` | CLI / Host | Start Compose stack. |
 | **`thermite down`** | `thermite down [flags]` | CLI / Host | Stop Compose stack. |
 | **`thermite logs`** | `thermite logs [service] [flags]` | CLI / Host | Show Compose logs (use `logs query\|facets\|context\|tail` for Control telemetry). |
@@ -594,7 +594,15 @@ In addition to auto-generating commands for all 146 default-on actions (90 Core 
 | **`thermite restore`** | `thermite restore --in <file> [flags]` | CLI / Host | Restore PostgreSQL from SQL. |
 | **`thermite plugin`** | `thermite plugin [list \| <action> [args] [flags]]` | CLI (`packages/cli`) | Discover and invoke actions registered by loaded Control plugins. |
 | **`thermite apply`** | `thermite apply` | Host (`deploy/thermite`) | Atomically process validated JSON control requests (`update`, `backup`, `enroll-local-runner`) in `/var/lib/thermite/control/requests/` into root-owned `processed/` and `receipts/` (`O_NOFOLLOW`; triggered by `thermite-control.path`). |
+| **`thermite mint-local-token`** | `thermite mint-local-token` | Host (`deploy/thermite`) | Mint a short-lived single-use local runner join token via Control (`--mint-local-join-token`) for host runner enrollment. |
 | **`thermite rotate-key`** | `thermite rotate-key [--force]` | Host (`deploy/thermite`) | Safely rotate `/etc/thermite/secret.key` (pass `--force` when encrypted secrets already exist). |
 | **`thermite uninstall`** | `thermite uninstall [--purge]` | Host (`deploy/thermite`) | Stop Thermite services and remove service units safely with canonical path guards (pass `--purge` to also remove data and config directories). |
 
 Host installs provisioned by `setup.sh` bootstrap authenticated NATS credentials via `thermite-control --init-nats-config` before first NATS startup so `nats` never starts unauthenticated, and back up/restore both the Control PostgreSQL database and companion Thermy `thermy_fxbot` database when enabled.
+
+### Runner Join CLI (`thermite join`, `thermite pair`, `join.sh`, `thermite-runner`)
+
+- **Direct CLI enrollment:** `thermite join <controlUrl> --token <tok> [flags]` (or set `THERMITE_JOIN_TOKEN` to keep tokens out of process argv). Global `--token` plus flags: `--name`, `--config-dir`, `--wall` (container\|host), `--devices`, `--device-plugin`, `--skip-service`, `--pair`, `--via` (auto\|direct\|tailscale\|wireguard\|webrtc), `--signal-url`, `--turn`, `--tailscale-auth-key-file`.
+- **NAT / P2P / overlay pairing:** `thermite join --pair <thm_pair_v1_...> [--via auto|direct|tailscale|wireguard|webrtc]` (alias: `thermite pair <thm_pair_v1_...>`).
+- **Standalone host/runner bootstrapper (`join.sh`):** `curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- <controlUrl> --token <tok> [options]` (or `--pair <tok>`, or `--upgrade --version <tag>` to upgrade in place without burning a new token). Runs non-destructive `/v1/health` and `/v1/machines/preflight` checks, installs the thin runner CLI bundle at `/usr/local/bin/thermite`, executes `thermite join`, and configures `systemd` / `launchd`.
+- **Container / daemon runner binary (`thermite-runner`):** `thermite-runner [--config-dir <dir>] [--work-dir <dir>] [--wall container|host] [--heartbeat-ms <ms>] [--auto-join]` (auto-joins on first boot when `THERMITE_CONTROL_URL` and `THERMITE_JOIN_TOKEN` are set, scrubbing `THERMITE_JOIN_TOKEN` from `process.env` immediately).

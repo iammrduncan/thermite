@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { ERGONOMIC_COMMANDS } from "@thermite/cli";
 import { type ActionDef, CORE_ACTIONS } from "@thermite/core/api";
 import { ERROR_HTTP_STATUS } from "@thermite/core/errors";
 import {
@@ -33,6 +34,11 @@ interface BuildWebsiteRendererModule {
     def: ActionDef,
     bundledPluginId?: string,
   ) => { title: string; description: string; body: string };
+  renderCliPageSections: (
+    catalog: ReturnType<typeof buildApiCatalog>,
+    coreCount?: number,
+    bundledCount?: number,
+  ) => string[];
   buildSanitizedWebsiteCatalog: (
     rawCatalog: ReturnType<typeof buildApiCatalog>,
   ) => ReturnType<typeof buildApiCatalog>;
@@ -195,5 +201,42 @@ describe("Website /api/ human-grade renderer, schema-validated examples & CLI/AP
     assert.ok(md.includes("`campaignId` (string, required) — "));
     assert.ok(md.includes("thermy.send"));
     assert.ok(md.includes("git-sync.push_to_remote"));
+    assert.ok(md.includes("thermite join"));
+    assert.ok(md.includes("thermite mint-local-token"));
+    assert.ok(md.includes("join.sh"));
+    assert.ok(md.includes("thermite-runner"));
+  });
+
+  it("documents thermite join (with every live flag), thermite pair, join.sh, setup.sh, thermite-runner, and mint-local-token on /api/cli/", async () => {
+    const { buildMod } = await loadModules();
+    const catalog = buildMod.buildSanitizedWebsiteCatalog(
+      buildApiCatalog(buildMod.ALL_WEBSITE_API_ACTIONS),
+    );
+    const cliMd = buildMod.renderCliPageSections(catalog).join("\n\n");
+
+    assert.ok(cliMd.includes("## Runner join & enrollment CLI"));
+    assert.ok(cliMd.includes("thermite join https://control.example.com --token thm_join_example"));
+    assert.ok(cliMd.includes("THERMITE_JOIN_TOKEN"));
+    assert.ok(cliMd.includes("thermite pair"));
+    assert.ok(cliMd.includes("https://usethermite.com/join.sh"));
+    assert.ok(cliMd.includes("--upgrade --version v1.0.0"));
+    assert.ok(cliMd.includes("thermite-runner"));
+    assert.ok(cliMd.includes("--auto-join"));
+    assert.ok(cliMd.includes("thermite mint-local-token"));
+    assert.ok(cliMd.includes("setup.sh"));
+    assert.ok(cliMd.includes("--no-thermy"));
+
+    const joinCmd = ERGONOMIC_COMMANDS.find((c) => c.path.join(" ") === "join");
+    assert.ok(joinCmd, "ERGONOMIC_COMMANDS must define join");
+    for (const key of Object.keys(joinCmd.flags)) {
+      const kebab = key
+        .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+        .replaceAll("_", "-")
+        .toLowerCase();
+      assert.ok(
+        cliMd.includes(`\`--${kebab}\``),
+        `/api/cli/ must document thermite join flag --${kebab}`,
+      );
+    }
   });
 });

@@ -614,6 +614,22 @@ export function checkWebsite(opts = {}) {
   validateTopNavAndAriaCurrent(read);
   validatePluginsPricingHomeAndLlms(read, files);
 
+  const cliHtml = read("api/cli/index.html");
+  for (const marker of [
+    "thermite join",
+    "thermite pair",
+    "join.sh",
+    "setup.sh",
+    "thermite-runner",
+    "thermite mint-local-token",
+    "--device-plugin",
+    "--tailscale-auth-key-file",
+  ]) {
+    if (!cliHtml.includes(marker)) {
+      throw new Error(`out/api/cli/index.html is missing required CLI marker: ${marker}`);
+    }
+  }
+
   const expectedPluginPageCount =
     PluginsRegistryV1Schema.parse(readJson(read, "plugins/registry.json")).plugins.length + 1;
   if (pluginPagesScanned < expectedPluginPageCount) {

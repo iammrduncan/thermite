@@ -3075,7 +3075,7 @@ const mtI = o({
 });
 const mtO = o({
   tokenId: s.describe("Unique identifier of the minted join token."),
-  token: s.describe("Single-use join secret passed to thermite-runner join (shown once)."),
+  token: s.describe("Single-use join secret passed to thermite join or join.sh (shown once)."),
   expiresAt: s.describe("ISO-8601 expiration timestamp for the join token."),
   installBaseUrl: opt.describe("Resolved base URL for Thermite install scripts."),
   setupScriptUrl: opt.describe("Resolved setup.sh script URL."),
