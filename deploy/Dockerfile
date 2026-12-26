@@ -36,7 +36,6 @@ COPY docs/how-to ./docs/how-to
 COPY docs/reference ./docs/reference
 COPY docs/explanation ./docs/explanation
 COPY docs/assets/screenshots ./docs/assets/screenshots
-COPY docs/plan/v1/README.md docs/plan/v1/decisions.md docs/plan/v1/design-plan.md docs/plan/v1/roadmap.md docs/plan/v1/cutover-runbook.md ./docs/plan/v1/
 
 RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
 
@@ -85,7 +84,6 @@ COPY --from=builder /app/docs/how-to ./docs/how-to
 COPY --from=builder /app/docs/reference ./docs/reference
 COPY --from=builder /app/docs/explanation ./docs/explanation
 COPY --from=builder /app/docs/assets/screenshots ./docs/assets/screenshots
-COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/
 
 USER thermite
 

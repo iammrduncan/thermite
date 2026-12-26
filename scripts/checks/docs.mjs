@@ -704,7 +704,7 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
     );
     for (const req of [
       "packages/website",
-      "docs/assets",
+      "docs/assets/*",
       "docs/assets/screenshots/*",
       "!docs/assets/screenshots/*.webp",
     ]) {

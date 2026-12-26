@@ -14,7 +14,7 @@ coverage
 # Website, legacy _site, non-screenshot assets, and planning mockups/phases are never part of Control images
 packages/website
 docs/_site
-docs/assets
+docs/assets/*
 !docs/assets/screenshots
 docs/assets/screenshots/*
 !docs/assets/screenshots/*.webp

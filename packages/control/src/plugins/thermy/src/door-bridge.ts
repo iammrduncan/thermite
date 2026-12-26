@@ -607,6 +607,9 @@ function compactThermyPropDescription(raw: string): string {
   return `${cut.replace(/[,;:\s]+$/, "")}…`;
 }
 
+const THERMY_SCHEMA_LITERAL_KEYS = new Set(["enum", "required", "const", "default", "examples"]);
+const THERMY_SCHEMA_MAP_KEYS = new Set(["properties", "patternProperties"]);
+
 function stripSchemaMeta(node: unknown): unknown {
   if (Array.isArray(node)) {
     return node.map(stripSchemaMeta);
@@ -615,6 +618,18 @@ function stripSchemaMeta(node: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(node)) {
     if (THERMY_SCHEMA_NOISE_KEYS.has(k)) continue;
+    if (THERMY_SCHEMA_LITERAL_KEYS.has(k)) {
+      out[k] = v;
+      continue;
+    }
+    if (THERMY_SCHEMA_MAP_KEYS.has(k) && isPlainObj(v)) {
+      const mapped: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(v)) {
+        mapped[propName] = stripSchemaMeta(propSchema);
+      }
+      out[k] = mapped;
+      continue;
+    }
     if (k === "description" && typeof v === "string") {
       const compact = compactThermyPropDescription(v);
       if (compact) out[k] = compact;

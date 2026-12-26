@@ -9502,6 +9502,19 @@ export async function bootControlRuntime(
     const bundledPluginSlugs = new Set<string>(["git-sync", ...BUNDLED_PLUGINS.keys()]);
     const pluginMutex = createPluginSlugMutex();
 
+    const readPriorPluginSettings = async (
+      pluginName: string,
+    ): Promise<Record<string, unknown>> => {
+      try {
+        const rows = await sql<{ settings: unknown }>`
+          SELECT settings FROM thermite_plugins WHERE name = ${pluginName}
+        `;
+        return parseRowSettings(rows[0]?.settings);
+      } catch {
+        return {};
+      }
+    };
+
     const onPluginInstall = async ({
       source,
       settings,
@@ -9514,10 +9527,19 @@ export async function bootControlRuntime(
       if (!slug) return null;
       const bundled = BUNDLED_PLUGINS.get(slug);
       if (bundled) {
-        if (realPluginHost.getPlugin(bundled.manifest.name)) {
+        const wasLoaded = Boolean(realPluginHost.getPlugin(bundled.manifest.name));
+        const prevSettings = wasLoaded ? await readPriorPluginSettings(bundled.manifest.name) : {};
+        if (wasLoaded) {
           await realPluginHost.unload(bundled.manifest.name);
         }
-        return loadBundledPlugin(bundled, settings);
+        try {
+          return await loadBundledPlugin(bundled, settings);
+        } catch (loadErr) {
+          if (wasLoaded) {
+            await loadBundledPlugin(bundled, prevSettings).catch(() => {});
+          }
+          throw loadErr;
+        }
       }
       const effective = await resolveEffectivePluginDir(slug, {
         pluginsDir,
@@ -9525,18 +9547,36 @@ export async function bootControlRuntime(
         bundledSlugs: bundledPluginSlugs,
       });
       if (!effective) return null;
-      if (realPluginHost.getPlugin(effective.manifest.name)) {
+      const wasLoaded = Boolean(realPluginHost.getPlugin(effective.manifest.name));
+      const prevSettings = wasLoaded ? await readPriorPluginSettings(effective.manifest.name) : {};
+      if (wasLoaded) {
         await realPluginHost.unload(effective.manifest.name);
       }
-      const loaded = await loadPluginFromDisk({
-        pluginsDir: effective.pluginsRoot,
-        slug,
-        sql,
-        secrets,
-        pluginHost: realPluginHost,
-        settings,
-        onLog: log,
-      });
+      let loaded: Awaited<ReturnType<typeof loadPluginFromDisk>>;
+      try {
+        loaded = await loadPluginFromDisk({
+          pluginsDir: effective.pluginsRoot,
+          slug,
+          sql,
+          secrets,
+          pluginHost: realPluginHost,
+          settings,
+          onLog: log,
+        });
+      } catch (loadErr) {
+        if (wasLoaded) {
+          await loadPluginFromDisk({
+            pluginsDir: effective.pluginsRoot,
+            slug,
+            sql,
+            secrets,
+            pluginHost: realPluginHost,
+            settings: prevSettings,
+            onLog: log,
+          }).catch(() => {});
+        }
+        throw loadErr;
+      }
       const activeManifest = realPluginHost.getPlugin(loaded.name) ?? effective.manifest;
       const { publicSettings } = partitionPluginSecretSettings(activeManifest, settings);
       return {

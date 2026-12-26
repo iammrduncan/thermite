@@ -364,6 +364,25 @@ export async function installPluginFromGit(
 
         const multiFile = await detectPluginRelativeImports(finalDir, manifest);
         const wasLoaded = Boolean(opts.pluginHost.getPlugin(slug));
+        let prevDbSettings: Record<string, unknown> = {};
+        if (wasLoaded) {
+          try {
+            const prevRows = await opts.sql<{ settings: unknown }>`
+              SELECT settings FROM thermite_plugins WHERE name = ${slug}
+            `;
+            const rawPrev = prevRows[0]?.settings;
+            if (typeof rawPrev === "string") {
+              const parsed = JSON.parse(rawPrev) as unknown;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                prevDbSettings = parsed as Record<string, unknown>;
+              }
+            } else if (rawPrev && typeof rawPrev === "object" && !Array.isArray(rawPrev)) {
+              prevDbSettings = rawPrev as Record<string, unknown>;
+            }
+          } catch {
+            prevDbSettings = {};
+          }
+        }
         try {
           if (wasLoaded) {
             await opts.pluginHost.unload(slug);
@@ -406,7 +425,7 @@ export async function installPluginFromGit(
               sql: opts.sql,
               secrets: opts.secrets,
               pluginHost: opts.pluginHost,
-              settings: opts.rawSettings,
+              settings: prevDbSettings,
               onLog: opts.onLog,
               cacheBust: true,
             }).catch(() => {});

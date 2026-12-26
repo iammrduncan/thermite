@@ -990,7 +990,18 @@ function synthesizeFromSchema(schema, key, depth, opts) {
       if (!isRecord(propSchema)) continue;
       const isReq = req.has(propKey);
       if (!isReq) {
-        if (!opts.includeOptional || depth > 1 || optionalCount >= 4) continue;
+        if (
+          !opts.includeOptional ||
+          depth > 1 ||
+          optionalCount >= 4 ||
+          propKey === "error" ||
+          propKey === "errors" ||
+          propKey === "warning" ||
+          propKey === "warnings" ||
+          propKey === "err"
+        ) {
+          continue;
+        }
         optionalCount += 1;
       }
       out[propKey] = synthesizeFromSchema(propSchema, propKey, depth + 1, opts);
@@ -1043,9 +1054,10 @@ export function synthesizeExampleOutput(def) {
  * Builds the curl command for an endpoint using its validated `exampleInput`.
  * @param {ActionDef} def
  * @param {Record<string, unknown>} exampleInput
+ * @param {{ ownerSessionCookie?: boolean }} [opts]
  * @returns {string}
  */
-function buildCurlExample(def, exampleInput) {
+function buildCurlExample(def, exampleInput, opts = {}) {
   const pathParams = extractPathParams(def.http.path);
   const pathParamSet = new Set(pathParams);
   const resolvedPath = def.http.path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (_m, pName) => {
@@ -1073,9 +1085,16 @@ function buildCurlExample(def, exampleInput) {
     const qStr = qs.toString();
     if (qStr) urlExpr += `?${qStr}`;
   }
-  const lines = [`curl -sS -X ${def.http.method} "${urlExpr}" \\`];
+  const lines = [];
+  if (opts.ownerSessionCookie) {
+    lines.push("# Requires an interactive owner browser session cookie (from POST /v1/auth/login)");
+  }
+  lines.push(`curl -sS -X ${def.http.method} "${urlExpr}" \\`);
   const hasBody = !isQueryMethod && Object.keys(rest).length > 0;
-  lines.push(`  -H "Authorization: Bearer $THERMITE_TOKEN"${hasBody ? " \\" : ""}`);
+  const authFlag = opts.ownerSessionCookie
+    ? "  -b cookies.txt"
+    : '  -H "Authorization: Bearer $THERMITE_TOKEN"';
+  lines.push(`${authFlag}${hasBody ? " \\" : ""}`);
   if (hasBody) {
     lines.push('  -H "Content-Type: application/json" \\');
     lines.push(`  -d '${JSON.stringify(rest, null, 2).replaceAll("'", "'\\''")}'`);
@@ -1195,12 +1214,17 @@ export function renderActionPageMarkdown(entry, def, bundledPluginId) {
   const allowedProfiles = ALLOWED_PROFILE_ORDER.filter(([k]) => entry.policyCoverage[k]).map(
     ([, label]) => `\`${label}\``,
   );
+  const isOwnerSessionOnly = def.name === "plugins.update";
   const profilesValue =
     def.name === "machines.enroll"
       ? `${allowedProfiles.join(" · ")} (or one-time runner join token)`
-      : allowedProfiles.length > 0
-        ? allowedProfiles.join(" · ")
-        : "`owner`";
+      : def.name === "plugins.update"
+        ? "`owner` *(interactive browser session cookie required; Bearer tokens, MCP calls, and web pairing receive `403`)*"
+        : def.name === "plugins.install"
+          ? `${allowedProfiles.join(" · ")} *(Git URL installs require an interactive owner browser session cookie; slug installs accept owner Bearer tokens)*`
+          : allowedProfiles.length > 0
+            ? allowedProfiles.join(" · ")
+            : "`owner`";
 
   const mcpHints = [
     entry.mcp.readOnly ? "read-only" : null,
@@ -1301,18 +1325,27 @@ export function renderActionPageMarkdown(entry, def, bundledPluginId) {
   }
 
   // Copy-paste examples (REST curl, CLI, MCP tools/call, Example JSON Response)
-  sections.push(
-    "## Examples",
-    "### REST (`curl`)",
-    `\`\`\`sh\n${buildCurlExample(def, exampleInput)}\n\`\`\``,
-    "### CLI",
-    `\`\`\`sh\n${buildCliExample(entry, exampleInput)}\n\`\`\``,
-  );
-  if (entry.mcp.exposed) {
+  if (isOwnerSessionOnly) {
     sections.push(
-      "### MCP (`POST /mcp`)",
-      `\`\`\`sh\n${buildMcpExample(entry, exampleInput)}\n\`\`\``,
+      "## Examples",
+      "This endpoint enforces the interactive owner browser session boundary (`isOwnerSessionAuth`). Bearer tokens (including CLI `THERMITE_TOKEN` and MCP clients) and web-paired sessions receive `403 FORBIDDEN`.",
+      "### REST (`curl` with owner session cookie)",
+      `\`\`\`sh\n${buildCurlExample(def, exampleInput, { ownerSessionCookie: true })}\n\`\`\``,
     );
+  } else {
+    sections.push(
+      "## Examples",
+      "### REST (`curl`)",
+      `\`\`\`sh\n${buildCurlExample(def, exampleInput)}\n\`\`\``,
+      "### CLI",
+      `\`\`\`sh\n${buildCliExample(entry, exampleInput)}\n\`\`\``,
+    );
+    if (entry.mcp.exposed) {
+      sections.push(
+        "### MCP (`POST /mcp`)",
+        `\`\`\`sh\n${buildMcpExample(entry, exampleInput)}\n\`\`\``,
+      );
+    }
   }
   sections.push(
     `### Example response (\`${statusNum} ${statusText}\`)`,
@@ -1585,7 +1618,7 @@ function generateApiPages(apiDir, catalog) {
       ].join("\n"),
       '```sh\nexport THERMITE_URL="http://127.0.0.1:8800"\nexport THERMITE_TOKEN="thm_tok_..."\n\ncurl -sS "$THERMITE_URL/v1/auth/me" \\\n  -H "Authorization: Bearer $THERMITE_TOKEN"\n```',
       "### Owner-session credential boundary (`isOwnerSessionAuth`)",
-      "Routes that ingest, rotate, redirect, or delete owner credentials or sealed provider/Git secrets require an **interactive owner browser session cookie** and reject Bearer tokens with `403 FORBIDDEN` (even `autonomous_delegate` tokens that hold `settings:*` or owner-profile Bearer tokens). This boundary covers `/v1/auth/profile`, `/v1/auth/password`, `POST/DELETE /v1/providers`, `POST /v1/providers/test`, `PATCH /v1/providers/:providerId/{endpoint,credentials}`, `/v1/providers/signin/*`, and `/v1/git/credentials*`.",
+      "Routes that ingest, rotate, redirect, or delete owner credentials, sealed provider/Git secrets, or executable remote plugin code require an **interactive owner browser session cookie** and reject Bearer tokens with `403 FORBIDDEN` (even `autonomous_delegate` tokens that hold `settings:*` or owner-profile Bearer tokens). This boundary covers `/v1/auth/profile`, `/v1/auth/password`, `POST/DELETE /v1/providers`, `POST /v1/providers/test`, `PATCH /v1/providers/:providerId/{endpoint,credentials}`, `/v1/providers/signin/*`, `/v1/git/credentials*`, `POST /v1/plugins/:name/update`, and Git-URL `POST /v1/plugins/install`.",
       "### Structural denial for internal run agents",
       "Internal `run_worker` and `run_advisor` principals are unconditionally denied (`403 FORBIDDEN`) across every Control Door REST, MCP, and plugin route regardless of grant. Workers interact exclusively through sandboxed harness tools and cannot read or mutate Control verdicts, secrets, or promotions.",
       "## Response envelope & error codes",

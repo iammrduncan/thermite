@@ -76,6 +76,7 @@ function thermitePortalDocs(): Plugin {
             content: fm.body,
             ...(fm.title ? { frontmatterTitle: fm.title } : {}),
             ...(entry.websiteSlug !== undefined ? { websiteSlug: entry.websiteSlug } : {}),
+            ...(entry.websitePath ? { websitePath: entry.websitePath } : {}),
           };
         }
 
@@ -89,6 +90,7 @@ function thermitePortalDocs(): Plugin {
           format,
           content: raw,
           ...(entry.websiteSlug !== undefined ? { websiteSlug: entry.websiteSlug } : {}),
+          ...(entry.websitePath ? { websitePath: entry.websitePath } : {}),
         };
       });
 

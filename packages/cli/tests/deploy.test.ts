@@ -311,7 +311,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   for (const excluded of [
     "packages/website",
     "docs/_site",
-    "docs/assets",
+    "docs/assets/*",
     "docs/plan/v1/mockups",
     "docs/plan/v1/phases",
     "packages/ui/dist",

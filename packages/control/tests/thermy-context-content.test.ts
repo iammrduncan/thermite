@@ -11,6 +11,7 @@ import {
   resolveThermySection,
   THERMY_EXTERNAL_DOCS_LINKS,
 } from "@thermite/core/registries";
+import { z } from "zod";
 import { DEFAULT_THERMY_INSTRUCTIONS } from "../src/plugins/thermy/src/backend.ts";
 import {
   createThermyDocsIndex,
@@ -946,5 +947,45 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("summarizeThermyToolSchema preserves real input properties named pattern/maxItems/description and literal defaults", () => {
+    const literalDefault = {
+      pattern: "keep-literal-pattern",
+      description:
+        "This literal default description is intentionally longer than forty-eight characters and must not be truncated",
+    };
+    const schema = z.object({
+      pattern: z
+        .string()
+        .regex(/^[a-z]+$/)
+        .min(1)
+        .describe("Regex pattern filter"),
+      maxItems: z.number().int().describe("Maximum items to return"),
+      description: z
+        .object({
+          pattern: z.string(),
+          description: z.string(),
+        })
+        .default(literalDefault)
+        .describe("Literal metadata payload"),
+    });
+    const summarized = summarizeThermyToolSchema("ext.search", schema) as {
+      properties?: Record<string, Record<string, unknown>>;
+      required?: string[];
+      additionalProperties?: unknown;
+    };
+
+    assert.equal("additionalProperties" in summarized, false);
+    assert.ok(summarized.required?.includes("pattern"));
+    assert.ok(summarized.properties?.pattern, "property literally named 'pattern' must survive");
+    assert.equal("pattern" in (summarized.properties?.pattern ?? {}), false);
+    assert.equal("minLength" in (summarized.properties?.pattern ?? {}), false);
+    assert.ok(summarized.properties?.maxItems, "property literally named 'maxItems' must survive");
+    assert.ok(
+      summarized.properties?.description,
+      "property literally named 'description' must survive",
+    );
+    assert.deepEqual(summarized.properties?.description?.default, literalDefault);
   });
 });

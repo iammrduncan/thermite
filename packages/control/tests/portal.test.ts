@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1446,9 +1446,12 @@ test("portal: Decision #1A GET /docs/screenshots/:name serves WebP with ETag + m
   const door = createControlDoor({ record, sql, natsUrl: "nats://127.0.0.1:4222" });
 
   const webpBytes = Buffer.from("RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00fakewebpdata");
+  const outsideSecret = join(tmpdir(), `thermite-portal-outside-${Date.now()}.txt`);
+  await writeFile(outsideSecret, "secret-outside-screenshots-root");
   await writeFile(join(shotDir, "home-demo-light.webp"), webpBytes);
   await writeFile(join(shotDir, "UpperCase.webp"), webpBytes);
   await writeFile(join(shotDir, "not-webp.png"), Buffer.from("png"));
+  await symlink(outsideSecret, join(shotDir, "escape-link.webp"));
   await mkdir(join(shotDir, "nested"), { recursive: true });
   await writeFile(join(shotDir, "nested", "inner.webp"), webpBytes);
 
@@ -1494,8 +1497,9 @@ test("portal: Decision #1A GET /docs/screenshots/:name serves WebP with ETag + m
     assert.equal(condRes.headers.get("cache-control"), "public, max-age=300");
     assert.equal((await condRes.arrayBuffer()).byteLength, 0);
 
-    // Reject uppercase, non-webp, traversal, nested, and nonexistent paths with 404
+    // Reject symlinks, uppercase, non-webp, traversal, nested, and nonexistent paths with 404
     for (const badPath of [
+      "/docs/screenshots/escape-link.webp",
       "/docs/screenshots/UpperCase.webp",
       "/docs/screenshots/not-webp.png",
       "/docs/screenshots/..%2Fhome-demo-light.webp",
@@ -1510,6 +1514,7 @@ test("portal: Decision #1A GET /docs/screenshots/:name serves WebP with ETag + m
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     await sql.end();
+    await rm(outsideSecret, { force: true });
     await rm(shotDir, { recursive: true, force: true });
   }
 });

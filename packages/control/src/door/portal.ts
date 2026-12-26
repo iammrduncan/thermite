@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { THERMITE_VERSION } from "@thermite/core";
@@ -673,7 +673,7 @@ export const EXAMPLES: Readonly<Record<S, Obj>> = {
   "settings.update": { patch: { theme: { preset: "magnesium" } } },
   "providers.update": { providerId: "prv_demo", defaultModel: "gpt-5", defaultEffort: "high" },
   "tokens.create": { label: "portal-viewer", principalKind: "operator_token", profile: "viewer" },
-  "plugins.install": { source: "demo/git-sync" },
+  "plugins.install": { source: "knowledge-semantic" },
   "plugins.set_enabled": { name: "p2p-webrtc", enabled: false },
   "plugins.update": { name: "p2p-webrtc" },
   "system.updates": {},
@@ -1140,9 +1140,12 @@ export function readPortalScreenshot(
   }
   if (!SAFE_SCREENSHOT_RE.test(decoded)) return null;
   const screenshotsRoot = resolve(screenshotsDir);
+  const rootStat = lstatSync(screenshotsRoot, { throwIfNoEntry: false });
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
   const target = resolve(screenshotsRoot, decoded);
   if (!target.startsWith(`${screenshotsRoot}${sep}`)) return null;
-  if (!existsSync(target) || !statSync(target).isFile()) return null;
+  const targetStat = lstatSync(target, { throwIfNoEntry: false });
+  if (!targetStat || targetStat.isSymbolicLink() || !targetStat.isFile()) return null;
   const body = readFileSync(target);
   const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
   return {

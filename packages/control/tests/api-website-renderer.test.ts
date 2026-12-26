@@ -158,6 +158,26 @@ describe("Website /api/ human-grade renderer, schema-validated examples & CLI/AP
     assert.ok(thermySendMd.body.includes("`routeContext.campaignSetup.draftMode`"));
     assert.ok(thermySendMd.body.includes("thermite plugin thermy send"));
     assert.ok(thermySendMd.body.includes("<details data-pagefind-ignore>"));
+
+    // 3. Owner-session-only action (plugins.update) documents cookie boundary without misleading Bearer/MCP examples
+    const plugUpdateDef = defByName.get("plugins.update");
+    const plugUpdateEntry = entryByName.get("plugins.update");
+    assert.ok(plugUpdateDef && plugUpdateEntry);
+    const plugUpdateMd = buildMod.renderActionPageMarkdown(
+      plugUpdateEntry,
+      plugUpdateDef,
+      undefined,
+    );
+    assert.ok(plugUpdateMd.body.includes("isOwnerSessionAuth"));
+    assert.ok(plugUpdateMd.body.includes("-b cookies.txt"));
+    assert.equal(plugUpdateMd.body.includes("Authorization: Bearer $THERMITE_TOKEN"), false);
+    assert.equal(plugUpdateMd.body.includes('"method": "tools/call"'), false);
+
+    // 4. Success 200 OK response synthesis omits optional error/warning fields
+    const gitSyncNowDef = defByName.get("git-sync.sync_now");
+    assert.ok(gitSyncNowDef);
+    const gitSyncOut = buildMod.synthesizeExampleOutput(gitSyncNowDef);
+    assert.equal("error" in gitSyncOut, false);
   });
 
   it("includes concise field descriptions and all 56 bundled plugin actions in generateApiDocsMarkdown()", async () => {

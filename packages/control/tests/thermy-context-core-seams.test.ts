@@ -782,7 +782,7 @@ test("PolicyScope enforcement on all 6 deferred read actions: authorized reads s
   }
 });
 
-test("deploy/Dockerfile runtime stage copies only curated v1 docs (never docs/plan/v1 wholesale)", async () => {
+test("deploy/Dockerfile runtime stage copies only curated v1 product docs & screenshots (never docs/plan/v1)", async () => {
   const dockerfile = await readFile(new URL("../../../deploy/Dockerfile", import.meta.url), "utf8");
   const runtimeSection = dockerfile.split("AS runtime")[1] ?? "";
   assert.ok(runtimeSection.length > 0, "runtime stage must exist");
@@ -797,13 +797,13 @@ test("deploy/Dockerfile runtime stage copies only curated v1 docs (never docs/pl
     "COPY --from=builder /app/docs/how-to ./docs/how-to",
     "COPY --from=builder /app/docs/reference ./docs/reference",
     "COPY --from=builder /app/docs/explanation ./docs/explanation",
-    "COPY --from=builder /app/docs/plan/v1/README.md /app/docs/plan/v1/decisions.md ./docs/plan/v1/",
+    "COPY --from=builder /app/docs/assets/screenshots ./docs/assets/screenshots",
   ]) {
     assert.ok(runtimeSection.includes(line), `runtime stage missing: ${line}`);
   }
   assert.equal(
-    /COPY --from=builder \/app\/docs\/plan\/v1\s+\.\/docs\/plan\/v1/.test(runtimeSection),
+    dockerfile.includes("docs/plan/v1"),
     false,
-    "runtime stage must NOT copy docs/plan/v1 wholesale",
+    "Dockerfile must NOT copy internal docs/plan/v1 planning docs",
   );
 });

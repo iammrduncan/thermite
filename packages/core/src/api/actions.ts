@@ -5041,7 +5041,7 @@ export const CORE_ACTIONS = [
     "POST /plugins/install|plugins:manage|Install plugin package from slug or Git URL.",
     paI,
     paO,
-    "Installs an optional plugin from a registry slug, Git URL, or local source with optional initial settings; manifest settings marked secret are sealed in encrypted storage.",
+    "Installs an optional plugin from a registry slug, Git URL, or local source with optional initial settings; manifest settings marked secret are sealed in encrypted storage. Git URL installs require an interactive owner browser session cookie (Bearer tokens and web pairing receive 403).",
   ),
   idem(
     "plugins.set_enabled",
@@ -5054,7 +5054,7 @@ export const CORE_ACTIONS = [
     "POST /plugins/:name/update|plugins:manage|Upgrade an installed plugin package safely in place.",
     plugUpI,
     PluginUpdateOutputSchema,
-    "Upgrades an installed plugin package to the requested or latest compatible semantic version from remote, bundled, or local sources.",
+    "Upgrades an installed plugin package to the requested or latest compatible semantic version from remote, bundled, or local sources. Requires an interactive owner browser session cookie (Bearer tokens, CLI tokens, MCP calls, and web pairing receive 403).",
   ),
   ds("plugins.uninstall", `DELETE ${PP}|plugins:manage|Uninstall plugin package.`, pdI, pdO),
   act(

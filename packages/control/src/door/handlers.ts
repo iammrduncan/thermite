@@ -1058,21 +1058,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   );
   const corePluginSlugs = new Set<S>(["dashboards", "notebooks", ...(deps.corePluginSlugs ?? [])]);
   const restartRecommendedPlugins = new Set<S>();
+  let fallbackSecrets: SecretsStore | undefined;
   const getPluginSecrets = (): SecretsStore => {
     if (deps.secrets) return deps.secrets;
-    const mem = new Map<S, S>();
-    const store: SecretsStore = {
-      get: async (scope, key) => mem.get(`${scope}:${key}`) ?? null,
-      set: async (scope, key, val) => {
-        if (val === null) mem.delete(`${scope}:${key}`);
-        else mem.set(`${scope}:${key}`, val);
-      },
-      forPlugin: (pluginName) => ({
-        get: (key) => store.get(`plugin:${pluginName}`, key),
-        set: (key, val) => store.set(`plugin:${pluginName}`, key, val),
-      }),
-    };
-    return store;
+    if (!fallbackSecrets) {
+      const mem = new Map<S, S>();
+      const store: SecretsStore = {
+        get: async (scope, key) => mem.get(`${scope}:${key}`) ?? null,
+        set: async (scope, key, val) => {
+          if (val === null) mem.delete(`${scope}:${key}`);
+          else mem.set(`${scope}:${key}`, val);
+        },
+        forPlugin: (pluginName) => ({
+          get: (key) => store.get(`plugin:${pluginName}`, key),
+          set: (key, val) => store.set(`plugin:${pluginName}`, key, val),
+        }),
+      };
+      fallbackSecrets = store;
+    }
+    return fallbackSecrets;
   };
   const modelCache =
     deps.providerModelCache ??
@@ -7540,10 +7544,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           allowLoopback: deps.allowLoopbackGit,
           resolveHost: deps.resolveGitHost,
         });
+        const gitManifest = pluginHost?.getPlugin(outcome.manifest.name) ?? outcome.manifest;
         const { publicSettings: gitPersistedSettings } = pluginHost
-          ? partitionPluginSecretSettings(outcome.manifest, settings)
+          ? partitionPluginSecretSettings(gitManifest, settings)
           : await sealAndStripPluginSecretSettings({
-              manifest: outcome.manifest,
+              manifest: gitManifest,
               settings,
               secrets: getPluginSecrets(),
             });
@@ -7620,18 +7625,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       };
       const isWebPaired = Boolean(viaWebPairing || auth.viaWebPairing);
       const assertNotWebPairingForSecrets = (manifest: PluginManifest | null | undefined) => {
-        if (!isWebPaired || !settings) return;
-        const secretKeys = getManifestSecretSettingKeys(manifest);
-        for (const key of Object.keys(settings)) {
-          if (secretKeys.has(key)) {
-            fail("FORBIDDEN", "Setting plugin secrets is blocked via web pairing.");
-          }
+        if (!isWebPaired || !settings || Object.keys(settings).length === 0) return;
+        if (getManifestSecretSettingKeys(manifest).size > 0) {
+          fail(
+            "FORBIDDEN",
+            "Mutating settings on secret-bearing plugins is blocked via web pairing.",
+          );
         }
       };
       return pluginMutex.withLock(lockSlug, async () => {
         if (deps.onPluginInstall) {
           if (isWebPaired && settings) {
             const preManifest =
+              pluginHost?.getPlugin(lockSlug) ??
               bundledManifestsByName.get(lockSlug) ??
               (
                 await resolveEffectivePluginDir(lockSlug, {
@@ -7805,11 +7811,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           updateSource: PluginUpdateSource,
           outcome: Awaited<ReturnType<typeof applyLocalPluginUpdate>>,
         ) => {
+          const updateManifest = pluginHost?.getPlugin(outcome.manifest.name) ?? outcome.manifest;
           const { publicSettings, hadSecretKeys } =
             wasEnabled && pluginHost
-              ? partitionPluginSecretSettings(outcome.manifest, rawSettings)
+              ? partitionPluginSecretSettings(updateManifest, rawSettings)
               : await sealAndStripPluginSecretSettings({
-                  manifest: outcome.manifest,
+                  manifest: updateManifest,
                   settings: rawSettings,
                   secrets: getPluginSecrets(),
                 });
@@ -8081,6 +8088,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         }
         restartRecommendedPlugins.delete(pluginName);
         await q`DELETE FROM thermite_plugins WHERE name=${pluginName}`;
+        await q`DELETE FROM thermite_secrets WHERE scope=${`plugin:${pluginName}`}`;
         await resetActiveThemeIfMatches(pluginName);
         return { name: pluginName, uninstalled: true };
       });

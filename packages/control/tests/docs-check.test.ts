@@ -194,7 +194,7 @@ function createMinimalValidFixture(): string {
     ".dockerignore",
     [
       "packages/website",
-      "docs/assets",
+      "docs/assets/*",
       "!docs/assets/screenshots",
       "docs/assets/screenshots/*",
       "!docs/assets/screenshots/*.webp",
@@ -388,7 +388,8 @@ describe("Ratchet-free docs check (scripts/checks/docs.mjs)", () => {
       );
       assert.ok(
         run.result.errors.some(
-          (e) => e.includes("[4/docker]") && e.includes('.dockerignore must contain "docs/assets"'),
+          (e) =>
+            e.includes("[4/docker]") && e.includes('.dockerignore must contain "docs/assets/*"'),
         ),
       );
       assert.ok(
