@@ -461,6 +461,10 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
     ) => Array<Record<string, unknown>>;
     sessionGetHandler?: (sessionId: string) => Record<string, unknown> | null;
     sendHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
+    inboxReplyHandler?: (
+      itemId: string,
+      rawBody: Record<string, unknown> | undefined,
+    ) => Record<string, unknown>;
     newSessionHandler?: (rawBody: Record<string, unknown> | undefined) => Record<string, unknown>;
     getUiView?: () => PluginBridgeMod.UiViewSnapshot;
     subscribeUiView?: (listener: () => void) => () => void;
@@ -729,8 +733,11 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
               };
             case "thermy.inbox_update":
               return { updated: 1, ids: ["need_1"] };
-            case "thermy.inbox_reply":
-              return { itemId: "need_1", sessionId: "sess_1", messageId: "msg_2" };
+            case "thermy.inbox_reply": {
+              const itemId = (parsedInput as { itemId: string }).itemId;
+              if (opts?.inboxReplyHandler) return opts.inboxReplyHandler(itemId, rawObj);
+              return { itemId, sessionId: "sess_1", messageId: "msg_2" };
+            }
             case "thermy.memories_list":
               return { memories: [] };
             case "thermy.memories_add":
@@ -2477,6 +2484,206 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       assert.match(wbHtml, /Page · v2/);
     } finally {
       unregister();
+    }
+  });
+
+  it("streams Inbox inline replies live over SSE, survives stale GET /sessions/:id races, wires Stop, and rebinds inbox session_moved", async () => {
+    class MockInboxEventSource {
+      static instances: MockInboxEventSource[] = [];
+      url: string;
+      closed = false;
+      listeners = new Map<string, Array<(ev: { data: string }) => void>>();
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        MockInboxEventSource.instances.push(this);
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, payload: unknown) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    const inboxItems = [
+      {
+        id: "need_audit_1",
+        needId: "need_audit_1",
+        runId: "run_42",
+        campaignName: "matmul-cpu",
+        kindLabel: "Audit hold",
+        subject: "Auditor flagged numerical mismatch on att_9",
+        preview: "Auditor flagged numerical mismatch",
+        body: "Auditor flagged numerical mismatch on att_9.",
+        footnote: "matmul-cpu · run_42",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        unread: true,
+        starred: false,
+        archived: false,
+        status: "open",
+        actions: [
+          { resolution: "approve", label: "Approve", primary: true },
+          { resolution: "decline", label: "Decline" },
+        ],
+      },
+    ];
+
+    const { rt } = makeMockRuntime({
+      inboxOverride: inboxItems,
+      inboxReplyHandler: (itemId) => {
+        (inboxItems[0] as Record<string, unknown>).sessionId = "sess_inbox_1";
+        (inboxItems[0] as Record<string, unknown>).unread = false;
+        return { itemId, sessionId: "sess_inbox_1", messageId: "msg_inbox_1" };
+      },
+      sessionGetHandler: (sid) => {
+        if (sid === "sess_inbox_1") {
+          // Simulate async fxbot turn still pending when GET /sessions/:id returns
+          return {
+            id: "sess_inbox_1",
+            title: "Inbox: Audit hold · matmul-cpu",
+            updatedAt: "2026-01-01T00:01:00.000Z",
+            current: true,
+            inboxItemId: "need_audit_1",
+            scopeKind: "inbox",
+            scopeId: "need_audit_1",
+            turns: [
+              {
+                id: "msg_inbox_1",
+                userText: "What are my options?",
+                reply: "",
+                done: false,
+              },
+            ],
+          };
+        }
+        if (sid === "sess_inbox_2") {
+          return {
+            id: "sess_inbox_2",
+            title: "Inbox: Audit hold · matmul-cpu",
+            updatedAt: "2026-01-01T00:02:00.000Z",
+            current: true,
+            inboxItemId: "need_audit_1",
+            scopeKind: "inbox",
+            scopeId: "need_audit_1",
+            compactedFrom: "sess_inbox_1",
+            turns: [],
+          };
+        }
+        return null;
+      },
+    });
+
+    const prevES = (globalThis as { EventSource?: unknown }).EventSource;
+    Object.defineProperty(globalThis, "EventSource", {
+      value: MockInboxEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await store.bootstrap();
+      // Bootstrap connects SSE to the Workbench activeSessionId ("sess_1")
+      assert.equal(MockInboxEventSource.instances.length, 1);
+      const wbUrl = new URL(MockInboxEventSource.instances[0]!.url, "http://127.0.0.1:8800");
+      assert.equal(wbUrl.searchParams.get("sessionId"), "sess_1");
+
+      // 1. Replying inline in Inbox MUST reconnect SSE to the Inbox session and stay streaming
+      const replyRes = (await store.replyInbox("need_audit_1", "What are my options?")) as {
+        sessionId?: string;
+      } | null;
+      assert.equal(replyRes?.sessionId, "sess_inbox_1");
+      assert.equal(MockInboxEventSource.instances[0]!.closed, true);
+      assert.equal(MockInboxEventSource.instances.length, 2);
+      const inboxEs = MockInboxEventSource.instances[1]!;
+      const inboxUrl = new URL(inboxEs.url, "http://127.0.0.1:8800");
+      assert.equal(
+        inboxUrl.searchParams.get("sessionId"),
+        "sess_inbox_1",
+        "replyInbox must subscribe SSE directly to the Inbox session",
+      );
+      assert.equal(store.getState().streamingSessionId, "sess_inbox_1");
+      assert.equal(store.getState().activeSessionId, "sess_1");
+
+      const getInboxDetail = () =>
+        (
+          store.getState().sessionDetails as Record<
+            string,
+            { turns?: Array<{ reply?: string; done?: boolean }> }
+          >
+        ).sess_inbox_1;
+
+      // 2. Live SSE delta + done updates Inbox thread directly without clicking "Open in Thermy"
+      inboxEs.emit("delta", {
+        sessionId: "sess_inbox_1",
+        turnId: "msg_inbox_1",
+        delta: "Option 1: Approve. ",
+      });
+      inboxEs.emit("delta", {
+        sessionId: "sess_inbox_1",
+        turnId: "msg_inbox_1",
+        delta: "Option 2: Decline.",
+      });
+      assert.equal(getInboxDetail()?.turns?.[0]?.reply, "Option 1: Approve. Option 2: Decline.");
+      assert.equal(getInboxDetail()?.turns?.[0]?.done, false);
+
+      inboxEs.emit("done", { sessionId: "sess_inbox_1", turnId: "msg_inbox_1" });
+      assert.equal(getInboxDetail()?.turns?.[0]?.done, true);
+      assert.equal(store.getState().streamingSessionId, "");
+
+      // 3. Stale GET /sessions/:id returning done:false must NEVER clobber a completed SSE turn
+      await store.loadSession("sess_inbox_1");
+      assert.equal(getInboxDetail()?.turns?.[0]?.done, true);
+      assert.equal(getInboxDetail()?.turns?.[0]?.reply, "Option 1: Approve. Option 2: Decline.");
+
+      // 4. session_moved on an Inbox thread updates inbox item sessionId and reconnects SSE
+      inboxEs.emit("session_moved", {
+        fromSessionId: "sess_inbox_1",
+        toSessionId: "sess_inbox_2",
+        scopeKind: "inbox",
+        scopeId: "need_audit_1",
+        reason: "compact",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(inboxEs.closed, true);
+      const inboxState = store.getState().inbox as Array<{ id: string; sessionId?: string }>;
+      assert.equal(inboxState.find((i) => i.id === "need_audit_1")?.sessionId, "sess_inbox_2");
+      assert.equal(
+        store.getState().activeSessionId,
+        "sess_1",
+        "inbox session_moved must not alter Workbench activeSessionId",
+      );
+      const movedEs = MockInboxEventSource.instances[2];
+      assert.ok(movedEs, "inbox session_moved must reconnect SSE to the new Inbox session");
+      const movedUrl = new URL(movedEs.url, "http://127.0.0.1:8800");
+      assert.equal(movedUrl.searchParams.get("sessionId"), "sess_inbox_2");
+
+      // 5. Verify Inbox screen source wires store.connectStream and streaming/onStop on FxbotComposer
+      const clientSrc = readFileSync(
+        resolve(import.meta.dirname, "../../control/src/plugins/thermy/ui/client.mjs"),
+        "utf8",
+      );
+      assert.match(clientSrc, /store\.connectStream\(selected\.sessionId\)/);
+      assert.match(clientSrc, /composerKind:\s*"inbox",\s*\n\s*streaming:\s*isInboxStreaming/);
+    } finally {
+      store.dispose();
+      if (prevES === undefined) {
+        delete (globalThis as { EventSource?: unknown }).EventSource;
+      } else {
+        Object.defineProperty(globalThis, "EventSource", {
+          value: prevES,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
   });
 });

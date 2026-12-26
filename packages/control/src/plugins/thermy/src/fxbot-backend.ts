@@ -530,6 +530,8 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
     view?.run && typeof view.run === "object" ? (view.run as Record<string, unknown>) : null;
   const viewRoute =
     view?.route && typeof view.route === "object" ? (view.route as Record<string, unknown>) : null;
+  const viewScope =
+    view?.scope && typeof view.scope === "object" ? (view.scope as Record<string, unknown>) : null;
   const str = (v: unknown): string | undefined =>
     typeof v === "string" && v.trim() ? v.trim() : undefined;
 
@@ -539,18 +541,37 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
   const campaignName =
     routeContext.campaignName ?? str(viewRun?.campaignName) ?? str(viewRoute?.campaignName);
   const activeTab = routeContext.activeTab ?? str(viewRun?.activeTab);
-  const selectedAttemptId = str(viewRun?.selectedAttemptId);
+  const selectedAttemptId = str(viewRun?.selectedAttemptId) ?? str(viewScope?.attemptId);
   const inspectorTab = viewRun?.inspectorOpen === true ? str(viewRun?.inspectorTab) : undefined;
+  const needId = routeContext.surface === "inbox" ? str(view?.needId) : undefined;
+  const needKind = routeContext.surface === "inbox" ? str(view?.needKind) : undefined;
+  const inboxActions =
+    routeContext.surface === "inbox" && Array.isArray(view?.actions)
+      ? (view.actions as unknown[])
+          .map((item) => {
+            if (!item || typeof item !== "object") return "";
+            const rec = item as Record<string, unknown>;
+            const label = str(rec.label);
+            const resolution = str(rec.resolution);
+            return label && resolution ? `${label} (${resolution})` : (label ?? resolution ?? "");
+          })
+          .filter(Boolean)
+          .join(", ")
+          .slice(0, 240)
+      : undefined;
 
   const parts: string[] = [`path=${routeContext.path}`];
   if (routeContext.surface) parts.push(`surface=${routeContext.surface}`);
   if (campaignName) parts.push(`campaign=${JSON.stringify(campaignName)}`);
   if (runId) parts.push(`runId=${runId}`);
   if (campaignId) parts.push(`campaignId=${campaignId}`);
+  if (needId) parts.push(`needId=${needId}`);
+  if (needKind) parts.push(`needKind=${needKind}`);
   if (routeContext.machineId) parts.push(`machineId=${routeContext.machineId}`);
   if (activeTab) parts.push(`tab=${JSON.stringify(activeTab)}`);
   if (selectedAttemptId) parts.push(`selectedAttemptId=${selectedAttemptId}`);
   if (inspectorTab) parts.push(`inspectorTab=${inspectorTab}`);
+  if (inboxActions) parts.push(`inboxActions=${JSON.stringify(inboxActions)}`);
   const setupMeta = routeContext.campaignSetup;
   if (setupMeta?.entry) parts.push(`entry=${setupMeta.entry}`);
   if (setupMeta?.templateId) parts.push(`templateId=${setupMeta.templateId}`);
@@ -569,6 +590,10 @@ export function formatThermyRouteContextPrefix(routeContext?: ThermyRouteContext
   if (routeContext.surface === "campaign_setup") {
     hints.push(
       "guided Campaign Studio; inspect repos with thermite_campaigns_inspect_repo and push validated YAML via thermite_campaign_draft_update (never auto-launch without explicit confirmation)",
+    );
+  } else if (routeContext.surface === "inbox") {
+    hints.push(
+      "Inbox thread for an open need; inspect run/attempt/need evidence first, then give (1) verdict & real impact, (2) numbered options mapped to the available Inbox buttons with tradeoffs, and (3) a clear recommendation asking how to proceed",
     );
   } else if (routeContext.surface === "corner" || runId) {
     hints.push(

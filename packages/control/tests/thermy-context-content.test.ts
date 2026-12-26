@@ -254,6 +254,8 @@ describe("Thermy Context Layer: soul.ts composition & budget guard", () => {
     assert.match(DEFAULT_THERMY_SOUL, /Blue Flame/);
     assert.match(DEFAULT_THERMY_SOUL, /surface=home/);
     assert.match(DEFAULT_THERMY_SOUL, /surface=inbox/);
+    assert.match(DEFAULT_THERMY_SOUL, /numbered options mapped to the available Inbox buttons/i);
+    assert.match(DEFAULT_THERMY_SOUL, /clear recommendation/i);
     assert.match(DEFAULT_THERMY_SOUL, /surface=workbench/);
     assert.match(DEFAULT_THERMY_SOUL, /surface=corner/);
     assert.match(DEFAULT_THERMY_SOUL, /in parallel/i);

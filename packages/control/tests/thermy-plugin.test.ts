@@ -2886,4 +2886,109 @@ describe("Thermy bundled core plugin backend", () => {
     });
     assert.deepEqual(facetsCleaned, { runId: "run_1" });
   });
+
+  it("thermy.inbox_reply passes structured surface=inbox routeContext with available actions while keeping shown clean", async () => {
+    const nowMs = 1_700_000_250_000;
+    const baseSql = await createTestPgSql();
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    const baseBackend = createStubThermyBackend({ now: () => nowMs });
+    const capturedSends: Array<Parameters<typeof baseBackend.send>[0]> = [];
+    const spyBackend = {
+      ...baseBackend,
+      async send(input: Parameters<typeof baseBackend.send>[0]) {
+        capturedSends.push(input);
+        return baseBackend.send(input);
+      },
+    };
+
+    const baseState = makeSampleState();
+    const state = {
+      ...baseState,
+      needs: {
+        ...baseState.needs,
+        need_audit_hold_3: {
+          needId: "need_audit_hold_3",
+          runId: "run_alpha",
+          kind: "audit_hold" as const,
+          status: "open" as const,
+          scope: { attemptId: "att_9", laneId: "lane-1" },
+          summary: "Auditor flagged minor rounding drift on att_9; all 10 goals passed.",
+          openedAt: nowMs - 10_000,
+        },
+      },
+    };
+
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => state,
+      getCampaignNames: async () => new Map([["camp_1", "Kernel Qualification"]]),
+      backend: spyBackend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const auth = {
+        principalId: "owner",
+        grant: makeGrant(),
+        nowMs,
+      };
+      const res = (await door.execute(
+        "thermy.inbox_reply",
+        { itemId: "need_audit_hold_3", text: "What should I do next?" },
+        auth,
+      )) as { itemId: string; sessionId: string; messageId: string };
+      assert.equal(res.itemId, "need_audit_hold_3");
+      assert.equal(capturedSends.length, 1);
+
+      const sent = capturedSends[0]!;
+      assert.equal(sent.shown, "What should I do next?");
+      assert.equal(sent.text, "What should I do next?");
+      assert.equal(sent.scopeKind, "inbox");
+      assert.equal(sent.scopeId, "need_audit_hold_3");
+      assert.equal(sent.runId, "run_alpha");
+      assert.equal(sent.routeContext?.surface, "inbox");
+      assert.equal(sent.routeContext?.path, "#/plugins/inbox");
+      assert.equal(sent.routeContext?.runId, "run_alpha");
+      assert.equal(sent.routeContext?.campaignId, "camp_1");
+      assert.equal(sent.routeContext?.campaignName, "Kernel Qualification");
+      assert.match(
+        sent.routeContext?.screenSummary ?? "",
+        /Approve \(approve\), Decline \(decline\)/,
+      );
+      assert.match(sent.routeContext?.screenSummary ?? "", /Attempt: att_9/);
+
+      const prefix = formatThermyRouteContextPrefix(sent.routeContext);
+      assert.equal(prefix.split("\n").length, 2, "inbox context prefix must be a single line");
+      assert.match(prefix, /surface=inbox/);
+      assert.match(prefix, /campaign="Kernel Qualification"/);
+      assert.match(prefix, /runId=run_alpha/);
+      assert.match(prefix, /campaignId=camp_1/);
+      assert.match(prefix, /needId=need_audit_hold_3/);
+      assert.match(prefix, /needKind=audit_hold/);
+      assert.match(prefix, /selectedAttemptId=att_9/);
+      assert.match(prefix, /inboxActions="Approve \(approve\), Decline \(decline\)"/);
+      assert.match(prefix, /numbered options mapped to the available Inbox buttons/);
+      assert.equal(
+        stripThermyRouteContextPrefix(`${prefix}What should I do next?`),
+        "What should I do next?",
+      );
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
 });

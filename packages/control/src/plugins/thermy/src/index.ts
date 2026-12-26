@@ -20,6 +20,7 @@ import {
   type ThermyBackend,
   type ThermyConfig,
   type ThermyPermissionMode,
+  type ThermyRouteContext,
   type ThermyScopeKind,
   type ThermySoulSource,
 } from "./backend.ts";
@@ -306,6 +307,86 @@ function buildInboxItemsFromState(
 
   items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   return items;
+}
+
+function buildInboxRouteContext(
+  itemId: string,
+  state: ControlState | undefined,
+  overlays: ReadonlyMap<string, InboxStateRow>,
+  campaignNames?: ReadonlyMap<string, string>,
+): {
+  matchedItem?: ReturnType<typeof buildInboxItemsFromState>[number];
+  routeContext: ThermyRouteContext;
+} {
+  const matchedItem = buildInboxItemsFromState(state, overlays, campaignNames).find(
+    (i) => i.id === itemId,
+  );
+  const need = state?.needs[itemId];
+  const runId = matchedItem?.runId ?? need?.runId;
+  const run = runId ? state?.runs[runId] : undefined;
+  const campaignId = run?.campaignId;
+  const campaignName = matchedItem?.campaignName;
+  const attemptId = need?.scope.attemptId;
+  const laneId = need?.scope.laneId;
+  const goalId = need?.scope.goalId;
+  const actions = matchedItem?.actions ?? (need ? defaultInboxActions(need) : []);
+  const actionsList = actions.map((a) => `${a.label} (${a.resolution})`).join(", ");
+  const summaryParts: string[] = [
+    `Inbox item ${itemId}`,
+    ...(matchedItem ? [`Kind: ${matchedItem.kindLabel}`, `Status: ${matchedItem.status}`] : []),
+    ...(campaignName ? [`Campaign: ${campaignName}`] : []),
+    ...(runId ? [`Run: ${runId}`] : []),
+    ...(attemptId ? [`Attempt: ${attemptId}`] : []),
+    ...(laneId ? [`Lane: ${laneId}`] : []),
+    ...(goalId ? [`Goal: ${goalId}`] : []),
+    ...(matchedItem?.body ? [`Summary: ${matchedItem.body}`] : []),
+    ...(actionsList ? [`Available Inbox buttons: ${actionsList}`] : []),
+  ];
+  const routeContext: ThermyRouteContext = {
+    path: "#/plugins/inbox",
+    surface: "inbox",
+    label: matchedItem
+      ? `${matchedItem.kindLabel} · ${matchedItem.campaignName}`
+      : `Inbox · ${itemId}`,
+    ...(runId ? { runId } : {}),
+    ...(campaignId ? { campaignId } : {}),
+    ...(campaignName ? { campaignName } : {}),
+    screenSummary: summaryParts.join("\n").slice(0, 2_000),
+    view: {
+      surface: "inbox",
+      itemId,
+      ...(need
+        ? {
+            needId: need.needId,
+            needKind: need.kind,
+            needStatus: need.status,
+            scope: need.scope,
+          }
+        : {}),
+      ...(matchedItem
+        ? {
+            kindLabel: matchedItem.kindLabel,
+            campaignName: matchedItem.campaignName,
+            subject: matchedItem.subject,
+            body: matchedItem.body,
+            status: matchedItem.status,
+          }
+        : {}),
+      ...(actions.length > 0
+        ? {
+            actions: actions.map((a) => ({
+              resolution: a.resolution,
+              label: a.label,
+              ...(a.primary ? { primary: true } : {}),
+            })),
+          }
+        : {}),
+    },
+  };
+  return {
+    ...(matchedItem ? { matchedItem } : {}),
+    routeContext,
+  };
 }
 
 function buildBriefing(
@@ -2293,15 +2374,28 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         const owner = resolveThermyOwnerPrincipal(ctx.actor.principalId, ctx.grant);
         return withOwnerContext(owner, async () => {
           await ensureBackendConfigSynced(owner);
-          const overlays = await loadInboxOverlays(owner);
+          const [overlays, campaignNames] = await Promise.all([
+            loadInboxOverlays(owner),
+            opts.getCampaignNames?.().catch(() => undefined),
+          ]);
           const prev = overlays.get(input.itemId);
+          const { matchedItem, routeContext } = buildInboxRouteContext(
+            input.itemId,
+            opts.getState?.(),
+            overlays,
+            campaignNames,
+          );
+          const sessionTitle = matchedItem
+            ? `Inbox: ${matchedItem.kindLabel} · ${matchedItem.campaignName}`.slice(0, 80)
+            : `Inbox: ${input.itemId}`;
           let sessionId = prev?.session_id ?? undefined;
           if (!sessionId) {
             const created = await backend.newSession(owner, {
-              title: `Inbox: ${input.itemId}`,
+              title: sessionTitle,
               inboxItemId: input.itemId,
               scopeKind: "inbox",
               scopeId: input.itemId,
+              ...(routeContext.runId ? { runId: routeContext.runId } : {}),
             });
             sessionId = created.sessionId;
           }
@@ -2311,9 +2405,15 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             sessionId,
             scopeKind: "inbox",
             scopeId: input.itemId,
+            ...(routeContext.runId ? { runId: routeContext.runId } : {}),
             text: input.text,
             shown: input.text,
+            routeContext,
           });
+          ensureDoorBridge()?.setScreenContext(
+            { sessionId: sent.sessionId, messageId: sent.messageId },
+            routeContext,
+          );
           if (backend.kind === "stub") {
             if (sessionId && sessionId !== sent.sessionId && !sent.movedFromSessionId) {
               await sql`
@@ -2324,10 +2424,11 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             await upsertSessionOwnerRow({
               sessionId: sent.sessionId,
               ownerPrincipalId: owner,
-              title: `Inbox: ${input.itemId}`,
+              title: sessionTitle,
               inboxItemId: input.itemId,
               scopeKind: "inbox",
               scopeId: input.itemId,
+              runId: routeContext.runId ?? null,
               compactedFrom: null,
               supersedeExistingActive: true,
             });

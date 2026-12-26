@@ -1470,6 +1470,7 @@ export function createThermyStore(rt) {
     unreadCount: 0,
     totalCount: 0,
     selectedInboxId: "",
+    inboxPendingItemId: "",
     memories: [],
     library: [],
     botPlugins: [],
@@ -1557,16 +1558,62 @@ export function createThermyStore(rt) {
     }
   }
 
+  function mergeLoadedTurns(prevTurns, serverTurns) {
+    if (!Array.isArray(prevTurns) || prevTurns.length === 0) return serverTurns;
+    const prevById = new Map();
+    for (const t of prevTurns) {
+      if (t?.id) prevById.set(t.id, t);
+    }
+    const merged = serverTurns.map((st) => {
+      if (!st?.id) return st;
+      const pt = prevById.get(st.id);
+      if (!pt) return st;
+      if (pt.done && !st.done) return pt;
+      if (
+        !st.done &&
+        ((pt.reply?.length ?? 0) > (st.reply?.length ?? 0) ||
+          (pt.steps?.length ?? 0) > (st.steps?.length ?? 0))
+      ) {
+        return {
+          ...st,
+          reply: (pt.reply?.length ?? 0) >= (st.reply?.length ?? 0) ? pt.reply : st.reply,
+          steps: (pt.steps?.length ?? 0) >= (st.steps?.length ?? 0) ? pt.steps : st.steps,
+          done: Boolean(pt.done || st.done),
+        };
+      }
+      return st;
+    });
+    const seen = new Set(merged.map((t) => t?.id).filter(Boolean));
+    for (const pt of prevTurns) {
+      if (
+        pt?.id &&
+        !String(pt.id).startsWith("opt_") &&
+        !seen.has(pt.id) &&
+        (pt.done || Boolean(pt.reply) || (pt.steps?.length ?? 0) > 0)
+      ) {
+        merged.push(pt);
+      }
+    }
+    return merged;
+  }
+
   async function loadSession(sessionId) {
     if (!sessionId) return null;
     try {
       const res = await api.sessionGet(sessionId);
       const session = res?.session ?? res;
       if (session?.id) {
-        update((prev) => ({
-          ...prev,
-          sessionDetails: { ...prev.sessionDetails, [session.id]: session },
-        }));
+        update((prev) => {
+          const prevDetail = prev.sessionDetails[session.id];
+          const serverTurns = Array.isArray(session.turns) ? session.turns : [];
+          const nextSession = prevDetail
+            ? { ...session, turns: mergeLoadedTurns(prevDetail.turns, serverTurns) }
+            : session;
+          return {
+            ...prev,
+            sessionDetails: { ...prev.sessionDetails, [session.id]: nextSession },
+          };
+        });
       }
       return session;
     } catch {
@@ -1956,6 +2003,11 @@ export function createThermyStore(rt) {
     const prevActive = state.activeSessionId;
     const prevGuided = state.guidedSessionId;
     const prevOverlay = state.overlaySessionId;
+    const prevMatchesInbox = state.inbox.some(
+      (item) =>
+        (fromId && item.sessionId === fromId) ||
+        (scopeKind === "inbox" && Boolean(scopeId) && item.id === scopeId),
+    );
     if (fromId && fromId !== toId) {
       supersededSessionIds.add(fromId);
     }
@@ -1969,6 +2021,19 @@ export function createThermyStore(rt) {
       const matchesOverlay =
         (fromId && prev.overlaySessionId === fromId) ||
         (!fromId && prev.overlayScopeKind === scopeKind && prev.overlayScopeId === scopeId);
+      const matchesInbox = prev.inbox.some(
+        (item) =>
+          (fromId && item.sessionId === fromId) ||
+          (scopeKind === "inbox" && Boolean(scopeId) && item.id === scopeId),
+      );
+      const nextInbox = matchesInbox
+        ? prev.inbox.map((item) =>
+            (fromId && item.sessionId === fromId) ||
+            (scopeKind === "inbox" && Boolean(scopeId) && item.id === scopeId)
+              ? { ...item, sessionId: toId }
+              : item,
+          )
+        : prev.inbox;
       const nextDetails = { ...prev.sessionDetails };
       if (!nextDetails[toId]) {
         const oldDetail = fromId ? prev.sessionDetails[fromId] : null;
@@ -1988,6 +2053,7 @@ export function createThermyStore(rt) {
         ...(matchesActive ? { activeSessionId: toId } : {}),
         ...(matchesGuided ? { guidedSessionId: toId } : {}),
         ...(matchesOverlay ? { overlaySessionId: toId } : {}),
+        ...(matchesInbox ? { inbox: nextInbox } : {}),
         ...(fromId && fromId !== toId && prev.streamingSessionId === fromId
           ? { streamingSessionId: "" }
           : {}),
@@ -2008,7 +2074,8 @@ export function createThermyStore(rt) {
       prevStreamSid === fromId ||
       prevActive === fromId ||
       prevGuided === fromId ||
-      prevOverlay === fromId
+      prevOverlay === fromId ||
+      prevMatchesInbox
     ) {
       connectStream(toId);
     }
@@ -2095,8 +2162,13 @@ export function createThermyStore(rt) {
       const chunk = typeof payload.delta === "string" ? payload.delta : (payload.text ?? "");
       if (!sid || !chunk) return;
       update((prev) => {
-        const cur = prev.sessionDetails[sid];
-        if (!cur) return prev;
+        const cur = prev.sessionDetails[sid] ?? {
+          id: sid,
+          title: "Current chat",
+          updatedAt: new Date().toISOString(),
+          current: true,
+          turns: [],
+        };
         const turns = [...(cur.turns ?? [])];
         const idx = turnId ? turns.findIndex((t) => t.id === turnId) : turns.length - 1;
         if (idx < 0) {
@@ -2777,15 +2849,176 @@ export function createThermyStore(rt) {
   async function replyInbox(itemId, rawText) {
     const text = String(rawText ?? "").trim();
     if (!text) return null;
+    update({ sendingError: "" });
+    const existingItem = state.inbox.find((i) => i.id === itemId);
+    const existingSid = existingItem?.sessionId || "";
+    const optimisticKey = existingSid || "__inbox_pending__";
+    const optimisticId = `opt_${Date.now().toString(36)}`;
+    const isSlashStop = /^\/stop(?:\s|$)/i.test(text);
+    const isSlashContextCmd = isSlashStop || /^\/(?:fresh|compact|clear|new)(?:\s|$)/i.test(text);
+    const optimisticTurn = {
+      id: optimisticId,
+      userText: text,
+      done: false,
+    };
+
+    if (!isSlashContextCmd) {
+      update((prev) => {
+        const cur = prev.sessionDetails[optimisticKey] ?? {
+          id: existingSid,
+          title: existingItem ? `Inbox: ${existingItem.campaignName}` : "Inbox thread",
+          updatedAt: new Date().toISOString(),
+          current: true,
+          turns: [],
+        };
+        return {
+          ...prev,
+          ...(existingSid ? {} : { inboxPendingItemId: itemId }),
+          streamingSessionId: optimisticKey,
+          sessionDetails: {
+            ...prev.sessionDetails,
+            [optimisticKey]: {
+              ...cur,
+              turns: [...(cur.turns ?? []), optimisticTurn],
+            },
+          },
+        };
+      });
+    } else if (!isSlashStop) {
+      update({ streamingSessionId: optimisticKey });
+    }
+    if (existingSid) {
+      connectStream(existingSid);
+    }
+
     try {
       const res = await api.inboxReply(itemId, text);
-      await refreshInbox();
-      if (res?.sessionId) {
-        await Promise.all([loadSession(res.sessionId), refreshSessions(), refreshPermissions()]);
+      const sid = res?.sessionId || existingSid;
+      const wasHandled = Boolean(res?.handled);
+      const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
+
+      if (sid) {
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (nextDetails.__inbox_pending__) {
+            delete nextDetails.__inbox_pending__;
+          }
+          const nextInbox = prev.inbox.map((item) =>
+            item.id === itemId ? { ...item, sessionId: sid, unread: false } : item,
+          );
+          if (!isSlashContextCmd && sentMsgId) {
+            const cur = nextDetails[sid] ?? {
+              id: sid,
+              title: existingItem ? `Inbox: ${existingItem.campaignName}` : "Inbox thread",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              turns: [],
+            };
+            const baseTurns = (cur.turns ?? []).filter((t) => t && t.id !== optimisticId);
+            const hasReal = baseTurns.some((t) => t && t.id === sentMsgId);
+            nextDetails[sid] = {
+              ...cur,
+              turns: hasReal ? baseTurns : [...baseTurns, { ...optimisticTurn, id: sentMsgId }],
+            };
+          }
+          return {
+            ...prev,
+            inbox: nextInbox,
+            unreadCount: nextInbox.filter((i) => i.unread && !i.archived && i.status === "open")
+              .length,
+            inboxPendingItemId: prev.inboxPendingItemId === itemId ? "" : prev.inboxPendingItemId,
+            streamingSessionId: wasHandled
+              ? prev.streamingSessionId === sid || prev.streamingSessionId === "__inbox_pending__"
+                ? ""
+                : prev.streamingSessionId
+              : sid,
+            sessionDetails: nextDetails,
+          };
+        });
+        connectStream(sid);
+        const [loaded] = await Promise.all([
+          loadSession(sid),
+          refreshInbox(),
+          refreshSessions(),
+          refreshPermissions(),
+        ]);
+        const loadedTurns = Array.isArray(loaded?.turns) ? loaded.turns : [];
+        const liveTurns = Array.isArray(getState().sessionDetails[sid]?.turns)
+          ? getState().sessionDetails[sid].turns
+          : [];
+        const effectiveTurns = liveTurns.length > 0 ? liveTurns : loadedTurns;
+        const matchedTurn = sentMsgId
+          ? effectiveTurns.find((t) => t && t.id === sentMsgId)
+          : undefined;
+        const anyPending = effectiveTurns.some((t) => t && !t.done);
+        const stillStreaming =
+          !wasHandled &&
+          !isSlashStop &&
+          (anyPending ||
+            (!isSlashContextCmd && Boolean(sentMsgId) && !matchedTurn) ||
+            Boolean(matchedTurn && !matchedTurn.done));
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (stillStreaming && !isSlashContextCmd && sentMsgId && !matchedTurn) {
+            const cur = nextDetails[sid] ?? {
+              id: sid,
+              title: existingItem ? `Inbox: ${existingItem.campaignName}` : "Inbox thread",
+              updatedAt: new Date().toISOString(),
+              current: true,
+              turns: [],
+            };
+            const curTurns = Array.isArray(cur.turns) ? cur.turns : [];
+            if (!curTurns.some((t) => t && t.id === sentMsgId)) {
+              nextDetails[sid] = {
+                ...cur,
+                turns: [...curTurns, { ...optimisticTurn, id: sentMsgId }],
+              };
+            }
+          }
+          return {
+            ...prev,
+            streamingSessionId: stillStreaming
+              ? sid
+              : prev.streamingSessionId === sid || prev.streamingSessionId === "__inbox_pending__"
+                ? ""
+                : prev.streamingSessionId,
+            sessionDetails: nextDetails,
+          };
+        });
+      } else {
+        await refreshInbox();
+        update((prev) => {
+          const nextDetails = { ...prev.sessionDetails };
+          if (nextDetails.__inbox_pending__) delete nextDetails.__inbox_pending__;
+          return {
+            ...prev,
+            inboxPendingItemId: prev.inboxPendingItemId === itemId ? "" : prev.inboxPendingItemId,
+            streamingSessionId:
+              prev.streamingSessionId === "__inbox_pending__" ? "" : prev.streamingSessionId,
+            sessionDetails: nextDetails,
+          };
+        });
       }
       return res;
     } catch (e) {
-      update({ sendingError: errMsg(e) });
+      update((prev) => {
+        const nextDetails = { ...prev.sessionDetails };
+        if (nextDetails.__inbox_pending__) delete nextDetails.__inbox_pending__;
+        if (existingSid && nextDetails[existingSid]) {
+          nextDetails[existingSid] = {
+            ...nextDetails[existingSid],
+            turns: (nextDetails[existingSid].turns ?? []).filter((t) => t && t.id !== optimisticId),
+          };
+        }
+        return {
+          ...prev,
+          inboxPendingItemId: prev.inboxPendingItemId === itemId ? "" : prev.inboxPendingItemId,
+          streamingSessionId:
+            prev.streamingSessionId === optimisticKey ? "" : prev.streamingSessionId,
+          sendingError: errMsg(e),
+          sessionDetails: nextDetails,
+        };
+      });
       return null;
     }
   }
@@ -3047,6 +3280,7 @@ export function createThermyStore(rt) {
     refreshMemories,
     refreshLibrary,
     refreshBotPlugins,
+    connectStream,
     selectSession,
     syncOverlayScope,
     applyPendingOverlayScope,
@@ -4614,7 +4848,12 @@ function makeSharedUi(rt, store) {
 
     useEffect(() => {
       const targetId = isOverlay ? state.overlaySessionId : activeMeta?.id;
-      if (targetId && !state.sessionDetails[targetId]) {
+      if (!targetId) return;
+      store.connectStream(targetId);
+      const existing = state.sessionDetails[targetId];
+      const hasPendingTurn =
+        Array.isArray(existing?.turns) && existing.turns.some((t) => t && !t.done);
+      if (!existing || hasPendingTurn) {
         void store.loadSession(targetId);
       }
     }, [isOverlay, state.overlaySessionId, activeMeta?.id]);
@@ -5425,10 +5664,25 @@ function makeInboxScreen(rt, store, ui) {
 
     const linkedSession = selected?.sessionId
       ? state.sessionDetails[selected.sessionId]
-      : undefined;
+      : selected && state.inboxPendingItemId === selected.id
+        ? state.sessionDetails.__inbox_pending__
+        : undefined;
+
+    const isInboxStreaming = Boolean(
+      (selected?.sessionId && state.streamingSessionId === selected.sessionId) ||
+        (!selected?.sessionId &&
+          state.inboxPendingItemId === selected?.id &&
+          state.streamingSessionId === "__inbox_pending__") ||
+        (Array.isArray(linkedSession?.turns) && linkedSession.turns.some((t) => t && !t.done)),
+    );
 
     useEffect(() => {
-      if (selected?.sessionId && !state.sessionDetails[selected.sessionId]) {
+      if (!selected?.sessionId) return;
+      store.connectStream(selected.sessionId);
+      const existing = state.sessionDetails[selected.sessionId];
+      const hasPendingTurn =
+        Array.isArray(existing?.turns) && existing.turns.some((t) => t && !t.done);
+      if (!existing || hasPendingTurn) {
         void store.loadSession(selected.sessionId);
       }
     }, [selected?.sessionId]);
@@ -6281,17 +6535,18 @@ function makeInboxScreen(rt, store, ui) {
                                 { className: "text-xs font-semibold text-foreground" },
                                 `Thread replies (${linkedSession.turns.length})`,
                               ),
-                              h(
-                                P.Button,
-                                {
-                                  type: "button",
-                                  variant: "ghost",
-                                  size: "xs",
-                                  onClick: () => openLinkedInThermy(linkedSession.id),
-                                  className: "text-xs text-soft hover:text-foreground",
-                                },
-                                "Open in Thermy",
-                              ),
+                              linkedSession.id &&
+                                h(
+                                  P.Button,
+                                  {
+                                    type: "button",
+                                    variant: "ghost",
+                                    size: "xs",
+                                    onClick: () => openLinkedInThermy(linkedSession.id),
+                                    className: "text-xs text-soft hover:text-foreground",
+                                  },
+                                  "Open in Thermy",
+                                ),
                             ),
                             h(TurnsStream, {
                               turns: linkedSession.turns,
@@ -6321,9 +6576,13 @@ function makeInboxScreen(rt, store, ui) {
                   h(
                     "div",
                     { className: "mx-auto w-full max-w-3xl flex-none px-4 pb-4 sm:px-6" },
+                    state.sendingError &&
+                      h("div", { className: "mb-2" }, h(M.Wrong, { said: state.sendingError })),
                     h(FxbotComposer, {
                       state,
                       composerKind: "inbox",
+                      streaming: isInboxStreaming,
+                      onStop: () => selected?.sessionId && void store.stopTurn(selected.sessionId),
                       placeholder: `Reply to Thermy about ${selected.campaignName}…`,
                       onSend: (text) => void store.replyInbox(selected.id, text),
                     }),
