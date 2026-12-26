@@ -7,7 +7,7 @@ body:
       value: |
         Thank you for the report. Search the [open issues](https://github.com/iammrduncan/thermite/issues) first: someone may have reported it already.
 
-        - **A security problem?** Don't use this form. Report it privately, as [SECURITY.md](https://github.com/iammrduncan/thermite/blob/v1/SECURITY.md) says.
+        - **A security problem?** Don't use this form. Report it privately, as [SECURITY.md](https://github.com/iammrduncan/thermite/blob/main/SECURITY.md) says.
         - **This issue is public.** Before you paste logs or screenshots, remove your keys, tokens, host names, addresses and private repository names.
   - type: textarea
     id: what-happened
@@ -86,7 +86,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Relevant logs from `thermite logs`, `thermite logs query`, or Explorer (such as `docker compose logs control nats db`). See the [troubleshooting guide](https://github.com/iammrduncan/thermite/blob/v1/docs/how-to/troubleshoot.md) for where to find them. Remove anything private first.
+      description: Relevant logs from `thermite logs`, `thermite logs query`, or Explorer (such as `docker compose logs control nats db`). See the [troubleshooting guide](https://github.com/iammrduncan/thermite/blob/main/docs/how-to/troubleshoot.md) for where to find them. Remove anything private first.
       render: text
     validations:
       required: false

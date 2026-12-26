@@ -1,7 +1,7 @@
 name: thermite
 services:
   control:
-    image: ${THERMITE_IMAGE:-ghcr.io/iammrduncan/thermite:v1.0.0}
+    image: ${THERMITE_IMAGE:-ghcr.io/iammrduncan/thermite:v1.0.0-alpha.1}
     build:
       context: ..
       dockerfile: deploy/Dockerfile

@@ -36,7 +36,7 @@ const rawReleaseVersion =
 export const THERMITE_VERSION_LABEL = rawReleaseVersion.startsWith("v")
   ? rawReleaseVersion
   : `v${rawReleaseVersion}`;
-export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "v1";
+export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "main";
 const source = "https://github.com/iammrduncan/thermite";
 const families = [
   [

@@ -68,7 +68,7 @@ import {
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "..");
 
-export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "v1";
+export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "main";
 const GITHUB_REPO_URL = "https://github.com/iammrduncan/thermite";
 
 /** All 146 default-on actions documented on the public Website API surface (90 Core + 56 Bundled). */
@@ -461,7 +461,7 @@ const FIELD_STRING_HINTS = {
   lastActivityAt: "2026-12-25T12:00:00Z",
   commit: "a1b2c3d4e5f6",
   sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  version: "1.0.0-alpha.0",
+  version: "1.0.0-alpha.1",
 };
 
 /** @param {unknown} v @returns {v is Record<string, unknown>} */
@@ -2122,7 +2122,7 @@ export function renderCliPageSections(
       "curl -fsSL https://usethermite.com/join.sh | sh -s -- --pair thm_pair_v1_example",
       "",
       "# Upgrade an already-enrolled runner in place (preserves runner.json/runner.nk; no token needed)",
-      "curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0",
+      "curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0-alpha.1",
       "```",
     ].join("\n"),
     [

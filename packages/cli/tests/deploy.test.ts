@@ -184,7 +184,7 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
 
   assert.match(
     controlBlock,
-    /image:\s*\$\{THERMITE_IMAGE:-ghcr\.io\/iammrduncan\/thermite:v1\.0\.0\}/,
+    /image:\s*\$\{THERMITE_IMAGE:-ghcr\.io\/iammrduncan\/thermite:v1\.0\.0-alpha\.1\}/,
   );
   assert.match(
     controlBlock,
@@ -1799,11 +1799,13 @@ main "$@"
     assert.ok(setupDeclineN.stdout.includes("SHA-256"));
     assert.ok(
       setupDeclineN.stdout.includes(
-        "https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0.tar.gz",
+        "https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0-alpha.1.tar.gz",
       ),
     );
     assert.ok(
-      setupDeclineN.stdout.includes("Control image: pull ghcr.io/iammrduncan/thermite:v1.0.0"),
+      setupDeclineN.stdout.includes(
+        "Control image: pull ghcr.io/iammrduncan/thermite:v1.0.0-alpha.1",
+      ),
     );
     assert.ok(
       setupDeclineN.stdout.includes(
@@ -2000,7 +2002,7 @@ print_install_summary
     assert.equal(joinDryRemote.status, 0, joinDryRemote.stderr);
     assert.ok(
       joinDryRemote.stdout.includes(
-        `download https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0.tar.gz + npm ci --omit=dev -> ${joinAppDir} + ${joinBinLink}`,
+        `download https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0-alpha.1.tar.gz + npm ci --omit=dev -> ${joinAppDir} + ${joinBinLink}`,
       ),
     );
 
@@ -2527,7 +2529,10 @@ test("setup.sh write_stack_env_file sets explicit THERMITE_PUBLIC_URL, preserves
     assert.equal(freshRes.status, 0, freshRes.stderr);
     assert.equal((await stat(envFile)).mode & 0o777, 0o600);
     const freshContent = await readFile(envFile, "utf8");
-    assert.match(freshContent, /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.0$/m);
+    assert.match(
+      freshContent,
+      /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.0-alpha\.1$/m,
+    );
     assert.match(freshContent, /^THERMITE_PORT=8800$/m);
     assert.match(freshContent, /^THERMITE_NATS_BIND=127\.0\.0\.1:4222$/m);
     assert.match(freshContent, /^THERMITE_UID=1042$/m);

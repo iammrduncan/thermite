@@ -1,6 +1,6 @@
 # Credits
 
-Thermite builds on other people's work. This list credits the research it learned from, the systems it studied, and the programs, libraries, standards and services it runs, ships or uses, each with its licence. It is kept in [`CREDITS.md`](https://github.com/iammrduncan/thermite/blob/v1/CREDITS.md) at the root of Thermite's repository alongside the [Thermite documentation](docs/index.md) ([usethermite.com/docs/](https://usethermite.com/docs/)).
+Thermite builds on other people's work. This list credits the research it learned from, the systems it studied, and the programs, libraries, standards and services it runs, ships or uses, each with its licence. It is kept in [`CREDITS.md`](https://github.com/iammrduncan/thermite/blob/main/CREDITS.md) at the root of Thermite's repository alongside the [Thermite documentation](docs/index.md) ([usethermite.com/docs/](https://usethermite.com/docs/)).
 
 - **What a licence here means.** For a paper, a post or a system that Thermite learned from, the licence is the work's own: Thermite cites it, and copies none of its text, code or data unless this list says so. For a program, a library or an image that Thermite runs or ships, the licence is the one it is used under.
 - **Kept as the work goes on.** Every outside work that is studied, compared or used is added here in the same commit as the work it informed. A missing or a wrong credit is a bug: please [open an issue](https://github.com/iammrduncan/thermite/issues).

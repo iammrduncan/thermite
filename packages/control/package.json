@@ -1,6 +1,6 @@
 {
   "name": "@thermite/control",
-  "version": "1.0.0-alpha.0",
+  "version": "1.0.0-alpha.1",
   "private": true,
   "description": "Thermite control service: Door (REST/MCP), Record (PostgreSQL 18 + NATS), Agents, and Scheduler.",
   "license": "Apache-2.0",

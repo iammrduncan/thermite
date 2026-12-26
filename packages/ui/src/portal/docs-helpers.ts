@@ -1217,7 +1217,7 @@ export function createDocLinkResolver(
       const hashSuffix = hashPart ? `#${hashPart}` : "";
       return {
         kind: "external",
-        href: `${THERMY_EXTERNAL_DOCS_LINKS.repo}/blob/v1/${normalized}${hashSuffix}`,
+        href: `${THERMY_EXTERNAL_DOCS_LINKS.repo}/blob/main/${normalized}${hashSuffix}`,
       };
     }
 

@@ -384,7 +384,7 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       resolveLink("docs/explanation/security-and-isolation.md", "../../SECURITY.md"),
       {
         kind: "external",
-        href: "https://github.com/iammrduncan/thermite/blob/v1/SECURITY.md",
+        href: "https://github.com/iammrduncan/thermite/blob/main/SECURITY.md",
       },
     );
   });

@@ -13,7 +13,7 @@ Run Thermite Control, thin hardware runners, the Web UI, and the public website 
 Thermite runs ESM TypeScript directly with Node's `--experimental-strip-types`, while the React UI, Notebook 7 static frontend, and Astro website build ahead of time:
 
 ```sh
-git clone -b v1 https://github.com/iammrduncan/thermite.git
+git clone https://github.com/iammrduncan/thermite.git
 cd thermite
 npm ci
 npm run build:ui
@@ -106,8 +106,8 @@ Before container images or release tarballs are published, you can install a ful
 ```sh
 # Control VM (builds deploy/Dockerfile locally and populates /opt/thermite/app)
 THERMITE_SOURCE_DIR="$PWD" \
-  THERMITE_INSTALL_URL=https://raw.githubusercontent.com/iammrduncan/thermite/v1 \
-  THERMITE_APP_TARBALL_URL=https://github.com/iammrduncan/thermite/archive/refs/heads/v1.tar.gz \
+  THERMITE_INSTALL_URL=https://raw.githubusercontent.com/iammrduncan/thermite/main \
+  THERMITE_APP_TARBALL_URL=https://github.com/iammrduncan/thermite/archive/refs/heads/main.tar.gz \
   sudo -E bash setup.sh
 
 # Remote runner VM (Linux or macOS Apple Silicon)

@@ -499,13 +499,14 @@ describe("Public system registries generator failure & determinism guards (isola
   it("preserves historical releases newest-first (incl. sourceTarballSha256) when promoting to 1.0.0 and subsequent prereleases", () => {
     const tempRoot = copyFixtureRepo();
     try {
-      // Seed optional sourceTarballSha256 on 1.0.0-alpha.0 to verify field preservation.
+      // Seed optional sourceTarballSha256 on the current prerelease entry to verify field preservation.
       const releasesPath = join(tempRoot, "releases.json");
       const initial = JSON.parse(readFileSync(releasesPath, "utf8")) as {
         releases: Array<Record<string, unknown>>;
       };
       const first = initial.releases[0];
       assert.ok(first);
+      const initialVersion = String(first.version);
       first.sourceTarballSha256 = VALID_TARBALL_SHA256;
       writeFileSync(releasesPath, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
 
@@ -519,7 +520,7 @@ describe("Public system registries generator failure & determinism guards (isola
       assert.deepEqual(rel1.channels, { stable: "1.0.0", prerelease: null });
       assert.deepEqual(
         rel1.releases.map((r) => r.version),
-        ["1.0.0", "1.0.0-alpha.0"],
+        ["1.0.0", initialVersion],
       );
       assert.equal(rel1.releases[0]?.tag, "v1.0.0");
       assert.equal(rel1.releases[0]?.image, "ghcr.io/iammrduncan/thermite:v1.0.0");
@@ -528,7 +529,7 @@ describe("Public system registries generator failure & determinism guards (isola
       const check1 = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.equal(check1.status, 0, check1.stderr);
 
-      // Next prerelease 1.1.0-rc.1 preserves both 1.0.0 and 1.0.0-alpha.0 newest-first
+      // Next prerelease 1.1.0-rc.1 preserves both 1.0.0 and initialVersion newest-first
       setFixtureVersion(tempRoot, "1.1.0-rc.1");
       const gen2 = runGeneratorCli(["--root", tempRoot]);
       assert.equal(gen2.status, 0, gen2.stderr);
@@ -538,7 +539,7 @@ describe("Public system registries generator failure & determinism guards (isola
       assert.deepEqual(rel2.channels, { stable: "1.0.0", prerelease: "1.1.0-rc.1" });
       assert.deepEqual(
         rel2.releases.map((r) => r.version),
-        ["1.1.0-rc.1", "1.0.0", "1.0.0-alpha.0"],
+        ["1.1.0-rc.1", "1.0.0", initialVersion],
       );
 
       const check2 = runGeneratorCli(["--check", "--root", tempRoot]);

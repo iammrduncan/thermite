@@ -12,7 +12,7 @@ Read [CONVENTIONS.md](CONVENTIONS.md) before changing this repository. `CLAUDE.m
 
 ## Current Stage & Repository Map
 
-- **Active branch:** `v1` (`thermite@1.0.0-alpha.0`, cleanroom monorepo on Node.js `>= 22.19`, ESM TypeScript executed with `--experimental-strip-types`). `main` holds released `v0.2.x` until owner-approved `v1.0.0` cutover ([cutover runbook](docs/plan/v1/cutover-runbook.md)).
+- **Active branch:** `main` (`thermite@1.0.0-alpha.1`, cleanroom v1 monorepo on Node.js `>= 22.19`, ESM TypeScript executed with `--experimental-strip-types`). Legacy `v0.2.x` is preserved permanently on `release/v0.2` ([cutover runbook](docs/plan/v1/cutover-runbook.md)).
 - **`rig` is deleted.** A **run** owns its agents, models, and compute share; **machines & devices** (`machine › device`) are a shared hardware pool connected over NATS JetStream. Never reintroduce `rig` screens, concepts, or terms.
 - **Workspaces (`packages/*`, 8 packages — see [packages/README.md](packages/README.md)):**
   - `packages/core` (`@thermite/core`) — Sans-I/O state machine & breakers, NATS subject/NKey contract, `CORE_ACTIONS` registry (see [docs/reference/api-mcp-cli.md](docs/reference/api-mcp-cli.md)), `ThermiteClient`, `PolicyGrant` evaluator, campaign YAML/diff/patch primitives (`@thermite/core/campaign`), KB/telemetry/provider/registry/docs-manifest primitives, Git remote parser, and `PluginHost`.

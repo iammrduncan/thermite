@@ -95,3 +95,184 @@ condition = "AND"
 targetRules = ["generic-api-key"]
 paths = ['''^docs/_site/src/content/docs/studies/qwen3-8-27b-on-a-p100\.mdx$''']
 regexes = ['''^Qwen3\.8-27B-PN3$''']
+
+# v1 cleanroom synthetic test fixtures and prose false positives (each pinned strictly to rule + exact file + exact value).
+[[allowlists]]
+description = "Prose 'SHA-256-pinned' after 'API on Control,' in v1 requirements"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/plan/v1/requirements\.md$''']
+regexes = ['''^SHA-256-pinned$''']
+
+[[allowlists]]
+description = "Synthetic example Bearer placeholder in Magnesium anti-slop example page"
+condition = "AND"
+targetRules = ["curl-auth-header"]
+paths = ['''^packages/design-system/site/examples/anti-slop\.tsx$''']
+regexes = ['''^thm_tok_example_plaintext_leak$''']
+
+[[allowlists]]
+description = "UI mockup scenario deduplication identifier (not a secret)"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/ui/src/mockup/scenarios\.ts$''']
+regexes = ['''^launch-bounds-256-2$''']
+
+[[allowlists]]
+description = "RFC 6455 standard example Sec-WebSocket-Key ('the sample nonce') in signal-relay tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^deploy/signal-relay/tests/signal-relay\.test\.ts$''']
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+[[allowlists]]
+description = "Synthetic test join tokens in deploy/thermite unit tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/cli/tests/deploy\.test\.ts$''']
+regexes = [
+  '''^thm_join_unconstrained_tok_12345$''',
+  '''^thm_join_constrained_tok_67890$''',
+  '''^thm_join_12345678$''',
+]
+
+[[allowlists]]
+description = "Synthetic test API keys and tokens in Control unit tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/git-credentials\.test\.ts$''']
+regexes = ['''^pat_second_default_1234$''']
+
+[[allowlists]]
+description = "Synthetic test secret never-echoed token in Control git-door tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/git-door\.test\.ts$''']
+regexes = ['''^emb_tok_never_echoed_4242$''']
+
+[[allowlists]]
+description = "Synthetic redaction fixture suffix in Control logs-security tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/logs-security\.test\.ts$''']
+regexes = ['''^abcdef123456$''']
+
+[[allowlists]]
+description = "Synthetic poisoned API key fixture in Control plugin-secret-settings tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/plugin-secret-settings\.test\.ts$''']
+regexes = ['''^poisoned-key-v2$''']
+
+[[allowlists]]
+description = "Synthetic test API key fixture in Control portal tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/portal\.test\.ts$''']
+regexes = ['''^test-api-key-never-leak-987654$''']
+
+[[allowlists]]
+description = "Synthetic test Anthropic API key fixture in Control providers tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/providers\.test\.ts$''']
+regexes = ['''^test-anthropic-secret-42$''']
+
+[[allowlists]]
+description = "Synthetic SerpAPI fixture in Control web-plugin tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/control/tests/web-plugin\.test\.ts$''']
+regexes = ['''^serpapi_raw_hex_998877665544$''']
+
+[[allowlists]]
+description = "Synthetic JWT redaction test fixture in harness-libfx conformance tests"
+condition = "AND"
+targetRules = ["jwt"]
+paths = ['''^packages/harness-libfx/tests/conformance\.test\.ts$''']
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.abc123def456ghi789$''']
+
+[[allowlists]]
+description = "Synthetic redaction fixture suffix in harness-libfx llm-capture tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/harness-libfx/tests/llm-capture\.test\.ts$''']
+regexes = ['''^epsilon123456$''']
+
+[[allowlists]]
+description = "Synthetic test join tokens in runner bootstrap tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/runner/tests/bootstrap\.test\.ts$''']
+regexes = [
+  '''^thm_join_secret_scrub_11a2$''',
+  '''^thm_join_e2e_ws_77b2$''',
+]
+
+[[allowlists]]
+description = "Synthetic test join tokens in runner join tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/runner/tests/join\.test\.ts$''']
+regexes = [
+  '''^thm_join_unconstrained_1$''',
+  '''^thm_join_constrained_1$''',
+]
+
+[[allowlists]]
+description = "Synthetic hidden-input token fixtures in runner build-cache tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^packages/runner/tests/p1-build-cache-hidden-reuse\.test\.ts$''']
+regexes = [
+  '''^thm_hc_hidden_tok_12345$''',
+  '''^thm_hidden_secret_tok_98765$''',
+]
+
+[[allowlists]]
+description = "Synthetic test join token in historical compute-k8s tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^plugins/compute-k8s/tests/compute-k8s\.test\.ts$''']
+regexes = ['''^join-tok-k8s-synthetic-88c2$''']
+
+[[allowlists]]
+description = "Synthetic RunPod API key and join token fixtures in compute-runpod tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^plugins/compute-runpod/tests/compute-runpod\.test\.ts$''']
+regexes = [
+  '''^rp-apikey-synthetic-enroll-77e8$''',
+  '''^join-tok-runpod-direct-99f1$''',
+  '''^rp-apikey-synthetic-77c3$''',
+  '''^join-tok-runpod-synthetic-33a1$''',
+  '''^rp-apikey-secret-99d4$''',
+]
+
+[[allowlists]]
+description = "Synthetic embedding API key fixtures in knowledge-semantic tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^plugins/knowledge-semantic/tests/knowledge-semantic\.test\.ts$''']
+regexes = [
+  '''^tok-err-cap-secret-1234$''',
+  '''^tok-ok-cap-secret-5678$''',
+  '''^tok-cl-cap-secret-5678$''',
+]
+
+[[allowlists]]
+description = "Synthetic enrollment token fixtures in p2p-webrtc tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^plugins/p2p-webrtc/tests/p2p-webrtc\.test\.ts$''']
+regexes = [
+  '''^thm_join_abc123456789$''',
+  '''^thm_join_waterfall123$''',
+]
+
+[[allowlists]]
+description = "Synthetic Tavily API key fixture in skills-mcp tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^plugins/skills-mcp/tests/skills-mcp\.test\.ts$''']
+regexes = ['''^tavily-secret-123$''']

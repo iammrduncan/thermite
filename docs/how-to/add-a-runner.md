@@ -157,7 +157,7 @@ thermite machines reverify --machine-id <machineId>
 - **Upgrade in place (no new join token required):** Preserves `/var/lib/thermite/runner/{runner.json,runner.nk}` and restarts the OS service:
 
   ```sh
-  curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0
+  curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- --upgrade --version v1.0.0-alpha.1
   ```
 
 - **Drain before maintenance:** Stops new job leases while letting active jobs finish cleanly; restore with `undrain`:

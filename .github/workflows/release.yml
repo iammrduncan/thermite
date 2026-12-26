@@ -1,48 +1,32 @@
-# Releases. On a tag v*, it builds the control, harness (CPU and CUDA) and supervisor images, each a
-# target of containers/Containerfile, and the one-container rig image for RunPod on the CUDA
-# harness, and pushes them to GitHub's container registry, tagged with the commit. Then it checks
-# each published image (scripts/release/check-images.ts): pulled by digest with no sign-in, it
-# reports the commit, carries no Claude Code, no key and, for the rig image, no set-id file (goal
-# 010). Only images that hold get the version's tag. Then it writes the release bundle, a compose file that pins those images by
-# digest and a short readme that gives the compose file's SHA-256 (scripts/release/bundle.ts), and
-# attaches both to a draft GitHub Release, whose notes are the readme.
+# Thermite v1 Release Workflow.
 #
-# Run by hand (Actions › release › Run workflow) with "publish" ticked, it pushes and checks the
-# same images for the commit it runs on, tagged with the commit only: no version tag and no
-# release, so a lab can pin a build between releases by its digest (the check's step summary lists
-# them). Run by hand without it, or on a push to main or to a version's branch that changes the
-# images (the dashboard's app in web/ among them, which control's image builds) or this release
-# path, it builds the same images and the same bundle, but pushes nothing out and makes no
-# release: the bundle is kept as the run's artifact. (A run by hand needs this
-# file on the default branch; a push does not.)
+# On a tag v*, builds the unified multi-arch (linux/amd64, linux/arm64) container image from
+# deploy/Dockerfile, pushes it to ghcr.io/<owner>/thermite tagged by commit SHA, verifies the
+# pushed image by digest (non-root user, version parity, built UI/Notebooks assets, CLI/runner
+# entrypoints, and zero leaked repo/website/secret paths), promotes the verified digest to v<version>
+# (plus :latest for stable releases without a prerelease hyphen), and attaches a digest-pinned
+# compose.yaml + SHA256SUMS.txt + release notes to a draft GitHub Release (--prerelease when the
+# version contains a hyphen).
 #
-# No run uses runners until a maintainer approves it, as in ci.yml: the first job, approval,
-# deploys to the repository's environment ci, and every other job waits for it.
-#
-# Each action is pinned by its commit, with its version in a comment, and a value from the tag or
-# the run reaches a script as an environment variable, never as its text (as in ci.yml).
-#
-# The images never carry Claude Code: no build here sets CLAUDE_CODE_VERSION. The harness images
-# carry OpenCode and the Codex CLI, both open source, at the Containerfile's pinned versions.
+# On push to main / v* branches touching container/package files, or manual workflow_dispatch
+# without publish=true, runs a dry-run amd64 build and executes the same container smoke checks
+# locally without pushing to GHCR or creating a release.
 name: release
 
 on:
   push:
     tags: ["v*"]
-    # A dry run. Paths are not checked for tags, so every v* tag still releases.
     branches: [main, "v[0-9]*"]
     paths:
       - .github/workflows/release.yml
-      - containers/**
-      - web/**
+      - deploy/Dockerfile
+      - deploy/compose.yaml
       - packages/**
-      - scripts/release/**
-      - src/release/**
-      - tests/release/**
+      - plugins/**
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish the images to GHCR, tagged with the commit only (no version tag, no release), and check them"
+        description: "Publish the multi-arch image to GHCR tagged by commit SHA only (no version tag or GitHub Release)"
         type: boolean
         default: false
 
@@ -54,29 +38,17 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A pushed tag publishes and releases; a run by hand with "publish" publishes only. Any other run
-  # builds and checks without pushing anything out.
   PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
   RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-  # The CUDA harnesses' bases (goal 132), development images (the GPU smoke kit compiles with
-  # nvcc) on Ubuntu, pinned by their digests. CUDA 12 for Pascal to Hopper, P100 and V100 included,
-  # on amd64; CUDA 13 dropped Maxwell, Pascal and Volta and knows Blackwell, on amd64 and arm64
-  # (the DGX Spark). 13.0 is the CUDA of the 580 drivers, so the image needs no newer driver.
-  CUDA_BASE_IMAGE: docker.io/nvidia/cuda:12.6.3-devel-ubuntu22.04@sha256:d49bb8a4ff97fb5fe477947a3f02aa8c0a53eae77e11f00ec28618a0bcaa2ad1
-  CUDA13_BASE_IMAGE: docker.io/nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
-  # A dry run's CUDA harness goes to the CUDA job's own registry (the service below), which ends
-  # with the job, so the rig image is built on it by digest as in a release.
-  DRY_RUN_REGISTRY: localhost:5000
-  RIG_DESCRIPTION: "Thermite's one-container rig for RunPod pods (CUDA 12.6): a rig's harness and supervisor in one container."
 
 jobs:
-  # Waits for a reviewer of the environment ci to approve the run; one approval starts every job.
   approval:
+    name: approval
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: ci
     steps:
-      - run: echo "Approved; the run's jobs start."
+      - run: echo "Approved; starting Thermite v1 release workflow."
 
   version:
     name: version
@@ -85,302 +57,263 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
-      registry: ${{ steps.version.outputs.registry }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      image_repo: ${{ steps.version.outputs.image_repo }}
       commit: ${{ steps.version.outputs.commit }}
-      # For the jobs' conditions, which can't read the workflow's env.
       publish: ${{ env.PUBLISH }}
       release: ${{ env.RELEASE }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.4"
       - id: version
-        name: Read the version, and check the tag against package.json
+        name: Validate version parity across package.json, THERMITE_VERSION, and tag
         run: |
-          pkg=$(node -p 'require("./package.json").version')
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          set -eu
+          pkg="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          core_ver="$(node -e '
+            const src = require("node:fs").readFileSync("packages/core/src/index.ts", "utf8");
+            const m = /THERMITE_VERSION\s*=\s*"([^"]+)"/.exec(src);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')"
+          rel_latest="$(node -p 'JSON.parse(require("node:fs").readFileSync("releases.json", "utf8")).latest')"
+
+          if [ "$core_ver" != "$pkg" ]; then
+            echo "::error::packages/core/src/index.ts THERMITE_VERSION ($core_ver) !== package.json ($pkg)."
+            exit 1
+          fi
+          if [ "$rel_latest" != "$pkg" ]; then
+            echo "::error::releases.json latest ($rel_latest) !== package.json ($pkg)."
+            exit 1
+          fi
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
             case "$version" in
               *[!0-9A-Za-z.-]*)
-                echo "::error::A version tag holds only letters, digits, dots and hyphens."
-                exit 1
-                ;;
-              "$pkg" | "$pkg"-*) ;;
-              *)
-                echo "::error::The tag $GITHUB_REF_NAME does not match package.json's version $pkg."
+                echo "::error::Version tag may contain only letters, digits, dots, and hyphens."
                 exit 1
                 ;;
             esac
+            if [ "$GITHUB_REF_NAME" != "v$pkg" ]; then
+              echo "::error::Git tag $GITHUB_REF_NAME must match v$pkg (from package.json)."
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
           else
             version="$pkg"
+            tag="v$pkg"
           fi
-          # Image names are lowercase; an owner's name may not be.
-          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "registry=ghcr.io/$owner" >> "$GITHUB_OUTPUT"
-          echo "commit=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)" >> "$GITHUB_OUTPUT"
-          echo "Version $version, images under ghcr.io/$owner, publish: $PUBLISH, release: $RELEASE"
 
-  images:
-    name: image ${{ matrix.key }}
+          case "$version" in
+            *-*) prerelease="true" ;;
+            *) prerelease="false" ;;
+          esac
+
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          commit="$(printf '%s' "$GITHUB_SHA" | cut -c1-12)"
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "image_repo=ghcr.io/$owner/thermite"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved Thermite $version (tag=$tag, prerelease=$prerelease, image=ghcr.io/$owner/thermite, publish=$PUBLISH, release=$RELEASE)"
+
+  image:
+    name: build container image
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
-    # A registry on the runner, for the CUDA harness's dry run only: an empty image starts no
-    # service. (A service can't read env: the version job's output says whether the run publishes.)
-    services:
-      registry:
-        image: ${{ matrix.cuda && needs.version.outputs.publish != 'true' && 'docker.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e' || '' }}
-        ports: ["5000:5000"]
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - key: control
-            repository: thermite-control
-            target: control
-            platforms: linux/amd64,linux/arm64
-            suffix: ""
-            cuda: false
-            description: "Thermite's control service: the dashboard, the REST API and MCP."
-            licenses: Apache-2.0
-          # The harness images carry the Codex CLI (Apache-2.0, with its NOTICE) and OpenCode (MIT)
-          # beside Thermite (Apache-2.0): their licence label is the SPDX expression of all three.
-          - key: harness
-            repository: thermite-harness
-            target: harness
-            platforms: linux/amd64,linux/arm64
-            suffix: ""
-            cuda: false
-            description: "Thermite's harness for CPU rigs: the judge, the broker and the agents."
-            licenses: "MIT AND Apache-2.0"
-          # The CUDA harnesses: the same target on a CUDA base (cuda_base names it), in the
-          # same package as the CPU harness. CUDA 12 under tags that end in -cuda, for Pascal to
-          # Hopper; the same job then builds the rig image on it (rig). CUDA 13 under tags that
-          # end in -cuda13, for Turing to Blackwell, on arm64 too (goal 132).
-          - key: harness-cuda
-            repository: thermite-harness
-            target: harness
-            platforms: linux/amd64
-            suffix: "-cuda"
-            cuda: true
-            cuda_base: CUDA_BASE_IMAGE
-            rig: true
-            description: "Thermite's harness for GPU rigs (CUDA 12.6: Pascal to Hopper): the judge, the broker and the agents."
-            licenses: "MIT AND Apache-2.0"
-          - key: harness-cuda13
-            repository: thermite-harness
-            target: harness
-            platforms: linux/amd64,linux/arm64
-            suffix: "-cuda13"
-            cuda: true
-            cuda_base: CUDA13_BASE_IMAGE
-            rig: false
-            description: "Thermite's harness for GPU rigs (CUDA 13.0: Turing to Blackwell, DGX Spark): the judge, the broker and the agents."
-            licenses: "MIT AND Apache-2.0"
-          # The supervisor carries OpenCode (MIT) and the Codex CLI (Apache-2.0, with its NOTICE)
-          # for the advisors, as the harness images do.
-          - key: supervisor
-            repository: thermite-supervisor
-            target: supervisor
-            platforms: linux/amd64,linux/arm64
-            suffix: ""
-            cuda: false
-            description: "Thermite's supervisor: a rig's link to control, its advisors and its git work."
-            licenses: "MIT AND Apache-2.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The CUDA base is several gigabytes: make room on the runner's disk first.
-      - name: Make room for the CUDA image
-        if: matrix.cuda
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      # arm64 images are built under emulation.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: contains(matrix.platforms, 'arm64')
+        if: env.PUBLISH == 'true'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          # On the host's network, the CUDA job's builder reaches the job's own registry.
-          driver-opts: ${{ matrix.cuda && 'network=host' || '' }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Tags: the commit's first 12 characters, with the CUDA suffix for the CUDA harness. The
-      # version's tag (0.1.0) comes later, once the image passed its checks (the tag job). Labels
-      # and annotations: the source repository, which links each package to this repository, and
-      # the version and commit.
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         env:
           DOCKER_METADATA_SHORT_SHA_LENGTH: "12"
-          # A multi-platform image is an index, and the registry reads the index's annotations.
-          DOCKER_METADATA_ANNOTATIONS_LEVELS: ${{ contains(matrix.platforms, ',') && 'manifest,index' || 'manifest' }}
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: ${{ env.PUBLISH == 'true' && 'manifest,index' || 'manifest' }}
         with:
-          images: ${{ needs.version.outputs.registry }}/${{ matrix.repository }}
+          images: ${{ needs.version.outputs.image_repo }}
           flavor: |
             latest=false
-            suffix=${{ matrix.suffix }}
           tags: |
-            type=sha,prefix=,format=short
+            type=sha,prefix=sha-,format=short
           labels: |
-            org.opencontainers.image.title=${{ matrix.repository }}
-            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.title=thermite
+            org.opencontainers.image.description=Thermite v1 unified Control plane, Web UI, Portal, CLI, and container runner image.
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=${{ matrix.licenses }}
+            org.opencontainers.image.licenses=Apache-2.0
           annotations: |
-            org.opencontainers.image.title=${{ matrix.repository }}
-            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.title=thermite
+            org.opencontainers.image.description=Thermite v1 unified Control plane, Web UI, Portal, CLI, and container runner image.
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=${{ matrix.licenses }}
-      - id: build
+            org.opencontainers.image.licenses=Apache-2.0
+      - id: build-push
+        if: env.PUBLISH == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: containers/Containerfile
-          target: ${{ matrix.target }}
-          platforms: ${{ matrix.platforms }}
-          # Every image reports THERMITE_COMMIT with the version in package.json, and control
-          # compares rigs' builds with its own. THERMITE_IMAGE_ID is the image's tag and commit:
-          # the harness reports it as its image. Control's and the supervisor's files do not use
-          # it.
-          build-args: |
-            THERMITE_COMMIT=${{ github.sha }}
-            THERMITE_IMAGE_ID=${{ needs.version.outputs.version }}${{ matrix.suffix }}+${{ needs.version.outputs.commit }}
-            ${{ matrix.cuda && format('BASE_IMAGE={0}', env[matrix.cuda_base]) || '' }}
-          # A run that publishes pushes every image to GHCR. A dry run pushes none out: each stays in
-          # the builder, but for the CUDA harnesses, which go to the job's own registry under a name
-          # of that registry alone (the CUDA 12 one for the rig image below).
-          tags: ${{ (matrix.cuda && env.PUBLISH != 'true') && format('{0}/{1}:dry-run{2}', env.DRY_RUN_REGISTRY, matrix.repository, matrix.suffix) || steps.meta.outputs.tags }}
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          # An image either way, so the build reports its digest.
-          outputs: type=image,push=${{ env.PUBLISH == 'true' || matrix.cuda }}
-          # A release builds every layer again, so each image has its base's newest system
-          # packages; any other run reads the cache.
           no-cache: ${{ env.RELEASE == 'true' }}
-          cache-from: type=gha,scope=${{ matrix.key }}
-          # The CUDA layers would crowd everything else out of the cache.
-          cache-to: ${{ !matrix.cuda && format('type=gha,mode=max,scope={0}', matrix.key) || '' }}
-      - name: Keep the image's digest for the bundle
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          KEY: ${{ matrix.key }}
-        run: |
-          case "$DIGEST" in
-            sha256:*) ;;
-            *) echo "::error::The build reported no image digest."; exit 1 ;;
-          esac
-          mkdir -p digests
-          printf '%s\n' "$DIGEST" > "digests/$KEY"
-          echo "$KEY: $DIGEST"
-      # The one-container rig image, which RunPod pods run (containers/rig/Containerfile): the CUDA 12
-      # harness just built, named by its digest (on GHCR for a run that publishes, in the job's own
-      # registry for a dry run), with the supervisor's parts added. It keeps the harness's THERMITE_COMMIT and
-      # THERMITE_IMAGE_ID. Tags, labels and annotations as for the other images, under thermite-rig.
-      - id: rig-meta
-        if: matrix.rig
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        env:
-          DOCKER_METADATA_SHORT_SHA_LENGTH: "12"
-          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest
-        with:
-          images: ${{ needs.version.outputs.registry }}/thermite-rig
-          flavor: |
-            latest=false
-            suffix=-cuda
-          tags: |
-            type=sha,prefix=,format=short
-          labels: |
-            org.opencontainers.image.title=thermite-rig
-            org.opencontainers.image.description=${{ env.RIG_DESCRIPTION }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=${{ matrix.licenses }}
-          annotations: |
-            org.opencontainers.image.title=thermite-rig
-            org.opencontainers.image.description=${{ env.RIG_DESCRIPTION }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=${{ matrix.licenses }}
-      - id: rig-build
-        if: matrix.rig
+          cache-from: type=gha,scope=thermite-v1
+          cache-to: type=gha,mode=max,scope=thermite-v1
+      - id: build-dry-run
+        if: env.PUBLISH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: containers/rig/Containerfile
+          file: deploy/Dockerfile
           platforms: linux/amd64
-          build-args: |
-            HARNESS_IMAGE=${{ env.PUBLISH == 'true' && needs.version.outputs.registry || env.DRY_RUN_REGISTRY }}/${{ matrix.repository }}@${{ steps.build.outputs.digest }}
-          tags: ${{ steps.rig-meta.outputs.tags }}
-          labels: ${{ steps.rig-meta.outputs.labels }}
-          annotations: ${{ steps.rig-meta.outputs.annotations }}
-          # An image either way, so the build reports its digest; pushed only by a run that publishes.
-          outputs: type=image,push=${{ env.PUBLISH }}
-      - name: Keep the rig image's digest for the bundle
-        if: matrix.rig
+          load: true
+          tags: thermite:dry-run
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=thermite-v1
+          cache-to: type=gha,mode=max,scope=thermite-v1
+      - name: Smoke-check dry-run image locally
+        if: env.PUBLISH != 'true'
         env:
-          DIGEST: ${{ steps.rig-build.outputs.digest }}
+          EXPECTED_VERSION: ${{ needs.version.outputs.version }}
         run: |
+          set -eu
+          docker run --rm -e EXPECTED_VERSION="$EXPECTED_VERSION" --entrypoint /bin/sh thermite:dry-run -c '
+            set -eu
+            [ "$(id -un)" = "thermite" ]
+            [ "$(id -u)" -ne 0 ]
+            test -f /app/packages/ui/dist/index.html
+            test -f /app/packages/ui/dist/docs.html
+            test -d /app/packages/control/src/plugins/notebooks/jupyter-ui/dist
+            test ! -e /app/.git
+            test ! -e /app/.internal
+            test ! -e /app/packages/website
+            test ! -e /app/out
+            cli_ver="$(node --experimental-strip-types --disable-warning=ExperimentalWarning /app/packages/cli/src/bin.ts --version)"
+            [ "$cli_ver" = "$EXPECTED_VERSION" ]
+            node --experimental-strip-types --disable-warning=ExperimentalWarning -e "
+              import { parseRunnerBinArgs } from \"./packages/runner/src/bootstrap.ts\";
+              const a = parseRunnerBinArgs([\"--auto-join\", \"--wall\", \"host\"], {});
+              if (!a.autoJoin || a.wallMode !== \"host\") process.exit(1);
+            "
+            echo "dry-run container smoke check passed (user=$(id -un), version=$cli_ver)"
+          '
+      - name: Record published image digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -eu
           case "$DIGEST" in
             sha256:*) ;;
-            *) echo "::error::The rig image's build reported no image digest."; exit 1 ;;
+            *) echo "::error::build-push did not report a sha256 digest."; exit 1 ;;
           esac
-          printf '%s\n' "$DIGEST" > digests/rig-cuda
-          echo "rig-cuda: $DIGEST"
-      # One file per image: the CUDA 12 job's holds the rig image's too.
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > digests/thermite
+          echo "thermite: $DIGEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUBLISH == 'true'
         with:
-          name: digest-${{ matrix.key }}
+          name: digest-thermite
           path: digests/
           if-no-files-found: error
           retention-days: 7
 
-  # Each published image, pulled by digest with no sign-in from a runner that never signed in, and
-  # held to src/release/checks.ts. The step summary lists every image with its digest.
   checks:
-    name: image checks
-    needs: [version, images]
+    name: verify published image
+    needs: [version, image]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The CUDA images are several gigabytes each: make room on the runner's disk first.
-      - name: Make room for the CUDA images
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digest-*
+          name: digest-thermite
           path: digests
-          merge-multiple: true
-      - name: Check each published image
+      - name: Pull by digest and run container smoke checks
         env:
-          REGISTRY: ${{ needs.version.outputs.registry }}
+          IMAGE_REPO: ${{ needs.version.outputs.image_repo }}
+          EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/release/check-images.ts \
-            --registry "$REGISTRY" \
-            --commit "$GITHUB_SHA" --digests digests --summary "$GITHUB_STEP_SUMMARY"
+          set -eu
+          DIGEST="$(cat digests/thermite)"
+          IMAGE_REF="${IMAGE_REPO}@${DIGEST}"
+          PUBLIC_PULL="yes"
 
-  # A release's version tags, on the images that passed their checks: each tag is a copy of the
-  # checked manifest (or index), so the version's tag and the commit's name the same digest.
+          if ! docker pull "$IMAGE_REF"; then
+            PUBLIC_PULL="no"
+            if [ "$PRERELEASE" != "true" ]; then
+              echo "::error::Anonymous pull of $IMAGE_REF failed. Ensure the GHCR package is Public before cutting a stable release."
+              exit 1
+            fi
+            echo "::warning::Anonymous pull of $IMAGE_REF failed (brand-new GHCR packages start Private). Falling back to authenticated pull for prerelease check — set ghcr.io package visibility to Public before publishing the release."
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+            docker pull "$IMAGE_REF"
+          fi
+
+          docker run --rm -e EXPECTED_VERSION="$EXPECTED_VERSION" --entrypoint /bin/sh "$IMAGE_REF" -c '
+            set -eu
+            [ "$(id -un)" = "thermite" ]
+            [ "$(id -u)" -ne 0 ]
+            test -f /app/packages/ui/dist/index.html
+            test -f /app/packages/ui/dist/docs.html
+            test -d /app/packages/control/src/plugins/notebooks/jupyter-ui/dist
+            test -f /app/releases.json
+            test -f /app/examples/registry.json
+            test -f /app/plugins/registry.json
+            test ! -e /app/.git
+            test ! -e /app/.internal
+            test ! -e /app/packages/website
+            test ! -e /app/out
+            cli_ver="$(node --experimental-strip-types --disable-warning=ExperimentalWarning /app/packages/cli/src/bin.ts --version)"
+            [ "$cli_ver" = "$EXPECTED_VERSION" ]
+            node --experimental-strip-types --disable-warning=ExperimentalWarning -e "
+              import { parseRunnerBinArgs } from \"./packages/runner/src/bootstrap.ts\";
+              const a = parseRunnerBinArgs([\"--auto-join\", \"--wall\", \"host\"], {});
+              if (!a.autoJoin || a.wallMode !== \"host\") process.exit(1);
+            "
+            echo "verified container image (user=$(id -un), version=$cli_ver)"
+          '
+
+          {
+            echo "### Published Thermite Image"
+            echo ""
+            echo "- **Image:** \`${IMAGE_REF}\`"
+            echo "- **Version:** \`${EXPECTED_VERSION}\`"
+            echo "- **Anonymous pull:** \`${PUBLIC_PULL}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   tag:
-    name: version tags
+    name: promote version tags
     needs: [version, checks]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
@@ -397,77 +330,131 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digest-*
+          name: digest-thermite
           path: digests
-          merge-multiple: true
-      - name: Tag each checked image with the version
+      - name: Tag verified manifest index with release version
         env:
-          REGISTRY: ${{ needs.version.outputs.registry }}
-          VERSION: ${{ needs.version.outputs.version }}
+          IMAGE_REPO: ${{ needs.version.outputs.image_repo }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -eu
-          tag() {
-            docker buildx imagetools create --prefer-index=false \
-              -t "$REGISTRY/$2:$VERSION$3" "$REGISTRY/$2@$(cat "digests/$1")"
-            echo "$REGISTRY/$2:$VERSION$3 -> $(cat "digests/$1")"
-          }
-          tag control thermite-control ""
-          tag harness thermite-harness ""
-          tag harness-cuda thermite-harness -cuda
-          tag harness-cuda13 thermite-harness -cuda13
-          tag supervisor thermite-supervisor ""
-          tag rig-cuda thermite-rig -cuda
+          DIGEST="$(cat digests/thermite)"
+          docker buildx imagetools create -t "${IMAGE_REPO}:${TAG}" "${IMAGE_REPO}@${DIGEST}"
+          echo "Tagged ${IMAGE_REPO}:${TAG} -> ${DIGEST}"
+          if [ "$PRERELEASE" != "true" ]; then
+            docker buildx imagetools create -t "${IMAGE_REPO}:latest" "${IMAGE_REPO}@${DIGEST}"
+            echo "Tagged ${IMAGE_REPO}:latest -> ${DIGEST}"
+          fi
 
-  bundle:
-    name: release bundle
-    needs: [version, images, tag]
-    # A dry run and a publish by hand have no tag job; a release's bundle waits for its tags.
-    if: ${{ !cancelled() && needs.images.result == 'success' && (needs.version.outputs.release != 'true' || needs.tag.result == 'success') }}
+  release:
+    name: draft github release
+    needs: [version, image, tag]
+    if: ${{ !cancelled() && needs.version.outputs.release == 'true' && needs.tag.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digest-*
+          name: digest-thermite
           path: digests
-          merge-multiple: true
-      # The script needs no packages: only Node.js and the files in the repository. The version
-      # comes from the tag's name, so it reaches the script as a variable, never as its text.
-      - name: Write the bundle from the images' digests
+      - name: Build digest-pinned release bundle and notes
         env:
+          IMAGE_REPO: ${{ needs.version.outputs.image_repo }}
           VERSION: ${{ needs.version.outputs.version }}
-          REGISTRY: ${{ needs.version.outputs.registry }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/release/bundle.ts \
-            --version "$VERSION" \
-            --registry "$REGISTRY" \
-            --repo-url "$REPO_URL" \
-            --digests digests --out bundle
+          set -eu
+          DIGEST="$(cat digests/thermite)"
+          PINNED_IMAGE="${IMAGE_REPO}:${TAG}@${DIGEST}"
+          mkdir -p bundle
+
+          export DIGEST PINNED_IMAGE
+          node -e '
+            const fs = require("node:fs");
+            const src = fs.readFileSync("deploy/compose.yaml", "utf8");
+            const pinned = process.env.PINNED_IMAGE;
+            const replaced = src.replace(
+              /\$\{THERMITE_IMAGE:-[^}]+\}/,
+              `\${THERMITE_IMAGE:-${pinned}}`,
+            );
+            if (replaced === src) {
+              throw new Error("Could not pin THERMITE_IMAGE default in deploy/compose.yaml");
+            }
+            fs.writeFileSync("bundle/compose.yaml", replaced, "utf8");
+          '
+
+          (cd bundle && sha256sum compose.yaml > SHA256SUMS.txt)
+          COMPOSE_SHA="$(awk '{print $1}' bundle/SHA256SUMS.txt)"
+          export COMPOSE_SHA
+
+          node -e '
+            const fs = require("node:fs");
+            const { IMAGE_REPO, TAG, PRERELEASE, REPO_URL, DIGEST, PINNED_IMAGE, COMPOSE_SHA } = process.env;
+            const lines = [`# Thermite ${TAG}`, ""];
+            if (PRERELEASE === "true") {
+              lines.push(
+                `> **Pre-release (${TAG}):** Thermite v1 alpha release. Keep backups of any existing v0.2 installation (\`release/v0.2\` preserves the v0.2.x line permanently). See the [changelog](${REPO_URL}/blob/${TAG}/docs/changelog.md) for highlights.`,
+                "",
+              );
+            }
+            lines.push(
+              "## Verified Container Image",
+              "",
+              `- **Image:** \`${IMAGE_REPO}:${TAG}\``,
+              `- **Multi-arch digest (\`linux/amd64\`, \`linux/arm64\`):** \`${DIGEST}\``,
+              `- **Pinned reference:** \`${PINNED_IMAGE}\``,
+              `- **Attached \`compose.yaml\` SHA-256:** \`${COMPOSE_SHA}\``,
+              "",
+              "## Install in One Command (Linux Control + Local Runner)",
+              "",
+              "```sh",
+              `curl -fsSL https://usethermite.com/setup.sh | sudo bash -s -- ${TAG}`,
+              "```",
+              "",
+              "## Add a Remote Runner (Linux or macOS Apple Silicon)",
+              "",
+              "```sh",
+              `curl -fsSL https://usethermite.com/join.sh | sudo sh -s -- <control-url> --token <join-token> --version ${TAG}`,
+              "```",
+              "",
+              "## Documentation & Links",
+              "",
+              "- [Install tutorial](https://usethermite.com/docs/tutorials/install/)",
+              `- [Changelog](${REPO_URL}/blob/${TAG}/docs/changelog.md)`,
+              "- [API, MCP & CLI reference](https://usethermite.com/api/)",
+              `- Existing v0.2 operators: branch [\`release/v0.2\`](${REPO_URL}/tree/release/v0.2) preserves the v0.2.x codebase permanently.`,
+              "",
+            );
+            fs.writeFileSync("bundle/RELEASE_NOTES.md", lines.join("\n"), "utf8");
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
           path: bundle/
           if-no-files-found: error
-      # A draft: a maintainer reads it, then publishes it. Its notes are the readme, which gives
-      # the compose file's SHA-256. A run again for the same tag replaces the files of the release
-      # it made before, and its notes with them, so the SHA-256 is always the attached file's.
-      - name: Attach the bundle to a draft release
-        if: env.RELEASE == 'true'
+      - name: Create or update draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
+          set -eu
+          PRERELEASE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" bundle/compose.yaml bundle/README.md --clobber
-            gh release edit "$TAG" --notes-file bundle/README.md
+            gh release upload "$TAG" bundle/compose.yaml bundle/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes-file bundle/RELEASE_NOTES.md $PRERELEASE_FLAG
           else
-            gh release create "$TAG" --draft --verify-tag --title "Thermite $TAG" \
-              --notes-file bundle/README.md bundle/compose.yaml bundle/README.md
+            gh release create "$TAG" --draft --verify-tag $PRERELEASE_FLAG \
+              --title "Thermite ${TAG}" \
+              --notes-file bundle/RELEASE_NOTES.md \
+              bundle/compose.yaml bundle/SHA256SUMS.txt
           fi

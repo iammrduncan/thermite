@@ -1087,6 +1087,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       "utf8",
     );
 
+    const currentAlpha = THERMITE_VERSION;
     const releasesFixture: ReleasesRegistryV1 = {
       schemaVersion: 1,
       generatedAt: "2026-12-08T00:00:00Z",
@@ -1097,12 +1098,12 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       },
       releases: [
         {
-          version: "1.0.0-alpha.0",
-          tag: "v1.0.0-alpha.0",
+          version: currentAlpha,
+          tag: `v${currentAlpha}`,
           publishedAt: "2026-12-01T00:00:00Z",
-          image: "ghcr.io/thermite-ai/thermite:v1.0.0-alpha.0",
-          minRunnerVersion: "1.0.0-alpha.0",
-          notesUrl: "https://github.com/thermite-ai/thermite/releases/tag/v1.0.0-alpha.0",
+          image: `ghcr.io/thermite-ai/thermite:v${currentAlpha}`,
+          minRunnerVersion: currentAlpha,
+          notesUrl: `https://github.com/thermite-ai/thermite/releases/tag/v${currentAlpha}`,
         },
         {
           version: "1.0.0",
@@ -1148,7 +1149,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       dataDir,
       port: 0,
       noAuthLoopback: false,
-      controlVersion: "1.0.0-alpha.0",
+      controlVersion: currentAlpha,
       registryFetch: mockFetch,
       resolveRegistryHost: async () => [PUBLIC_IP],
     });
@@ -1188,7 +1189,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
         });
       };
 
-      mAlphaId = (await enrollRunner("runner-alpha", "1.0.0-alpha.0")).machineId;
+      mAlphaId = (await enrollRunner("runner-alpha", currentAlpha)).machineId;
       mBetaId = (await enrollRunner("runner-beta", "0.9.0")).machineId;
       mLegacyId = (await enrollRunner("runner-legacy")).machineId;
 
@@ -1196,7 +1197,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       const mList = await ownerClient.call("machines.list", {});
       assert.equal(
         mList.machines.find((m) => m.machineId === mAlphaId)?.runnerVersion,
-        "1.0.0-alpha.0",
+        currentAlpha,
       );
       assert.equal(mList.machines.find((m) => m.machineId === mBetaId)?.runnerVersion, "0.9.0");
       assert.equal(mList.machines.find((m) => m.machineId === mLegacyId)?.runnerVersion, undefined);
@@ -1205,18 +1206,18 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(mGet.runnerVersion, "0.9.0");
 
       const lh = await ownerClient.call("machines.local_host_get", {});
-      assert.equal(lh.machine?.runnerVersion, "1.0.0-alpha.0");
+      assert.equal(lh.machine?.runnerVersion, currentAlpha);
 
-      // Send heartbeat upgrading runner-beta from 0.9.0 -> 1.0.0-alpha.0 (dispatches persisted machine.version_updated!)
+      // Send heartbeat upgrading runner-beta from 0.9.0 -> currentAlpha (dispatches persisted machine.version_updated!)
       const betaPort = bus.createRunnerPort(mBetaId);
       await betaPort.publishHeartbeat({
-        runnerVersion: "1.0.0-alpha.0",
+        runnerVersion: currentAlpha,
         devices: [{ id: "cpu-0", drained: false }],
         activeJobs: [],
       });
       // Second heartbeat with SAME version must NOT emit duplicate machine.version_updated
       await betaPort.publishHeartbeat({
-        runnerVersion: "1.0.0-alpha.0",
+        runnerVersion: currentAlpha,
         devices: [{ id: "cpu-0", drained: false }],
         activeJobs: [],
       });
@@ -1236,24 +1237,24 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
         runnerVersion: "0.9.5",
       });
 
-      // Prerelease channel: 1.0.0-alpha.0 compares against releases.latest ("1.1.0-beta.1") -> updateAvailable: true
+      // Prerelease channel: currentAlpha compares against releases.latest ("1.1.0-beta.1") -> updateAvailable: true
       const sysPrerelease = await viewerClient.call("system.updates", {});
       assert.equal(sysPrerelease.offlineMode, false);
-      assert.equal(sysPrerelease.control.current, "1.0.0-alpha.0");
+      assert.equal(sysPrerelease.control.current, currentAlpha);
       assert.equal(sysPrerelease.control.channel, "prerelease");
       assert.equal(sysPrerelease.control.latest, "1.1.0-beta.1");
       assert.equal(sysPrerelease.control.updateAvailable, true);
       assert.equal(sysPrerelease.control.registrySource, "remote");
       assert.equal(
         sysPrerelease.upgradeCommand,
-        "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v1.0.0-alpha.0",
+        `curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v${currentAlpha}`,
       );
       assert.equal(sysPrerelease.controlUpgradeCommand, "thermite update");
 
       const rById = new Map(sysPrerelease.runners.map((r) => [r.machineId, r]));
       assert.equal(rById.get(mAlphaId)?.runnerVersion, "0.9.5");
-      assert.equal(rById.get(mAlphaId)?.status, "incompatible"); // below minRunnerVersion 1.0.0-alpha.0
-      assert.equal(rById.get(mBetaId)?.runnerVersion, "1.0.0-alpha.0");
+      assert.equal(rById.get(mAlphaId)?.status, "incompatible"); // below minRunnerVersion currentAlpha
+      assert.equal(rById.get(mBetaId)?.runnerVersion, currentAlpha);
       assert.equal(rById.get(mBetaId)?.status, "current");
       assert.equal(rById.get(mLegacyId)?.runnerVersion, null);
       assert.equal(rById.get(mLegacyId)?.status, "unknown");
@@ -1279,7 +1280,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
         control: { current: string; latest: string | null; channel: string };
         runners: Array<{ machineId: string; runnerVersion: string | null }>;
       };
-      assert.equal(mcpPayload.control.current, "1.0.0-alpha.0");
+      assert.equal(mcpPayload.control.current, currentAlpha);
       assert.equal(mcpPayload.control.latest, "1.1.0-beta.1");
       assert.equal(mcpPayload.control.channel, "prerelease");
       assert.equal(mcpPayload.runners.length, 3);
@@ -1301,7 +1302,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       assert.equal(sysOffline.control.updateAvailable, false);
       assert.equal(sysOffline.control.latest, null);
       assert.equal(sysOffline.control.registrySource, "offline");
-      assert.equal(sysOffline.control.minRunnerVersion, "1.0.0-alpha.0");
+      assert.equal(sysOffline.control.minRunnerVersion, currentAlpha);
       assert.equal(sysOffline.runners.length, 3);
       assert.equal(
         sysOffline.runners.find((r) => r.machineId === mAlphaId)?.status,
@@ -1309,7 +1310,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       );
       assert.equal(
         sysOffline.runners.find((r) => r.machineId === mBetaId)?.runnerVersion,
-        "1.0.0-alpha.0",
+        currentAlpha,
       );
 
       // registries.updates.enabled === false (with offlineMode: false) -> 0 outbound fetches for updates feed, local drift still works!
@@ -1368,7 +1369,7 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
       );
       assert.equal(
         replayedList.machines.find((m) => m.machineId === mBetaId)?.runnerVersion,
-        "1.0.0-alpha.0",
+        currentAlpha,
       );
 
       // Stable Control 1.0.0 compares strictly against channels.stable ("1.0.0"), ignoring latest "1.1.0-beta.1"
@@ -1381,9 +1382,9 @@ describe("Wave B: Replay-safe runnerVersion plumbing & system.updates", () => {
         sysStable.upgradeCommand,
         "curl -fsSL https://usethermite.com/join.sh | sh -s -- --upgrade --version v1.0.0",
       );
-      // With Control 1.0.0 (minRunnerVersion "1.0.0"): 1.0.0-alpha.0 < 1.0.0 -> incompatible
+      // With Control 1.0.0 (minRunnerVersion "1.0.0"): currentAlpha < 1.0.0 -> incompatible
       const replayedBeta = sysStable.runners.find((r) => r.machineId === mBetaId);
-      assert.equal(replayedBeta?.runnerVersion, "1.0.0-alpha.0");
+      assert.equal(replayedBeta?.runnerVersion, currentAlpha);
       assert.equal(replayedBeta?.status, "incompatible");
     } finally {
       await ctl2.close();
