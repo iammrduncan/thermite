@@ -1,0 +1,30 @@
+---
+import { OG_IMAGE_HEIGHT, OG_IMAGE_WIDTH, ogImagePathForRoute } from "../og.mjs";
+
+const { head, entry, siteTitle } = Astro.locals.starlightRoute;
+const ogPath = ogImagePathForRoute(Astro.url.pathname);
+const ogImageUrl = new URL(ogPath, Astro.site).href;
+const pageTitle = entry?.data?.title ? `${entry.data.title} · ${siteTitle}` : siteTitle;
+const hasOgImage = head.some((item) => item.tag === "meta" && item.attrs?.property === "og:image");
+const hasTwitterImage = head.some(
+  (item) => item.tag === "meta" && item.attrs?.name === "twitter:image",
+);
+---
+
+{head.map(({ tag: Tag, attrs, content }) => (
+  <Tag {...attrs} set:html={content} />
+))}
+{!hasOgImage && (
+  <>
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:width" content={String(OG_IMAGE_WIDTH)} />
+    <meta property="og:image:height" content={String(OG_IMAGE_HEIGHT)} />
+    <meta property="og:image:alt" content={pageTitle} />
+  </>
+)}
+{!hasTwitterImage && (
+  <>
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content={pageTitle} />
+  </>
+)}

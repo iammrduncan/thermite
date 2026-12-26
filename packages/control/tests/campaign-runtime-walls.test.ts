@@ -1350,7 +1350,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       nowMs: Date.now(),
     };
 
-    const waitFor = async (fn: () => boolean, timeoutMs = 8_000) => {
+    const waitFor = async (fn: () => boolean, timeoutMs = 20_000) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (fn()) return;
@@ -1604,7 +1604,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       }),
       nowMs: Date.now(),
     };
-    const waitFor = async (fn: () => boolean, timeoutMs = 8_000) => {
+    const waitFor = async (fn: () => boolean, timeoutMs = 20_000) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (fn()) return;

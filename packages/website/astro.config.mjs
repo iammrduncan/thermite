@@ -225,15 +225,32 @@ export default defineConfig({
       title: "Thermite",
       description,
       favicon: "/favicon.svg",
+      head: [
+        {
+          tag: "script",
+          attrs: {
+            src: "https://cdn.usefathom.com/script.js",
+            "data-site": "RNENIVAD",
+            "data-included-domains": "usethermite.com",
+            defer: true,
+          },
+        },
+      ],
       social: [
         {
           icon: "github",
           label: "Thermite on GitHub",
           href: "https://github.com/iammrduncan/thermite",
         },
+        {
+          icon: "discord",
+          label: "Thermite on Discord",
+          href: "https://discord.gg/3Qs2uejUf9",
+        },
       ],
       customCss: ["@fontsource-variable/geist", "./src/styles/docs.css"],
       components: {
+        Head: "./src/components/Head.astro",
         ThemeProvider: "./src/components/Light.astro",
         ThemeSelect: "./src/components/ThemeSelect.astro",
         SiteTitle: "./src/components/SiteTitle.astro",

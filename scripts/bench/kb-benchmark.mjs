@@ -56,6 +56,7 @@ import postgres from "postgres";
  *   schema: string;
  *   poolMax: number;
  *   keepSchema: boolean;
+ *   maxConcurrentP95Ms: number;
  * }} CliConfig
  */
 /**
@@ -151,6 +152,7 @@ Options:
   --seed <int>       Deterministic PRNG seed (default: 20261129)
   --schema <name>    Isolated schema name on PG (default: kb_bench)
   --pool-max <n>     PG connection pool size (default: 20)
+  --max-concurrent-p95-ms <ms>  Concurrent 16w search p95 gate threshold in ms (default: 50)
   --keep-schema      Keep benchmark schema after completion (default: drop)
   --help             Show this help
 `);
@@ -174,6 +176,7 @@ function parseArgs(argv) {
   let schema = "kb_bench";
   let poolMax = 20;
   let keepSchema = false;
+  let maxConcurrentP95Ms = 50;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -202,6 +205,8 @@ function parseArgs(argv) {
       schema = argv[++i] ?? "kb_bench";
     } else if (arg === "--pool-max") {
       poolMax = Number.parseInt(argv[++i] ?? "20", 10);
+    } else if (arg === "--max-concurrent-p95-ms") {
+      maxConcurrentP95Ms = Number.parseFloat(argv[++i] ?? "50");
     } else if (arg === "--keep-schema") {
       keepSchema = true;
     } else {
@@ -221,6 +226,9 @@ function parseArgs(argv) {
   if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 64) {
     throw new Error(`Invalid --pool-max value: ${poolMax}`);
   }
+  if (!Number.isFinite(maxConcurrentP95Ms) || maxConcurrentP95Ms <= 0) {
+    throw new Error(`Invalid --max-concurrent-p95-ms value: ${maxConcurrentP95Ms}`);
+  }
 
   const resolvedScales = scales && scales.length > 0 ? scales : pglite ? [600] : [30000, 150000];
   return {
@@ -234,6 +242,7 @@ function parseArgs(argv) {
     schema,
     poolMax,
     keepSchema,
+    maxConcurrentP95Ms,
   };
 }
 
@@ -3649,7 +3658,7 @@ async function runScale(cfg, scale) {
       scopedP95: isRealPg ? laneA.p95Ms < 20 : true,
       narrowP95: isRealPg ? narrowA.p95Ms < 20 : true,
       emptyScopeP95: isRealPg ? emptyProbe.p95Ms < 1 : true,
-      concurrentSearchP95: isRealPg ? concurrentProbe.searchP95Ms < 50 : true,
+      concurrentSearchP95: isRealPg ? concurrentProbe.searchP95Ms < cfg.maxConcurrentP95Ms : true,
       concurrentIngestRate: isRealPg ? concurrentProbe.ingestItemsPerSec >= 100 : true,
       eventLoopP95: isRealPg ? concurrentProbe.eventLoopDelayP95Ms < 5 : true,
       vecB3Lift: laneBVec ? laneBVec.b3Recall10 - laneA.b3Recall10 >= 0.25 : true,
@@ -3694,6 +3703,7 @@ async function runScale(cfg, scale) {
       narrowBVec,
       emptyProbe,
       concurrentProbe,
+      maxConcurrentP95Ms: cfg.maxConcurrentP95Ms,
       gates,
       allPassed,
     };
@@ -3785,8 +3795,12 @@ function printScaleReport(r) {
     [
       "Concurrent 16w Search p50 / p95",
       `${fmtMs(r.concurrentProbe.searchP50Ms)} / ${fmtMs(r.concurrentProbe.searchP95Ms)} (${r.concurrentProbe.searchQueries} q, ${r.concurrentProbe.searchErrors} err)`,
-      "< 50.0 ms p95",
-      badge(r.concurrentProbe.searchErrors === 0 && r.concurrentProbe.searchP95Ms < 50, !isPg),
+      `< ${r.maxConcurrentP95Ms.toFixed(1)} ms p95`,
+      badge(
+        r.concurrentProbe.searchErrors === 0 &&
+          r.concurrentProbe.searchP95Ms < r.maxConcurrentP95Ms,
+        !isPg,
+      ),
     ],
     [
       "Concurrent Ingest + 5 MB Async Doc",

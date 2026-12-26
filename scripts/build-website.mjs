@@ -48,6 +48,7 @@ import {
   SETUP_SH_OPTIONS,
   THERMITE_RUNNER_OPTIONS,
 } from "./generate-api-docs.mjs";
+import { generateWebsiteOgImages } from "./generate-og-images.mjs";
 
 /** @typedef {import("@thermite/core/api").ActionDef} ActionDef */
 /** @typedef {import("@thermite/core/api").JsonSchema} JsonSchema */
@@ -2464,7 +2465,7 @@ export function appendPluginsToLlmsFull(repoDir, outDir, staged) {
 }
 
 /** @param {{ repoDir?: string; outDir?: string }} [opts] */
-export function buildWebsite(opts = {}) {
+export async function buildWebsite(opts = {}) {
   const repo = resolve(opts.repoDir ?? DEFAULT_REPO_ROOT);
   const apiDir = resolve(repo, "packages/website/src/content/docs/api");
   const outDir = resolve(opts.outDir ?? resolve(repo, "out"));
@@ -2499,6 +2500,7 @@ export function buildWebsite(opts = {}) {
   appendPluginsToLlmsFull(repo, outDir, stagedPlugins);
 
   copyDocsAssets(repo, outDir);
+  await generateWebsiteOgImages(repo, outDir, catalog);
 
   /** @param {string} relPath */
   const readRegistry = (relPath) => {
@@ -2560,5 +2562,5 @@ export function buildWebsite(opts = {}) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
-  buildWebsite();
+  await buildWebsite();
 }

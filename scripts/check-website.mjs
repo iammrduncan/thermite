@@ -15,6 +15,7 @@ import {
 } from "@thermite/core/registries";
 import { parse } from "parse5";
 import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
+import { ogImageRelPathForHtmlFile } from "../packages/website/src/og.mjs";
 import {
   HEADERS_REL,
   resolveDefaultRegistryTargets,
@@ -628,6 +629,56 @@ export function checkWebsite(opts = {}) {
     if (!cliHtml.includes(marker)) {
       throw new Error(`out/api/cli/index.html is missing required CLI marker: ${marker}`);
     }
+  }
+
+  // Verify Discord links, Fathom analytics tag, and page-specific OG PNG social cards.
+  const discordUrl = "https://discord.gg/3Qs2uejUf9";
+  for (const page of ["index.html", "docs/index.html", "api/index.html"]) {
+    if (!read(page).includes(discordUrl)) {
+      throw new Error(`out/${page} is missing Discord link (${discordUrl})`);
+    }
+  }
+  for (const page of [
+    "index.html",
+    "pricing/index.html",
+    "docs/index.html",
+    "api/index.html",
+    "404.html",
+  ]) {
+    const htmlDoc = read(page);
+    if (
+      !htmlDoc.includes('src="https://cdn.usefathom.com/script.js"') ||
+      !htmlDoc.includes('data-site="RNENIVAD"') ||
+      !htmlDoc.includes('data-included-domains="usethermite.com"')
+    ) {
+      throw new Error(`out/${page} is missing required Fathom Analytics script tag (RNENIVAD)`);
+    }
+  }
+  /** @type {Set<string>} */
+  const seenOgImages = new Set();
+  for (const htmlFile of html.keys()) {
+    const htmlDoc = read(htmlFile);
+    const expectedRel = ogImageRelPathForHtmlFile(htmlFile);
+    const expectedUrl = `${SITE_ORIGIN}/${expectedRel}`;
+    if (!htmlDoc.includes(`property="og:image" content="${expectedUrl}"`)) {
+      throw new Error(
+        `out/${htmlFile} is missing expected page-specific og:image (${expectedUrl})`,
+      );
+    }
+    if (!htmlDoc.includes(`name="twitter:image" content="${expectedUrl}"`)) {
+      throw new Error(
+        `out/${htmlFile} is missing expected page-specific twitter:image (${expectedUrl})`,
+      );
+    }
+    if (!files.has(expectedRel) || !statSync(resolve(out, expectedRel)).size) {
+      throw new Error(
+        `Missing or empty generated OG image for out/${htmlFile}: out/${expectedRel}`,
+      );
+    }
+    seenOgImages.add(expectedRel);
+  }
+  if (seenOgImages.size !== html.size) {
+    throw new Error(`Expected ${html.size} unique per-page OG images, found ${seenOgImages.size}`);
   }
 
   const expectedPluginPageCount =

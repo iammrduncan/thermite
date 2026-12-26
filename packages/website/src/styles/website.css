@@ -1958,13 +1958,22 @@ output {
   flex: none;
   user-select: none;
 }
+nav .socialLinks {
+  gap: 2px;
+  margin-inline: -8px;
+  flex: none;
+}
 nav .github {
   display: grid;
   place-items: center;
   width: 40px;
   height: 40px;
-  margin-inline: -8px;
   flex: none;
+}
+.foot .footSocials {
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 .foot .footSource {
   width: fit-content;
@@ -2637,6 +2646,9 @@ nav .github {
   }
 }
 @media (max-width: 760px) {
+  nav .socialLinks {
+    margin: 0;
+  }
   nav .github {
     margin: 0;
   }

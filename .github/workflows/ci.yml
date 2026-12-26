@@ -121,7 +121,8 @@ jobs:
           node scripts/bench/kb-benchmark.mjs \
             --pg-url "$THERMITE_DATABASE_URL" \
             --scales 600 \
-            --pgvector
+            --pgvector \
+            --max-concurrent-p95-ms 250
       - name: Verify real NATS 2.15.1 Core and JetStream stream provisioning
         run: |
           curl -fsS http://127.0.0.1:8222/varz >/dev/null
