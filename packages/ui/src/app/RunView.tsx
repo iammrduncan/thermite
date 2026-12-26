@@ -4422,7 +4422,7 @@ export function ResultsDatasetExportRow({ distillSftEnabled }: { distillSftEnabl
           <p>
             SFT / DPO training dataset export is available in{" "}
             <strong className="font-semibold text-foreground">
-              Thermite Pro (&lt; $1M revenue)
+              Thermite Pro (&lt; $10M revenue)
             </strong>{" "}
             and <strong className="font-semibold text-foreground">Enterprise</strong>.
           </p>

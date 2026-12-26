@@ -2332,7 +2332,7 @@ function makeDashboardsWorkbench(rt) {
             h(
               "p",
               { className: "text-xs text-soft" },
-              "Creating and editing custom dashboards requires Thermite Pro (< $1M revenue) or Enterprise. Built-in starter dashboards remain fully viewable and filterable in Thermite OSS.",
+              "Creating and editing custom dashboards requires Thermite Pro (< $10M revenue) or Enterprise. Built-in starter dashboards remain fully viewable and filterable in Thermite OSS.",
             ),
             h(
               "div",

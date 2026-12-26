@@ -2334,7 +2334,7 @@ export function ExportLogsDialog({
             <div className="text-[11px] text-quiet">
               {bulkExportEnabled
                 ? "Attach scrubbed prompt and response bodies when payload capture is enabled."
-                : "Full prompt/response payload export and 50,000-row bulk export require Thermite Pro (< $1M revenue) or Enterprise."}
+                : "Full prompt/response payload export and 50,000-row bulk export require Thermite Pro (< $10M revenue) or Enterprise."}
             </div>
           </div>
           <P.Switch

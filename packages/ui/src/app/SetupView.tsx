@@ -5130,7 +5130,7 @@ export function UserAccountsTab({
               This workspace is running in open-source single-owner mode. Multi-user accounts and
               SSO/RBAC require{" "}
               <strong className="font-semibold text-foreground">
-                Thermite Pro (&lt; $1M revenue)
+                Thermite Pro (&lt; $10M revenue)
               </strong>{" "}
               or <strong className="font-semibold text-foreground">Enterprise</strong>.
             </p>

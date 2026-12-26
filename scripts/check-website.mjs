@@ -486,9 +486,9 @@ function validatePluginsPricingHomeAndLlms(read, files) {
       'out/pricing/index.html is missing link to "/docs/explanation/security-and-isolation/"',
     );
   }
-  if (!pricingHtml.includes("under $1M annual revenue")) {
+  if (!pricingHtml.includes("under $10M annual revenue")) {
     throw new Error(
-      'out/pricing/index.html is missing consistent "under $1M annual revenue" wording',
+      'out/pricing/index.html is missing consistent "under $10M annual revenue" wording',
     );
   }
   if (!/100% self-hosted plugins/i.test(pricingHtml)) {

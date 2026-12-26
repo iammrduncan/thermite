@@ -419,7 +419,7 @@ export async function handleExplorerExport(
   if (!allowBulkExport && input.includePayloads) {
     throw new ThermiteError(
       "FORBIDDEN",
-      "Exporting full LLM request/response payloads requires Thermite Pro (< $1M revenue) or Enterprise.",
+      "Exporting full LLM request/response payloads requires Thermite Pro (< $10M revenue) or Enterprise.",
     );
   }
 

@@ -66,7 +66,7 @@ describe("OSS UI Upgrade Touchpoints: Setup › User accounts & Results SFT/DPO 
     assert.match(htmlAbsent, /data-testid="setup-users-oss-gate"/);
     assert.match(htmlAbsent, /blur-sm/, "Static multi-user preview must be blurred");
     assert.match(htmlAbsent, /Thermite Pro/);
-    assert.match(htmlAbsent, /&lt; \$1M|< \$1M/);
+    assert.match(htmlAbsent, /&lt; \$10M|< \$10M/);
     assert.match(htmlAbsent, /Enterprise/);
     assert.match(htmlAbsent, /SSO\/RBAC|SSO \/ RBAC/);
     assert.match(htmlAbsent, /href="#\/profile"/, "CTA button must navigate to #/profile");

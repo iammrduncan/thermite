@@ -12,7 +12,7 @@ const planInfo = [
   [
     "Pro",
     "By quote",
-    "**100% self-hosted plugins** on your own Control plane for teams with **under $1M annual revenue** needing accounts, editable dashboards, or dataset exports.",
+    "**100% self-hosted plugins** on your own Control plane for teams with **under $10M annual revenue** needing accounts, editable dashboards, or dataset exports.",
     [
       "Multi-user workspace accounts, team roles, and per-user Thermy isolation — [`auth-users`](/plugins/auth-users/)",
       "Create, edit, and share custom 12-column telemetry dashboards — [`dashboards-pro`](/plugins/dashboards-pro/)",
@@ -22,7 +22,7 @@ const planInfo = [
   [
     "Enterprise",
     "By quote",
-    "**100% self-hosted plugins** on your own Control plane for organizations at **$1M+ annual revenue** or requiring central SSO, SIEM audit delivery, or Kubernetes runners.",
+    "**100% self-hosted plugins** on your own Control plane for organizations at **$10M+ annual revenue** or requiring central SSO, SIEM audit delivery, or Kubernetes runners.",
     [
       "OIDC, SAML 2.0, SCIM 2.0 directory sync, and org-wide RBAC — [`auth-sso`](/plugins/auth-sso/)",
       "Splunk HEC, Datadog & signed webhook SIEM audit streaming, org ceilings, and team spend quotas — [`audit-siem`](/plugins/audit-siem/)",
@@ -40,8 +40,8 @@ const features = [
   [
     "Annual revenue eligibility",
     "Free at any revenue",
-    "Under $1M annual revenue",
-    "$1M+ or any organization",
+    "Under $10M annual revenue",
+    "$10M+ or any organization",
   ],
   ["Research, goal and hill climb", "All three", "All three", "All three"],
   ["Run on your own machines", "Unlimited runners", "Unlimited runners", "Unlimited runners"],
@@ -181,7 +181,7 @@ const thermy = {
 };
 const priceQuestions = [
   [
-    "Can organizations over $1M annual revenue use Community for free?",
+    "Can organizations over $10M annual revenue use Community for free?",
     "Yes. Community is licensed under Apache 2.0 and is free to self-host at any company size or annual revenue, with unlimited runners and zero artificial run caps. You supply your own machines and model access.",
   ],
   [
@@ -190,7 +190,7 @@ const priceQuestions = [
   ],
   [
     "When should I choose Pro vs. Enterprise?",
-    "Choose Pro if your team has **under $1M annual revenue** and needs [`auth-users`](/plugins/auth-users/), [`dashboards-pro`](/plugins/dashboards-pro/), or [`distill-sft`](/plugins/distill-sft/). For organizations at $1M or more annual revenue — or any team needing [`auth-sso`](/plugins/auth-sso/), [`audit-siem`](/plugins/audit-siem/), or [`compute-k8s`](/plugins/compute-k8s/) — contact sales about Enterprise.",
+    "Choose Pro if your team has **under $10M annual revenue** and needs [`auth-users`](/plugins/auth-users/), [`dashboards-pro`](/plugins/dashboards-pro/), or [`distill-sft`](/plugins/distill-sft/). For organizations at $10M or more annual revenue — or any team needing [`auth-sso`](/plugins/auth-sso/), [`audit-siem`](/plugins/audit-siem/), or [`compute-k8s`](/plugins/compute-k8s/) — contact sales about Enterprise.",
   ],
   [
     "How are commercial plugins installed and kept across Compose updates?",

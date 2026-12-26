@@ -405,6 +405,7 @@ Verify with npm run check -- --all, node scripts/checks/public.mjs --untracked, 
   1. **`compute-runpod` container runner bootstrap (`packages/runner/src/bootstrap.ts`, `plugins/compute-runpod/src/index.ts`, `deploy/Dockerfile:92-93`):** Added `--auto-join --wall host` `RUNPOD_RUNNER_DOCKER_ARGS`, env-driven bootstrap scrubbing `THERMITE_JOIN_TOKEN` before `joinMachine`/`bootRunnerDaemon`, optional `controlUrl` + `joinToken` on `compute-runpod.provision` + new `compute-runpod.enroll` action, credential-scrubbed `THERMITE_WS_FALLBACK_URL` handling, and runner-aware `Dockerfile` `HEALTHCHECK`.
   2. **CLI nullable array crash fix (`packages/cli/src/generated.ts:184-189`):** Fixed `TypeError: val is not iterable` when passing `--devices null` on `thermite machines local-host-configure --devices null --json`.
 - **Screenshots:** Existing `48` WebP shots (`2,828,084 B` / `2.70 MiB <= 3.00 MiB`, `0` orphans) already cover the documented workflows cleanly; no extra shots were added to avoid breaching the `3 MiB` budget.
+- **Post-Panel owner adjustment:** Raised the Pro → Enterprise annual revenue cutoff from `$1M` to `$10M` across Website `/pricing/`, `docs/explanation/open-core-and-plugins.md`, `REQ-162`, Control export/dashboards upgrade copy, UI touchpoints (`ExplorerView`, `RunView`, `SetupView`), and automated checks/tests.
 
 ### Actual LOC vs. Bound (`git diff --numstat`)
 - **Phase A (`0b98db32..9fa5add9` — `73` files, `+12,130 / -3,091`; bound was `<= 2,600` code LOC):**

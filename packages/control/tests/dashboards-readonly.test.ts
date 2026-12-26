@@ -483,7 +483,7 @@ describe("OSS read-only dashboards & dashboards.editable extension hook", () => 
       assert.ok(previewAfterEdit, "Upgrade modal must render blurred editor preview");
       const modalText = collectText(modalAfterEdit);
       assert.match(modalText, /Thermite Pro/);
-      assert.match(modalText, /< \$1M/);
+      assert.match(modalText, /< \$10M/);
       assert.match(modalText, /Enterprise/);
       assert.equal(postCalls, 0);
 
