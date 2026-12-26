@@ -14,6 +14,13 @@ import {
 import { climbPoints, icon, meter, sparkRuns, walkthroughs } from "./shared.mjs";
 
 const plugins = JSON.parse(readFileSync("../../plugins/registry.json", "utf8")).plugins;
+const rawReleaseVersion =
+  JSON.parse(readFileSync("../../releases.json", "utf8")).latest ||
+  JSON.parse(readFileSync("../../package.json", "utf8")).version ||
+  "1.0.0";
+export const THERMITE_VERSION_LABEL = rawReleaseVersion.startsWith("v")
+  ? rawReleaseVersion
+  : `v${rawReleaseVersion}`;
 export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "v1";
 const source = "https://github.com/iammrduncan/thermite";
 const families = [

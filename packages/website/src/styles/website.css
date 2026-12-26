@@ -457,6 +457,10 @@ kbd {
   display: block;
   margin-top: 9px;
 }
+.foot .footVersion a {
+  display: inline;
+  margin-top: 0;
+}
 .modes {
   padding-top: 92px;
   margin-top: 64px;
@@ -882,6 +886,27 @@ dialog::backdrop {
   font-size: 13px;
   color: var(--muted);
   text-transform: capitalize;
+}
+#hits .hitHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+#hits .hitHead strong {
+  color: var(--ink);
+  font-weight: 560;
+}
+#hits .hitBadge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: none;
 }
 #hits a p {
   margin-top: 4px;

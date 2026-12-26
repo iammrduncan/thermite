@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
 // Generates docs/reference/api-mcp-cli.md deterministically from @thermite/core/api
-// (CORE_ACTIONS, API_RESOURCE_GROUPS), @thermite/control (buildApiCatalog), and
-// @thermite/cli (ERGONOMIC_CLI_COMMANDS).
+// (CORE_ACTIONS, API_RESOURCE_GROUPS), bundled Control plugin specs (BUNDLED_PLUGIN_ACTION_SPECS),
+// @thermite/control (buildApiCatalog), and @thermite/cli (ERGONOMIC_CLI_COMMANDS).
 //
 // Usage:
 //   node --experimental-strip-types scripts/generate-api-docs.mjs
@@ -13,14 +13,26 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ERGONOMIC_CLI_COMMANDS } from "@thermite/cli";
 import { buildApiCatalog } from "@thermite/control";
-import { API_RESOURCE_GROUPS, CORE_ACTIONS } from "@thermite/core/api";
+import { API_RESOURCE_GROUPS, actionInputJsonSchema, CORE_ACTIONS } from "@thermite/core/api";
+import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
 
+/** @typedef {import("@thermite/core/api").ActionDef} ActionDef */
 /** @typedef {import("@thermite/control").CatalogActionEntry} CatalogActionEntry */
 /** @typedef {import("@thermite/control").CoverageKey} CoverageKey */
 /** @typedef {import("@thermite/control").SpecialEndpointEntry} SpecialEndpointEntry */
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT_PATH = resolve(REPO_ROOT, "docs/reference/api-mcp-cli.md");
+
+/** @type {readonly { id: string; label: string }[]} */
+const BUNDLED_PLUGIN_ORDER = [
+  { id: "thermy", label: "Thermy Assistant" },
+  { id: "notebooks", label: "Notebooks" },
+  { id: "nats", label: "NATS Bus" },
+  { id: "web", label: "Web Research" },
+  { id: "dashboards", label: "Dashboards" },
+  { id: "git-sync", label: "Git Sync" },
+];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */
 const PROFILE_META = [
@@ -128,7 +140,7 @@ function isRecord(v) {
 
 /** @param {string} text */
 function escCell(text) {
-  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+  return text.replaceAll("|", "\\|").replaceAll("\r", "").replaceAll("\n", " ").trim();
 }
 
 /**
@@ -164,6 +176,7 @@ function describeType(schema) {
 }
 
 /**
+ * Formats input fields with type, required/optional, default, and concise `.describe()` text.
  * @param {Record<string, unknown>} inputSchema
  * @returns {string}
  */
@@ -180,7 +193,12 @@ function formatInputFields(inputSchema) {
       const hasDefault = isRecord(propSchema) && propSchema.default !== undefined;
       const reqLabel = required.has(name) && !hasDefault ? "required" : "optional";
       const defVal = hasDefault ? `, default \`${JSON.stringify(propSchema.default)}\`` : "";
-      return `\`${name}\` (${typeLabel}, ${reqLabel}${defVal})`;
+      const rawDesc =
+        isRecord(propSchema) && typeof propSchema.description === "string"
+          ? escCell(propSchema.description)
+          : "";
+      const descSuffix = rawDesc ? ` — ${rawDesc}` : "";
+      return `\`${name}\` (${typeLabel}, ${reqLabel}${defVal})${descSuffix}`;
     })
     .join("<br>");
 }
@@ -195,10 +213,54 @@ function formatActionFlags(action) {
   return flags.length > 0 ? flags.join(", ") : "mutating";
 }
 
+/**
+ * Renders a Markdown action group table.
+ * @param {readonly CatalogActionEntry[]} groupActions
+ * @param {ReadonlyMap<string, ActionDef>} defByName
+ * @returns {string[]}
+ */
+function renderActionGroupTable(groupActions, defByName) {
+  /** @type {string[]} */
+  const lines = [
+    `*${groupActions.length} ${groupActions.length === 1 ? "action" : "actions"}.*`,
+    "",
+    "| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |",
+    "| --- | --- | --- | --- | --- | --- |",
+  ];
+  for (const a of groupActions) {
+    const def = defByName.get(a.name);
+    const sanitizedInput = def
+      ? actionInputJsonSchema(def, { stripDollarSchema: true })
+      : a.inputSchema;
+    const httpCell = `\`${a.http.method} ${a.http.path}\``;
+    const mcpCell = `\`${a.mcp.tool}\``;
+    const cliCell = `\`${a.cli.command}\``;
+    const capCell = `\`${a.capability}\`<br>${formatActionFlags(a)}`;
+    const inputsCell = formatInputFields(sanitizedInput);
+    lines.push(
+      `| **\`${a.name}\`**<br>${escCell(a.summary)} | ${httpCell} | ${mcpCell} | ${cliCell} | ${capCell} | ${inputsCell} |`,
+    );
+  }
+  lines.push("");
+  return lines;
+}
+
 /** @returns {string} */
 export function generateApiDocsMarkdown() {
-  const catalog = buildApiCatalog(CORE_ACTIONS);
+  const allDefs = /** @type {readonly ActionDef[]} */ ([
+    ...CORE_ACTIONS,
+    ...BUNDLED_PLUGIN_ACTION_SPECS,
+  ]);
+  const defByName = new Map(allDefs.map((d) => [d.name, d]));
+  const bundledPluginByAction = new Map(
+    BUNDLED_PLUGIN_ACTION_SPECS.map((s) => [s.name, s.pluginId]),
+  );
+
+  const catalog = buildApiCatalog(allDefs);
   const { actions, specialEndpoints, summary } = catalog;
+  const coreActions = actions.filter((a) => !bundledPluginByAction.has(a.name));
+  const bundledActions = actions.filter((a) => bundledPluginByAction.has(a.name));
+
   const mcpPct =
     summary.totalActions === 0
       ? 0
@@ -223,7 +285,7 @@ export function generateApiDocsMarkdown() {
   );
   out.push("");
   out.push(
-    "Thermite v1 defines one typed action registry in `packages/core/src/api/actions.ts` (`CORE_ACTIONS`). The same Zod input/output schemas and `PolicyGrant` capabilities automatically back REST (`/v1/*`), policy-filtered Streamable HTTP MCP (`POST /mcp`), the browser-safe client (`@thermite/core/client`), the unified CLI (`packages/cli`), the live Control Portal (`/docs`, `/v1/openapi.json`, `/v1/catalog.json`), and this reference.",
+    "Thermite v1 defines one typed action surface across `packages/core/src/api/actions.ts` (`CORE_ACTIONS`) and its six default-on bundled Control plugins (`thermy`, `notebooks`, `nats`, `web`, `dashboards`, `git-sync`). The same Zod input/output schemas and `PolicyGrant` capabilities automatically back REST (`/v1/*`), policy-filtered Streamable HTTP MCP (`POST /mcp`), the browser-safe client (`@thermite/core/client`), the unified CLI (`packages/cli`), the live Control Portal (`/docs`, `/v1/openapi.json`, `/v1/catalog.json`), the public API docs (`/api/`), and this reference.",
   );
   out.push("");
 
@@ -233,7 +295,11 @@ export function generateApiDocsMarkdown() {
   out.push("| Metric | Value |");
   out.push("| --- | --- |");
   out.push(`| Schema / Core version | \`${catalog.version}\` |`);
-  out.push(`| Core actions (\`CORE_ACTIONS\`) | **${summary.totalActions}** |`);
+  out.push(`| Core actions (\`CORE_ACTIONS\`) | **${coreActions.length}** |`);
+  out.push(
+    `| Bundled Control plugin actions (${BUNDLED_PLUGIN_ORDER.length} default-on plugins) | **${bundledActions.length}** |`,
+  );
+  out.push(`| Total default-on actions | **${summary.totalActions}** |`);
   out.push(
     `| MCP tool coverage | **${summary.mcpExposedCount} / ${summary.totalActions} (${mcpPct}%)** |`,
   );
@@ -246,10 +312,10 @@ export function generateApiDocsMarkdown() {
   out.push("## Policy Profile Coverage Matrix");
   out.push("");
   out.push(
-    "Every Core action checks a single capability through `@thermite/core/policy` (`evaluatePolicy`). Built-in profiles compose cleanly without hardcoded `OWNER_ONLY_KINDS`, while internal run agents (`run_worker` and `run_advisor`) are structurally blocked from the Control Door regardless of grant.",
+    "Every Core and bundled plugin action checks a single capability through `@thermite/core/policy` (`evaluatePolicy`). Built-in profiles compose cleanly without hardcoded `OWNER_ONLY_KINDS`, while internal run agents (`run_worker` and `run_advisor`) are structurally blocked from the Control Door regardless of grant.",
   );
   out.push("");
-  out.push("| Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |");
+  out.push("| Profile / Principal | Kind | Allowed Actions | Coverage | Summary |");
   out.push("| --- | --- | --- | --- | --- |");
   for (const prof of PROFILE_META) {
     const count = summary.byProfile[prof.key] ?? 0;
@@ -282,7 +348,7 @@ export function generateApiDocsMarkdown() {
   out.push("");
 
   // 3. Core Actions Grouped by Resource
-  out.push(`## Core Actions (${summary.totalActions})`);
+  out.push(`## Core Actions (${coreActions.length})`);
   out.push("");
   out.push(
     "All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).",
@@ -290,44 +356,55 @@ export function generateApiDocsMarkdown() {
   out.push("");
 
   /** @type {Map<string, CatalogActionEntry[]>} */
-  const grouped = new Map();
-  for (const action of actions) {
-    const bucket = grouped.get(action.group) ?? [];
+  const coreGrouped = new Map();
+  for (const action of coreActions) {
+    const bucket = coreGrouped.get(action.group) ?? [];
     bucket.push(action);
-    grouped.set(action.group, bucket);
+    coreGrouped.set(action.group, bucket);
   }
 
   /** @type {string[]} */
   const canonicalOrder = API_RESOURCE_GROUPS.map((g) => g.id);
   /** @type {Set<string>} */
   const canonicalSet = new Set(canonicalOrder);
-  const orderedGroups = [
-    ...canonicalOrder.filter((g) => grouped.has(g)),
-    ...[...grouped.keys()].filter((g) => !canonicalSet.has(g)).sort(),
+  const orderedCoreGroups = [
+    ...canonicalOrder.filter((g) => coreGrouped.has(g)),
+    ...[...coreGrouped.keys()].filter((g) => !canonicalSet.has(g)).sort(),
   ];
 
-  for (const group of orderedGroups) {
-    const groupActions = grouped.get(group) ?? [];
+  for (const group of orderedCoreGroups) {
+    const groupActions = coreGrouped.get(group) ?? [];
     out.push(`### \`${group}\``);
     out.push("");
-    out.push(`*${groupActions.length} ${groupActions.length === 1 ? "action" : "actions"}.*`);
-    out.push("");
-    out.push("| Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |");
-    out.push("| --- | --- | --- | --- | --- | --- |");
-    for (const a of groupActions) {
-      const httpCell = `\`${a.http.method} ${a.http.path}\``;
-      const mcpCell = `\`${a.mcp.tool}\``;
-      const cliCell = `\`${a.cli.command}\``;
-      const capCell = `\`${a.capability}\`<br>${formatActionFlags(a)}`;
-      const inputsCell = formatInputFields(a.inputSchema);
-      out.push(
-        `| **\`${a.name}\`**<br>${escCell(a.summary)} | ${httpCell} | ${mcpCell} | ${cliCell} | ${capCell} | ${inputsCell} |`,
-      );
-    }
-    out.push("");
+    out.push(...renderActionGroupTable(groupActions, defByName));
   }
 
-  // 4. Special Non-MCP Endpoints
+  // 4. Bundled Plugin Actions Grouped by Plugin
+  out.push(`## Bundled Plugin Actions (${bundledActions.length})`);
+  out.push("");
+  out.push(
+    "The six bundled default-on Control plugins register their actions through `PluginApi.registerActions` using the same Zod schemas and `PolicyGrant` enforcement as Core actions. Invoke them over REST (`/v1/plugins/...`), policy-filtered MCP (`POST /mcp`), or CLI (`thermite plugin <group> <subcommand>`).",
+  );
+  out.push("");
+
+  /** @type {Map<string, CatalogActionEntry[]>} */
+  const bundledGrouped = new Map();
+  for (const action of bundledActions) {
+    const pluginId = bundledPluginByAction.get(action.name) ?? action.group;
+    const bucket = bundledGrouped.get(pluginId) ?? [];
+    bucket.push(action);
+    bundledGrouped.set(pluginId, bucket);
+  }
+
+  for (const pluginGrp of BUNDLED_PLUGIN_ORDER) {
+    const groupActions = bundledGrouped.get(pluginGrp.id) ?? [];
+    if (groupActions.length === 0) continue;
+    out.push(`### \`${pluginGrp.id}\``);
+    out.push("");
+    out.push(...renderActionGroupTable(groupActions, defByName));
+  }
+
+  // 5. Special Non-MCP Endpoints
   out.push(`## Special Non-MCP Endpoints (${summary.nonMcpEndpoints})`);
   out.push("");
   out.push(
@@ -343,13 +420,13 @@ export function generateApiDocsMarkdown() {
   }
   out.push("");
 
-  // 5. First-Class Ergonomic CLI & Host Wrapper Commands
+  // 6. First-Class Ergonomic CLI & Host Wrapper Commands
   out.push(
     `## First-Class Ergonomic CLI & Host Commands (${ERGONOMIC_CLI_COMMANDS.length} CLI + ${HOST_WRAPPER_COMMANDS.length} Host)`,
   );
   out.push("");
   out.push(
-    `In addition to auto-generating commands for all ${summary.totalActions} Core actions, the \`thermite\` CLI (\`packages/cli\`) and host lifecycle wrapper (\`deploy/thermite\`, installed to \`/usr/local/bin/thermite\` by \`setup.sh\`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass \`--json\` to CLI commands for machine-readable output.`,
+    `In addition to auto-generating commands for all ${summary.totalActions} default-on actions (${coreActions.length} Core + ${bundledActions.length} Bundled Plugins), the \`thermite\` CLI (\`packages/cli\`) and host lifecycle wrapper (\`deploy/thermite\`, installed to \`/usr/local/bin/thermite\` by \`setup.sh\`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass \`--json\` to CLI commands for machine-readable output.`,
   );
   out.push("");
   out.push("| Command | Usage | Layer | Purpose |");

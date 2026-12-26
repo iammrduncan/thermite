@@ -92,6 +92,18 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
       "/plugins/p2p-webrtc/",
     );
     assert.equal(
+      buildMod.rewriteTargetUrl("../../packages/control/src/plugins/dashboards/README.md", ctx),
+      "/plugins/dashboards/",
+    );
+    assert.equal(
+      buildMod.rewriteTargetUrl("../../packages/control/src/plugins/thermy/README.md#skills", ctx),
+      "/plugins/thermy/#skills",
+    );
+    assert.equal(
+      buildMod.rewriteTargetUrl("../../plugins/commercial.json", ctx),
+      "/plugins/commercial.json",
+    );
+    assert.equal(
       buildMod.rewriteTargetUrl("../assets/screenshots/home-light.webp", ctx),
       "/docs-assets/home-light.webp",
     );
@@ -124,6 +136,13 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
         "```",
         "",
         '<picture><source srcset="../assets/screenshots/home-dark.webp" /><img src="../assets/screenshots/home-light.webp" alt="Home" /></picture>',
+        "",
+        "<picture>",
+        '  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/home-dark-mobile.webp" />',
+        '  <source media="(max-width: 640px)" srcset="../assets/screenshots/home-light-mobile.webp" />',
+        '  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/home-dark.webp" />',
+        '  <img src="../assets/screenshots/home-light.webp" alt="Home responsive" />',
+        "</picture>",
       ].join("\n"),
       ctx,
     );
@@ -138,6 +157,24 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
     assert.ok(staged.includes("# ../not-a-link.md"));
     assert.ok(staged.includes('srcset="/docs-assets/home-dark.webp"'));
     assert.ok(staged.includes('src="/docs-assets/home-light.webp"'));
+    // Decision #3A: dark media <source> stripped on non-theme docs while light mobile <source> remains
+    assert.equal(staged.includes("prefers-color-scheme: dark"), false);
+    assert.ok(
+      staged.includes(
+        '<source media="(max-width: 640px)" srcset="/docs-assets/home-light-mobile.webp" />',
+      ),
+    );
+
+    // Decision #3A exception: manage-plugins-and-themes.md keeps dark <source> elements intact
+    const themeStaged = buildMod.rewriteStagedMarkdown(
+      '<picture>\n  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/setup-appearance-dark.webp" />\n  <img src="../assets/screenshots/setup-appearance-light.webp" alt="Themes" />\n</picture>',
+      { ...ctx, sourceRepoPath: "docs/how-to/manage-plugins-and-themes.md" },
+    );
+    assert.ok(
+      themeStaged.includes(
+        '<source media="(prefers-color-scheme: dark)" srcset="/docs-assets/setup-appearance-dark.webp" />',
+      ),
+    );
 
     // expressiveCodeMermaid converts only ```mermaid code blocks into clean HAST containers
     const plugin = mermaidMod.expressiveCodeMermaid();
@@ -251,6 +288,43 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
         /Broken website links[\s\S]*\/examples\//,
       );
       writeFileSync(exPath, origEx);
+
+      // 6. Oversized llms-small.txt (>= 150 KiB)
+      const llmsSmallPath = join(tmpOut, "llms-small.txt");
+      const origLlmsSmall = readFileSync(llmsSmallPath, "utf8");
+      writeFileSync(llmsSmallPath, "x".repeat(150 * 1024 + 1));
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /out\/llms-small\.txt is too large/,
+      );
+      writeFileSync(llmsSmallPath, origLlmsSmall);
+
+      // 7. Leaked readOnly:true inside catalog inputSchema
+      const parsedCat = JSON.parse(origCat) as {
+        actions: Array<{ inputSchema: Record<string, unknown> }>;
+      };
+      const firstAction = parsedCat.actions[0];
+      assert.ok(firstAction);
+      firstAction.inputSchema.readOnly = true;
+      writeFileSync(catPath, JSON.stringify(parsedCat));
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /out\/api\/catalog\.json contains unsanitized schema noise[\s\S]*readOnly:true/,
+      );
+      writeFileSync(catPath, origCat);
+
+      // 8. Broken aria-current on /api/index.html (hardcoded on Docs instead of API)
+      const apiIndexPath = join(tmpOut, "api/index.html");
+      const origApiIndex = readFileSync(apiIndexPath, "utf8");
+      writeFileSync(
+        apiIndexPath,
+        origApiIndex.replace('href="/api/" aria-current="page"', 'href="/api/"'),
+      );
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /Unexpected aria-current on out\/api\/index\.html/,
+      );
+      writeFileSync(apiIndexPath, origApiIndex);
     } finally {
       rmSync(tmpOut, { recursive: true, force: true });
     }

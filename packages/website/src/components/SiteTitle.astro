@@ -1,11 +1,18 @@
 ---
+import { THERMITE_VERSION_LABEL } from "../render.mjs";
 import Avatar from "./Avatar.astro";
+
+const pathname = Astro.url.pathname;
+const isDocs = pathname === "/docs" || pathname.startsWith("/docs/");
+const isApi = pathname === "/api" || pathname.startsWith("/api/");
 ---
 <a class="brand" href="/"><span data-avatar="35" aria-hidden="true"><img width="35" height="35" src="/favicon.svg" alt="" /></span>Thermite</a>
+<a class="version-pill" href="/docs/changelog/" title={`Documentation version ${THERMITE_VERSION_LABEL}`}>{THERMITE_VERSION_LABEL}</a>
 <Avatar />
 <nav class="main-links" aria-label="Main">
   <a href="/thermy/">Thermy</a>
-  <a aria-current="page" href="/docs/">Docs</a>
+  <a href="/docs/" aria-current={isDocs ? "page" : undefined}>Docs</a>
+  <a href="/api/" aria-current={isApi ? "page" : undefined}>API</a>
   <a href="/examples/">Examples</a>
   <a href="/plugins/">Plugins</a>
   <a href="/pricing/">Pricing</a>

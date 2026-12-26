@@ -1,6 +1,8 @@
 // @ts-check
 // Check the built website tree: HTML links/srcset, Markdown twins, Zod registry schemas,
-// static OpenAPI/Catalog parity, Cloudflare _headers, and Thermy external doc links.
+// static OpenAPI/Catalog parity (all 146 Core + Bundled Plugin actions, sanitized inputs),
+// compact llms-small.txt budget, top-nav /api/ + aria-current, Cloudflare _headers,
+// and Thermy external doc links.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,7 @@ import {
   THERMY_EXTERNAL_DOCS_LINKS,
 } from "@thermite/core/registries";
 import { parse } from "parse5";
+import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
 import {
   HEADERS_REL,
   resolveDefaultRegistryTargets,
@@ -21,6 +24,14 @@ import {
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "..");
 const SITE_ORIGIN = "https://usethermite.com";
+
+/** Strict ceiling for `out/llms-small.txt` (150 KiB). */
+export const MAX_LLMS_SMALL_BYTES = 150 * 1024;
+
+const EXPECTED_API_ACTIONS = [...CORE_ACTIONS, ...BUNDLED_PLUGIN_ACTION_SPECS];
+const EXPECTED_BUNDLED_GROUPS = ["thermy", "notebooks", "nats", "web", "dashboards", "git-sync"];
+const LITERAL_SCHEMA_KEYS = new Set(["enum", "required", "const", "default", "examples"]);
+const SCHEMA_MAP_KEYS = new Set(["properties", "$defs", "definitions", "patternProperties"]);
 
 /** @param {string} raw @returns {string[]} */
 export function parseSrcsetUrls(raw) {
@@ -86,6 +97,42 @@ function validateRegistry(read, relPath, schema) {
   }
 }
 
+/**
+ * Recursively inspects a JSON Schema for leaked `readOnly: true` or `MAX/MIN_SAFE_INTEGER`.
+ * @param {unknown} node
+ * @param {string} path
+ * @param {{ checkReadOnly: boolean; hits: string[] }} state
+ */
+function scanSchemaLeaks(node, path, state) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      scanSchemaLeaks(node[i], `${path}[${i}]`, state);
+    }
+    return;
+  }
+  const obj = /** @type {Record<string, unknown>} */ (node);
+  for (const [k, v] of Object.entries(obj)) {
+    if (state.checkReadOnly && k === "readOnly" && v === true) {
+      state.hits.push(`readOnly:true at ${path}`);
+    }
+    if (k === "maximum" && v === Number.MAX_SAFE_INTEGER) {
+      state.hits.push(`MAX_SAFE_INTEGER at ${path}`);
+    }
+    if (k === "minimum" && v === Number.MIN_SAFE_INTEGER) {
+      state.hits.push(`MIN_SAFE_INTEGER at ${path}`);
+    }
+    if (SCHEMA_MAP_KEYS.has(k) && v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [pk, pv] of Object.entries(/** @type {Record<string, unknown>} */ (v))) {
+        scanSchemaLeaks(pv, `${path}.${pk}`, state);
+      }
+      continue;
+    }
+    if (LITERAL_SCHEMA_KEYS.has(k)) continue;
+    scanSchemaLeaks(v, `${path}.${k}`, state);
+  }
+}
+
 /** @param {(name: string) => string} read */
 function validateApiJsonOutputs(read) {
   const openApi = /** @type {Record<string, unknown>} */ (readJson(read, "api/openapi.json"));
@@ -97,10 +144,13 @@ function validateApiJsonOutputs(read) {
   }
   const paths =
     openApi.paths && typeof openApi.paths === "object" && !Array.isArray(openApi.paths)
-      ? /** @type {Record<string, Record<string, { operationId?: unknown }>>} */ (openApi.paths)
+      ? /** @type {Record<string, Record<string, Record<string, unknown>>>} */ (openApi.paths)
       : null;
   if (!paths) throw new Error("out/api/openapi.json is missing paths object");
-  for (const def of CORE_ACTIONS) {
+
+  /** @type {string[]} */
+  const openApiLeaks = [];
+  for (const def of EXPECTED_API_ACTIONS) {
     const oaPath = def.http.path.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, "{$1}");
     const op = paths[oaPath]?.[def.http.method.toLowerCase()];
     if (!op || op.operationId !== def.name) {
@@ -108,17 +158,42 @@ function validateApiJsonOutputs(read) {
         `out/api/openapi.json missing or mismatched operation for "${def.name}" (${def.http.method} ${oaPath})`,
       );
     }
+    if (Array.isArray(op.parameters)) {
+      scanSchemaLeaks(op.parameters, `openapi:${def.name}.parameters`, {
+        checkReadOnly: true,
+        hits: openApiLeaks,
+      });
+    }
+    if (op.requestBody) {
+      scanSchemaLeaks(op.requestBody, `openapi:${def.name}.requestBody`, {
+        checkReadOnly: true,
+        hits: openApiLeaks,
+      });
+    }
+    if (op.responses) {
+      scanSchemaLeaks(op.responses, `openapi:${def.name}.responses`, {
+        checkReadOnly: false,
+        hits: openApiLeaks,
+      });
+    }
+  }
+  if (openApiLeaks.length > 0) {
+    throw new Error(
+      `out/api/openapi.json contains unsanitized schema noise:\n${openApiLeaks.slice(0, 10).join("\n")}`,
+    );
   }
 
   const catalog = /** @type {Record<string, unknown>} */ (readJson(read, "api/catalog.json"));
   const actions = catalog && Array.isArray(catalog.actions) ? catalog.actions : null;
-  if (!actions || actions.length !== CORE_ACTIONS.length) {
+  if (!actions || actions.length !== EXPECTED_API_ACTIONS.length) {
     throw new Error(
-      `out/api/catalog.json action count mismatch: expected ${CORE_ACTIONS.length}, found ${actions ? actions.length : "non-array"}`,
+      `out/api/catalog.json action count mismatch: expected ${EXPECTED_API_ACTIONS.length}, found ${actions ? actions.length : "non-array"}`,
     );
   }
-  for (let i = 0; i < CORE_ACTIONS.length; i += 1) {
-    const expected = CORE_ACTIONS[i]?.name ?? "";
+  /** @type {string[]} */
+  const catalogLeaks = [];
+  for (let i = 0; i < EXPECTED_API_ACTIONS.length; i += 1) {
+    const expected = EXPECTED_API_ACTIONS[i]?.name ?? "";
     const entry = actions[i];
     const actual =
       entry &&
@@ -131,16 +206,41 @@ function validateApiJsonOutputs(read) {
         `out/api/catalog.json action mismatch at ${i}: expected "${expected}", found "${actual}"`,
       );
     }
+    const rec = /** @type {Record<string, unknown>} */ (entry);
+    scanSchemaLeaks(rec.inputSchema, `catalog:${expected}.inputSchema`, {
+      checkReadOnly: true,
+      hits: catalogLeaks,
+    });
+    scanSchemaLeaks(rec.outputSchema, `catalog:${expected}.outputSchema`, {
+      checkReadOnly: false,
+      hits: catalogLeaks,
+    });
   }
+  if (catalogLeaks.length > 0) {
+    throw new Error(
+      `out/api/catalog.json contains unsanitized schema noise:\n${catalogLeaks.slice(0, 10).join("\n")}`,
+    );
+  }
+
   const summary =
     catalog.summary && typeof catalog.summary === "object"
       ? /** @type {{ totalActions?: unknown }} */ (catalog.summary)
       : null;
-  if (summary?.totalActions !== CORE_ACTIONS.length) {
+  if (summary?.totalActions !== EXPECTED_API_ACTIONS.length) {
     throw new Error(
-      `out/api/catalog.json summary.totalActions mismatch: expected ${CORE_ACTIONS.length}, found ${String(summary?.totalActions)}`,
+      `out/api/catalog.json summary.totalActions mismatch: expected ${EXPECTED_API_ACTIONS.length}, found ${String(summary?.totalActions)}`,
     );
   }
+  const allGroupIds = new Set(
+    (Array.isArray(catalog.groups) ? catalog.groups : [])
+      .filter(
+        (g) =>
+          g &&
+          typeof g === "object" &&
+          typeof (/** @type {{ id?: unknown }} */ (g).id) === "string",
+      )
+      .map((g) => /** @type {{ id: string }} */ (g).id),
+  );
   const coreGroupIds = new Set(
     (Array.isArray(catalog.groups) ? catalog.groups : [])
       .filter(
@@ -156,6 +256,78 @@ function validateApiJsonOutputs(read) {
     if (!coreGroupIds.has(group.id)) {
       throw new Error(`out/api/catalog.json is missing core resource group "${group.id}"`);
     }
+  }
+  for (const pluginGroup of EXPECTED_BUNDLED_GROUPS) {
+    if (!allGroupIds.has(pluginGroup)) {
+      throw new Error(`out/api/catalog.json is missing bundled plugin group "${pluginGroup}"`);
+    }
+  }
+}
+
+/**
+ * Extracts anchor elements inside the first matching `<nav>` tag from parsed HTML.
+ * @param {unknown} root
+ * @param {string} navClass
+ * @returns {Array<{ href: string; ariaCurrent: string | null }>}
+ */
+function findNavAnchors(root, navClass) {
+  /** @type {Array<{ href: string; ariaCurrent: string | null }>} */
+  const anchors = [];
+  /** @param {unknown} node @param {boolean} inTargetNav */
+  const walk = (node, inTargetNav) => {
+    if (!node || typeof node !== "object") return;
+    const rec =
+      /** @type {{ tagName?: string; attrs?: Array<{ name: string; value: string }>; childNodes?: unknown[] }} */ (
+        node
+      );
+    let inside = inTargetNav;
+    if (rec.tagName === "nav") {
+      const cls = rec.attrs?.find((a) => a.name === "class")?.value ?? "";
+      const ariaLabel = rec.attrs?.find((a) => a.name === "aria-label")?.value ?? "";
+      if (navClass ? cls.split(/\s+/).includes(navClass) : ariaLabel === "Main") {
+        inside = true;
+      }
+    }
+    if (inside && rec.tagName === "a") {
+      const href = rec.attrs?.find((a) => a.name === "href")?.value ?? "";
+      const ariaCurrent = rec.attrs?.find((a) => a.name === "aria-current")?.value ?? null;
+      anchors.push({ href, ariaCurrent });
+    }
+    for (const child of rec.childNodes ?? []) walk(child, inside);
+  };
+  walk(root, false);
+  return anchors;
+}
+
+/** @param {(name: string) => string} read */
+function validateTopNavAndAriaCurrent(read) {
+  const homeNav = findNavAnchors(parse(read("index.html")), "");
+  if (!homeNav.some((a) => a.href === "/api/")) {
+    throw new Error('Top navigation on out/index.html is missing the "/api/" link');
+  }
+
+  const docsNav = findNavAnchors(parse(read("docs/index.html")), "main-links");
+  const docsApiLink = docsNav.find((a) => a.href === "/api/");
+  const docsDocsLink = docsNav.find((a) => a.href === "/docs/");
+  if (!docsApiLink) {
+    throw new Error('Starlight top navigation on out/docs/index.html is missing the "/api/" link');
+  }
+  if (docsDocsLink?.ariaCurrent !== "page" || docsApiLink.ariaCurrent === "page") {
+    throw new Error(
+      `Unexpected aria-current on out/docs/index.html (Docs=${String(docsDocsLink?.ariaCurrent)}, API=${String(docsApiLink.ariaCurrent)})`,
+    );
+  }
+
+  const apiNav = findNavAnchors(parse(read("api/index.html")), "main-links");
+  const apiApiLink = apiNav.find((a) => a.href === "/api/");
+  const apiDocsLink = apiNav.find((a) => a.href === "/docs/");
+  if (!apiApiLink) {
+    throw new Error('Starlight top navigation on out/api/index.html is missing the "/api/" link');
+  }
+  if (apiApiLink.ariaCurrent !== "page" || apiDocsLink?.ariaCurrent === "page") {
+    throw new Error(
+      `Unexpected aria-current on out/api/index.html (Docs=${String(apiDocsLink?.ariaCurrent)}, API=${String(apiApiLink.ariaCurrent)})`,
+    );
   }
 }
 
@@ -205,8 +377,11 @@ export function checkWebsite(opts = {}) {
     "setup.sh",
     "join.sh",
     "plugins/registry.json",
+    "plugins/commercial.json",
     "examples/registry.json",
     "releases.json",
+    "api/authentication-and-protocols/index.html",
+    "api/authentication-and-protocols.md",
     "api/cli/index.html",
     "api/cli.md",
     "api/openapi.json",
@@ -216,10 +391,36 @@ export function checkWebsite(opts = {}) {
       throw new Error(`Missing or empty output: ${file}`);
   }
 
+  // Enforce compact llms-small.txt budget (< 150 KiB) while keeping llms-full.txt complete.
+  const llmsSmallBytes = statSync(resolve(out, "llms-small.txt")).size;
+  if (llmsSmallBytes >= MAX_LLMS_SMALL_BYTES) {
+    throw new Error(
+      `out/llms-small.txt is too large: ${llmsSmallBytes} bytes (limit < ${MAX_LLMS_SMALL_BYTES} bytes / 150 KiB)`,
+    );
+  }
+
+  // Verify every Core + Bundled Plugin action page and Markdown twin was emitted.
+  for (const def of EXPECTED_API_ACTIONS) {
+    const slug = def.name.replaceAll(".", "/").replaceAll("_", "-");
+    for (const rel of [`api/${slug}/index.html`, `api/${slug}.md`]) {
+      if (!files.has(rel)) {
+        throw new Error(`Missing generated API action page: out/${rel}`);
+      }
+    }
+  }
+
   validateRegistry(read, "examples/registry.json", TemplatesRegistryV1Schema);
   validateRegistry(read, "plugins/registry.json", PluginsRegistryV1Schema);
   validateRegistry(read, "releases.json", ReleasesRegistryV1Schema);
   validateApiJsonOutputs(read);
+  validateTopNavAndAriaCurrent(read);
+
+  // Decision #3A check: light-only website strips dark <source> outside manage-plugins-and-themes.
+  if (read("docs/index.html").includes("prefers-color-scheme: dark")) {
+    throw new Error(
+      'Decision #3A violated: out/docs/index.html still contains a "prefers-color-scheme: dark" <source>',
+    );
+  }
 
   const registryTargets = resolveDefaultRegistryTargets();
   for (const target of registryTargets) {
@@ -276,7 +477,7 @@ export function checkWebsite(opts = {}) {
   }
   if (missing.size) throw new Error(`Broken website links:\n${[...missing].join("\n")}`);
   console.log(
-    `Verified ${html.size} HTML pages, local links, srcset, Markdown, registries, API JSONs, _headers, search, exports and downloads.`,
+    `Verified ${html.size} HTML pages, ${EXPECTED_API_ACTIONS.length} API actions, llms-small.txt (${llmsSmallBytes} B), local links, srcset, Markdown, registries, API JSONs, _headers, search, exports and downloads.`,
   );
 }
 

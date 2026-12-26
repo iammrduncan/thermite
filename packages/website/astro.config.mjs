@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
 import starlightLinksValidator from "starlight-links-validator";
@@ -9,49 +11,211 @@ import { expressiveCodeMermaid } from "./src/expressive-code-mermaid.mjs";
 const site = "https://usethermite.com";
 const description =
   "Autonomous research on any hardware. Run experiments, check results and keep a record of the evidence with Thermite.";
-const docs = [
-  { label: "Start here", slug: "docs" },
-  { label: "Tutorials", items: ["docs/tutorials/install", "docs/tutorials/first-campaign"] },
+
+const HOW_TO_TASK_GROUPS = [
   {
-    label: "How-to guides",
-    items: [
-      "docs/how-to/create-a-campaign",
-      "docs/how-to/use-thermy-and-pages",
-      "docs/how-to/steer-and-edit-a-run",
-      "docs/how-to/add-a-runner",
-      "docs/how-to/configure-models-and-providers",
-      "docs/how-to/configure-runtimes-and-artifacts",
-      "docs/how-to/use-knowledge-and-web-research",
-      "docs/how-to/explore-logs-and-dashboards",
-      "docs/how-to/run-notebooks",
-      "docs/how-to/manage-plugins-and-themes",
-      "docs/how-to/author-a-plugin",
-      "docs/how-to/backup-update-and-operate",
-      "docs/how-to/troubleshoot",
-      "docs/how-to/develop-from-source",
+    label: "Campaigns & runs",
+    slugs: [
+      "create-a-campaign",
+      "steer-and-edit-a-run",
+      "review-attempts-ideas-and-holds",
+      "use-thermy-and-pages",
+      "connect-git-and-deliver-champions",
     ],
   },
   {
-    label: "Reference",
-    items: [
-      "docs/reference/campaign-yaml",
-      "docs/reference/configuration-and-env",
-      "docs/reference/plugin-api-and-slots",
-      "docs/reference/docs-for-ai",
-      "docs/changelog",
+    label: "Compute & models",
+    slugs: [
+      "add-a-runner",
+      "allocate-compute-and-gpu-pools",
+      "configure-models-and-providers",
+      "configure-runtimes-and-artifacts",
     ],
   },
   {
-    label: "Explanation",
-    items: [
-      "docs/explanation/architecture",
-      "docs/explanation/campaign-modes",
-      "docs/explanation/judging-and-statistics",
-      "docs/explanation/security-and-isolation",
-      "docs/explanation/open-core-and-plugins",
+    label: "Data, tools & plugins",
+    slugs: [
+      "use-knowledge-and-web-research",
+      "explore-logs-and-dashboards",
+      "run-notebooks",
+      "manage-plugins-and-themes",
+      "use-cloud-and-hardware-plugins",
+      "author-a-plugin",
+    ],
+  },
+  {
+    label: "Security & operations",
+    slugs: [
+      "manage-tokens-and-mcp",
+      "operate-nats-and-airgapped",
+      "backup-update-and-operate",
+      "troubleshoot",
+      "develop-from-source",
     ],
   },
 ];
+
+const CORE_API_SIDEBAR_GROUPS = [
+  { dir: "campaigns", label: "Campaigns" },
+  { dir: "runs", label: "Runs" },
+  { dir: "ideas", label: "Ideas" },
+  { dir: "attempts", label: "Attempts" },
+  { dir: "promotions", label: "Promotions" },
+  { dir: "events", label: "Events" },
+  { dir: "logs", label: "Logs" },
+  { dir: "llm-requests", label: "LLM Requests" },
+  { dir: "explorer", label: "Explorer" },
+  { dir: "analytics", label: "Analytics" },
+  { dir: "needs", label: "Needs" },
+  { dir: "machines", label: "Machines" },
+  { dir: "kb", label: "Knowledge" },
+  { dir: "settings", label: "Settings" },
+  { dir: "providers", label: "Providers" },
+  { dir: "tokens", label: "Tokens" },
+  { dir: "plugins", label: "Plugins" },
+  { dir: "terminal", label: "Terminal" },
+  { dir: "samples", label: "Samples" },
+  { dir: "templates", label: "Templates" },
+  { dir: "system", label: "System" },
+];
+
+const BUNDLED_PLUGIN_API_GROUPS = [
+  { dir: "thermy", label: "Thermy" },
+  { dir: "notebooks", label: "Notebooks" },
+  { dir: "nats", label: "NATS Bus" },
+  { dir: "web", label: "Web Research" },
+  { dir: "dashboards", label: "Dashboards" },
+  { dir: "git-sync", label: "Git Sync" },
+];
+
+function docStarlightSlug(entry) {
+  const raw = entry.websiteSlug ?? entry.slug;
+  if (raw === "" || raw === "index" || entry.repoPath === "docs/index.md") return "docs";
+  return `docs/${raw.replace(/^\/+|\/+$/g, "")}`;
+}
+
+function buildDocsSidebarFromManifest() {
+  const manifestPath = resolve("../../docs/manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const websiteEntries = manifest.entries
+    .filter((entry) => Array.isArray(entry.surfaces) && entry.surfaces.includes("website"))
+    .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+
+  const tutorials = [];
+  const howToBySlug = new Map();
+  const howToOrdered = [];
+  const reference = [];
+  const explanation = [];
+  let hasIndex = false;
+
+  for (const entry of websiteEntries) {
+    const slug = docStarlightSlug(entry);
+    if (slug === "docs") {
+      hasIndex = true;
+      continue;
+    }
+    if (entry.section === "Tutorials") {
+      tutorials.push(slug);
+    } else if (entry.section === "How-to") {
+      howToBySlug.set(entry.slug, slug);
+      howToOrdered.push(entry);
+    } else if (entry.section === "Reference") {
+      reference.push(slug);
+    } else if (entry.section === "Explanation") {
+      explanation.push(slug);
+    }
+  }
+
+  const assignedHowTo = new Set();
+  const howToGroups = [];
+  for (const group of HOW_TO_TASK_GROUPS) {
+    const items = [];
+    for (const manifestSlug of group.slugs) {
+      const target = howToBySlug.get(manifestSlug);
+      if (target) {
+        items.push(target);
+        assignedHowTo.add(manifestSlug);
+      }
+    }
+    if (items.length > 0) {
+      howToGroups.push({ label: group.label, items });
+    }
+  }
+  const ungroupedHowTo = howToOrdered
+    .filter((entry) => !assignedHowTo.has(entry.slug))
+    .map((entry) => docStarlightSlug(entry));
+  if (ungroupedHowTo.length > 0) {
+    howToGroups.push({ label: "More guides", items: ungroupedHowTo });
+  }
+
+  const sidebar = [];
+  if (hasIndex) sidebar.push({ label: "Start here", slug: "docs" });
+  if (tutorials.length > 0) sidebar.push({ label: "Tutorials", items: tutorials });
+  if (howToGroups.length > 0) sidebar.push({ label: "How-to guides", items: howToGroups });
+  if (reference.length > 0) sidebar.push({ label: "Reference", items: reference });
+  if (explanation.length > 0) sidebar.push({ label: "Explanation", items: explanation });
+  sidebar.push({ label: "Plugins catalog", link: "/plugins/" });
+  return sidebar;
+}
+
+function buildApiSidebar() {
+  const apiContentDir = resolve("./src/content/docs/api");
+  const existingDirs = new Set(
+    existsSync(apiContentDir)
+      ? readdirSync(apiContentDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => d.name)
+      : [],
+  );
+
+  const items = [
+    { label: "Overview", slug: "api" },
+    { label: "Auth & Protocols", slug: "api/authentication-and-protocols" },
+    { label: "CLI & Host Commands", slug: "api/cli" },
+  ];
+
+  const seenDirs = new Set();
+  const coreItems = [];
+  for (const grp of CORE_API_SIDEBAR_GROUPS) {
+    if (!existingDirs.has(grp.dir)) continue;
+    seenDirs.add(grp.dir);
+    coreItems.push({
+      label: grp.label,
+      collapsed: true,
+      items: [{ autogenerate: { directory: `api/${grp.dir}` } }],
+    });
+  }
+  if (coreItems.length > 0) {
+    items.push({ label: "Core API", items: coreItems });
+  }
+
+  const bundledItems = [];
+  for (const grp of BUNDLED_PLUGIN_API_GROUPS) {
+    if (!existingDirs.has(grp.dir)) continue;
+    seenDirs.add(grp.dir);
+    bundledItems.push({
+      label: grp.label,
+      collapsed: true,
+      items: [{ autogenerate: { directory: `api/${grp.dir}` } }],
+    });
+  }
+  for (const dir of [...existingDirs].filter((d) => !seenDirs.has(d)).sort()) {
+    bundledItems.push({
+      label: dir,
+      collapsed: true,
+      items: [{ autogenerate: { directory: `api/${dir}` } }],
+    });
+  }
+  if (bundledItems.length > 0) {
+    items.push({ label: "Bundled Plugins", items: bundledItems });
+  }
+
+  return items;
+}
+
+const docs = buildDocsSidebarFromManifest();
+const apiSidebar = buildApiSidebar();
+
 export default defineConfig({
   site,
   outDir: "../../out",
@@ -86,7 +250,7 @@ export default defineConfig({
             label: "API",
             link: "/api/",
             icon: "laptop",
-            items: [{ autogenerate: { directory: "api", collapsed: true } }],
+            items: apiSidebar,
           },
         ]),
         starlightPageActions({ actions: { chatgpt: true, claude: true, markdown: true } }),
@@ -94,6 +258,7 @@ export default defineConfig({
           projectName: "Thermite",
           description,
           details: `For installation, see [agent setup](${site}/agent-setup.txt).`,
+          exclude: ["api/*/*"],
           customSets: [
             {
               label: "Docs",
