@@ -409,6 +409,14 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       kind: "doc",
       slug: "create-a-campaign",
     });
+    assert.deepEqual(resolveLink("docs/index.md", "/examples/"), {
+      kind: "external",
+      href: "https://usethermite.com/examples/",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/examples/postgres-query-opt/#campaign-yaml"), {
+      kind: "external",
+      href: "https://usethermite.com/examples/postgres-query-opt/#campaign-yaml",
+    });
     assert.deepEqual(resolveLink("docs/index.md", "#/docs/plugin-knowledge-ingest-pdf#usage"), {
       kind: "doc",
       slug: "plugin-knowledge-pdf",

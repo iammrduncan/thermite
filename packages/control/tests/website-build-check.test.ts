@@ -269,6 +269,8 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
       "```",
       "",
       "<script>window.pwned = true;</script>",
+      '<picture><source srcset="javascript:alert(1)"><img src="/docs-assets/ok.webp" alt="ok"></picture>',
+      '<div id="hamburger"><a id="links" href="/docs/">Safe link</a></div>',
     ].join("\n");
 
     const rendered = buildMod.renderPluginReadmeHtml(sampleMd);
@@ -290,7 +292,17 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
     assert.equal(
       rendered.includes("javascript:alert"),
       false,
-      "javascript: hrefs must be stripped",
+      "javascript: hrefs and source srcsets must be stripped",
+    );
+    assert.equal(
+      rendered.includes('id="hamburger"'),
+      false,
+      "Non-heading raw HTML ids must be stripped to prevent DOM clobbering",
+    );
+    assert.equal(
+      rendered.includes('id="links"'),
+      false,
+      "Non-heading raw anchor ids must be stripped to prevent DOM clobbering",
     );
     assert.ok(rendered.includes('rel="noopener noreferrer"'));
 

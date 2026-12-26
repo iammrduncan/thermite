@@ -181,8 +181,14 @@ export async function parseFlags(
           const next = inl !== undefined ? inl : args[++i];
           if (next === undefined) usageErr(`Flag "--${raw}" requires a value.`);
           const val = await coerce(next, raw, key, rawProp, cwd, fRef);
-          const prev = (values[key] as unknown[]) ?? [];
-          values[key] = prop.type === "array" ? [...prev, ...(val as unknown[])] : val;
+          if (val === null) {
+            values[key] = null;
+          } else if (prop.type === "array" && Array.isArray(val)) {
+            const prev = Array.isArray(values[key]) ? (values[key] as unknown[]) : [];
+            values[key] = [...prev, ...val];
+          } else {
+            values[key] = val;
+          }
         }
       }
     }

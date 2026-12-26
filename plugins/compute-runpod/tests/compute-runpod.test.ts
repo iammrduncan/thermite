@@ -294,7 +294,7 @@ test("compute-runpod loads via PluginHost, waits for async wall probe without de
   assert.equal(deployed.imageName, "ghcr.io/iammrduncan/thermite");
   assert.equal(
     RUNPOD_RUNNER_DOCKER_ARGS,
-    "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join",
+    "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join --wall host",
   );
   assert.equal(deployed.dockerArgs, RUNPOD_RUNNER_DOCKER_ARGS);
   assert.equal(deployed.cloudType, "SECURE");
@@ -468,4 +468,106 @@ test("compute-runpod deliverBootstrap receives runner dockerArgs and preserves c
   assert.equal(delivered[0]?.controlUrl, "https://control.example:8443/thermite");
   assert.equal(delivered[0]?.wsFallbackUrl, "wss://control.example:8443/thermite/nats");
   assert.equal(delivered[0]?.runnerName, inst.instanceId);
+});
+
+test("compute-runpod.provision supports immediate joinToken+controlUrl boot env and compute-runpod.enroll Door action", async (t) => {
+  const apiKey = "rp-apikey-synthetic-enroll-77e8";
+  const joinToken = "join-tok-runpod-direct-99f1";
+  const mock = await startMockRunPodApi(apiKey);
+  t.after(() => mock.close());
+
+  const door = createDoorExecutor({
+    handlers: {},
+    installedPluginPrefixes: ["compute-runpod"],
+  });
+  const secrets = new Map<string, string>([["runpod_api_key", apiKey]]);
+  const host = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async (name, input, grant) =>
+      door.execute(name, input, {
+        principalId: "plugin:compute-runpod",
+        grant: grant ?? OWNER_GRANT,
+        nowMs: Date.now(),
+      }),
+    registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+    unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+  });
+
+  const plugin = createRunPodComputePlugin({
+    apiUrl: mock.apiUrl,
+    waitForMachine: async (inSpec) => ({
+      machineId: `mach-${inSpec.instanceId}`,
+      wallPassed: true,
+    }),
+  });
+  await host.load({
+    manifest: plugin.manifest,
+    setup: plugin.setup,
+    pluginGrant: OWNER_GRANT,
+    settings: { controlUrl: "https://control.example:8443/sub" },
+    secrets: {
+      get: async (k) => secrets.get(k) ?? null,
+      set: async (k, v) => {
+        if (v === null) secrets.delete(k);
+        else secrets.set(k, v);
+      },
+    },
+  });
+  const ctx = { principalId: "owner-1", grant: OWNER_GRANT, nowMs: Date.now() };
+
+  // 1. Direct provision with joinToken injects THERMITE_CONTROL_URL, THERMITE_WS_FALLBACK_URL, and THERMITE_JOIN_TOKEN on boot
+  const directProv = (await door.execute(
+    "compute-runpod.provision",
+    { targetId: "NVIDIA RTX 4090", label: "rp-direct-01", joinToken },
+    ctx,
+  )) as { instanceId: string; targetId: string; status: string };
+  const directPod = mock.activePods.get(directProv.instanceId);
+  assert.ok(directPod);
+  assert.equal(directPod.dockerArgs, RUNPOD_RUNNER_DOCKER_ARGS);
+  const directEnv = directPod.env as { key: string; value: string }[];
+  assert.ok(
+    directEnv.some(
+      (e) => e.key === "THERMITE_CONTROL_URL" && e.value === "https://control.example:8443/sub",
+    ),
+  );
+  assert.ok(
+    directEnv.some(
+      (e) =>
+        e.key === "THERMITE_WS_FALLBACK_URL" && e.value === "wss://control.example:8443/sub/nats",
+    ),
+  );
+  assert.ok(directEnv.some((e) => e.key === "THERMITE_JOIN_TOKEN" && e.value === joinToken));
+
+  // 2. controlUrl without joinToken fails validation instead of silently ignoring controlUrl
+  await assert.rejects(
+    () =>
+      door.execute(
+        "compute-runpod.provision",
+        { targetId: "NVIDIA RTX 4090", controlUrl: "https://control.example:8443" },
+        ctx,
+      ),
+    (e: unknown) => isThermiteError(e) && e.code === "VALIDATION_ERROR",
+  );
+
+  // 3. Two-step provision -> compute-runpod.enroll uses default plugin controlUrl setting and verifies wall proof
+  const twoStepProv = (await door.execute(
+    "compute-runpod.provision",
+    { targetId: "NVIDIA RTX 4090", label: "rp-twostep-01" },
+    ctx,
+  )) as { instanceId: string };
+  const enrolled = (await door.execute(
+    "compute-runpod.enroll",
+    { instanceId: twoStepProv.instanceId, joinToken },
+    ctx,
+  )) as { machineId: string };
+  assert.equal(enrolled.machineId, `mach-${twoStepProv.instanceId}`);
+  const bootEnv = (mock.bootstrapInputs[0]?.env ?? []) as { key: string; value: string }[];
+  assert.ok(
+    bootEnv.some(
+      (e) =>
+        e.key === "THERMITE_WS_FALLBACK_URL" && e.value === "wss://control.example:8443/sub/nats",
+    ),
+  );
+
+  await host.unload(COMPUTE_RUNPOD_MANIFEST.name);
 });

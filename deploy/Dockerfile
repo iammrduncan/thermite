@@ -90,6 +90,6 @@ USER thermite
 EXPOSE 8800
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=6 \
-  CMD curl -fsS http://127.0.0.1:8800/v1/health >/dev/null || exit 1
+  CMD grep -qa 'packages/runner/' /proc/1/cmdline && exit 0; curl -fsS http://127.0.0.1:8800/v1/health >/dev/null || exit 1
 
 CMD ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "packages/control/src/bin.ts"]

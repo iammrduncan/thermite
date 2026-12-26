@@ -1153,6 +1153,12 @@ export function createDocLinkResolver(
       }
     }
 
+    if (cleanPath === "/examples" || cleanPath.startsWith("/examples/")) {
+      const normalizedExamplesPath = cleanPath === "/examples" ? "/examples/" : cleanPath;
+      const href = `${THERMY_EXTERNAL_DOCS_LINKS.website}${normalizedExamplesPath}${hashPart ? `#${hashPart}` : ""}`;
+      return { kind: "external", href };
+    }
+
     if (cleanPath === "/api" || cleanPath === "/api/") {
       const target = parseApiTarget("", hashPart);
       return target ? { kind: "portal", view: "api", target } : { kind: "portal", view: "api" };

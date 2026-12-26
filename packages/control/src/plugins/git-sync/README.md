@@ -62,13 +62,13 @@ Trigger syncs, generate pull bundles, or push branches on demand with `thermite 
 
 ```sh
 # Trigger immediate champion sync for a run
-thermite git-sync sync-now run_demo --json
+thermite git-sync sync-now --run-id run_demo --json
 
 # Generate an incremental (or full) verified .bundle file for offline pull
-thermite git-sync pull-bundle run_demo --output-path run_demo-champion.bundle --json
+thermite git-sync pull-bundle --run-id run_demo --output-path run_demo-champion.bundle --json
 
 # Push a run's champion to an explicit remote and branch
-thermite git-sync push-to-remote run_demo \
+thermite git-sync push-to-remote --run-id run_demo \
   --target-remote-url https://github.com/org/repo.git \
   --branch thermite/champion --json
 ```

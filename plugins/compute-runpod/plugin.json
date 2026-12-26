@@ -19,6 +19,10 @@
           "default": "ghcr.io/iammrduncan/thermite"
         },
         {
+          "name": "controlUrl",
+          "description": "Default Control base URL reachable from RunPod pods for runner enrollment (HTTPS required for remote hosts)"
+        },
+        {
           "name": "cloudType",
           "description": "RunPod cloud type (SECURE, COMMUNITY, or ALL)",
           "default": "SECURE"

@@ -71,7 +71,7 @@ Task-focused guides for running campaigns, working with Thermy, and operating yo
 
 Exact schemas, endpoints, environment variables, and machine-readable contracts.
 
-- [API, MCP, and CLI reference](reference/api-mcp-cli.md) — generated registry of every Core action, `PolicyGrant` coverage matrix, special endpoints, and ergonomic CLI commands.
+- [API, MCP, and CLI reference](reference/api-mcp-cli.md) — generated registry of every Core and bundled plugin action, `PolicyGrant` coverage matrix, special endpoints, and ergonomic CLI commands.
 - [Campaign YAML reference](reference/campaign-yaml.md) — complete `thermite.yaml` fields, modes, runtime options, and mutability tiers.
 - [Configuration and environment](reference/configuration-and-env.md) — Control, runner, CLI, NATS, P2P, and Compose environment variables, ports, and paths.
 - [Plugin API and UI slots](reference/plugin-api-and-slots.md) — `plugin.json` manifest contract, `PluginApi` hooks, auth annotations, CSS sanitizer rules, and named UI slots.

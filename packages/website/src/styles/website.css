@@ -2791,6 +2791,15 @@ nav .github {
 .pluginApiBox > .row h2 {
   margin: 0;
 }
+.pluginApiDisclosure {
+  margin-top: 10px;
+}
+.pluginApiDisclosure summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--accent);
+}
 .pluginApiList {
   list-style: none;
   margin: 12px 0 0;

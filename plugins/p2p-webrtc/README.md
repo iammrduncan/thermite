@@ -66,7 +66,7 @@ Invoke actions via `thermite p2p <subcommand>` (or `thermite plugin p2p <subcomm
 thermite p2p status --json
 
 # Mint a single-use 15-minute pairing token
-thermite p2p create-pair-token --ttl-sec 900 --json
+thermite p2p create-pair-token --label gpu-runner-01 --ttl-seconds 900 --json
 
 # List paired runner fingerprints or revoke a peer
 thermite p2p list-peers --json

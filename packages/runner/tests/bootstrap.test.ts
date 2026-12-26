@@ -452,3 +452,25 @@ test("packages/runner/src/bin.ts runs under RunPod dockerArgs flags and fails cl
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("validateExplicitWsFallbackUrl scrubs embedded credentials before formatting validation errors", () => {
+  for (const bad of [
+    "https://alice:supersecret99@control.example/nats",
+    "wss://alice:supersecret99@control.example/nats\n",
+    "wss://alice:supersecret99@control.example/na ts",
+  ]) {
+    assert.throws(
+      () => validateExplicitWsFallbackUrl(bad),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(
+          err.message.includes("supersecret99"),
+          false,
+          `leaked credential: ${err.message}`,
+        );
+        assert.equal(err.message.includes("alice"), false, `leaked username: ${err.message}`);
+        return true;
+      },
+    );
+  }
+});

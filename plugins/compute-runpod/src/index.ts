@@ -34,9 +34,22 @@ export type RunPodBootstrapPayload = R<{
   dockerArgs: string;
 }>;
 export type RunPodDeliverBootstrapFn = (payload: RunPodBootstrapPayload) => Promise<void>;
+export type RunPodProvisionSpec = R<{
+  targetId: string;
+  label?: string;
+  image?: string;
+  controlUrl?: string;
+  joinToken?: string;
+}>;
+export type RunPodComputePlugin = Omit<ComputePlugin, "provision"> & {
+  provision(
+    spec: RunPodProvisionSpec,
+  ): Promise<{ instanceId: string; targetId: string; status: string }>;
+};
 export type RunPodComputeDriverOptions = R<{
   apiUrl?: string;
   defaultImage?: string;
+  controlUrl?: string;
   cloudType?: RunPodCloudType;
   gpuCount?: number;
   containerDiskInGb?: number;
@@ -53,7 +66,7 @@ export type RunPodComputeDriverOptions = R<{
   log?: (...parts: unknown[]) => void;
 }>;
 export type RunPodComputePluginOptions = RunPodComputeDriverOptions;
-export type RunPodComputeProvidedApi = R<{ compute: ComputePlugin }>;
+export type RunPodComputeProvidedApi = R<{ compute: RunPodComputePlugin }>;
 
 type TrackedPod = R<{ instanceId: string; targetId: string; podName: string; image: string }>;
 type GpuRow = {
@@ -73,7 +86,7 @@ export const COMPUTE_RUNPOD_MANIFEST: PluginManifest = parsePluginManifest(
 const DEF_URL = "https://api.runpod.io/graphql";
 const DEF_IMG = "ghcr.io/iammrduncan/thermite";
 export const RUNPOD_RUNNER_DOCKER_ARGS =
-  "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join";
+  "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join --wall host";
 const CLOUD_TYPES = new Set<RunPodCloudType>(["SECURE", "COMMUNITY", "ALL"]);
 const GPU_RE = /^[a-zA-Z0-9][a-zA-Z0-9 ._+:-]{0,95}$/;
 const POD_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
@@ -180,9 +193,18 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): ComputePlugin {
+function deriveWsFallbackUrl(controlUrl: string): string {
+  const parsedUrl = new URL(controlUrl);
+  const basePath = parsedUrl.pathname.replace(/\/+$/, "");
+  return `${parsedUrl.protocol === "https:" ? "wss:" : "ws:"}//${parsedUrl.host}${basePath}/nats`;
+}
+
+export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): RunPodComputePlugin {
   const apiUrl = assertUrl(opts?.apiUrl ?? DEF_URL, "apiUrl");
   const defaultImage = assertImage(opts?.defaultImage ?? DEF_IMG);
+  const defaultControlUrl = opts?.controlUrl?.trim()
+    ? assertUrl(opts.controlUrl, "controlUrl")
+    : undefined;
   const cloudType = opts?.cloudType ?? "SECURE";
   if (!CLOUD_TYPES.has(cloudType))
     throw err("VALIDATION_ERROR", `Invalid cloudType "${cloudType}"`);
@@ -381,26 +403,62 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
       if (label !== undefined && !LBL_RE.test(label)) {
         throw err("VALIDATION_ERROR", "Invalid pod label");
       }
+      const hasJoinToken = spec.joinToken !== undefined;
+      const joinTok = spec.joinToken?.trim() ?? "";
+      if (hasJoinToken && (!joinTok || hasCtrl(spec.joinToken ?? ""))) {
+        throw err("VALIDATION_ERROR", "Invalid joinToken");
+      }
+      if (spec.controlUrl !== undefined && !hasJoinToken) {
+        throw err(
+          "VALIDATION_ERROR",
+          "Providing controlUrl to provision requires joinToken (or call compute-runpod.enroll after provisioning)",
+        );
+      }
+      let bootstrapControlUrl: string | undefined;
+      let bootstrapWsFallback: string | undefined;
+      if (hasJoinToken) {
+        const rawControlUrl = spec.controlUrl ?? defaultControlUrl;
+        if (!rawControlUrl) {
+          throw err(
+            "VALIDATION_ERROR",
+            "Providing joinToken requires controlUrl (argument or plugin setting)",
+          );
+        }
+        bootstrapControlUrl = assertUrl(rawControlUrl, "controlUrl");
+        bootstrapWsFallback = deriveWsFallbackUrl(bootstrapControlUrl);
+      }
       const podName = label ?? `thermite-rp-${randomBytes(4).toString("hex")}`;
+      const envEntries = [
+        { key: "THERMITE_RUNNER_NAME", value: podName },
+        { key: "THERMITE_NATS_PREFER_WS", value: "1" },
+        ...(hasJoinToken && bootstrapControlUrl && bootstrapWsFallback
+          ? [
+              { key: "THERMITE_CONTROL_URL", value: bootstrapControlUrl },
+              { key: "THERMITE_WS_FALLBACK_URL", value: bootstrapWsFallback },
+              { key: "THERMITE_JOIN_TOKEN", value: joinTok },
+            ]
+          : []),
+      ];
       const data = await gql<{
         podFindAndDeployOnDemand?: { id?: string; desiredStatus?: string } | null;
-      }>(M_PROVISION, {
-        input: {
-          cloudType,
-          gpuCount,
-          gpuTypeId: targetId,
-          name: podName,
-          imageName: image,
-          dockerArgs: RUNPOD_RUNNER_DOCKER_ARGS,
-          containerDiskInGb: diskGb,
-          volumeInGb: volGb,
-          ports: "",
-          env: [
-            { key: "THERMITE_RUNNER_NAME", value: podName },
-            { key: "THERMITE_NATS_PREFER_WS", value: "1" },
-          ],
+      }>(
+        M_PROVISION,
+        {
+          input: {
+            cloudType,
+            gpuCount,
+            gpuTypeId: targetId,
+            name: podName,
+            imageName: image,
+            dockerArgs: RUNPOD_RUNNER_DOCKER_ARGS,
+            containerDiskInGb: diskGb,
+            volumeInGb: volGb,
+            ports: "",
+            env: envEntries,
+          },
         },
-      });
+        hasJoinToken ? { secrets: [joinTok] } : undefined,
+      );
       const pod = data?.podFindAndDeployOnDemand;
       const instanceId = typeof pod?.id === "string" ? pod.id.trim() : "";
       if (!instanceId || !POD_RE.test(instanceId)) {
@@ -419,9 +477,7 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
       const tok = joinToken.trim();
       if (!tok || hasCtrl(joinToken)) throw err("VALIDATION_ERROR", "Invalid joinToken");
       const url = assertUrl(controlUrl, "controlUrl");
-      const parsedUrl = new URL(url);
-      const basePath = parsedUrl.pathname.replace(/\/+$/, "");
-      const wsFallback = `${parsedUrl.protocol === "https:" ? "wss:" : "ws:"}//${parsedUrl.host}${basePath}/nats`;
+      const wsFallback = deriveWsFallbackUrl(url);
       const apiKey = await resolveKey();
       const secrets = [apiKey, tok];
       const preExistingIds = new Set<string>();
@@ -485,10 +541,12 @@ export function createRunPodComputePlugin(opts?: RunPodComputePluginOptions): {
 } {
   const setup: PluginSetup = (t: PluginApi) => {
     const num = (v: string | undefined, fb: number) => (v?.trim() ? Number(v.trim()) : fb);
+    const configuredControlUrl = opts?.controlUrl ?? (t.settings.controlUrl?.trim() || undefined);
     const compute = createRunPodComputeDriver({
       ...opts,
       apiUrl: opts?.apiUrl ?? (t.settings.apiUrl?.trim() || DEF_URL),
       defaultImage: opts?.defaultImage ?? (t.settings.defaultImage?.trim() || DEF_IMG),
+      ...(configuredControlUrl ? { controlUrl: configuredControlUrl } : {}),
       cloudType: (opts?.cloudType ?? (t.settings.cloudType?.trim() || "SECURE")) as RunPodCloudType,
       gpuCount: opts?.gpuCount ?? num(t.settings.gpuCount, 1),
       pollIntervalMs: opts?.pollIntervalMs ?? num(t.settings.pollIntervalMs, 250),
@@ -524,10 +582,53 @@ export function createRunPodComputePlugin(opts?: RunPodComputePluginOptions): {
           summary: "Deploy an on-demand RunPod GPU runner pod with WSS fallback transport.",
           capability: "compute-runpod:manage",
           http: { method: "POST", path: "/v1/plugins/compute-runpod/provision" },
-          input: z.object({ targetId: s1, label: s1.optional(), image: s1.optional() }),
+          input: z.object({
+            targetId: s1.describe("RunPod GPU type ID (for example NVIDIA RTX 4090)."),
+            label: s1.optional().describe("Optional pod and runner label."),
+            image: s1.optional().describe("Optional container image override."),
+            controlUrl: s1
+              .optional()
+              .describe(
+                "Control base URL for immediate auto-join on boot (defaults to plugin controlUrl setting when joinToken is passed).",
+              ),
+            joinToken: s1
+              .optional()
+              .describe(
+                "Optional single-use join token from machines.token_create to enroll the pod on initial boot without waiting for enroll.",
+              ),
+          }),
           output: z.object({ instanceId: s1, targetId: s1, status: s1 }),
         },
         async (input) => compute.provision(input),
+      ),
+      definePluginAction(
+        {
+          name: "compute-runpod.enroll",
+          summary:
+            "Deliver join credentials to a provisioned RunPod pod and verify its wall proof.",
+          capability: "compute-runpod:manage",
+          http: { method: "POST", path: "/v1/plugins/compute-runpod/enroll" },
+          input: z.object({
+            instanceId: s1.describe("Provisioned RunPod pod instance ID."),
+            joinToken: s1.describe("Single-use runner join token from machines.token_create."),
+            controlUrl: s1
+              .optional()
+              .describe(
+                "Control base URL reachable from RunPod (defaults to plugin controlUrl setting).",
+              ),
+          }),
+          output: z.object({ machineId: s1 }),
+        },
+        async ({ instanceId, joinToken, controlUrl }) => {
+          const targetControlUrl = controlUrl?.trim() || configuredControlUrl;
+          if (!targetControlUrl) {
+            throw err(
+              "VALIDATION_ERROR",
+              "Missing controlUrl (pass controlUrl or configure compute-runpod controlUrl setting)",
+            );
+          }
+          return compute.enroll(instanceId, joinToken, targetControlUrl);
+        },
       ),
       definePluginAction(
         {
@@ -537,7 +638,7 @@ export function createRunPodComputePlugin(opts?: RunPodComputePluginOptions): {
           idempotent: true,
           mcp: { destructive: true },
           http: { method: "POST", path: "/v1/plugins/compute-runpod/terminate" },
-          input: z.object({ instanceId: s1 }),
+          input: z.object({ instanceId: s1.describe("RunPod pod instance ID to terminate.") }),
           output: z.object({ instanceId: s1, terminated: z.literal(true) }),
         },
         async ({ instanceId }) => {

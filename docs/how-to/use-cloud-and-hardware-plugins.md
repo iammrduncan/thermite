@@ -29,18 +29,18 @@ thermite plugins list --json
 
 ### Provision runners over SSH (`compute-ssh`)
 
-Use **`compute-ssh`** ([plugin guide](../../plugins/compute-ssh/README.md)) to enroll and manage Thermite runners on existing Linux workstations or lab servers over OpenSSH without manually copying join tokens onto each host.
+Use **`compute-ssh`** ([plugin guide](../../plugins/compute-ssh/README.md)) to probe, preflight (`discover`, `provision`), and decommission (`terminate`) Linux workstations or lab servers over hardened OpenSSH:
 
 - Configure `targets` (`[{ id, label, host, port?, user, identityFile?, strictHostKeyChecking?, wallMode?, runnerDir? }]`), `sshBin`, and `connectTimeoutSeconds`.
-- Join tokens are piped strictly over SSH `stdin` (never placed in remote command-line `argv`), and Control verifies the runner's `wall.selfTest()` proof before marking the machine ready.
+- `compute-ssh`'s `ComputePlugin.enroll` driver pipes join tokens strictly over SSH `stdin` (never placed in remote command-line `argv`) and verifies `wallProof.passed === true` before marking the machine ready.
 
 ### Spin up on-demand GPUs on RunPod (`compute-runpod`)
 
-Use **`compute-runpod`** ([plugin guide](../../plugins/compute-runpod/README.md)) to provision and tear down rented GPU pods through the RunPod GraphQL API (`https://api.runpod.io/graphql`):
+Use **`compute-runpod`** ([plugin guide](../../plugins/compute-runpod/README.md)) to provision, enroll, and tear down rented GPU pods through the RunPod GraphQL API (`https://api.runpod.io/graphql`):
 
-1. Install and enable `compute-runpod`, supplying your `runpod_api_key` (sealed automatically into AES-256-GCM `t.secrets`) and optional defaults (`cloudType`: `SECURE` | `COMMUNITY` | `ALL`, `gpuCount`, `defaultImage`: `ghcr.io/iammrduncan/thermite`).
-2. Provision a pod from Control or the CLI (`thermite plugin compute-runpod ...`). Control mints a single-use join token and launches `ghcr.io/iammrduncan/thermite` configured to bootstrap `thermite-runner` over Control's WSS `/nats` fallback transport (`THERMITE_NATS_PREFER_WS=1`), scrubbing the join token from the environment before running workloads.
-3. Wait for Control to verify the pod's `wall.selfTest()` proof; once online, assign the RunPod machine in **Compute allocation** or `resources.machines[]` just like any local workstation, and tear the pod down when the run finishes so you stop paying for idle GPUs.
+1. Install and enable `compute-runpod`, supplying your `runpod_api_key` (sealed automatically into AES-256-GCM `t.secrets`), your reachable `controlUrl` (optional default for enrollment), and optional pool defaults (`cloudType`: `SECURE` | `COMMUNITY` | `ALL`, `gpuCount`, `defaultImage`: `ghcr.io/iammrduncan/thermite`).
+2. Mint a single-use join token (`thermite machines token-create --label rp-gpu-01 --json`) and deploy the pod with `thermite compute-runpod provision --target-id "NVIDIA RTX 4090" --label rp-gpu-01 --control-url https://control.example.com --join-token <token> --json` (or run `compute-runpod provision` followed by `compute-runpod enroll --instance-id <podId> --join-token <token> --control-url https://control.example.com --json` to poll for `wallPassed: true` with automatic teardown on failure). The pod launches `ghcr.io/iammrduncan/thermite` with `--auto-join --wall host` over Control's WSS `/nats` fallback transport (`THERMITE_NATS_PREFER_WS=1`), scrubbing `THERMITE_JOIN_TOKEN` from `process.env` before running wall checks or workloads.
+3. Confirm the RunPod machine appears online with `wallPassed: true` in `thermite machines list --json` (inside RunPod pods, `wall-host` reports `boundary: "app"` and `device-cuda` verifies `nvidia-smi` cleanly without requiring nested Docker/Podman), assign it in **Compute allocation** or `resources.machines[]`, and run `thermite compute-runpod terminate --instance-id <podId> --json` when the run finishes so you stop paying for idle GPUs.
 
 ## 3. Additional GPU hardware drivers
 
@@ -70,7 +70,7 @@ See [Add a runner](add-a-runner.md) for step-by-step multi-machine enrollment.
 
 ## 6. Agent extensions and document ingestion (`skills-mcp`, `knowledge-ingest-pdf`, `knowledge-semantic`)
 
-- **Skills & External MCP (`skills-mcp` — [plugin guide](../../plugins/skills-mcp/README.md)):** Attach SHA-256 verified static skill packages and external MCP tool servers to worker lanes (configured in **Setup** and campaign advanced settings). Judge roles (`reviewer`, `auditor`, `combiner`) are structurally excluded by the Core Trust-Wall.
+- **Skills & External MCP (`skills-mcp` — [plugin guide](../../plugins/skills-mcp/README.md)):** Attach SHA-256 verified static `skill_package` bundles and external MCP tool servers (`http_mcp` / `stdio_mcp`) to campaigns (configured in **Setup** and campaign advanced settings). Under the Core Trust-Wall, `teacher` and `worker_research` can use both static skills and approved read-only MCP tools; `worker_code`, `reviewer`, and `auditor` may receive static `skill_package` instructions only (external MCP tools are structurally denied on all three); and `combiner` is structurally excluded from all extensions.
 - **PDF, HTML, and DOCX ingestion (`knowledge-ingest-pdf` — [plugin guide](../../plugins/knowledge-ingest-pdf/README.md)):** Adds document upload and extraction to the **Knowledge** toolbar, running extraction in a bounded subprocess with `-pgid` cleanup (`maxBytes`: `25 MiB`, `maxPages`: `200`, `maxChars`: `500,000`, `timeoutMs`: `15s`, using `pdftotext` when present with a pure-Node fallback).
 - **Semantic vector search (`knowledge-semantic` — [plugin guide](../../plugins/knowledge-semantic/README.md)):** Adds `pgvector` `halfvec` HNSW search fused into Knowledge Base RRF using a local OpenAI-compatible `/v1/embeddings` server or a remote HTTPS embedder (`embedder_api_key` sealed automatically via `secret: true`).
 

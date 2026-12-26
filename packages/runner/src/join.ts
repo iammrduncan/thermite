@@ -111,16 +111,19 @@ function hasControlChar(raw: string): boolean {
 }
 
 export function validateExplicitWsFallbackUrl(raw: string): string {
+  const safeDisplay = raw.replace(/:\/\/[^/@\s]+@/g, "://***@");
   if (hasControlChar(raw)) {
-    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}"`);
+    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${safeDisplay}"`);
   }
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) {
-    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}"`);
+    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${safeDisplay}"`);
   }
   const parsed = URL.parse(trimmed);
   if (!parsed || (parsed.protocol !== "ws:" && parsed.protocol !== "wss:")) {
-    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}" (expected a ws:// or wss:// URL).`);
+    throw new Error(
+      `Invalid THERMITE_WS_FALLBACK_URL "${safeDisplay}" (expected a ws:// or wss:// URL).`,
+    );
   }
   if (parsed.username || parsed.password) {
     throw new Error("Credentials are not allowed in THERMITE_WS_FALLBACK_URL.");

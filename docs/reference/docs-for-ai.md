@@ -15,15 +15,15 @@ Every guide and API page on [usethermite.com](https://usethermite.com/docs/) exp
 | [`https://usethermite.com/llms.txt`](https://usethermite.com/llms.txt) | Index of documentation and API pages with one-line descriptions. |
 | [`https://usethermite.com/llms-small.txt`](https://usethermite.com/llms-small.txt) | Compact index (`< 150 KiB`, excluding verbose per-endpoint JSON schemas) sized for small context windows. |
 | [`https://usethermite.com/_llms-txt/docs.txt`](https://usethermite.com/_llms-txt/docs.txt) | Concatenated Markdown of all Tutorials, How-to guides, Reference pages, and Explanations. |
-| [`https://usethermite.com/_llms-txt/api.txt`](https://usethermite.com/_llms-txt/api.txt) | Concatenated Markdown of all core actions, input/output schemas, HTTP routes, MCP tool names, CLI invocations, and required capabilities. |
-| [`https://usethermite.com/llms-full.txt`](https://usethermite.com/llms-full.txt) | Complete combined text of both Docs and API collections (**Copy all docs**). |
+| [`https://usethermite.com/_llms-txt/api.txt`](https://usethermite.com/_llms-txt/api.txt) | Concatenated Markdown of all default-on Core and bundled plugin actions, input/output schemas, HTTP routes, MCP tool names, CLI invocations, and required capabilities. |
+| [`https://usethermite.com/llms-full.txt`](https://usethermite.com/llms-full.txt) | Complete combined text of Docs, API, and rendered `## Plugins` documentation (**Copy all docs**). |
 | [`agent-setup.txt`](../../agent-setup.txt) | Plain-text installation and verification runbook for coding agents (`https://usethermite.com/agent-setup.txt`; `/llm-setup.txt` redirects `301`). |
 
 ## Machine-readable API and registry JSON
 
 | Endpoint | Surface | Contents |
 | --- | --- | --- |
-| [`https://usethermite.com/api/openapi.json`](https://usethermite.com/api/openapi.json) | Static website | OpenAPI 3.1 specification generated directly from `CORE_ACTIONS` (`buildOpenApiSpec`). |
+| [`https://usethermite.com/api/openapi.json`](https://usethermite.com/api/openapi.json) | Static website | OpenAPI 3.1 specification generated directly from Core and bundled plugin actions (`buildOpenApiSpec`). |
 | [`https://usethermite.com/api/catalog.json`](https://usethermite.com/api/catalog.json) | Static website | Machine-readable action, resource-group, MCP tool, CLI, and capability catalog (`buildApiCatalog`). |
 | `GET /v1/openapi.json` | Live Control | OpenAPI spec including all currently loaded plugin actions on that Control instance. |
 | `GET /v1/catalog.json` | Live Control | Live action catalog consumed by `thermite plugin` dynamic CLI dispatch and the embedded `/docs` Portal. |

@@ -178,8 +178,9 @@ Even a Bearer token with `autonomous_delegate` (`settings:*`) or `owner` (`*`) r
 - Owner account profile and password rotation (`/v1/auth/profile`, `/v1/auth/password`)
 - Adding, rotating, testing, redirecting, or deleting model providers and OAuth sign-in (`/v1/providers`, `/v1/providers/test`, `/v1/providers/:providerId/{endpoint,credentials}`, `/v1/providers/signin/*`)
 - Creating, rotating, testing, listing, or deleting sealed Git credentials (`/v1/git/credentials*`)
+- Installing plugins from arbitrary Git URLs (`POST /v1/plugins/install` with a Git URL), updating installed plugins (`POST /v1/plugins/:name/update`), and mutating settings on plugins that declare `secret: true` manifest fields
 
-This boundary prevents a compromised CI token or external MCP agent from exfiltrating or redirecting your LLM API keys or Git deploy keys. Perform those operations from an interactive owner browser session in **Profile** (`#/profile`), **Setup › Providers**, or **Setup › Git & Sync**.
+This boundary prevents a compromised CI token or external MCP agent from exfiltrating or redirecting your LLM API keys, Git deploy keys, or sealed plugin secrets. Perform those operations from an interactive owner browser session in **Profile** (`#/profile`), **Setup › Providers**, **Setup › Git & Sync**, or **Setup › Plugins**.
 
 ## Verify it worked
 

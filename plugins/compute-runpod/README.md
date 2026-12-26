@@ -7,9 +7,9 @@ Provision, enroll, and terminate on-demand RunPod GPU runner pods over GraphQL w
 Install `compute-runpod` in **Setup › Plugins** (`#/setup/plugins`) or from the CLI with your RunPod API key and preferred pool settings:
 
 ```sh
-# Install with a RunPod API key (automatically sealed with AES-256-GCM)
+# Install with a RunPod API key (automatically sealed with AES-256-GCM) and default Control URL
 thermite plugins install --source compute-runpod \
-  --settings '{"runpod_api_key":"<your-runpod-api-key>","cloudType":"SECURE","gpuCount":"1"}' \
+  --settings '{"runpod_api_key":"<your-runpod-api-key>","controlUrl":"https://control.example.com","cloudType":"SECURE","gpuCount":"1"}' \
   --json
 
 # Enable (or disable) the plugin
@@ -26,6 +26,7 @@ Configure `compute-runpod` via `plugins.install` settings (`--settings '<json>'`
 | --- | --- | --- | --- |
 | `apiUrl` | No | `https://api.runpod.io/graphql` | RunPod GraphQL API endpoint URL (HTTPS required for remote endpoints). |
 | `defaultImage` | No | `ghcr.io/iammrduncan/thermite` | Default container image pulled by RunPod runner pods. |
+| `controlUrl` | No | *(none)* | Default Control plane base URL reachable from RunPod pods for runner enrollment (HTTPS required for remote hosts). |
 | `cloudType` | No | `SECURE` | RunPod cloud pool (`SECURE`, `COMMUNITY`, or `ALL`). |
 | `gpuCount` | No | `1` | Default GPU count per provisioned pod (integer `1`–`8`). |
 | `pollIntervalMs` | No | `250` | Polling interval in milliseconds while waiting for runner enrollment. |
@@ -46,34 +47,46 @@ Configure `compute-runpod` via `plugins.install` settings (`--settings '<json>'`
 The default `ghcr.io/iammrduncan/thermite` image boots `thermite-control` by default, so `compute-runpod` launches every RunPod pod with explicit `dockerArgs` overriding the entrypoint to the ephemeral runner bootstrap command:
 
 ```text
-node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join
+node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join --wall host
 ```
 
-During enrollment, `compute-runpod` delivers `THERMITE_RUNNER_NAME` (bound to the unique RunPod pod ID), `THERMITE_CONTROL_URL`, `THERMITE_WS_FALLBACK_URL` (`wss://<control-host>/nats`), `THERMITE_NATS_PREFER_WS=1`, and the single-use `THERMITE_JOIN_TOKEN` with `ports: ""` (zero inbound ports). On startup, `thermite-runner --auto-join` captures and scrubs `THERMITE_JOIN_TOKEN` from `process.env` before running wall checks or workloads, enrolls via Control's join flow, and connects outbound over WebSocket NATS.
+When you pass `--join-token` and `--control-url` (or configure `controlUrl` in plugin settings) to `compute-runpod provision`, `compute-runpod` injects `THERMITE_RUNNER_NAME`, `THERMITE_CONTROL_URL`, `THERMITE_WS_FALLBACK_URL` (`wss://<control-host>/nats`), `THERMITE_NATS_PREFER_WS=1`, and the single-use `THERMITE_JOIN_TOKEN` directly at pod launch with `ports: ""` (zero inbound ports) so the pod enrolls on initial boot without crash-looping. For two-step provisioning, `compute-runpod enroll` delivers the same credentials bound to the pod's `instanceId`, polls `machines.list` until `wallPassed: true`, and terminates the pod automatically on failure or timeout. On startup, `thermite-runner --auto-join --wall host` captures and scrubs `THERMITE_JOIN_TOKEN` from `process.env` before running wall checks or workloads, enrolls via Control's join flow, and connects outbound over WebSocket NATS.
 
-> **Wall mode note:** RunPod containers normally do not expose a nested Docker/Podman daemon inside the pod. Unless your custom image provides a container runtime for `wall-container`, verify your wall proof requirements carefully (see [Add a runner](../../docs/how-to/add-a-runner.md) and [Security and isolation model](../../docs/explanation/security-and-isolation.md)).
+> **Wall mode note (`--wall host` inside RunPod):** RunPod containers do not expose a nested Docker/Podman daemon, so `compute-runpod` boots `ghcr.io/iammrduncan/thermite` with `--wall host`. Inside the pod, `wall-host` honestly reports `boundary: "app"` (scrubbing host `process.env` and enforcing `-pgid` cleanup) while `device-cuda` probes `nvidia-smi` cleanly and passes `selfTest()`. Treat each RunPod pod itself as the container boundary and review [Security and isolation model](../../docs/explanation/security-and-isolation.md).
 
 ## Usage
 
-Discover available GPU types, deploy pods, and terminate pods via `thermite compute-runpod <subcommand>` (or `thermite plugin compute-runpod <subcommand>`), REST, or MCP:
+Discover available GPU types, mint a single-use join token, deploy/enroll pods, and terminate pods via `thermite compute-runpod <subcommand>` (or `thermite plugin compute-runpod <subcommand>`), REST, or MCP:
 
 ```sh
-# List RunPod GPU types, VRAM, and availability for your configured cloudType
+# 1. List RunPod GPU types, VRAM, and availability for your configured cloudType
 thermite compute-runpod discover --json
 
-# Provision an on-demand GPU runner pod
+# 2. Mint a single-use runner join token on Control
+JOIN_TOKEN=$(thermite machines token-create --label rp-gpu-01 --json | jq -r .token)
+
+# 3a. Provision and auto-join on initial boot (recommended; avoids any startup wait)
 thermite compute-runpod provision \
   --target-id "NVIDIA RTX 4090" \
-  --label rp-gpu-01 --json
+  --label rp-gpu-01 \
+  --control-url https://control.example.com \
+  --join-token "$JOIN_TOKEN" --json
 
-# Terminate a pod by instanceId (idempotent)
+# 3b. Or enroll a previously provisioned pod and wait for wall proof (auto-terminates on failure)
+thermite compute-runpod enroll \
+  --instance-id <podId> \
+  --control-url https://control.example.com \
+  --join-token "$JOIN_TOKEN" --json
+
+# 4. Terminate a pod by instanceId (idempotent)
 thermite compute-runpod terminate --instance-id <podId> --json
 ```
 
 | Action | HTTP route | Capability | Summary |
 | --- | --- | --- | --- |
 | `compute-runpod.discover` | `GET /v1/plugins/compute-runpod/targets` | `compute-runpod:read` | Query RunPod GPU types, VRAM, and live stock availability. |
-| `compute-runpod.provision` | `POST /v1/plugins/compute-runpod/provision` | `compute-runpod:manage` | Deploy an on-demand RunPod GPU runner pod with runner `dockerArgs` and zero inbound ports. |
+| `compute-runpod.provision` | `POST /v1/plugins/compute-runpod/provision` | `compute-runpod:manage` | Deploy an on-demand RunPod GPU runner pod with `--auto-join --wall host`, zero inbound ports, and optional immediate join credentials (`controlUrl` + `joinToken`). |
+| `compute-runpod.enroll` | `POST /v1/plugins/compute-runpod/enroll` | `compute-runpod:manage` | Deliver join credentials to a provisioned pod, poll until `wallPassed: true`, and auto-terminate the pod on failure or timeout. |
 | `compute-runpod.terminate` | `POST /v1/plugins/compute-runpod/terminate` | `compute-runpod:manage` | Terminate a RunPod runner pod (idempotent; preserves auth errors). |
 
 ## Security & isolation

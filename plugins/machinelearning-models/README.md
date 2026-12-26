@@ -64,7 +64,7 @@ Thermite mounts the staged volume read-only at `target`, exports `MODEL_PATH` (o
 
 ### CLI & API actions
 
-Invoke actions via `thermite ml <subcommand>` (or `thermite plugin ml.<subcommand>`), REST, or MCP:
+Invoke actions via `thermite ml <subcommand>` (or `thermite plugin ml <subcommand>`), REST, or MCP:
 
 ```sh
 # List pinned and discovered runner-local models

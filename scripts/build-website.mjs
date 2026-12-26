@@ -762,7 +762,6 @@ export function stageCanonicalDocs(repoDir, opts = {}) {
 
 const PLUGIN_HTML_SANITIZE_SCHEMA = {
   ...defaultSchema,
-  clobberPrefix: "",
   tagNames: [...(defaultSchema.tagNames ?? []), "picture", "source", "figure", "figcaption"],
   attributes: {
     ...defaultSchema.attributes,
@@ -775,6 +774,31 @@ const PLUGIN_HTML_SANITIZE_SCHEMA = {
     a: [...(defaultSchema.attributes?.a ?? []), "rel"],
   },
 };
+
+/** @param {string} candidateUrl */
+function isSafeSrcsetUrl(candidateUrl) {
+  const url = candidateUrl.trim();
+  if (!url) return false;
+  if (url.startsWith("//")) return false;
+  if (url.startsWith("/") || url.startsWith("./") || url.startsWith("../")) return true;
+  if (/^https?:\/\//i.test(url)) return true;
+  // Reject any explicit URI scheme (javascript:, data:, vbscript:, etc.)
+  return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url);
+}
+
+/** @param {string} rawSrcset */
+function sanitizeSrcsetValue(rawSrcset) {
+  const parts = rawSrcset
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    const urlToken = part.split(/\s+/, 1)[0] ?? "";
+    if (!isSafeSrcsetUrl(urlToken)) return null;
+  }
+  return parts.join(", ");
+}
 
 const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 
@@ -821,14 +845,23 @@ export function renderPluginReadmeHtml(markdown) {
         const props = child.properties;
         if (HEADING_TAGS.has(tag)) {
           const text = hastToString(/** @type {any} */ (child)).trim();
-          const existingId = typeof props.id === "string" ? props.id.trim() : "";
-          const slug = existingId || (text ? slugger.slug(text) : "");
+          const slug = text ? slugger.slug(text) : "";
           if (slug) props.id = slug;
-        } else if (tag === "pre") {
-          props.tabIndex = 0;
-        } else if (tag === "a" && typeof props.href === "string") {
-          if (/^https?:\/\//i.test(props.href)) {
-            props.rel = ["noopener", "noreferrer"];
+          else delete props.id;
+        } else {
+          if (typeof props.id === "string") {
+            delete props.id;
+          }
+          if (tag === "pre") {
+            props.tabIndex = 0;
+          } else if (tag === "a" && typeof props.href === "string") {
+            if (/^https?:\/\//i.test(props.href)) {
+              props.rel = ["noopener", "noreferrer"];
+            }
+          } else if (tag === "source" && typeof props.srcSet === "string") {
+            const safeSrcset = sanitizeSrcsetValue(props.srcSet);
+            if (safeSrcset) props.srcSet = safeSrcset;
+            else delete props.srcSet;
           }
         }
         enhance(child);

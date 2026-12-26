@@ -15,7 +15,7 @@ Thermite Control's embedded AI research copilot (**Blue Flame**) providing Morni
 
 ## Configuration & secrets
 
-`thermy` has no `plugin.json` manifest settings or separate model API keys — it reuses Control's sealed model providers configured in **Setup › Models & Providers** (`#/setup/providers`), so zero raw provider API keys or OAuth refresh tokens are ever written to Thermy's database.
+`thermy` has no `plugin.json` manifest settings or separate model API keys — it reuses Control's sealed model providers configured in **Setup › Providers** (`#/setup/providers`), so zero raw provider API keys or OAuth refresh tokens are ever written to Thermy's database.
 
 Configure Thermy interactively in **Setup › Thermy** (`#/setup/thermy`) or via `thermy.config_update` and `thermy.permissions_set_mode`:
 

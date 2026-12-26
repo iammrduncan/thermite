@@ -3922,3 +3922,29 @@ test("CLI dynamic plugin dispatch: custom `thermite plugin ...` cli.command path
     `Global --url hijack leaked request outside Control: ${JSON.stringify(requests)}`,
   );
 });
+
+test("CLI nullable array flag (--devices null) sends explicit null instead of crashing", async () => {
+  let seenBody: unknown;
+  let seenUrl = "";
+  let seenMethod = "";
+  const res = await invokeCli(["machines", "local-host-configure", "--devices", "null", "--json"], {
+    env: { THERMITE_URL: "http://127.0.0.1:8800" },
+    fetch: async (input, init) => {
+      seenUrl = String(input);
+      seenMethod = init?.method ?? "GET";
+      seenBody = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      return new Response(
+        JSON.stringify({
+          queued: true,
+          requestId: "req-local-1",
+          devices: null,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(seenMethod, "POST");
+  assert.ok(seenUrl.endsWith("/v1/machines/local-host/configure"));
+  assert.deepEqual(seenBody, { devices: null });
+});

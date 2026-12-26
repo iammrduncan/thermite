@@ -227,12 +227,15 @@ function renderBundledApiSection(e, apiActions) {
   return `<section class="pluginApiBox">
     <div class="row"><h2>API &amp; CLI actions (${apiActions.length})</h2><a class="link push" href="/api/#${esc(e.name)}">View group in API Reference →</a></div>
     <p>Exposed across REST (<code>/v1/*</code>), policy-filtered MCP (<code>POST /mcp</code>), and <code>thermite plugin ${esc(e.name)}</code>.</p>
-    <ul class="pluginApiList">${apiActions
-      .map(
-        (a) =>
-          `<li><a class="link" href="${a.url}"><code>${esc(a.name)}</code></a> <span class="apiMeta"><code>${esc(a.method)} ${esc(a.path)}</code> — ${esc(a.summary)}</span></li>`,
-      )
-      .join("")}</ul>
+    <details class="pluginApiDisclosure">
+      <summary>Browse all ${apiActions.length} endpoint pages</summary>
+      <ul class="pluginApiList">${apiActions
+        .map(
+          (a) =>
+            `<li><a class="link" href="${a.url}"><code>${esc(a.name)}</code></a> <span class="apiMeta"><code>${esc(a.method)} ${esc(a.path)}</code> — ${esc(a.summary)}</span></li>`,
+        )
+        .join("")}</ul>
+    </details>
   </section>`;
 }
 function renderCommercialDetail(e, spec) {
@@ -292,15 +295,16 @@ const detailPage = (p) => {
   if (commercial && spec?.schemaName) {
     facts.push(["DB Schema", `<code>${esc(spec.schemaName)}</code>`]);
   }
-  const installBlock = commercial
-    ? ""
-    : e.bundled
-      ? `<section class="pluginInstallBox">
+  const installBlock =
+    commercial || staged?.readmeHtml
+      ? ""
+      : e.bundled
+        ? `<section class="pluginInstallBox">
           <h2>Bundled &amp; enabled by default</h2>
           <p>Ships pre-installed with Thermite Control. Verify status or inspect settings in <strong>Setup › Plugins</strong> or via CLI:</p>
           ${snippet("Check plugin status", "thermite plugins list --json")}
         </section>`
-      : `<section class="pluginInstallBox">
+        : `<section class="pluginInstallBox">
           <h2>Install &amp; enable</h2>
           <p>Zero idle cost until enabled. Install from Control (<strong>Setup › Plugins</strong>) or with the CLI:</p>
           ${snippet("Install via CLI", `thermite plugins install --source ${e.name}`)}

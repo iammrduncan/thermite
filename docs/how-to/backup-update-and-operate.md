@@ -66,7 +66,7 @@ Open **Profile** (`#/profile`) from the bottom-left account menu in an interacti
 - **Profile details:** Upload or remove an avatar photo (PNG, JPEG, or WebP up to `10 MiB`, center-cropped to `160×160`), change your display name (up to `80` chars), or update your sign-in username (`[A-Za-z0-9._-]+`, up to `64` chars).
 - **Rotate owner password:** Enter your current password and a new password (`>= 8` characters), then click **Update password** (`POST /v1/auth/password`). Rotating the password automatically signs out all other active browser sessions and emits an `auth.password_change` entry in `thermite_audit`.
 
-> **Forgotten owner password recovery:** Thermite v1 does not currently ship a self-service email reset flow or a built-in `thermite reset-password` CLI command. If you lose the owner password on a self-hosted Control host, either restore a known-good backup (`sudo thermite restore`) or use direct PostgreSQL admin access on the host (`db` service) to clear active sessions and reset the `thermite_owner` row so the onboarding bootstrap flow (`POST /v1/auth/bootstrap`) can create a fresh owner password without wiping campaigns or runs.
+> **Forgotten owner password recovery:** Thermite v1 does not currently ship a self-service email reset flow or a built-in `thermite reset-password` CLI command. If you lose the owner password on a self-hosted Control host, either restore a known-good backup (`sudo thermite restore`) or use direct PostgreSQL admin access on the host (`db` service) to clear active sessions and reset the `thermite_owners` row so the onboarding bootstrap flow (`POST /v1/auth/bootstrap`) can create a fresh owner password without wiping campaigns or runs.
 
 ## Update Control and runners
 
