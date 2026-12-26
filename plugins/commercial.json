@@ -10,7 +10,36 @@
       "provides": ["audit.siem", "policy.org_ceilings", "spend.quotas"],
       "needs": [],
       "minThermite": "1.0.0",
-      "uiSlots": ["setup.section"]
+      "uiSlots": ["setup.section"],
+      "spec": {
+        "schemaName": "plugin_audit_siem",
+        "deployment": "100% self-hosted plugin running inside your Thermite Control plane. Audit events stream directly from your Control instance to your configured SIEM sink; zero audit records transit Thermite servers.",
+        "capabilities": [
+          {
+            "area": "SIEM delivery sinks",
+            "details": "Splunk HTTP Event Collector (HEC), Datadog Logs Intake API, and generic HTTPS webhook endpoints with HMAC-SHA256 request signing (`X-Thermite-Signature-256`) and TLS verification."
+          },
+          {
+            "area": "Structured event schema",
+            "details": "Emits immutable JSON/NDJSON records for every Door REST/MCP action, policy denial, token lifecycle event, and Thermy tool call with `timestamp`, `eventId`, `actor`, `principalType`, `grantId`, `capability`, `action`, `resource`, `outcome`, `sourceIp`, and `thermySessionId`."
+          },
+          {
+            "area": "Reliability & backpressure",
+            "details": "Bounded in-Postgres delivery queue inside `plugin_audit_siem` with exponential backoff, configurable batch size/flush interval, and dead-letter inspection in Setup › Audit & SIEM."
+          },
+          {
+            "area": "Org permission ceilings & spend quotas",
+            "details": "Enforces workspace-wide `PolicyGrant` capability ceilings (blocking disallowed capabilities across all tokens) plus daily and monthly per-team/per-workspace LLM spend caps enforced before provider dispatch."
+          }
+        ],
+        "configLabel": "Example Splunk HEC & spend quota settings (Setup › Audit & SIEM)",
+        "configSnippet": "{\n  \"sinks\": [\n    {\n      \"id\": \"splunk-prod\",\n      \"type\": \"splunk_hec\",\n      \"url\": \"https://hec.siem.example.com:8088/services/collector/event\",\n      \"index\": \"thermite_audit\",\n      \"sourceType\": \"thermite:audit:v1\",\n      \"secretRef\": \"splunk_hec_token\",\n      \"batchSize\": 100,\n      \"flushIntervalMs\": 5000\n    },\n    {\n      \"id\": \"datadog-sec\",\n      \"type\": \"datadog_logs\",\n      \"url\": \"https://http-intake.logs.datadoghq.com/api/v2/logs\",\n      \"service\": \"thermite-control\",\n      \"secretRef\": \"dd_api_key\"\n    }\n  ],\n  \"webhookSigning\": \"hmac-sha256\",\n  \"orgCeilings\": { \"denyCapabilities\": [\"terminal:input\"] },\n  \"spendQuotas\": { \"monthlyWorkspaceUsd\": 5000, \"hardStop\": true }\n}",
+        "securityNotes": [
+          "Sink tokens and HMAC webhook signing secrets are sealed in Control's AES-256-GCM secret store and never logged or echoed in API responses.",
+          "Outgoing SIEM requests honor Control's SSRF policy and explicit endpoint allowlists; works with internal VPC SIEM collectors in air-gapped networks.",
+          "If a license lapses, new SIEM stream dispatches pause cleanly while existing audit queues and quota records in `plugin_audit_siem` remain preserved read-only."
+        ]
+      }
     },
     {
       "name": "auth-sso",
@@ -21,7 +50,36 @@
       "provides": ["auth.provider", "auth.sso", "auth.rbac"],
       "needs": [],
       "minThermite": "1.0.0",
-      "uiSlots": ["setup.section"]
+      "uiSlots": ["setup.section"],
+      "spec": {
+        "schemaName": "plugin_auth_sso",
+        "deployment": "100% self-hosted identity plugin attaching to Control's `AuthPlugin` seam. Assertions, SCIM payloads, and session tokens stay strictly between your IdP and your self-hosted Control plane.",
+        "capabilities": [
+          {
+            "area": "OIDC (Authorization Code + PKCE)",
+            "details": "Integrates with Okta, Microsoft Entra ID, Google Workspace, Keycloak, and standards-compliant OIDC providers via discovery URL, JWKS signature verification, PKCE (`S256`), and callback `/v1/plugins/auth-sso/oidc/callback`."
+          },
+          {
+            "area": "SAML 2.0 Service Provider",
+            "details": "Publishes SP metadata XML (`/v1/plugins/auth-sso/saml/metadata.xml`), validates signed XML assertions at `/v1/plugins/auth-sso/saml/acs`, enforces audience/recipient/clock-skew checks, and supports SP-initiated login."
+          },
+          {
+            "area": "SCIM 2.0 directory sync",
+            "details": "Exposes bearer-authenticated SCIM 2.0 endpoints (`/v1/plugins/auth-sso/scim/v2/Users`, `/v1/plugins/auth-sso/scim/v2/Groups`) for automated onboarding, group membership sync, and instant session/token revocation on offboarding."
+          },
+          {
+            "area": "IdP group-to-PolicyGrant RBAC",
+            "details": "Maps IdP groups deterministically onto Thermite `PolicyGrant` profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) and optional campaign/collection scopes without changing Core authorization."
+          }
+        ],
+        "configLabel": "Example OIDC + group RBAC mapping (Setup › Single Sign-On)",
+        "configSnippet": "{\n  \"provider\": \"oidc\",\n  \"issuerUrl\": \"https://sso.example.com/oauth2/default\",\n  \"clientId\": \"thermite-control\",\n  \"clientSecretRef\": \"oidc_client_secret\",\n  \"callbackUrl\": \"https://control.example.com/v1/plugins/auth-sso/oidc/callback\",\n  \"pkce\": \"S256\",\n  \"scim\": { \"enabled\": true, \"tokenSecretRef\": \"scim_bearer_token\" },\n  \"groupProfileMap\": {\n    \"eng-ml-admins\": \"owner\",\n    \"eng-ml-operators\": \"operator\",\n    \"eng-readonly\": \"viewer\"\n  },\n  \"jitProvisioning\": true,\n  \"revokeSessionsOnDeprovision\": true\n}",
+        "securityNotes": [
+          "Break-glass local owner recovery remains configurable for emergency IdP outages and is recorded in `thermite_audit`.",
+          "Internal `run_worker` and `run_advisor` principals stay structurally blocked (`403 FORBIDDEN`) regardless of IdP group mapping.",
+          "Deprovisioning a user via SCIM immediately invalidates active browser sessions and revokes user-issued Bearer tokens while preserving historical attribution in `plugin_auth_sso`."
+        ]
+      }
     },
     {
       "name": "auth-users",
@@ -32,7 +90,36 @@
       "provides": ["auth.provider", "auth.multi_user"],
       "needs": [],
       "minThermite": "1.0.0",
-      "uiSlots": ["setup.section"]
+      "uiSlots": ["setup.section"],
+      "spec": {
+        "schemaName": "plugin_auth_users",
+        "deployment": "100% self-hosted multi-user plugin running inside your own Control plane and PostgreSQL 18 database. Zero user credentials or workspace data leave your infrastructure.",
+        "capabilities": [
+          {
+            "area": "Workspace accounts & invites",
+            "details": "Create local team accounts with expiring invite links, `scrypt` password hashing, session management, and per-user personal API token issuance bounded by the user's role."
+          },
+          {
+            "area": "Role-based PolicyGrant profiles",
+            "details": "Assign `viewer`, `operator`, `autonomous_delegate`, or `owner` roles per teammate (with optional per-campaign or Knowledge Base scope limits) enforced by Control's single `evaluatePolicy` engine."
+          },
+          {
+            "area": "Per-user Thermy isolation",
+            "details": "Partitions Thermy chat sessions, Inbox triage state, Memories, and uploaded Library files per user account so teammates share campaigns without mixing private conversations."
+          },
+          {
+            "area": "In-place Community -> Pro migration",
+            "details": "Enabling `auth-users` on an existing single-owner Community Control instance preserves the existing owner login, all campaigns, runs, attempts, verdicts, Knowledge Base collections, and enrolled runners in place with zero data re-import."
+          }
+        ],
+        "configLabel": "Example multi-user workspace policy (Setup › Team & Accounts)",
+        "configSnippet": "{\n  \"defaultInviteProfile\": \"operator\",\n  \"inviteTtlHours\": 48,\n  \"sessionIdleTimeoutHours\": 24,\n  \"thermyIsolation\": {\n    \"threads\": \"per_user\",\n    \"inbox\": \"per_user\",\n    \"memories\": \"per_user\"\n  },\n  \"ownerSessionBoundary\": \"enforced\"\n}",
+        "securityNotes": [
+          "Owner-session-only credential routes (provider API keys, Git credentials, plugin updates) remain restricted to interactive `owner` browser sessions.",
+          "Every user action records the specific user principal and grant ID in immutable `thermite_audit` rows.",
+          "If a Pro license lapses, multi-user account creation pauses while existing records in `plugin_auth_users` stay intact read-only and the primary owner account retains full Community access."
+        ]
+      }
     },
     {
       "name": "compute-k8s",
@@ -43,7 +130,36 @@
       "provides": ["compute.k8s"],
       "needs": [],
       "minThermite": "1.0.0",
-      "uiSlots": ["compute.add_machine"]
+      "uiSlots": ["compute.add_machine"],
+      "spec": {
+        "schemaName": "plugin_compute_k8s",
+        "deployment": "100% self-hosted compute provider plugin talking directly from your Control plane to your Kubernetes API server (in-cluster ServiceAccount or sealed kubeconfig). Works in air-gapped clusters with private OCI registries.",
+        "capabilities": [
+          {
+            "area": "GPU & CPU pod scheduling",
+            "details": "Schedules ephemeral or pooled `thermite-runner` pods requesting `nvidia.com/gpu` or `amd.com/gpu`, CPU/memory limits, `nodeSelector`, node affinity, and GPU taint `tolerations`."
+          },
+          {
+            "area": "Hardened pod security context",
+            "details": "Enforces restricted Pod Security Standards (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [\"ALL\"]`, `seccompProfile.type: RuntimeDefault`) with zero host Docker socket mounts."
+          },
+          {
+            "area": "Zero-secret runner enrollment",
+            "details": "Mints short-lived one-time join tokens delivered via Kubernetes Secrets/projected volumes; pods connect back over NATS JetStream (or WSS `/nats` fallback) holding zero PostgreSQL credentials and zero model API keys."
+          },
+          {
+            "area": "Queue-driven autoscaling & NetworkPolicy",
+            "details": "Scales runner pools between configured `minReplicas` (including `0` idle scale-down) and `maxReplicas`, paired with egress `NetworkPolicy` templates isolating experiment pods from cluster metadata and external internet."
+          }
+        ],
+        "configLabel": "Example Kubernetes runner pool pod template (Setup › Compute › Kubernetes)",
+        "configSnippet": "apiVersion: v1\nkind: Pod\nmetadata:\n  namespace: thermite-runners\n  labels:\n    app.kubernetes.io/name: thermite-runner\n    thermite.dev/pool: h100-training\nspec:\n  restartPolicy: Never\n  automountServiceAccountToken: false\n  securityContext:\n    runAsNonRoot: true\n    seccompProfile:\n      type: RuntimeDefault\n  tolerations:\n    - key: nvidia.com/gpu\n      operator: Exists\n      effect: NoSchedule\n  containers:\n    - name: runner\n      image: registry.example.com/thermite/thermite:1.0.0\n      securityContext:\n        allowPrivilegeEscalation: false\n        readOnlyRootFilesystem: true\n        capabilities:\n          drop: [\"ALL\"]\n      resources:\n        requests:\n          cpu: \"8\"\n          memory: 32Gi\n          nvidia.com/gpu: \"1\"\n        limits:\n          cpu: \"8\"\n          memory: 32Gi\n          nvidia.com/gpu: \"1\"",
+        "securityNotes": [
+          "Runner pods disable `automountServiceAccountToken` so untrusted candidate code cannot query the Kubernetes API server.",
+          "Supports private/air-gapped container registries and `imagePullSecrets`; Control validates honest wall `selfTest()` proofs before dispatching jobs.",
+          "If a license lapses, new autoscaling reconciliations pause while existing cluster pool configurations in `plugin_compute_k8s` remain preserved read-only and manually enrolled runners keep working."
+        ]
+      }
     },
     {
       "name": "dashboards-pro",
@@ -54,7 +170,36 @@
       "provides": ["dashboards.editable"],
       "needs": ["dashboards"],
       "minThermite": "1.0.0",
-      "uiSlots": []
+      "uiSlots": [],
+      "spec": {
+        "schemaName": "plugin_dashboards_pro",
+        "deployment": "100% self-hosted plugin extending the bundled Apache-2.0 `dashboards` plugin by supplying the `dashboards.editable` capability through Control's `t.dependents()` seam.",
+        "capabilities": [
+          {
+            "area": "Custom 12-column layout editor",
+            "details": "Create, duplicate, resize, reorder, and delete custom telemetry dashboards using the same 12-column responsive grid and lazy Chart.js widgets as built-in starter dashboards."
+          },
+          {
+            "area": "Explorer query & analytics rollup widgets",
+            "details": "Build live KPI cards, time-series charts, latency/cost histograms, and dual-mode Explorer query or analytics rollup tables backed directly by Control's PostgreSQL 18 telemetry store."
+          },
+          {
+            "area": "Workspace sharing & cloning",
+            "details": "Publish team-shared dashboards (respecting each viewer's `PolicyGrant` campaign/run scopes) or clone any protected built-in starter dashboard as an editable template."
+          },
+          {
+            "area": "Safe read-only fallback",
+            "details": "Built-in starter dashboards remain protected from accidental deletion; custom dashboard definitions persist cleanly across Control updates in PostgreSQL."
+          }
+        ],
+        "configLabel": "Example custom dashboard widget definition (12-column grid)",
+        "configSnippet": "{\n  \"name\": \"GPU Latency & Spend Overview\",\n  \"scope\": \"workspace\",\n  \"widgets\": [\n    {\n      \"id\": \"promoted-gain\",\n      \"title\": \"Promoted attempts by campaign\",\n      \"type\": \"timeseries\",\n      \"colSpan\": 6,\n      \"explorerQuery\": \"source:event kind:attempt.promoted\"\n    },\n    {\n      \"id\": \"llm-cost-by-model\",\n      \"title\": \"Daily LLM spend by model\",\n      \"type\": \"table\",\n      \"tableMode\": \"rollup\",\n      \"colSpan\": 6,\n      \"groupBy\": [\"modelId\", \"providerId\"]\n    }\n  ]\n}",
+        "securityNotes": [
+          "Every widget query executes under the viewing caller's `PolicyGrant` scope so shared dashboards never leak restricted campaigns or runs.",
+          "Requires the bundled `dashboards` plugin (`needs: [\"dashboards\"]`) and stores custom sharing metadata inside `plugin_dashboards_pro`.",
+          "If a Pro license lapses, dashboard editing pauses while all saved custom dashboards remain intact and viewable read-only."
+        ]
+      }
     },
     {
       "name": "distill-sft",
@@ -65,7 +210,36 @@
       "provides": ["explorer.bulk_export", "distill.sft"],
       "needs": [],
       "minThermite": "1.0.0",
-      "uiSlots": ["run.summary.main"]
+      "uiSlots": ["run.summary.main"],
+      "spec": {
+        "schemaName": "plugin_distill_sft",
+        "deployment": "100% self-hosted dataset export pipeline running inside your Control plane. Trajectories, LLM payloads, and Parquet files are written locally or downloaded directly by authorized operators; zero training data leaves your VPC.",
+        "capabilities": [
+          {
+            "area": "Judge-verified SFT & DPO datasets",
+            "details": "Constructs supervised fine-tuning (SFT) trajectories from promoted attempts and Direct Preference Optimization (DPO) chosen/rejected pairs strictly from Judge-verified outcomes, excluding invalidated evidence and infrastructure failures."
+          },
+          {
+            "area": "Multi-stage secret & PII redaction pipeline",
+            "details": "Scrubs every prompt, tool output, and diff before serialization: strips exact Control sealed secret values, API key/token patterns (`sk-*`, `ghp_*`, Bearer headers), PEM private key blocks, email/phone/IP patterns, plus user-configured custom regex rules."
+          },
+          {
+            "area": "JSONL & Apache Parquet outputs",
+            "details": "Streams deterministic JSONL or columnar Apache Parquet datasets tagged with campaign revision, Judge plugin/version, guard status, and metric deltas for reproducible downstream fine-tuning."
+          },
+          {
+            "area": "50,000-row Explorer exports with payloads",
+            "details": "Raises Explorer's per-request export ceiling from Community's `1,000`-row metadata cap to `50,000` rows and unlocks `--include-payloads` for full LLM request/response body inspection."
+          }
+        ],
+        "configLabel": "Example SFT/DPO export and redaction job spec",
+        "configSnippet": "{\n  \"format\": \"parquet\",\n  \"datasetKind\": \"dpo_pairs\",\n  \"campaignIds\": [\"cmp_matmul_cpu\"],\n  \"filters\": {\n    \"judgeVerifiedOnly\": true,\n    \"excludeInvalidated\": true,\n    \"excludeInfraFailures\": true,\n    \"requireAllGuardsPassed\": true\n  },\n  \"redaction\": {\n    \"scrubControlSecrets\": true,\n    \"scrubApiKeysAndPem\": true,\n    \"scrubPii\": [\"email\", \"phone\", \"ipv4\"],\n    \"customPatterns\": [\"INTERNAL-[0-9]{6}\"],\n    \"failOnUnredactedMatch\": true\n  }\n}",
+        "securityNotes": [
+          "Redaction runs server-side inside Control before any export file or HTTP stream is emitted, and every export records actor, filter spec, row count, and redaction summary in `thermite_audit`.",
+          "Requires explicit `explorer:export` / `distill:export` capability; blocked for `viewer`, `run_worker`, and `run_advisor` principals.",
+          "If a Pro license lapses, bulk `50,000`-row / payload exports revert to Community's `1,000`-row metadata limit while export job history in `plugin_distill_sft` stays preserved read-only."
+        ]
+      }
     }
   ]
 }

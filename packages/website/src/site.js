@@ -215,10 +215,11 @@ function filter() {
   for (const row of rows) {
     const content = `${row.textContent} ${row.dataset.keywords || ""}`.toLowerCase();
     const fits = !format || row.dataset.formatName === (format === 1 ? "brief" : "template");
+    const rowKinds = (row.dataset.kind || "").split(/\s+/).filter(Boolean);
     row.hidden = !(
       fits &&
       content.includes(word) &&
-      (kind === "all" || row.dataset.kind === kind) &&
+      (kind === "all" || rowKinds.includes(kind)) &&
       (category === "all" || row.dataset.categoryName === category)
     );
     if (!row.hidden) visible++;

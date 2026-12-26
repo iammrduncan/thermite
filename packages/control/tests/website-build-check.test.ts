@@ -32,6 +32,37 @@ interface BuildWebsiteModule {
       repoRef?: string;
     },
   ) => string;
+  renderPluginReadmeHtml: (markdown: string) => string;
+  stagePluginDocs: (
+    repoDir: string,
+    opts?: { outFile?: string; repoRef?: string },
+  ) => {
+    schemaVersion: 1;
+    plugins: Record<
+      string,
+      {
+        slug: string;
+        readmeRepoPath: string | null;
+        readmeHtml: string;
+        readmeMarkdown: string;
+        apiActions: Array<{
+          name: string;
+          method: string;
+          path: string;
+          summary: string;
+          url: string;
+        }>;
+        commercialSpec: {
+          schemaName: string;
+          deployment: string;
+          capabilities: Array<{ area: string; details: string }>;
+          configLabel: string;
+          configSnippet: string;
+          securityNotes: string[];
+        } | null;
+      }
+    >;
+  };
 }
 
 interface CheckWebsiteModule {
@@ -219,6 +250,90 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
     assert.equal(yamlCtx.renderData.blockAst, yamlAst);
   });
 
+  it("renders plugin README Markdown to sanitized semantic HTML with heading IDs, scrollable tables, code escaping, and stages all 26 plugins", async () => {
+    const { buildMod } = await loadModules();
+
+    const sampleMd = [
+      "# Duplicate Title H1",
+      "",
+      "Intro with [Guide](/docs/tutorials/install/) and [External](https://example.com) and [Bad](javascript:alert(1)).",
+      "",
+      "## Install & Enable",
+      "",
+      "| Key | Value |",
+      "| --- | --- |",
+      "| `a` | Line 1<br>Line 2 |",
+      "",
+      "```sh",
+      "echo '<script>alert(1)</script>' && true",
+      "```",
+      "",
+      "<script>window.pwned = true;</script>",
+    ].join("\n");
+
+    const rendered = buildMod.renderPluginReadmeHtml(sampleMd);
+    assert.equal(rendered.includes("<h1"), false, "Leading H1 must be dropped");
+    assert.ok(
+      rendered.includes('<h2 id="install--enable">Install &#x26; Enable</h2>') ||
+        rendered.includes('<h2 id="install--enable">Install &amp; Enable</h2>'),
+    );
+    assert.ok(rendered.includes('<div class="tableScroll"><table>'));
+    assert.ok(rendered.includes("<br>"));
+    assert.ok(rendered.includes('<pre tabindex="0"><code class="language-sh">'));
+    assert.ok(
+      rendered.includes("&#x3C;script>alert(1)&#x3C;/script>") ||
+        rendered.includes("&lt;script&gt;alert(1)&lt;/script&gt;"),
+      "Code block angle brackets must be HTML-escaped",
+    );
+    assert.equal(rendered.includes("<script>"), false, "Raw <script> tags must be stripped");
+    assert.equal(rendered.includes("window.pwned"), false, "Raw <script> body must be stripped");
+    assert.equal(
+      rendered.includes("javascript:alert"),
+      false,
+      "javascript: hrefs must be stripped",
+    );
+    assert.ok(rendered.includes('rel="noopener noreferrer"'));
+
+    const tmpStageDir = mkdtempSync(join(tmpdir(), "thermite-plugin-stage-"));
+    try {
+      const stagedPath = join(tmpStageDir, "plugins-staged.json");
+      const staged = buildMod.stagePluginDocs(REPO_ROOT, { outFile: stagedPath, repoRef: "v1" });
+      assert.equal(Object.keys(staged.plugins).length, 26);
+
+      // Verify OSS external and bundled plugins render real README HTML and bundled API action links.
+      const ml = staged.plugins["machinelearning-models"];
+      assert.ok(ml);
+      assert.ok(ml.readmeHtml.includes("<h2") && ml.readmeHtml.length > 500);
+      assert.equal(ml.commercialSpec, null);
+
+      const thermy = staged.plugins.thermy;
+      assert.ok(thermy);
+      assert.ok(thermy.readmeHtml.includes("<h2") && thermy.readmeHtml.length > 500);
+      assert.ok(thermy.apiActions.length >= 20);
+      assert.ok(
+        thermy.apiActions.some((a) => a.name === "thermy.send" && a.url === "/api/thermy/send/"),
+      );
+
+      // Verify all 6 commercial plugins carry rich structured technical specs.
+      for (const slug of [
+        "auth-users",
+        "dashboards-pro",
+        "distill-sft",
+        "auth-sso",
+        "audit-siem",
+        "compute-k8s",
+      ]) {
+        const entry = staged.plugins[slug];
+        assert.ok(entry?.commercialSpec, `Missing commercialSpec for ${slug}`);
+        assert.ok(entry.commercialSpec.capabilities.length >= 3);
+        assert.ok(entry.commercialSpec.configSnippet.length > 40);
+        assert.ok(entry.commercialSpec.securityNotes.length >= 2);
+      }
+    } finally {
+      rmSync(tmpStageDir, { recursive: true, force: true });
+    }
+  });
+
   it("fails checkWebsite() on broken srcset, invalid registry Zod schema, catalog mismatch, _headers drift, and missing Thermy link target", async () => {
     const outSrc = join(REPO_ROOT, "out");
     if (!existsSync(join(outSrc, "index.html"))) return;
@@ -325,6 +440,90 @@ describe("Website staging, rewriters, expressive-code-mermaid, and checkWebsite(
         /Unexpected aria-current on out\/api\/index\.html/,
       );
       writeFileSync(apiIndexPath, origApiIndex);
+
+      // 9. Stubbed OSS plugin detail page (/plugins/machinelearning-models/ & /plugins/thermy/)
+      const mlPagePath = join(tmpOut, "plugins/machinelearning-models/index.html");
+      const origMlPage = readFileSync(mlPagePath, "utf8");
+      assert.ok(origMlPage.includes('class="pluginReadme"'));
+      assert.ok(origMlPage.includes("<h2"));
+      assert.equal(origMlPage.includes("<p>Provides artifacts.</p>"), false);
+      const thermyPagePath = join(tmpOut, "plugins/thermy/index.html");
+      const origThermyPage = readFileSync(thermyPagePath, "utf8");
+      assert.ok(origThermyPage.includes('class="pluginReadme"'));
+      assert.ok(origThermyPage.includes('href="/api/thermy/send/"'));
+
+      writeFileSync(
+        mlPagePath,
+        origMlPage.replace(
+          /<div class="pluginReadme">[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/,
+          '<div class="pluginReadme"><p>Provides artifacts.</p></div></div></div>',
+        ),
+      );
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /appears to render a stub instead of full operator README HTML/,
+      );
+      writeFileSync(mlPagePath, origMlPage);
+
+      // 10. Broken internal link inside /plugins/<slug>/ fails checkWebsite()
+      writeFileSync(
+        thermyPagePath,
+        origThermyPage.replace(
+          "</body>",
+          '<a href="/docs/does-not-exist-plugin-link/">Broken</a></body>',
+        ),
+      );
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /Broken website links[\s\S]*plugins\/thermy\/index\.html → \/docs\/does-not-exist-plugin-link\//,
+      );
+      writeFileSync(thermyPagePath, origThermyPage);
+
+      // 11. /plugins/ directory ordering regression (commercial card placed before OSS card)
+      const pluginsIndexPath = join(tmpOut, "plugins/index.html");
+      const origPluginsIndex = readFileSync(pluginsIndexPath, "utf8");
+      assert.ok(origPluginsIndex.includes('data-filter="community"'));
+      assert.ok(origPluginsIndex.includes('data-filter="pro"'));
+      assert.ok(origPluginsIndex.includes('data-filter="enterprise"'));
+      assert.ok(
+        origPluginsIndex.indexOf('href="/plugins/thermy/"') <
+          origPluginsIndex.indexOf('href="/plugins/audit-siem/"'),
+      );
+      writeFileSync(
+        pluginsIndexPath,
+        origPluginsIndex.replace('data-tier="bundled"', 'data-tier="enterprise"'),
+      );
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /not sorted OSS-first/,
+      );
+      writeFileSync(pluginsIndexPath, origPluginsIndex);
+
+      // 12. /pricing/ missing commercial plugin link or security-and-isolation link fails
+      const pricingPath = join(tmpOut, "pricing/index.html");
+      const origPricing = readFileSync(pricingPath, "utf8");
+      writeFileSync(
+        pricingPath,
+        origPricing.replaceAll('href="/docs/explanation/security-and-isolation/"', 'href="/docs/"'),
+      );
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /pricing\/index\.html is missing link to "\/docs\/explanation\/security-and-isolation\/"/,
+      );
+      writeFileSync(pricingPath, origPricing);
+
+      // 13. out/llms-full.txt missing ## Plugins section fails
+      const llmsFullPath = join(tmpOut, "llms-full.txt");
+      const origLlmsFull = readFileSync(llmsFullPath, "utf8");
+      assert.ok(origLlmsFull.includes("\n## Plugins\n"));
+      assert.ok(origLlmsFull.includes("### machinelearning-models ("));
+      assert.ok(origLlmsFull.includes("### compute-k8s ("));
+      writeFileSync(llmsFullPath, origLlmsFull.slice(0, origLlmsFull.indexOf("\n## Plugins\n")));
+      assert.throws(
+        () => checkMod.checkWebsite({ repoDir: REPO_ROOT, outDir: tmpOut }),
+        /out\/llms-full\.txt is missing the rendered "## Plugins" section/,
+      );
+      writeFileSync(llmsFullPath, origLlmsFull);
     } finally {
       rmSync(tmpOut, { recursive: true, force: true });
     }

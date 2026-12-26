@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { pluginIconSpec } from "@iammrduncan/magnesium/parts";
 import { briefs, examples, filename, modes, projects } from "./briefs.mjs";
 import { cases, study } from "./case-studies.mjs";
@@ -9,11 +9,26 @@ import {
   playbooks,
   priceQuestions,
   pricing,
+  selfHostedFacts,
   thermy,
 } from "./marketing.mjs";
 import { climbPoints, icon, meter, sparkRuns, walkthroughs } from "./shared.mjs";
 
-const plugins = JSON.parse(readFileSync("../../plugins/registry.json", "utf8")).plugins;
+const rawPlugins = JSON.parse(readFileSync("../../plugins/registry.json", "utf8")).plugins;
+const commercialCatalog = JSON.parse(readFileSync("../../plugins/commercial.json", "utf8")).plugins;
+const commercialByName = new Map(commercialCatalog.map((item) => [item.name, item]));
+const stagedPluginsCandidates = [
+  "dist/plugins-staged.json",
+  new URL("../dist/plugins-staged.json", import.meta.url),
+];
+const stagedPluginsSource = stagedPluginsCandidates.find((p) => existsSync(p));
+const stagedPlugins = stagedPluginsSource
+  ? JSON.parse(readFileSync(stagedPluginsSource, "utf8")).plugins || {}
+  : {};
+const pluginRank = (p) => (p.bundled ? 0 : p.tier === "pro" ? 2 : p.tier === "enterprise" ? 3 : 1);
+const plugins = [...rawPlugins].sort(
+  (a, b) => pluginRank(a) - pluginRank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+);
 const rawReleaseVersion =
   JSON.parse(readFileSync("../../releases.json", "utf8")).latest ||
   JSON.parse(readFileSync("../../package.json", "utf8")).version ||
@@ -32,7 +47,7 @@ const families = [
   [
     "plugins",
     "Plugins",
-    "Extend Thermite to fit your research. Add GPU runners on RunPod, import PDFs into your knowledge base, or customize Control with a new theme.",
+    "Extend Thermite with zero idle cost when disabled. Ships with 6 bundled core plugins, 14 open-source Community plugins, and optional self-hosted Pro and Enterprise extensions.",
   ],
 ].map(([key, title, lead]) => ({ key, title, lead, path: `/${key}/` }));
 const catalogue = [
@@ -72,6 +87,16 @@ const resources = [
   { key: "manifest", path: "/docs/reference/campaign-yaml/", title: "Campaign YAML" },
   { key: "judging", path: "/docs/explanation/judging-and-statistics/", title: "How judging works" },
   { key: "modes", path: "/docs/explanation/campaign-modes/", title: "Campaign modes" },
+  {
+    key: "security",
+    path: "/docs/explanation/security-and-isolation/",
+    title: "Security and isolation model",
+  },
+  {
+    key: "openCore",
+    path: "/docs/explanation/open-core-and-plugins/",
+    title: "Open-core and plugin boundaries",
+  },
 ];
 const byKey = (key) => [...pages, ...resources].find((p) => p.key === key);
 const esc = (s) =>
@@ -82,7 +107,12 @@ const esc = (s) =>
     .replaceAll('"', "&quot;");
 const inline = (s) =>
   esc(s)
+    .replace(
+      /\[([^\]]+)\]\(((?:\/|#)[^)\s]+)\)/g,
+      (_m, label, href) => `<a class="link" href="${href}">${label}</a>`,
+    )
     .replace(/¶([^¶]+)¶/g, "<code>$1</code>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
 const title = (p, extra = "") =>
   `<div class="intro">${extra}<h1>${esc(p.title)}</h1><p>${esc(p.lead)}</p></div>`;
@@ -94,14 +124,49 @@ const task = (key, label) =>
 const snippet = (label, text) =>
   `<div class="snippet"><div class="row">${label}<button class="row push" data-copy="code">${copyIcon} Copy</button></div><pre tabindex="0"><code>${esc(text)}</code></pre></div>`;
 
+const isCommercialPlugin = (p) => p.tier === "pro" || p.tier === "enterprise";
+const pluginTierKey = (p) =>
+  p.bundled
+    ? "bundled"
+    : p.tier === "pro"
+      ? "pro"
+      : p.tier === "enterprise"
+        ? "enterprise"
+        : "community";
+const pluginFilterKinds = (p) =>
+  p.bundled
+    ? "bundled community"
+    : p.tier === "pro"
+      ? "pro"
+      : p.tier === "enterprise"
+        ? "enterprise"
+        : "community";
+const pluginTierLabel = (p) =>
+  p.tier === "pro"
+    ? "Pro"
+    : p.tier === "enterprise"
+      ? "Enterprise"
+      : p.license === "MIT"
+        ? "Community (MIT)"
+        : "Community (Apache 2.0)";
+const pluginDistributionLabel = (p) => (p.bundled ? "Bundled" : "Optional");
 const distribution = (p) =>
   p.bundled
-    ? "Bundled"
+    ? "Bundled · Apache 2.0"
     : p.tier === "pro"
-      ? "Pro"
+      ? "Pro · Self-hosted"
       : p.tier === "enterprise"
-        ? "Enterprise"
-        : "Optional";
+        ? "Enterprise · Self-hosted"
+        : p.license === "MIT"
+          ? "Community · MIT"
+          : "Community · Apache 2.0";
+const pluginFilters = [
+  ["all", "All"],
+  ["bundled", "Bundled"],
+  ["community", "Community (Apache 2.0)"],
+  ["pro", "Pro"],
+  ["enterprise", "Enterprise"],
+];
 function pluginIcon(p) {
   const { path, light: colors, turn } = pluginIconSpec(p.name);
   return `<svg viewBox="0 0 100 100" class="glyph" aria-hidden="true"><rect width="100" height="100" rx="16" fill="${colors[0]}"/><path d="${path}" fill="${colors[2]}" transform="rotate(${turn} 50 50)"/></svg>`;
@@ -121,9 +186,22 @@ const directory = (p) => {
   const options = isPlugin
     ? [...new Set(plugins.map((item) => item.category))].sort()
     : Object.keys(modes);
+  const filterButtons = isPlugin
+    ? pluginFilters
+        .map(
+          ([key, label], i) =>
+            `<button aria-pressed="${!i}" data-filter="${key}">${label}</button>`,
+        )
+        .join("")
+    : ["all", ...options]
+        .map(
+          (key, i) =>
+            `<button aria-pressed="${!i}" data-filter="${key}">${modes[key] || key[0].toUpperCase() + key.slice(1)}</button>`,
+        )
+        .join("");
   return `<div class="wrap directory">${isPlugin ? title(p) : caseShelf(p)}
     <div class="row filterBar">
-      <div class="row filters">${["all", ...(isPlugin ? ["bundled", "optional"] : options)].map((key, i) => `<button aria-pressed="${!i}" data-filter="${key}">${modes[key] || key[0].toUpperCase() + key.slice(1)}</button>`).join("")}</div>
+      <div class="row filters">${filterButtons}</div>
       <label class="row field">${searchIcon}<input type="search" id="filter" aria-label="Filter ${p.key}" placeholder="Find ${p.key}"></label>
     </div>
     ${isPlugin ? "" : `<div class="formats row"><span>Show</span>${choose(["All examples", "Brief only", "With YAML"], "format", 0)}</div>`}
@@ -136,40 +214,136 @@ const directory = (p) => {
         .map(
           (
             plugin,
-          ) => `<a href="/plugins/${plugin.name}/" data-row data-category-name="${plugin.category}" data-kind="${plugin.bundled ? "bundled" : "optional"}" class="plug">
-        ${pluginIcon(plugin)}<div><h2>${plugin.name}</h2><p>${esc(plugin.description)}</p></div><span>${distribution(plugin)} →</span></a>`,
+          ) => `<a href="/plugins/${plugin.name}/" data-row data-category-name="${plugin.category}" data-kind="${pluginFilterKinds(plugin)}" data-tier="${pluginTierKey(plugin)}" data-keywords="${esc(`${pluginTierLabel(plugin)} ${plugin.category} ${(plugin.provides || []).join(" ")}`)}" class="plug">
+        ${pluginIcon(plugin)}<div><h2>${plugin.name}</h2><p>${esc(plugin.description)}</p></div><span class="tierTag" data-tier="${pluginTierKey(plugin)}">${distribution(plugin)} →</span></a>`,
         )
         .join("")}</div></div>`
         : `<div class="tiles">${briefs.map(briefTile).join("")}</div>`
     }
   </div>`;
 };
+function renderBundledApiSection(e, apiActions) {
+  if (!apiActions || apiActions.length === 0) return "";
+  return `<section class="pluginApiBox">
+    <div class="row"><h2>API &amp; CLI actions (${apiActions.length})</h2><a class="link push" href="/api/#${esc(e.name)}">View group in API Reference →</a></div>
+    <p>Exposed across REST (<code>/v1/*</code>), policy-filtered MCP (<code>POST /mcp</code>), and <code>thermite plugin ${esc(e.name)}</code>.</p>
+    <ul class="pluginApiList">${apiActions
+      .map(
+        (a) =>
+          `<li><a class="link" href="${a.url}"><code>${esc(a.name)}</code></a> <span class="apiMeta"><code>${esc(a.method)} ${esc(a.path)}</code> — ${esc(a.summary)}</span></li>`,
+      )
+      .join("")}</ul>
+  </section>`;
+}
+function renderCommercialDetail(e, spec) {
+  const tierName = e.tier === "enterprise" ? "Enterprise" : "Pro";
+  const capRows = (spec?.capabilities || [])
+    .map((cap) => `<tr><th scope="row">${esc(cap.area)}</th><td>${inline(cap.details)}</td></tr>`)
+    .join("");
+  const secItems = (spec?.securityNotes || []).map((note) => `<li>${inline(note)}</li>`).join("");
+  return `<div class="commercialSpec">
+    <section class="selfHostedNote">
+      <h2>100% Self-Hosted ${tierName} Plugin</h2>
+      <p>${inline(spec?.deployment || "Runs inside your own Thermite Control plane; zero data leaves your VPC to Thermite servers.")}</p>
+      <p>Public catalog entries set <code>installable: false</code> and are not downloaded from the OSS registry. Licensed teams receive signed plugin packages mounted into Control's persistent plugins directory (surviving Compose and <code>thermite update</code> rollouts) with offline license verification.</p>
+      <div class="row">
+        <a class="cta primary" href="/pricing/">Compare plans &amp; request access</a>
+        <a class="link" href="/plugins/commercial.json">View commercial.json catalog →</a>
+      </div>
+    </section>
+    <h2>Technical integration specification</h2>
+    <div class="tableScroll"><table class="specTable"><thead><tr><th scope="col">Integration surface</th><th scope="col">Specification</th></tr></thead><tbody>${capRows}</tbody></table></div>
+    ${spec?.configSnippet ? `<h2>Configuration &amp; schema example</h2>${snippet(esc(spec.configLabel || "Example configuration"), spec.configSnippet)}` : ""}
+    <h2>Security, isolation &amp; license lifecycle</h2>
+    <ul>${secItems}</ul>
+    <p>All persistent plugin tables live inside PostgreSQL schema <code>${esc(spec?.schemaName || `plugin_${e.name.replaceAll("-", "_")}`)}</code>. Review the <a class="link" href="/docs/explanation/security-and-isolation/">Security and isolation model</a> and <a class="link" href="/docs/explanation/open-core-and-plugins/">Open-core and plugin boundaries</a> for full isolation and non-destructive lapse behavior.</p>
+  </div>`;
+}
 const detailPage = (p) => {
   const e = p.item;
+  const commercial = isCommercialPlugin(e);
+  const staged = stagedPlugins[e.name];
+  const spec = staged?.commercialSpec || commercialByName.get(e.name)?.spec || null;
+  const uiSlotsVal =
+    e.uiSlots && e.uiSlots.length > 0
+      ? e.uiSlots.map((s) => `<code>${esc(s)}</code>`).join(" ")
+      : "None";
+  const providesVal =
+    e.provides && e.provides.length > 0
+      ? e.provides.map((s) => `<code>${esc(s)}</code>`).join(" ")
+      : "—";
   const facts = [
-    ["Category", e.category],
-    ["Distribution", distribution(e)],
-    ["Version", e.version],
-    ["Thermite", `${e.minThermite}+`],
+    ["Category", esc(e.category || "general")],
+    ["Tier", esc(pluginTierLabel(e))],
+    ["Distribution", esc(commercial ? "Optional (Self-hosted)" : pluginDistributionLabel(e))],
+    ["Version", esc(e.version)],
+    ["Min Thermite", `${esc(e.minThermite)}+`],
+    ["UI Slots", uiSlotsVal],
+    ["Capabilities", providesVal],
   ];
+  if (e.needs && e.needs.length > 0) {
+    facts.push([
+      "Requires",
+      e.needs
+        .map((dep) => `<a class="link" href="/plugins/${esc(dep)}/"><code>${esc(dep)}</code></a>`)
+        .join(", "),
+    ]);
+  }
+  if (commercial && spec?.schemaName) {
+    facts.push(["DB Schema", `<code>${esc(spec.schemaName)}</code>`]);
+  }
+  const installBlock = commercial
+    ? ""
+    : e.bundled
+      ? `<section class="pluginInstallBox">
+          <h2>Bundled &amp; enabled by default</h2>
+          <p>Ships pre-installed with Thermite Control. Verify status or inspect settings in <strong>Setup › Plugins</strong> or via CLI:</p>
+          ${snippet("Check plugin status", "thermite plugins list --json")}
+        </section>`
+      : `<section class="pluginInstallBox">
+          <h2>Install &amp; enable</h2>
+          <p>Zero idle cost until enabled. Install from Control (<strong>Setup › Plugins</strong>) or with the CLI:</p>
+          ${snippet("Install via CLI", `thermite plugins install --source ${e.name}`)}
+        </section>`;
+  const asideLinks = commercial
+    ? [
+        task("pricing", "Compare plans"),
+        '<a class="link" href="/plugins/commercial.json">Commercial catalog JSON →</a>',
+        task("security", "Security & isolation"),
+        task("openCore", "Open-core boundaries"),
+      ]
+    : [
+        task("pluginsGuide", "Manage plugins & themes"),
+        task("api/plugins.list", "Inspect installed plugins API"),
+        e.repoPath
+          ? `<a href="${source}/tree/${THERMITE_REPO_REF}/${e.repoPath}" class="link">Plugin source on GitHub ↗</a>`
+          : `<a href="${source}/blob/${THERMITE_REPO_REF}/plugins/registry.json" class="link">View registry on GitHub ↗</a>`,
+      ];
   return `<div class="wrap detailPage">
     <a href="/plugins/" class="link">← All plugins</a>
-    <div class="row">${pluginIcon(e)}${title(p)}</div>
+    <div class="row">${pluginIcon(e)}${title(p, `<span class="eyebrow">${esc(distribution(e))}</span>`)}</div>
     <div class="detailGrid">
-      <aside><dl>${facts.map(([key, val]) => `<dt>${key}</dt><dd>${val}</dd>`).join("")}</dl>${task("api/plugins.list", "Check installed plugins")}</aside>
-      <div><h2>${e.name === "theme-cobalt" ? "Cobalt in Control" : "Using this plugin"}</h2>
+      <aside class="pluginAside">
+        <div class="summaryCard">
+          <h2>Operator summary</h2>
+          <dl>${facts.map(([key, val]) => `<dt>${key}</dt><dd>${val}</dd>`).join("")}</dl>
+          <div class="asideLinks">${asideLinks.join("")}</div>
+        </div>
+      </aside>
+      <div class="pluginBody">
+        ${e.name === "thermy" ? `<p class="pluginSpotlight">${task("thermy", "See Thermy interactive walkthrough")}</p>` : ""}
         ${
-          e.name === "thermy"
-            ? task("thermy", "See Thermy in action")
-            : e.name === "theme-cobalt"
-              ? `<p>See the Cobalt palette on a simulated CPU run.</p>
-
-<div class="frame"><img class="pluginShot" src="/media/desktop-light.png" alt="Cobalt theme on a simulated matrix multiplication run"></div>`
-              : `<p>Provides ${e.provides.map((s) => `<code>${esc(s)}</code>`).join(", ") || esc(e.category)}.</p>`
+          e.name === "theme-cobalt"
+            ? `<div class="frame pluginPreviewFrame"><img class="pluginShot" src="/media/desktop-light.png" alt="Cobalt theme on a simulated matrix multiplication run"></div>`
+            : ""
         }
-<h2>Availability</h2><p>${e.installable === false && !e.bundled ? "Contact sales to check availability for your plan." : e.bundled ? "This plugin ships with Thermite. Check its state in Setup." : "This plugin is optional. Check compatibility with your version of Control before enabling it."}</p>
-${e.tier === "pro" || e.tier === "enterprise" ? task("pricing", "Compare plans") : task("pluginsGuide", "Check your installation")}
-        <a href="${source}/blob/${THERMITE_REPO_REF}/plugins/registry.json" class="link">View registry on GitHub ↗</a>
+        ${installBlock}
+        ${!commercial ? renderBundledApiSection(e, staged?.apiActions) : ""}
+        ${
+          commercial
+            ? renderCommercialDetail(e, spec)
+            : `<div class="pluginReadme">${staged?.readmeHtml || `<p>${esc(e.description)}</p>`}</div>`
+        }
       </div>
     </div>
   </div>`;
@@ -205,16 +379,37 @@ const stories = () => `<section class="band" id="audiences">
   </div>
   ${compareChart()}
 </section>
+<section class="band ecosystem">
+  <h2>Built to verify, inspect, and extend.</h2>
+  <div class="columns">
+    <div>
+      <h3>Independent Judge</h3>
+      <p>Runs outside paths agents can touch, using <strong>A/A noise calibration</strong> and <strong>interleaved A/B + B/A timing</strong> so CPU jitter, cloud noisy neighbors, or cold caches cannot pass as a real speedup.</p>
+      ${task("judging", "How judging works")}
+    </div>
+    <div>
+      <h3>Thermy (Operator Copilot)</h3>
+      <p>Built-in assistant that inspects live runs, compares diffs, summarizes overnight progress, and opens sandboxed <strong>Thermy Pages</strong> — structurally distinct from worker agents and unable to bypass the Judge.</p>
+      ${task("thermy", "Meet Thermy")}
+    </div>
+    <div>
+      <h3>Modular Plugins</h3>
+      <p>Ships with <strong>6 bundled</strong> core plugins (Thermy, Notebooks, Web, Git Sync, NATS, Dashboards) plus <strong>14 Apache-2.0 optional</strong> open-source plugins (RunPod, SSH, ROCm, Vulkan, WebRTC P2P, WireGuard, PDF ingest, Semantic KB, ML models, Skills/MCP, themes) and optional self-hosted Pro &amp; Enterprise extensions.</p>
+      <a class="link" href="/plugins/">Browse plugins →</a>
+    </div>
+  </div>
+</section>
 <section class="band setup">
   <h2>Start with one machine.</h2>
   <div class="duo">
-    <div><p>Start with Control and a CPU runner on Linux. Add Linux machines or Apple silicon Macs as you grow. Thermite has built-in support for CPUs, NVIDIA GPUs with CUDA and Apple GPUs with Metal.</p>
-    <p>Use a local model or connect a provider. Model fees and compute costs depend on what you choose.</p>
-    <div class="row"><a class="cta primary" href="/docs/tutorials/install/">Try Community</a>${task("pricing", "Compare plans")}</div></div>
+    <div><p>Install Control and a local CPU runner on Linux (via <code>setup.sh</code> or Docker Compose with PostgreSQL 18 and NATS JetStream), then enroll Linux (CPU, CUDA, ROCm, Vulkan) or Apple Silicon Mac (Metal) runners as you grow.</p>
+    <p>Bring your own models across <strong>Anthropic Claude, OpenAI, OpenRouter, Ollama, llama.cpp, and vLLM</strong> — or any OpenAI-compatible local or cloud endpoint.</p>
+    <p><strong>Community (Apache 2.0)</strong> is free to self-host at any company size or revenue with unlimited runners. Optional <strong>Pro &amp; Enterprise</strong> extensions are 100% self-hosted plugins running inside your own Control plane — never a hosted SaaS paywall.</p>
+    <div class="row"><a class="cta primary" href="/docs/tutorials/install/">Install Community</a>${task("pricing", "Compare self-hosted plans")}${task("api", "Explore API & MCP")}</div></div>
     <div class="network" aria-label="One Control connects to multiple machines">
-      <div><strong>Control</strong><span>Campaigns and judge</span></div>
-      <div><strong>Local runner</strong><span>CPU</span></div>
-      <div><strong>Second runner</strong><span>GPU · optional</span></div>
+      <div><strong>Control</strong><span>Campaigns, Judge &amp; Thermy</span></div>
+      <div><strong>Local runner</strong><span>CPU · container wall</span></div>
+      <div><strong>Remote runners</strong><span>CUDA · Metal · ROCm · optional</span></div>
     </div>
   </div>
 </section>`;
@@ -289,7 +484,7 @@ const homePage = () => `<div class="wrap" id="landing">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1v13m-5-5 5 5 5-5"/></svg>
         </a>
       </div>
-      <div class="under">Open source · Apache 2.0</div>
+      <div class="under">Open source (Apache 2.0) · Self-hosted on your hardware · Bring your own models</div>
     </div>
     <!-- A schematic search landscape for hill climbing, with no quantitative axes. -->
     <svg id="landscape" aria-hidden="true" viewBox="0 0 640 384">
@@ -315,12 +510,12 @@ const homePage = () => `<div class="wrap" id="landing">
       </div>
       <div class="readout" hidden>
         <h2>Why this change passed</h2>
-        <p>The agent changed how the code loads data for matrix multiplication. The judge checked the result for correctness and compared it with the previous best version.</p>
-        <p>In this example, the time fell from 6.80 to 6.12 milliseconds. The checks passed, so the second attempt became the new champion.</p>
-        <a class="link" href="/docs/explanation/judging-and-statistics/">How judging works</a>
+        <p>The agent changed how the code loads data for matrix multiplication. Before measuring, the independent Judge calibrated baseline variance with <strong>A/A noise checks</strong>, then timed baseline and candidate in <strong>interleaved A/B + B/A blocks</strong> while verifying locked numerical accuracy guards outside editable files.</p>
+        <p>In this example, the time fell from 6.80 to 6.12 milliseconds cleanly above the noise floor. All accuracy checks passed, so the second attempt became the new champion.</p>
+        <a class="link" href="/docs/explanation/judging-and-statistics/">How judging works →</a>
       </div>
     </div>
-    <p class="note">Agents edit the matrix multiplication code. A separate judge checks the answers and times each change. Choose Verdict to inspect one decision.</p>
+    <p class="note">Agents edit only allowed files. A separate Judge runs A/A noise calibration, interleaved A/B + B/A timing, and locked correctness checks so benchmark jitter cannot pass as a win. Choose Verdict to inspect one decision, or read <a class="link" href="/docs/explanation/judging-and-statistics/">how judging works</a>.</p>
   </figure>
 
   <details class="modes"><summary>Preview a campaign file</summary>
@@ -500,23 +695,38 @@ const studyPage = (p) => `<div class="casePage">
 const pricePage = () => `<div class="wrap plans">${title(pricing)}
   <div class="planGrid">${planInfo
     .map(
-      ([name, price, why, features], i) => `<section>
+      ([name, price, why, planFeatures], i) => `<section>
     <h2>${name}</h2><div class="cost">${price}</div>
     <p>${inline(why)}</p>
     <strong>${["Open source · Apache 2.0", "Everything in Community, plus", "Everything in Pro, plus"][i]}</strong>
-    <ul>${features.map((f) => `<li>${f}</li>`).join("")}</ul>
-    ${i === 0 ? '<a class="cta primary" href="/docs/tutorials/install/">Get started</a>' : `<a class="cta" href="mailto:sales@usethermite.com" aria-label="Contact sales about ${name}">Contact sales</a>`}
+    <ul>${planFeatures.map((f) => `<li><span>${inline(f)}</span></li>`).join("")}</ul>
+    ${i === 0 ? '<a class="cta primary" href="/docs/tutorials/install/">Install Community</a>' : `<a class="cta" href="mailto:sales@usethermite.com" aria-label="Contact sales about ${name}">Contact sales</a>`}
   </section>`,
     )
     .join("")}</div>
   <a class="link explorePlans" href="#comparison">Explore plans below ${icon("M12 4v16m-6-6 6 6 6-6", 17)}</a>
   <section id="comparison"><h2>Compare features</h2>
     <table><thead><tr><th scope="col">Feature</th>${planInfo.map(([name]) => `<th scope="col">${name}</th>`).join("")}</tr></thead>
-      <tbody>${features.map(([name, ...values]) => `<tr><th scope="row">${name}</th>${values.map((v, i) => `<td><span class="mobileLabel">${planInfo[i][0]}</span>${v === "—" ? '<span aria-label="Not included">—</span>' : v}</td>`).join("")}</tr>`).join("")}</tbody>
+      <tbody>${features.map(([name, ...values]) => `<tr><th scope="row">${inline(name)}</th>${values.map((v, i) => `<td><span class="mobileLabel">${planInfo[i][0]}</span>${v === "—" ? '<span aria-label="Not included">—</span>' : inline(v)}</td>`).join("")}</tr>`).join("")}</tbody>
     </table>
   </section>
+  <section class="selfHostedSection" id="self-hosted-lifecycle">
+    <h2>100% self-hosted plugins &amp; lifecycle</h2>
+    <p>Every tier runs on your own hardware and PostgreSQL 18 database. Pro and Enterprise attach through the same public <code>PluginApi</code> seams as open-source plugins — zero data leaves your VPC.</p>
+    <div class="selfHostedGrid">${selfHostedFacts
+      .map(
+        ([heading, body]) =>
+          `<div class="selfHostedCard"><h3>${esc(heading)}</h3><p>${inline(body)}</p></div>`,
+      )
+      .join("")}</div>
+    <div class="row selfHostedLinks">
+      ${task("security", "Security and isolation model")}
+      ${task("openCore", "Open-core and plugin boundaries")}
+      <a class="link" href="/plugins/commercial.json">Commercial plugins catalog JSON →</a>
+    </div>
+  </section>
   <div class="limits"><h2>Choosing a plan</h2>
-    ${priceQuestions.map(([q, a]) => `<details><summary>${q}</summary><p>${a}</p></details>`).join("")}
+    ${priceQuestions.map(([q, a]) => `<details><summary>${esc(q)}</summary><p>${inline(a)}</p></details>`).join("")}
   </div>
 </div>`;
 const briefTile = (

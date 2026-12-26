@@ -29,6 +29,15 @@ import {
 } from "@thermite/core/api";
 import { ERROR_HTTP_STATUS } from "@thermite/core/errors";
 import { DocsManifestSchema } from "@thermite/core/registries";
+import GithubSlugger from "github-slugger";
+import { defaultSchema, sanitize } from "hast-util-sanitize";
+import { toHtml } from "hast-util-to-html";
+import { toString as hastToString } from "hast-util-to-string";
+import rehypeRaw from "rehype-raw";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
+import { unified } from "unified";
 import { BUNDLED_PLUGIN_ACTION_SPECS } from "../packages/control/src/plugins/bundled-action-specs.ts";
 import { checkWebsite } from "./check-website.mjs";
 import { HOST_WRAPPER_COMMANDS } from "./generate-api-docs.mjs";
@@ -42,6 +51,12 @@ import { HOST_WRAPPER_COMMANDS } from "./generate-api-docs.mjs";
 /** @typedef {import("@thermite/core/registries").DocsManifestEntry} DocsManifestEntry */
 /** @typedef {{ sourceRepoPath: string; websiteRouteByRepoPath: ReadonlyMap<string, string>; repoRef?: string; stripDarkSources?: boolean }} RewriteCtx */
 /** @typedef {{ path: string; type: string; required: boolean; constraints: string; description: string }} SchemaFieldRow */
+/** @typedef {{ area: string; details: string }} CommercialCapabilitySpec */
+/** @typedef {{ schemaName: string; deployment: string; capabilities: CommercialCapabilitySpec[]; configLabel: string; configSnippet: string; securityNotes: string[] }} CommercialPluginSpec */
+/** @typedef {{ name: string; method: string; path: string; summary: string; url: string }} StagedPluginApiAction */
+/** @typedef {{ slug: string; readmeRepoPath: string | null; readmeHtml: string; readmeMarkdown: string; apiActions: StagedPluginApiAction[]; commercialSpec: CommercialPluginSpec | null }} StagedPluginEntry */
+/** @typedef {{ schemaVersion: 1; plugins: Record<string, StagedPluginEntry> }} StagedPluginsPayload */
+/** @typedef {{ type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HastNode[] }} HastNode */
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -691,26 +706,37 @@ function prepareStagedDoc(rawContent, entry, ctx) {
 }
 
 /**
+ * Builds the `repoPath -> /docs/.../` URL map from `docs/manifest.json` website entries.
+ * @param {string} repoDir
+ * @returns {{ manifest: import("@thermite/core/registries").DocsManifest | null; websiteEntries: DocsManifestEntry[]; websiteRouteByRepoPath: Map<string, string> }}
+ */
+function loadWebsiteDocsManifest(repoDir) {
+  const manifestPath = resolve(repoDir, "docs/manifest.json");
+  if (!existsSync(manifestPath)) {
+    return { manifest: null, websiteEntries: [], websiteRouteByRepoPath: new Map() };
+  }
+  const manifest = DocsManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
+  const websiteEntries = manifest.entries.filter((e) => e.surfaces.includes("website"));
+  const websiteRouteByRepoPath = new Map(
+    websiteEntries.map((entry) => [entry.repoPath, resolveWebsiteTarget(entry).urlPath]),
+  );
+  return { manifest, websiteEntries, websiteRouteByRepoPath };
+}
+
+/**
  * Stages `docs/manifest.json` entries with `surfaces.includes("website")` into
  * `packages/website/src/content/docs/docs/` (no-op when zero website entries exist).
  * @param {string} repoDir
  * @param {{ docsOutDir?: string; repoRef?: string }} [opts]
  */
 export function stageCanonicalDocs(repoDir, opts = {}) {
-  const manifestPath = resolve(repoDir, "docs/manifest.json");
-  if (!existsSync(manifestPath)) return { staged: 0 };
-
-  const manifest = DocsManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
-  const websiteEntries = manifest.entries.filter((e) => e.surfaces.includes("website"));
+  const { websiteEntries, websiteRouteByRepoPath } = loadWebsiteDocsManifest(repoDir);
   if (websiteEntries.length === 0) return { staged: 0 };
 
   const docsOutDir = resolve(
     opts.docsOutDir ?? resolve(repoDir, "packages/website/src/content/docs/docs"),
   );
   const repoRef = opts.repoRef ?? THERMITE_REPO_REF;
-  const websiteRouteByRepoPath = new Map(
-    websiteEntries.map((entry) => [entry.repoPath, resolveWebsiteTarget(entry).urlPath]),
-  );
 
   rmSync(docsOutDir, { force: true, recursive: true });
   for (const entry of websiteEntries) {
@@ -732,6 +758,188 @@ export function stageCanonicalDocs(repoDir, opts = {}) {
     );
   }
   return { staged: websiteEntries.length };
+}
+
+const PLUGIN_HTML_SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  clobberPrefix: "",
+  tagNames: [...(defaultSchema.tagNames ?? []), "picture", "source", "figure", "figcaption"],
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [
+      ...(defaultSchema.attributes?.code ?? []),
+      /** @type {[string, RegExp]} */ (["className", /^language-[a-z0-9_+-]+$/i]),
+    ],
+    source: ["srcSet", "media", "type"],
+    img: [...(defaultSchema.attributes?.img ?? []), "loading", "decoding", "width", "height"],
+    a: [...(defaultSchema.attributes?.a ?? []), "rel"],
+  },
+};
+
+const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
+
+/**
+ * Converts rewritten GFM Markdown (such as a plugin `README.md`) into sanitized semantic HTML:
+ * - Drops the leading `# H1` (the page header renders `<h1>` already).
+ * - Assigns GitHub-compatible heading `id` slugs for `#fragment` links.
+ * - Sanitizes unsafe HTML (`<script>`, `on*`, `javascript:` URLs) via `hast-util-sanitize`.
+ * - Wraps `<table>` elements in `<div class="tableScroll">` to avoid mobile overflow.
+ * - Adds `tabindex="0"` on `<pre>` and `rel="noopener noreferrer"` on external links.
+ * @param {string} markdown
+ * @returns {string}
+ */
+export function renderPluginReadmeHtml(markdown) {
+  const processor = unified()
+    .use(remarkParse)
+    .use(remarkGfm)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypeRaw);
+  const rawTree = processor.runSync(processor.parse(markdown));
+  const cleanTree = /** @type {HastNode} */ (
+    /** @type {unknown} */ (sanitize(/** @type {any} */ (rawTree), PLUGIN_HTML_SANITIZE_SCHEMA))
+  );
+
+  // Drop leading H1 so the plugin page keeps a single semantic <h1> in the header.
+  if (Array.isArray(cleanTree.children)) {
+    const firstElIdx = cleanTree.children.findIndex((child) => child.type === "element");
+    if (firstElIdx >= 0 && cleanTree.children[firstElIdx]?.tagName === "h1") {
+      cleanTree.children.splice(firstElIdx, 1);
+    }
+  }
+
+  const slugger = new GithubSlugger();
+
+  /** @param {HastNode} node */
+  const enhance = (node) => {
+    if (!Array.isArray(node.children)) return;
+    /** @type {HastNode[]} */
+    const nextChildren = [];
+    for (const child of node.children) {
+      if (child.type === "element") {
+        const tag = child.tagName ?? "";
+        if (!child.properties) child.properties = {};
+        const props = child.properties;
+        if (HEADING_TAGS.has(tag)) {
+          const text = hastToString(/** @type {any} */ (child)).trim();
+          const existingId = typeof props.id === "string" ? props.id.trim() : "";
+          const slug = existingId || (text ? slugger.slug(text) : "");
+          if (slug) props.id = slug;
+        } else if (tag === "pre") {
+          props.tabIndex = 0;
+        } else if (tag === "a" && typeof props.href === "string") {
+          if (/^https?:\/\//i.test(props.href)) {
+            props.rel = ["noopener", "noreferrer"];
+          }
+        }
+        enhance(child);
+        if (tag === "table") {
+          nextChildren.push({
+            type: "element",
+            tagName: "div",
+            properties: { className: ["tableScroll"] },
+            children: [child],
+          });
+          continue;
+        }
+      }
+      nextChildren.push(child);
+    }
+    node.children = nextChildren;
+  };
+
+  enhance(cleanTree);
+  return toHtml(/** @type {any} */ (cleanTree)).trim();
+}
+
+/**
+ * Stages all 20 OSS plugin READMEs (rewritten + sanitized HTML + rewritten Markdown), bundled
+ * plugin `/api/<group>/*` action links, and structured integration specs from `plugins/commercial.json`
+ * into `packages/website/dist/plugins-staged.json` (git-ignored) for Astro rendering and `llms-full.txt`.
+ * @param {string} repoDir
+ * @param {{ outFile?: string; repoRef?: string }} [opts]
+ * @returns {StagedPluginsPayload}
+ */
+export function stagePluginDocs(repoDir, opts = {}) {
+  const { websiteRouteByRepoPath } = loadWebsiteDocsManifest(repoDir);
+  const repoRef = opts.repoRef ?? THERMITE_REPO_REF;
+
+  /** @type {{ plugins: Array<{ name: string; version: string; description: string; license?: string; bundled: boolean; tier?: string; category?: string; provides?: string[]; needs?: string[]; minThermite: string; uiSlots?: string[]; repoPath?: string }> }} */
+  const registry = JSON.parse(readFileSync(resolve(repoDir, "plugins/registry.json"), "utf8"));
+  /** @type {{ plugins: Array<{ name: string; spec?: CommercialPluginSpec }> }} */
+  const commercialCatalog = JSON.parse(
+    readFileSync(resolve(repoDir, "plugins/commercial.json"), "utf8"),
+  );
+  const commercialByName = new Map(commercialCatalog.plugins.map((p) => [p.name, p]));
+
+  /** @type {Map<string, StagedPluginApiAction[]>} */
+  const apiActionsByPlugin = new Map();
+  for (const spec of BUNDLED_PLUGIN_ACTION_SPECS) {
+    const bucket = apiActionsByPlugin.get(spec.pluginId) ?? [];
+    bucket.push({
+      name: spec.name,
+      method: spec.http.method,
+      path: spec.http.path,
+      summary: spec.summary,
+      url: `/api/${actionSlug(spec)}/`,
+    });
+    apiActionsByPlugin.set(spec.pluginId, bucket);
+  }
+
+  /** @type {Record<string, StagedPluginEntry>} */
+  const staged = {};
+  for (const p of registry.plugins) {
+    const isCommercial = p.tier === "pro" || p.tier === "enterprise";
+    if (!isCommercial) {
+      const repoPath = p.repoPath;
+      if (!repoPath) {
+        throw new Error(`OSS plugin "${p.name}" in plugins/registry.json is missing repoPath`);
+      }
+      const readmeRepoPath = `${repoPath}/README.md`;
+      const absReadme = resolve(repoDir, readmeRepoPath);
+      if (!existsSync(absReadme)) {
+        throw new Error(`Missing plugin README for "${p.name}" at ${readmeRepoPath}`);
+      }
+      const rawMd = readFileSync(absReadme, "utf8");
+      const rewrittenMd = rewriteStagedMarkdown(rawMd, {
+        sourceRepoPath: readmeRepoPath,
+        websiteRouteByRepoPath,
+        repoRef,
+        stripDarkSources: true,
+      });
+      staged[p.name] = {
+        slug: p.name,
+        readmeRepoPath,
+        readmeHtml: renderPluginReadmeHtml(rewrittenMd),
+        readmeMarkdown: rewrittenMd,
+        apiActions: apiActionsByPlugin.get(p.name) ?? [],
+        commercialSpec: null,
+      };
+    } else {
+      const commercial = commercialByName.get(p.name);
+      if (!commercial?.spec) {
+        throw new Error(
+          `Commercial plugin "${p.name}" in plugins/commercial.json is missing structured spec metadata`,
+        );
+      }
+      staged[p.name] = {
+        slug: p.name,
+        readmeRepoPath: null,
+        readmeHtml: "",
+        readmeMarkdown: "",
+        apiActions: [],
+        commercialSpec: commercial.spec,
+      };
+    }
+  }
+
+  /** @type {StagedPluginsPayload} */
+  const payload = { schemaVersion: 1, plugins: staged };
+  const destFile = resolve(
+    opts.outFile ?? resolve(repoDir, "packages/website/dist/plugins-staged.json"),
+  );
+  mkdirSync(dirname(destFile), { recursive: true });
+  writeFileSync(destFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  return payload;
 }
 
 /** Copies `docs/assets/screenshots/*.webp` into `out/docs-assets/` when present. @param {string} repoDir @param {string} outDir */
@@ -1919,7 +2127,164 @@ function writeCompactLlmsSmall(repoDir, outDir, catalog) {
   ];
   parts.push(apiIndexLines.join("\n"));
 
+  // 5. Compact plugin directory index (OSS first, then Pro & Enterprise)
+  /** @type {{ plugins: Array<{ name: string; description: string; bundled: boolean; tier?: string; category?: string }> }} */
+  const pluginsReg = JSON.parse(readFileSync(resolve(repoDir, "plugins/registry.json"), "utf8"));
+  const sortedPlugins = [...pluginsReg.plugins].sort((a, b) => {
+    const rank = (/** @type {{ bundled: boolean; tier?: string }} */ item) =>
+      item.bundled ? 0 : item.tier === "pro" ? 2 : item.tier === "enterprise" ? 3 : 1;
+    return rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  });
+  parts.push(
+    [
+      "# Plugins Catalog (/plugins/)",
+      "Full operator plugin docs live at `/plugins/<slug>/` and in `/llms-full.txt`.",
+      ...sortedPlugins.map((p) => {
+        const tierLabel = p.bundled
+          ? "Bundled · Apache 2.0"
+          : p.tier === "pro"
+            ? "Pro · Self-hosted"
+            : p.tier === "enterprise"
+              ? "Enterprise · Self-hosted"
+              : "Community · OSS";
+        return `- [\`${p.name}\`](https://usethermite.com/plugins/${p.name}/) (${tierLabel}) — ${p.description}`;
+      }),
+    ].join("\n"),
+  );
+
   writeFileSync(resolve(outDir, "llms-small.txt"), `${parts.join("\n\n")}\n`, "utf8");
+}
+
+/**
+ * Strips leading `# H1` and shifts remaining Markdown headings down by `shift` levels outside fences.
+ * @param {string} markdown
+ * @param {number} shift
+ * @returns {string}
+ */
+function nestPluginMarkdownForLlms(markdown, shift) {
+  const lines = markdown
+    .replace(/^\uFEFF/, "")
+    .trim()
+    .split(/\r?\n/);
+  let droppedH1 = false;
+  let inFence = false;
+  /** @type {string[]} */
+  const out = [];
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (/^(`{3,}|~{3,})/.test(trimmed)) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (!inFence) {
+      if (!droppedH1 && /^#\s+/.test(trimmed)) {
+        droppedH1 = true;
+        continue;
+      }
+      const heading = /^(#{1,6})(\s+.*)$/.exec(trimmed);
+      if (heading?.[1] && heading[2]) {
+        const nextLevel = Math.min(6, heading[1].length + shift);
+        out.push(`${"#".repeat(nextLevel)}${heading[2]}`);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Appends a complete `## Plugins` section covering all 20 OSS plugins (rendered operator READMEs)
+ * and all 6 Pro/Enterprise self-hosted plugins (structured integration specs) into `out/llms-full.txt`.
+ * @param {string} repoDir
+ * @param {string} outDir
+ * @param {StagedPluginsPayload} staged
+ */
+export function appendPluginsToLlmsFull(repoDir, outDir, staged) {
+  const llmsFullPath = resolve(outDir, "llms-full.txt");
+  if (!existsSync(llmsFullPath)) {
+    throw new Error(`Missing Starlight output ${llmsFullPath}`);
+  }
+  /** @type {{ plugins: Array<{ name: string; version: string; description: string; license?: string; bundled: boolean; tier?: string; category?: string; provides?: string[]; uiSlots?: string[]; minThermite: string }> }} */
+  const registry = JSON.parse(readFileSync(resolve(repoDir, "plugins/registry.json"), "utf8"));
+  const sorted = [...registry.plugins].sort((a, b) => {
+    const rank = (/** @type {{ bundled: boolean; tier?: string }} */ item) =>
+      item.bundled ? 0 : item.tier === "pro" ? 2 : item.tier === "enterprise" ? 3 : 1;
+    return rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  });
+
+  /** @type {string[]} */
+  const blocks = [
+    "## Plugins",
+    "Complete operator documentation for all 20 open-source plugins (6 bundled core plugins + 14 optional Community plugins) and structured integration specifications for all 6 self-hosted Pro and Enterprise plugins. Browse the directory at https://usethermite.com/plugins/.",
+  ];
+
+  for (const p of sorted) {
+    const entry = staged.plugins[p.name];
+    const isCommercial = p.tier === "pro" || p.tier === "enterprise";
+    const tierLabel = p.bundled
+      ? `Bundled · Community (${p.license ?? "Apache-2.0"})`
+      : p.tier === "pro"
+        ? "Pro · Self-hosted"
+        : p.tier === "enterprise"
+          ? "Enterprise · Self-hosted"
+          : `Optional · Community (${p.license ?? "Apache-2.0"})`;
+
+    /** @type {string[]} */
+    const section = [
+      `### ${p.name} (${tierLabel})`,
+      p.description,
+      [
+        `- **Page:** https://usethermite.com/plugins/${p.name}/`,
+        `- **Category:** ${p.category ?? "general"} · **Version:** ${p.version} · **Min Thermite:** ${p.minThermite}+`,
+        p.uiSlots && p.uiSlots.length > 0
+          ? `- **UI Slots:** ${p.uiSlots.map((s) => `\`${s}\``).join(", ")}`
+          : null,
+        p.provides && p.provides.length > 0
+          ? `- **Capabilities:** ${p.provides.map((s) => `\`${s}\``).join(", ")}`
+          : null,
+        isCommercial
+          ? `- **Catalog:** https://usethermite.com/plugins/commercial.json · **Plans:** https://usethermite.com/pricing/`
+          : p.bundled
+            ? "- **Enable / Check:** Bundled enabled by default (`thermite plugins list --json`)"
+            : `- **Install:** \`thermite plugins install --source ${p.name}\``,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    ];
+
+    if (entry?.apiActions.length) {
+      section.push(
+        `#### API Endpoints (${entry.apiActions.length})`,
+        entry.apiActions
+          .map(
+            (a) =>
+              `- \`${a.name}\` (\`${a.method} ${a.path}\`) — ${a.summary} (https://usethermite.com${a.url})`,
+          )
+          .join("\n"),
+      );
+    }
+
+    if (!isCommercial && entry?.readmeMarkdown) {
+      section.push(nestPluginMarkdownForLlms(entry.readmeMarkdown, 2));
+    } else if (isCommercial && entry?.commercialSpec) {
+      const spec = entry.commercialSpec;
+      section.push(
+        `**Self-hosted deployment:** ${spec.deployment} Isolated PostgreSQL schema: \`${spec.schemaName}\`.`,
+        spec.capabilities.map((c) => `- **${c.area}:** ${c.details}`).join("\n"),
+        spec.securityNotes.map((n) => `- ${n}`).join("\n"),
+      );
+    }
+
+    blocks.push(section.join("\n\n"));
+  }
+
+  const existing = readFileSync(llmsFullPath, "utf8").trimEnd();
+  writeFileSync(llmsFullPath, `${existing}\n\n${blocks.join("\n\n")}\n`, "utf8");
 }
 
 /** @param {{ repoDir?: string; outDir?: string }} [opts] */
@@ -1929,6 +2294,7 @@ export function buildWebsite(opts = {}) {
   const outDir = resolve(opts.outDir ?? resolve(repo, "out"));
 
   stageCanonicalDocs(repo, { repoRef: THERMITE_REPO_REF });
+  const stagedPlugins = stagePluginDocs(repo, { repoRef: THERMITE_REPO_REF });
 
   const catalog = buildSanitizedWebsiteCatalog(buildApiCatalog(ALL_WEBSITE_API_ACTIONS));
   const openApiSpec = buildSanitizedWebsiteOpenApi(buildOpenApiSpec(ALL_WEBSITE_API_ACTIONS));
@@ -1954,6 +2320,7 @@ export function buildWebsite(opts = {}) {
   writeFileSync(resolve(outDir, "api/catalog.json"), `${JSON.stringify(catalog, null, 2)}\n`);
 
   writeCompactLlmsSmall(repo, outDir, catalog);
+  appendPluginsToLlmsFull(repo, outDir, stagedPlugins);
 
   copyDocsAssets(repo, outDir);
 

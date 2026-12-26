@@ -808,7 +808,8 @@ input::placeholder {
 }
 .detailGrid {
   margin-top: 20px;
-  grid-template-columns: minmax(0, 1fr) 27%;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, 30%);
+  gap: 5%;
   align-items: start;
 }
 .detailGrid h2:first-child {
@@ -1424,10 +1425,17 @@ details.modes h2 {
   color: var(--link);
   font-weight: 620;
 }
-.planGrid a {
+.planGrid a.cta {
   width: 100%;
   margin-top: auto;
   padding: 10px 4px;
+}
+.planGrid li a.link {
+  display: inline;
+  width: auto;
+  margin-top: 0;
+  padding: 0;
+  white-space: nowrap;
 }
 .explorePlans {
   display: flex;
@@ -1685,7 +1693,7 @@ output {
   .planGrid p {
     min-height: 0;
   }
-  .planGrid a {
+  .planGrid a.cta {
     max-width: 290px;
   }
   .selectors {
@@ -1812,7 +1820,7 @@ output {
   .cost {
     margin: 8px 0;
   }
-  .planGrid a {
+  .planGrid a.cta {
     max-width: none;
   }
   table,
@@ -2688,4 +2696,293 @@ nav .github {
 /* Layout rules such as .tiles a must never re-expose filtered results. */
 #main [hidden] {
   display: none;
+}
+
+/* Plugin directory tier badges, detail Operator Summary Card, rendered README, and commercial specs */
+.plug .tierTag {
+  font-size: 13px;
+  font-weight: 530;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+.plug .tierTag[data-tier="bundled"] {
+  background: var(--wash);
+  border-color: color-mix(in srgb, var(--link) 25%, var(--line));
+  color: var(--link);
+}
+.plug .tierTag[data-tier="pro"],
+.plug .tierTag[data-tier="enterprise"] {
+  background: var(--paper);
+  color: var(--ink);
+}
+.detailPage .summaryCard {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 20px;
+}
+.detailPage .summaryCard h2 {
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  margin: 0 0 12px;
+}
+.detailPage .summaryCard dl {
+  border-bottom: 0;
+  margin-bottom: 14px;
+  font-size: 14px;
+}
+.detailPage .summaryCard dd code {
+  display: inline-block;
+  margin: 2px 0 2px 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.detailPage .asideLinks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.pluginBody {
+  min-width: 0;
+}
+.pluginSpotlight {
+  margin-bottom: 18px;
+}
+.pluginPreviewFrame {
+  margin-bottom: 24px;
+}
+.pluginInstallBox,
+.pluginApiBox,
+.selfHostedNote {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 20px 22px;
+  margin-bottom: 28px;
+}
+.pluginInstallBox h2,
+.pluginApiBox h2,
+.selfHostedNote h2 {
+  font-size: 19px;
+  letter-spacing: -0.02em;
+  margin: 0 0 10px;
+}
+.pluginInstallBox .snippet {
+  margin: 12px 0 0;
+  background: var(--paper);
+}
+.pluginApiBox > .row {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 8px;
+}
+.pluginApiBox > .row h2 {
+  margin: 0;
+}
+.pluginApiList {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.pluginApiList li {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.pluginApiList .apiMeta {
+  color: var(--muted);
+}
+.selfHostedNote .row {
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  margin-top: 16px;
+}
+.pluginReadme,
+.commercialSpec {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pluginReadme h2,
+.commercialSpec > h2 {
+  font-size: 24px;
+  letter-spacing: -0.03em;
+  margin: 34px 0 12px;
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+.pluginReadme > h2:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.pluginReadme h3 {
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  margin: 24px 0 8px;
+}
+.pluginReadme h4 {
+  font-size: 15px;
+  margin: 18px 0 6px;
+}
+.pluginReadme p,
+.pluginReadme li,
+.commercialSpec p,
+.commercialSpec li {
+  color: color-mix(in srgb, var(--ink) 86%, var(--muted));
+  line-height: 1.68;
+}
+.pluginReadme ul,
+.pluginReadme ol,
+.commercialSpec ul {
+  margin: 10px 0 18px;
+  padding-left: 22px;
+}
+.pluginReadme a {
+  color: var(--link);
+  font-weight: 500;
+}
+.pluginReadme a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.pluginReadme blockquote {
+  margin: 16px 0;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.pluginReadme blockquote p:last-child {
+  margin-bottom: 0;
+}
+.pluginReadme pre {
+  margin: 14px 0 22px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  font:
+    13.5px / 1.55 ui-monospace,
+    monospace;
+}
+.pluginReadme pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+}
+.tableScroll {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 14px 0 24px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.tableScroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.tableScroll th,
+.tableScroll td {
+  width: auto;
+  padding: 10px 12px;
+  vertical-align: top;
+}
+.tableScroll tr:last-child td,
+.tableScroll tr:last-child th {
+  border-bottom: 0;
+}
+.tableScroll td code,
+.tableScroll th code {
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.specTable th:first-child {
+  width: 28%;
+}
+.ecosystem .columns p {
+  font-size: 16px;
+  line-height: 1.62;
+  margin: 10px 0 14px;
+}
+.selfHostedSection {
+  margin-top: 60px;
+  padding-top: 44px;
+  border-top: 1px solid var(--line);
+}
+.selfHostedSection > p {
+  margin: 12px 0 24px;
+  max-width: 48em;
+  font-size: 17px;
+}
+.selfHostedGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.selfHostedCard {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 20px 22px;
+}
+.selfHostedCard h3 {
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  margin: 0 0 8px;
+}
+.selfHostedCard p {
+  font-size: 15px;
+  line-height: 1.6;
+}
+.selfHostedLinks {
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-top: 22px;
+  font-size: 15px;
+}
+@media (max-width: 760px) {
+  .selfHostedGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tableScroll table,
+  .tableScroll tbody,
+  .tableScroll thead,
+  .tableScroll tr,
+  .tableScroll th,
+  .tableScroll td {
+    display: revert;
+  }
+  .tableScroll td {
+    text-align: left;
+  }
+  .tableScroll th {
+    background: var(--surface);
+  }
+  .plug .tierTag {
+    justify-self: start;
+  }
 }

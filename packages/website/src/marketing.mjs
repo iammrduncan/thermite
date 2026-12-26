@@ -2,55 +2,108 @@ const planInfo = [
   [
     "Community",
     "Free",
-    "You run experiments on your own hardware and want full control of the checks.",
+    "Open source under **Apache 2.0** — free to self-host at **any company size or annual revenue** with unlimited runners and no run caps.",
     [
-      "All three campaign modes",
-      "One owner, multiple runners",
-      "Built-in dashboards and API access",
+      "All three campaign modes (Research, Goal, Hill climb) with A/A & A/B/B/A statistical judging",
+      "Unlimited Linux & Apple Silicon runners, REST, Streamable HTTP MCP, and CLI",
+      "6 bundled core plugins (Thermy, Notebooks, Web, Git Sync, NATS, Dashboards) + 14 open-source optional plugins",
     ],
   ],
   [
     "Pro",
     "By quote",
-    "For teams with **under $1M in annual revenue** that need accounts, shared views or training exports.",
+    "**100% self-hosted plugins** on your own Control plane for teams with **under $1M annual revenue** needing accounts, editable dashboards, or dataset exports.",
     [
-      "Team roles and per-user chat history",
-      "Custom dashboards you can share",
-      "Bulk exports and training pairs",
+      "Multi-user workspace accounts, team roles, and per-user Thermy isolation — [`auth-users`](/plugins/auth-users/)",
+      "Create, edit, and share custom 12-column telemetry dashboards — [`dashboards-pro`](/plugins/dashboards-pro/)",
+      "Judge-verified SFT/DPO Parquet exports with PII/secret redaction + 50k Explorer rows — [`distill-sft`](/plugins/distill-sft/)",
     ],
   ],
   [
     "Enterprise",
     "By quote",
-    "Your organization needs central identity, audit delivery or Kubernetes scheduling.",
+    "**100% self-hosted plugins** on your own Control plane for organizations at **$1M+ annual revenue** or requiring central SSO, SIEM audit delivery, or Kubernetes runners.",
     [
-      "Single sign-on and directory sync",
-      "Audit streaming and team spend quotas",
-      "Kubernetes runner autoscaling",
+      "OIDC, SAML 2.0, SCIM 2.0 directory sync, and org-wide RBAC — [`auth-sso`](/plugins/auth-sso/)",
+      "Splunk HEC, Datadog & signed webhook SIEM audit streaming, org ceilings, and team spend quotas — [`audit-siem`](/plugins/audit-siem/)",
+      "Hardened, autoscaling GPU and CPU Kubernetes runner pods — [`compute-k8s`](/plugins/compute-k8s/)",
     ],
   ],
 ];
 const features = [
+  [
+    "Deployment model",
+    "Self-hosted (your VPC)",
+    "Self-hosted plugins (your VPC)",
+    "Self-hosted plugins (your VPC)",
+  ],
+  [
+    "Annual revenue eligibility",
+    "Free at any revenue",
+    "Under $1M annual revenue",
+    "$1M+ or any organization",
+  ],
   ["Research, goal and hill climb", "All three", "All three", "All three"],
-  ["Run on your own machines", "Included", "Included", "Included"],
+  ["Run on your own machines", "Unlimited runners", "Unlimited runners", "Unlimited runners"],
   ["REST, MCP and CLI", "Included", "Included", "Included"],
-  ["Accounts", "Single owner", "Team roles", "Team roles and SSO"],
-  ["Thermy chat history", "Owner", "Per user", "Per user"],
-  ["Dashboards", "Built-in", "Create and share", "Create and share"],
-  ["Explorer export", "1,000 rows", "50,000 rows", "50,000 rows"],
-  ["Full model request and response export", "—", "Included", "Included"],
-  ["Training trajectories and preference pairs", "—", "SFT and DPO", "SFT and DPO"],
-  ["OIDC, SAML and SCIM", "—", "—", "Included"],
-  ["Audit streaming to a SIEM", "—", "—", "Included"],
-  ["Organization permissions and team quotas", "—", "—", "Included"],
-  ["Kubernetes runner autoscaling", "—", "—", "Included"],
+  [
+    "Accounts & team roles ([`auth-users`](/plugins/auth-users/))",
+    "Single owner",
+    "Team roles",
+    "Team roles and SSO",
+  ],
+  ["Thermy chat, inbox & memory history", "Owner", "Per user", "Per user"],
+  [
+    "Dashboards ([`dashboards-pro`](/plugins/dashboards-pro/))",
+    "Built-in starters",
+    "Create, edit and share",
+    "Create, edit and share",
+  ],
+  [
+    "Explorer export ([`distill-sft`](/plugins/distill-sft/))",
+    "1,000 rows (metadata)",
+    "50,000 rows + payloads",
+    "50,000 rows + payloads",
+  ],
+  [
+    "SFT trajectories & DPO pairs ([`distill-sft`](/plugins/distill-sft/))",
+    "—",
+    "JSONL & Parquet + redaction",
+    "JSONL & Parquet + redaction",
+  ],
+  ["OIDC, SAML 2.0 & SCIM ([`auth-sso`](/plugins/auth-sso/))", "—", "—", "Included"],
+  [
+    "SIEM streaming, org ceilings & quotas ([`audit-siem`](/plugins/audit-siem/))",
+    "—",
+    "—",
+    "Included",
+  ],
+  ["Kubernetes runner autoscaling ([`compute-k8s`](/plugins/compute-k8s/))", "—", "—", "Included"],
+];
+const selfHostedFacts = [
+  [
+    "100% self-hosted inside your VPC",
+    "Pro and Enterprise are signed plugins running inside your own Thermite Control plane on the exact same `PluginApi` seams as open-source plugins. Zero code, experiment metrics, prompts, or credentials leave your infrastructure to Thermite servers. Read the [Security and isolation model](/docs/explanation/security-and-isolation/).",
+  ],
+  [
+    "Persists cleanly across Compose updates",
+    "Commercial plugins ship as signed versioned packages mounted into Control's persistent plugins directory (or Docker Compose volume) and enabled in **Setup › Plugins**. They stay intact across `thermite update` and Control image upgrades whenever `minThermite` compatibility holds.",
+  ],
+  [
+    "Offline & air-gapped license activation",
+    "Licenses use cryptographically signed offline keys verified locally inside Control with zero required outbound phone-home calls, so Pro and Enterprise operate cleanly in fully air-gapped clusters (`offlineMode: true`).",
+  ],
+  [
+    "In-place upgrade & non-destructive lapse",
+    "Upgrading Community to Pro preserves your existing owner account, PostgreSQL 18 database, campaigns, runs, attempts, and runners in place. If a license lapses, commercial writes pause while every `plugin_<name>` schema stays preserved read-only — zero data is destroyed. See [Open-core & plugin boundaries](/docs/explanation/open-core-and-plugins/).",
+  ],
 ];
 const pricing = {
   key: "pricing",
   path: "/pricing/",
   title: "Pricing",
-  lead: "Start free with Community. Contact sales to confirm pricing and feature availability for Pro and Enterprise. You supply compute and model access on every plan.",
-  keywords: [...planInfo, ...features].flat(2).join(" "),
+  lead: "Community (Apache 2.0) is free to self-host at any company revenue. Pro and Enterprise are 100% self-hosted plugins running on your own Control plane — zero data leaves your VPC. You supply compute and model access on every plan.",
+  keywords: [...planInfo, ...features, ...selfHostedFacts].flat(2).join(" "),
 };
 const playbooks = [
   [
@@ -128,21 +181,34 @@ const thermy = {
 };
 const priceQuestions = [
   [
-    "Does Community limit the number of machines?",
-    "You can connect multiple runners to one Control. Additional hardware alone is no reason to upgrade. You pay for the machines and any model usage.",
+    "Can organizations over $1M annual revenue use Community for free?",
+    "Yes. Community is licensed under Apache 2.0 and is free to self-host at any company size or annual revenue, with unlimited runners and zero artificial run caps. You supply your own machines and model access.",
   ],
   [
-    "When would I choose Pro?",
-    "Choose Pro for separate team accounts, shared custom dashboards or training exports. Pro requires annual revenue below $1M.",
+    "Are Pro and Enterprise hosted SaaS or self-hosted?",
+    "Pro and Enterprise are 100% self-hosted plugins running inside your own Thermite Control plane and PostgreSQL 18 database. Zero repositories, experiment metrics, prompts, or audit records leave your VPC to Thermite servers. See [Security and isolation model](/docs/explanation/security-and-isolation/).",
   ],
   [
-    "When would I choose Enterprise?",
-    "Consider Enterprise for centralized identity, audit streaming, team spending controls or Kubernetes. For paid features at $1M or more in annual revenue, contact sales about Enterprise.",
+    "When should I choose Pro vs. Enterprise?",
+    "Choose Pro if your team has **under $1M annual revenue** and needs [`auth-users`](/plugins/auth-users/), [`dashboards-pro`](/plugins/dashboards-pro/), or [`distill-sft`](/plugins/distill-sft/). For organizations at $1M or more annual revenue — or any team needing [`auth-sso`](/plugins/auth-sso/), [`audit-siem`](/plugins/audit-siem/), or [`compute-k8s`](/plugins/compute-k8s/) — contact sales about Enterprise.",
   ],
   [
-    "Can I install paid plugins from Community?",
-    "The public catalog describes the paid plugins. It does not install them. Contact sales for access and licensing terms.",
+    "How are commercial plugins installed and kept across Compose updates?",
+    "Commercial plugins are delivered as signed versioned packages mounted into Control's persistent plugins directory (or a Docker Compose volume) and enabled in **Setup › Plugins**. Because plugin files live in persistent storage outside the Control image, they survive `thermite update` and Compose upgrades cleanly. Public catalog entries in [`commercial.json`](/plugins/commercial.json) document each plugin's capabilities without direct OSS installation.",
+  ],
+  [
+    "Do commercial licenses work in air-gapped networks, and what happens if a license lapses?",
+    "Yes — signed license keys verify locally inside Control with no outbound phone-home telemetry (`offlineMode: true` is supported). If a license expires, commercial write and management actions pause cleanly while each plugin's isolated PostgreSQL schema (`plugin_<name>`) is preserved read-only — zero data is destroyed, and upgrading from Community to Pro preserves all existing runs, database state, and owner data in place.",
   ],
 ];
 
-export { features, permissions, planInfo, playbooks, priceQuestions, pricing, thermy };
+export {
+  features,
+  permissions,
+  planInfo,
+  playbooks,
+  priceQuestions,
+  pricing,
+  selfHostedFacts,
+  thermy,
+};

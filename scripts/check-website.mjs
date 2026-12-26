@@ -30,6 +30,23 @@ export const MAX_LLMS_SMALL_BYTES = 150 * 1024;
 
 const EXPECTED_API_ACTIONS = [...CORE_ACTIONS, ...BUNDLED_PLUGIN_ACTION_SPECS];
 const EXPECTED_BUNDLED_GROUPS = ["thermy", "notebooks", "nats", "web", "dashboards", "git-sync"];
+const EXPECTED_COMMERCIAL_SLUGS = [
+  "auth-users",
+  "dashboards-pro",
+  "distill-sft",
+  "auth-sso",
+  "audit-siem",
+  "compute-k8s",
+];
+const EXPECTED_PLUGIN_FILTERS = ["all", "bundled", "community", "pro", "enterprise"];
+const EXPECTED_HOME_PROVIDERS = [
+  "Anthropic Claude",
+  "OpenAI",
+  "OpenRouter",
+  "Ollama",
+  "llama.cpp",
+  "vLLM",
+];
 const LITERAL_SCHEMA_KEYS = new Set(["enum", "required", "const", "default", "examples"]);
 const SCHEMA_MAP_KEYS = new Set(["properties", "$defs", "definitions", "patternProperties"]);
 
@@ -331,6 +348,183 @@ function validateTopNavAndAriaCurrent(read) {
   }
 }
 
+/**
+ * Validates `/plugins/` directory tier filter & OSS-first ordering, all 20 OSS plugin pages'
+ * rendered operator README HTML, bundled plugin `/api/` links, all 6 commercial plugin technical
+ * specifications, `/pricing/` cross-links, Homepage clarity, and `llms-full.txt` plugin coverage.
+ * @param {(name: string) => string} read
+ * @param {Set<string>} files
+ */
+function validatePluginsPricingHomeAndLlms(read, files) {
+  const pluginsReg = PluginsRegistryV1Schema.parse(readJson(read, "plugins/registry.json"));
+
+  // 1. `/plugins/` directory: 5 tier filters + OSS-first ordering
+  if (!files.has("plugins/index.html")) {
+    throw new Error("Missing generated plugin directory page: out/plugins/index.html");
+  }
+  const dirDoc = parse(read("plugins/index.html"));
+  /** @type {string[]} */
+  const filterValues = [];
+  /** @type {Array<{ href: string; tier: string }>} */
+  const pluginCards = [];
+  /** @param {unknown} node */
+  const walkDir = (node) => {
+    if (!node || typeof node !== "object") return;
+    const rec =
+      /** @type {{ tagName?: string; attrs?: Array<{ name: string; value: string }>; childNodes?: unknown[] }} */ (
+        node
+      );
+    if (rec.tagName === "button") {
+      const df = rec.attrs?.find((a) => a.name === "data-filter")?.value;
+      if (df) filterValues.push(df);
+    }
+    if (rec.tagName === "a") {
+      const cls = rec.attrs?.find((a) => a.name === "class")?.value ?? "";
+      if (cls.split(/\s+/).includes("plug")) {
+        const href = rec.attrs?.find((a) => a.name === "href")?.value ?? "";
+        const tier = rec.attrs?.find((a) => a.name === "data-tier")?.value ?? "";
+        pluginCards.push({ href, tier });
+      }
+    }
+    for (const child of rec.childNodes ?? []) walkDir(child);
+  };
+  walkDir(dirDoc);
+
+  for (const expectedFilter of EXPECTED_PLUGIN_FILTERS) {
+    if (!filterValues.includes(expectedFilter)) {
+      throw new Error(
+        `out/plugins/index.html is missing tier filter "${expectedFilter}" (found: ${filterValues.join(", ")})`,
+      );
+    }
+  }
+  if (filterValues.includes("optional")) {
+    throw new Error(
+      'out/plugins/index.html still exposes misleading "optional" filter instead of Community (Apache 2.0) / Pro / Enterprise',
+    );
+  }
+  if (pluginCards.length !== pluginsReg.plugins.length) {
+    throw new Error(
+      `out/plugins/index.html card count mismatch: expected ${pluginsReg.plugins.length}, found ${pluginCards.length}`,
+    );
+  }
+  /** @type {Record<string, number>} */
+  const tierOrder = { bundled: 0, community: 1, pro: 2, enterprise: 3 };
+  let maxRankSeen = -1;
+  for (const card of pluginCards) {
+    const rank = tierOrder[card.tier];
+    if (rank === undefined) {
+      throw new Error(
+        `out/plugins/index.html card "${card.href}" has invalid data-tier "${card.tier}"`,
+      );
+    }
+    if (rank < maxRankSeen) {
+      throw new Error(
+        `out/plugins/index.html is not sorted OSS-first (Bundled -> Community -> Pro -> Enterprise): saw "${card.tier}" (${card.href}) after higher-tier card`,
+      );
+    }
+    maxRankSeen = rank;
+  }
+
+  // 2. Every `/plugins/<slug>/` page: full operator README HTML for 20 OSS + rich specs for 6 commercial
+  for (const p of pluginsReg.plugins) {
+    const rel = `plugins/${p.name}/index.html`;
+    if (!files.has(rel)) {
+      throw new Error(`Missing generated plugin detail page: out/${rel}`);
+    }
+    const pageHtml = read(rel);
+    const isCommercial = p.tier === "pro" || p.tier === "enterprise";
+    if (!pageHtml.includes('class="summaryCard"')) {
+      throw new Error(`out/${rel} is missing Operator Summary Card`);
+    }
+    if (!isCommercial) {
+      const readmeIdx = pageHtml.indexOf('class="pluginReadme"');
+      if (readmeIdx === -1) {
+        throw new Error(`out/${rel} is missing rendered operator README container (.pluginReadme)`);
+      }
+      const readmeTail = pageHtml.slice(readmeIdx);
+      if (!/<h2[\s>]/.test(readmeTail) || readmeTail.length < 400) {
+        throw new Error(`out/${rel} appears to render a stub instead of full operator README HTML`);
+      }
+      if (p.bundled) {
+        if (
+          !pageHtml.includes('class="pluginApiBox"') ||
+          !pageHtml.includes(`href="/api/#${p.name}"`)
+        ) {
+          throw new Error(`Bundled plugin page out/${rel} is missing direct /api/ links`);
+        }
+      }
+    } else {
+      if (!pageHtml.includes('class="commercialSpec"')) {
+        throw new Error(`Commercial plugin page out/${rel} is missing structured integration spec`);
+      }
+      if (!pageHtml.includes('href="/plugins/commercial.json"')) {
+        throw new Error(
+          `Commercial plugin page out/${rel} must link to /plugins/commercial.json instead of registry.json`,
+        );
+      }
+      if (!pageHtml.includes('href="/docs/explanation/security-and-isolation/"')) {
+        throw new Error(
+          `Commercial plugin page out/${rel} is missing /docs/explanation/security-and-isolation/ link`,
+        );
+      }
+    }
+  }
+
+  // 3. `/pricing/` links to all 6 commercial plugin pages + security-and-isolation + consistent Pro cap
+  if (!files.has("pricing/index.html")) {
+    throw new Error("Missing generated pricing page: out/pricing/index.html");
+  }
+  const pricingHtml = read("pricing/index.html");
+  for (const slug of EXPECTED_COMMERCIAL_SLUGS) {
+    const expectedHref = `href="/plugins/${slug}/"`;
+    if (!pricingHtml.includes(expectedHref)) {
+      throw new Error(`out/pricing/index.html is missing link to ${expectedHref}`);
+    }
+  }
+  if (!pricingHtml.includes('href="/docs/explanation/security-and-isolation/"')) {
+    throw new Error(
+      'out/pricing/index.html is missing link to "/docs/explanation/security-and-isolation/"',
+    );
+  }
+  if (!pricingHtml.includes("under $1M annual revenue")) {
+    throw new Error(
+      'out/pricing/index.html is missing consistent "under $1M annual revenue" wording',
+    );
+  }
+  if (!/100% self-hosted plugins/i.test(pricingHtml)) {
+    throw new Error(
+      "out/pricing/index.html must explicitly state Pro & Enterprise are 100% self-hosted plugins",
+    );
+  }
+
+  // 4. Homepage names providers, Thermy, Plugins, and A/A + interleaved A/B + B/A judging
+  const homeHtml = read("index.html");
+  for (const provider of EXPECTED_HOME_PROVIDERS) {
+    if (!homeHtml.includes(provider)) {
+      throw new Error(`out/index.html is missing supported model provider "${provider}"`);
+    }
+  }
+  if (!homeHtml.includes("Thermy") || !homeHtml.includes("/plugins/")) {
+    throw new Error("out/index.html must explain Thermy and link to /plugins/");
+  }
+  if (!homeHtml.includes("A/A") || !homeHtml.includes("A/B + B/A")) {
+    throw new Error(
+      "out/index.html must highlight A/A noise calibration and interleaved A/B + B/A timing",
+    );
+  }
+
+  // 5. `out/llms-full.txt` includes `## Plugins` covering all 26 plugins (20 OSS + 6 commercial)
+  const llmsFull = read("llms-full.txt");
+  if (!llmsFull.includes("\n## Plugins\n")) {
+    throw new Error('out/llms-full.txt is missing the rendered "## Plugins" section');
+  }
+  for (const p of pluginsReg.plugins) {
+    if (!llmsFull.includes(`### ${p.name} (`)) {
+      throw new Error(`out/llms-full.txt "## Plugins" section is missing entry for "${p.name}"`);
+    }
+  }
+}
+
 /** @param {{ repoDir?: string; outDir?: string }} [opts] */
 export function checkWebsite(opts = {}) {
   const repo = resolve(opts.repoDir ?? DEFAULT_REPO_ROOT);
@@ -344,11 +538,15 @@ export function checkWebsite(opts = {}) {
   const html = new Map();
   /** @type {Array<[string, string]>} */
   const links = [];
+  let pluginPagesScanned = 0;
   /** @param {string} name */
   const read = (name) => readFileSync(resolve(out, name), "utf8");
 
   for (const file of files) {
     if (!file.endsWith(".html")) continue;
+    if (file === "plugins/index.html" || /^plugins\/[^/]+\/index\.html$/.test(file)) {
+      pluginPagesScanned += 1;
+    }
     /** @type {Set<string>} */
     const ids = new Set();
     visit(parse(read(file)), ids, file, links);
@@ -414,6 +612,15 @@ export function checkWebsite(opts = {}) {
   validateRegistry(read, "releases.json", ReleasesRegistryV1Schema);
   validateApiJsonOutputs(read);
   validateTopNavAndAriaCurrent(read);
+  validatePluginsPricingHomeAndLlms(read, files);
+
+  const expectedPluginPageCount =
+    PluginsRegistryV1Schema.parse(readJson(read, "plugins/registry.json")).plugins.length + 1;
+  if (pluginPagesScanned < expectedPluginPageCount) {
+    throw new Error(
+      `Expected local link scanner to inspect at least ${expectedPluginPageCount} /plugins/** HTML pages, found ${pluginPagesScanned}`,
+    );
+  }
 
   // Decision #3A check: light-only website strips dark <source> outside manage-plugins-and-themes.
   if (read("docs/index.html").includes("prefers-color-scheme: dark")) {
