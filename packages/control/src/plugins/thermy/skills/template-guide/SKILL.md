@@ -13,7 +13,7 @@ description: Choose the right Thermite campaign mode (hill_climb, goal, or resea
 - `thermite_plugins_list` — check installed device, knowledge, and `web` plugins, and confirm schema keys via `thermite_docs_search` / `thermite_docs_read`.
 
 ## 2. Match mode to goal
-- **`hill_climb`** — push one numeric metric (`min | max`) under guards, A/A noise calibration, interleaved A/B+B/A timing, and hidden cases (`matmul-cpu`, `rust-json-parser`, `triton-flash-attn`).
+- **`hill_climb`** — push one numeric metric (`min | max`) under guards, A/A noise calibration, interleaved A/B+B/A timing, and hidden cases (`matmul-cpu`, `postgres-query-opt`, `rust-json-parser`, `triton-flash-attn`).
 - **`goal`** — reach discrete compile, unit-test, accuracy, and threshold gates (`goals[]` with `dependsOn` / `review: true`; `cuda-fp8-gemm`, `llvm-pass-goal`).
 - **`research`** — evidence-backed synthesis with archived sources, verbatim quotes, and oscillation freeze (`kv-cache-survey`, `rag-eval-synthesis`).
 

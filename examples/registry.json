@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-09T00:14:30Z",
+  "generatedAt": "2026-12-26T02:54:56Z",
   "templates": [
     {
       "id": "cuda-fp8-gemm",
@@ -41,6 +41,16 @@
       "summary": "Optimize C GEMM inner loop for lower time_ms under a strict max_abs_err guard.",
       "yamlUrl": "https://usethermite.com/examples/cpu-systems/matmul-cpu/thermite.yaml",
       "sha256": "4724df7ef59833802cb78608e1c281eebfb5fd9563a7e54274bcce0226373ec6"
+    },
+    {
+      "id": "postgres-query-opt",
+      "name": "PostgreSQL Query & Index Optimization",
+      "mode": "hill_climb",
+      "categories": ["cpu-systems"],
+      "tags": ["postgres", "sql", "cpu", "backend", "latency"],
+      "summary": "Minimize p99 reporting query latency with strict exact-row parity and spend limits, opening a PR on verified wins.",
+      "yamlUrl": "https://usethermite.com/examples/cpu-systems/postgres-query-opt/thermite.yaml",
+      "sha256": "a554fecf0e1e0cdcbd9738c3906b8aef9cab2e62dd76817173f376b3142d41cf"
     },
     {
       "id": "rag-eval-synthesis",

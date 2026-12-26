@@ -42,7 +42,7 @@ const families = [
   [
     "examples",
     "Examples",
-    "Choose a brief for setup instructions, checks and a worked example. Seven include YAML you can adapt.",
+    `Choose a brief for setup instructions, checks and a worked example. ${examples.length} include YAML you can adapt.`,
   ],
   [
     "plugins",

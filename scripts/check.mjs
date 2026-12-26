@@ -90,8 +90,9 @@ function websiteTouched() {
         p === "scripts/check-website.mjs" ||
         p.startsWith("examples/") ||
         p === "plugins/registry.json" ||
-        /^plugins\/[^/]+\/plugin\.json$/.test(p) ||
-        /^packages\/control\/src\/plugins\/[^/]+\/plugin\.json$/.test(p) ||
+        /^plugins\/[^/]+\/(plugin\.json|README\.md)$/.test(p) ||
+        /^packages\/control\/src\/plugins\/[^/]+\/(plugin\.json|README\.md)$/.test(p) ||
+        p === "plugins/README.md" ||
         p === "plugins/commercial.json" ||
         p === "releases.json" ||
         p === "setup.sh" ||

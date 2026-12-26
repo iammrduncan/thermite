@@ -130,7 +130,7 @@ describe("Public system registries generator & CI anti-break gate", () => {
       `Expected --check to pass.\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
     );
     assert.match(res.stdout, /generate-registries: up to date/);
-    assert.match(res.stdout, /7 templates/);
+    assert.match(res.stdout, /8 templates/);
     assert.match(res.stdout, /26 plugins \[6 bundled\]/);
   });
 
@@ -146,17 +146,18 @@ describe("Public system registries generator & CI anti-break gate", () => {
     assert.equal(existsSync(join(REPO_ROOT, "releases.json")), true);
   });
 
-  it("validates all 7 canonical starter templates, YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
+  it("validates all 8 canonical starter templates, YAML sha256, strict parseCampaignYaml, and zero static Git-mode tags", () => {
     const templatesReg = TemplatesRegistryV1Schema.parse(
       JSON.parse(readFileSync(join(REPO_ROOT, "examples/registry.json"), "utf8")),
     );
     assert.equal(templatesReg.schemaVersion, 1);
-    assert.equal(templatesReg.templates.length, 7);
+    assert.equal(templatesReg.templates.length, 8);
     const expectedIds = [
       "cuda-fp8-gemm",
       "kv-cache-survey",
       "llvm-pass-goal",
       "matmul-cpu",
+      "postgres-query-opt",
       "rag-eval-synthesis",
       "rust-json-parser",
       "triton-flash-attn",

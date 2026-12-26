@@ -548,7 +548,7 @@ describe("Thermy Campaign Setup: fxbot-bridge campaign_draft_update & open_campa
 });
 
 describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & SSE ui_command", () => {
-  it("generates deterministic, accurate zero-token briefings across all 7 real starter templates and blank modes", () => {
+  it("generates deterministic, accurate zero-token briefings across all 8 real starter templates and blank modes", () => {
     const registry = JSON.parse(
       readFileSync(resolve(REPO_ROOT, "examples/registry.json"), "utf8"),
     ) as {
@@ -560,7 +560,7 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
         summary: string;
       }>;
     };
-    assert.equal(registry.templates.length, 7);
+    assert.equal(registry.templates.length, 8);
 
     for (const tpl of registry.templates) {
       const cat = tpl.categories[0] ?? "";

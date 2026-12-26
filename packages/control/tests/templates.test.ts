@@ -137,7 +137,7 @@ test("templates.{list,get}: REST/MCP/ThermiteClient parity, offlineMode & disabl
     assert.equal(restList.source, "bundled");
     assert.equal(restList.offlineMode, true);
     assert.equal(restList.stale, undefined);
-    assert.equal(restList.templates.length, 7);
+    assert.equal(restList.templates.length, 8);
     assert.deepEqual(restList.categories, [
       "compilers",
       "cpu-systems",
@@ -147,6 +147,7 @@ test("templates.{list,get}: REST/MCP/ThermiteClient parity, offlineMode & disabl
 
     const byId = new Map(restList.templates.map((t) => [t.id, t]));
     assert.equal(byId.get("matmul-cpu")?.device, "cpu");
+    assert.equal(byId.get("postgres-query-opt")?.device, "cpu");
     assert.equal(byId.get("cuda-fp8-gemm")?.device, "cuda");
     assert.equal(byId.get("triton-flash-attn")?.device, "cuda");
     assert.equal(byId.get("llvm-pass-goal")?.device, "cpu");
@@ -174,7 +175,7 @@ test("templates.{list,get}: REST/MCP/ThermiteClient parity, offlineMode & disabl
       ["cuda-fp8-gemm"],
     );
 
-    // 4. Fetch every single one of the 7 bundled templates via templates.get & verify SHA-256 + strict YAML
+    // 4. Fetch every single one of the 8 bundled templates via templates.get & verify SHA-256 + strict YAML
     for (const tpl of restList.templates) {
       const detail = await ownerClient.call("templates.get", { templateId: tpl.id });
       assert.equal(detail.id, tpl.id);
@@ -248,7 +249,7 @@ test("templates.{list,get}: REST/MCP/ThermiteClient parity, offlineMode & disabl
     const disabledList = await ownerClient.call("templates.list", {});
     assert.equal(disabledList.source, "bundled");
     assert.equal(disabledList.offlineMode, true);
-    assert.equal(disabledList.templates.length, 7);
+    assert.equal(disabledList.templates.length, 8);
     const disabledGet = await ownerClient.call("templates.get", { templateId: "llvm-pass-goal" });
     assert.equal(disabledGet.source, "bundled");
     assert.equal(disabledGet.offlineMode, true);
@@ -466,7 +467,7 @@ test("templates.{list,get}: online remote fetch, TTL cache, refresh revalidation
     const offlineList = await ownerClient.call("templates.list", {});
     assert.equal(offlineList.source, "bundled");
     assert.equal(offlineList.offlineMode, true);
-    assert.equal(offlineList.templates.length, 7);
+    assert.equal(offlineList.templates.length, 8);
     assert.equal(hits.s2Reg, 1);
   } finally {
     await ctl.close();
@@ -616,7 +617,7 @@ test("templates.get: SHA-256 mismatch and oversized YAML fail closed; transient 
     assert.equal(listFb.offlineMode, false);
     assert.equal(listFb.stale, true);
     assert.match(listFb.warning ?? "", /HTTP 500/);
-    assert.equal(listFb.templates.length, 7);
+    assert.equal(listFb.templates.length, 8);
 
     const getFb = await ownerClient.call("templates.get", {
       templateId: "cuda-fp8-gemm",

@@ -134,6 +134,24 @@ const templateNotes = {
     output:
       "Save the parser change, corpus description, failing fixtures and throughput split by document size.",
   },
+  "postgres-query-opt": {
+    audience: "Backend engineers",
+    lead: "Can a reporting query and its indexes cut p99 latency on PostgreSQL without changing a single output row?",
+    need: "Bring a PostgreSQL snapshot database, editable ¶sql/report_query.sql¶ and ¶sql/indexes.sql¶ files, a Python benchmark driver ¶bench/run_bench.py¶, and an untouched exact-parity checker ¶bench/check_parity.py¶ on a CPU runner.",
+    steps: [
+      "Restore the same database snapshot for every trial and pin visible scales (¶10000¶ and ¶100000¶) plus a hidden validation scale (¶50000¶) outside agent-editable files.",
+      "Verify that ¶bench/run_bench.py¶ warms the database consistently and writes latency, ¶shared_blks_read¶, and row hashes to ¶{out}/res.json¶, and that ¶bench/check_parity.py¶ fails nonzero whenever ¶row_mismatch_count¶ is nonzero.",
+      "Save an HTTPS PAT in Setup › Git & Sync if you keep ¶git.on_champion: pr¶, then run ¶thermite run thermite.yaml --dry-run¶ before launching with the explicit ¶limits.max_spend_usd: 15¶ cap.",
+    ],
+    measure:
+      "Minimize ¶p99_ms¶ (with ¶min_effect: 0.03¶) and track ¶shared_blks_read¶ across interleaved A/B + B/A timing blocks on the same CPU runner.",
+    guard:
+      "Require ¶row_mismatch_count == 0¶ across both visible and hidden scales. Keep the benchmark driver, reference row digests, and parity checker outside ¶editable_paths¶.",
+    worked:
+      "A rewritten JOIN drops ¶p99_ms¶ from 184 ms to 41 ms but drops NULL-group rows on the hidden scale (¶row_mismatch_count: 12¶). The guard rejects it immediately and never opens a PR.",
+    output:
+      "Keep the SQL and index diff, per-scale ¶p99_ms¶ and ¶shared_blks_read¶ measurements, parity check logs, and the verified Pull Request on ¶thermite/postgres-query-opt¶.",
+  },
   "cuda-fp8-gemm": {
     audience: "AI labs",
     lead: "Can an FP8 matrix multiplication kernel meet a throughput target and still match a higher-precision reference?",
