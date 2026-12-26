@@ -1,28 +1,32 @@
-# `theme-cobalt`
+# Cobalt Theme
 
-CSS-only Cool Blue Flame theme plugin (`theme-cobalt`) for Thermite with WCAG-verified oxy-cobalt primary accents, indigo `--working` separation, and subtle cool slate/obsidian neutrals across Light and Dark modes.
+CSS-only Cool Blue Flame theme pack for Thermite Control featuring WCAG-verified oxy-cobalt primary accents, indigo working status indicators, and cool slate/obsidian surfaces across Light and Dark modes.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "theme-cobalt"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `css: "./theme.css"` (zero JS, zero Postgres schemas, zero idle cost when disabled).
-- **Palette ([`theme.css`](./theme.css)):**
-  - **Light:** `--primary` / `--sidebar-primary` / `--brand-accent` / `--ring` `#0c5db9` (`#ffffff` foreground), `--brand-accent-tint` `#e8f3ff`, `--brand-mark` `#2589f5`, separated `--working` indigo `#4f46e5` (`#eef0ff` tint), and subtle cool slate neutrals.
-  - **Dark (`@media (prefers-color-scheme: dark)` and `:root.dark`):** `--primary` / `--sidebar-primary` `#38b2f6` (`#08101c` foreground), `--brand-accent` / `--ring` `#5cb8ff`, `--brand-accent-tint` `#112744`, `--brand-mark` `#38bdf8`, separated `--working` indigo `#818cf8` (`#1c1e42` tint), and cool obsidian neutrals.
-  - **Surface style harmonization:** defines matching Light and Dark `--cozy-canvas-bg`, `--cozy-card`, `--cozy-sidebar`, `--cozy-surface-header`, `--glass-canvas-bg`, and `--scrollbar-thumb*` custom properties so the palette composes cleanly across Magnesium's Crisp, Cozy, and Glass surface styles.
+Install and activate Cobalt with one click in **Setup › Appearance** (`#/setup/appearance`), or via the CLI:
+
+```sh
+thermite plugins install --source theme-cobalt --json
+thermite plugins set-enabled theme-cobalt --enabled true --json
+thermite settings update --patch '{"theme":{"plugin":"theme-cobalt"}}' --json
+```
+
+Revert to **Thermite (Default)** at any time in **Setup › Appearance** or by disabling/uninstalling `theme-cobalt` (Control automatically resets `settings.theme.plugin` to `null` while keeping your surface style and avatar). See [Manage plugins, surface styles, themes, and avatars](../../docs/how-to/manage-plugins-and-themes.md).
+
+## Configuration & secrets
+
+This theme pack requires no settings or secrets. Color mode (`System`, `Light`, `Dark`) and surface style (`Cozy`, `Glass`, `Crisp`) are controlled orthogonally in **Setup › Appearance**.
 
 ## Usage
 
-Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
+Cobalt applies automatically across both the Control web app (`/`) and the embedded API & docs Portal (`/docs`) via server-injected `<link id="thermite-theme-css">` for zero flash on reload:
 
-```sh
-thermite plugins install --source theme-cobalt
-thermite settings update --patch '{"theme":{"plugin":"theme-cobalt"}}'
-```
+- **Light mode:** Oxy-cobalt primary accents (`#0c5db9` with `#ffffff` foreground, `#e8f3ff` tint), `#2589f5` mark, separated indigo `--working` status (`#4f46e5`), and cool slate neutrals.
+- **Dark mode:** Bright oxy-cobalt primary accents (`#38b2f6` with `#08101c` foreground, `#112744` tint), separated indigo `--working` status (`#818cf8`), and cool obsidian neutrals (`#0b0f17` canvas, `#121926` cards).
+- **Surface style harmony:** Provides matching Light and Dark tokens for Magnesium's `Cozy`, `Glass`, and `Crisp` surface styles.
 
-## Validation
+## Security & isolation
 
-All CSS declarations pass `@thermite/core`'s token-only `validateAndSanitizeThemeCss` validator with zero external URLs, `@import` rules, or arbitrary selectors:
-
-```sh
-node scripts/test.mjs packages/core/tests/theme-css.test.ts packages/control/tests/theme-plugins.test.ts
-```
+- **Zero JavaScript & zero database tables:** Ships strictly declarative CSS custom properties with zero server code, zero PostgreSQL schemas, and zero runtime overhead when disabled.
+- **Strict CSS sanitization:** Control validates and sanitizes `theme.css` on load (token-only custom properties, `<= 64 KiB`, zero external `url()` or `@import` fetches, zero arbitrary selectors) and serves it with `nosniff` and content-hashed caching.

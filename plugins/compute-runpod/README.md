@@ -1,75 +1,84 @@
-# `@thermite/plugin-compute-runpod`
+# RunPod Compute
 
-Control-plane compute plugin (`compute-runpod`) that discovers RunPod GPU inventory and provisions, enrolls, and terminates on-demand runner pods via the RunPod GraphQL API.
+Provision, enroll, and terminate on-demand RunPod GPU runner pods over GraphQL with zero exposed inbound ports, WebSocket NATS transport, and automatic wall-proof verification.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "compute-runpod"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `control: "./src/index.ts"` (no `runner` entrypoint, UI slots, migrations, or `needs`).
-- **Compute hook:** registers a `ComputePlugin` (`id: "compute-runpod"`) via `t.registerCompute(compute)` and exposes `{ compute }` (`RunPodComputeProvidedApi`) via `t.provide(...)`.
-- **Door actions (REST + MCP):**
-  - `compute-runpod.discover` (`GET /v1/plugins/compute-runpod/targets`, capability `compute-runpod:read`, idempotent, MCP `readOnly`): queries RunPod `gpuTypes` with VRAM, `cloudType` filter, and stock status (`out`/`unavailable` marked unavailable).
-  - `compute-runpod.provision` (`POST /v1/plugins/compute-runpod/provision`, capability `compute-runpod:manage`): deploys an on-demand pod (`podFindAndDeployOnDemand`) for `{ targetId, label?, image? }`.
-  - `compute-runpod.terminate` (`POST /v1/plugins/compute-runpod/terminate`, capability `compute-runpod:manage`, idempotent, MCP `destructive`): terminates a pod via `podTerminate`.
-- **Zero core edits / zero idle cost:** when disabled, the plugin registers no routes, timers, tables, or UI assets.
+Install `compute-runpod` in **Setup › Plugins** (`#/setup/plugins`) or from the CLI with your RunPod API key and preferred pool settings:
 
-## Requirements
+```sh
+# Install with a RunPod API key (automatically sealed with AES-256-GCM)
+thermite plugins install --source compute-runpod \
+  --settings '{"runpod_api_key":"<your-runpod-api-key>","cloudType":"SECURE","gpuCount":"1"}' \
+  --json
 
-- Node.js `>= 22.19` and Thermite Control `>= 1.0.0`.
-- A RunPod API key stored in plugin secret `runpod_api_key` (or provided via `apiKey` / `getApiKey`).
-- Outbound HTTPS access from Control to `https://api.runpod.io/graphql` (or configured `apiUrl`).
-- A runner container image pullable by RunPod (default `ghcr.io/usethermite/thermite-runner:1.0.0`).
+# Enable (or disable) the plugin
+thermite plugins set-enabled compute-runpod --enabled true --json
+```
 
-## Configuration & usage
+See [Manage plugins and themes](../../docs/how-to/manage-plugins-and-themes.md) for general plugin management.
 
-**Plugin settings (`plugin.json`):**
+## Configuration & secrets
+
+Configure `compute-runpod` via `plugins.install` settings (`--settings '<json>'` or **Setup › Plugins**):
 
 | Setting | Secret | Default | Description |
 | --- | --- | --- | --- |
-| `apiUrl` | No | `https://api.runpod.io/graphql` | RunPod GraphQL API endpoint URL |
-| `defaultImage` | No | `ghcr.io/usethermite/thermite-runner:1.0.0` | Default container image for runner pods |
-| `cloudType` | No | `SECURE` | RunPod cloud pool (`SECURE`, `COMMUNITY`, or `ALL`) |
-| `gpuCount` | No | `1` | GPUs per provisioned pod (integer `1`–`8`) |
-| `pollIntervalMs` | No | `250` | Poll interval (ms) while waiting for enrollment |
-| `enrollTimeoutMs` | No | `60000` | Timeout (ms) for runner enrollment and wall proof |
-| `runpod_api_key` | Yes | — | RunPod GraphQL API bearer key (`t.secrets.get("runpod_api_key")`) |
+| `apiUrl` | No | `https://api.runpod.io/graphql` | RunPod GraphQL API endpoint URL (HTTPS required for remote endpoints). |
+| `defaultImage` | No | `ghcr.io/iammrduncan/thermite` | Default container image pulled by RunPod runner pods. |
+| `cloudType` | No | `SECURE` | RunPod cloud pool (`SECURE`, `COMMUNITY`, or `ALL`). |
+| `gpuCount` | No | `1` | Default GPU count per provisioned pod (integer `1`–`8`). |
+| `pollIntervalMs` | No | `250` | Polling interval in milliseconds while waiting for runner enrollment. |
+| `enrollTimeoutMs` | No | `60000` | Timeout in milliseconds waiting for enrollment and a passing wall proof. |
+| `runpod_api_key` | Yes | *(required)* | RunPod GraphQL API bearer key. |
 
-**Exports ([`src/index.ts`](./src/index.ts)):**
+### Automatic secret sealing
 
-- `COMPUTE_RUNPOD_MANIFEST` — parsed `PluginManifest`
-- `createRunPodComputePlugin(opts?: RunPodComputePluginOptions)` — returns `{ manifest, setup }` for `PluginHost.load(...)`
-- `createRunPodComputeDriver(opts?: RunPodComputeDriverOptions)` — creates the standalone `ComputePlugin`
+`runpod_api_key` is declared `secret: true` in the plugin manifest. When you pass it to `plugins.install`:
 
-`RunPodComputeDriverOptions` supports `apiUrl`, `defaultImage`, `cloudType`, `gpuCount`, `containerDiskInGb` (default `20`), `volumeInGb` (default `0`), `apiKey`, `getApiKey`, `fetch`, `pollIntervalMs`, `enrollTimeoutMs`, `signal`, `deliverBootstrap`, `waitForMachine`, `listMachines`, and `log`. When loaded through `PluginHost`, `listMachines` defaults to `t.callAction("machines.list", {})`.
+- Control encrypts `runpod_api_key` with AES-256-GCM into Control's sealed secrets store and strips it from plaintext plugin settings.
+- Updating non-secret settings later (such as `cloudType` or `gpuCount`) without resending `runpod_api_key` preserves the existing sealed key.
+- Re-sending `runpod_api_key` rotates the key; uninstalling the plugin deletes the sealed key.
+- `plugins.list` never returns secret values.
 
-```ts
-import { createRunPodComputePlugin } from "@thermite/plugin-compute-runpod";
+### Container runner bootstrap (`ghcr.io/iammrduncan/thermite`)
 
-const plugin = createRunPodComputePlugin();
-await host.load({
-  manifest: plugin.manifest,
-  setup: plugin.setup,
-  settings: {
-    cloudType: "SECURE",
-    gpuCount: "1",
-  },
-  secrets, // serves "runpod_api_key"
-});
+The default `ghcr.io/iammrduncan/thermite` image boots `thermite-control` by default, so `compute-runpod` launches every RunPod pod with explicit `dockerArgs` overriding the entrypoint to the ephemeral runner bootstrap command:
+
+```text
+node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join
 ```
 
-Pods are provisioned with `ports: ""` and `THERMITE_NATS_PREFER_WS="1"`, `THERMITE_NATS_LEAF_MODE="1"`. During `enroll(instanceId, joinToken, controlUrl)`, bootstrap env vars (`THERMITE_RUNNER_NAME` bound to `instanceId`, `THERMITE_CONTROL_URL`, `THERMITE_WS_FALLBACK_URL` as `ws(s)://<host>/nats`, `THERMITE_NATS_PREFER_WS`, `THERMITE_NATS_LEAF_MODE`, and `THERMITE_JOIN_TOKEN`) are delivered via `podEditJob` (or a custom `deliverBootstrap` callback).
+During enrollment, `compute-runpod` delivers `THERMITE_RUNNER_NAME` (bound to the unique RunPod pod ID), `THERMITE_CONTROL_URL`, `THERMITE_WS_FALLBACK_URL` (`wss://<control-host>/nats`), `THERMITE_NATS_PREFER_WS=1`, and the single-use `THERMITE_JOIN_TOKEN` with `ports: ""` (zero inbound ports). On startup, `thermite-runner --auto-join` captures and scrubs `THERMITE_JOIN_TOKEN` from `process.env` before running wall checks or workloads, enrolls via Control's join flow, and connects outbound over WebSocket NATS.
 
-## Security & operational notes
+> **Wall mode note:** RunPod containers normally do not expose a nested Docker/Podman daemon inside the pod. Unless your custom image provides a container runtime for `wall-container`, verify your wall proof requirements carefully (see [Add a runner](../../docs/how-to/add-a-runner.md) and [Security and isolation model](../../docs/explanation/security-and-isolation.md)).
 
-- **No exposed inbound ports:** provisioned pods request `ports: ""` and connect outbound using NATS WebSocket leaf mode (`THERMITE_WS_FALLBACK_URL`).
-- **Automatic teardown on failure:** if bootstrap, enrollment timeout, or wall self-test (`wallPassed !== true`, throwing `FORBIDDEN`) fails, `enroll()` automatically invokes `podTerminate` (`ignoreAbort: true`) so failed pods do not keep accruing charges. Account spend caps are enforced in RunPod rather than inside this plugin.
-- **Safe idempotent termination:** `terminate()` treats pod-not-found and already-terminated messages as success while explicitly refusing to swallow auth/API-key errors.
-- **Enrollment matching guards:** pre-existing machine IDs are snapshotted before bootstrap; retired runners matching the instance ID fail closed with `FORBIDDEN`.
-- **Transport & input validation:** rejects remote cleartext `http://` (loopback only), URL credentials, query strings, fragments, HTTP `3xx` redirects (`redirect: "manual"`), invalid GPU/pod/label/image names, and invalid disk/GPU counts.
-- **Secret scrubbing:** `runpod_api_key` and `joinToken` (plus URL-encoded variants) are replaced with `[redacted]` before 240-character error truncation.
+## Usage
 
-## Testing
+Discover available GPU types, deploy pods, and terminate pods via `thermite compute-runpod <subcommand>` (or `thermite plugin compute-runpod <subcommand>`), REST, or MCP:
 
 ```sh
-node scripts/test.mjs plugins/compute-runpod/tests/compute-runpod.test.ts
-npm run typecheck
+# List RunPod GPU types, VRAM, and availability for your configured cloudType
+thermite compute-runpod discover --json
+
+# Provision an on-demand GPU runner pod
+thermite compute-runpod provision \
+  --target-id "NVIDIA RTX 4090" \
+  --label rp-gpu-01 --json
+
+# Terminate a pod by instanceId (idempotent)
+thermite compute-runpod terminate --instance-id <podId> --json
 ```
+
+| Action | HTTP route | Capability | Summary |
+| --- | --- | --- | --- |
+| `compute-runpod.discover` | `GET /v1/plugins/compute-runpod/targets` | `compute-runpod:read` | Query RunPod GPU types, VRAM, and live stock availability. |
+| `compute-runpod.provision` | `POST /v1/plugins/compute-runpod/provision` | `compute-runpod:manage` | Deploy an on-demand RunPod GPU runner pod with runner `dockerArgs` and zero inbound ports. |
+| `compute-runpod.terminate` | `POST /v1/plugins/compute-runpod/terminate` | `compute-runpod:manage` | Terminate a RunPod runner pod (idempotent; preserves auth errors). |
+
+## Security & isolation
+
+- **Capabilities & secret boundary:** Actions require `compute-runpod:read` or `compute-runpod:manage`. Internal `run_worker` and `run_advisor` principals are denied (`403 FORBIDDEN`). Non-owner grants and web-paired sessions are blocked (`403 FORBIDDEN`) from installing secrets or mutating settings on plugins with sealed secrets.
+- **Zero inbound ports & auto-teardown:** Provisioned pods request `ports: ""` and dial Control outbound over `wss://<control>/nats`. If bootstrap, enrollment timeout, or wall self-test (`wallPassed !== true`) fails, `compute-runpod` automatically terminates the pod so failed instances do not accrue charges. Set billing caps in your RunPod account directly.
+- **Transport, input & scrubbing guards:** Rejects remote cleartext `http://` endpoints, embedded URL credentials, query strings/fragments, HTTP `3xx` redirects, and malformed image/GPU/pod identifiers. Both `runpod_api_key` and `joinToken` (raw and URL-encoded) are scrubbed from error text before truncation, and `thermite-runner --auto-join` removes `THERMITE_JOIN_TOKEN` from `process.env` before spawning any subprocess.
+- **Database isolation:** `compute-runpod` creates zero PostgreSQL tables and imposes zero idle overhead when disabled.

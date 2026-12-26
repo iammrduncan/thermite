@@ -1,70 +1,103 @@
-# `machinelearning-models`
+# Machine Learning Models
 
-Optional default-OFF plugin (`@thermite/plugin-machinelearning-models`) for pinned Hugging Face and HTTPS URL ML model provisioning, local runner model discovery (`$HF_HOME`, Ollama, safetensors/GGUF), and SHA-256-verified read-only weight caching for offline experiment containers.
+Pinned Hugging Face and HTTPS URL model provisioning, local runner model discovery (`$HF_HOME`, Ollama, safetensors/GGUF), and SHA-256-verified read-only weight caching for offline experiment containers.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "machinelearning-models"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `defaultEnabled: false`, Control entry `./src/index.ts`, Runner entry `./src/runner-adapter.ts`, UI page `./ui/client.mjs`, `uiEntry: "/v1/plugins/machinelearning-models/ui.js"`, migrations `./migrations`.
-- **UI slots (`uiSlots`):**
-  - `nav.item` — **Models** catalog & cache workspace (visibility controlled by `showNavItem`; still reachable via Setup when hidden).
-  - `runtime.artifacts` — **Model artifacts & weights** selector for campaign `runtime.mounts[]`.
-  - `compute.machine.summary` — per-machine cached/local model badge in Compute list.
-  - `compute.machine.detail` — **ML Models & Cache** tab on machine detail views (prewarm, verify, scan, prune).
-  - `setup.section` — **Setup › ML Models** (sealed Hugging Face fetch token, default storage target, cache/disk budgets, `scanRoots`).
-- **Bootstrap extension (`t.registerBootstrapExtension`, [`src/bootstrap.ts`](./src/bootstrap.ts)):**
-  - Read-only `ml_resolve_hf_model` — resolves a Hugging Face repo or HTTPS URL to an immutable 40-char `commitSha`, file SHA-256 digests, format, pickle advisory, and recommended `runtime.mounts[]` entry without downloading weights.
-  - Read-only `ml_list_available_models` — lists pinned and runner-local models available for mounting without exposing host paths or secrets.
-  - `normalizeProposedMount` — normalizes ML mounts into pinned `:ro` `runtime.mounts[]` entries (`target: "/models/<alias>"`, `env: "MODEL_PATH"`, `HF_HUB_OFFLINE=1`).
-- **Postgres schema (`plugin_machinelearning_models`):** [`migrations/001_init.sql`](./migrations/001_init.sql) creates `models`, `model_files`, `machine_models`, and `settings`. Hugging Face tokens are never stored in plugin SQL tables.
+`machinelearning-models` is an optional plugin (disabled by default). Install and enable it in **Setup › Plugins** (`#/setup/plugins`) or via the CLI:
 
-## Unified Actions & Broker Routes
+```sh
+thermite plugins install --source machinelearning-models --json
+thermite plugins set-enabled machinelearning-models --enabled true --json
+```
 
-All nine actions are registered in [`src/actions.ts`](./src/actions.ts) and exposed across REST, policy-filtered MCP, `/v1/catalog.json`, and `thermite plugin`:
+To allow enrolled compute runners to stage, cache, and scan models on disk, add `"machinelearning-models"` to `artifactPlugins` in each target runner's `runner.json` (or under `runtimePolicy.artifactPlugins`). See [Configure runtimes and artifacts](../../docs/how-to/configure-runtimes-and-artifacts.md) for runner artifact policies.
+
+## Configuration & secrets
+
+Configure plugin defaults in **Setup › ML Models** or via `plugins.install` settings:
+
+| Setting | Secret | Default | Description |
+| --- | --- | --- | --- |
+| `showNavItem` | No | `"true"` | Show **Models** in the left navigation rail (still reachable via **Setup › ML Models** when hidden). |
+| `defaultStorageTarget` | No | `"container_volume"` | Default runner storage target (`"container_volume"` for `--wall container`, `"runner_host"` for `--wall host` or local scans). |
+| `maxArtifactCacheGb` | No | `"200"` | Per-runner ML model cache budget in GiB (tracked separately from the OCI image cache). |
+| `minFreeDiskGb` | No | `"10"` | Minimum free disk space in GiB required on a runner before starting a download. |
+| `requireSha256` | No | `"true"` | Require verified SHA-256 checksums on every staged weight file before container mount. |
+| `autoDiscoverHeartbeat` | No | `"true"` | Sync runner cached and local model inventory from runner heartbeats (zero background timers). |
+| `scanRoots` | No | `"[]"` | JSON array of extra runner-local directory roots to scan (active in `runner_host` mode only). |
+
+### Gated Hugging Face token (never sent to runners)
+
+To download gated Hugging Face repositories, save a read-only Hugging Face token in **Setup › ML Models** (backed by owner-only `POST /v1/plugins/machinelearning-models/token`). Control encrypts the token with AES-256-GCM in its sealed secrets store and never sends raw `hf_*` tokens to runners. During prewarm or prepare steps, Control issues a short-lived HMAC-signed `thm_ml_v2.*` prepare token scoped strictly to `(jobId, machineId, artifactSlugs, commitShas)` and revokes it automatically when the job finishes.
+
+## Usage
+
+### Control UI surfaces
+
+- **Models workspace:** Browse pinned models and discovered runner-local models (`$HF_HOME/hub`, `~/.ollama/models`, `safetensors`, `gguf`, `mlx`), resolve Hugging Face repos to immutable 40-character commit SHAs without downloading weights, pin models, and inspect file checksums.
+- **Compute › Machine Detail › ML Models & Cache:** Prewarm weights onto specific GPUs/nodes, re-verify SHA-256 integrity, trigger local scans, or prune unused cache entries.
+- **Campaign Setup › Model artifacts & weights:** Pick pinned or local models and generate normalized `runtime.mounts[]` entries automatically.
+
+### Campaign manifest (`thermite.yaml`)
+
+Mount verified weights read-only into `--network=none` experiment containers using `runtime.mounts[]`:
+
+```yaml
+runtime:
+  image: ghcr.io/example/pytorch-cuda:latest
+  mounts:
+    - artifact: ml/qwen2-5-7b-instruct
+      target: /models/qwen2-5-7b-instruct
+      env: MODEL_PATH
+      provider: machinelearning-models
+      source: hf:Qwen/Qwen2.5-7B-Instruct
+      revision: a09a35458c702b33eeacc393d103063234e8bc28
+```
+
+Thermite mounts the staged volume read-only at `target`, exports `MODEL_PATH` (or your chosen `env` variable), and sets `HF_HUB_OFFLINE=1` inside the offline container.
+
+### Storage targets
+
+- **`container_volume` (default, for `--wall container`):** Stages verified weights into labeled OCI volumes using a crash-safe staging journal and mounts them `:ro` into offline experiment containers.
+- **`runner_host` (for `--wall host` or existing local caches):** Uses a runner content-addressed cache and bounded local scanner to discover existing weights under `$HF_HOME/hub`, `~/.ollama/models`, and configured `scanRoots`, flagging legacy pickle checkpoints with `hasPickleWeights: true`.
+
+### CLI & API actions
+
+Invoke actions via `thermite ml <subcommand>` (or `thermite plugin ml.<subcommand>`), REST, or MCP:
+
+```sh
+# List pinned and discovered runner-local models
+thermite ml models-list --json
+
+# Resolve Hugging Face repo metadata and SHA-256 file digests without downloading weights
+thermite ml models-resolve --source-kind huggingface --repo-id Qwen/Qwen2.5-7B-Instruct --json
+
+# Pin a model at an immutable commit SHA and prewarm a runner
+thermite ml models-pin --source-kind huggingface \
+  --repo-id Qwen/Qwen2.5-7B-Instruct \
+  --prewarm-machine-ids '["m_demo"]' --json
+
+# Re-verify staged checksums or prune unused cache on a machine
+thermite ml models-verify ml/qwen2-5-7b-instruct --machine-id m_demo --json
+thermite ml models-prune --machine-id m_demo --json
+```
 
 | Action | HTTP route | Capability | Summary |
 | --- | --- | --- | --- |
-| `ml.models.list` | `GET /v1/ml/models` | `machinelearning-models:read` | List pinned Hugging Face/URL models and discovered runner-local models with cache summary. |
-| `ml.models.get` | `GET /v1/ml/models/:slug` | `machinelearning-models:read` | Inspect model metadata, file SHA-256 checksums, per-machine presence, and manifest preview. |
+| `ml.models.list` | `GET /v1/ml/models` | `machinelearning-models:read` | List pinned models and discovered runner-local models with cache totals. |
+| `ml.models.get` | `GET /v1/ml/models/:slug` | `machinelearning-models:read` | Inspect model metadata, file SHA-256 digests, machine presence, and mount preview. |
 | `ml.models.resolve` | `POST /v1/ml/models/resolve` | `machinelearning-models:read` | Resolve Hugging Face or direct HTTPS URL metadata without downloading weights. |
-| `ml.models.pin` | `POST /v1/ml/models/pin` | `machinelearning-models:write` | Pin a model at an immutable `commitSha` or SHA-256 digest and optionally prewarm target machines. |
-| `ml.models.unpin` | `DELETE /v1/ml/models/:slug` | `machinelearning-models:write` | Unpin a model and optionally prune runner caches (blocked when active runs hold refs). |
-| `ml.models.prewarm` | `POST /v1/ml/models/:slug/prewarm` | `machinelearning-models:manage` | Dispatch `artifact_op` `prewarm` jobs to stage and SHA-256-verify weights on target machines. |
+| `ml.models.pin` | `POST /v1/ml/models/pin` | `machinelearning-models:write` | Pin a model at an immutable `commitSha` or SHA-256 digest and optionally prewarm runners. |
+| `ml.models.unpin` | `DELETE /v1/ml/models/:slug` | `machinelearning-models:write` | Unpin a model and optionally prune caches (blocks pruning while active runs hold references). |
+| `ml.models.prewarm` | `POST /v1/ml/models/:slug/prewarm` | `machinelearning-models:manage` | Dispatch runner `prewarm` jobs to stage and SHA-256-verify weights on target machines. |
 | `ml.models.verify` | `POST /v1/ml/models/:slug/verify` | `machinelearning-models:manage` | Re-verify SHA-256 integrity of a staged model on a machine. |
-| `ml.models.prune` | `POST /v1/ml/cache/prune` | `machinelearning-models:manage` | Reclaim unused ML model cache on a machine (skips active runs). |
-| `ml.models.scan` | `POST /v1/ml/machines/:machineId/scan` | `machinelearning-models:manage` | Trigger an immediate local disk scan (`runner_host`) or volume refresh (`container_volume`). |
+| `ml.models.prune` | `POST /v1/ml/cache/prune` | `machinelearning-models:manage` | Reclaim unused ML model cache on a machine (skips models referenced by active runs). |
+| `ml.models.scan` | `POST /v1/ml/machines/:machineId/scan` | `machinelearning-models:manage` | Trigger an immediate bounded local disk scan or volume inventory refresh on a machine. |
 
-Additional routes registered in [`src/broker.ts`](./src/broker.ts):
+## Security & isolation
 
-- `GET/POST/DELETE /v1/plugins/machinelearning-models/token` and `POST /token/test` (`auth: "owner"`) — manage and test the sealed `hf_token` (fetch-only; plaintext never returned).
-- `GET /settings` (`auth: "authenticated"`) and `PATCH /settings` (`auth: { capability: "machinelearning-models:manage" }`) — read/update plugin settings.
-- `POST /broker/resolve` and `POST /broker/manifest` (`auth: "public"` at Door with mandatory HMAC-signed Bearer `thm_ml_v2.*` prepare-token verification) — runner-only gated Hugging Face download/metadata broker so raw `hf_*` tokens never leave Control.
-
-## Storage Targets & Local Discovery
-
-- **`container_volume` (default, for `--wall container`):** Stages verified weights into labeled OCI volumes (`volume-staging.ts`) tracked by a crash-safe staging journal and mounted read-only (`:ro`) into `--network=none` experiment containers.
-- **`runner_host` (for `--wall host` or local caches):** Uses the runner content-addressed cache (`cas-cache.ts`) and bounded local scanner (`scanner.ts`, `MAX_SCAN_DEPTH = 4`, `MAX_SCAN_ENTRIES = 5000`, `MAX_SCANNED_ARTIFACTS = 200`) to discover existing local models under `$HF_HOME/hub` (or `$XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`), `~/.ollama/models` manifests/blobs, and configured `scanRoots` (`gguf`, `safetensors`, `mlx`, `tffp6`, and legacy pickle weights flagged with `hasPickleWeights: true`).
-
-## Plugin Settings (`plugin.json`)
-
-| Setting | Default | Description |
-| --- | --- | --- |
-| `showNavItem` | `"true"` | Show **Models** in the left navigation sidebar. |
-| `defaultStorageTarget` | `"container_volume"` | Default runner storage target (`container_volume` or `runner_host`). |
-| `maxArtifactCacheGb` | `"200"` | Per-runner ML model cache budget in GiB (separate from the OCI image cache). |
-| `minFreeDiskGb` | `"10"` | Minimum free disk space in GiB required on a runner before starting a download. |
-| `requireSha256` | `"true"` | Require verified SHA-256 checksums on every staged weight file before container mount. |
-| `autoDiscoverHeartbeat` | `"true"` | Sync runner cached and local model inventory from `machine.heartbeat` events (zero background timers). |
-| `scanRoots` | `"[]"` | JSON array of runner-local scan root hints (active in `runner_host` mode only). |
-
-## Security & Operational Notes
-
-- **Zero model tokens on runners:** Control registers an `ArtifactPrepTokenProvider` that mints short-lived HMAC-SHA256 `thm_ml_v2.*` prepare tokens scoped strictly to `(jobId, machineId, artifactSlugs, commitShas)` and revokes them automatically on `job.finished`. Gated Hugging Face redirects are checked against `TRUSTED_HF_CDN_HOSTS` (`redirect: "manual"`), and non-LFS inline responses are capped at `32 MiB`.
-- **Confinement & internal caller denial:** Local directory scans resolve symlinks strictly inside each scan root; broker routes reject `run_worker` / `run_advisor` headers with `403 FORBIDDEN`.
-- **Zero idle cost when disabled:** Adds zero DB tables, routes, heartbeat hooks, or UI bundle bytes until explicitly enabled.
-
-## Testing
-
-```sh
-node scripts/test.mjs 'plugins/machinelearning-models/tests/*.test.ts'
-npx tsc --noEmit -p plugins/machinelearning-models/tsconfig.json
-```
+- **Zero model tokens on runners:** Raw Hugging Face tokens stay sealed inside Control and never cross onto runner hosts; brokered downloads validate Hugging Face CDN redirects against an explicit host allowlist (`redirect: "manual"`) and cap non-LFS inline payloads at `32 MiB`.
+- **Integrity, confinement & active-run protection:** Every staged file is SHA-256 verified before mounting when `requireSha256` is `"true"`, legacy pickle weights surface explicit warnings, local disk scans confine symlinks inside each scan root (`<= 4` depth, `<= 5000` entries), and cache pruning never removes weights held by active runs.
+- **Capabilities & internal agent wall:** Actions require `machinelearning-models:{read,write,manage}`; token management requires an owner session (`auth: "owner"`). Internal `run_worker` and `run_advisor` principals are denied (`403 FORBIDDEN`) across all actions and broker endpoints.
+- **Database isolation:** Catalog records live strictly in the isolated `plugin_machinelearning_models` PostgreSQL schema (never storing Hugging Face tokens in SQL tables) with zero idle cost when disabled.

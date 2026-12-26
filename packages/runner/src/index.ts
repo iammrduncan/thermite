@@ -2,6 +2,7 @@ import { RUNNER_VERSION } from "./version.ts";
 
 export const PACKAGE = { name: "@thermite/runner", version: RUNNER_VERSION } as const;
 
+export * from "./bootstrap.ts";
 export * from "./devices/index.ts";
 export * from "./git-fetch.ts";
 export * from "./join.ts";

@@ -31,6 +31,7 @@ export type RunPodBootstrapPayload = R<{
   controlUrl: string;
   wsFallbackUrl: string;
   joinToken: string;
+  dockerArgs: string;
 }>;
 export type RunPodDeliverBootstrapFn = (payload: RunPodBootstrapPayload) => Promise<void>;
 export type RunPodComputeDriverOptions = R<{
@@ -71,6 +72,8 @@ export const COMPUTE_RUNPOD_MANIFEST: PluginManifest = parsePluginManifest(
 
 const DEF_URL = "https://api.runpod.io/graphql";
 const DEF_IMG = "ghcr.io/iammrduncan/thermite";
+export const RUNPOD_RUNNER_DOCKER_ARGS =
+  "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join";
 const CLOUD_TYPES = new Set<RunPodCloudType>(["SECURE", "COMMUNITY", "ALL"]);
 const GPU_RE = /^[a-zA-Z0-9][a-zA-Z0-9 ._+:-]{0,95}$/;
 const POD_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
@@ -388,13 +391,13 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
           gpuTypeId: targetId,
           name: podName,
           imageName: image,
+          dockerArgs: RUNPOD_RUNNER_DOCKER_ARGS,
           containerDiskInGb: diskGb,
           volumeInGb: volGb,
           ports: "",
           env: [
             { key: "THERMITE_RUNNER_NAME", value: podName },
             { key: "THERMITE_NATS_PREFER_WS", value: "1" },
-            { key: "THERMITE_NATS_LEAF_MODE", value: "1" },
           ],
         },
       });
@@ -417,7 +420,8 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
       if (!tok || hasCtrl(joinToken)) throw err("VALIDATION_ERROR", "Invalid joinToken");
       const url = assertUrl(controlUrl, "controlUrl");
       const parsedUrl = new URL(url);
-      const wsFallback = `${parsedUrl.protocol === "https:" ? "wss:" : "ws:"}//${parsedUrl.host}/nats`;
+      const basePath = parsedUrl.pathname.replace(/\/+$/, "");
+      const wsFallback = `${parsedUrl.protocol === "https:" ? "wss:" : "ws:"}//${parsedUrl.host}${basePath}/nats`;
       const apiKey = await resolveKey();
       const secrets = [apiKey, tok];
       const preExistingIds = new Set<string>();
@@ -434,6 +438,7 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
             controlUrl: url,
             wsFallbackUrl: wsFallback,
             joinToken: tok,
+            dockerArgs: RUNPOD_RUNNER_DOCKER_ARGS,
           });
         } else {
           await gql(
@@ -442,6 +447,7 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
               input: {
                 podId: inst.instanceId,
                 imageName: inst.image,
+                dockerArgs: RUNPOD_RUNNER_DOCKER_ARGS,
                 containerDiskInGb: diskGb,
                 volumeInGb: volGb,
                 env: [
@@ -449,7 +455,6 @@ export function createRunPodComputeDriver(opts?: RunPodComputeDriverOptions): Co
                   { key: "THERMITE_CONTROL_URL", value: url },
                   { key: "THERMITE_WS_FALLBACK_URL", value: wsFallback },
                   { key: "THERMITE_NATS_PREFER_WS", value: "1" },
-                  { key: "THERMITE_NATS_LEAF_MODE", value: "1" },
                   { key: "THERMITE_JOIN_TOKEN", value: tok },
                 ],
               },

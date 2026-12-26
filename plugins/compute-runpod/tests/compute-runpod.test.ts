@@ -10,6 +10,7 @@ import {
   COMPUTE_RUNPOD_MANIFEST,
   createRunPodComputeDriver,
   createRunPodComputePlugin,
+  RUNPOD_RUNNER_DOCKER_ARGS,
 } from "../src/index.ts";
 
 const OWNER_GRANT = createGrantFromProfile({
@@ -291,18 +292,28 @@ test("compute-runpod loads via PluginHost, waits for async wall probe without de
     "ghcr.io/iammrduncan/thermite",
   );
   assert.equal(deployed.imageName, "ghcr.io/iammrduncan/thermite");
+  assert.equal(
+    RUNPOD_RUNNER_DOCKER_ARGS,
+    "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts --auto-join",
+  );
+  assert.equal(deployed.dockerArgs, RUNPOD_RUNNER_DOCKER_ARGS);
   assert.equal(deployed.cloudType, "SECURE");
   assert.equal(deployed.gpuCount, 2);
   assert.equal(deployed.ports, "");
   const envArr = deployed.env as { key: string; value: string }[];
   assert.ok(envArr.some((e) => e.key === "THERMITE_NATS_PREFER_WS" && e.value === "1"));
-  assert.ok(envArr.some((e) => e.key === "THERMITE_NATS_LEAF_MODE" && e.value === "1"));
+  assert.equal(
+    envArr.some((e) => e.key === "THERMITE_NATS_LEAF_MODE"),
+    false,
+    "dead THERMITE_NATS_LEAF_MODE env var must not be emitted",
+  );
 
-  // 3. Enroll binds THERMITE_RUNNER_NAME to unique instanceId and waits for async wallPassed: true
+  // 3. Enroll binds THERMITE_RUNNER_NAME to unique instanceId, passes runner dockerArgs, and waits for async wallPassed: true
   const enrolled = await compute.enroll(inst.instanceId, joinToken, "https://control.example:8443");
   assert.deepEqual(enrolled, { machineId: "mach-rp-new-001" });
   assert.ok(listPolls >= 4, "must keep polling while async wall probe transitions false -> true");
   assert.equal(mock.activePods.has("rp-pod-1"), true, "healthy pod must NOT be destroyed");
+  assert.equal(mock.bootstrapInputs[0]?.dockerArgs, RUNPOD_RUNNER_DOCKER_ARGS);
   const bootEnv = (mock.bootstrapInputs[0]?.env ?? []) as { key: string; value: string }[];
   assert.ok(bootEnv.some((e) => e.key === "THERMITE_RUNNER_NAME" && e.value === "rp-pod-1"));
   assert.ok(bootEnv.some((e) => e.key === "THERMITE_JOIN_TOKEN" && e.value === joinToken));
@@ -310,6 +321,10 @@ test("compute-runpod loads via PluginHost, waits for async wall probe without de
     bootEnv.some(
       (e) => e.key === "THERMITE_WS_FALLBACK_URL" && e.value === "wss://control.example:8443/nats",
     ),
+  );
+  assert.equal(
+    bootEnv.some((e) => e.key === "THERMITE_NATS_LEAF_MODE"),
+    false,
   );
 
   // 4. Terminate + idempotent second call
@@ -423,4 +438,34 @@ test("compute-runpod fails closed on missing API key, remote cleartext http://, 
     () => noKey.terminate("../evil"),
     (err: unknown) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
   );
+});
+
+test("compute-runpod deliverBootstrap receives runner dockerArgs and preserves controlUrl base paths in wsFallbackUrl", async (t) => {
+  const apiKey = "rp-apikey-synthetic-path-12b4";
+  const joinToken = "join-tok-runpod-path-55c6";
+  const mock = await startMockRunPodApi(apiKey);
+  t.after(() => mock.close());
+
+  const delivered: Record<string, unknown>[] = [];
+  const driver = createRunPodComputeDriver({
+    apiUrl: mock.apiUrl,
+    apiKey,
+    deliverBootstrap: async (payload) => {
+      delivered.push({ ...payload });
+    },
+    waitForMachine: async () => ({ machineId: "mach-rp-subpath", wallPassed: true }),
+  });
+
+  const inst = await driver.provision({ targetId: "NVIDIA RTX 4090" });
+  const enrolled = await driver.enroll(
+    inst.instanceId,
+    joinToken,
+    "https://control.example:8443/thermite/",
+  );
+  assert.deepEqual(enrolled, { machineId: "mach-rp-subpath" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0]?.dockerArgs, RUNPOD_RUNNER_DOCKER_ARGS);
+  assert.equal(delivered[0]?.controlUrl, "https://control.example:8443/thermite");
+  assert.equal(delivered[0]?.wsFallbackUrl, "wss://control.example:8443/thermite/nats");
+  assert.equal(delivered[0]?.runnerName, inst.instanceId);
 });

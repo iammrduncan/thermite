@@ -13,7 +13,7 @@ import type {
   WallPlugin,
 } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
-import type { RunnerConfigFile } from "./join.ts";
+import { type RunnerConfigFile, validateExplicitWsFallbackUrl } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
 import { spawnInProcessGroup } from "./pgid.ts";
 import {
@@ -62,6 +62,7 @@ export type RunnerDaemonOptions = Readonly<{
   runnerVersion?: string;
   workRoot?: string;
   wallMode?: "container" | "host";
+  wsFallbackUrl?: string;
   allowedDevices?: readonly string[];
   runtimePolicy?: RunnerRuntimePolicy;
   runtimeProvisioner?: RuntimeProvisioner;
@@ -662,12 +663,20 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     : undefined;
   const ownsBus = !opts.bus;
   const runnerVersion = normalizeRunnerVersion(opts.runnerVersion) ?? RUNNER_VERSION;
+  const rawWsOverride =
+    (opts.wsFallbackUrl?.trim() ? opts.wsFallbackUrl : undefined) ??
+    (process.env.THERMITE_WS_FALLBACK_URL?.trim()
+      ? process.env.THERMITE_WS_FALLBACK_URL
+      : undefined);
+  const wsFallbackUrl = rawWsOverride
+    ? validateExplicitWsFallbackUrl(rawWsOverride)
+    : cfg.wsFallbackUrl;
   const bus =
     opts.bus ??
     (await createNatsRunnerBus({
       machineId: cfg.machineId,
       natsUrl: active?.natsUrlOverride ?? cfg.natsUrl,
-      wsFallbackUrl: cfg.wsFallbackUrl,
+      wsFallbackUrl,
       seed,
       caPem,
       preferWs: process.env.THERMITE_NATS_PREFER_WS === "1",

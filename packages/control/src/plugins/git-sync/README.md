@@ -1,62 +1,89 @@
-# Bundled `git-sync` Plugin
+# Git Sync
 
-Bundled core plugin (`packages/control/src/plugins/git-sync/`) that synchronizes promoted champion commits to external Git remotes and forges (GitHub, GitLab, Gitea/Forgejo), generates incremental Git bundles for `thermite pull`, and pushes run branches on demand.
+Delivers promoted champion commits to GitHub, GitLab, and Gitea/Forgejo remotes (push, tag, or pull/merge request), pushes run branches on demand, and generates incremental Git `.bundle` files for `thermite pull`.
 
-## Unified Actions (`PluginApi.registerActions`)
+## Install & enable
 
-All three actions are declared in [`index.ts`](./index.ts), scope-checked by `runId`, and exposed via REST, policy-filtered MCP (`git-sync_*`), `/v1/catalog.json`, and `thermite plugin git-sync <subcommand>`:
+`git-sync` is bundled with Thermite Control and enabled by default. Manage its enabled state in **Setup › Plugins** (`#/setup/plugins`) or via the CLI:
 
-| Action | HTTP route | Capability | Summary |
-| --- | --- | --- | --- |
-| `git-sync.sync_now` | `POST /v1/plugins/git-sync/sync` | `git-sync:write` | Synchronize a run's champion commit (or explicit `attemptId`) according to its `git.onChampion` policy and emit `git.sync_finished`. |
-| `git-sync.pull_bundle` | `POST /v1/plugins/git-sync/pull` | `git-sync:read` | Create and verify a full or incremental `.bundle` file confined inside `bundlesDir` for fast `thermite pull`. |
-| `git-sync.push_to_remote` | `POST /v1/plugins/git-sync/push-to-remote` | `git-sync:write` | Push a run's champion, frontier, or branch to an explicit `targetRemoteUrl` with optional `branch` and `gitCredentialId`. |
+```sh
+# Disable Git Sync
+thermite plugins set-enabled git-sync --enabled false --json
 
-Provided API (`t.provide`): `{ syncChampion, pullRun, pushToRemote }` (`GitSyncProvidedApi`).
+# Re-enable Git Sync
+thermite plugins set-enabled git-sync --enabled true --json
+```
 
-## Champion Sync Policies (`git.onChampion`) & Forge Support
+## Configuration & secrets
 
-When a champion is promoted (or `git-sync.sync_now` runs), `git-sync` updates `refs/heads/<branch>` (default `thermite/<campaignId>/<runId>`) and applies `git.onChampion` from the campaign manifest (falling back to live Git settings when set to `none`):
-
-| `git.onChampion` | Behavior |
-| --- | --- |
-| `none` | Updates the run branch in Control's local bare repository only (no outbound push). Runs with `gitMode: "internal_mirror"` or `"internal_managed"` always stay local. |
-| `push` | Pushes the champion commit to `<branch>` on the configured remote. |
-| `tag` | Creates an annotated tag `thermite/<campaignId>/champ-<N>` and atomically pushes both the branch and tag (rolling back the local tag if push fails). |
-| `pr` | Pushes `<branch>` and creates or updates a Pull Request / Merge Request against `git.base` (default `main`) with a champion metrics table. |
-
-Supported forges for `pr` mode:
-
-- **GitHub** ([`github.ts`](./github.ts)) — `github.com` (default `githubApiBase: https://api.github.com`, bearer token via sealed Git credential or `github_token`).
-- **GitLab** ([`gitlab.ts`](./gitlab.ts)) — `gitlab.com` or self-hosted GitLab via `gitlabApiBase` (`PRIVATE-TOKEN` / `oauth2` HTTPS push via sealed Git credential or `gitlab_token`).
-- **Gitea / Forgejo** ([`gitea.ts`](./gitea.ts)) — `codeberg.org` or self-hosted Gitea/Forgejo via `giteaApiBase` (`gitea_token` or sealed Git credential).
-
-## Incremental `thermite pull` Bundles (`pull.ts`)
-
-`git-sync.pull_bundle` (`createIncrementalBundle`) resolves the target champion/epoch commit and checks whether `sinceCommit` is an ancestor via `git merge-base --is-ancestor`. When it is, Control writes an incremental `${sinceCommit}..refs/heads/<branch>` bundle and verifies it with `git bundle verify`; otherwise it emits a full bundle. Clients apply bundles with `applyIncrementalPull` (`git fetch --no-tags`).
-
-## Plugin Settings (`plugin.json`)
+For most deployments, configure Git credentials in **Setup › Git & Sync** (`#/setup/git`). Control's sealed Git credentials take precedence over plugin-level fallback tokens. You can also configure forge endpoints, host allowlists, or fallback tokens via `plugins.install` settings:
 
 | Setting | Secret | Default | Description |
 | --- | --- | --- | --- |
-| `remote` | No | `"origin"` | Target Git remote name or URL. |
-| `forge` | No | *(auto-detected)* | Explicit forge override (`github`, `gitlab`, or `gitea`). |
+| `remote` | No | `"origin"` | Target Git remote URL or name. |
+| `forge` | No | *(auto-detected)* | Explicit Git forge override for PR/MR sync (`github`, `gitlab`, or `gitea`). |
 | `allowedHosts` | No | *(forge defaults)* | Comma-separated allowlist of trusted Git and forge hostnames. |
 | `githubApiBase` | No | `https://api.github.com` | GitHub REST API base URL. |
-| `gitlabApiBase` | No | *(unset)* | Self-hosted GitLab REST API v4 base URL. |
-| `giteaApiBase` | No | *(unset)* | Self-hosted Gitea/Forgejo REST API v1 base URL. |
-| `git_token`, `github_token`, `gitlab_token`, `gitea_token` | Yes | *(unset)* | Sealed fallback push/API tokens (Control's sealed Git credentials take precedence when configured). |
-| `bundlesDir` | No | *(unset)* | Root directory strictly confining `git-sync.pull_bundle` output paths (required for `pull_bundle`). |
+| `gitlabApiBase` | No | *(unset)* | GitLab REST API v4 base URL (for self-hosted GitLab). |
+| `giteaApiBase` | No | *(unset)* | Gitea/Forgejo REST API v1 base URL (for self-hosted Gitea or Forgejo). |
+| `git_token` | Yes | *(unset)* | Generic HTTPS Git push token. |
+| `github_token` | Yes | *(unset)* | GitHub API and HTTPS push token. |
+| `gitlab_token` | Yes | *(unset)* | GitLab API (`PRIVATE-TOKEN`) and HTTPS push token. |
+| `gitea_token` | Yes | *(unset)* | Gitea/Forgejo API and HTTPS push token. |
+| `bundlesDir` | No | *(unset)* | Root directory strictly confining generated pull bundles (required for `git-sync.pull_bundle`). |
 
-## Security & Operational Notes
+Manifest settings marked `secret: true` (`git_token`, `github_token`, `gitlab_token`, `gitea_token`) are automatically encrypted with AES-256-GCM into Control's sealed secrets store and stripped from plaintext plugin settings. Updating non-secret settings without resending token keys preserves the existing sealed tokens, and `plugins.list` never exposes secret values.
 
-- **Hardened Git execution:** Every `git` subprocess sets `GIT_TERMINAL_PROMPT=0` and passes `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=false -c protocol.ext.allow=never`.
-- **Safe force-push guard:** Non-fast-forward pushes fail closed with `409 CONFLICT` unless pushing to a Thermite-owned default branch *after* a prior attempt invalidation, in which case `--force-with-lease` is used.
-- **Host & path confinement:** `push_to_remote` runs SSRF/host checks (`assertSafeGitRemoteHost`), enforces `allowedHosts`, blocks `viaWebPairing` sessions (`403`), and rejects host-mismatched credentials. `pull_bundle` resolves realpaths and symlinks via `confineOutputPath` to prevent escaping `bundlesDir`.
-- **Secret redaction:** Tokens, base64 `Authorization` headers, and `PRIVATE-TOKEN` headers are scrubbed from errors and `git.sync_finished` payloads.
+> **Note for `pr` mode on SSH repositories:** Creating or updating a Pull Request / Merge Request via the GitHub, GitLab, or Gitea API requires an HTTPS personal access token (PAT) in **Setup › Git & Sync** (or the forge token setting above), even when your repository remote uses SSH.
 
-## Testing
+## Usage
+
+### Campaign manifest (`thermite.yaml`)
+
+Configure automatic champion delivery in your campaign manifest (see the [Campaign YAML reference](../../../../../docs/reference/campaign-yaml.md)):
+
+```yaml
+git:
+  onChampion: pr       # none | push | tag | pr
+  base: main
+  branch: thermite/matmul-cpu
+```
+
+| `git.onChampion` | Behavior on champion promotion |
+| --- | --- |
+| `none` | Updates `refs/heads/<branch>` in Control's local bare repository only (no outbound push). Runs in `internal_mirror` or `internal_managed` Git mode stay local. |
+| `push` | Pushes the champion commit to `<branch>` on the configured remote. |
+| `tag` | Creates annotated tag `thermite/<campaignId>/champ-<N>` and atomically pushes both the branch and tag (rolling back the local tag if push fails). |
+| `pr` | Pushes `<branch>` and creates or updates a Pull Request / Merge Request against `git.base` (default `main`) with a champion metrics summary table. |
+
+### CLI & API actions
+
+Trigger syncs, generate pull bundles, or push branches on demand with `thermite git-sync <subcommand>` (or `thermite plugin git-sync <subcommand>`), REST, or MCP:
 
 ```sh
-node scripts/test.mjs packages/control/tests/git-sync.test.ts
+# Trigger immediate champion sync for a run
+thermite git-sync sync-now run_demo --json
+
+# Generate an incremental (or full) verified .bundle file for offline pull
+thermite git-sync pull-bundle run_demo --output-path run_demo-champion.bundle --json
+
+# Push a run's champion to an explicit remote and branch
+thermite git-sync push-to-remote run_demo \
+  --target-remote-url https://github.com/org/repo.git \
+  --branch thermite/champion --json
 ```
+
+| Action | HTTP route | Capability | Summary |
+| --- | --- | --- | --- |
+| [`git-sync.sync_now`](/api/git-sync/sync-now/) | `POST /v1/plugins/git-sync/sync` | `git-sync:write` | Synchronize a run's champion commit (or explicit `attemptId`) according to `git.onChampion`. |
+| [`git-sync.pull_bundle`](/api/git-sync/pull-bundle/) | `POST /v1/plugins/git-sync/pull` | `git-sync:read` | Create and verify a full or incremental `.bundle` file confined inside `bundlesDir`. |
+| [`git-sync.push_to_remote`](/api/git-sync/push-to-remote/) | `POST /v1/plugins/git-sync/push-to-remote` | `git-sync:write` | Push a run's champion, frontier, or branch to an explicit remote URL. |
+
+For local developer pulls, `thermite pull <runId>` fetches incremental bundles from Control and applies them with `git fetch --no-tags`.
+
+## Security & isolation
+
+- **Capabilities & `PolicyGrant` scope:** Every action is scope-checked by `runId` and gated by `git-sync:read` or `git-sync:write`. Internal `run_worker` and `run_advisor` principals are denied (`403 FORBIDDEN`), and `git-sync.push_to_remote` rejects web-paired sessions (`403 FORBIDDEN`).
+- **Hardened Git subprocesses:** Every `git` call runs with `GIT_TERMINAL_PROMPT=0` and `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=false -c protocol.ext.allow=never`.
+- **Host, force-push & path guards:** Remote targets pass SSRF and `allowedHosts` validation and reject host-mismatched credentials. Non-fast-forward pushes fail closed with `409 CONFLICT` unless pushing to a Thermite-owned default branch after an attempt invalidation (using `--force-with-lease`). Bundle writes resolve symlinks strictly inside `bundlesDir`.
+- **Secret redaction & storage:** Tokens and `Authorization`/`PRIVATE-TOKEN` headers are redacted from error messages and `git.sync_finished` events. `git-sync` creates zero PostgreSQL tables and adds zero idle timers when disabled.

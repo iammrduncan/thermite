@@ -1,28 +1,32 @@
-# `theme-slate`
+# Slate Theme
 
-CSS-only neutral blue-slate theme plugin (`theme-slate`) for Thermite with cool slate surfaces and crisp indigo accents across Light and Dark modes.
+CSS-only neutral cool blue-slate theme pack for Thermite Control with crisp indigo accents across Light and Dark modes.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "theme-slate"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `css: "./theme.css"` (zero JS, zero Postgres schemas, zero idle cost when disabled).
-- **Palette ([`theme.css`](./theme.css)):**
-  - **Light:** cool `--background` `#f8fafc`, `--sidebar` `#f1f5f9`, `#ffffff` cards, `--foreground` `#0f172a`, `--primary` / `--brand-accent` / `--ring` `#4338ca` (`#ffffff` foreground), `--brand-mark` `#4f46e5`, and `--working` `#1d4ed8`.
-  - **Dark (`@media (prefers-color-scheme: dark)` and `:root.dark`):** deep slate `--background` `#0b1120`, `--sidebar` `#0f172a`, `--card` `#162033`, `--primary` / `--brand-accent` / `--ring` `#818cf8` (`#0b1120` foreground), `--brand-mark` `#6366f1`, and `--working` `#60a5fa`.
-  - **Surface style harmonization:** defines matching Light and Dark `--cozy-canvas-bg`, `--cozy-card`, `--cozy-sidebar`, `--cozy-surface-header`, `--glass-canvas-bg`, and `--scrollbar-thumb*` custom properties so the palette composes cleanly across Magnesium's Crisp, Cozy, and Glass surface styles.
+Install and activate Slate with one click in **Setup › Appearance** (`#/setup/appearance`), or via the CLI:
+
+```sh
+thermite plugins install --source theme-slate --json
+thermite plugins set-enabled theme-slate --enabled true --json
+thermite settings update --patch '{"theme":{"plugin":"theme-slate"}}' --json
+```
+
+Revert to **Thermite (Default)** at any time in **Setup › Appearance** or by disabling/uninstalling `theme-slate` (Control automatically resets `settings.theme.plugin` to `null` while keeping your surface style and avatar). See [Manage plugins, surface styles, themes, and avatars](../../docs/how-to/manage-plugins-and-themes.md).
+
+## Configuration & secrets
+
+This theme pack requires no settings or secrets. Color mode (`System`, `Light`, `Dark`) and surface style (`Cozy`, `Glass`, `Crisp`) are controlled orthogonally in **Setup › Appearance**.
 
 ## Usage
 
-Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
+Slate applies automatically across both the Control web app (`/`) and the embedded API & docs Portal (`/docs`) via server-injected `<link id="thermite-theme-css">` for zero flash on reload:
 
-```sh
-thermite plugins install --source theme-slate
-thermite settings update --patch '{"theme":{"plugin":"theme-slate"}}'
-```
+- **Light mode:** Cool `#f8fafc` canvas, `#f1f5f9` sidebar, `#ffffff` cards, `#0f172a` foreground, `#4338ca` primary/brand accents, and `#1d4ed8` working status.
+- **Dark mode:** Deep slate `#0b1120` canvas, `#0f172a` sidebar, `#162033` cards, `#818cf8` primary/brand accents, and `#60a5fa` working status.
+- **Surface style harmony:** Provides matching Light and Dark tokens for Magnesium's `Cozy`, `Glass`, and `Crisp` surface styles.
 
-## Validation
+## Security & isolation
 
-All CSS declarations pass `@thermite/core`'s token-only `validateAndSanitizeThemeCss` validator with zero external URLs, `@import` rules, or arbitrary selectors:
-
-```sh
-node scripts/test.mjs packages/core/tests/theme-css.test.ts packages/control/tests/theme-plugins.test.ts
-```
+- **Zero JavaScript & zero database tables:** Ships strictly declarative CSS custom properties with zero server code, zero PostgreSQL schemas, and zero runtime overhead when disabled.
+- **Strict CSS sanitization:** Control validates and sanitizes `theme.css` on load (token-only custom properties, `<= 64 KiB`, zero external `url()` or `@import` fetches, zero arbitrary selectors) and serves it with `nosniff` and content-hashed caching.

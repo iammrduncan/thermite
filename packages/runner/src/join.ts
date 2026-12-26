@@ -43,6 +43,7 @@ type J1 = {
   configDir: string;
   name?: string;
   runnerVersion?: string;
+  wsFallbackUrl?: string;
 };
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
@@ -100,6 +101,32 @@ const isLoopbackHost = (h: string): boolean =>
   h === "::1";
 const isSingleLabelHost = (h: string): boolean =>
   h.length > 0 && !h.includes(".") && !h.includes(":");
+
+function hasControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function validateExplicitWsFallbackUrl(raw: string): string {
+  if (hasControlChar(raw)) {
+    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}"`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}"`);
+  }
+  const parsed = URL.parse(trimmed);
+  if (!parsed || (parsed.protocol !== "ws:" && parsed.protocol !== "wss:")) {
+    throw new Error(`Invalid THERMITE_WS_FALLBACK_URL "${raw}" (expected a ws:// or wss:// URL).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Credentials are not allowed in THERMITE_WS_FALLBACK_URL.");
+  }
+  return parsed.toString();
+}
 
 export function resolveRunnerWsFallbackUrl(
   controlUrl: string,
@@ -288,10 +315,15 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   if (!machineId) throw new Error("Machine enroll returned no machineId");
 
   // Step 4: Persist config, optional CA bundle, and OS service definition.
-  const ws = resolveRunnerWsFallbackUrl(
-    controlUrl,
-    en.wsFallbackUrl?.trim() || health.wsFallbackUrl?.trim(),
-  );
+  const explicitWs = opts.wsFallbackUrl?.trim()
+    ? validateExplicitWsFallbackUrl(opts.wsFallbackUrl)
+    : undefined;
+  const ws =
+    explicitWs ??
+    resolveRunnerWsFallbackUrl(
+      controlUrl,
+      en.wsFallbackUrl?.trim() || health.wsFallbackUrl?.trim(),
+    );
   const caPem = en.busCaPem ?? health.busCaPem;
   const natsUrl = en.natsUrl ?? health.natsUrl ?? "nats://127.0.0.1:4222";
   const wsPart = ws ? { wsFallbackUrl: ws } : {};

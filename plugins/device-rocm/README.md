@@ -1,66 +1,68 @@
-# `@thermite/plugin-device-rocm`
+# AMD ROCm Devices
 
-Runner-side device plugin (`device-rocm`) for AMD ROCm GPUs using `/dev/kfd` and `rocm-smi` for discovery, exclusive allocation, drain verification, telemetry, and process-group-isolated measurement.
+Runner-side GPU device plugin for AMD ROCm accelerators using `/dev/kfd` and `rocm-smi` for device discovery, exclusive allocation, drain verification, telemetry, and process-group-isolated measurement.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "device-rocm"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `runner: "./src/index.ts"` (no `control` entrypoint, Door actions, UI slots, migrations, or `needs`).
-- **Device hook:** registers a `RocmDevicePlugin` (`DevicePlugin` + `telemetry()`, `id: "device-rocm"`) via `t.registerDevice(device)` and exposes `{ device }` via `t.provide(...)`.
-- **Capabilities:**
-  - `probe()` — checks `kfdPath` and parses `rocm-smi --showproductname --showmeminfo vram --showuse --json` (with `--csv` fallback) into `rocm-<index>` `DeviceInfo` entries (`kind: "gpu"`, `capabilities: ["gpu", "rocm", "hip", "driver:<ver>"]`, VRAM bytes). Returns `[]` cleanly when `/dev/kfd` or `rocm-smi` is absent.
-  - `allocate(ids, jobId)` — grants exclusive locks (or picks the first free GPU when `ids` is empty) with `THERMITE_DEVICE_IDS`, `ROCR_VISIBLE_DEVICES`, and `HIP_VISIBLE_DEVICES`.
-  - `checkDrained(ids)` — verifies no local allocation, `/dev/kfd` and `rocm-smi` availability, zero active KFD compute PIDs (`rocm-smi --showpids`), and utilization `<= drainMaxUtilPct`.
-  - `measure(spec, signal)` — runs measurement commands with ROCm device env vars and parses trailing single-line JSON numeric metrics (`parseLastLineMetrics`).
-  - `telemetry()` — reports per-GPU `drained`, `utilizationPct`, `memoryUsedBytes`, and `temperatureC`.
-- **Zero core edits / zero idle cost:** when disabled, the plugin registers no timers, probes, or hooks.
+`device-rocm` runs on **compute runners** (`thermite-runner`), not on Control.
 
-## Requirements
+- **Automatic detection on Linux:** During `thermite join`, if `/dev/kfd` exists and `rocm-smi` detects at least one GPU, Thermite automatically enables `device-rocm` and records it in `runner.json` (`devicePlugins: ["device-rocm"]`).
+- **Explicit enrollment:** Pass `--device-plugin device-rocm` when joining a runner:
+  ```sh
+  thermite join https://control.example.com --token "$THERMITE_JOIN_TOKEN" \
+    --device-plugin device-rocm
+  ```
+- **Custom plugin directory:** If the runner loads optional plugins from a non-default directory, set `THERMITE_PLUGINS_DIR` in the runner environment (see [Add a runner](../../docs/how-to/add-a-runner.md)).
 
-- Node.js `>= 22.19` and Thermite Runner `>= 1.0.0`.
-- Linux host with AMD ROCm installed: accessible `/dev/kfd` (or configured `kfdPath`) and `rocm-smi` on `PATH`.
+**Prerequisites on the runner host:**
 
-## Configuration & usage
+- Linux with AMD ROCm drivers installed, an accessible `/dev/kfd` device node (user in the `render`/`video` group), and `rocm-smi` on `PATH`.
+- Node.js `>= 22.19` and `thermite-runner >= 1.0.0`.
 
-**Plugin settings (`plugin.json`):**
+## Configuration & secrets
 
-| Setting | Default | Description |
-| --- | --- | --- |
-| `drainMaxUtilPct` | `"15"` | Maximum GPU utilization percentage (`0`–`100`) considered drained |
-| `kfdPath` | `"/dev/kfd"` | Path to the AMD Kernel Fusion Driver device node |
+`device-rocm` requires no secrets. Optional settings can be placed under `pluginSettings["device-rocm"]` in the runner's `runner.json`:
 
-**Exports ([`src/index.ts`](./src/index.ts)):**
+| Setting | Secret | Default | Description |
+| --- | --- | --- | --- |
+| `drainMaxUtilPct` | No | `"15"` | Maximum GPU utilization percentage (`0`–`100`) considered drained before scheduling exclusive measurements. |
+| `kfdPath` | No | `"/dev/kfd"` | Path to the AMD Kernel Fusion Driver device node. |
 
-- `ROCM_DEVICE_MANIFEST` — parsed `PluginManifest`
-- `createRocmPlugin(opts?: RocmDeviceOptions)` — returns `{ manifest, setup }` for `PluginHost.load(...)`
-- `createRocmDevicePlugin(opts?: RocmDeviceOptions)` — creates the standalone `RocmDevicePlugin`
-- Parsing utilities: `parseRocmSmiOutput`, `parseRocmSmiPids`, `parseBytes`, `parseLastLineMetrics`
+Example `runner.json` snippet:
 
-`RocmDeviceOptions` supports `kfdPath`, `drainMaxUtilPct` (`0`–`100`, default `15`), `killGraceMs` (default `250`), `exec` (`RocmExec`), and `exists`.
-
-```ts
-import { createRocmPlugin } from "@thermite/plugin-device-rocm";
-
-const plugin = createRocmPlugin();
-await host.load({
-  manifest: plugin.manifest,
-  setup: plugin.setup,
-  settings: { kfdPath: "/dev/kfd", drainMaxUtilPct: "15" },
-});
+```json
+{
+  "devicePlugins": ["device-rocm"],
+  "pluginSettings": {
+    "device-rocm": {
+      "kfdPath": "/dev/kfd",
+      "drainMaxUtilPct": "15"
+    }
+  }
+}
 ```
 
-Allocated and measured processes receive `THERMITE_DEVICE_IDS` (`rocm-0,rocm-2`), `ROCR_VISIBLE_DEVICES` (`0,2`), and `HIP_VISIBLE_DEVICES` (`0,2`).
+## Usage
 
-## Security & operational notes
+Once the runner enrolls, discovered AMD GPUs appear in **Compute** (`#/compute`) as `rocm-0`, `rocm-1`, and so on with VRAM size and capabilities (`gpu`, `rocm`, `hip`, `driver:<version>`). Target them from `thermite.yaml` using `device: gpu` (and optional `resources` pinning):
 
-- **No shell invocation:** spawns `rocm-smi` and measurement commands directly via `spawn(cmd, args, { detached: true })` on POSIX (default `shell: false`).
-- **Process-group cleanup (`-pgid`):** on timeout or `AbortSignal`, sends `SIGTERM` to the POSIX process group (`-pid`), waits up to `killGraceMs` (default `250ms`), and escalates to `SIGKILL` so grandchild compute jobs cannot linger on the GPU.
-- **Exclusive token-guarded locks:** `allocate()` validates all requested IDs before locking any device so partial failures never leak locks; double allocation throws `CONFLICT`; `release()` is idempotent and verifies a unique `Symbol` token so stale handles cannot unlock later jobs.
-- **Fail-closed drain & safe parsing:** `checkDrained()` returns `drained: false` when `/dev/kfd` or `rocm-smi` is missing or when a KFD PID row omits its GPU count; `parseBytes()` rejects negative numbers, `Infinity`, and values above `Number.MAX_SAFE_INTEGER`; blank `drainMaxUtilPct` settings throw `VALIDATION_ERROR`.
-- **Bounded output:** `rocm-smi` probes cap stdout/stderr at `1 MiB` (head); `measure()` keeps a `256 KiB` rolling tail so verbose benchmark output does not drop the final JSON metrics line.
-
-## Testing
-
-```sh
-node scripts/test.mjs plugins/device-rocm/tests/device-rocm.test.ts
-npm run typecheck
+```yaml
+device: gpu
+resources:
+  gpu_count: 1
 ```
+
+During execution, the runner injects device isolation environment variables into every allocated build and measurement job:
+
+- `THERMITE_DEVICE_IDS` (for example `rocm-0` or `rocm-0,rocm-2`)
+- `ROCR_VISIBLE_DEVICES` (for example `0` or `0,2`)
+- `HIP_VISIBLE_DEVICES` (for example `0` or `0,2`)
+
+Telemetry heartbeats report per-GPU `drained`, `utilizationPct`, `memoryUsedBytes`, and `temperatureC` back to Control and **Dashboards**. If `/dev/kfd` or `rocm-smi` is absent, probing returns an empty list cleanly so CPU-only fallback continues working.
+
+## Security & isolation
+
+- **Zero Control footprint:** Runs strictly on compute runners with zero Control routes, zero Door actions, and zero PostgreSQL tables.
+- **No shell execution & `-pgid` cleanup:** Spawns `rocm-smi` and measurement processes directly (`shell: false`, POSIX detached process groups). On timeout or cancellation, signals the entire process group (`-pid`) with `SIGTERM` followed by `SIGKILL` escalation so grandchild GPU kernels cannot linger.
+- **Exclusive locks & fail-closed drain checks:** `allocate()` validates every requested GPU ID before locking and rejects double allocation with `CONFLICT`. `checkDrained()` fails closed (`drained: false`) if `/dev/kfd` or `rocm-smi` is missing, active KFD compute PIDs remain on the GPU, or utilization exceeds `drainMaxUtilPct`.
+- **Bounded output:** Probe output is capped at `1 MiB`; measurement output keeps a `256 KiB` rolling tail so verbose logs never drop trailing metric JSON lines.

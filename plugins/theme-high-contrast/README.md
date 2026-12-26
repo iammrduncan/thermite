@@ -1,28 +1,32 @@
-# `theme-high-contrast`
+# High-Contrast Theme
 
-CSS-only WCAG AAA high-contrast theme plugin (`theme-high-contrast`) for Thermite with pure black/white surfaces, crisp borders, high-visibility semantic colors, and locked opaque rendering across Light and Dark modes.
+CSS-only WCAG AAA high-contrast theme pack for Thermite Control with pure black and white surfaces, crisp high-contrast borders, high-visibility semantic status colors, thicker icon strokes, and locked opaque rendering.
 
-## What it provides
+## Install & enable
 
-- **Manifest ([`plugin.json`](./plugin.json)):** `name: "theme-high-contrast"`, `version: "1.0.0"`, `license: "Apache-2.0"`, `minThermite: "1.0.0"`, `css: "./theme.css"` (zero JS, zero Postgres schemas, zero idle cost when disabled).
-- **Palette & Accessibility ([`theme.css`](./theme.css)):**
-  - **Light:** pure `--background` / `--card` `#ffffff` with `#000000` foreground, `--border` `#595959`, `--primary` / `--working` `#003cb3`, `--brand-accent` `#8c2600`, `--good` `#005c22`, and `--wrong` `#a30000`.
-  - **Dark (`@media (prefers-color-scheme: dark)` and `:root.dark`):** pure `--background` `#000000` and `--card` `#0f0f0f` with `#ffffff` foreground, `--border` `#8a8a8a`, `--primary` `#ff9d2e`, `--ring` `#ffd166`, `--good` `#63ff95`, and `--working` `#7cc4ff`.
-  - **Opaque AAA surface lock & thicker icons:** overrides `--glass-blur: 0px`, `--glass-sheen: none`, and opaque `--glass-*` / `--cozy-*` tokens so AAA contrast holds even when Magnesium's Glass surface style is selected, and sets `.lucide { stroke-width: 2; }` for higher icon legibility.
+Install and activate High Contrast with one click in **Setup › Appearance** (`#/setup/appearance`), or via the CLI:
+
+```sh
+thermite plugins install --source theme-high-contrast --json
+thermite plugins set-enabled theme-high-contrast --enabled true --json
+thermite settings update --patch '{"theme":{"plugin":"theme-high-contrast"}}' --json
+```
+
+Revert to **Thermite (Default)** at any time in **Setup › Appearance** or by disabling/uninstalling `theme-high-contrast` (Control automatically resets `settings.theme.plugin` to `null` while keeping your surface style and avatar). See [Manage plugins, surface styles, themes, and avatars](../../docs/how-to/manage-plugins-and-themes.md).
+
+## Configuration & secrets
+
+This theme pack requires no settings or secrets. Color mode (`System`, `Light`, `Dark`) and surface style (`Cozy`, `Glass`, `Crisp`) are controlled in **Setup › Appearance**; High Contrast intentionally overrides translucent Glass blur to opaque surfaces so AAA contrast holds under every surface setting.
 
 ## Usage
 
-Install and apply from **Setup › Appearance** in Thermite Control, or via the CLI:
+High Contrast applies automatically across both the Control web app (`/`) and the embedded API & docs Portal (`/docs`) via server-injected `<link id="thermite-theme-css">` for zero flash on reload:
 
-```sh
-thermite plugins install --source theme-high-contrast
-thermite settings update --patch '{"theme":{"plugin":"theme-high-contrast"}}'
-```
+- **Light mode:** Pure `#ffffff` canvas and cards with `#000000` foreground, `#595959` hairlines, `#003cb3` primary/working accents, `#8c2600` brand accent, `#005c22` good status, and `#a30000` error status.
+- **Dark mode:** Pure `#000000` canvas and `#0f0f0f` cards with `#ffffff` foreground, `#8a8a8a` hairlines, `#ff9d2e` primary accents, `#ffd166` focus ring, `#63ff95` good status, and `#7cc4ff` working status.
+- **AAA accessibility lock:** Sets `--glass-blur: 0px`, opaque `--glass-*` / `--cozy-*` tokens, and thicker `.lucide` icon strokes (`stroke-width: 2`) for legibility.
 
-## Validation
+## Security & isolation
 
-All CSS declarations pass `@thermite/core`'s token-only `validateAndSanitizeThemeCss` validator with zero external URLs, `@import` rules, or arbitrary selectors:
-
-```sh
-node scripts/test.mjs packages/core/tests/theme-css.test.ts packages/control/tests/theme-plugins.test.ts
-```
+- **Zero JavaScript & zero database tables:** Ships strictly declarative CSS custom properties with zero server code, zero PostgreSQL schemas, and zero runtime overhead when disabled.
+- **Strict CSS sanitization:** Control validates and sanitizes `theme.css` on load (token-only custom properties, `<= 64 KiB`, zero external `url()` or `@import` fetches, zero arbitrary selectors) and serves it with `nosniff` and content-hashed caching.
