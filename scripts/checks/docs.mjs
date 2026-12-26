@@ -4,8 +4,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { actionInputJsonSchema, CORE_ACTIONS } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { DocsManifestSchema } from "@thermite/core/registries";
+import { BUNDLED_PLUGIN_ACTION_SPECS } from "../../packages/control/src/plugins/bundled-action-specs.ts";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = resolve(dirname(SCRIPT_PATH), "../..");
@@ -33,6 +35,136 @@ const GOVERNANCE_ACTIVE_DOCS = [
   "docs/plan/v1/cutover-runbook.md",
   "docs/plan/v1/phases/_template.md",
 ];
+const PRODUCT_GUIDE_SECTIONS = new Set(["Tutorials", "How-to", "Reference", "Explanation"]);
+const FORBIDDEN_MANIFEST_SECTIONS = new Set(["Packages", "Project"]);
+const FORBIDDEN_MANIFEST_REPO_PATHS = new Set([
+  "readme.md",
+  "agent-setup.txt",
+  "security.md",
+  "contributing.md",
+  "docs/writing-docs.md",
+]);
+const BUNDLED_PLUGIN_README_RE =
+  /^packages\/control\/src\/plugins\/([a-z0-9][a-z0-9-]*)\/readme\.md$/;
+const EXTERNAL_PLUGIN_README_RE = /^plugins\/([a-z0-9][a-z0-9-]*)\/readme\.md$/;
+const PLUGIN_WEBSITE_PATH_RE = /^\/plugins\/([a-z0-9][a-z0-9-]*)\/$/;
+const SAFE_SCREENSHOT_NAME_RE = /^[a-z0-9][a-z0-9-]*\.webp$/;
+
+/**
+ * Recursively finds any `"readOnly": true` metadata emitted inside a sanitized input JSON Schema
+ * while ignoring literal data fields (`default`, `enum`, `const`, `required`, `examples`) and
+ * preserving properties literally named `readOnly`.
+ * @param {unknown} node
+ * @param {string} path
+ * @param {string[]} hits
+ */
+function findReadOnlySchemaNoise(node, path, hits) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      findReadOnlySchemaNoise(node[i], `${path}[${i}]`, hits);
+    }
+    return;
+  }
+  const obj = /** @type {Record<string, unknown>} */ (node);
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "readOnly" && v === true) {
+      hits.push(path);
+      continue;
+    }
+    if (
+      (k === "properties" || k === "$defs" || k === "definitions" || k === "patternProperties") &&
+      v &&
+      typeof v === "object" &&
+      !Array.isArray(v)
+    ) {
+      for (const [pk, pv] of Object.entries(/** @type {Record<string, unknown>} */ (v))) {
+        findReadOnlySchemaNoise(pv, `${path}.${pk}`, hits);
+      }
+      continue;
+    }
+    if (k === "default" || k === "enum" || k === "const" || k === "required" || k === "examples") {
+      continue;
+    }
+    findReadOnlySchemaNoise(v, `${path}.${k}`, hits);
+  }
+}
+
+/**
+ * Walks an action's sanitized input JSON Schema up to `maxDepth` (depth 3) and collects any
+ * property missing a non-empty `.describe()` description.
+ * @param {unknown} schema
+ * @param {number} depth
+ * @param {number} maxDepth
+ * @param {string} path
+ * @param {string[]} missing
+ * @returns {number}
+ */
+function collectUndescribedInputProperties(schema, depth, maxDepth, path, missing) {
+  if (!schema || typeof schema !== "object" || depth > maxDepth) return 0;
+  const obj = /** @type {Record<string, unknown>} */ (schema);
+  let checked = 0;
+  if (obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)) {
+    for (const [key, value] of Object.entries(
+      /** @type {Record<string, unknown>} */ (obj.properties),
+    )) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      checked += 1;
+      const desc = /** @type {Record<string, unknown>} */ (value).description;
+      if (typeof desc !== "string" || desc.trim().length === 0) {
+        missing.push(`${path}.${key} (depth ${depth})`);
+      }
+      checked += collectUndescribedInputProperties(
+        value,
+        depth + 1,
+        maxDepth,
+        `${path}.${key}`,
+        missing,
+      );
+    }
+  }
+  if (obj.items && typeof obj.items === "object") {
+    checked += collectUndescribedInputProperties(obj.items, depth, maxDepth, `${path}[]`, missing);
+  }
+  for (const branchKey of ["anyOf", "oneOf", "allOf"]) {
+    const branches = obj[branchKey];
+    if (Array.isArray(branches)) {
+      for (const branch of branches) {
+        checked += collectUndescribedInputProperties(branch, depth, maxDepth, path, missing);
+      }
+    }
+  }
+  if (
+    obj.additionalProperties &&
+    typeof obj.additionalProperties === "object" &&
+    !Array.isArray(obj.additionalProperties)
+  ) {
+    checked += collectUndescribedInputProperties(
+      obj.additionalProperties,
+      depth,
+      maxDepth,
+      `${path}.*`,
+      missing,
+    );
+  }
+  return checked;
+}
+
+/** @param {string} repoRoot @returns {Set<string>} */
+function discoverDiskOssPluginSlugs(repoRoot) {
+  /** @type {Set<string>} */
+  const slugs = new Set();
+  for (const base of ["plugins", "packages/control/src/plugins"]) {
+    const absBase = resolve(repoRoot, base);
+    if (!existsSync(absBase) || !statSync(absBase).isDirectory()) continue;
+    for (const d of readdirSync(absBase, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      slugs.add(d.name);
+    }
+  }
+  return slugs;
+}
+
 const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
 const EXTERNAL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
@@ -240,11 +372,17 @@ function parseDockerfileCopySources(dockerfile) {
     const line = rawLine.trim();
     if (!line.startsWith("COPY ")) continue;
     const rawTokens = line.slice("COPY ".length).trim().split(/\s+/);
-    if (!rawTokens.some((t) => t === "--from=builder")) continue;
+    const fromBuilder = rawTokens.some((t) => t === "--from=builder");
+    const hasOtherFrom = rawTokens.some((t) => t.startsWith("--from=") && t !== "--from=builder");
+    if (hasOtherFrom) continue;
     const tokens = rawTokens.filter((t) => !t.startsWith("--"));
     if (tokens.length < 2) continue;
     for (const src of tokens.slice(0, -1)) {
-      if (src.startsWith("/app/")) runtime.push(src.slice("/app/".length).replace(/\/+$/, ""));
+      if (fromBuilder) {
+        if (src.startsWith("/app/")) runtime.push(src.slice("/app/".length).replace(/\/+$/, ""));
+      } else {
+        runtime.push(src.replace(/\/+$/, ""));
+      }
     }
   }
   return { builder, runtime };
@@ -298,11 +436,14 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
   const manifestPath = resolve(root, "docs/manifest.json");
   /** @type {import("@thermite/core/registries").DocsManifest | null} */
   let manifest = null;
+  /** @type {unknown} */
+  let rawManifestJson = null;
   if (!existsSync(manifestPath)) {
     errors.push("[1/manifest] Missing docs/manifest.json");
   } else {
     try {
-      manifest = DocsManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
+      rawManifestJson = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest = DocsManifestSchema.parse(rawManifestJson);
       for (const entry of manifest.entries) {
         if (RETIRED_ROOT_DOCS.has(entry.repoPath)) {
           errors.push(
@@ -524,10 +665,19 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
       errors.push("[4/docker] deploy/Dockerfile COPY rules must not include packages/website/");
     }
     if (
-      isCoveredByCopySources("docs/assets/screenshots/probe.webp", builder) ||
-      isCoveredByCopySources("docs/assets/screenshots/probe.webp", runtime)
+      isCoveredByCopySources("docs/assets/probe.png", builder) ||
+      isCoveredByCopySources("docs/assets/probe.png", runtime) ||
+      isCoveredByCopySources("docs/assets/other/probe.webp", builder) ||
+      isCoveredByCopySources("docs/assets/other/probe.webp", runtime)
     ) {
-      errors.push("[4/docker] deploy/Dockerfile COPY rules must not include docs/assets/");
+      errors.push(
+        "[4/docker] deploy/Dockerfile COPY rules must not include non-screenshot docs/assets/ files (only docs/assets/screenshots is allowed)",
+      );
+    }
+    if (!isCoveredByCopySources("docs/assets/screenshots/probe.webp", runtime)) {
+      errors.push(
+        "[4/docker] deploy/Dockerfile runtime stage must copy docs/assets/screenshots for Portal /docs screenshots",
+      );
     }
     if (manifest) {
       for (const entry of manifest.entries) {
@@ -552,9 +702,25 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
         .split(/\r?\n/)
         .map((l) => l.trim()),
     );
-    for (const req of ["packages/website", "docs/assets"]) {
+    for (const req of [
+      "packages/website",
+      "docs/assets",
+      "docs/assets/screenshots/*",
+      "!docs/assets/screenshots/*.webp",
+    ]) {
       if (!ignoreLines.has(req)) {
-        errors.push(`[4/docker] .dockerignore must exclude "${req}"`);
+        errors.push(`[4/docker] .dockerignore must contain "${req}"`);
+      }
+    }
+    if (
+      !ignoreLines.has("!docs/assets/screenshots") &&
+      !ignoreLines.has("!docs/assets/screenshots/")
+    ) {
+      errors.push('[4/docker] .dockerignore must allow "!docs/assets/screenshots"');
+    }
+    for (const forbidden of ["!docs/assets/*", "!docs/assets/**", "!docs/assets/screenshots/*"]) {
+      if (ignoreLines.has(forbidden)) {
+        errors.push(`[4/docker] .dockerignore must not include overly broad rule "${forbidden}"`);
       }
     }
   }
@@ -610,6 +776,12 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
   const diskScreenshots = walkFiles(screenshotsDir).map((rel) => `docs/assets/screenshots/${rel}`);
   let totalScreenshotBytes = 0;
   for (const relShot of diskScreenshots) {
+    const shotName = relShot.slice("docs/assets/screenshots/".length);
+    if (!SAFE_SCREENSHOT_NAME_RE.test(shotName)) {
+      errors.push(
+        `[6/screenshots] Screenshot filename must match /^[a-z0-9][a-z0-9-]*\\.webp$/: ${relShot}`,
+      );
+    }
     const size = statSync(resolve(root, relShot)).size;
     totalScreenshotBytes += size;
     if (size === 0) {
@@ -648,6 +820,172 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
     }
   }
 
+  // 8. Strict product-doc manifest boundary, Website <-> Portal parity & depth-3 API schema descriptions
+  // 8a. Raw manifest inspection catches forbidden Packages/Project sections and internal paths directly
+  if (
+    rawManifestJson &&
+    typeof rawManifestJson === "object" &&
+    Array.isArray(/** @type {{ entries?: unknown }} */ (rawManifestJson).entries)
+  ) {
+    for (const rawEntry of /** @type {{ entries: unknown[] }} */ (rawManifestJson).entries) {
+      if (!rawEntry || typeof rawEntry !== "object") continue;
+      const e = /** @type {Record<string, unknown>} */ (rawEntry);
+      const slug = typeof e.slug === "string" ? e.slug : "<unknown>";
+      const section = typeof e.section === "string" ? e.section : "";
+      const repoPath = typeof e.repoPath === "string" ? e.repoPath : "";
+      const lowerRepo = repoPath.toLowerCase();
+      if (FORBIDDEN_MANIFEST_SECTIONS.has(section)) {
+        errors.push(
+          `[8/parity] Entry "${slug}" uses forbidden repo-internal section "${section}" in docs/manifest.json`,
+        );
+      }
+      if (lowerRepo === "docs/plan" || lowerRepo.startsWith("docs/plan/")) {
+        errors.push(
+          `[8/parity] Entry "${slug}" mounts internal planning doc "${repoPath}" in docs/manifest.json`,
+        );
+      }
+      if (
+        (lowerRepo === "packages" || lowerRepo.startsWith("packages/")) &&
+        !BUNDLED_PLUGIN_README_RE.test(lowerRepo)
+      ) {
+        errors.push(
+          `[8/parity] Entry "${slug}" mounts package doc "${repoPath}" in docs/manifest.json (only bundled plugin READMEs are allowed)`,
+        );
+      }
+      if (FORBIDDEN_MANIFEST_REPO_PATHS.has(lowerRepo)) {
+        errors.push(
+          `[8/parity] Entry "${slug}" mounts excluded repo-level doc "${repoPath}" in docs/manifest.json`,
+        );
+      }
+    }
+  }
+
+  // 8b. Strict two-part Website <-> Portal parity & Thermy superset
+  if (manifest) {
+    /** @type {Set<string>} */
+    const websiteGuideSlugs = new Set();
+    /** @type {Set<string>} */
+    const portalGuideSlugs = new Set();
+    /** @type {Set<string>} */
+    const portalPluginSlugs = new Set();
+
+    for (const entry of manifest.entries) {
+      const onWebsite = entry.surfaces.includes("website");
+      const onPortal = entry.surfaces.includes("portal");
+      const onThermy = entry.surfaces.includes("thermy");
+
+      if (onWebsite) {
+        if (!PRODUCT_GUIDE_SECTIONS.has(entry.section)) {
+          errors.push(
+            `[8/parity] Website entry "${entry.slug}" must belong to a 4-section product guide (got "${entry.section}")`,
+          );
+        } else {
+          websiteGuideSlugs.add(entry.slug);
+        }
+      }
+
+      if (onPortal) {
+        if (!onThermy) {
+          errors.push(
+            `[8/parity] Portal entry "${entry.slug}" must also be indexed on thermy surface`,
+          );
+        }
+        if (PRODUCT_GUIDE_SECTIONS.has(entry.section)) {
+          portalGuideSlugs.add(entry.slug);
+        } else if (entry.section === "Plugins") {
+          const lowerRepo = entry.repoPath.toLowerCase();
+          if (!entry.websitePath) {
+            errors.push(
+              `[8/parity] Portal plugin entry "${entry.slug}" is missing required websitePath`,
+            );
+          } else if (lowerRepo === "plugins/readme.md") {
+            if (entry.websitePath !== "/plugins/") {
+              errors.push(
+                `[8/parity] Portal plugins overview "${entry.slug}" must set websitePath "/plugins/" (got "${entry.websitePath}")`,
+              );
+            }
+          } else {
+            const pathMatch = PLUGIN_WEBSITE_PATH_RE.exec(entry.websitePath);
+            if (!pathMatch?.[1]) {
+              errors.push(
+                `[8/parity] Portal plugin entry "${entry.slug}" websitePath "${entry.websitePath}" must match /plugins/<slug>/`,
+              );
+            } else {
+              const pluginSlug = pathMatch[1];
+              const repoMatch =
+                EXTERNAL_PLUGIN_README_RE.exec(lowerRepo) ??
+                BUNDLED_PLUGIN_README_RE.exec(lowerRepo);
+              if (!repoMatch?.[1] || repoMatch[1] !== pluginSlug) {
+                errors.push(
+                  `[8/parity] Portal plugin entry "${entry.slug}" websitePath "${entry.websitePath}" does not match repoPath "${entry.repoPath}"`,
+                );
+              }
+              portalPluginSlugs.add(pluginSlug);
+            }
+          }
+        } else {
+          errors.push(
+            `[8/parity] Entry "${entry.slug}" in section "${entry.section}" must not be mounted on portal surface`,
+          );
+        }
+      }
+    }
+
+    for (const slug of websiteGuideSlugs) {
+      if (!portalGuideSlugs.has(slug)) {
+        errors.push(`[8/parity] Website guide "${slug}" is missing from portal surface`);
+      }
+    }
+    for (const slug of portalGuideSlugs) {
+      if (!websiteGuideSlugs.has(slug)) {
+        errors.push(`[8/parity] Portal guide "${slug}" is missing from website surface`);
+      }
+    }
+
+    const diskPluginSlugs = discoverDiskOssPluginSlugs(root);
+    for (const slug of diskPluginSlugs) {
+      if (!portalPluginSlugs.has(slug)) {
+        errors.push(
+          `[8/parity] OSS plugin "${slug}" on disk is missing a portal entry with websitePath "/plugins/${slug}/" in docs/manifest.json`,
+        );
+      }
+    }
+    for (const slug of portalPluginSlugs) {
+      if (!diskPluginSlugs.has(slug)) {
+        errors.push(
+          `[8/parity] Portal plugin websitePath "/plugins/${slug}/" has no matching OSS plugin directory on disk`,
+        );
+      }
+    }
+  }
+
+  // 8c. 100% depth-3 input property .describe() coverage & zero readOnly: true across all 146 default-on actions
+  const allDefaultActions = [...CORE_ACTIONS, ...BUNDLED_PLUGIN_ACTION_SPECS];
+  let checkedApiInputFields = 0;
+  for (const def of allDefaultActions) {
+    const inputSchema = actionInputJsonSchema(def, { stripDollarSchema: true });
+    /** @type {string[]} */
+    const readOnlyHits = [];
+    findReadOnlySchemaNoise(inputSchema, def.name, readOnlyHits);
+    for (const hit of readOnlyHits) {
+      errors.push(
+        `[8/api-schema] Action "${def.name}" sanitized input schema contains readOnly: true at ${hit}`,
+      );
+    }
+    /** @type {string[]} */
+    const missingDescs = [];
+    checkedApiInputFields += collectUndescribedInputProperties(
+      inputSchema,
+      1,
+      3,
+      def.name,
+      missingDescs,
+    );
+    for (const miss of missingDescs) {
+      errors.push(`[8/api-schema] Missing .describe() on input field ${miss}`);
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
@@ -659,6 +997,8 @@ export function runDocsCheck(repoRoot = DEFAULT_REPO_ROOT) {
       checkedYamlBlocks,
       checkedScreenshots: diskScreenshots.length,
       totalScreenshotBytes,
+      checkedApiActions: allDefaultActions.length,
+      checkedApiInputFields,
     },
   };
 }
@@ -686,6 +1026,6 @@ if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
   const s = result.summary;
   const mb = (s.totalScreenshotBytes / (1024 * 1024)).toFixed(2);
   console.log(
-    `check-docs: ok (${s.manifestEntries} manifest, ${s.checkedDocs} docs, ${s.checkedLinks} links, ${s.checkedReadmes} READMEs, ${s.checkedYamlBlocks} YAML, ${s.checkedScreenshots} shots [${mb} MiB], ${elapsedMs}ms)`,
+    `check-docs: ok (${s.manifestEntries} manifest, ${s.checkedDocs} docs, ${s.checkedLinks} links, ${s.checkedReadmes} READMEs, ${s.checkedYamlBlocks} YAML, ${s.checkedScreenshots} shots [${mb} MiB], ${s.checkedApiActions} actions / ${s.checkedApiInputFields} depth-3 fields, ${elapsedMs}ms)`,
   );
 }

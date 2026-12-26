@@ -736,6 +736,7 @@ test("REST_NON_ACTION_ALLOWLIST is unique, exported, and strictly disjoint from 
     assert.ok(entry.reason.length > 5);
   }
   for (const required of [
+    "GET /docs/screenshots/:name",
     "GET /v1/logs/live",
     "GET /v1/git/credentials",
     "POST /v1/git/credentials",

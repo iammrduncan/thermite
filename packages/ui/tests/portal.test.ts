@@ -3,20 +3,24 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { API_RESOURCE_GROUPS } from "@thermite/core/api";
+import { API_RESOURCE_GROUPS, actionInputJsonSchema, getCoreAction } from "@thermite/core/api";
 import { DOCS_MANIFEST_SECTIONS, DocsManifestSchema } from "@thermite/core/registries";
 import {
   buildDocHash,
   type CatalogGroupEntry,
   createDocLinkResolver,
+  DEFAULT_DOC_SLUG,
   type DocPage,
   extractHeadings,
   extractPictureBadge,
+  flattenSchemaFields,
   indexDocPages,
   parseFrontmatter,
   parseMarkdownBlocks,
   resolvePortalApiItemKey,
   resolvePortalGroupMeta,
+  resolvePortalScreenshotPath,
+  searchPortalApiItems,
   slugifyHeading,
 } from "../src/portal/docs-helpers.ts";
 import { type ApiCatalog, allCatalogItems } from "../src/portal/types.ts";
@@ -155,18 +159,69 @@ describe("Portal docs-helpers: frontmatter H1 and zero-network <picture> parsing
     const pictures = blocks.filter((b) => b.kind === "picture");
     assert.equal(pictures.length, 2);
     assert.deepEqual(
-      pictures.map((p) => ({ alt: p.alt, src: p.src })),
+      pictures.map((p) => ({ alt: p.alt, src: p.src, darkSrc: p.darkSrc })),
       [
         {
           alt: "Thermite Morning Desk & Home",
           src: "docs/assets/screenshots/home-light.webp",
+          darkSrc: "docs/assets/screenshots/home-dark.webp",
         },
         {
           alt: 'Single line "Cobalt" theme',
           src: "../assets/a-light.webp",
+          darkSrc: "../assets/a-dark.webp",
         },
       ],
     );
+
+    // Responsive mobile light/dark sources and safe screenshot URL resolution
+    const responsivePic = extractPictureBadge(
+      [
+        "<picture>",
+        '  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/home-dark-mobile.webp" />',
+        '  <source media="(max-width: 640px)" srcset="../assets/screenshots/home-light-mobile.webp" />',
+        '  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/home-dark.webp" />',
+        '  <img src="../assets/screenshots/home-light.webp" alt="Home" />',
+        "</picture>",
+      ].join("\n"),
+    );
+    assert.deepEqual(responsivePic, {
+      alt: "Home",
+      src: "../assets/screenshots/home-light.webp",
+      darkSrc: "../assets/screenshots/home-dark.webp",
+      mobileSrc: "../assets/screenshots/home-light-mobile.webp",
+      mobileDarkSrc: "../assets/screenshots/home-dark-mobile.webp",
+    });
+
+    assert.equal(
+      resolvePortalScreenshotPath(
+        "docs/tutorials/install.md",
+        "../assets/screenshots/onboarding-provider-dark.webp",
+      ),
+      "/docs/screenshots/onboarding-provider-dark.webp",
+    );
+    assert.equal(
+      resolvePortalScreenshotPath(
+        "docs/index.md",
+        "assets/screenshots/home-morning-desk-light.webp",
+      ),
+      "/docs/screenshots/home-morning-desk-light.webp",
+    );
+    // External URLs, non-webp extensions, uppercase, and traversal never resolve to a local screenshot
+    for (const badSrc of [
+      "https://example.com/shot.webp",
+      "//cdn.example.com/shot.webp",
+      "../assets/screenshots/Upper.webp",
+      "../assets/screenshots/shot.png",
+      "../assets/other/shot.webp",
+      "../../etc/passwd.webp",
+    ]) {
+      assert.equal(
+        resolvePortalScreenshotPath("docs/tutorials/install.md", badSrc),
+        null,
+        `Expected null screenshot path for ${badSrc}`,
+      );
+    }
 
     // Ensure no literal <picture> or <source> HTML leaked into paragraph blocks.
     for (const block of blocks) {
@@ -188,21 +243,34 @@ describe("Portal docs-helpers: frontmatter H1 and zero-network <picture> parsing
 describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest ordering", () => {
   const samplePages: readonly DocPage[] = [
     {
-      slug: "overview",
-      title: "Overview",
+      slug: "docs-index",
+      aliases: ["overview", "pkg-ui"],
+      title: "Thermite Documentation",
       section: "Tutorials",
-      repoPath: "README.md",
+      repoPath: "docs/index.md",
+      websiteSlug: "",
       format: "markdown",
-      content: "# Thermite",
+      content: "# Thermite Documentation",
     },
     {
-      slug: "quickstart",
-      aliases: ["install"],
-      title: "Quickstart & Operator Guide",
+      slug: "install",
+      aliases: ["quickstart"],
+      title: "Install Thermite",
       section: "Tutorials",
-      repoPath: "docs/v1-quickstart.md",
+      repoPath: "docs/tutorials/install.md",
+      websiteSlug: "tutorials/install",
       format: "markdown",
-      content: "# Quickstart",
+      content: "# Install",
+    },
+    {
+      slug: "add-a-runner",
+      aliases: ["pkg-runner"],
+      title: "Add a Runner",
+      section: "How-to",
+      repoPath: "docs/how-to/add-a-runner.md",
+      websiteSlug: "how-to/add-a-runner",
+      format: "markdown",
+      content: "# Add a Runner",
     },
     {
       slug: "create-a-campaign",
@@ -214,12 +282,23 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       content: "Campaign guide",
     },
     {
-      slug: "api-mcp-cli",
-      title: "API, MCP & CLI Reference",
+      slug: "campaign-yaml",
+      title: "Campaign YAML Reference",
       section: "Reference",
-      repoPath: "docs/reference/api-mcp-cli.md",
+      repoPath: "docs/reference/campaign-yaml.md",
+      websiteSlug: "reference/campaign-yaml",
       format: "markdown",
-      content: "# API Reference",
+      content: "# Campaign YAML",
+    },
+    {
+      slug: "architecture",
+      aliases: ["decisions"],
+      title: "Architecture Overview",
+      section: "Explanation",
+      repoPath: "docs/explanation/architecture.md",
+      websiteSlug: "explanation/architecture",
+      format: "markdown",
+      content: "# Architecture",
     },
     {
       slug: "judging",
@@ -231,11 +310,30 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       content: "Judge stats",
     },
     {
+      slug: "plugins",
+      title: "Plugins Overview",
+      section: "Plugins",
+      repoPath: "plugins/README.md",
+      websitePath: "/plugins/",
+      format: "markdown",
+      content: "# Plugins",
+    },
+    {
+      slug: "plugin-thermy",
+      title: "Thermy Assistant",
+      section: "Plugins",
+      repoPath: "packages/control/src/plugins/thermy/README.md",
+      websitePath: "/plugins/thermy/",
+      format: "markdown",
+      content: "# Thermy",
+    },
+    {
       slug: "plugin-knowledge-pdf",
       aliases: ["plugin-knowledge-ingest-pdf"],
       title: "PDF Ingestion",
       section: "Plugins",
       repoPath: "plugins/knowledge-ingest-pdf/README.md",
+      websitePath: "/plugins/knowledge-ingest-pdf/",
       format: "markdown",
       content: "# PDF",
     },
@@ -243,7 +341,7 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
 
   const resolveLink = createDocLinkResolver(samplePages);
 
-  it("resolves relative .md repo paths and directory READMEs while preserving anchors", () => {
+  it("resolves relative .md repo paths, directory READMEs, api-mcp-cli.md -> API tab, and non-manifest root files cleanly", () => {
     assert.deepEqual(
       resolveLink(
         "docs/how-to/create-a-campaign.md",
@@ -251,44 +349,103 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       ),
       { kind: "doc", slug: "judging", hash: "held-out" },
     );
-    assert.deepEqual(resolveLink("README.md", "docs/reference/api-mcp-cli.md#runs"), {
-      kind: "doc",
-      slug: "api-mcp-cli",
-      hash: "runs",
+    assert.deepEqual(
+      resolveLink("docs/how-to/create-a-campaign.md", "../reference/api-mcp-cli.md#runs"),
+      {
+        kind: "portal",
+        view: "api",
+        target: "runs",
+      },
+    );
+    assert.deepEqual(resolveLink("docs/index.md", "reference/api-mcp-cli.md"), {
+      kind: "portal",
+      view: "api",
     });
-    assert.deepEqual(resolveLink("README.md", "plugins/knowledge-ingest-pdf"), {
+    assert.deepEqual(resolveLink("docs/index.md", "../plugins/knowledge-ingest-pdf"), {
       kind: "doc",
       slug: "plugin-knowledge-pdf",
     });
+    assert.deepEqual(resolveLink("docs/tutorials/install.md", "../../agent-setup.txt"), {
+      kind: "external",
+      href: "https://usethermite.com/agent-setup.txt",
+    });
+    assert.deepEqual(resolveLink("docs/tutorials/install.md", "../../releases.json"), {
+      kind: "external",
+      href: "https://usethermite.com/releases.json",
+    });
+    assert.deepEqual(
+      resolveLink("docs/explanation/open-core-and-plugins.md", "../../plugins/commercial.json"),
+      {
+        kind: "external",
+        href: "https://usethermite.com/plugins/commercial.json",
+      },
+    );
+    assert.deepEqual(
+      resolveLink("docs/explanation/security-and-isolation.md", "../../SECURITY.md"),
+      {
+        kind: "external",
+        href: "https://github.com/iammrduncan/thermite/blob/v1/SECURITY.md",
+      },
+    );
   });
 
-  it("resolves /docs/<slug>, aliases, websiteSlug, and #/docs/<alias> to canonical slugs", () => {
-    assert.deepEqual(resolveLink("README.md", "/docs/install"), {
+  it("resolves /docs/<slug>, redirect aliases, /plugins/<slug>/, websiteSlug, and #/docs/<alias> to canonical slugs", () => {
+    assert.equal(DEFAULT_DOC_SLUG, "docs-index");
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/quickstart"), {
       kind: "doc",
-      slug: "quickstart",
+      slug: "install",
     });
-    assert.deepEqual(resolveLink("README.md", "/docs/install#preflight"), {
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/install#preflight"), {
       kind: "doc",
-      slug: "quickstart",
+      slug: "install",
       hash: "preflight",
     });
-    assert.deepEqual(resolveLink("README.md", "/docs/tutorials/install/#open-control"), {
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/tutorials/install/#open-control"), {
       kind: "doc",
-      slug: "quickstart",
+      slug: "install",
       hash: "open-control",
     });
-    assert.deepEqual(resolveLink("README.md", "/docs/how-to/create-a-campaign/"), {
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/how-to/create-a-campaign/"), {
       kind: "doc",
       slug: "create-a-campaign",
     });
-    assert.deepEqual(resolveLink("README.md", "#/docs/plugin-knowledge-ingest-pdf#usage"), {
+    assert.deepEqual(resolveLink("docs/index.md", "#/docs/plugin-knowledge-ingest-pdf#usage"), {
       kind: "doc",
       slug: "plugin-knowledge-pdf",
       hash: "usage",
     });
-    assert.deepEqual(resolveLink("README.md", "/docs/"), {
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/"), {
       kind: "doc",
-      slug: "overview",
+      slug: "docs-index",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/overview"), {
+      kind: "doc",
+      slug: "docs-index",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/pkg-runner"), {
+      kind: "doc",
+      slug: "add-a-runner",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "#/docs/decisions"), {
+      kind: "doc",
+      slug: "architecture",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/docs/api-mcp-cli#campaigns"), {
+      kind: "portal",
+      view: "api",
+      target: "campaigns",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/plugins/"), {
+      kind: "doc",
+      slug: "plugins",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/plugins/thermy/"), {
+      kind: "doc",
+      slug: "plugin-thermy",
+    });
+    assert.deepEqual(resolveLink("docs/index.md", "/plugins/knowledge-ingest-pdf/"), {
+      kind: "doc",
+      slug: "plugin-knowledge-pdf",
     });
   });
 
@@ -332,11 +489,16 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       view: "api",
       target: "action:runs.list",
     });
-    assert.deepEqual(resolveLink("docs/v1-quickstart.md", "/api/cli/"), {
-      kind: "doc",
-      slug: "api-mcp-cli",
+    assert.deepEqual(resolveLink("docs/tutorials/install.md", "/api/cli/"), {
+      kind: "portal",
+      view: "api",
     });
-    assert.deepEqual(resolveLink("docs/v1-quickstart.md", "/api/openapi.json"), {
+    assert.deepEqual(resolveLink("docs/tutorials/install.md", "/api/cli/#runs"), {
+      kind: "portal",
+      view: "api",
+      target: "runs",
+    });
+    assert.deepEqual(resolveLink("docs/tutorials/install.md", "/api/openapi.json"), {
       kind: "repo-file",
       repoPath: "api/openapi.json",
     });
@@ -353,7 +515,7 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       kind: "repo-file",
       repoPath: "javascript:alert(1)",
     });
-    assert.equal(buildDocHash("overview"), "#/docs");
+    assert.equal(buildDocHash("docs-index"), "#/docs");
     assert.equal(buildDocHash("install"), "#/docs/install");
     assert.equal(buildDocHash("install", "step-1"), "#/docs/install#step-1");
     assert.equal(slugifyHeading("API, MCP & CLI (`v1`)"), "api-mcp--cli-v1");
@@ -425,6 +587,12 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
       content: "",
     }));
     const idx = indexDocPages(pages);
+    assert.deepEqual(idx.sections, ["Tutorials", "How-to", "Reference", "Explanation", "Plugins"]);
+    assert.equal(idx.bySlug.get("docs-index")?.slug, "docs-index");
+    assert.equal(idx.bySlug.get("overview")?.slug, "docs-index");
+    assert.equal(idx.bySlug.get("pkg-runner")?.slug, "add-a-runner");
+    assert.equal(idx.bySlug.get("decisions")?.slug, "architecture");
+    assert.equal(idx.bySlug.get("api-mcp-cli"), undefined);
     assert.ok(idx.bySlug.get("install"), "Alias 'install' must resolve in docs/manifest.json");
     assert.equal(
       idx.bySlug.get("plugin-knowledge-ingest-pdf")?.slug,
@@ -436,6 +604,93 @@ describe("Portal docs-helpers: createDocLinkResolver, aliases, and manifest orde
     assert.deepEqual(
       orderPositions,
       [...orderPositions].sort((a, b) => a - b),
+    );
+  });
+
+  it("cross-searches REST API actions for Docs sidebar search and flattens nested input schemas up to depth 3", () => {
+    const mockApiItems = [
+      {
+        key: "action:runs.start",
+        kind: "action" as const,
+        method: "POST",
+        path: "/v1/campaigns/:campaignId/runs",
+        label: "runs.start",
+        summary: "Start a new run for a campaign.",
+        description: "Creates and dispatches a new autoresearch run.",
+        group: "runs",
+        mcpTool: "runs_start",
+        capability: "runs:write",
+        cliCommand: "thermite runs start",
+      },
+      {
+        key: "action:tokens.create",
+        kind: "action" as const,
+        method: "POST",
+        path: "/v1/tokens",
+        label: "tokens.create",
+        summary: "Mint a scoped PolicyGrant Bearer token.",
+        group: "tokens",
+        mcpTool: "tokens_create",
+        capability: "tokens:manage",
+        cliCommand: "thermite tokens create",
+      },
+    ];
+    const startHits = searchPortalApiItems(mockApiItems, "runs.start");
+    assert.equal(startHits.total, 1);
+    assert.equal(startHits.items[0]?.key, "action:runs.start");
+
+    const tokHits = searchPortalApiItems(mockApiItems, "tokens.create");
+    assert.equal(tokHits.total, 1);
+    assert.equal(tokHits.items[0]?.key, "action:tokens.create");
+
+    const mcpStyleHits = searchPortalApiItems(mockApiItems, "tokens_create");
+    assert.equal(mcpStyleHits.items[0]?.key, "action:tokens.create");
+
+    // Depth-3 flattening of live runs.start & explorer.views_save schemas
+    const runsStartDef = getCoreAction("runs.start");
+    const runsStartSchema = actionInputJsonSchema(runsStartDef, { stripDollarSchema: true });
+    const runsFields = flattenSchemaFields(runsStartSchema, {
+      pathParams: ["campaignId"],
+      method: "POST",
+      maxDepth: 3,
+    });
+    const byPath = new Map(runsFields.map((f) => [f.path, f]));
+    assert.equal(byPath.get("campaignId")?.location, "path");
+    assert.ok((byPath.get("campaignId")?.description.length ?? 0) > 5);
+    assert.ok(byPath.get("resources"), "Expected depth-1 resources field");
+    assert.ok(byPath.get("resources.machines"), "Expected depth-2 resources.machines field");
+    assert.ok(
+      byPath.get("resources.machines[].machineId"),
+      "Expected depth-3 resources.machines[].machineId field",
+    );
+    assert.ok(
+      (byPath.get("resources.machines[].machineId")?.description.length ?? 0) > 5,
+      "Expected depth-3 description on resources.machines[].machineId",
+    );
+    assert.ok(
+      byPath.get("parallelism.workerLanes"),
+      "Expected depth-2 parallelism.workerLanes field",
+    );
+    assert.ok(
+      byPath.get("parallelism.experimentDemand.cpuCores"),
+      "Expected depth-3 parallelism.experimentDemand.cpuCores field",
+    );
+    for (const f of runsFields) {
+      assert.equal(
+        f.constraints.some((c) => c.includes("9007199254740991")),
+        false,
+        `Unexpected MAX_SAFE_INTEGER constraint on ${f.path}`,
+      );
+    }
+
+    const saveViewDef = getCoreAction("explorer.views_save");
+    const saveViewFields = flattenSchemaFields(
+      actionInputJsonSchema(saveViewDef, { stripDollarSchema: true }),
+      { method: "POST", maxDepth: 3 },
+    );
+    assert.ok(
+      saveViewFields.some((f) => f.path === "querySpec.q" && f.description.length > 5),
+      "Expected depth-2 querySpec.q with description",
     );
   });
 });
@@ -622,11 +877,19 @@ describe("Portal API Reference: 21 core groups vs true plugins", () => {
 });
 
 describe("Portal source contracts and mockup isolation", () => {
-  it("removes hardcoded '35/35' fallback and updates hero card link to 'install'", () => {
+  it("removes hardcoded '35/35' fallback, lands hero on DEFAULT_DOC_SLUG, wires API cross-search, and renders Description + local screenshots", () => {
     const docsViewSrc = readFileSync(resolve(UI_DIR, "src/portal/DocsView.tsx"), "utf8");
+    const apiRefSrc = readFileSync(resolve(UI_DIR, "src/portal/ApiReference.tsx"), "utf8");
+    const mdDocSrc = readFileSync(resolve(UI_DIR, "src/portal/MarkdownDoc.tsx"), "utf8");
     assert.doesNotMatch(docsViewSrc, /35\/35/);
+    assert.match(docsViewSrc, /currentDoc\.slug === DEFAULT_DOC_SLUG/);
+    assert.match(docsViewSrc, /searchPortalApiItems/);
     assert.match(docsViewSrc, /buildDocHash\("install"\)/);
     assert.match(docsViewSrc, /onSelectDoc\("install"\)/);
+    assert.match(apiRefSrc, /flattenSchemaFields/);
+    assert.match(apiRefSrc, />Description</);
+    assert.match(mdDocSrc, /resolvePortalScreenshotPath/);
+    assert.match(mdDocSrc, /usePortalDarkMode/);
   });
 
   it("loads portal docs via virtual:thermite-portal-docs with zero cross-package ?raw imports", () => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CORE_ACTIONS } from "@thermite/core/api";
+import { CORE_ACTIONS, createDoorExecutor } from "@thermite/core/api";
 import { PLUGIN_UI_SLOTS } from "@thermite/core/plugin";
 import {
   DocsManifestSchema,
@@ -22,6 +22,10 @@ import {
   THERMY_DOCS_MAX_READ_CHARS,
   THERMY_DOCS_MAX_SNIPPET_CHARS,
 } from "../src/plugins/thermy/src/docs-index.ts";
+import {
+  createThermyDoorBridge,
+  summarizeThermyToolSchema,
+} from "../src/plugins/thermy/src/door-bridge.ts";
 import {
   BUNDLED_THERMY_SKILL_SLUGS,
   buildActiveThermySkills,
@@ -424,6 +428,8 @@ describe("Thermy Context Layer: 7 bundled SKILL.md playbooks & skills.ts", () =>
     assert.match(bySlug.get("compute-triage") ?? "", /wall\.selfTest\(\)/);
     assert.match(bySlug.get("compute-triage") ?? "", /\/dev\/kfd/);
     assert.match(bySlug.get("compute-triage") ?? "", /udpPortRange/);
+    assert.match(bySlug.get("compute-triage") ?? "", /add-a-runner/);
+    assert.doesNotMatch(bySlug.get("compute-triage") ?? "", /pkg-runner/);
     assert.match(bySlug.get("template-guide") ?? "", /thermite_templates_get/);
     assert.match(bySlug.get("template-guide") ?? "", /Setup › Web/);
     assert.match(bySlug.get("kb-research") ?? "", /includeAttemptLog/);
@@ -594,8 +600,13 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       );
       assert.equal(
         isRepoPathCoveredByRuntimeCopy("docs/assets/screenshots/home.webp", runtimeCopySources),
+        true,
+        "deploy/Dockerfile runtime stage must include docs/assets/screenshots/*.webp (Decision #1A)",
+      );
+      assert.equal(
+        isRepoPathCoveredByRuntimeCopy("docs/assets/other/bloat.png", runtimeCopySources),
         false,
-        "deploy/Dockerfile runtime stage must exclude docs/assets/",
+        "deploy/Dockerfile runtime stage must exclude non-screenshot docs/assets/",
       );
 
       for (let i = 0; i < expectedThermyEntries.length; i += 1) {
@@ -605,12 +616,52 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
         assert.equal(entry.slug, rawEntry.slug);
         assert.equal(entry.section, resolveThermySection(rawEntry));
         assert.ok(!entry.repoPath.startsWith("docs/_site/"), "must exclude v0.2 _site docs");
-        assert.ok(!entry.repoPath.startsWith("docs/plan/v1/phases/"), "must exclude phase docs");
+        assert.ok(!entry.repoPath.startsWith("docs/plan/"), "must exclude internal docs/plan/");
+        assert.ok(
+          !entry.repoPath.startsWith("packages/") ||
+            /^packages\/control\/src\/plugins\/[a-z0-9][a-z0-9-]*\/README\.md$/.test(
+              entry.repoPath,
+            ),
+          `must exclude non-plugin package doc ${entry.repoPath}`,
+        );
         assert.ok(
           isRepoPathCoveredByRuntimeCopy(entry.repoPath, runtimeCopySources),
           `deploy/Dockerfile runtime stage must cover thermy manifest entry ${entry.slug} (${entry.repoPath})`,
         );
       }
+
+      // fxbot-bridge/server.js reflects tightened Thermy sections and canonical slugs
+      const fxServerSrc = readFileSync(
+        join(REPO_ROOT, "packages/control/src/plugins/thermy/fxbot-bridge/server.js"),
+        "utf8",
+      );
+      assert.ok(fxServerSrc.includes('enum: ["core", "plugins", "templates"]'));
+      assert.ok(fxServerSrc.includes("architecture, template-matmul-cpu"));
+      assert.equal(fxServerSrc.includes('"packages"'), false);
+
+      // Thermy Door bridge sanitizes schemas (0 readOnly: true, 0 MAX_SAFE_INTEGER) and carries ActionDef.description
+      const door = createDoorExecutor({ actions: CORE_ACTIONS, handlers: {} });
+      const bridge = createThermyDoorBridge({ door });
+      const bridgeTools = bridge.buildTools();
+      for (const tool of bridgeTools) {
+        const rawJson = JSON.stringify(tool.inputSchema);
+        assert.equal(
+          rawJson.includes('"readOnly":true'),
+          false,
+          `Unexpected readOnly:true in Thermy tool schema ${tool.name}`,
+        );
+        assert.equal(
+          rawJson.includes(String(Number.MAX_SAFE_INTEGER)),
+          false,
+          `Unexpected MAX_SAFE_INTEGER in Thermy tool schema ${tool.name}`,
+        );
+      }
+      const runsStartAction = CORE_ACTIONS.find((a) => a.name === "runs.start");
+      assert.ok(runsStartAction?.description);
+      const runsStartTool = bridgeTools.find((t) => t.actionName === "runs.start");
+      assert.ok(runsStartTool?.description.includes(runsStartAction.description));
+      const directRunsStartSchema = summarizeThermyToolSchema("runs.start", runsStartAction.input);
+      assert.equal(JSON.stringify(directRunsStartSchema).includes('"readOnly":true'), false);
 
       const docs = createThermyDocsIndex();
       // Strictly lazy: zero Markdown reads at construction or manifestCount inspection time.
@@ -626,6 +677,21 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       assert.ok(stats.totalChunks >= 100, `Expected >= 100 chunks, got ${stats.totalChunks}`);
 
       // Legacy aliases declared in docs/manifest.json resolve seamlessly.
+      const viaOverviewAlias = docs.read({ slug: "overview" });
+      assert.equal(viaOverviewAlias.found, true);
+      if (viaOverviewAlias.found) {
+        assert.equal(viaOverviewAlias.slug, "docs-index");
+      }
+      const viaPkgRunnerAlias = docs.read({ slug: "pkg-runner" });
+      assert.equal(viaPkgRunnerAlias.found, true);
+      if (viaPkgRunnerAlias.found) {
+        assert.equal(viaPkgRunnerAlias.slug, "add-a-runner");
+      }
+      const viaDecisionsAlias = docs.read({ slug: "decisions" });
+      assert.equal(viaDecisionsAlias.found, true);
+      if (viaDecisionsAlias.found) {
+        assert.equal(viaDecisionsAlias.slug, "architecture");
+      }
       const viaQuickstartAlias = docs.read({ slug: "quickstart" });
       assert.equal(viaQuickstartAlias.found, true);
       if (viaQuickstartAlias.found) {
@@ -668,7 +734,7 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       assert.ok(
         goalRes.hits.some(
           (h) =>
-            h.slug === "overview" ||
+            h.slug === "docs-index" ||
             h.slug === "campaign-modes" ||
             h.slug === "campaign-yaml" ||
             h.slug === "template-cuda-fp8-gemm" ||
@@ -681,12 +747,10 @@ describe("Thermy Context Layer: manifest-driven lazy docs-index.ts", () => {
       assert.ok(
         wallRes.hits.some(
           (h) =>
-            h.slug === "pkg-runner" ||
-            h.slug === "pkg-control" ||
-            h.slug === "decisions" ||
             h.slug === "troubleshoot" ||
             h.slug === "security-and-isolation" ||
-            h.slug === "add-a-runner",
+            h.slug === "add-a-runner" ||
+            h.slug === "architecture",
         ),
       );
 

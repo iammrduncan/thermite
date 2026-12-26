@@ -10,10 +10,12 @@ import {
   type MdBlock,
   parseMarkdownBlocks,
   type ResolvedDocLink,
+  resolvePortalScreenshotPath,
   slugifyHeading,
   stripInlineMarkdown,
   type TableAlign,
 } from "./docs-helpers.ts";
+import { apiUrl } from "./types.ts";
 
 export { type DocHeading, extractHeadings, slugifyHeading, stripInlineMarkdown };
 
@@ -505,6 +507,67 @@ function usePortalDarkMode(): boolean {
   return isDark;
 }
 
+function PortalPictureBlock({
+  repoPath,
+  alt,
+  src,
+  darkSrc,
+  mobileSrc,
+  mobileDarkSrc,
+}: {
+  readonly repoPath: string;
+  readonly alt: string;
+  readonly src?: string;
+  readonly darkSrc?: string;
+  readonly mobileSrc?: string;
+  readonly mobileDarkSrc?: string;
+}) {
+  const isDark = usePortalDarkMode();
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+
+  const lightPath = resolvePortalScreenshotPath(repoPath, src);
+  const darkPath = resolvePortalScreenshotPath(repoPath, darkSrc);
+  const mobileLightPath = resolvePortalScreenshotPath(repoPath, mobileSrc);
+  const mobileDarkPath = resolvePortalScreenshotPath(repoPath, mobileDarkSrc);
+
+  const desktopPath = (isDark ? darkPath : lightPath) ?? lightPath ?? darkPath;
+  const mobilePath =
+    (isDark ? mobileDarkPath : mobileLightPath) ?? mobileLightPath ?? mobileDarkPath;
+
+  const desktopUrl = desktopPath ? apiUrl(desktopPath) : null;
+  const mobileUrl = mobilePath ? apiUrl(mobilePath) : null;
+  const activeKey = `${desktopUrl ?? ""}|${mobileUrl ?? ""}`;
+
+  if (!desktopUrl || failedUrl === activeKey) {
+    return (
+      <div className="my-3.5 flex flex-wrap items-center gap-1.5">
+        <span className="inline-flex items-center rounded-sm border border-border bg-sidebar px-2 py-0.5 text-xs font-medium text-soft">
+          {alt}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <figure className="my-5 overflow-hidden rounded-md border border-border bg-card">
+      <picture>
+        {mobileUrl && <source media="(max-width: 640px)" srcSet={mobileUrl} />}
+        <img
+          src={desktopUrl}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailedUrl(activeKey)}
+          className="block h-auto w-full"
+        />
+      </picture>
+      <figcaption className="border-t border-border bg-surface-header px-3 py-1.5 text-xs text-quiet">
+        {alt}
+      </figcaption>
+    </figure>
+  );
+}
+
 let mermaidSeq = 0;
 
 function MermaidBlock({ code, label }: { readonly code: string; readonly label?: string }) {
@@ -777,11 +840,15 @@ function renderBlocks(
 
       case "picture": {
         rendered.push(
-          <div key={key} className="my-3.5 flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center rounded-sm border border-border bg-sidebar px-2 py-0.5 text-xs font-medium text-soft">
-              {block.alt}
-            </span>
-          </div>,
+          <PortalPictureBlock
+            key={key}
+            repoPath={ctx.repoPath}
+            alt={block.alt}
+            src={block.src}
+            darkSrc={block.darkSrc}
+            mobileSrc={block.mobileSrc}
+            mobileDarkSrc={block.mobileDarkSrc}
+          />,
         );
         break;
       }

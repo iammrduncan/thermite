@@ -121,7 +121,12 @@ function parsePortalHash(raw: string): PortalRoute {
     const hashIdx = rest.indexOf("#");
     const slugPart = (hashIdx >= 0 ? rest.slice(0, hashIdx) : rest).replace(/\/+$/, "");
     const anchor = hashIdx >= 0 ? safeDecode(rest.slice(hashIdx + 1)) : undefined;
-    const valid = getDocBySlug(safeDecode(slugPart));
+    const decodedSlug = safeDecode(slugPart);
+    const lowerSlug = decodedSlug.toLowerCase();
+    if (lowerSlug === "api-mcp-cli" || lowerSlug === "pkg-cli") {
+      return anchor ? { view: "api", itemKey: anchor } : { view: "api" };
+    }
+    const valid = getDocBySlug(decodedSlug);
     const docSlug = valid ? valid.slug : DEFAULT_DOC_SLUG;
     return anchor ? { view: "docs", docSlug, anchor } : { view: "docs", docSlug };
   }
@@ -990,6 +995,7 @@ export function PortalApp() {
         {view === "docs" ? (
           <DocsView
             activeSlug={docSlug}
+            apiItems={items}
             apiEndpointCount={totalEndpoints}
             mcpSummaryLabel={mcpSummaryLabel}
             drawerOpen={drawerOpen}

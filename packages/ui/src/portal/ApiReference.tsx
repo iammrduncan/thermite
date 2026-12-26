@@ -15,6 +15,7 @@ import {
   SearchIcon,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { flattenSchemaFields } from "./docs-helpers.ts";
 import { TryItPanel } from "./TryItPanel.tsx";
 import {
   type AuthMode,
@@ -100,6 +101,17 @@ function renderPathSegments(path: string) {
   });
 }
 
+function renderFieldPath(path: string) {
+  const lastDot = path.lastIndexOf(".");
+  if (lastDot < 0) return <span>{path}</span>;
+  return (
+    <>
+      <span className="font-normal text-quiet">{path.slice(0, lastDot + 1)}</span>
+      <span>{path.slice(lastDot + 1)}</span>
+    </>
+  );
+}
+
 function SchemaSection({
   title,
   schema,
@@ -114,11 +126,10 @@ function SchemaSection({
   readonly showLocation?: boolean;
 }) {
   const [showRawSchema, setShowRawSchema] = useState(false);
-  const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-  const entries = Object.entries(properties);
-  const requiredSet = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
-  const pathSet = new Set(pathParams);
-  const isQuery = method === "GET" || method === "DELETE";
+  const fields = useMemo(
+    () => flattenSchemaFields(schema, { pathParams, method, maxDepth: 3 }),
+    [schema, pathParams, method],
+  );
 
   return (
     <section className="flex flex-col gap-3 border-t border-border pt-6">
@@ -140,7 +151,7 @@ function SchemaSection({
         </Button>
       </div>
 
-      {entries.length === 0 ? (
+      {fields.length === 0 ? (
         <p className="text-xs text-quiet">No fields defined for this payload.</p>
       ) : (
         <div className="relative overflow-x-auto rounded-md border border-border">
@@ -153,78 +164,55 @@ function SchemaSection({
                 )}
                 <th className="px-2.5 py-2 font-semibold sm:px-3">Type</th>
                 <th className="hidden px-3 py-2 font-semibold sm:table-cell">Required</th>
-                <th className="px-2.5 py-2 font-semibold sm:px-3">Constraints</th>
+                <th className="px-2.5 py-2 font-semibold sm:px-3">Description</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {entries.map(([key, prop]) => {
-                const location = pathSet.has(key) ? "path" : isQuery ? "query" : "body";
-                const isReq = requiredSet.has(key);
-                const itemsObj =
-                  prop.items && typeof prop.items === "object"
-                    ? (prop.items as Record<string, unknown>)
-                    : null;
-                let typeLabel =
-                  typeof prop.type === "string"
-                    ? prop.type
-                    : prop.const !== undefined
-                      ? JSON.stringify(prop.const)
-                      : "any";
-                if (typeLabel === "array" && typeof itemsObj?.type === "string") {
-                  typeLabel = `${itemsObj.type}[]`;
-                }
-
-                const notes: string[] = [];
-                if (Array.isArray(prop.enum)) {
-                  notes.push(`enum: ${prop.enum.map(String).join(", ")}`);
-                }
-                if (prop.default !== undefined) {
-                  notes.push(`default: ${JSON.stringify(prop.default)}`);
-                }
-                if (prop.minimum !== undefined || prop.maximum !== undefined) {
-                  notes.push(`range: ${String(prop.minimum ?? "")}..${String(prop.maximum ?? "")}`);
-                }
-                if (prop.minLength !== undefined) {
-                  notes.push(`minLength: ${String(prop.minLength)}`);
-                }
-                if (typeof prop.description === "string" && prop.description) {
-                  notes.push(prop.description);
-                }
-
-                return (
-                  <tr key={key} className="align-top">
-                    <td className="px-2.5 py-2 font-mono font-medium whitespace-nowrap text-foreground sm:px-3">
-                      <span>{key}</span>
-                      {isReq && (
-                        <span className="ml-1 font-sans text-[11px] font-semibold text-needs sm:hidden">
-                          req
-                        </span>
-                      )}
-                    </td>
-                    {showLocation && (
-                      <td className="hidden px-3 py-2 font-mono text-quiet sm:table-cell">
-                        {location}
-                      </td>
+              {fields.map((row) => (
+                <tr
+                  key={row.path}
+                  className={row.depth > 1 ? "bg-sidebar/40 align-top" : "align-top"}
+                >
+                  <td className="px-2.5 py-2 font-mono font-medium whitespace-nowrap text-foreground sm:px-3">
+                    {renderFieldPath(row.path)}
+                    {row.required && (
+                      <span className="ml-1 font-sans text-[11px] font-semibold text-needs sm:hidden">
+                        req
+                      </span>
                     )}
-                    <td className="px-2.5 py-2 font-mono text-soft sm:px-3">
-                      <span>{typeLabel}</span>
-                      {showLocation && (
-                        <span className="block text-[11px] text-quiet sm:hidden">{location}</span>
-                      )}
+                  </td>
+                  {showLocation && (
+                    <td className="hidden px-3 py-2 font-mono text-quiet sm:table-cell">
+                      {row.location}
                     </td>
-                    <td className="hidden px-3 py-2 sm:table-cell">
-                      {isReq ? (
-                        <span className="font-semibold text-needs">required</span>
-                      ) : (
-                        <span className="text-quiet">optional</span>
-                      )}
-                    </td>
-                    <td className="px-2.5 py-2 break-words text-soft sm:px-3">
-                      {notes.join(" · ") || "—"}
-                    </td>
-                  </tr>
-                );
-              })}
+                  )}
+                  <td className="px-2.5 py-2 font-mono whitespace-nowrap text-soft sm:px-3">
+                    <span>{row.typeLabel}</span>
+                    {showLocation && (
+                      <span className="block text-[11px] text-quiet sm:hidden">{row.location}</span>
+                    )}
+                  </td>
+                  <td className="hidden px-3 py-2 whitespace-nowrap sm:table-cell">
+                    {row.required ? (
+                      <span className="font-semibold text-needs">required</span>
+                    ) : (
+                      <span className="text-quiet">optional</span>
+                    )}
+                  </td>
+                  <td className="px-2.5 py-2 break-words text-soft sm:px-3">
+                    {row.description ? (
+                      <span className="block leading-relaxed">{row.description}</span>
+                    ) : row.constraints.length === 0 ? (
+                      <span className="text-quiet">—</span>
+                    ) : null}
+                    {row.constraints.length > 0 && (
+                      <span className="mt-0.5 block font-mono text-[11px] text-quiet">
+                        {row.constraints.join(" · ")}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -260,7 +248,7 @@ function SidebarList({
     const q = query.trim().toLowerCase();
     const matched = q
       ? items.filter((item) =>
-          `${item.label} ${item.path} ${item.summary} ${item.mcpTool ?? ""} ${item.capability}`
+          `${item.label} ${item.path} ${item.summary} ${item.kind === "action" ? (item.data.description ?? "") : ""} ${item.mcpTool ?? ""} ${item.capability}`
             .toLowerCase()
             .includes(q),
         )
@@ -558,6 +546,12 @@ export function ApiReference({
                 <CopyId id={selectedItem.data.mcp.tool} label="MCP tool name" />
               </div>
               <p className="text-sm leading-relaxed text-soft">{selectedItem.data.summary}</p>
+              {selectedItem.data.description &&
+                selectedItem.data.description.trim() !== selectedItem.data.summary.trim() && (
+                  <p className="text-xs leading-relaxed text-quiet">
+                    {selectedItem.data.description}
+                  </p>
+                )}
 
               <dl className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-quiet">
                 <div className="flex items-center gap-1.5">

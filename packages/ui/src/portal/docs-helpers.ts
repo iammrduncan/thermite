@@ -1,11 +1,15 @@
 import { API_RESOURCE_GROUP_MAP, API_RESOURCE_GROUPS } from "@thermite/core/api";
-import { DOCS_MANIFEST_SECTIONS, type DocsManifestSection } from "@thermite/core/registries";
+import {
+  DOCS_MANIFEST_SECTIONS,
+  type DocsManifestSection,
+  THERMY_EXTERNAL_DOCS_LINKS,
+} from "@thermite/core/registries";
 
 export type DocSectionId = DocsManifestSection;
 
 export const DOC_SECTION_ORDER: readonly DocSectionId[] = DOCS_MANIFEST_SECTIONS;
 
-export const DEFAULT_DOC_SLUG = "overview";
+export const DEFAULT_DOC_SLUG = "docs-index";
 
 export interface DocPage {
   readonly slug: string;
@@ -18,6 +22,7 @@ export interface DocPage {
   readonly content: string;
   readonly frontmatterTitle?: string;
   readonly websiteSlug?: string;
+  readonly websitePath?: string;
 }
 
 export interface ParsedFrontmatter {
@@ -97,6 +102,9 @@ export type MdBlock =
       readonly uid: string;
       readonly alt: string;
       readonly src?: string;
+      readonly darkSrc?: string;
+      readonly mobileSrc?: string;
+      readonly mobileDarkSrc?: string;
     }
   | {
       readonly kind: "list";
@@ -121,6 +129,9 @@ export type MdBlock =
 export interface PictureBadge {
   readonly alt: string;
   readonly src?: string;
+  readonly darkSrc?: string;
+  readonly mobileSrc?: string;
+  readonly mobileDarkSrc?: string;
 }
 
 const FM_OPEN_RE = /^---[ \t]*\n/;
@@ -295,17 +306,86 @@ function extractHtmlAttribute(attrs: string, name: string): string | undefined {
   return decodeHtmlEntities(val).trim();
 }
 
+function firstSrcsetUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const firstCandidate = raw.split(",")[0]?.trim() ?? "";
+  const url = firstCandidate.split(/\s+/)[0]?.trim() ?? "";
+  return url || undefined;
+}
+
 /**
- * Extracts zero-network badge metadata (`alt`, optional `src`) from a raw HTML
- * `<picture>...</picture>` block so Portal `/docs` never leaks literal HTML or fires image requests.
+ * Extracts image metadata (`alt`, light/dark & mobile sources) from a raw HTML
+ * `<picture>...</picture>` block so Portal `/docs` renders local theme-aware screenshots
+ * without leaking raw HTML or firing external image requests.
  */
 export function extractPictureBadge(html: string): PictureBadge | null {
   if (!/<picture\b/i.test(html)) return null;
   const imgMatch = html.match(/<img\b([\s\S]*?)\/?>/i);
   const attrs = imgMatch?.[1] ?? "";
   const alt = extractHtmlAttribute(attrs, "alt") || "Image";
-  const src = extractHtmlAttribute(attrs, "src");
-  return src ? { alt, src } : { alt };
+  let src = extractHtmlAttribute(attrs, "src");
+  let darkSrc: string | undefined;
+  let mobileSrc: string | undefined;
+  let mobileDarkSrc: string | undefined;
+
+  for (const sourceMatch of html.matchAll(/<source\b([\s\S]*?)\/?>/gi)) {
+    const sAttrs = sourceMatch[1] ?? "";
+    const media = (extractHtmlAttribute(sAttrs, "media") ?? "").toLowerCase();
+    const candidate = firstSrcsetUrl(extractHtmlAttribute(sAttrs, "srcset"));
+    if (!candidate) continue;
+    const isMobile = /max-width\s*:/.test(media);
+    const isDark = /prefers-color-scheme\s*:\s*dark/.test(media);
+    const isLight = /prefers-color-scheme\s*:\s*light/.test(media);
+    if (isMobile && isDark) {
+      mobileDarkSrc ??= candidate;
+    } else if (isMobile) {
+      mobileSrc ??= candidate;
+    } else if (isDark) {
+      darkSrc ??= candidate;
+    } else if (isLight && !src) {
+      src = candidate;
+    }
+  }
+
+  return {
+    alt,
+    ...(src ? { src } : {}),
+    ...(darkSrc ? { darkSrc } : {}),
+    ...(mobileSrc ? { mobileSrc } : {}),
+    ...(mobileDarkSrc ? { mobileDarkSrc } : {}),
+  };
+}
+
+const SAFE_PORTAL_SCREENSHOT_RE = /^[a-z0-9][a-z0-9-]*\.webp$/;
+
+/**
+ * Resolves a local `<picture>` screenshot path into Control's allowlisted
+ * `/docs/screenshots/<name>.webp` route, rejecting external URLs and non-screenshot paths.
+ */
+export function resolvePortalScreenshotPath(
+  currentRepoPath: string,
+  rawSrc: string | undefined,
+): string | null {
+  if (!rawSrc) return null;
+  const clean = rawSrc.trim().split(/[?#]/, 1)[0] ?? "";
+  if (!clean || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
+
+  let filename: string | null = null;
+  if (clean.startsWith("/docs/screenshots/")) {
+    filename = clean.slice("/docs/screenshots/".length);
+  } else {
+    const normalized = normalizeRepoPath(currentRepoPath, clean);
+    if (normalized.startsWith("docs/assets/screenshots/")) {
+      filename = normalized.slice("docs/assets/screenshots/".length);
+    } else if (normalized.startsWith("docs/screenshots/")) {
+      filename = normalized.slice("docs/screenshots/".length);
+    }
+  }
+
+  if (!filename || filename.includes("/") || !SAFE_PORTAL_SCREENSHOT_RE.test(filename)) {
+    return null;
+  }
+  return `/docs/screenshots/${filename}`;
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
@@ -475,6 +555,9 @@ function parseBlocks(
           uid: blockUid,
           alt: badge.alt,
           ...(badge.src ? { src: badge.src } : {}),
+          ...(badge.darkSrc ? { darkSrc: badge.darkSrc } : {}),
+          ...(badge.mobileSrc ? { mobileSrc: badge.mobileSrc } : {}),
+          ...(badge.mobileDarkSrc ? { mobileDarkSrc: badge.mobileDarkSrc } : {}),
         });
       }
       continue;
@@ -791,18 +874,88 @@ function normalizeRepoPath(currentRepoPath: string, relativePath: string): strin
 }
 
 const DIATAXIS_QUADRANTS = new Set(["tutorials", "how-to", "reference", "explanation"]);
+const API_REDIRECT_SLUGS = new Set(["api-mcp-cli", "reference/api-mcp-cli", "pkg-cli"]);
+
+const LEGACY_DOC_SLUG_REDIRECTS: Readonly<Record<string, string>> = {
+  overview: "docs-index",
+  "pkg-ui": "docs-index",
+  "pkg-runner": "add-a-runner",
+  decisions: "architecture",
+  "v1-direction": "architecture",
+  "design-plan": "architecture",
+  packages: "architecture",
+  "pkg-control": "architecture",
+  "pkg-core": "architecture",
+  "pkg-harness": "configure-models-and-providers",
+  "pkg-design-system": "manage-plugins-and-themes",
+  security: "security-and-isolation",
+};
+
+const LEGACY_PATH_TO_SLUG: Readonly<Record<string, string>> = {
+  "readme.md": "docs-index",
+  "packages/ui/readme.md": "docs-index",
+  "packages/runner/readme.md": "add-a-runner",
+  "docs/plan/v1/decisions.md": "architecture",
+  "docs/plan/v1/readme.md": "architecture",
+  "docs/plan/v1/design-plan.md": "architecture",
+  "packages/readme.md": "architecture",
+  "packages/control/readme.md": "architecture",
+  "packages/core/readme.md": "architecture",
+  "packages/harness-libfx/readme.md": "configure-models-and-providers",
+  "packages/design-system/readme.md": "manage-plugins-and-themes",
+};
+
+const PUBLISHED_WEBSITE_FILES = new Set([
+  "agent-setup.txt",
+  "releases.json",
+  "plugins/commercial.json",
+  "examples/registry.json",
+  "plugins/registry.json",
+  "setup.sh",
+  "join.sh",
+]);
+
+const REPO_DOC_FILES = new Set([
+  "security.md",
+  "contributing.md",
+  "agents.md",
+  "conventions.md",
+  "changelog.md",
+  "docs/writing-docs.md",
+  "docs/plan/v1/process.md",
+  "deploy/signal/readme.md",
+]);
 
 export interface DocPageIndex {
   readonly bySlug: ReadonlyMap<string, DocPage>;
   readonly byPath: ReadonlyMap<string, DocPage>;
   readonly byWebsiteSlug: ReadonlyMap<string, DocPage>;
+  readonly byWebsitePath: ReadonlyMap<string, DocPage>;
   readonly sections: readonly DocSectionId[];
+}
+
+function normalizeWebsitePath(raw: string): string {
+  const clean = raw.trim().toLowerCase().replace(/\/+$/, "");
+  return clean || "/";
+}
+
+function derivePluginWebsitePath(repoPath: string): string | null {
+  const lower = repoPath.toLowerCase();
+  if (lower === "plugins/readme.md") return "/plugins";
+  const extMatch = /^plugins\/([a-z0-9][a-z0-9-]*)\/readme\.md$/.exec(lower);
+  if (extMatch?.[1]) return `/plugins/${extMatch[1]}`;
+  const bundledMatch = /^packages\/control\/src\/plugins\/([a-z0-9][a-z0-9-]*)\/readme\.md$/.exec(
+    lower,
+  );
+  if (bundledMatch?.[1]) return `/plugins/${bundledMatch[1]}`;
+  return null;
 }
 
 export function indexDocPages(pages: readonly DocPage[]): DocPageIndex {
   const bySlug = new Map<string, DocPage>();
   const byPath = new Map<string, DocPage>();
   const byWebsiteSlug = new Map<string, DocPage>();
+  const byWebsitePath = new Map<string, DocPage>();
 
   for (const page of pages) {
     bySlug.set(page.slug, page);
@@ -819,6 +972,16 @@ export function indexDocPages(pages: readonly DocPage[]): DocPageIndex {
         byWebsiteSlug.set(normalized, page);
       }
     }
+    if (page.websitePath) {
+      const normPath = normalizeWebsitePath(page.websitePath);
+      if (!byWebsitePath.has(normPath)) {
+        byWebsitePath.set(normPath, page);
+      }
+    }
+    const derivedPluginPath = derivePluginWebsitePath(page.repoPath);
+    if (derivedPluginPath && !byWebsitePath.has(derivedPluginPath)) {
+      byWebsitePath.set(derivedPluginPath, page);
+    }
     const lowerRepo = page.repoPath.toLowerCase();
     if (lowerRepo.startsWith("docs/") && lowerRepo.endsWith(".md")) {
       const derived = lowerRepo.slice(5, -3);
@@ -832,7 +995,7 @@ export function indexDocPages(pages: readonly DocPage[]): DocPageIndex {
     pages.some((page) => page.section === section),
   );
 
-  return { bySlug, byPath, byWebsiteSlug, sections };
+  return { bySlug, byPath, byWebsiteSlug, byWebsitePath, sections };
 }
 
 function parseApiTarget(rawTail: string, hashPart?: string): string | undefined {
@@ -871,11 +1034,29 @@ function resolveDocSlugCandidate(index: DocPageIndex, rawSlugPath: string): DocP
     index.bySlug.get(clean) ?? index.bySlug.get(lower) ?? index.byWebsiteSlug.get(lower);
   if (direct) return direct;
 
+  const redirected = LEGACY_DOC_SLUG_REDIRECTS[lower];
+  if (redirected) {
+    const target = index.bySlug.get(redirected);
+    if (target) return target;
+  }
+
   const parts = lower.split("/").filter(Boolean);
   if (parts.length === 2 && DIATAXIS_QUADRANTS.has(parts[0] ?? "")) {
-    return index.bySlug.get(parts[1] ?? "");
+    const leaf = parts[1] ?? "";
+    const leafDirect = index.bySlug.get(leaf);
+    if (leafDirect) return leafDirect;
+    const leafRedirect = LEGACY_DOC_SLUG_REDIRECTS[leaf];
+    if (leafRedirect) return index.bySlug.get(leafRedirect);
   }
   return undefined;
+}
+
+function isApiRedirectSlug(rawSlugPath: string): boolean {
+  const clean = rawSlugPath
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/\.md$/i, "")
+    .toLowerCase();
+  return API_REDIRECT_SLUGS.has(clean);
 }
 
 /**
@@ -911,6 +1092,10 @@ export function createDocLinkResolver(
         const hashIdx = rest.indexOf("#");
         const slugPart = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
         const hashPart = hashIdx >= 0 ? rest.slice(hashIdx + 1) : undefined;
+        if (isApiRedirectSlug(slugPart)) {
+          const target = parseApiTarget("", hashPart);
+          return target ? { kind: "portal", view: "api", target } : { kind: "portal", view: "api" };
+        }
         const matched = resolveDocSlugCandidate(index, slugPart);
         if (matched) {
           return hashPart
@@ -946,7 +1131,21 @@ export function createDocLinkResolver(
         : { kind: "doc", slug: defaultSlug };
     }
     if (cleanPath.startsWith("/docs/")) {
-      const matched = resolveDocSlugCandidate(index, cleanPath.slice(6));
+      const slugTail = cleanPath.slice(6);
+      if (isApiRedirectSlug(slugTail)) {
+        const target = parseApiTarget("", hashPart);
+        return target ? { kind: "portal", view: "api", target } : { kind: "portal", view: "api" };
+      }
+      const matched = resolveDocSlugCandidate(index, slugTail);
+      if (matched) {
+        return hashPart
+          ? { kind: "doc", slug: matched.slug, hash: hashPart }
+          : { kind: "doc", slug: matched.slug };
+      }
+    }
+
+    if (cleanPath === "/plugins" || cleanPath.startsWith("/plugins/")) {
+      const matched = index.byWebsitePath.get(normalizeWebsitePath(cleanPath));
       if (matched) {
         return hashPart
           ? { kind: "doc", slug: matched.slug, hash: hashPart }
@@ -961,12 +1160,8 @@ export function createDocLinkResolver(
     if (cleanPath.startsWith("/api/")) {
       const apiTail = cleanPath.slice(5).replace(/\/+$/, "");
       if (apiTail === "cli") {
-        const cliDoc = index.bySlug.get("api-mcp-cli");
-        if (cliDoc) {
-          return hashPart
-            ? { kind: "doc", slug: cliDoc.slug, hash: hashPart }
-            : { kind: "doc", slug: cliDoc.slug };
-        }
+        const target = parseApiTarget("", hashPart);
+        return target ? { kind: "portal", view: "api", target } : { kind: "portal", view: "api" };
       }
       if (!/\.(?:json|txt|yaml|yml)$/i.test(apiTail)) {
         const target = parseApiTarget(apiTail, hashPart);
@@ -977,6 +1172,11 @@ export function createDocLinkResolver(
     const normalized = normalizeRepoPath(currentRepoPath, cleanPath);
     const lower = normalized.toLowerCase();
 
+    if (lower === "docs/reference/api-mcp-cli.md" || lower === "packages/cli/readme.md") {
+      const target = parseApiTarget("", hashPart);
+      return target ? { kind: "portal", view: "api", target } : { kind: "portal", view: "api" };
+    }
+
     const matched =
       index.byPath.get(lower) ??
       index.byPath.get(lower ? `${lower}/readme.md` : "readme.md") ??
@@ -986,6 +1186,33 @@ export function createDocLinkResolver(
       return hashPart
         ? { kind: "doc", slug: matched.slug, hash: hashPart }
         : { kind: "doc", slug: matched.slug };
+    }
+
+    const legacySlug =
+      LEGACY_PATH_TO_SLUG[lower] ?? LEGACY_PATH_TO_SLUG[lower ? `${lower}/readme.md` : "readme.md"];
+    if (legacySlug) {
+      const legacyTarget = index.bySlug.get(legacySlug);
+      if (legacyTarget) {
+        return hashPart
+          ? { kind: "doc", slug: legacyTarget.slug, hash: hashPart }
+          : { kind: "doc", slug: legacyTarget.slug };
+      }
+    }
+
+    if (PUBLISHED_WEBSITE_FILES.has(lower)) {
+      const hashSuffix = hashPart ? `#${hashPart}` : "";
+      return {
+        kind: "external",
+        href: `${THERMY_EXTERNAL_DOCS_LINKS.website}/${normalized}${hashSuffix}`,
+      };
+    }
+
+    if (REPO_DOC_FILES.has(lower)) {
+      const hashSuffix = hashPart ? `#${hashPart}` : "";
+      return {
+        kind: "external",
+        href: `${THERMY_EXTERNAL_DOCS_LINKS.repo}/blob/v1/${normalized}${hashSuffix}`,
+      };
     }
 
     return { kind: "repo-file", repoPath: normalized || cleanPath };
@@ -1102,4 +1329,246 @@ export function resolvePortalApiItemKey(
   if (groupMatch) return groupMatch.key;
 
   return undefined;
+}
+
+export interface PortalApiSearchCandidate {
+  readonly key: string;
+  readonly kind: "action" | "special";
+  readonly method: string;
+  readonly path: string;
+  readonly label: string;
+  readonly summary: string;
+  readonly description?: string;
+  readonly group: string;
+  readonly mcpTool: string | null;
+  readonly capability: string;
+  readonly cliCommand?: string;
+}
+
+/**
+ * Cross-searches live REST API endpoints from the Portal Docs search bar so queries such as
+ * `"runs.start"` or `"tokens.create"` surface matching endpoints directly.
+ */
+export function searchPortalApiItems<T extends PortalApiSearchCandidate>(
+  items: readonly T[],
+  rawQuery: string,
+  limit = 8,
+): { readonly items: readonly T[]; readonly total: number } {
+  const trimmed = rawQuery.trim().toLowerCase();
+  if (!trimmed || items.length === 0) return { items: [], total: 0 };
+
+  const terms = trimmed.split(/\s+/).filter(Boolean);
+  const scored: Array<{ readonly item: T; readonly rank: number }> = [];
+
+  for (const item of items) {
+    const labelLower = item.label.toLowerCase();
+    const pathLower = item.path.toLowerCase();
+    const mcpLower = (item.mcpTool ?? "").toLowerCase();
+    const cliLower = (item.cliCommand ?? "").toLowerCase();
+    const hay = `${labelLower} ${pathLower} ${mcpLower} ${cliLower} ${item.capability.toLowerCase()} ${item.summary.toLowerCase()} ${(item.description ?? "").toLowerCase()}`;
+    const hayNorm = hay.replaceAll("_", ".").replaceAll("-", ".");
+
+    const matchesAll = terms.every((t) => {
+      if (hay.includes(t)) return true;
+      const tNorm = t.replaceAll("_", ".").replaceAll("-", ".");
+      return hayNorm.includes(tNorm);
+    });
+    if (!matchesAll) continue;
+
+    let rank = 4;
+    if (labelLower === trimmed || mcpLower === trimmed) rank = 0;
+    else if (labelLower.startsWith(trimmed) || mcpLower.startsWith(trimmed)) rank = 1;
+    else if (labelLower.includes(trimmed) || pathLower.includes(trimmed)) rank = 2;
+    else if (item.kind === "action") rank = 3;
+
+    scored.push({ item, rank });
+  }
+
+  scored.sort((a, b) => a.rank - b.rank || a.item.label.localeCompare(b.item.label));
+  return {
+    items: scored.slice(0, limit).map((s) => s.item),
+    total: scored.length,
+  };
+}
+
+export interface FlattenedSchemaField {
+  readonly path: string;
+  readonly depth: number;
+  readonly location: "path" | "query" | "body";
+  readonly typeLabel: string;
+  readonly required: boolean;
+  readonly description: string;
+  readonly constraints: readonly string[];
+}
+
+function isSchemaObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function formatSchemaType(prop: Record<string, unknown>): string {
+  if (prop.const !== undefined) return JSON.stringify(prop.const);
+  const rawType = prop.type;
+  if (Array.isArray(rawType)) {
+    const types = rawType.filter((t): t is string => typeof t === "string");
+    if (types.length > 0) return types.join(" | ");
+  }
+  if (typeof rawType === "string") {
+    if (rawType === "array") {
+      const items = isSchemaObj(prop.items) ? prop.items : null;
+      if (items) {
+        const inner = formatSchemaType(items);
+        if (inner && inner !== "any") {
+          return inner.includes(" | ") ? `(${inner})[]` : `${inner}[]`;
+        }
+      }
+      return "array";
+    }
+    return rawType;
+  }
+  const branches = Array.isArray(prop.anyOf)
+    ? prop.anyOf
+    : Array.isArray(prop.oneOf)
+      ? prop.oneOf
+      : null;
+  if (branches) {
+    const labels: string[] = [];
+    for (const branch of branches) {
+      if (!isSchemaObj(branch)) continue;
+      const lbl = formatSchemaType(branch);
+      if (lbl && !labels.includes(lbl)) labels.push(lbl);
+    }
+    if (labels.length > 0) return labels.join(" | ");
+  }
+  return "any";
+}
+
+function extractSchemaConstraints(prop: Record<string, unknown>): string[] {
+  const notes: string[] = [];
+  if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+    notes.push(`enum: ${prop.enum.map(String).join(", ")}`);
+  }
+  if (prop.default !== undefined) {
+    notes.push(`default: ${JSON.stringify(prop.default)}`);
+  }
+  const minVal =
+    typeof prop.minimum === "number" && prop.minimum !== Number.MIN_SAFE_INTEGER
+      ? prop.minimum
+      : undefined;
+  const maxVal =
+    typeof prop.maximum === "number" && prop.maximum !== Number.MAX_SAFE_INTEGER
+      ? prop.maximum
+      : undefined;
+  if (minVal !== undefined || maxVal !== undefined) {
+    notes.push(`range: ${minVal ?? ""}..${maxVal ?? ""}`);
+  }
+  if (typeof prop.minLength === "number" || typeof prop.maxLength === "number") {
+    notes.push(`length: ${prop.minLength ?? 0}..${prop.maxLength ?? ""}`);
+  }
+  if (typeof prop.minItems === "number" || typeof prop.maxItems === "number") {
+    notes.push(`items: ${prop.minItems ?? 0}..${prop.maxItems ?? ""}`);
+  }
+  if (typeof prop.pattern === "string" && prop.pattern) {
+    notes.push(`pattern: ${prop.pattern}`);
+  }
+  return notes;
+}
+
+function collectNestedObjectContainers(
+  prop: Record<string, unknown>,
+  basePath: string,
+): Array<{ readonly obj: Record<string, unknown>; readonly prefix: string }> {
+  const out: Array<{ readonly obj: Record<string, unknown>; readonly prefix: string }> = [];
+  if (isSchemaObj(prop.properties)) {
+    out.push({ obj: prop, prefix: basePath });
+  }
+  if (isSchemaObj(prop.items)) {
+    if (isSchemaObj(prop.items.properties)) {
+      out.push({ obj: prop.items, prefix: `${basePath}[]` });
+    } else {
+      const itemBranches = Array.isArray(prop.items.anyOf)
+        ? prop.items.anyOf
+        : Array.isArray(prop.items.oneOf)
+          ? prop.items.oneOf
+          : null;
+      if (itemBranches) {
+        for (const b of itemBranches) {
+          if (isSchemaObj(b) && isSchemaObj(b.properties)) {
+            out.push({ obj: b, prefix: `${basePath}[]` });
+          }
+        }
+      }
+    }
+  }
+  for (const branchKey of ["anyOf", "oneOf", "allOf"] as const) {
+    const branches = prop[branchKey];
+    if (!Array.isArray(branches)) continue;
+    for (const b of branches) {
+      if (!isSchemaObj(b)) continue;
+      if (isSchemaObj(b.properties)) {
+        out.push({ obj: b, prefix: basePath });
+      } else if (isSchemaObj(b.items) && isSchemaObj(b.items.properties)) {
+        out.push({ obj: b.items, prefix: `${basePath}[]` });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Flattens a JSON Schema into scannable field rows up to `maxDepth` (default 3), expanding nested
+ * object properties (`resources.machines`, `parallelism.lanes`, `querySpec.q`) and object arrays
+ * (`resources.machines[].machineId`) while preserving field descriptions and constraints.
+ */
+export function flattenSchemaFields(
+  schema: Record<string, unknown>,
+  options?: {
+    readonly pathParams?: readonly string[];
+    readonly method?: string;
+    readonly maxDepth?: number;
+  },
+): FlattenedSchemaField[] {
+  const maxDepth = options?.maxDepth ?? 3;
+  const pathSet = new Set(options?.pathParams ?? []);
+  const isQuery = options?.method === "GET" || options?.method === "DELETE";
+  const rows: FlattenedSchemaField[] = [];
+  const seenPaths = new Set<string>();
+
+  const visitObject = (
+    obj: Record<string, unknown>,
+    prefix: string,
+    depth: number,
+    inheritedLocation?: "path" | "query" | "body",
+  ) => {
+    if (depth > maxDepth || !isSchemaObj(obj.properties)) return;
+    const reqSet = new Set(Array.isArray(obj.required) ? obj.required.map(String) : []);
+    for (const [key, rawProp] of Object.entries(obj.properties)) {
+      if (!isSchemaObj(rawProp)) continue;
+      const fullPath = prefix ? `${prefix}.${key}` : key;
+      if (seenPaths.has(fullPath)) continue;
+      seenPaths.add(fullPath);
+
+      const location: "path" | "query" | "body" =
+        inheritedLocation ?? (pathSet.has(key) ? "path" : isQuery ? "query" : "body");
+      const description = typeof rawProp.description === "string" ? rawProp.description.trim() : "";
+      rows.push({
+        path: fullPath,
+        depth,
+        location,
+        typeLabel: formatSchemaType(rawProp),
+        required: reqSet.has(key),
+        description,
+        constraints: extractSchemaConstraints(rawProp),
+      });
+
+      if (depth < maxDepth) {
+        const containers = collectNestedObjectContainers(rawProp, fullPath);
+        for (const container of containers) {
+          visitObject(container.obj, container.prefix, depth + 1, location);
+        }
+      }
+    }
+  };
+
+  visitObject(schema, "", 1);
+  return rows;
 }

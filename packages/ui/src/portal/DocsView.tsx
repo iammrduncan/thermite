@@ -1,4 +1,4 @@
-import { Callout, TextInput } from "@iammrduncan/magnesium/parts";
+import { TextInput } from "@iammrduncan/magnesium/parts";
 import {
   Button,
   Sheet,
@@ -20,17 +20,20 @@ import {
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   buildDocHash,
+  DEFAULT_DOC_SLUG,
   DOC_PAGES,
   DOC_SECTIONS,
   type DocPage,
   type DocSectionId,
   getDocOrDefault,
+  searchPortalApiItems,
 } from "./docs-catalog.ts";
 import { type DocHeading, extractHeadings, MarkdownDoc } from "./MarkdownDoc.tsx";
-import { apiUrl } from "./types.ts";
+import { apiUrl, methodToneClass, type PortalItem } from "./types.ts";
 
 export interface DocsViewProps {
   readonly activeSlug: string;
+  readonly apiItems?: readonly PortalItem[];
   readonly apiEndpointCount: number;
   readonly mcpSummaryLabel: string;
   readonly drawerOpen: boolean;
@@ -69,6 +72,7 @@ const INDEX_BY_SLUG = new Map<string, IndexedDoc>(
 
 function DocsSidebar({
   activeSlug,
+  apiItems,
   query,
   onQueryChange,
   collapsed,
@@ -80,6 +84,7 @@ function DocsSidebar({
   onOpenMcp,
 }: {
   readonly activeSlug: string;
+  readonly apiItems: readonly PortalItem[];
   readonly query: string;
   readonly onQueryChange: (val: string) => void;
   readonly collapsed: ReadonlySet<DocSectionId>;
@@ -87,7 +92,7 @@ function DocsSidebar({
   readonly apiEndpointCount: number;
   readonly mcpSummaryLabel: string;
   readonly onSelectDoc: (slug: string) => void;
-  readonly onOpenApi: () => void;
+  readonly onOpenApi: (target?: string) => void;
   readonly onOpenMcp: () => void;
 }) {
   const trimmed = query.trim().toLowerCase();
@@ -107,7 +112,24 @@ function DocsSidebar({
     return { sections: grouped, matchCount: matched.length };
   }, [trimmed]);
 
+  const apiSearchable = useMemo(
+    () =>
+      apiItems.map((item) => ({
+        ...item,
+        ...(item.kind === "action"
+          ? { description: item.data.description, cliCommand: item.data.cli.command }
+          : {}),
+      })),
+    [apiItems],
+  );
+
+  const apiMatches = useMemo(
+    () => (trimmed ? searchPortalApiItems(apiSearchable, trimmed, 8) : { items: [], total: 0 }),
+    [apiSearchable, trimmed],
+  );
+
   const isSearching = trimmed.length > 0;
+  const hasAnyMatches = sections.length > 0 || apiMatches.items.length > 0;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -121,15 +143,16 @@ function DocsSidebar({
             type="search"
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
-            placeholder="Search docs..."
-            aria-label="Search documentation"
+            placeholder="Search docs & API..."
+            aria-label="Search documentation and API endpoints"
             className="h-8 max-w-none pl-8 text-xs"
           />
         </div>
         {isSearching && (
           <div className="mt-1.5 flex items-center justify-between px-0.5 text-[11px] text-quiet">
             <span>
-              {matchCount} {matchCount === 1 ? "match" : "matches"} across {DOC_PAGES.length} docs
+              {matchCount} {matchCount === 1 ? "doc" : "docs"}
+              {apiMatches.total > 0 ? ` · ${apiMatches.total} API` : ""}
             </span>
             <button
               type="button"
@@ -146,15 +169,44 @@ function DocsSidebar({
         aria-label="Documentation directory"
         className="min-h-0 flex-1 overflow-y-auto px-2 py-3"
       >
-        {sections.length === 0 ? (
+        {!hasAnyMatches ? (
           <div className="flex flex-col items-start gap-2 px-2 py-4">
-            <p className="text-xs text-quiet">No documentation matches "{query}".</p>
+            <p className="text-xs text-quiet">No documentation or API endpoints match "{query}".</p>
             <Button type="button" variant="outline" size="sm" onClick={() => onQueryChange("")}>
               Clear search
             </Button>
           </div>
         ) : (
           <div className="flex flex-col gap-3.5">
+            {isSearching && apiMatches.items.length > 0 && (
+              <div className="flex flex-col gap-0.5">
+                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-quiet">
+                  <span>REST API</span>
+                  <span className="font-mono tabular-nums">{apiMatches.total}</span>
+                </div>
+                {apiMatches.items.map((item) => {
+                  const shortMethod = item.method.includes("/") ? "GIT" : item.method;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      title={item.summary}
+                      onClick={() => onOpenApi(item.key)}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <span
+                        className={`w-9 shrink-0 font-mono text-[10px] font-semibold ${methodToneClass(item.method)}`}
+                      >
+                        {shortMethod}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                        {item.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {sections.map(({ section, items }) => {
               const isCollapsed = !isSearching && collapsed.has(section);
               return (
@@ -215,7 +267,7 @@ function DocsSidebar({
         <span className="px-2 pb-0.5 text-[11px] font-semibold text-quiet">Interactive tools</span>
         <button
           type="button"
-          onClick={onOpenApi}
+          onClick={() => onOpenApi()}
           className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="flex min-w-0 items-center gap-2">
@@ -248,6 +300,7 @@ function DocsSidebar({
 
 export function DocsView({
   activeSlug,
+  apiItems = [],
   apiEndpointCount,
   mcpSummaryLabel,
   drawerOpen,
@@ -337,7 +390,7 @@ export function DocsView({
   }
 
   let afterTitleSlot: ReactNode = null;
-  if (currentDoc.slug === "overview") {
+  if (currentDoc.slug === DEFAULT_DOC_SLUG) {
     afterTitleSlot = (
       <div className="my-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         <a
@@ -351,7 +404,7 @@ export function DocsView({
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <BookOpenIcon className="size-3.5 text-brand-accent" aria-hidden="true" />
-              <span>Quickstart Guide</span>
+              <span>Install Thermite</span>
             </span>
             <ArrowRightIcon
               className="size-3.5 text-quiet transition-transform group-hover:translate-x-0.5 group-hover:text-brand-accent"
@@ -371,7 +424,7 @@ export function DocsView({
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <TerminalIcon className="size-3.5 text-brand-accent" aria-hidden="true" />
-              <span>Interactive API Reference</span>
+              <span>REST API</span>
             </span>
             <ArrowRightIcon
               className="size-3.5 text-quiet transition-transform group-hover:translate-x-0.5 group-hover:text-brand-accent"
@@ -392,7 +445,7 @@ export function DocsView({
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <WrenchIcon className="size-3.5 text-brand-accent" aria-hidden="true" />
-              <span>Live MCP Tester</span>
+              <span>MCP</span>
             </span>
             <ArrowRightIcon
               className="size-3.5 text-quiet transition-transform group-hover:translate-x-0.5 group-hover:text-brand-accent"
@@ -407,29 +460,6 @@ export function DocsView({
         </button>
       </div>
     );
-  } else if (currentDoc.slug === "api-mcp-cli") {
-    afterTitleSlot = (
-      <Callout
-        tone="info"
-        title="Run requests live against this Control server"
-        className="my-5"
-        action={
-          <>
-            <Button type="button" variant="outline" size="sm" onClick={() => onOpenApi()}>
-              <TerminalIcon className="size-3.5" aria-hidden="true" />
-              <span>API Reference</span>
-            </Button>
-            <Button type="button" variant="outline" size="sm" onClick={onOpenMcp}>
-              <WrenchIcon className="size-3.5" aria-hidden="true" />
-              <span>MCP Tools &amp; Coverage</span>
-            </Button>
-          </>
-        }
-      >
-        Switch to the interactive REST explorer or JSON-RPC MCP tester to inspect live schemas and
-        policy grants.
-      </Callout>
-    );
   }
 
   return (
@@ -438,6 +468,7 @@ export function DocsView({
       <aside className="portal-sticky-lg hidden border-r border-border bg-sidebar lg:flex lg:flex-col">
         <DocsSidebar
           activeSlug={currentDoc.slug}
+          apiItems={apiItems}
           query={searchQuery}
           onQueryChange={setSearchQuery}
           collapsed={collapsedSections}
@@ -445,7 +476,7 @@ export function DocsView({
           apiEndpointCount={apiEndpointCount}
           mcpSummaryLabel={mcpSummaryLabel}
           onSelectDoc={handleSelectDocFromNav}
-          onOpenApi={() => handleJumpToPortal("api")}
+          onOpenApi={(target) => handleJumpToPortal("api", target)}
           onOpenMcp={() => handleJumpToPortal("mcp")}
         />
       </aside>
@@ -463,6 +494,7 @@ export function DocsView({
           <div className="min-h-0 flex-1">
             <DocsSidebar
               activeSlug={currentDoc.slug}
+              apiItems={apiItems}
               query={searchQuery}
               onQueryChange={setSearchQuery}
               collapsed={collapsedSections}
@@ -470,7 +502,7 @@ export function DocsView({
               apiEndpointCount={apiEndpointCount}
               mcpSummaryLabel={mcpSummaryLabel}
               onSelectDoc={handleSelectDocFromNav}
-              onOpenApi={() => handleJumpToPortal("api")}
+              onOpenApi={(target) => handleJumpToPortal("api", target)}
               onOpenMcp={() => handleJumpToPortal("mcp")}
             />
           </div>

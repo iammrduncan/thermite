@@ -77,7 +77,7 @@ export default async function setup(fx) {
     fx.tool({
       name: "docs_search",
       description:
-        "[docs.search] Search Thermite v1 bundled documentation (Core, Packages, Plugins, and Starter Templates) offline. Returns ranked heading-aware snippets with slugs for thermite_docs_read.",
+        "[docs.search] Search Thermite v1 bundled documentation (Core, Plugins, and Starter Templates) offline. Returns ranked heading-aware snippets with slugs for thermite_docs_read.",
       inputSchema: {
         type: "object",
         properties: {
@@ -87,7 +87,7 @@ export default async function setup(fx) {
           },
           section: {
             type: "string",
-            enum: ["core", "packages", "plugins", "templates"],
+            enum: ["core", "plugins", "templates"],
             description: "Optional section filter.",
           },
           limit: {
@@ -125,7 +125,7 @@ export default async function setup(fx) {
     fx.tool({
       name: "docs_read",
       description:
-        "[docs.read] Read a bundled Thermite v1 documentation page or heading section by slug (e.g. quickstart, api-mcp-cli, decisions, template-matmul-cpu). Offline-first with headings TOC and pagination.",
+        "[docs.read] Read a bundled Thermite v1 documentation page or heading section by slug (e.g. install, api-mcp-cli, architecture, template-matmul-cpu). Offline-first with headings TOC and pagination.",
       inputSchema: {
         type: "object",
         properties: {

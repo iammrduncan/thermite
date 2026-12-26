@@ -8,7 +8,7 @@ description: Troubleshoot compute runners, wall self-test proofs, GPU pools, P2P
 ## 1. Inspect pool health in parallel
 - `thermite_machines_list` — status (`online`, `draining`, `offline`, `retired`), devices, wall mode/proofs, runner versions, quarantine.
 - `thermite_machines_local_host_get`, `thermite_needs_list` (`status: "open"`), `thermite_logs_query`, `thermite_analytics_query` (`dataset: "machines"`).
-- Drill into affected runners with `thermite_machines_get` and check `thermite_docs_search` / `thermite_docs_read` (`pkg-runner`, `plugin-p2p-webrtc`, `plugin-net-wireguard`, `plugin-device-rocm`, `plugin-device-vulkan`) for exact flags.
+- Drill into affected runners with `thermite_machines_get` and check `thermite_docs_search` / `thermite_docs_read` (`add-a-runner`, `plugin-p2p-webrtc`, `plugin-net-wireguard`, `plugin-device-rocm`, `plugin-device-vulkan`) for exact flags.
 
 ## 2. Failure modes to check
 1. **Honest wall boundary:** `--wall host` reports `boundary: "app"` only (no OS/network isolation; standard on native macOS Metal). Linux runners should use `--wall container` (`--network=none --read-only --cap-drop=ALL`).

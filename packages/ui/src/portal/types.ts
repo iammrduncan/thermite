@@ -18,6 +18,7 @@ export interface CatalogActionEntry {
   readonly name: string;
   readonly group: string;
   readonly summary: string;
+  readonly description?: string;
   readonly capability: string;
   readonly idempotent: boolean;
   readonly http: {

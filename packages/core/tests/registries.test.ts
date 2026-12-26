@@ -1346,23 +1346,20 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       repo: "https://github.com/iammrduncan/thermite",
     });
     assert.deepEqual(DOCS_MANIFEST_SURFACES, ["website", "portal", "thermy"]);
-    assert.deepEqual(THERMY_DOCS_SECTIONS, ["core", "packages", "plugins", "templates"]);
+    assert.deepEqual(THERMY_DOCS_SECTIONS, ["core", "plugins", "templates"]);
     assert.deepEqual(DOCS_MANIFEST_SECTIONS, [
       "Tutorials",
       "How-to",
       "Reference",
       "Explanation",
-      "Packages",
       "Plugins",
       "Templates",
-      "Project",
     ]);
 
     // 3. resolveThermySection deterministic mapping + explicit override
-    for (const coreSec of ["Tutorials", "How-to", "Reference", "Explanation", "Project"] as const) {
+    for (const coreSec of ["Tutorials", "How-to", "Reference", "Explanation"] as const) {
       assert.equal(resolveThermySection({ section: coreSec }), "core");
     }
-    assert.equal(resolveThermySection({ section: "Packages" }), "packages");
     assert.equal(resolveThermySection({ section: "Plugins" }), "plugins");
     assert.equal(resolveThermySection({ section: "Templates" }), "templates");
     assert.equal(
@@ -1385,11 +1382,73 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
       DocsManifestEntrySchema.safeParse({
         slug: "bad-phase",
         title: "Bad",
-        section: "Project",
+        section: "Explanation",
         repoPath: "docs/plan/v1/phases/doc-refresh.md",
         surfaces: ["portal"],
       }).success,
       false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-plan-doc",
+        title: "Bad Plan",
+        section: "Explanation",
+        repoPath: "docs/plan/v1/decisions.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-pkg-doc",
+        title: "Bad Pkg",
+        section: "Reference",
+        repoPath: "packages/runner/README.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-packages-section",
+        title: "Bad Section",
+        section: "Packages",
+        repoPath: "docs/index.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-project-section",
+        title: "Bad Project",
+        section: "Project",
+        repoPath: "docs/index.md",
+        surfaces: ["portal"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "bad-thermy-packages",
+        title: "Bad Thermy Section",
+        section: "Reference",
+        thermySection: "packages",
+        repoPath: "docs/index.md",
+        surfaces: ["thermy"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      DocsManifestEntrySchema.safeParse({
+        slug: "ok-bundled-plugin",
+        title: "Bundled Plugin",
+        section: "Plugins",
+        repoPath: "packages/control/src/plugins/thermy/README.md",
+        surfaces: ["portal", "thermy"],
+        websitePath: "/plugins/thermy/",
+      }).success,
+      true,
     );
     assert.equal(
       DocsManifestEntrySchema.safeParse({
@@ -1479,8 +1538,16 @@ describe("Wave B Sans-I/O SemVer, Drift & Control Channel Helpers (REQ-102)", ()
     const portalEntries = manifest.entries.filter((e) => e.surfaces.includes("portal"));
     const thermyEntries = manifest.entries.filter((e) => e.surfaces.includes("thermy"));
     assert.ok(websiteEntries.length >= 25, "Expected canonical website Diátaxis entries");
-    assert.ok(portalEntries.length >= 50, "Expected canonical portal entries");
-    assert.ok(thermyEntries.length >= 55, "Expected canonical thermy entries");
+    assert.ok(portalEntries.length >= 45, "Expected canonical portal product + plugin entries");
+    assert.ok(thermyEntries.length >= 50, "Expected canonical thermy entries");
+    const apiEntry = manifest.entries.find((e) => e.slug === "api-mcp-cli");
+    assert.deepEqual(apiEntry?.surfaces, ["thermy"]);
+    const docsIndexEntry = manifest.entries.find((e) => e.slug === "docs-index");
+    assert.ok(docsIndexEntry?.aliases?.includes("overview"));
+    const addRunnerEntry = manifest.entries.find((e) => e.slug === "add-a-runner");
+    assert.ok(addRunnerEntry?.aliases?.includes("pkg-runner"));
+    const archEntry = manifest.entries.find((e) => e.slug === "architecture");
+    assert.ok(archEntry?.aliases?.includes("decisions"));
     for (const entry of manifest.entries) {
       assert.equal(
         existsSync(join(REPO_ROOT, entry.repoPath)),

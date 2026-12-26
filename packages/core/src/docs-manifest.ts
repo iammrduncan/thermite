@@ -9,15 +9,13 @@ export const DOCS_MANIFEST_SECTIONS = [
   "How-to",
   "Reference",
   "Explanation",
-  "Packages",
   "Plugins",
   "Templates",
-  "Project",
 ] as const;
 export const DocsManifestSectionSchema = z.enum(DOCS_MANIFEST_SECTIONS);
 export type DocsManifestSection = z.output<typeof DocsManifestSectionSchema>;
 
-export const THERMY_DOCS_SECTIONS = ["core", "packages", "plugins", "templates"] as const;
+export const THERMY_DOCS_SECTIONS = ["core", "plugins", "templates"] as const;
 export const ThermyDocsSectionSchema = z.enum(THERMY_DOCS_SECTIONS);
 export type ThermyDocsSection = z.output<typeof ThermyDocsSectionSchema>;
 
@@ -49,13 +47,22 @@ function hasControlChars(raw: string): boolean {
   return false;
 }
 
-function isSafeDocRepoPath(raw: string): boolean {
+const BUNDLED_PLUGIN_README_RE =
+  /^packages\/control\/src\/plugins\/[a-z0-9][a-z0-9-]*\/readme\.md$/;
+
+export function isSafeDocRepoPath(raw: string): boolean {
   if (!raw || raw.startsWith("/") || raw.includes("\\") || hasControlChars(raw)) return false;
   const parts = raw.split("/");
   if (parts.some((seg) => seg === "" || seg === "." || seg === "..")) return false;
   const lower = raw.toLowerCase();
   if (lower === "docs/_site" || lower.startsWith("docs/_site/")) return false;
-  if (lower === "docs/plan/v1/phases" || lower.startsWith("docs/plan/v1/phases/")) return false;
+  if (lower === "docs/plan" || lower.startsWith("docs/plan/")) return false;
+  if (
+    (lower === "packages" || lower.startsWith("packages/")) &&
+    !BUNDLED_PLUGIN_README_RE.test(lower)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -71,7 +78,7 @@ export const DocsManifestEntrySchema = z
     thermySection: ThermyDocsSectionSchema.optional(),
     repoPath: z.string().min(1).refine(isSafeDocRepoPath, {
       message:
-        "repoPath must be a clean repo-relative POSIX path outside docs/_site/ and docs/plan/v1/phases/",
+        "repoPath must be a clean repo-relative POSIX path outside docs/_site/, docs/plan/, and packages/ (except bundled plugin READMEs)",
     }),
     format: DocsManifestFormatSchema.optional(),
     surfaces: z.array(DocsManifestSurfaceSchema).min(1),
@@ -205,7 +212,7 @@ export const DocsManifestSchema = z
 export type DocsManifest = z.output<typeof DocsManifestSchema>;
 
 /**
- * Resolves the canonical Thermy offline-docs section (`core` | `packages` | `plugins` | `templates`)
+ * Resolves the canonical Thermy offline-docs section (`core` | `plugins` | `templates`)
  * from an explicit `thermySection` override or deterministically from `section`.
  */
 export function resolveThermySection(
@@ -213,8 +220,6 @@ export function resolveThermySection(
 ): ThermyDocsSection {
   if (entry.thermySection) return entry.thermySection;
   switch (entry.section) {
-    case "Packages":
-      return "packages";
     case "Plugins":
       return "plugins";
     case "Templates":
@@ -223,7 +228,6 @@ export function resolveThermySection(
     case "How-to":
     case "Reference":
     case "Explanation":
-    case "Project":
       return "core";
   }
 }

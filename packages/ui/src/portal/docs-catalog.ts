@@ -9,11 +9,15 @@ import {
   type DocSectionId,
   extractHeadings,
   extractPictureBadge,
+  type FlattenedSchemaField,
+  flattenSchemaFields,
   indexDocPages,
   parseFrontmatter,
   parseMarkdownBlocks,
   type ResolvedDocLink,
   resolvePortalGroupMeta,
+  resolvePortalScreenshotPath,
+  searchPortalApiItems,
   slugifyHeading,
 } from "./docs-helpers.ts";
 
@@ -27,10 +31,14 @@ export {
   type DocSectionId,
   extractHeadings,
   extractPictureBadge,
+  type FlattenedSchemaField,
+  flattenSchemaFields,
   parseFrontmatter,
   parseMarkdownBlocks,
   type ResolvedDocLink,
   resolvePortalGroupMeta,
+  resolvePortalScreenshotPath,
+  searchPortalApiItems,
   slugifyHeading,
 };
 

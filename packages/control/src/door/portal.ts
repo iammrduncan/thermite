@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,7 @@ export type CatalogActionEntry = Readonly<{
   name: S;
   group: S;
   summary: S;
+  description?: S;
   capability: S;
   idempotent: boolean;
   http: { readonly method: S; readonly path: S; readonly pathParams: readonly S[] };
@@ -76,8 +78,13 @@ const formatPluginGroupLabel = (group: S): S =>
     .map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`)
     .join(" ") || group;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const strip = ({ $schema: _, ...rest }: Schema): Schema => rest;
-const pParams = (p: S) => Array.from(p.matchAll(PARAM_RE), (m) => m[1] ?? "").filter(Boolean);
+const sanitizeSchema = (s: Schema): Schema =>
+  Api.sanitizeJsonSchema(s, {
+    stripDollarSchema: true,
+    stripReadOnly: true,
+    stripSafeIntBounds: true,
+  });
+const pParams = (p: S) => Api.extractPathParams(p);
 const oaPath = (p: S) => p.replace(PARAM_RE, "{$1}");
 const groupOf = (d: Api.ActionDef) => d.name.split(".")[0] || "plugins";
 const BOOL_K = new Set([
@@ -190,8 +197,12 @@ export const CONNECT_PROVIDER_SCHEMA = z.object({
   modelIds: z.array(z.string()).optional(),
   contextWindow: z.number().int().positive().nullable().optional(),
 });
-const CONNECT_PROVIDER_IN = strip(z.toJSONSchema(CONNECT_PROVIDER_SCHEMA) as Schema);
-const EXPLORER_EXPORT_IN = strip(z.toJSONSchema(ExplorerExportRequestSchema) as Schema);
+const CONNECT_PROVIDER_IN = sanitizeSchema(
+  z.toJSONSchema(CONNECT_PROVIDER_SCHEMA, { io: "input", unrepresentable: "any" }) as Schema,
+);
+const EXPLORER_EXPORT_IN = sanitizeSchema(
+  z.toJSONSchema(ExplorerExportRequestSchema, { io: "input", unrepresentable: "any" }) as Schema,
+);
 const GIT_CRED_KIND_SCHEMA = z.enum(["https_pat", "ssh_key"]);
 const GIT_FORGE_SCHEMA = z.enum(["github", "gitlab", "gitea", "generic"]);
 export const CREATE_GIT_CREDENTIAL_SCHEMA = z.object({
@@ -233,9 +244,15 @@ export const TEST_GIT_CREDENTIAL_SCHEMA = z.object({
   passphrase: z.string().max(4096).optional(),
   knownHosts: z.string().max(32_768).nullable().optional(),
 });
-const CREATE_GIT_CRED_IN = strip(z.toJSONSchema(CREATE_GIT_CREDENTIAL_SCHEMA) as Schema);
-const UPDATE_GIT_CRED_IN = strip(z.toJSONSchema(UPDATE_GIT_CREDENTIAL_SCHEMA) as Schema);
-const TEST_GIT_CRED_IN = strip(z.toJSONSchema(TEST_GIT_CREDENTIAL_SCHEMA) as Schema);
+const CREATE_GIT_CRED_IN = sanitizeSchema(
+  z.toJSONSchema(CREATE_GIT_CREDENTIAL_SCHEMA, { io: "input", unrepresentable: "any" }) as Schema,
+);
+const UPDATE_GIT_CRED_IN = sanitizeSchema(
+  z.toJSONSchema(UPDATE_GIT_CREDENTIAL_SCHEMA, { io: "input", unrepresentable: "any" }) as Schema,
+);
+const TEST_GIT_CRED_IN = sanitizeSchema(
+  z.toJSONSchema(TEST_GIT_CREDENTIAL_SCHEMA, { io: "input", unrepresentable: "any" }) as Schema,
+);
 const GIT_CRED_SUMMARY_OUT: Schema = {
   type: "object",
   properties: {
@@ -737,8 +754,8 @@ export function buildApiCatalog(actions: readonly Api.ActionDef[]): ApiCatalog {
   ) as Record<CoverageKey, number>;
   const entries: CatalogActionEntry[] = actions.map((def) => {
     const [inputSchema, outputSchema] = [
-      strip(Api.actionToJsonSchema(def)),
-      strip(z.toJSONSchema(def.output) as Schema),
+      Api.actionInputJsonSchema(def, { stripDollarSchema: true }),
+      Api.actionOutputJsonSchema(def, { stripDollarSchema: true }),
     ];
     const policyCoverage = evalCoverage(def.capability);
     for (const k of Object.keys(byProfile) as CoverageKey[])
@@ -749,6 +766,7 @@ export function buildApiCatalog(actions: readonly Api.ActionDef[]): ApiCatalog {
       name: def.name,
       group: groupOf(def),
       summary: def.summary,
+      ...(def.description ? { description: def.description } : {}),
       capability: def.capability,
       idempotent: def.idempotent === true,
       http: { method: def.http.method, path: def.http.path, pathParams: pParams(def.http.path) },
@@ -787,42 +805,50 @@ export function buildApiCatalog(actions: readonly Api.ActionDef[]): ApiCatalog {
 }
 
 function buildOp(def: Api.ActionDef): Obj {
-  const [inp, out] = [
-    strip(Api.actionToJsonSchema(def)),
-    strip(z.toJSONSchema(def.output) as Schema),
-  ];
+  const inp = Api.actionInputJsonSchema(def, { stripDollarSchema: true });
+  const out = Api.actionOutputJsonSchema(def, { stripDollarSchema: true });
   const props = isObj(inp.properties) ? inp.properties : {};
   const req = new Set(Array.isArray(inp.required) ? inp.required.map(String) : []);
   const pp = pParams(def.http.path);
   const pSet = new Set(pp);
   const isQ = def.http.method === "GET" || def.http.method === "DELETE";
-  const parameters: Obj[] = pp.map((name) => ({
-    name,
-    in: "path",
-    required: true,
-    schema: isObj(props[name]) ? props[name] : { type: "string" },
-  }));
-  const bProps: Obj = {};
-  const bReq: S[] = [];
-  for (const [k, v] of Object.entries(props)) {
-    if (pSet.has(k)) continue;
-    if (isQ) parameters.push({ name: k, in: "query", required: req.has(k), schema: v });
-    else {
-      bProps[k] = v;
-      if (req.has(k)) bReq.push(k);
+  const parameters: Obj[] = pp.map((name) => {
+    const propSchema = isObj(props[name]) ? props[name] : { type: "string" };
+    return {
+      name,
+      in: "path",
+      required: true,
+      ...(typeof propSchema.description === "string" && propSchema.description
+        ? { description: propSchema.description }
+        : {}),
+      schema: propSchema,
+    };
+  });
+  if (isQ) {
+    for (const [k, v] of Object.entries(props)) {
+      if (pSet.has(k)) continue;
+      parameters.push({
+        name: k,
+        in: "query",
+        required: req.has(k),
+        ...(isObj(v) && typeof v.description === "string" && v.description
+          ? { description: v.description }
+          : {}),
+        schema: v,
+      });
     }
   }
-  const bSchema: Schema = {
-    type: "object",
-    properties: bProps,
-    ...(bReq.length ? { required: bReq } : {}),
-  };
+  const bSchema = !isQ
+    ? Api.actionInputJsonSchema(def, { stripDollarSchema: true, omitPathParams: true })
+    : null;
+  const bReq = bSchema && Array.isArray(bSchema.required) ? bSchema.required : [];
   return {
     operationId: def.name,
     summary: def.summary,
+    ...(def.description ? { description: def.description } : {}),
     tags: [groupOf(def)],
     ...(parameters.length ? { parameters } : {}),
-    ...(!isQ
+    ...(bSchema
       ? {
           requestBody: {
             required: bReq.length > 0,
@@ -921,12 +947,17 @@ export type PortalResponse = Readonly<{
   status: number;
   contentType: S;
   cacheControl: S;
+  etag?: S;
   body: Buffer | S;
 }>;
 
 export const DEFAULT_PORTAL_DIST_DIR = fileURLToPath(new URL("../../../ui/dist", import.meta.url));
+export const DEFAULT_PORTAL_SCREENSHOTS_DIR = fileURLToPath(
+  new URL("../../../../docs/assets/screenshots", import.meta.url),
+);
 
 const SAFE_ASSET_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_SCREENSHOT_RE = /^[a-z0-9][a-z0-9-]*\.webp$/;
 const ASSET_MIMES: Readonly<Record<S, S>> = {
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
@@ -1093,6 +1124,33 @@ export function readPortalAsset(
     contentType,
     cacheControl: "public, max-age=31536000, immutable",
     body: readFileSync(target),
+  };
+}
+
+export function readPortalScreenshot(
+  rawName: S,
+  screenshotsDir: S = DEFAULT_PORTAL_SCREENSHOTS_DIR,
+): PortalResponse | null {
+  if (!rawName || /[/\\]|%2f|%5c|%00|\.\./i.test(rawName)) return null;
+  let decoded: S;
+  try {
+    decoded = decodeURIComponent(rawName);
+  } catch {
+    return null;
+  }
+  if (!SAFE_SCREENSHOT_RE.test(decoded)) return null;
+  const screenshotsRoot = resolve(screenshotsDir);
+  const target = resolve(screenshotsRoot, decoded);
+  if (!target.startsWith(`${screenshotsRoot}${sep}`)) return null;
+  if (!existsSync(target) || !statSync(target).isFile()) return null;
+  const body = readFileSync(target);
+  const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+  return {
+    status: 200,
+    contentType: "image/webp",
+    cacheControl: "public, max-age=300",
+    etag,
+    body,
   };
 }
 

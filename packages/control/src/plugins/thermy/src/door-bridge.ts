@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ActionDef, DoorExecutor } from "@thermite/core/api";
+import { type ActionDef, type DoorExecutor, sanitizeJsonSchema } from "@thermite/core/api";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import {
@@ -582,6 +582,31 @@ function isPlainObj(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+const THERMY_SCHEMA_NOISE_KEYS = new Set([
+  "$schema",
+  "$defs",
+  "$ref",
+  "additionalProperties",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "pattern",
+  "propertyNames",
+]);
+
+const THERMY_PROP_DESC_MAX_CHARS = 48;
+
+function compactThermyPropDescription(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= THERMY_PROP_DESC_MAX_CHARS) return trimmed;
+  const slice = safeUtf16Slice(trimmed, THERMY_PROP_DESC_MAX_CHARS - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut =
+    lastSpace >= Math.floor(THERMY_PROP_DESC_MAX_CHARS * 0.55) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+}
+
 function stripSchemaMeta(node: unknown): unknown {
   if (Array.isArray(node)) {
     return node.map(stripSchemaMeta);
@@ -589,7 +614,12 @@ function stripSchemaMeta(node: unknown): unknown {
   if (!isPlainObj(node)) return node;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(node)) {
-    if (k === "$schema" || k === "$defs" || k === "$ref") continue;
+    if (THERMY_SCHEMA_NOISE_KEYS.has(k)) continue;
+    if (k === "description" && typeof v === "string") {
+      const compact = compactThermyPropDescription(v);
+      if (compact) out[k] = compact;
+      continue;
+    }
     out[k] = stripSchemaMeta(v);
   }
   return out;
@@ -636,8 +666,13 @@ function withNullableType(typeVal: unknown, nullable: boolean): string | string[
   return deduped.length === 1 ? (deduped[0] as string) : deduped;
 }
 
-function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record<string, unknown> {
-  const desc = typeof prop.description === "string" ? prop.description : undefined;
+function summarizeLeafSchema(
+  key: string,
+  prop: Record<string, unknown>,
+  omitDescription = false,
+): Record<string, unknown> {
+  const desc =
+    !omitDescription && typeof prop.description === "string" ? prop.description : undefined;
   const t = prop.type;
 
   // Handle Zod v4 array types such as `["boolean", "null"]` or `["string", "null"]` directly.
@@ -646,22 +681,28 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
     const hasNull = rawTypes.includes("null");
     const nonNull = rawTypes.filter((x) => x !== "null");
     if (nonNull.length === 1 && nonNull[0]) {
-      const summarized = summarizeLeafSchema(key, { ...prop, type: nonNull[0] });
+      const summarized = summarizeLeafSchema(key, { ...prop, type: nonNull[0] }, omitDescription);
       if (hasNull) {
         summarized.type = withNullableType(summarized.type, true);
-        const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
-        summarized.description = prevDesc
-          ? `${prevDesc} (nullable)`
-          : `${key} value or null to clear.`;
+        if (!omitDescription) {
+          const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
+          summarized.description = prevDesc
+            ? `${prevDesc} (nullable)`
+            : `${key} value or null to clear.`;
+        }
       }
       return summarized;
     }
     if (nonNull.length > 1) {
       return {
         type: withNullableType(nonNull, hasNull),
-        description:
-          desc ??
-          `${key} (${nonNull.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
+        ...(omitDescription
+          ? {}
+          : {
+              description:
+                desc ??
+                `${key} (${nonNull.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
+            }),
       };
     }
     if (hasNull) {
@@ -686,7 +727,9 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
     }
     return {
       type: "array",
-      description: desc ?? `Array of ${key} entries (validated server-side).`,
+      ...(omitDescription
+        ? {}
+        : { description: desc ?? `Array of ${key} entries (validated server-side).` }),
     };
   }
   if (t === "object") {
@@ -697,7 +740,7 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
         : `Structured ${key} object (validated server-side).`;
     return {
       type: "object",
-      description: desc ?? hint,
+      ...(omitDescription ? {} : { description: desc ?? hint }),
     };
   }
   // Nullable scalar or union (anyOf / oneOf)
@@ -713,13 +756,15 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
     const hasNull = branches.some((b) => isPlainObj(b) && b.type === "null");
     const first = nonNull[0];
     if (nonNull.length === 1 && first) {
-      const summarized = summarizeLeafSchema(key, first);
+      const summarized = summarizeLeafSchema(key, first, omitDescription);
       if (hasNull) {
         summarized.type = withNullableType(summarized.type, true);
-        const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
-        summarized.description = prevDesc
-          ? `${prevDesc} (nullable)`
-          : `${key} value or null to clear.`;
+        if (!omitDescription) {
+          const prevDesc = typeof summarized.description === "string" ? summarized.description : "";
+          summarized.description = prevDesc
+            ? `${prevDesc} (nullable)`
+            : `${key} value or null to clear.`;
+        }
       }
       return summarized;
     }
@@ -731,13 +776,20 @@ function summarizeLeafSchema(key: string, prop: Record<string, unknown>): Record
         : (types[0] ?? "string");
     return {
       type: withNullableType(primary, hasNull),
-      description:
-        desc ?? `${key} (${types.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
+      ...(omitDescription
+        ? {}
+        : {
+            description:
+              desc ??
+              `${key} (${types.join(" | ")}${hasNull ? " | null" : ""}; validated server-side).`,
+          }),
     };
   }
   return {
     type: "object",
-    description: desc ?? `Structured ${key} value (validated server-side).`,
+    ...(omitDescription
+      ? {}
+      : { description: desc ?? `Structured ${key} value (validated server-side).` }),
   };
 }
 
@@ -750,7 +802,7 @@ function summarizeOneLevelObject(
   const summarizedProps: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rawProps)) {
     if (!isPlainObj(v)) continue;
-    summarizedProps[k] = summarizeLeafSchema(k, v);
+    summarizedProps[k] = summarizeLeafSchema(k, v, true);
   }
   const baseDesc =
     typeof obj.description === "string"
@@ -765,8 +817,8 @@ function summarizeOneLevelObject(
 
 /**
  * Converts a Zod action input schema into a provider-safe JSON Schema with ZERO `$schema`,
- * `$ref`, or `$defs`, and summarizes the top-5 bloated `runs.*` mutation schemas while keeping
- * 1-level `patch`/`config`/`models`/`resources`/`parallelism`/`runtime` property keys visible.
+ * `$ref`, `$defs`, `readOnly`, or `MAX_SAFE_INTEGER` noise, summarizing bulky nested object
+ * properties (including the top-5 `runs.*` mutation schemas) while keeping 1-level keys visible.
  */
 export function summarizeThermyToolSchema(
   actionName: string,
@@ -776,16 +828,24 @@ export function summarizeThermyToolSchema(
   try {
     const converted = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" });
     raw = isPlainObj(converted)
-      ? (stripSchemaMeta(converted) as Record<string, unknown>)
+      ? (stripSchemaMeta(
+          sanitizeJsonSchema(converted, {
+            stripDollarSchema: true,
+            stripReadOnly: true,
+            stripSafeIntBounds: true,
+          }),
+        ) as Record<string, unknown>)
       : { type: "object", properties: {} };
   } catch {
     return { type: "object", properties: {} };
   }
 
-  if (!SUMMARIZED_RUNS_ACTIONS.has(actionName) || !isPlainObj(raw.properties)) {
+  if (!isPlainObj(raw.properties)) {
     return raw;
   }
 
+  const maxPropLen = SUMMARIZED_RUNS_ACTIONS.has(actionName) ? 320 : 360;
+  let changed = false;
   const nextProps: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw.properties)) {
     if (!isPlainObj(v)) {
@@ -793,16 +853,21 @@ export function summarizeThermyToolSchema(
       continue;
     }
     const serializedLen = JSON.stringify(v).length;
-    if (serializedLen <= 400) {
+    if (serializedLen <= maxPropLen) {
       nextProps[k] = v;
       continue;
     }
+    changed = true;
     const unwrapped = unwrapNullableObjectBranch(v);
     if (unwrapped) {
       nextProps[k] = summarizeOneLevelObject(k, unwrapped.obj, unwrapped.nullable);
     } else {
       nextProps[k] = summarizeLeafSchema(k, v);
     }
+  }
+
+  if (!changed) {
+    return raw;
   }
 
   return {
@@ -2112,23 +2177,26 @@ export function createThermyDoorBridge(opts: ThermyDoorBridgeOptions): ThermyDoo
     executeAction,
     buildTools() {
       const actions = opts.door.listActions().filter(isExposed);
-      return actions.map((action) => ({
-        name: toThermyToolName(action.name),
-        actionName: action.name,
-        description:
-          action.name === "kb.search"
-            ? `[${action.name}] ${action.summary} ${KB_SEARCH_INLINE_HINTS}`
-            : `[${action.name}] ${action.summary}`,
-        inputSchema: summarizeThermyToolSchema(action.name, action.input),
-        idempotent: action.idempotent === true,
-        safe: action.mcp?.readOnly === true,
-        execute: async (input, call) =>
-          executeAction(action.name, input, {
-            sessionId: call.session,
-            messageId: call.messageId,
-            botId: call.bot,
-          }),
-      }));
+      return actions.map((action) => {
+        const baseDesc = action.description ?? action.summary;
+        return {
+          name: toThermyToolName(action.name),
+          actionName: action.name,
+          description:
+            action.name === "kb.search"
+              ? `[${action.name}] ${baseDesc} ${KB_SEARCH_INLINE_HINTS}`
+              : `[${action.name}] ${baseDesc}`,
+          inputSchema: summarizeThermyToolSchema(action.name, action.input),
+          idempotent: action.idempotent === true,
+          safe: action.mcp?.readOnly === true,
+          execute: async (input, call) =>
+            executeAction(action.name, input, {
+              sessionId: call.session,
+              messageId: call.messageId,
+              botId: call.bot,
+            }),
+        };
+      });
     },
   };
 }

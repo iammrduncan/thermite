@@ -175,6 +175,12 @@ export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
   { method: "GET", path: "/docs/favicon.svg", bucket: "static_ui", reason: "API Portal favicon." },
   { method: "GET", path: "/favicon.svg", bucket: "static_ui", reason: "Web app favicon." },
   { method: "GET", path: "/docs/assets/*", bucket: "static_ui", reason: "Portal static assets." },
+  {
+    method: "GET",
+    path: "/docs/screenshots/:name",
+    bucket: "static_ui",
+    reason: "Portal documentation screenshots.",
+  },
   { method: "GET", path: "/assets/*", bucket: "static_ui", reason: "Web app static assets." },
   { method: "GET", path: "/v1/openapi.json", bucket: "meta", reason: "Generated OpenAPI spec." },
   { method: "GET", path: "/v1/catalog.json", bucket: "meta", reason: "Generated API catalog." },
@@ -381,6 +387,7 @@ type O2 = {
   now?: () => number;
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
+  portalScreenshotsDir?: S;
   providerStore?: Prov.ProviderStore;
   providerModelCache?: ProviderModelCache;
   providerAuthCoordinator?: Prov.ProviderAuthCoordinator;
@@ -1282,6 +1289,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         "content-type": r.contentType,
         "cache-control": r.cacheControl,
         "x-content-type-options": "nosniff",
+        ...(r.etag ? { etag: r.etag } : {}),
       });
       res.end(r.body);
       return true;
@@ -1308,6 +1316,33 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return asset
           ? sendPortal(asset)
           : send(404, { error: { code: "NOT_FOUND", message: "Asset not found.", status: 404 } });
+      }
+      const portalShot = method === "GET" ? matchPath("/docs/screenshots/:name", p) : null;
+      if (portalShot) {
+        const shot = Ptl.readPortalScreenshot(portalShot.name ?? "", opts.portalScreenshotsDir);
+        if (!shot) {
+          return send(404, {
+            error: { code: "NOT_FOUND", message: "Screenshot not found.", status: 404 },
+          });
+        }
+        const rawInm = req.headers["if-none-match"];
+        const inmHeader = Array.isArray(rawInm) ? rawInm.join(",") : (rawInm ?? "");
+        const matchedEtag =
+          Boolean(shot.etag) &&
+          inmHeader
+            .split(",")
+            .map((tag) => tag.trim().replace(/^W\//, ""))
+            .some((tag) => tag === "*" || tag === shot.etag);
+        if (matchedEtag && shot.etag) {
+          res.writeHead(304, {
+            etag: shot.etag,
+            "cache-control": shot.cacheControl,
+            "x-content-type-options": "nosniff",
+          });
+          res.end();
+          return true;
+        }
+        return sendPortal(shot);
       }
       if (key === "GET /v1/openapi.json")
         return send(200, Ptl.buildOpenApiSpec(door.listActions()));

@@ -1357,3 +1357,159 @@ test("control spa audit regressions: stored-secret exfil block, SSE early-event 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("portal: shared schema sanitizer eliminates readOnly:true & MAX_SAFE_INTEGER and surfaces ActionDef.description across catalog & OpenAPI", async () => {
+  const sql = await createTestPgSql();
+  const ctl = await createControlServer({ sql, port: 0, noAuthLoopback: false });
+  try {
+    const cat = (await (await fetch(`${ctl.url}/v1/catalog.json`)).json()) as ApiCatalog;
+    const oa = (await (await fetch(`${ctl.url}/v1/openapi.json`)).json()) as OpenApiDoc;
+
+    const scanInputNoise = (node: unknown, path: string, bad: string[]): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) scanInputNoise(node[i], `${path}[${i}]`, bad);
+        return;
+      }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k === "readOnly" && v === true) bad.push(`readOnly:${path}`);
+        if (k === "maximum" && v === Number.MAX_SAFE_INTEGER) bad.push(`maxSafe:${path}`);
+        if (k === "minimum" && v === Number.MIN_SAFE_INTEGER) bad.push(`minSafe:${path}`);
+        if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+          for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+            scanInputNoise(pv, `${path}.${pk}`, bad);
+          }
+          continue;
+        }
+        if (k === "default" || k === "enum" || k === "const" || k === "required") continue;
+        scanInputNoise(v, `${path}.${k}`, bad);
+      }
+    };
+
+    const badCatalog: string[] = [];
+    for (const act of cat.actions) {
+      scanInputNoise(act.inputSchema, `cat.in:${act.name}`, badCatalog);
+      assert.equal(
+        JSON.stringify(act.outputSchema).includes(String(Number.MAX_SAFE_INTEGER)),
+        false,
+        `Unexpected MAX_SAFE_INTEGER in catalog outputSchema for ${act.name}`,
+      );
+    }
+    for (const sp of cat.specialEndpoints) {
+      if (sp.inputSchema) scanInputNoise(sp.inputSchema, `cat.sp:${sp.id}`, badCatalog);
+    }
+    assert.deepEqual(badCatalog, []);
+
+    const badOpenApi: string[] = [];
+    for (const [oaPath, methods] of Object.entries(oa.paths)) {
+      for (const [method, op] of Object.entries(methods)) {
+        if (op.requestBody)
+          scanInputNoise(op.requestBody, `oa.body:${method} ${oaPath}`, badOpenApi);
+        if (op.parameters)
+          scanInputNoise(op.parameters, `oa.params:${method} ${oaPath}`, badOpenApi);
+      }
+    }
+    assert.deepEqual(badOpenApi, []);
+
+    // ActionDef.description flows to both catalog.json and OpenAPI 3.1 operations, and path params are omitted from OpenAPI bodies
+    const runsStart = cat.actions.find((a) => a.name === "runs.start");
+    assert.ok(runsStart?.description && runsStart.description.length > 20);
+    const oaRunsStart = oa.paths["/v1/campaigns/{campaignId}/runs"]?.post;
+    assert.equal(oaRunsStart?.description, runsStart.description);
+    const oaRunsBody = (
+      oaRunsStart?.requestBody as
+        | {
+            content?: {
+              "application/json"?: { schema?: { properties?: Record<string, unknown> } };
+            };
+          }
+        | undefined
+    )?.content?.["application/json"]?.schema?.properties;
+    assert.ok(oaRunsBody);
+    assert.equal(
+      "campaignId" in oaRunsBody,
+      false,
+      "Path param :campaignId must be omitted from requestBody",
+    );
+    assert.equal("resources" in oaRunsBody, true);
+  } finally {
+    await ctl.close();
+    await sql.end();
+  }
+});
+
+test("portal: Decision #1A GET /docs/screenshots/:name serves WebP with ETag + max-age=300 (never immutable) and blocks traversal", async () => {
+  const shotDir = await mkdtemp(join(tmpdir(), "thermite-portal-shots-"));
+  const sql = await createTestPgSql();
+  await migrateControlDb(sql);
+  const record = await createControlRecord({ sql });
+  const door = createControlDoor({ record, sql, natsUrl: "nats://127.0.0.1:4222" });
+
+  const webpBytes = Buffer.from("RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00fakewebpdata");
+  await writeFile(join(shotDir, "home-demo-light.webp"), webpBytes);
+  await writeFile(join(shotDir, "UpperCase.webp"), webpBytes);
+  await writeFile(join(shotDir, "not-webp.png"), Buffer.from("png"));
+  await mkdir(join(shotDir, "nested"), { recursive: true });
+  await writeFile(join(shotDir, "nested", "inner.webp"), webpBytes);
+
+  const handler = createRestHandler({
+    door,
+    sql,
+    natsUrl: "nats://127.0.0.1:4222",
+    wsFallbackUrl: "ws://127.0.0.1:8800/nats",
+    portalScreenshotsDir: shotDir,
+  });
+  const srv = createServer((req, res) => {
+    void handler(req, res).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const { port } = srv.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const okRes = await fetch(`${baseUrl}/docs/screenshots/home-demo-light.webp`);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("content-type"), "image/webp");
+    assert.equal(okRes.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(okRes.headers.get("cache-control")?.includes("immutable"), false);
+    assert.equal(okRes.headers.get("x-content-type-options"), "nosniff");
+    const etag = okRes.headers.get("etag");
+    assert.ok(
+      typeof etag === "string" && etag.startsWith('"') && etag.endsWith('"'),
+      `Expected strong ETag, got ${String(etag)}`,
+    );
+    assert.deepEqual(Buffer.from(await okRes.arrayBuffer()), webpBytes);
+
+    // Conditional request with matching ETag returns 304 Not Modified
+    const condRes = await fetch(`${baseUrl}/docs/screenshots/home-demo-light.webp`, {
+      headers: { "if-none-match": etag },
+    });
+    assert.equal(condRes.status, 304);
+    assert.equal(condRes.headers.get("etag"), etag);
+    assert.equal(condRes.headers.get("cache-control"), "public, max-age=300");
+    assert.equal((await condRes.arrayBuffer()).byteLength, 0);
+
+    // Reject uppercase, non-webp, traversal, nested, and nonexistent paths with 404
+    for (const badPath of [
+      "/docs/screenshots/UpperCase.webp",
+      "/docs/screenshots/not-webp.png",
+      "/docs/screenshots/..%2Fhome-demo-light.webp",
+      "/docs/screenshots/%2e%2e%2Fpackage.json",
+      "/docs/screenshots/nested/inner.webp",
+      "/docs/screenshots/.hidden.webp",
+      "/docs/screenshots/missing-shot.webp",
+    ]) {
+      const r = await fetch(`${baseUrl}${badPath}`);
+      assert.equal(r.status, 404, `Expected 404 for ${badPath}`);
+    }
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    await sql.end();
+    await rm(shotDir, { recursive: true, force: true });
+  }
+});

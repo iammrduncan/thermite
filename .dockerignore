@@ -11,10 +11,13 @@ coverage
 *.log
 .DS_Store
 
-# Website, legacy _site, screenshots, and planning mockups/phases are never part of Control images
+# Website, legacy _site, non-screenshot assets, and planning mockups/phases are never part of Control images
 packages/website
 docs/_site
 docs/assets
+!docs/assets/screenshots
+docs/assets/screenshots/*
+!docs/assets/screenshots/*.webp
 docs/plan/v1/mockups
 docs/plan/v1/phases
 docs/plan/v1/site
