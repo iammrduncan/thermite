@@ -10,6 +10,7 @@
   --link: #0c5db9;
   --wash: #e8f3ff;
   --plot: #0c5db9;
+  --ember: #c8440e;
 }
 * {
   box-sizing: border-box;
@@ -164,6 +165,63 @@ footer a:hover {
   width: 112%;
   margin: -5% 0 -5% -6%;
   color: var(--plot);
+}
+#climb .climbHalo {
+  fill: none;
+  stroke: var(--paper);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#climb .climbPath {
+  fill: none;
+  stroke: var(--ember);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#climb .climbBridge {
+  stroke-dasharray: 4.5 3.5;
+  opacity: 0.78;
+}
+#climb .climbSecondary {
+  opacity: 0.56;
+}
+#climb .climbProbeHalo {
+  fill: none;
+  stroke: var(--paper);
+  stroke-width: 3;
+  stroke-linecap: round;
+  opacity: 0.85;
+}
+#climb .climbProbe {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.25;
+  stroke-dasharray: 2.5 2.5;
+  stroke-linecap: round;
+  opacity: 0.62;
+}
+#climb .climbProbeDot {
+  fill: var(--paper);
+  stroke: var(--muted);
+  stroke-width: 1.2;
+}
+#climb .climbStep {
+  fill: var(--paper);
+  stroke: var(--ember);
+  stroke-width: 1.8;
+}
+#climb .climbHead {
+  fill: var(--ember);
+  stroke: var(--paper);
+  stroke-width: 1.8;
+}
+#climb .climbSummitGlow {
+  fill: var(--ember);
+}
+#climb .climbSummitRing {
+  fill: none;
+  stroke: var(--ember);
+  stroke-width: 1.6;
 }
 #example {
   scroll-margin-top: 20px;

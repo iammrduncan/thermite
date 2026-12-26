@@ -497,6 +497,7 @@ const homePage = () => `<div class="wrap" id="landing">
         <mask id="fade"><rect width="640" height="384" fill="url(#edge)"/></mask>
       </defs>
       <g mask="url(#fade)" id="terrain"></g>
+      <g mask="url(#fade)" id="climb"></g>
     </svg>
   </section>
   <div id="intents">${intents}</div><figure id="example" tabindex="-1">
