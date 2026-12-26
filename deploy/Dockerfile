@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-trixie-slim AS builder
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS builder
 
 WORKDIR /app
 
@@ -37,7 +37,22 @@ COPY docs/reference ./docs/reference
 COPY docs/explanation ./docs/explanation
 COPY docs/assets/screenshots ./docs/assets/screenshots
 
-RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui && npm prune --omit=dev
+RUN rm -rf packages/control/src/plugins/notebooks/jupyter-ui/dist && npm run build:ui
+
+FROM node:22-trixie-slim AS deps
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+COPY packages/core/package.json ./packages/core/
+COPY packages/control/package.json ./packages/control/
+COPY packages/runner/package.json ./packages/runner/
+COPY packages/harness-libfx/package.json ./packages/harness-libfx/
+COPY packages/cli/package.json ./packages/cli/
+COPY packages/ui/package.json ./packages/ui/
+COPY packages/design-system/package.json ./packages/design-system/
+
+RUN npm ci --omit=dev
 
 FROM node:22-trixie-slim AS runtime
 
@@ -60,7 +75,7 @@ ENV NODE_ENV=production \
     THERMITE_PLUGINS_DIR=/app/plugins
 
 COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/node_modules ./node_modules
+COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/packages/README.md ./packages/README.md
 COPY --from=builder /app/packages/core ./packages/core
 COPY --from=builder /app/packages/control ./packages/control

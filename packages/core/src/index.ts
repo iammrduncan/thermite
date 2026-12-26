@@ -1,4 +1,4 @@
-export const THERMITE_VERSION = "1.0.0-alpha.1" as const;
+export const THERMITE_VERSION = "1.0.0-alpha.2" as const;
 
 export const PACKAGE = {
   name: "@thermite/core",

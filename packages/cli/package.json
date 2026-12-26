@@ -1,6 +1,6 @@
 {
   "name": "@thermite/cli",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0-alpha.2",
   "private": true,
   "description": "Thermite command-line client generated from the shared core/api surface.",
   "license": "Apache-2.0",

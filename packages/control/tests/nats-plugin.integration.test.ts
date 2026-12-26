@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import { createUser } from "@nats-io/nkeys";
 import * as B from "@thermite/core/bus";
 import { createThermiteClient } from "@thermite/core/client";
+import { RUNNER_CONSUMER_MAX_DELIVER } from "../src/bus/control-bus.ts";
 import { bootControlRuntime, createNatsControlBus, NATS_PLUGIN_ACTIONS } from "../src/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -134,7 +135,7 @@ describe("Real NATS 2.15.1 bundled nats plugin integration", () => {
       assert.equal(jobsStream.topSubjects, undefined);
       const runnerConsumer = jobsStream.consumers.find((c) => c.name === "runner-ci-m1");
       assert.ok(runnerConsumer, "Expected runner-ci-m1 consumer on JOBS");
-      assert.equal(runnerConsumer.maxDeliver, 10);
+      assert.equal(runnerConsumer.maxDeliver, RUNNER_CONSUMER_MAX_DELIVER);
       assert.ok(runnerConsumer.ackWaitMs !== null && runnerConsumer.ackWaitMs > 0);
 
       // 5. LIVE override dryRun -> apply -> provisionStreams() non-clobber -> reset-to-defaults

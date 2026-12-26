@@ -219,7 +219,7 @@ describe("Website /api/ human-grade renderer, schema-validated examples & CLI/AP
     assert.ok(cliMd.includes("THERMITE_JOIN_TOKEN"));
     assert.ok(cliMd.includes("thermite pair"));
     assert.ok(cliMd.includes("https://usethermite.com/join.sh"));
-    assert.ok(cliMd.includes("--upgrade --version v1.0.0-alpha.1"));
+    assert.ok(cliMd.includes("--upgrade --version v1.0.0-alpha.2"));
     assert.ok(cliMd.includes("thermite-runner"));
     assert.ok(cliMd.includes("--auto-join"));
     assert.ok(cliMd.includes("thermite mint-local-token"));

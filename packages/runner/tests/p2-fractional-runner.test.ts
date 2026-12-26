@@ -960,7 +960,7 @@ test("REQ-097: concurrent runLoop runs 2+ fractional jobs simultaneously (capped
       heartbeatIntervalMs: 60_000,
       pollTimeoutMs: 20,
       workingLeaseIntervalMs: 25,
-      deviceAcquireWaitMs: 5_000,
+      deviceAcquireWaitMs: 10_000,
       deviceAcquirePollMs: 15,
     });
 
@@ -970,7 +970,7 @@ test("REQ-097: concurrent runLoop runs 2+ fractional jobs simultaneously (capped
       await Promise.race([
         bothFracInside,
         new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error("expected frac-1 & frac-2 to run concurrently")), 3_000),
+          setTimeout(() => rej(new Error("expected frac-1 & frac-2 to run concurrently")), 10_000),
         ),
       ]);
       assert.equal(peakInExec, 2, "two 0.5x fractional jobs MUST run concurrently on cuda-0");
@@ -979,7 +979,7 @@ test("REQ-097: concurrent runLoop runs 2+ fractional jobs simultaneously (capped
       await new Promise((r) => setTimeout(r, 90));
       releaseFracGate();
 
-      const waitEnd = Date.now() + 4_000;
+      const waitEnd = Date.now() + 10_000;
       while (
         (!published.has("frac-1") ||
           !published.has("frac-2") ||

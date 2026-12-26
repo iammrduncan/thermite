@@ -1,6 +1,6 @@
 {
   "name": "@thermite/core",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0-alpha.2",
   "private": true,
   "description": "Thermite Sans-I/O core reducers, bus contracts, API registry, policy, and plugin interfaces.",
   "license": "Apache-2.0",

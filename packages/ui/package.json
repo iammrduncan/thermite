@@ -1,6 +1,6 @@
 {
   "name": "@thermite/ui",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0-alpha.2",
   "private": true,
   "description": "Thermite v1 web UI built on @iammrduncan/magnesium.",
   "license": "Apache-2.0",

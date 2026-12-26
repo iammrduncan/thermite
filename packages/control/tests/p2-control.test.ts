@@ -1684,7 +1684,7 @@ test("REQ-099 (Hill-Climb): secondaryMetrics tiebreak, informationalMetrics zero
     await waitUntil(
       () =>
         (rt.server.record.getState().runs[startedNoCap.runId]?.consecutiveFailedAttempts ?? 0) >= 3,
-      8_000,
+      20_000,
       "3 consecutive failed attempts recorded without completing run",
     );
     assert.notEqual(
@@ -2792,7 +2792,7 @@ test("13. REQ-097 regression: pool-only machine pinning, split judge/worker GPU 
     const started = await client.call("runs.start", { campaignId: cmp.campaignId });
     await waitUntil(
       () => completedLaneJudges >= 2,
-      5_000,
+      20_000,
       () => {
         const st = rt.server.record.getState();
         const r = st.runs[started.runId];

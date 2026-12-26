@@ -16,7 +16,7 @@ REFRESH_CLI=0
 UPGRADE_MODE=0
 DRY_RUN=0
 ASSUME_YES="${THERMITE_YES:-0}"
-VERSION="${THERMITE_VERSION:-v1.0.0-alpha.1}"
+VERSION="${THERMITE_VERSION:-v1.0.0-alpha.2}"
 THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
@@ -40,7 +40,7 @@ Usage:
 
 Options:
   --upgrade             Upgrade an already-enrolled runner bundle in place (preserves runner.json/runner.nk; no token needed)
-  --version <tag>       Release tag to install or upgrade to (default: THERMITE_VERSION or v1.0.0-alpha.1)
+  --version <tag>       Release tag to install or upgrade to (default: THERMITE_VERSION or v1.0.0-alpha.2)
   --pair <tok>          One-time P2P pairing token (or THERMITE_PAIR_TOKEN); optional --via, --signal-url, --turn, --tailscale-auth-key-file
   --token <tok>         One-time join token minted by Control (required without --pair or --upgrade)
   --name <label>        Friendly machine label in Compute (default: hostname)

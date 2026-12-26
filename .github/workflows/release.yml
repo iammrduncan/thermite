@@ -218,6 +218,8 @@ jobs:
               import { parseRunnerBinArgs } from \"./packages/runner/src/bootstrap.ts\";
               const a = parseRunnerBinArgs([\"--auto-join\", \"--wall\", \"host\"], {});
               if (!a.autoJoin || a.wallMode !== \"host\") process.exit(1);
+              const libfx = await import(\"libfx\");
+              if (!libfx || typeof libfx !== \"object\") process.exit(1);
             "
             echo "dry-run container smoke check passed (user=$(id -un), version=$cli_ver)"
           '
@@ -300,6 +302,8 @@ jobs:
               import { parseRunnerBinArgs } from \"./packages/runner/src/bootstrap.ts\";
               const a = parseRunnerBinArgs([\"--auto-join\", \"--wall\", \"host\"], {});
               if (!a.autoJoin || a.wallMode !== \"host\") process.exit(1);
+              const libfx = await import(\"libfx\");
+              if (!libfx || typeof libfx !== \"object\") process.exit(1);
             "
             echo "verified container image (user=$(id -un), version=$cli_ver)"
           '
