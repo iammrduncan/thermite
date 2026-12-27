@@ -634,7 +634,7 @@ export function formatThermySessionTitleSnippet(raw?: string | null, maxLen = 64
 function defaultScopedSessionLabel(
   scopeKind: ThermyScopeKind,
   scopeId: string,
-  routeContext?: { campaignName?: string; label?: string },
+  routeContext?: { campaignName?: string; label?: string; campaignSetup?: { draftName?: string } },
 ): string {
   if (scopeKind === "campaign") {
     return (routeContext?.campaignName || `Campaign: ${scopeId}`).slice(0, 80);
@@ -643,6 +643,12 @@ function defaultScopedSessionLabel(
     return (scopeId ? `Inbox: ${scopeId}` : "Inbox thread").slice(0, 80);
   }
   if (scopeKind === "page") {
+    if (scopeId.startsWith("campaign_setup:")) {
+      const draftName = routeContext?.campaignSetup?.draftName?.trim();
+      if (draftName) return `Campaign Setup · ${draftName}`.slice(0, 80);
+      if (routeContext?.label?.trim()) return routeContext.label.trim().slice(0, 80);
+      return "Campaign Setup";
+    }
     const cleanLabel = routeContext?.label?.split(" · ")[0]?.trim();
     if (cleanLabel) return cleanLabel.slice(0, 80);
     if (scopeId.startsWith("machine:")) {
@@ -2784,7 +2790,14 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           scopeKind === "campaign"
             ? input.routeContext?.campaignName
             : scopeKind === "page"
-              ? input.routeContext?.label?.split(" · ")[0]?.trim() || undefined
+              ? scopeId.startsWith("campaign_setup:")
+                ? input.routeContext?.campaignSetup?.draftName?.trim()
+                  ? `Campaign Setup · ${input.routeContext.campaignSetup.draftName.trim()}`.slice(
+                      0,
+                      80,
+                    )
+                  : input.routeContext?.label?.trim() || "Campaign Setup"
+                : input.routeContext?.label?.split(" · ")[0]?.trim() || undefined
               : undefined;
         return withScopeLock(lockKey, async () => {
           if (slash?.kind === "compact") {

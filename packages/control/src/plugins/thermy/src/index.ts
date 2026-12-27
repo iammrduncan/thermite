@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { type DoorExecutor, definePluginAction } from "@thermite/core/api";
@@ -1204,6 +1205,20 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             ...(resolvedRunId ? { runId: resolvedRunId } : {}),
           };
         }
+      }
+
+      if (
+        params.routeContext?.surface === "campaign_setup" &&
+        (!params.scopeKind || params.scopeKind === "general") &&
+        !params.sessionId
+      ) {
+        const setupScopeId =
+          params.scopeId?.trim() || `campaign_setup:${randomUUID().slice(0, 12)}`;
+        return {
+          scopeKind: "page",
+          scopeId: setupScopeId,
+          ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+        };
       }
 
       if (!params.scopeKind && !params.sessionId && params.routeContext?.surface === "corner") {

@@ -1466,6 +1466,7 @@ export function createThermyStore(rt) {
     sessionDetails: {},
     activeSessionId: "",
     guidedSessionId: "",
+    guidedScopeId: "",
     overlayScopeKind: "general",
     overlayScopeId: "",
     overlayScopeLabel: "General",
@@ -1571,7 +1572,10 @@ export function createThermyStore(rt) {
       const res = await api.sessionsList({ limit: 40 });
       const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
       update((prev) => {
+        const isGeneral = (s) => !s?.scopeKind || s.scopeKind === "general";
         const current =
+          sessions.find((s) => isGeneral(s) && s.current && !supersededSessionIds.has(s.id)) ??
+          sessions.find((s) => isGeneral(s) && !supersededSessionIds.has(s.id)) ??
           sessions.find((s) => s.current && !supersededSessionIds.has(s.id)) ??
           sessions.find((s) => !supersededSessionIds.has(s.id)) ??
           sessions[0];
@@ -2033,6 +2037,7 @@ export function createThermyStore(rt) {
     const prevStreamSid = streamSessionId;
     const prevActive = state.activeSessionId;
     const prevGuided = state.guidedSessionId;
+    const prevGuidedScopeId = state.guidedScopeId;
     const prevOverlay = state.overlaySessionId;
     const prevMatchesInbox = state.inbox.some(
       (item) =>
@@ -2048,7 +2053,9 @@ export function createThermyStore(rt) {
       const matchesActive =
         (fromId && prev.activeSessionId === fromId) ||
         (!fromId && scopeKind === "general" && Boolean(prev.activeSessionId));
-      const matchesGuided = Boolean(fromId && prev.guidedSessionId === fromId);
+      const matchesGuided =
+        Boolean(fromId && prev.guidedSessionId === fromId) ||
+        (scopeKind === "page" && Boolean(scopeId) && prev.guidedScopeId === scopeId);
       const matchesOverlay =
         (fromId && prev.overlaySessionId === fromId) ||
         (!fromId && prev.overlayScopeKind === scopeKind && prev.overlayScopeId === scopeId);
@@ -2105,6 +2112,7 @@ export function createThermyStore(rt) {
       prevStreamSid === fromId ||
       prevActive === fromId ||
       prevGuided === fromId ||
+      (scopeKind === "page" && Boolean(scopeId) && prevGuidedScopeId === scopeId) ||
       prevOverlay === fromId ||
       prevMatchesInbox
     ) {
@@ -2552,12 +2560,26 @@ export function createThermyStore(rt) {
       ? (state.sessions.find((s) => s.id === targetSessionId) ??
         state.sessionDetails[targetSessionId])
       : null;
+    const nextGuidedScopeId = () =>
+      `campaign_setup:${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const guidedScopeId = isGuided
+      ? opts?.scopeId || existingSessionMeta?.scopeId || state.guidedScopeId || nextGuidedScopeId()
+      : "";
+    if (isGuided && guidedScopeId && guidedScopeId !== state.guidedScopeId) {
+      update({ guidedScopeId });
+    }
     const resolvedScopeKind =
       opts?.scopeKind ??
-      (isOverlay ? state.overlayScopeKind : existingSessionMeta?.scopeKind) ??
+      (isGuided ? "page" : isOverlay ? state.overlayScopeKind : existingSessionMeta?.scopeKind) ??
       "general";
     const resolvedScopeId =
-      opts?.scopeId ?? (isOverlay ? state.overlayScopeId : existingSessionMeta?.scopeId) ?? "";
+      opts?.scopeId ??
+      (isGuided
+        ? guidedScopeId
+        : isOverlay
+          ? state.overlayScopeId
+          : existingSessionMeta?.scopeId) ??
+      "";
 
     const optimisticTurn = {
       id: optimisticId,
@@ -3160,6 +3182,7 @@ export function createThermyStore(rt) {
       return {
         ...prev,
         guidedSessionId: "",
+        guidedScopeId: "",
         streamingSessionId:
           prev.streamingSessionId === prev.guidedSessionId ||
           prev.streamingSessionId === "__guided_pending__"

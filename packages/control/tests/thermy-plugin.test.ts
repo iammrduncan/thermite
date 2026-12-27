@@ -2994,4 +2994,86 @@ describe("Thermy bundled core plugin backend", () => {
       await baseSql.end();
     }
   });
+
+  it("thermy.send isolates surface=campaign_setup into a fresh page session and never appends to the main general chat", async () => {
+    const nowMs = 1_700_000_300_000;
+    const { baseSql, door, host } = await createThermyHarness(nowMs);
+    try {
+      const auth = {
+        principalId: "owner",
+        grant: makeGrant(),
+        nowMs,
+      };
+
+      // 1. Seed an existing main Workbench ("general") conversation
+      const mainSend = (await door.execute(
+        "thermy.send",
+        { text: "Check my running campaigns" },
+        auth,
+      )) as { sessionId: string };
+      assert.ok(mainSend.sessionId);
+
+      // 2. Send from Guided Campaign Studio WITHOUT sessionId (even if scopeKind is omitted or "general")
+      const guided1 = (await door.execute(
+        "thermy.send",
+        {
+          text: "Help me design a Hill-Climb campaign",
+          scopeKind: "general",
+          routeContext: {
+            path: "#/campaigns/new?path=guided",
+            label: "Campaign Setup · Build with Thermy",
+            surface: "campaign_setup",
+            campaignSetup: { entry: "guided", draftMode: "hill_climb", draftDevice: "cpu" },
+          },
+        },
+        auth,
+      )) as { sessionId: string };
+      assert.notEqual(
+        guided1.sessionId,
+        mainSend.sessionId,
+        "campaign_setup must NEVER append to the main Workbench general session",
+      );
+
+      const guidedDetail = (await door.execute(
+        "thermy.session_get",
+        { sessionId: guided1.sessionId },
+        auth,
+      )) as {
+        session: { scopeKind?: string; scopeId?: string; turns: Array<{ userText?: string }> };
+      };
+      assert.equal(guidedDetail.session.scopeKind, "page");
+      assert.match(guidedDetail.session.scopeId ?? "", /^campaign_setup:/);
+      assert.equal(guidedDetail.session.turns.length, 1);
+      assert.equal(guidedDetail.session.turns[0]?.userText, "Help me design a Hill-Climb campaign");
+
+      // 3. Main Workbench session must remain completely untouched (still only its 1 turn)
+      const mainDetail = (await door.execute(
+        "thermy.session_get",
+        { sessionId: mainSend.sessionId },
+        auth,
+      )) as { session: { scopeKind?: string; turns: Array<{ userText?: string }> } };
+      assert.equal(mainDetail.session.scopeKind, "general");
+      assert.equal(mainDetail.session.turns.length, 1);
+      assert.equal(mainDetail.session.turns[0]?.userText, "Check my running campaigns");
+
+      // 4. Starting another fresh Guided Campaign Studio creates another distinct isolated session
+      const guided2 = (await door.execute(
+        "thermy.send",
+        {
+          text: "Help me design a Goal campaign",
+          routeContext: {
+            path: "#/campaigns/new?path=guided",
+            label: "Campaign Setup · Build with Thermy",
+            surface: "campaign_setup",
+          },
+        },
+        auth,
+      )) as { sessionId: string };
+      assert.notEqual(guided2.sessionId, mainSend.sessionId);
+      assert.notEqual(guided2.sessionId, guided1.sessionId);
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
 });

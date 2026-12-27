@@ -956,7 +956,7 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
         assert.equal(acks.at(-1)?.commandId, "cmd_open_1");
         assert.equal(acks.at(-1)?.ok, true);
 
-        // Guided sendMessage forwards routeContext.campaignSetup & isolates guidedSessionId
+        // Guided sendMessage forwards routeContext.campaignSetup & isolates guidedSessionId on a fresh page scope
         store.update({ activeSessionId: "sess_workbench_keep" });
         await store.sendMessage("Inspect repo and draft YAML", {
           target: "guided",
@@ -973,7 +973,19 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
         });
         assert.equal(store.getState().guidedSessionId, "sess_guided_1");
         assert.equal(store.getState().activeSessionId, "sess_workbench_keep");
-        const sentRouteCtx = (sends.at(-1)?.routeContext ?? {}) as Record<string, unknown>;
+        const firstGuidedSend = sends.at(-1) ?? {};
+        assert.equal(
+          firstGuidedSend.scopeKind,
+          "page",
+          "Guided setup must send scopeKind='page', never 'general'",
+        );
+        assert.match(
+          String(firstGuidedSend.scopeId ?? ""),
+          /^campaign_setup:/,
+          "Guided setup must allocate a unique campaign_setup:<id> scopeId",
+        );
+        const firstGuidedScopeId = String(firstGuidedSend.scopeId);
+        const sentRouteCtx = (firstGuidedSend.routeContext ?? {}) as Record<string, unknown>;
         assert.equal(sentRouteCtx.surface, "campaign_setup");
         assert.deepEqual(sentRouteCtx.campaignSetup, {
           entry: "guided",
@@ -981,8 +993,37 @@ describe("Thermy Campaign Setup: UI client.mjs briefings, hash builder, slot & S
           draftDevice: "cpu",
         });
 
+        // Follow-up turn in the same Campaign Studio keeps the same isolated scopeId
+        await store.sendMessage("Use 4 repeats", {
+          target: "guided",
+          routeContext: {
+            hash: "#/campaigns/new?path=guided",
+            label: "Campaign Setup · Build with Thermy",
+            surface: "campaign_setup",
+          },
+        });
+        assert.equal(sends.at(-1)?.scopeKind, "page");
+        assert.equal(sends.at(-1)?.scopeId, firstGuidedScopeId);
+
+        // Resetting guided setup clears guidedSessionId & guidedScopeId so the next setup starts a fresh thread
         store.resetGuidedSession();
         assert.equal(store.getState().guidedSessionId, "");
+        assert.equal(store.getState().guidedScopeId, "");
+        await store.sendMessage("Start a different campaign", {
+          target: "guided",
+          routeContext: {
+            hash: "#/campaigns/new?path=guided",
+            label: "Campaign Setup · Build with Thermy",
+            surface: "campaign_setup",
+          },
+        });
+        assert.equal(sends.at(-1)?.scopeKind, "page");
+        assert.match(String(sends.at(-1)?.scopeId ?? ""), /^campaign_setup:/);
+        assert.notEqual(
+          sends.at(-1)?.scopeId,
+          firstGuidedScopeId,
+          "New Campaign Studio session after reset must mint a fresh campaign_setup scopeId",
+        );
       } finally {
         store.dispose();
       }
