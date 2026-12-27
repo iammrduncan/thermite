@@ -29,10 +29,10 @@ Configure Thermy interactively in **Setup › Thermy** (`#/setup/thermy`) or via
 ### Control UI surfaces
 
 - **Morning Desk Home (`#/home`):** Zero-token deterministic lab briefing across active runs, open needs, and pending asks, paired with an inline Thermy composer.
-- **Inbox (`#/plugins/inbox`):** Gmail-style triage for open run escalations (`needs`) with approve/decline/resume/override/dismiss actions and linked conversation threads.
-- **Workbench (`#/plugins/thermy`):** Full chat workspace, **Thermy Pages** (Markdown notes and sandboxed interactive HTML artifacts), persistent **Memories**, and uploaded **Library** files.
+- **Inbox (`#/plugins/inbox`):** Gmail-style triage for open run escalations (`needs`) with explicit resolution actions, live-streamed inline replies (including image/file attachments), and button-aware decision guidance.
+- **Workbench (`#/plugins/thermy`):** Full chat workspace with clipboard image paste and drag-and-drop attachments across all chat surfaces, **Thermy Pages** (Markdown notes and sandboxed interactive HTML artifacts), persistent **Memories**, uploaded **Library** files, and a 1-click **Resume in Campaign Studio** header button on linked campaign setup threads.
 - **`⌘J` Contextual Overlay:** Route-aware side panel that keeps separate threads per campaign and per screen while reading the active screen snapshot.
-- **Campaign Setup Studio (`#/campaigns/new`):** Guided repository inspection and live `thermite.yaml` draft/dry-run authoring with zero database writes until you click launch.
+- **Campaign Setup Studio (`#/campaigns/new`):** Guided repository inspection and live `thermite.yaml` draft/dry-run authoring inside an isolated `campaign_setup` page session. Browsing creates zero database rows; once you edit or send a message, Control persists the draft (`thermite_campaign_drafts`) so you can leave and resume from Step 1 or Workbench.
 
 See [Use Thermy and Pages](../../../../../docs/how-to/use-thermy-and-pages.md) for a complete walkthrough.
 

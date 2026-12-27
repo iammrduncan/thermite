@@ -30,7 +30,7 @@ Use the bottom-docked steering composer anchored across both **Agent** and **Eve
   - Active lanes receive the message live inside the current turn (`delivery: "live"`).
   - Idle lanes or paused runs queue the steer for their next turn (`delivery: "queued"`).
   - Selecting **All lanes** delivers live to active lanes and queues idle lanes. Completed or closed runs reject input with HTTP `409`.
-- **Persistent rule:** Check **Keep as active rule**, choose a kind (**Focus**, **Avoid**, or **Constraint**), and send. Control persists the directive via `runs.directives_mutate` (`POST /v1/runs/:runId/directives`) and resets the checkbox to OFF after saving so subsequent one-shot steers do not accumulate accidentally.
+- **Persistent rule:** Check **Keep as active rule**, choose a kind (**Focus**, **Avoid**, or **Constraint**), and send. Control persists the directive via `runs.directives_mutate` (`POST /v1/runs/:runId/directives`) and resets the checkbox to OFF after saving so subsequent one-shot steers do not accumulate accidentally. Owner directives stay sticky, while advisor directives supersede prior rounds per role and lane within a bounded prompt budget (`<= 64 KiB`) so long runs stay responsive.
 
 From the CLI:
 

@@ -103,9 +103,9 @@ Every `NeedKind` defined in `packages/core/src/machine/types.ts` has explicit pa
 | **`research_oscillation`** | Research hypothesis oscillates across decisions without raising certainty when explicit `oscillationRounds` is configured. *(Default mode triggers Teacher rescue over a 3-round window without pausing.)* | Affected hypothesis | `resume` (resets oscillation window from current round) or `dismiss` (marks hypothesis `settled`) |
 | **`goal_stalled`** | Optional runtime `RunConfig` override (`goalStallLimit`, passed via `runs.update_config` — not a `thermite.yaml` field) reached on consecutive Goal attempts with no frontier progress. *(Unset by default; autonomous mode triggers Teacher rescue on rollback.)* | Affected lane only | **Resume lane** (`resume`), **Override** (`override`) |
 | **`worker_blocked`** | Worker calls `escalate_blocker` for a confirmed blocker outside `editable_paths` (`missing_asset`, `env_broken`, `impossible_spec`, `toolchain_error`, `external_dependency`, `other`) at 0 Judge jobs wasted, or an explicit lane stagnation limit trips. | Affected lane only (sibling lanes continue) | **Resolve & resume lane** (`resume`), **Redirect lane to other goal** (`override`, Goal mode with `goalId`), **Dismiss** (`dismiss`) |
-| **`audit_hold`** | Independent Auditor flags `defect` or `gaming` on a promotion-eligible (`improve` or `pass`) attempt; attempt moves to `held`. | Affected lane + held attempt | **Approve** (`approve`), **Decline** (`decline`) |
-| **`audit_timeout`** | Pending Auditor review exceeds `auditTimeoutMs` (`600s` default) **when `onAuditTimeout` is set to `"need_owner"`**; attempt moves to `held`. | Affected lane + held attempt | **Approve** (`approve`), **Decline** (`decline`) |
-| **`approval`** | Explicit manual promotion or operator approval gate holding a candidate attempt before promotion. | Held attempt | **Approve** (`approve`), **Decline** (`decline`) |
+| **`audit_hold`** | Independent Auditor flags `defect` or `gaming` on a promotion-eligible (`improve` or `pass`) attempt; attempt moves to `held`. | Affected lane + held attempt | **Override hold & allow attempt** (`approve`), **Decline attempt & continue** (`decline`) |
+| **`audit_timeout`** | Pending Auditor review exceeds `auditTimeoutMs` (`600s` default) **when `onAuditTimeout` is set to `"need_owner"`**; attempt moves to `held`. | Affected lane + held attempt | **Allow attempt (skip audit)** (`approve`), **Decline attempt & continue** (`decline`) |
+| **`approval`** | Explicit manual promotion or operator approval gate holding a candidate attempt before promotion. | Held attempt | **Approve attempt** (`approve`), **Decline attempt** (`decline`) |
 | **`research_question_proposal`** | Research worker proposes a follow-up `question`, `hypothesis`, or `claim` (`allow_agent_proposed_questions`). | Non-blocking | **Add to research** (`approve`), **Dismiss** (`dismiss`) |
 | **`custom`** | Operator/Thermy escalation or recoverable provider/runtime error (such as `model_not_found` or `provider_auth`). | Run (if blocking) or informational | **Dismiss** (`dismiss`) |
 
@@ -127,7 +127,7 @@ thermite runs update-config <runId> \
 
 Thermite never deletes or overwrites historical verdicts — every correction appends a new auditable record:
 
-- **Approve a held promotion directly:** Click **Approve** on the `audit_hold` / `audit_timeout` / `approval` `NeedCard`, or run:
+- **Approve a held promotion directly:** Click **Override hold & allow attempt** (`audit_hold`), **Allow attempt (skip audit)** (`audit_timeout`), or **Approve attempt** (`approval`) on the `NeedCard` or Inbox item, or run:
   ```sh
   thermite promotions approve --run-id <runId> --attempt-id <attemptId> \
     --note "Confirmed diff and independent validation" --json

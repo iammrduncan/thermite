@@ -11,7 +11,8 @@ diataxis: how-to
 ## Work from Morning Desk Home and the Workbench
 
 - **Morning Desk Home (`#/home`):** Opens with a zero-token deterministic briefing summarizing active runs, open needs, unread Inbox items, and pending permission asks alongside a Blue Flame Thermy composer. Asking about a failing attempt or stalled run triggers read-only tool calls immediately before Thermy replies.
-- **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs. For guided campaign creation, open **Campaigns › New campaign** (`#/campaigns/new?path=guided`) to use Thermy inside the side-by-side Split Studio.
+- **Full-screen Workbench (`#/plugins/thermy`):** Use the Workbench for multi-turn campaign authoring, cross-run reviews, KB searches, and managing Thermy's **Library** and **Memories** tabs. For guided campaign creation, open **Campaigns › New campaign** (`#/campaigns/new?path=guided`) to work in an isolated `campaign_setup` session paired with a live Draft and Preflight pane — and use **Resume in Campaign Studio** in the Workbench header to jump back to any linked draft.
+- **Image paste and file attachments:** Across Home, Workbench, the `⌘J` / `Ctrl+J` overlay, Inbox, and Guided Campaign Studio, paste screenshots from your clipboard, drag and drop files, or click the attach button to include images and text files (up to `5 MiB` per upload, up to 16 files per turn; JPEG aliases normalize automatically).
 
 <picture>
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/screenshots/home-morning-desk-dark-mobile.webp" />
@@ -30,8 +31,8 @@ diataxis: how-to
 Open **Inbox** (`#/plugins/inbox`) to handle `needs` escalations, promotion approvals, audit holds, and breaker pauses in one queue:
 
 1. Filter items with **Inbox**, **Starred**, **Done**, or **All**, or search by campaign or run ID.
-2. Select an item to read the structured evidence, diff/code excerpt, and recommended resolution buttons (**Approve**, **Decline**, **Override**, **Resume**, or **Dismiss**).
-3. Resolve the hold directly with one click, or reply inline (`thermy.inbox_reply`) to open a linked Thermy thread scoped to that Inbox item before deciding.
+2. Select an item to read the structured evidence, diff/code excerpt, and explicit resolution buttons (for example **Override hold & allow attempt** or **Decline attempt & continue** on an `audit_hold`, **Allow attempt (skip audit)** on an `audit_timeout`, **Approve attempt** / **Decline attempt** on an `approval`, or **Resume** / **Dismiss**).
+3. Resolve the hold directly with one click, or reply inline (`thermy.inbox_reply`, with optional image/file attachments). Replies stream live over SSE with **Stop** and error feedback, and Thermy grounds its advice in the item's available buttons with concrete numbered options and a clear recommendation.
 4. Batch-archive, star, or mark items read/unread from the list toolbar.
 
 <picture>

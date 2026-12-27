@@ -48,7 +48,7 @@ thermite kb grant-create --grantee-collection <campaignCollectionId> \
 thermite kb search --query "cache blocking" --json
 ```
 
-Control mediates the agent-facing `kb_search`, `kb_read`, and `kb_write` tools in-process with server-bound `collectionId`, `runId`, and `slot`. The `auditor` and `reviewer` roles remain read-only and never see worker self-justification notes.
+Control mediates the agent-facing `kb_search`, `kb_read`, and `kb_write` tools in-process with server-bound `collectionId`, `runId`, and `slot`. The `auditor` and `reviewer` roles remain read-only and never see worker self-justification notes (`worker:*` slots); in `research` mode, Research Reviewer also receives Control-verified citations and read-only `list_sources` / `read_source` access to archived primary sources.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/knowledge-search-dark.webp" />
@@ -99,7 +99,7 @@ limits:
   max_spend_usd: 10
 ```
 
-4. **Review verified quote provenance and null findings:** In `research` mode, claims count toward grades only when verbatim quotes verify against archived primary sources, and contradictory or null results are recorded alongside supporting evidence in the Run Workspace **Journal** and campaign Knowledge collection. If a worker proposes a follow-up question (`research_question_proposal`), approve or dismiss it from its inline `NeedCard` or **Inbox** ([review attempts, Ideas Queue, and holds](review-attempts-ideas-and-holds.md)).
+4. **Review verified quote provenance and null findings:** In `research` mode, claims count toward grades only when verbatim quotes verify against archived primary sources — Control persists verified citations for Research Reviewer alongside read-only primary-source lookup — and contradictory or null results are recorded alongside supporting evidence in the Run Workspace **Journal** and campaign Knowledge collection. If a worker proposes a follow-up question (`research_question_proposal`), approve or dismiss it from its inline `NeedCard` or **Inbox** ([review attempts, Ideas Queue, and holds](review-attempts-ideas-and-holds.md)).
 
 ### Keep restricted documents strictly local-only (zero cloud or web egress)
 
