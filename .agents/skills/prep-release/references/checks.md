@@ -69,7 +69,7 @@ references directly from `deploy/compose.yaml`.
 1. **Start disposable backing services:**
    ```sh
    podman run -d --name thermite-prep-pg -p 127.0.0.1:$PG_PORT:5432 \
-     --tmpfs /var/lib/postgresql/data --shm-size=512m \
+     --tmpfs /var/lib/postgresql --shm-size=512m \
      -e POSTGRES_USER=thermite -e POSTGRES_PASSWORD=prep -e POSTGRES_DB=thermite \
      <pinned pgvector image from deploy/compose.yaml>
 
