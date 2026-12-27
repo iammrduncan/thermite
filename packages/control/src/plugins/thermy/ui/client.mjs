@@ -132,6 +132,125 @@ export function attachmentDisplayName(file) {
   return typeof file === "string" ? file : String(file?.name ?? "");
 }
 
+const MAX_COMPOSER_ATTACHMENTS = 8;
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i;
+const NATIVE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const GENERIC_PASTED_IMAGE_NAME_RE = /^(?:image(?:\.[a-z0-9]+)?|blob|clipboard(?:\.[a-z0-9]+)?)$/i;
+const IMAGE_EXT_TO_MIME = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+const IMAGE_MIME_TO_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+};
+
+function formatCompactUtcStamp(nowMs) {
+  const d = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+}
+
+export function isImageAttachment(file) {
+  if (!file) return false;
+  if (typeof file === "object") {
+    const type = String(file.type ?? "")
+      .trim()
+      .toLowerCase();
+    if (type.startsWith("image/") && type !== "image/svg+xml") return true;
+  }
+  const name = attachmentDisplayName(file).trim();
+  return IMAGE_FILE_EXT_RE.test(name);
+}
+
+export function normalizeUploadFile(file, opts) {
+  const rawType = String(file?.type ?? "").trim();
+  const baseType = (rawType.split(";")[0] ?? "").trim().toLowerCase();
+  const rawName = String(file?.name ?? "").trim();
+  const baseName = rawName.split(/[\\/]/).pop()?.trim() ?? "";
+  const sanitized = baseName.replace(/[\r\n\0]/g, "").slice(0, 255);
+  const extMatch = /\.([a-z0-9]{1,10})$/i.exec(sanitized);
+  const rawExt = extMatch?.[1]?.toLowerCase() ?? "";
+
+  let contentType =
+    baseType === "image/jpg" ? "image/jpeg" : baseType.startsWith("image/") ? baseType : rawType;
+  if (
+    (!contentType || contentType === "application/octet-stream") &&
+    rawExt &&
+    IMAGE_EXT_TO_MIME[rawExt]
+  ) {
+    contentType = IMAGE_EXT_TO_MIME[rawExt];
+  }
+  if (!contentType) {
+    contentType = "application/octet-stream";
+  }
+
+  const isPaste = opts?.source === "paste";
+  const isImg = contentType.startsWith("image/") && contentType !== "image/svg+xml";
+  const needsGeneratedName =
+    !sanitized || (isPaste && GENERIC_PASTED_IMAGE_NAME_RE.test(sanitized));
+
+  let name = sanitized;
+  if (needsGeneratedName) {
+    const ext =
+      IMAGE_MIME_TO_EXT[contentType] ||
+      (rawExt && rawExt !== "bin" ? rawExt : isImg ? "png" : "bin");
+    const stamp = formatCompactUtcStamp(opts?.nowMs ?? Date.now());
+    const prefix = isPaste ? (isImg ? "pasted-image" : "pasted-file") : "attachment";
+    const used = new Set(
+      Array.from(opts?.existingNames ?? []).map((n) => String(n ?? "").toLowerCase()),
+    );
+    let candidate = `${prefix}-${stamp}.${ext}`;
+    let counter = 2;
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${prefix}-${stamp}-${counter}.${ext}`;
+      counter += 1;
+    }
+    name = candidate;
+  }
+
+  return { name, contentType };
+}
+
+export function extractClipboardFiles(clipboardData) {
+  if (!clipboardData) return { files: [], shouldPreventDefault: false };
+  const files = [];
+  const items = clipboardData.items;
+  if (items && typeof items.length === "number" && items.length > 0) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item?.kind !== "file" || typeof item.getAsFile !== "function") continue;
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length === 0 && clipboardData.files && typeof clipboardData.files.length === "number") {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      const f = clipboardData.files[i];
+      if (f) files.push(f);
+    }
+  }
+  if (files.length === 0) return { files: [], shouldPreventDefault: false };
+  const plainText =
+    typeof clipboardData.getData === "function"
+      ? String(clipboardData.getData("text/plain") ?? "")
+      : "";
+  const trimmedPlain = plainText.trim();
+  const matchesFileName =
+    trimmedPlain.length > 0 && files.some((f) => String(f?.name ?? "").trim() === trimmedPlain);
+  return {
+    files,
+    shouldPreventDefault: !trimmedPlain || matchesFileName,
+  };
+}
+
 export function extractProviderModelIds(provider) {
   if (!provider || typeof provider !== "object") return [];
   const out = [];
@@ -1142,10 +1261,11 @@ export function createThermyApi(rt) {
     configUpdate: (input) => callThermy(rt, "PATCH", "/v1/plugins/thermy/config", input),
     inboxList: (params) => callThermy(rt, "GET", "/v1/plugins/thermy/inbox", params),
     inboxUpdate: (input) => callThermy(rt, "POST", "/v1/plugins/thermy/inbox/update", input),
-    inboxReply: (itemId, text) =>
+    inboxReply: (itemId, text, files) =>
       callThermy(rt, "POST", `/v1/plugins/thermy/inbox/${encodeURIComponent(itemId)}/reply`, {
         itemId,
         text,
+        ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
       }),
     memoriesList: (params) => callThermy(rt, "GET", "/v1/plugins/thermy/memories", params),
     memoriesAdd: (text) => callThermy(rt, "POST", "/v1/plugins/thermy/memories", { text }),
@@ -1232,7 +1352,7 @@ export function createThermyApi(rt) {
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name || "file"}`));
     reader.onload = () => {
       const res = String(reader.result ?? "");
       const idx = res.indexOf(",");
@@ -1240,6 +1360,36 @@ function fileToBase64(file) {
     };
     reader.readAsDataURL(file);
   });
+}
+
+async function maybeConvertUnsupportedImageToPng(file, normalizedType) {
+  if (
+    !normalizedType.startsWith("image/") ||
+    NATIVE_IMAGE_MIME_TYPES.has(normalizedType) ||
+    normalizedType === "image/svg+xml"
+  ) {
+    return { blob: file, contentType: normalizedType, convertedToPng: false };
+  }
+  if (typeof createImageBitmap !== "function" || typeof document === "undefined") {
+    return { blob: file, contentType: normalizedType, convertedToPng: false };
+  }
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { blob: file, contentType: normalizedType, convertedToPng: false };
+    ctx.drawImage(bitmap, 0, 0);
+    const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!pngBlob) return { blob: file, contentType: normalizedType, convertedToPng: false };
+    return { blob: pngBlob, contentType: "image/png", convertedToPng: true };
+  } catch {
+    return { blob: file, contentType: normalizedType, convertedToPng: false };
+  } finally {
+    bitmap?.close?.();
+  }
 }
 
 // =============================================================================
@@ -1402,6 +1552,16 @@ const ICONS = {
         "M10 9H8",
         "M16 13H8",
         "M16 17H8",
+      ],
+      cls,
+    ),
+  image: (h, cls = "size-3.5") =>
+    svgIcon(
+      h,
+      [
+        ["rect", { width: 18, height: 18, x: 3, y: 3, rx: 2, ry: 2 }],
+        ["circle", { cx: 9, cy: 9, r: 2 }],
+        "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
       ],
       cls,
     ),
@@ -2917,19 +3077,26 @@ export function createThermyStore(rt) {
     }
   }
 
-  async function replyInbox(itemId, rawText) {
+  async function replyInbox(itemId, rawText, rawFiles) {
     const text = String(rawText ?? "").trim();
-    if (!text) return null;
+    const files = (Array.isArray(rawFiles) ? rawFiles : [])
+      .map(normalizeAttachment)
+      .filter(Boolean);
+    const fileNames = files.map((f) => f.name);
+    if (!text && files.length === 0) return null;
+    const effectiveText = text || `Attached ${fileNames.join(", ")}`;
     update({ sendingError: "" });
     const existingItem = state.inbox.find((i) => i.id === itemId);
     const existingSid = existingItem?.sessionId || "";
     const optimisticKey = existingSid || "__inbox_pending__";
     const optimisticId = `opt_${Date.now().toString(36)}`;
-    const isSlashStop = /^\/stop(?:\s|$)/i.test(text);
-    const isSlashContextCmd = isSlashStop || /^\/(?:fresh|compact|clear|new)(?:\s|$)/i.test(text);
+    const isSlashStop = /^\/stop(?:\s|$)/i.test(effectiveText);
+    const isSlashContextCmd =
+      isSlashStop || /^\/(?:fresh|compact|clear|new)(?:\s|$)/i.test(effectiveText);
     const optimisticTurn = {
       id: optimisticId,
-      userText: text,
+      userText: effectiveText,
+      ...(fileNames.length > 0 ? { files: fileNames } : {}),
       done: false,
     };
 
@@ -2963,7 +3130,7 @@ export function createThermyStore(rt) {
     }
 
     try {
-      const res = await api.inboxReply(itemId, text);
+      const res = await api.inboxReply(itemId, effectiveText, files);
       const sid = res?.sessionId || existingSid;
       const wasHandled = Boolean(res?.handled);
       const sentMsgId = typeof res?.messageId === "string" ? res.messageId : "";
@@ -3141,19 +3308,24 @@ export function createThermyStore(rt) {
     }
   }
 
-  async function uploadFile(file) {
-    const contentBase64 = await fileToBase64(file);
+  async function uploadFile(file, opts) {
+    const normalized = normalizeUploadFile(file, opts);
+    const prepared = await maybeConvertUnsupportedImageToPng(file, normalized.contentType);
+    const uploadName = prepared.convertedToPng
+      ? normalized.name.replace(/\.[^.]+$/, ".png")
+      : normalized.name;
+    const contentBase64 = await fileToBase64(prepared.blob);
     const res = await api.libraryUpload({
-      name: file.name,
-      contentType: file.type || "application/octet-stream",
+      name: uploadName,
+      contentType: prepared.contentType || "application/octet-stream",
       contentBase64,
     });
     await refreshLibrary();
     const item = res?.item;
     return {
       ...(item?.id ? { id: item.id } : {}),
-      name: item?.name || file.name,
-      ...(item?.type || file.type ? { type: item?.type || file.type } : {}),
+      name: item?.name || uploadName,
+      ...(item?.type || prepared.contentType ? { type: item?.type || prepared.contentType } : {}),
     };
   }
 
@@ -3700,7 +3872,7 @@ function makeSharedUi(rt, store) {
         return h(
           Fragment,
           { key: turn.id },
-          turn.userText &&
+          (turn.userText || (turn.files && turn.files.length > 0)) &&
             (chatMod?.Message && chatMod?.Bubble
               ? h(
                   chatMod.Message,
@@ -3723,16 +3895,23 @@ function makeSharedUi(rt, store) {
                               className:
                                 "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
                             },
-                            ICONS.fileText(h, "size-3"),
+                            isImageAttachment(f)
+                              ? ICONS.image(h, "size-3")
+                              : ICONS.fileText(h, "size-3"),
                             fileName,
                           );
                         }),
                       ),
-                    h(
-                      chatMod.Bubble,
-                      { align: "end", variant: "muted" },
-                      h(chatMod.BubbleContent, { className: "rounded-md text-sm" }, turn.userText),
-                    ),
+                    turn.userText &&
+                      h(
+                        chatMod.Bubble,
+                        { align: "end", variant: "muted" },
+                        h(
+                          chatMod.BubbleContent,
+                          { className: "rounded-md text-sm" },
+                          turn.userText,
+                        ),
+                      ),
                   ),
                 )
               : h(
@@ -3753,19 +3932,22 @@ function makeSharedUi(rt, store) {
                             className:
                               "inline-flex items-center gap-1 rounded-sm border border-border bg-sidebar px-2 py-0.5 font-mono text-[11px] text-soft",
                           },
-                          ICONS.fileText(h, "size-3"),
+                          isImageAttachment(f)
+                            ? ICONS.image(h, "size-3")
+                            : ICONS.fileText(h, "size-3"),
                           fileName,
                         );
                       }),
                     ),
-                  h(
-                    "div",
-                    {
-                      className: "rounded-md bg-muted px-3 py-2 text-sm text-foreground",
-                      style: { maxWidth: "85%" },
-                    },
-                    turn.userText,
-                  ),
+                  turn.userText &&
+                    h(
+                      "div",
+                      {
+                        className: "rounded-md bg-muted px-3 py-2 text-sm text-foreground",
+                        style: { maxWidth: "85%" },
+                      },
+                      turn.userText,
+                    ),
                 )),
           (turn.steps?.length || turn.reply || turn.error || !turn.done) &&
             (chatMod?.Message
@@ -4539,19 +4721,62 @@ function makeSharedUi(rt, store) {
     state,
     placeholder,
     composerKind = "inline",
-    showAttach = false,
+    showAttach = true,
     streaming = false,
     onStop,
     onSend,
   }) {
     const [draft, setDraft] = useState("");
     const [attached, setAttached] = useState([]);
-    const [uploading, setUploading] = useState(false);
+    const [uploadingCount, setUploadingCount] = useState(0);
+    const [dragActive, setDragActive] = useState(false);
     const [activeIdx, setActiveIdx] = useState(0);
     const [dismissedDraft, setDismissedDraft] = useState(null);
     const navigatedRef = useRef(false);
     const boxRef = useRef(null);
     const fileInputRef = useRef(null);
+    const attachedRef = useRef(attached);
+    attachedRef.current = attached;
+    const uploadingRef = useRef(0);
+    const dragDepthRef = useRef(0);
+    const previewUrlsRef = useRef(new Set());
+    const uploading = uploadingCount > 0;
+
+    const revokePreviewUrl = (url) => {
+      if (!url || typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+      if (previewUrlsRef.current.has(url)) {
+        previewUrlsRef.current.delete(url);
+        const revoke = () => {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // Ignore already-revoked blob URLs.
+          }
+        };
+        if (typeof setTimeout === "function") setTimeout(revoke, 1000);
+        else revoke();
+      }
+    };
+
+    useEffect(() => {
+      return () => {
+        if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+        const stale = [...previewUrlsRef.current];
+        previewUrlsRef.current.clear();
+        if (stale.length === 0) return;
+        const revokeAll = () => {
+          for (const url of stale) {
+            try {
+              URL.revokeObjectURL(url);
+            } catch {
+              // Ignore already-revoked blob URLs.
+            }
+          }
+        };
+        if (typeof setTimeout === "function") setTimeout(revokeAll, 1000);
+        else revokeAll();
+      };
+    }, []);
 
     const enabledSkills = (state.botPlugins ?? []).filter(
       (p) => p.installed && p.enabled && p.kind === "skill",
@@ -4658,9 +4883,14 @@ function makeSharedUi(rt, store) {
     };
 
     const submit = () => {
-      if (!draft.trim() && attached.length === 0) return;
+      if (uploading || (!draft.trim() && attached.length === 0)) return;
       const text = draft;
-      const files = attached;
+      const files = attached
+        .map((f) => {
+          if (f?.previewUrl) revokePreviewUrl(f.previewUrl);
+          return normalizeAttachment(f);
+        })
+        .filter(Boolean);
       setDraft("");
       setAttached([]);
       setDismissedDraft(null);
@@ -4708,30 +4938,144 @@ function makeSharedUi(rt, store) {
       }
     };
 
-    const handleFileChange = async (e) => {
-      const file = e.target.files?.[0];
-      e.target.value = "";
-      if (!file) return;
-      setUploading(true);
-      try {
-        const item = await store.uploadFile(file);
-        const nextFile = {
-          ...(item?.id ? { id: item.id } : {}),
-          name: item?.name || file.name,
-          ...(item?.type || file.type ? { type: item?.type || file.type } : {}),
-        };
-        setAttached((cur) =>
-          cur.some((f) =>
-            nextFile.id ? f?.id === nextFile.id : attachmentDisplayName(f) === nextFile.name,
-          )
-            ? cur
-            : [...cur, nextFile],
-        );
-      } catch (err) {
-        store.update({ sendingError: errMsg(err) });
-      } finally {
-        setUploading(false);
+    const attachFiles = async (rawFiles, source = "picker") => {
+      const incoming = Array.from(rawFiles ?? []).filter(Boolean);
+      if (incoming.length === 0) return;
+
+      const availableSlots = Math.max(
+        0,
+        MAX_COMPOSER_ATTACHMENTS - (attachedRef.current.length + uploadingRef.current),
+      );
+      if (availableSlots <= 0) {
+        store.update({
+          sendingError: `You can attach up to ${MAX_COMPOSER_ATTACHMENTS} files per message.`,
+        });
+        return;
       }
+      const batch = incoming.slice(0, availableSlots);
+      if (incoming.length > batch.length) {
+        store.update({
+          sendingError: `Attached the first ${batch.length} file${batch.length === 1 ? "" : "s"} (limit is ${MAX_COMPOSER_ATTACHMENTS} per message).`,
+        });
+      } else {
+        store.update({ sendingError: "" });
+      }
+
+      const usedNames = new Set(attachedRef.current.map((f) => attachmentDisplayName(f)));
+      uploadingRef.current += batch.length;
+      setUploadingCount((n) => n + batch.length);
+      try {
+        for (const file of batch) {
+          let previewUrl;
+          try {
+            const nowMs = Date.now();
+            const normalized = normalizeUploadFile(file, {
+              source,
+              nowMs,
+              existingNames: usedNames,
+            });
+            const priorNames = [...usedNames];
+            usedNames.add(normalized.name);
+            const item = await store.uploadFile(file, {
+              source,
+              nowMs,
+              existingNames: priorNames,
+            });
+            const resolvedType = item?.type || normalized.contentType;
+            const resolvedName = item?.name || normalized.name;
+            usedNames.add(resolvedName);
+            if (
+              isImageAttachment({ name: resolvedName, type: resolvedType }) &&
+              typeof URL !== "undefined" &&
+              typeof URL.createObjectURL === "function"
+            ) {
+              try {
+                previewUrl = URL.createObjectURL(file);
+                previewUrlsRef.current.add(previewUrl);
+              } catch {
+                previewUrl = undefined;
+              }
+            }
+            const nextFile = {
+              ...(item?.id ? { id: item.id } : {}),
+              name: resolvedName,
+              ...(resolvedType ? { type: resolvedType } : {}),
+              ...(previewUrl ? { previewUrl } : {}),
+            };
+            setAttached((cur) => {
+              const duplicate = cur.some((f) =>
+                nextFile.id ? f?.id === nextFile.id : attachmentDisplayName(f) === nextFile.name,
+              );
+              if (duplicate) {
+                if (previewUrl) revokePreviewUrl(previewUrl);
+                return cur;
+              }
+              return [...cur, nextFile];
+            });
+          } catch (err) {
+            if (previewUrl) revokePreviewUrl(previewUrl);
+            store.update({ sendingError: errMsg(err) });
+          } finally {
+            uploadingRef.current = Math.max(0, uploadingRef.current - 1);
+            setUploadingCount((n) => Math.max(0, n - 1));
+          }
+        }
+      } finally {
+        if (uploadingRef.current < 0) uploadingRef.current = 0;
+      }
+    };
+
+    const handleFileChange = async (e) => {
+      const files = Array.from(e.target.files ?? []);
+      e.target.value = "";
+      if (files.length === 0) return;
+      await attachFiles(files, "picker");
+    };
+
+    const handlePaste = (e) => {
+      if (!showAttach) return;
+      const { files, shouldPreventDefault } = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      if (shouldPreventDefault) e.preventDefault();
+      void attachFiles(files, "paste");
+    };
+
+    const hasDraggedFiles = (e) => {
+      const types = e.dataTransfer?.types;
+      if (!types) return false;
+      return typeof types.includes === "function"
+        ? types.includes("Files")
+        : Array.from(types).includes("Files");
+    };
+
+    const handleDragEnter = (e) => {
+      if (!showAttach || !hasDraggedFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragActive(true);
+    };
+
+    const handleDragOver = (e) => {
+      if (!showAttach || !hasDraggedFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      if (!dragActive) setDragActive(true);
+    };
+
+    const handleDragLeave = () => {
+      if (!showAttach) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setDragActive(false);
+    };
+
+    const handleDrop = (e) => {
+      if (!showAttach) return;
+      dragDepthRef.current = 0;
+      setDragActive(false);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void attachFiles(files, "drop");
     };
 
     return h(
@@ -4741,12 +5085,17 @@ function makeSharedUi(rt, store) {
           e.preventDefault();
           submit();
         },
+        onDragEnter: handleDragEnter,
+        onDragOver: handleDragOver,
+        onDragLeave: handleDragLeave,
+        onDrop: handleDrop,
         className: "relative w-full",
       },
       showAttach &&
         h("input", {
           ref: fileInputRef,
           type: "file",
+          multiple: true,
           className: "sr-only",
           "aria-label": "Upload file to Thermy Library",
           onChange: (e) => void handleFileChange(e),
@@ -4789,38 +5138,76 @@ function makeSharedUi(rt, store) {
         ),
       h(
         P.InputGroup,
-        { className: "h-auto flex-wrap items-end rounded-md border-edge bg-background px-1" },
-        attached.length > 0 &&
+        {
+          "data-drop-active": dragActive ? "true" : undefined,
+          className: `h-auto flex-wrap items-end rounded-md bg-background px-1 ${
+            dragActive ? "border-brand-accent" : "border-edge"
+          }`,
+        },
+        (attached.length > 0 || uploading) &&
           h(
             "div",
             {
-              className: "flex w-full flex-wrap gap-1.5 px-2 pt-2",
-              style: { order: -1 },
+              "data-testid": "thermy-composer-attachments",
+              className: "flex w-full flex-wrap items-center gap-1.5 px-2 pt-2 pb-1",
+              style: { order: -10000 },
             },
             ...attached.map((file, idx) => {
               const fileName = attachmentDisplayName(file);
               const fileKey = (typeof file === "object" && file?.id) || `${fileName}-${idx}`;
+              const isImg = isImageAttachment(file);
+              const thumbSrc =
+                (typeof file === "object" && file?.previewUrl) ||
+                (isImg && typeof file === "object" && file?.id
+                  ? `/v1/plugins/thermy/library/${encodeURIComponent(file.id)}`
+                  : "");
               return h(
                 "span",
                 {
                   key: fileKey,
+                  "data-attachment-kind": isImg ? "image" : "file",
                   className:
-                    "inline-flex items-center gap-1.5 rounded-sm border border-border bg-muted px-2 py-0.5 text-xs text-foreground",
+                    "inline-flex max-w-full items-center gap-1.5 rounded-sm border border-border bg-muted px-1.5 py-1 text-xs text-foreground",
                 },
-                ICONS.fileText(h, "size-3 text-quiet"),
-                h("span", { className: "font-mono" }, fileName),
+                isImg && thumbSrc
+                  ? h("img", {
+                      src: thumbSrc,
+                      alt: fileName,
+                      width: 24,
+                      height: 24,
+                      className: "size-6 shrink-0 rounded-sm border border-border object-cover",
+                    })
+                  : isImg
+                    ? ICONS.image(h, "size-3.5 shrink-0 text-quiet")
+                    : ICONS.fileText(h, "size-3 shrink-0 text-quiet"),
+                h("span", { className: "truncate font-mono", style: { maxWidth: 144 } }, fileName),
                 h(
                   "button",
                   {
                     type: "button",
                     "aria-label": `Remove ${fileName}`,
-                    onClick: () => setAttached((cur) => cur.filter((_, i) => i !== idx)),
-                    className: "cursor-pointer text-quiet hover:text-foreground",
+                    onClick: () => {
+                      if (typeof file === "object" && file?.previewUrl) {
+                        revokePreviewUrl(file.previewUrl);
+                      }
+                      setAttached((cur) => cur.filter((_, i) => i !== idx));
+                    },
+                    className: "shrink-0 cursor-pointer text-quiet hover:text-foreground",
                   },
                   ICONS.x(h, "size-3"),
                 ),
               );
             }),
+            uploading &&
+              h(
+                "span",
+                {
+                  "data-testid": "thermy-composer-uploading",
+                  className:
+                    "inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface-header px-2 py-1 text-xs text-soft",
+                },
+                uploadingCount > 1 ? `Uploading ${uploadingCount} files…` : "Uploading…",
+              ),
           ),
         h(
           P.InputGroupAddon,
@@ -4837,7 +5224,7 @@ function makeSharedUi(rt, store) {
                 size: "icon-sm",
                 disabled: uploading,
                 "aria-label": "Attach file",
-                title: uploading ? "Uploading…" : "Attach file",
+                title: uploading ? "Uploading…" : "Attach file or paste image",
                 onClick: () => fileInputRef.current?.click(),
                 className: "rounded-md text-soft hover:text-foreground",
               },
@@ -4857,7 +5244,9 @@ function makeSharedUi(rt, store) {
           value: draft,
           onChange: (e) => setDraft(e.target.value),
           onKeyDown: handleKeyDown,
-          className: "max-h-40 min-h-0 py-2.5 text-base sm:text-sm",
+          onPaste: handlePaste,
+          className: "max-h-40 min-h-0 min-w-0 py-2.5 text-base sm:text-sm",
+          style: { width: "auto" },
         }),
         h(
           P.InputGroupAddon,
@@ -4886,7 +5275,7 @@ function makeSharedUi(rt, store) {
                   type: "submit",
                   variant: "default",
                   size: "icon-sm",
-                  disabled: !draft.trim() && attached.length === 0,
+                  disabled: uploading || (!draft.trim() && attached.length === 0),
                   "aria-label": "Send",
                   className: "rounded-md",
                 },
@@ -4902,7 +5291,7 @@ function makeSharedUi(rt, store) {
     routeContext,
     navigate,
     compact = false,
-    showAttach = false,
+    showAttach = true,
     composerKind = "inline",
     placeholder,
     sessionMode = "workbench",
@@ -6698,9 +7087,10 @@ function makeInboxScreen(rt, store, ui) {
                       state,
                       composerKind: "inbox",
                       streaming: isInboxStreaming,
+                      showAttach: true,
                       onStop: () => selected?.sessionId && void store.stopTurn(selected.sessionId),
                       placeholder: `Reply to Thermy about ${selected.campaignName}…`,
-                      onSend: (text) => void store.replyInbox(selected.id, text),
+                      onSend: (text, files) => void store.replyInbox(selected.id, text, files),
                     }),
                   ),
                 ),
@@ -7633,6 +8023,7 @@ function makeCornerSurface(rt, store, ui) {
               slotCtx.navigate?.(target);
             },
             compact: true,
+            showAttach: true,
             composerKind: "corner",
             placeholder: `Ask about ${contextShort}…`,
           }),

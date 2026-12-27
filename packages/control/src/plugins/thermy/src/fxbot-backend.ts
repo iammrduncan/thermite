@@ -2731,9 +2731,17 @@ export function createFxbotInProcessBackend(opts: FxbotInProcessBackendOptions):
           );
         }
         const loaded = await this.getLibraryFile(input.ownerPrincipalId, f.id);
+        const rawMime = (f.type || loaded.type || "application/octet-stream").trim();
+        const baseMime = (rawMime.split(";")[0] ?? "").trim().toLowerCase();
+        const normalizedMime =
+          baseMime === "image/jpg"
+            ? "image/jpeg"
+            : baseMime.startsWith("image/")
+              ? baseMime
+              : rawMime || "application/octet-stream";
         resolvedFiles.push({
           name: f.name || loaded.name,
-          type: f.type ?? loaded.type ?? "application/octet-stream",
+          type: normalizedMime,
           data: Buffer.from(loaded.data).toString("base64"),
         });
       }

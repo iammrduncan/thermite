@@ -1497,12 +1497,19 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
         if (!name || name.length > 255 || name.includes("/") || name.includes("\\")) {
           throw new ThermiteError("VALIDATION_ERROR", "Valid file name is required.");
         }
-        const contentType =
+        const rawContentType =
           typeof body.contentType === "string" && body.contentType.trim()
             ? body.contentType.trim()
             : typeof body.text === "string"
               ? "text/plain; charset=utf-8"
               : "application/octet-stream";
+        const baseContentType = (rawContentType.split(";")[0] ?? "").trim().toLowerCase();
+        const contentType =
+          baseContentType === "image/jpg"
+            ? "image/jpeg"
+            : baseContentType.startsWith("image/")
+              ? baseContentType
+              : rawContentType;
 
         let data: Uint8Array;
         if (typeof body.contentBase64 === "string") {
@@ -2431,6 +2438,7 @@ export function createThermyPlugin(opts: ThermyPluginOptions = {}): {
             ...(routeContext.runId ? { runId: routeContext.runId } : {}),
             text: input.text,
             shown: input.text,
+            ...(input.files !== undefined ? { files: input.files } : {}),
             routeContext,
           });
           ensureDoorBridge()?.setScreenContext(

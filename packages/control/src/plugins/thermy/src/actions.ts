@@ -351,6 +351,29 @@ export const ThermyBriefingHighlightSchema = z.object({
   href: z.string().optional().describe("In-app hash route linking to the item."),
 });
 
+const ThermyAttachmentFilesSchema = z
+  .array(
+    z
+      .object({
+        id: z
+          .string()
+          .max(128)
+          .optional()
+          .describe("Uploaded Thermy Library file ID, if referencing a stored file."),
+        name: z.string().min(1).max(255).describe("Original filename of the attachment."),
+        type: z
+          .string()
+          .max(128)
+          .optional()
+          .describe(
+            "MIME type of the attachment (e.g. image/png, text/plain, or application/pdf).",
+          ),
+      })
+      .describe("File attachment metadata linked to this turn."),
+  )
+  .max(16)
+  .describe("Optional file attachments (up to 16) included with the message.");
+
 const EmptyInput = z.object({});
 
 export const ThermySlashCommandDefSchema = z.object({
@@ -531,27 +554,7 @@ export const THERMY_PLUGIN_ACTIONS = {
         .max(128)
         .optional()
         .describe("Browser client identifier for deduplicating streaming updates."),
-      files: z
-        .array(
-          z
-            .object({
-              id: z
-                .string()
-                .max(128)
-                .optional()
-                .describe("Uploaded Thermy Library file ID, if referencing a stored file."),
-              name: z.string().min(1).max(255).describe("Original filename of the attachment."),
-              type: z
-                .string()
-                .max(128)
-                .optional()
-                .describe("MIME type of the attachment (e.g. text/plain or application/pdf)."),
-            })
-            .describe("File attachment metadata linked to this turn."),
-        )
-        .max(16)
-        .optional()
-        .describe("Optional file attachments (up to 16) included with the message."),
+      files: ThermyAttachmentFilesSchema.optional(),
       routeContext: ThermyRouteContextSchema.optional().describe(
         "Active Control UI route and screen context for grounding Thermy's response.",
       ),
@@ -849,6 +852,7 @@ export const THERMY_PLUGIN_ACTIONS = {
         .min(1)
         .max(32_000)
         .describe("Reply message sent to Thermy in the linked session."),
+      files: ThermyAttachmentFilesSchema.optional(),
     }),
     output: z.object({
       itemId: z.string().describe("Inbox item identifier that was replied to."),

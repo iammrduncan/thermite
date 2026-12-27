@@ -2686,4 +2686,256 @@ describe("Thermy UI client.mjs real Zod contract & Magnesium surface tests", () 
       }
     }
   });
+
+  it("extractClipboardFiles, normalizeUploadFile, and isImageAttachment handle pasted images and filenames cleanly", () => {
+    const mod = ThermyUiClient as Record<string, unknown>;
+    const extractClipboardFiles = mod.extractClipboardFiles as (cd: unknown) => {
+      files: File[];
+      shouldPreventDefault: boolean;
+    };
+    const normalizeUploadFile = mod.normalizeUploadFile as (
+      file: { name?: string; type?: string },
+      opts?: { source?: string; nowMs?: number; existingNames?: Iterable<string> },
+    ) => { name: string; contentType: string };
+    const isImageAttachment = mod.isImageAttachment as (file: unknown) => boolean;
+
+    assert.equal(typeof extractClipboardFiles, "function");
+    assert.equal(typeof normalizeUploadFile, "function");
+    assert.equal(typeof isImageAttachment, "function");
+
+    const png1 = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "image.png", {
+      type: "image/png",
+    });
+    const png2 = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "chart.png", {
+      type: "image/png",
+    });
+
+    // 1. Screenshot paste in clipboardData.items (with duplicate in .files) extracts once and prevents default
+    const shotPaste = extractClipboardFiles({
+      items: [{ kind: "file", type: "image/png", getAsFile: () => png1 }],
+      files: [png1],
+      getData: () => "",
+    });
+    assert.equal(shotPaste.files.length, 1);
+    assert.equal(shotPaste.files[0], png1);
+    assert.equal(shotPaste.shouldPreventDefault, true);
+
+    // 2. Finder copy sets text/plain equal to the filename — prevents pasting the literal filename text
+    const finderPaste = extractClipboardFiles({
+      items: [{ kind: "file", type: "image/png", getAsFile: () => png2 }],
+      files: [png2],
+      getData: (t: string) => (t === "text/plain" ? "chart.png" : ""),
+    });
+    assert.equal(finderPaste.files.length, 1);
+    assert.equal(finderPaste.shouldPreventDefault, true);
+
+    // 3. Rich paste with distinct prose + image keeps text paste while also attaching the image
+    const richPaste = extractClipboardFiles({
+      items: [
+        { kind: "string", type: "text/plain", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => png2 },
+      ],
+      files: [],
+      getData: (t: string) => (t === "text/plain" ? "See this benchmark graph:" : ""),
+    });
+    assert.equal(richPaste.files.length, 1);
+    assert.equal(richPaste.shouldPreventDefault, false);
+
+    // 4. Fallback to clipboardData.files when items is missing/empty
+    const filesOnly = extractClipboardFiles({
+      items: [],
+      files: [png1],
+      getData: () => "",
+    });
+    assert.equal(filesOnly.files.length, 1);
+    assert.equal(filesOnly.shouldPreventDefault, true);
+
+    // 5. Generic or empty pasted clipboard image names get distinct, safe timestamped names
+    const fixedNow = Date.UTC(2026, 11, 27, 21, 5, 42);
+    const norm1 = normalizeUploadFile(
+      { name: "image.png", type: "image/png" },
+      { source: "paste", nowMs: fixedNow, existingNames: [] },
+    );
+    assert.equal(norm1.name, "pasted-image-20261227-210542.png");
+    assert.equal(norm1.contentType, "image/png");
+
+    const norm2 = normalizeUploadFile(
+      { name: "", type: "IMAGE/JPG" },
+      { source: "paste", nowMs: fixedNow, existingNames: [norm1.name] },
+    );
+    assert.equal(norm2.name, "pasted-image-20261227-210542.jpg");
+    assert.equal(norm2.contentType, "image/jpeg");
+
+    const normCollision = normalizeUploadFile(
+      { name: "image.png", type: "image/png" },
+      { source: "paste", nowMs: fixedNow, existingNames: [norm1.name] },
+    );
+    assert.equal(normCollision.name, "pasted-image-20261227-210542-2.png");
+
+    // 6. Real named files keep their name (sanitized against slashes) and infer image MIME when blank
+    const normNamed = normalizeUploadFile(
+      { name: "dir/loss-curve.webp", type: "" },
+      { source: "paste", nowMs: fixedNow },
+    );
+    assert.equal(normNamed.name, "loss-curve.webp");
+    assert.equal(normNamed.contentType, "image/webp");
+
+    // 7. Image attachment detection by MIME type or filename extension
+    assert.equal(isImageAttachment({ name: "a.png", type: "image/png" }), true);
+    assert.equal(isImageAttachment("screenshot.webp"), true);
+    assert.equal(isImageAttachment({ name: "notes.txt", type: "text/plain" }), false);
+  });
+
+  it("enables image paste and file attachments across all five Thermy chat surfaces including campaign corner overlay and Inbox", async () => {
+    const { rt, tabs, slots, pluginCalls } = makeMockRuntime({
+      inboxOverride: [
+        {
+          id: "need_img_1",
+          needId: "need_img_1",
+          runId: "run_1",
+          campaignName: "matmul-cpu",
+          kind: "audit_hold",
+          kindLabel: "Audit hold",
+          subject: "Review screenshot",
+          body: "Check candidate output",
+          status: "open",
+          unread: true,
+          starred: false,
+          archived: false,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          actions: [{ resolution: "approve", label: "Approve", primary: true }],
+        },
+      ],
+    });
+    const dispose = ThermyUiClient.registerThermyUi(rt);
+    const store = ThermyUiClient.createThermyStore(rt);
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      await store.bootstrap();
+
+      // 1. Campaign Corner Overlay (inline Thermy on a campaign) renders attach button & file input
+      const cornerSlot = slots.get("thermy-corner");
+      assert.ok(cornerSlot);
+      const cornerHtml = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          cornerSlot.render({
+            client: MOCK_CLIENT,
+            pluginId: "thermy-corner",
+            cornerOpen: true,
+            onCornerOpenChange: () => {},
+            routeContext: {
+              kind: "run",
+              runId: "run_1",
+              campaignId: "camp_1",
+              hash: "#/runs/run_1",
+              label: "matmul-cpu · Run",
+            },
+          }),
+        ),
+      );
+      assert.match(cornerHtml, /data-thermy-composer="corner"/);
+      assert.match(
+        cornerHtml,
+        /aria-label="Attach file"/,
+        "Campaign Corner Overlay Thermy must expose file/image attachments",
+      );
+      assert.match(cornerHtml, /type="file"[^>]*multiple/);
+
+      // 2. Workbench renders attach button & multiple file input
+      const workbenchTab = tabs.get("thermy");
+      assert.ok(workbenchTab);
+      const workbenchHtml = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          workbenchTab.render({ client: MOCK_CLIENT, pluginId: "thermy" }),
+        ),
+      );
+      assert.match(workbenchHtml, /data-thermy-composer="inline"/);
+      assert.match(workbenchHtml, /aria-label="Attach file"/);
+      assert.match(workbenchHtml, /type="file"[^>]*multiple/);
+
+      // 3. Guided Campaign Setup renders attach button & multiple file input
+      const guidedSlot = slots.get("thermy-campaign-guided");
+      assert.ok(guidedSlot);
+      const guidedHtml = renderToStaticMarkup(
+        createElement(
+          "div",
+          null,
+          guidedSlot.render({
+            client: MOCK_CLIENT,
+            pluginId: "thermy-campaign-guided",
+            guidedCampaignContext: {
+              entry: "guided",
+              template: null,
+              blankMode: null,
+              draftName: "demo",
+              draftMode: "hill_climb",
+              draftDevice: "cpu",
+              draftRepoUrl: "",
+              draftGitCredentialChoice: "auto",
+              draftYaml: "",
+              dryRun: null,
+              gitCredentials: [],
+              draftId: null,
+              guidedSessionId: null,
+              guidedScopeId: null,
+              initialPrompt: null,
+              lastPatchSummary: null,
+              onChangeRepoUrl: () => {},
+              onChangeGitCredentialChoice: () => {},
+              onApplyDraftPatch: () => {},
+              onBindGuidedSession: () => {},
+              onOpenManual: () => {},
+              onBackToPaths: () => {},
+            } as never,
+          }),
+        ),
+      );
+      assert.match(guidedHtml, /data-thermy-composer="campaign-setup"/);
+      assert.match(guidedHtml, /aria-label="Attach file"/);
+      assert.match(guidedHtml, /type="file"[^>]*multiple/);
+
+      // 4. store.replyInbox forwards image attachments and supports image-only replies
+      const replyFn = store.replyInbox as (
+        itemId: string,
+        rawText: string,
+        rawFiles?: unknown[],
+      ) => Promise<unknown>;
+      await replyFn("need_img_1", "", [
+        { id: "lib_img_1", name: "pasted-image-20261227-210542.png", type: "image/png" },
+      ]);
+      const inboxCall = pluginCalls.find((c) => c.actionName === "thermy.inbox_reply");
+      assert.ok(inboxCall, "replyInbox with image-only attachment must send thermy.inbox_reply");
+      const rawBody = inboxCall.rawBody as {
+        text?: string;
+        files?: Array<{ id?: string; name?: string; type?: string }>;
+      };
+      assert.equal(rawBody.text, "Attached pasted-image-20261227-210542.png");
+      assert.deepEqual(rawBody.files, [
+        { id: "lib_img_1", name: "pasted-image-20261227-210542.png", type: "image/png" },
+      ]);
+
+      // 5. Verify FxbotComposer wires onPaste/onDrop and Inbox composer wires showAttach + files
+      const clientSrc = readFileSync(
+        resolve(import.meta.dirname, "../../control/src/plugins/thermy/ui/client.mjs"),
+        "utf8",
+      );
+      assert.match(clientSrc, /onPaste:\s*handlePaste/);
+      assert.match(clientSrc, /onDrop:\s*handleDrop/);
+      assert.match(
+        clientSrc,
+        /composerKind:\s*"inbox",\s*\n\s*streaming:\s*isInboxStreaming,\s*\n\s*showAttach:\s*true/,
+      );
+      assert.match(
+        clientSrc,
+        /onSend:\s*\(text,\s*files\)\s*=>\s*void store\.replyInbox\(selected\.id,\s*text,\s*files\)/,
+      );
+    } finally {
+      store.dispose();
+      dispose();
+    }
+  });
 });

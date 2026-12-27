@@ -57,7 +57,7 @@ export interface ThermyApiClient {
   configUpdate(input: Record<string, unknown>): Promise<unknown>;
   inboxList(params?: Record<string, unknown>): Promise<unknown>;
   inboxUpdate(input: Record<string, unknown>): Promise<unknown>;
-  inboxReply(itemId: string, text: string): Promise<unknown>;
+  inboxReply(itemId: string, text: string, files?: ThermyAttachment[]): Promise<unknown>;
   memoriesList(params?: Record<string, unknown>): Promise<unknown>;
   memoriesAdd(text: string): Promise<unknown>;
   memoriesDelete(memoryId: string): Promise<unknown>;
@@ -123,7 +123,7 @@ export interface ThermyStore {
   deletePermissionRule(ruleId: string): Promise<boolean>;
   updateConfig(patch: Record<string, unknown>): Promise<boolean>;
   updateInboxItems(ids: Iterable<string>, patch: Record<string, unknown>): Promise<void>;
-  replyInbox(itemId: string, rawText: string): Promise<unknown>;
+  replyInbox(itemId: string, rawText: string, rawFiles?: unknown[]): Promise<unknown>;
   resolveInboxNeed(
     item: { needId: string; runId?: string },
     resolution: string,
@@ -131,7 +131,10 @@ export interface ThermyStore {
   ): Promise<boolean>;
   addMemory(text: string): Promise<boolean>;
   deleteMemory(memoryId: string): Promise<boolean>;
-  uploadFile(file: File): Promise<ThermyAttachment>;
+  uploadFile(
+    file: File,
+    opts?: { source?: string; nowMs?: number; existingNames?: Iterable<string> },
+  ): Promise<ThermyAttachment>;
   deleteLibraryItem(itemId: string): Promise<boolean>;
   toggleBotPlugin(pluginId: string, enabled: boolean): Promise<boolean>;
   openPage(pageId: string, version?: number): Promise<unknown>;
@@ -154,6 +157,15 @@ export declare function normalizeNeedResolution(raw: unknown): NeedResolution;
 export declare function normalizeInboxActions(actions: unknown): ThermyInboxAction[];
 export declare function normalizeAttachment(file: unknown): ThermyAttachment | null;
 export declare function attachmentDisplayName(file: unknown): string;
+export declare function isImageAttachment(file: unknown): boolean;
+export declare function normalizeUploadFile(
+  file: { name?: string; type?: string } | null | undefined,
+  opts?: { source?: string; nowMs?: number; existingNames?: Iterable<string> },
+): { name: string; contentType: string };
+export declare function extractClipboardFiles(clipboardData: unknown): {
+  files: File[];
+  shouldPreventDefault: boolean;
+};
 export declare function extractProviderModelIds(provider: unknown): string[];
 export declare function computeIsNoModel(
   status: { ready?: boolean; model?: string; degradedReason?: string } | null | undefined,

@@ -3076,4 +3076,107 @@ describe("Thermy bundled core plugin backend", () => {
       await baseSql.end();
     }
   });
+
+  it("thermy.inbox_reply accepts and forwards optional uploaded image attachments and library upload normalizes image MIME types", async () => {
+    const nowMs = 1_700_000_350_000;
+    const baseSql = await createTestPgSql();
+    const pluginSql = await createPluginSql(baseSql, "thermy");
+    const door = createDoorExecutor({
+      actions: [],
+      handlers: {},
+      installedPluginPrefixes: ["thermy"],
+    });
+    const host = createPluginHost({
+      thermiteVersion: "1.0.0",
+      callAction: (name, input, grant) =>
+        door.execute(name, input, { principalId: "plugin:thermy", grant, nowMs }),
+      registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+    });
+
+    const baseBackend = createStubThermyBackend({ now: () => nowMs });
+    const capturedSends: Array<Parameters<typeof baseBackend.send>[0]> = [];
+    const capturedUploads: Array<Parameters<typeof baseBackend.uploadLibrary>[1]> = [];
+    const spyBackend = {
+      ...baseBackend,
+      async send(input: Parameters<typeof baseBackend.send>[0]) {
+        capturedSends.push(input);
+        return baseBackend.send(input);
+      },
+      async uploadLibrary(
+        ownerPrincipalId: string,
+        input: Parameters<typeof baseBackend.uploadLibrary>[1],
+      ) {
+        capturedUploads.push(input);
+        return baseBackend.uploadLibrary(ownerPrincipalId, input);
+      },
+    };
+
+    const def = createThermyPlugin({
+      getDoor: () => door,
+      getState: () => makeSampleState(),
+      backend: spyBackend,
+      now: () => nowMs,
+    });
+    await host.load({ manifest: def.manifest, setup: def.setup, sql: pluginSql });
+
+    try {
+      const auth = {
+        principalId: "owner",
+        grant: makeGrant(),
+        nowMs,
+      };
+      const uploadRoute = host.routes.get("POST /v1/plugins/thermy/library/upload");
+      assert.ok(uploadRoute, "expected POST /v1/plugins/thermy/library/upload route");
+
+      // 1. Pasted image/jpg and parameterized IMAGE/PNG normalize to canonical MIME types for fxbot-sdk magic checks
+      const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const jpgRes = await uploadRoute.handler({
+        method: "POST",
+        path: "/v1/plugins/thermy/library/upload",
+        headers: {},
+        query: {},
+        params: {},
+        body: {
+          name: "pasted-photo.jpg",
+          contentType: "IMAGE/JPG; charset=binary",
+          contentBase64: jpgBytes.toString("base64"),
+        },
+        signal: new AbortController().signal,
+        auth: { principalId: "owner" },
+        grant: auth.grant,
+      });
+      assert.equal(jpgRes.status, 201);
+      const uploadedItem = (jpgRes.body as { item: { id: string; name: string; type: string } })
+        .item;
+      assert.equal(uploadedItem.type, "image/jpeg");
+      assert.equal(capturedUploads[0]?.contentType, "image/jpeg");
+
+      // 2. thermy.inbox_reply accepts optional files and forwards them to backend.send()
+      const replyRes = (await door.execute(
+        "thermy.inbox_reply",
+        {
+          itemId: "need_1",
+          text: "Attached pasted-photo.jpg",
+          files: [{ id: uploadedItem.id, name: uploadedItem.name, type: uploadedItem.type }],
+        },
+        auth,
+      )) as { itemId: string; sessionId: string; messageId: string };
+      assert.equal(replyRes.itemId, "need_1");
+      assert.equal(capturedSends.length, 1);
+      assert.deepEqual(capturedSends[0]?.files, [
+        { id: uploadedItem.id, name: "pasted-photo.jpg", type: "image/jpeg" },
+      ]);
+
+      const sessionRes = (await door.execute(
+        "thermy.session_get",
+        { sessionId: replyRes.sessionId },
+        auth,
+      )) as { session: { turns: Array<{ files?: string[] }> } };
+      assert.deepEqual(sessionRes.session.turns[0]?.files, ["pasted-photo.jpg"]);
+    } finally {
+      await host.unload("thermy");
+      await baseSql.end();
+    }
+  });
 });

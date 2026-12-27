@@ -3181,8 +3181,18 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
     if (method === "GET" && sub === "inbox") {
       return { body: { items: inboxItems, unreadCount: inboxItems.length } };
     }
-    if (method === "POST" && (sub === "inbox/update" || sub.endsWith("/reply"))) {
+    if (method === "POST" && sub === "inbox/update") {
       return { body: { ok: true, items: inboxItems } };
+    }
+    if (method === "POST" && sub.startsWith("inbox/") && sub.endsWith("/reply")) {
+      const itemId = decodeURIComponent(sub.slice("inbox/".length, -"/reply".length));
+      return {
+        body: {
+          itemId,
+          sessionId: `sess_inbox_${itemId}`,
+          messageId: `msg_${nowMs.toString(36)}`,
+        },
+      };
     }
     if (method === "GET" && sub === "permissions") {
       return { body: { mode: "ask", asks: [], rules: [] } };
@@ -3220,6 +3230,34 @@ function handleNonActionRoute(ctx: MockRequestContext, nowIso: string): MockRout
     }
     if (method === "GET" && sub === "library") {
       return { body: { items: [] } };
+    }
+    if (method === "POST" && sub === "library/upload") {
+      const name = str(b.name, "pasted-image.png");
+      const rawType = str(b.contentType, "application/octet-stream");
+      const baseType = (rawType.split(";")[0] ?? "").trim().toLowerCase();
+      const type =
+        baseType === "image/jpg"
+          ? "image/jpeg"
+          : baseType.startsWith("image/")
+            ? baseType
+            : rawType;
+      const b64 = str(b.contentBase64, "");
+      const sizeBytes = b64 ? Math.floor((b64.length * 3) / 4) : str(b.text, "").length;
+      return {
+        status: 201,
+        body: {
+          item: {
+            id: `lib_${nowMs.toString(36)}`,
+            name,
+            type,
+            sizeBytes,
+            updatedAt: nowIso,
+          },
+        },
+      };
+    }
+    if (method === "DELETE" && sub.startsWith("library/")) {
+      return { body: { deleted: true } };
     }
     if (method === "GET" && sub === "bot-plugins") {
       return {
