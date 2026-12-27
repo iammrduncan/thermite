@@ -8,7 +8,7 @@ Thermite v1 defines one typed action surface across `packages/core/src/api/actio
 
 | Metric | Value |
 | --- | --- |
-| Schema / Core version | `1.0.0-alpha.2` |
+| Schema / Core version | `1.0.0-alpha.3` |
 | Core actions (`CORE_ACTIONS`) | **94** |
 | Bundled Control plugin actions (6 default-on plugins) | **56** |
 | Total default-on actions | **150** |

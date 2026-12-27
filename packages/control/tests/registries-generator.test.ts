@@ -512,7 +512,7 @@ describe("Public system registries generator failure & determinism guards (isola
       };
       const first = initial.releases[0];
       assert.ok(first);
-      const initialVersion = String(first.version);
+      const initialVersions = initial.releases.map((r) => String(r.version));
       first.sourceTarballSha256 = VALID_TARBALL_SHA256;
       writeFileSync(releasesPath, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
 
@@ -526,7 +526,7 @@ describe("Public system registries generator failure & determinism guards (isola
       assert.deepEqual(rel1.channels, { stable: "1.0.0", prerelease: null });
       assert.deepEqual(
         rel1.releases.map((r) => r.version),
-        ["1.0.0", initialVersion],
+        ["1.0.0", ...initialVersions],
       );
       assert.equal(rel1.releases[0]?.tag, "v1.0.0");
       assert.equal(rel1.releases[0]?.image, "ghcr.io/iammrduncan/thermite:v1.0.0");
@@ -535,7 +535,7 @@ describe("Public system registries generator failure & determinism guards (isola
       const check1 = runGeneratorCli(["--check", "--root", tempRoot]);
       assert.equal(check1.status, 0, check1.stderr);
 
-      // Next prerelease 1.1.0-rc.1 preserves both 1.0.0 and initialVersion newest-first
+      // Next prerelease 1.1.0-rc.1 preserves 1.0.0 and all prior releases newest-first
       setFixtureVersion(tempRoot, "1.1.0-rc.1");
       const gen2 = runGeneratorCli(["--root", tempRoot]);
       assert.equal(gen2.status, 0, gen2.stderr);
@@ -545,7 +545,7 @@ describe("Public system registries generator failure & determinism guards (isola
       assert.deepEqual(rel2.channels, { stable: "1.0.0", prerelease: "1.1.0-rc.1" });
       assert.deepEqual(
         rel2.releases.map((r) => r.version),
-        ["1.1.0-rc.1", "1.0.0", initialVersion],
+        ["1.1.0-rc.1", "1.0.0", ...initialVersions],
       );
 
       const check2 = runGeneratorCli(["--check", "--root", tempRoot]);

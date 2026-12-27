@@ -4,7 +4,7 @@ description: Release highlights for Thermite v1 and earlier releases.
 diataxis: reference
 ---
 
-## v1.0.0-alpha.3 · Unreleased
+## v1.0.0-alpha.3 · 27 December 2026
 
 Physical CPU core pinning, resumable Campaign Studio drafts, image attachments across Thermy, live-streamed Inbox guidance, and long-run Research & advisor reliability fixes.
 
