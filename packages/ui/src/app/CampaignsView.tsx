@@ -1539,6 +1539,240 @@ export function parseNewCampaignQuery(query?: string): {
   };
 }
 
+export interface PersistDraftOverrides {
+  readonly yaml?: string;
+  readonly name?: string;
+  readonly mode?: "hill_climb" | "goal" | "research";
+  readonly device?: string;
+  readonly repoUrl?: string;
+  readonly rawYamlMode?: boolean;
+  readonly allocation?: Api.ResourceAllocation;
+  readonly parallelism?: Api.RunParallelismConfig;
+  readonly extensions?: CampaignExtensions;
+  readonly gitAuthChoice?: GitAuthChoice;
+  readonly guidedSessionId?: string;
+  readonly guidedScopeId?: string;
+  readonly summaryNote?: string;
+  readonly dryRun?: Api.DryRunOut | null;
+}
+
+export interface GuidedDraftPatchNextState {
+  readonly draft: StructuredDraft;
+  readonly allocation: Api.ResourceAllocation;
+  readonly parallelism?: Api.RunParallelismConfig;
+  readonly parallelismUpdated: boolean;
+  readonly extensions?: CampaignExtensions;
+  readonly rawYamlMode: boolean;
+  readonly gitAuthChoice: GitAuthChoice;
+  readonly gitAuthChoiceUpdated: boolean;
+  readonly yaml: string;
+  readonly summaryNote: string;
+  readonly hasExplicitPools: boolean;
+}
+
+export function computeGuidedDraftPatchState(
+  current: Readonly<{
+    draft: StructuredDraft;
+    allocation: Api.ResourceAllocation;
+    parallelism?: Api.RunParallelismConfig;
+    modelConfig: Api.RunModelConfig;
+    providers: readonly Api.ProviderRecord[];
+    catalog?: readonly Api.ProviderCatalogItem[];
+    knowledge: KnowledgeDraft;
+    gitAuthChoice: GitAuthChoice;
+    machines?: readonly Api.MachineSummary[];
+    runs?: readonly Api.RunSummary[];
+  }>,
+  patch: GuidedCampaignDraftPatch,
+): GuidedDraftPatchNextState {
+  const applied = applyGuidedDraftPatch(current.draft, patch);
+  const parsed = applied.draft;
+  const baseAlloc =
+    parsed.mode === "research"
+      ? {}
+      : current.machines
+        ? defaultMultiMachineAllocation(current.machines, parsed.device, current.runs ?? [])
+        : current.allocation;
+  const nextAlloc: Api.ResourceAllocation =
+    parsed.mode === "research"
+      ? {}
+      : applied.pools
+        ? { ...baseAlloc, pools: applied.pools }
+        : baseAlloc;
+  const nextParallelism =
+    applied.parallelism !== undefined ? applied.parallelism : current.parallelism;
+  const nextExtensions = extractCampaignExtensionsFromYaml(patch.yaml);
+  const nextCredChoice: GitAuthChoice =
+    patch.gitCredentialId !== undefined ? patch.gitCredentialId || "auto" : current.gitAuthChoice;
+  const summaryNote = patch.summary?.trim() || "Draft updated";
+  const yaml = applied.useRawYaml
+    ? patch.yaml
+    : applyExtensionsToCampaignYaml(
+        buildStructuredYaml(
+          parsed.repoUrl.trim() ? parsed : { ...parsed, gitMode: "none" },
+          nextAlloc,
+          current.modelConfig,
+          current.providers,
+          current.catalog,
+          current.knowledge,
+          nextParallelism,
+        ),
+        nextExtensions,
+      );
+  return {
+    draft: parsed,
+    allocation: nextAlloc,
+    parallelism: nextParallelism,
+    parallelismUpdated: applied.parallelism !== undefined,
+    extensions: nextExtensions,
+    rawYamlMode: applied.useRawYaml,
+    gitAuthChoice: nextCredChoice,
+    gitAuthChoiceUpdated: patch.gitCredentialId !== undefined,
+    yaml,
+    summaryNote,
+    hasExplicitPools: Boolean(applied.pools),
+  };
+}
+
+export function buildCampaignDraftSaveInput(
+  state: Readonly<{
+    prevDraftId?: string;
+    draft: Pick<StructuredDraft, "name" | "mode" | "device">;
+    effectiveRepoUrl: string;
+    activeYaml: string;
+    rawYamlMode: boolean;
+    allocation: Api.ResourceAllocation;
+    parallelism?: Api.RunParallelismConfig;
+    modelConfig: Api.RunModelConfig;
+    extensions?: CampaignExtensions;
+    gitAuthChoice: GitAuthChoice;
+    step: NewCampaignStep;
+    guidedEntry: "guided" | "template_guided";
+    templateId?: string | null;
+    blankMode?: "hill_climb" | "goal" | "research" | null;
+    guidedSessionId: string;
+    guidedScopeId: string;
+    dryRun: Api.DryRunOut | null;
+    lastPatchSummary: string;
+  }>,
+  overrides?: PersistDraftOverrides,
+): Api.CampaignDraftSaveInput {
+  const currentStep: "guided" | "manual" = state.step === "manual" ? "manual" : "guided";
+  const effectiveMode = overrides?.mode ?? state.draft.mode;
+  const effectiveDevice = overrides?.device !== undefined ? overrides.device : state.draft.device;
+  const effectiveRawYamlMode =
+    overrides?.rawYamlMode !== undefined ? overrides.rawYamlMode : state.rawYamlMode;
+  const effectiveAllocation =
+    overrides?.allocation !== undefined ? overrides.allocation : state.allocation;
+  const effectiveParallelism =
+    overrides && "parallelism" in overrides ? overrides.parallelism : state.parallelism;
+  const effectiveExtensions =
+    overrides && "extensions" in overrides ? overrides.extensions : state.extensions;
+  const effectiveGitAuthChoice =
+    overrides?.gitAuthChoice !== undefined ? overrides.gitAuthChoice : state.gitAuthChoice;
+  const candidateRepo = (
+    overrides?.repoUrl !== undefined ? overrides.repoUrl : state.effectiveRepoUrl
+  ).trim();
+  const safeRepoUrl =
+    candidateRepo && Api.validateSafeRepoUrl(candidateRepo).ok ? candidateRepo : null;
+  const effectiveDry = overrides?.dryRun !== undefined ? overrides.dryRun : state.dryRun;
+
+  return {
+    ...(state.prevDraftId ? { draftId: state.prevDraftId } : {}),
+    name: (overrides?.name ?? state.draft.name).trim() || "Untitled draft",
+    mode: effectiveMode,
+    entry: currentStep === "manual" ? "manual" : state.guidedEntry,
+    templateId: state.templateId ?? null,
+    blankMode: state.blankMode ?? null,
+    repoUrl: safeRepoUrl,
+    device: effectiveDevice || null,
+    gitCredentialId: resolvePinnedGitCredentialId(effectiveGitAuthChoice) ?? null,
+    yaml: overrides?.yaml ?? state.activeYaml,
+    structuredState: {
+      rawYamlMode: effectiveRawYamlMode,
+      device: effectiveDevice,
+      allocation: effectiveAllocation,
+      ...(effectiveParallelism ? { parallelism: effectiveParallelism } : {}),
+      ...(hasAnyModelConfig(state.modelConfig) ? { modelConfig: state.modelConfig } : {}),
+      ...(effectiveExtensions ? { extensions: effectiveExtensions } : {}),
+      gitAuthChoice: effectiveGitAuthChoice,
+      step: currentStep,
+    },
+    guidedSessionId: overrides?.guidedSessionId ?? (state.guidedSessionId || null),
+    guidedScopeId: overrides?.guidedScopeId ?? (state.guidedScopeId || null),
+    ...(effectiveDry ? { lastDryRun: effectiveDry as unknown as Record<string, unknown> } : {}),
+    dryRunValid: effectiveDry ? effectiveDry.valid : null,
+    summaryNote: overrides?.summaryNote ?? (state.lastPatchSummary || null),
+  };
+}
+
+export async function runGuardedDraftSave(opts: {
+  saveGen: number;
+  getSaveGen: () => number;
+  isBlocked: () => boolean;
+  save: () => Promise<Api.CampaignDraftDetail | null>;
+  onStart: () => void;
+  onSaved: (saved: Api.CampaignDraftDetail) => void;
+  onFailed: () => void;
+}): Promise<boolean> {
+  if (opts.saveGen !== opts.getSaveGen() || opts.isBlocked()) return false;
+  opts.onStart();
+  const saved = await opts.save();
+  if (opts.saveGen !== opts.getSaveGen()) return false;
+  if (saved) {
+    opts.onSaved(saved);
+    return true;
+  }
+  opts.onFailed();
+  return false;
+}
+
+export function reconcileAllocationOnComputeRefresh(input: {
+  prev: Api.ResourceAllocation;
+  mode: "hill_climb" | "goal" | "research";
+  device: string;
+  allocTouched: boolean;
+  machines: readonly Api.MachineSummary[];
+  fallbackDevices?: readonly Api.DeviceInfo[];
+  runs: readonly Api.RunSummary[];
+}): Api.ResourceAllocation {
+  const { prev, mode, device, allocTouched, machines, fallbackDevices, runs } = input;
+  if (mode === "research") return {};
+  if (!allocTouched) {
+    return defaultMultiMachineAllocation(machines, device, runs);
+  }
+  const attached = Api.getMachineAllocations(prev);
+  const byId = new Map(machines.map((m) => [m.machineId, m]));
+  const hasMatching = attached.some((s) => {
+    const m = byId.get(s.machineId);
+    return Boolean(m && m.status === "online" && Api.machineMatchesDevicePool(m, device));
+  });
+  if (!hasMatching) {
+    const fallbackAlloc = defaultMultiMachineAllocation(machines, device, runs);
+    return prev.pools?.length ? { ...fallbackAlloc, pools: prev.pools } : fallbackAlloc;
+  }
+  return clampResourceAllocation(prev, machines, fallbackDevices, runs, device);
+}
+
+export function selectCpuPoolValidationMachines(input: {
+  machines: readonly Api.MachineSummary[];
+  allocation: Api.ResourceAllocation;
+  device: string;
+}): readonly Api.MachineSummary[] {
+  const { machines, allocation, device } = input;
+  const targetIds = new Set<string>();
+  for (const slice of Api.getMachineAllocations(allocation)) {
+    if (slice.machineId) targetIds.add(slice.machineId);
+  }
+  for (const pool of allocation.pools ?? []) {
+    if (pool.machineId) targetIds.add(pool.machineId);
+  }
+  if (targetIds.size > 0) {
+    return machines.filter((m) => targetIds.has(m.machineId));
+  }
+  return machines.filter((m) => m.status === "online" && Api.machineMatchesDevicePool(m, device));
+}
+
 function hasPendingCloneDraft(): boolean {
   try {
     return Boolean(
@@ -1586,6 +1820,7 @@ function NewCampaignWorkbench({
   const [activeDraftId, setActiveDraftId] = useState<string>("");
   const activeDraftIdRef = useRef<string>("");
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveGenRef = useRef<number>(0);
   const [draftSaveStatus, setDraftSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
   const [draftUpdatedAt, setDraftUpdatedAt] = useState<string>("");
   const [guidedSessionId, setGuidedSessionId] = useState<string>("");
@@ -1709,6 +1944,7 @@ function NewCampaignWorkbench({
       setTemplatePickerOpen(false);
       setGuidedEntry("guided");
       if (!preserveDraft && !parsed.draftId) {
+        saveGenRef.current += 1;
         activeDraftIdRef.current = "";
         hydratedDraftIdRef.current = "";
         draftDirtyRef.current = false;
@@ -1738,6 +1974,7 @@ function NewCampaignWorkbench({
       setTemplatePickerOpen(false);
       setGuidedEntry("template_guided");
       if (!preserveDraft && !parsed.draftId) {
+        saveGenRef.current += 1;
         activeDraftIdRef.current = "";
         hydratedDraftIdRef.current = "";
         draftDirtyRef.current = false;
@@ -1760,6 +1997,7 @@ function NewCampaignWorkbench({
       setStep1ModalTarget(null);
       setTemplatePickerOpen(false);
       if (!preserveDraft && !parsed.draftId) {
+        saveGenRef.current += 1;
         activeDraftIdRef.current = "";
         hydratedDraftIdRef.current = "";
         draftDirtyRef.current = false;
@@ -1789,6 +2027,7 @@ function NewCampaignWorkbench({
     }
     if (!routeQuery) {
       if (hasPendingCloneDraft() || hydratedCloneRef.current) return;
+      saveGenRef.current += 1;
       activeDraftIdRef.current = "";
       setActiveDraftId("");
       setGuidedSessionId("");
@@ -1829,6 +2068,7 @@ function NewCampaignWorkbench({
     if (!parsed.draftId) return;
     if (hydratedDraftIdRef.current === parsed.draftId) return;
     let cancelled = false;
+    saveGenRef.current += 1;
     activeDraftIdRef.current = "";
     draftDirtyRef.current = false;
     setActiveDraftId("");
@@ -1925,6 +2165,7 @@ function NewCampaignWorkbench({
   useEffect(() => {
     const cloned = isNew === false ? null : consumeCloneCampaignDraft();
     if (cloned) {
+      saveGenRef.current += 1;
       hydratedCloneRef.current = true;
       setTemplatePickerOpen(false);
       setSelectedTemplateLabel("");
@@ -1984,22 +2225,17 @@ function NewCampaignWorkbench({
     if (!compute.data || runs.loading) return;
     const { machines, localHost, providers: ps, catalog: cat } = compute.data;
     const [fallback, currentRuns] = [localHost?.host?.devices, runs.data ?? []];
-    setAllocation((prev) => {
-      if (draft.mode === "research") return {};
-      if (!allocTouched.current) {
-        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
-      }
-      const attached = Api.getMachineAllocations(prev);
-      const byId = new Map(machines.map((m) => [m.machineId, m]));
-      const hasMatching = attached.some((s) => {
-        const m = byId.get(s.machineId);
-        return Boolean(m && m.status === "online" && Api.machineMatchesDevicePool(m, draft.device));
-      });
-      if (!hasMatching) {
-        return defaultMultiMachineAllocation(machines, draft.device, currentRuns);
-      }
-      return clampResourceAllocation(prev, machines, fallback, currentRuns, draft.device);
-    });
+    setAllocation((prev) =>
+      reconcileAllocationOnComputeRefresh({
+        prev,
+        mode: draft.mode,
+        device: draft.device,
+        allocTouched: allocTouched.current,
+        machines,
+        fallbackDevices: fallback,
+        runs: currentRuns,
+      }),
+    );
     if (!modelTouched.current) setModelConfig(MP.defaultRunModelConfig(ps, cat));
   }, [compute.data, runs.data, runs.loading, draft.device, draft.mode]);
 
@@ -2333,6 +2569,7 @@ function NewCampaignWorkbench({
   };
 
   const resetDraftSessionState = () => {
+    saveGenRef.current += 1;
     activeDraftIdRef.current = "";
     hydratedDraftIdRef.current = "";
     draftDirtyRef.current = false;
@@ -2416,6 +2653,7 @@ function NewCampaignWorkbench({
 
   const onStartRawYamlManual = () => {
     hydratedCloneRef.current = false;
+    resetDraftSessionState();
     const next = { ...INITIAL_DRAFT, mode: "hill_climb" as const, live: draft.live };
     setDraft(next);
     setRawYaml(
@@ -2439,6 +2677,7 @@ function NewCampaignWorkbench({
 
   const onEnterGuided = () => {
     hydratedCloneRef.current = false;
+    resetDraftSessionState();
     setGuidedEntry("guided");
     setSelectedTemplateDetail(null);
     setSelectedTemplateLabel("");
@@ -2454,48 +2693,36 @@ function NewCampaignWorkbench({
     onNavigate("#/campaigns/new?path=guided");
   };
 
-  const onApplyGuidedDraftPatch = (patch: GuidedCampaignDraftPatch) => {
-    const applied = applyGuidedDraftPatch(draft, patch);
-    const parsed = applied.draft;
-    const baseAlloc =
-      parsed.mode === "research"
-        ? {}
-        : compute.data
-          ? defaultMultiMachineAllocation(compute.data.machines, parsed.device, runs.data ?? [])
-          : allocation;
-    const nextAlloc: Api.ResourceAllocation = applied.pools
-      ? { ...baseAlloc, pools: applied.pools }
-      : baseAlloc;
-    const nextExtensions = extractCampaignExtensionsFromYaml(patch.yaml);
-    allocTouched.current = Boolean(applied.pools);
-    setAllocation(nextAlloc);
-    if (applied.parallelism !== undefined) setParallelism(applied.parallelism);
-    setExtensions(nextExtensions);
-    setDraft(parsed);
+  const onApplyGuidedDraftPatch = (patch: GuidedCampaignDraftPatch): GuidedDraftPatchNextState => {
+    const next = computeGuidedDraftPatchState(
+      {
+        draft,
+        allocation,
+        parallelism,
+        modelConfig,
+        providers,
+        catalog,
+        knowledge,
+        gitAuthChoice,
+        machines: compute.data?.machines,
+        runs: runs.data ?? undefined,
+      },
+      patch,
+    );
+    allocTouched.current = next.hasExplicitPools;
+    setAllocation(next.allocation);
+    if (next.parallelismUpdated) setParallelism(next.parallelism);
+    setExtensions(next.extensions);
+    setDraft(next.draft);
     setRawYaml(patch.yaml);
-    setRawYamlMode(applied.useRawYaml);
-    const nextCredChoice =
-      patch.gitCredentialId !== undefined ? patch.gitCredentialId || "auto" : gitAuthChoice;
-    if (patch.gitCredentialId !== undefined) {
-      setGitAuthChoice(nextCredChoice);
+    setRawYamlMode(next.rawYamlMode);
+    if (next.gitAuthChoiceUpdated) {
+      setGitAuthChoice(next.gitAuthChoice);
     }
-    setLastPatchSummary(patch.summary?.trim() || "Draft updated");
+    setLastPatchSummary(next.summaryNote);
     setFormErr("");
-    const yamlForDryRun = applied.useRawYaml
-      ? patch.yaml
-      : applyExtensionsToCampaignYaml(
-          buildStructuredYaml(
-            parsed.repoUrl.trim() ? parsed : { ...parsed, gitMode: "none" },
-            nextAlloc,
-            modelConfig,
-            providers,
-            catalog,
-            knowledge,
-            applied.parallelism ?? parallelism,
-          ),
-          nextExtensions,
-        );
-    runDryRunFor(yamlForDryRun, nextAlloc, parsed.repoUrl, nextCredChoice);
+    runDryRunFor(next.yaml, next.allocation, next.draft.repoUrl, next.gitAuthChoice);
+    return next;
   };
 
   const templateQueryDepsRef = useRef({
@@ -2591,73 +2818,64 @@ function NewCampaignWorkbench({
     }
   };
 
-  const persistActiveDraftNow = (overrides?: {
-    yaml?: string;
-    name?: string;
-    mode?: "hill_climb" | "goal" | "research";
-    repoUrl?: string;
-    guidedSessionId?: string;
-    guidedScopeId?: string;
-    summaryNote?: string;
-    dryRun?: Api.DryRunOut | null;
-  }) => {
+  const persistActiveDraftNow = (overrides?: PersistDraftOverrides) => {
     if (launchedDraftInfoRef.current || pendingDraftHydrationRef.current) return Promise.resolve();
-    const candidateRepo = (overrides?.repoUrl ?? effectiveRepoUrl).trim();
-    const safeRepoUrl =
-      candidateRepo && Api.validateSafeRepoUrl(candidateRepo).ok ? candidateRepo : null;
-    const effectiveDry = overrides?.dryRun !== undefined ? overrides.dryRun : dryRun;
+    const saveGen = saveGenRef.current;
     const currentStep: "guided" | "manual" = step === "manual" ? "manual" : "guided";
 
     const runSave = async () => {
-      if (launchedDraftInfoRef.current || pendingDraftHydrationRef.current) return;
       const prevDraftId = activeDraftIdRef.current;
-      setDraftSaveStatus("saving");
-      const saved = await saveCampaignDraft(client, {
-        ...(prevDraftId ? { draftId: prevDraftId } : {}),
-        name: (overrides?.name ?? draft.name).trim() || "Untitled draft",
-        mode: overrides?.mode ?? draft.mode,
-        entry: currentStep === "manual" ? "manual" : guidedEntry,
-        templateId: selectedTemplateDetail?.id ?? null,
-        blankMode: selectedBlankMode ?? null,
-        repoUrl: safeRepoUrl,
-        device: draft.device || null,
-        gitCredentialId: resolvePinnedGitCredentialId(gitAuthChoice) ?? null,
-        yaml: overrides?.yaml ?? activeYaml,
-        structuredState: {
-          rawYamlMode,
-          device: draft.device,
-          allocation,
-          ...(parallelism ? { parallelism } : {}),
-          ...(hasAnyModelConfig(modelConfig) ? { modelConfig } : {}),
-          ...(extensions ? { extensions } : {}),
-          gitAuthChoice,
-          step: currentStep,
-        },
-        guidedSessionId: overrides?.guidedSessionId ?? (guidedSessionId || null),
-        guidedScopeId: overrides?.guidedScopeId ?? (guidedScopeId || null),
-        ...(effectiveDry ? { lastDryRun: effectiveDry as unknown as Record<string, unknown> } : {}),
-        dryRunValid: effectiveDry ? effectiveDry.valid : null,
-        summaryNote: overrides?.summaryNote ?? (lastPatchSummary || null),
-      });
-      if (saved) {
-        hydratedDraftIdRef.current = saved.draftId;
-        setHydratedDraftId(saved.draftId);
-        activeDraftIdRef.current = saved.draftId;
-        draftDirtyRef.current = false;
-        setActiveDraftId(saved.draftId);
-        setDraftUpdatedAt(saved.updatedAt);
-        setDraftSaveStatus("saved");
-        if (!prevDraftId && typeof window !== "undefined" && window.history?.replaceState) {
-          const nextHash = buildDraftRouteHash(saved.draftId, {
-            path: currentStep === "manual" ? "manual" : undefined,
-          });
-          if (window.location.hash !== nextHash) {
-            window.history.replaceState(null, "", nextHash);
+      await runGuardedDraftSave({
+        saveGen,
+        getSaveGen: () => saveGenRef.current,
+        isBlocked: () => Boolean(launchedDraftInfoRef.current || pendingDraftHydrationRef.current),
+        onStart: () => setDraftSaveStatus("saving"),
+        save: () =>
+          saveCampaignDraft(
+            client,
+            buildCampaignDraftSaveInput(
+              {
+                prevDraftId,
+                draft,
+                effectiveRepoUrl,
+                activeYaml,
+                rawYamlMode,
+                allocation,
+                parallelism,
+                modelConfig,
+                extensions,
+                gitAuthChoice,
+                step,
+                guidedEntry,
+                templateId: selectedTemplateDetail?.id ?? null,
+                blankMode: selectedBlankMode ?? null,
+                guidedSessionId,
+                guidedScopeId,
+                dryRun,
+                lastPatchSummary,
+              },
+              overrides,
+            ),
+          ),
+        onSaved: (saved) => {
+          hydratedDraftIdRef.current = saved.draftId;
+          setHydratedDraftId(saved.draftId);
+          activeDraftIdRef.current = saved.draftId;
+          draftDirtyRef.current = false;
+          setActiveDraftId(saved.draftId);
+          setDraftUpdatedAt(saved.updatedAt);
+          setDraftSaveStatus("saved");
+          if (!prevDraftId && typeof window !== "undefined" && window.history?.replaceState) {
+            const nextHash = buildDraftRouteHash(saved.draftId, {
+              path: currentStep === "manual" ? "manual" : undefined,
+            });
+            if (window.location.hash !== nextHash) {
+              window.history.replaceState(null, "", nextHash);
+            }
           }
-        }
-      } else {
-        setDraftSaveStatus("idle");
-      }
+        },
+        onFailed: () => setDraftSaveStatus("idle"),
+      });
     };
 
     const chained = saveQueueRef.current.then(runSave, runSave);
@@ -2719,6 +2937,7 @@ function NewCampaignWorkbench({
   }, [pendingDraftHydration, step, launchedDraftInfo, draftAutoSaveSignature]);
 
   const onResumeDraft = (summary: CampaignDraftSummary) => {
+    saveGenRef.current += 1;
     hydratedDraftIdRef.current = "";
     setHydratedDraftId("");
     const targetHash = buildDraftRouteHash(summary.draftId, {
@@ -2845,8 +3064,12 @@ function NewCampaignWorkbench({
       return;
     }
     if (needsDevice && !Api.isGpuDevicePool(draft.device) && allocation.pools?.length) {
-      const machines = compute.data?.machines ?? [];
-      for (const m of machines) {
+      const targetMachines = selectCpuPoolValidationMachines({
+        machines: compute.data?.machines ?? [],
+        allocation,
+        device: draft.device,
+      });
+      for (const m of targetMachines) {
         const cpuCheck = Api.validateMachineCpuPools(allocation.pools, m, { mode: draft.mode });
         if (cpuCheck.errors.length > 0) {
           setFormErr(cpuCheck.errors[0] ?? "Fix CPU core pinning errors before launching.");
@@ -2870,15 +3093,18 @@ function NewCampaignWorkbench({
         ...(readableIds.length > 0 ? { readableCollectionIds: readableIds } : {}),
         ...(launchDraftId ? { draftId: launchDraftId } : {}),
       });
+      const defaultAlloc = defaultMultiMachineAllocation(
+        compute.data?.machines ?? [],
+        draft.device,
+        runs.data ?? [],
+      );
       const resources = !needsDevice
         ? {}
         : Api.getMachineAllocations(allocation).length > 0
           ? allocation
-          : defaultMultiMachineAllocation(
-              compute.data?.machines ?? [],
-              draft.device,
-              runs.data ?? [],
-            );
+          : allocation.pools?.length
+            ? { ...defaultAlloc, pools: allocation.pools }
+            : defaultAlloc;
       const hasModels = hasAnyModelConfig(modelConfig);
       if (modelConfig.default?.providerId && modelConfig.default?.modelId) {
         MP.recordRecentModel(modelConfig.default.providerId, modelConfig.default.modelId);
@@ -2904,6 +3130,7 @@ function NewCampaignWorkbench({
         ...(briefText ? { briefingText: briefText } : {}),
         ...(launchDraftId ? { draftId: launchDraftId } : {}),
       });
+      saveGenRef.current += 1;
       draftDirtyRef.current = false;
       activeDraftIdRef.current = "";
       setActiveDraftId("");
@@ -3027,12 +3254,19 @@ function NewCampaignWorkbench({
     },
     onApplyDraftPatch: (patch) => {
       draftDirtyRef.current = true;
-      onApplyGuidedDraftPatch(patch);
+      const next = onApplyGuidedDraftPatch(patch);
       void persistActiveDraftNow({
-        yaml: patch.yaml,
-        ...(patch.name ? { name: patch.name } : {}),
-        ...(patch.repoUrl ? { repoUrl: patch.repoUrl } : {}),
-        ...(patch.summary ? { summaryNote: patch.summary } : {}),
+        yaml: next.yaml,
+        name: next.draft.name,
+        mode: next.draft.mode,
+        device: next.draft.device,
+        repoUrl: next.draft.repoUrl,
+        allocation: next.allocation,
+        parallelism: next.parallelism,
+        extensions: next.extensions,
+        rawYamlMode: next.rawYamlMode,
+        gitAuthChoice: next.gitAuthChoice,
+        summaryNote: next.summaryNote,
       });
     },
     onRunDryRun: onDry,

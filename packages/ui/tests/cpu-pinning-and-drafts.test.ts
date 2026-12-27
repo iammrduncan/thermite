@@ -5,10 +5,12 @@ import { after, before, describe, it } from "node:test";
 import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createThermiteClient } from "@thermite/core/client";
 import type { CpuTopology } from "@thermite/core/machine";
-import { createElement } from "react";
+import { validateMachineCpuPools } from "@thermite/core/machine";
+import { type ComponentType, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer, type ViteDevServer } from "vite";
 import * as ThermyUiClient from "../../control/src/plugins/thermy/ui/client.mjs";
+import type * as FieldMod from "../../design-system/src/parts/field.tsx";
 import type * as AppMod from "../src/App.tsx";
 import type * as ApiMod from "../src/app/api.ts";
 import type * as CampaignsViewMod from "../src/app/CampaignsView.tsx";
@@ -69,13 +71,15 @@ function makeHybridTopology(opts?: {
 function makeHybridCpuMachine(opts?: {
   machineId?: string;
   name?: string;
+  status?: ApiMod.MachineSummary["status"];
   cpusetEnforceable?: boolean;
+  cpusetMethod?: "cgroup_cpuset" | "taskset" | "none";
   cpusetDetail?: string;
 }): ApiMod.MachineSummary {
   return {
     machineId: opts?.machineId ?? "mach_cpu_hybrid",
     name: opts?.name ?? "cpu-bench-01",
-    status: "online",
+    status: opts?.status ?? "online",
     wallPlugin: "wall-container",
     wallVersion: "1.0.0",
     wallPassed: true,
@@ -89,6 +93,7 @@ function makeHybridCpuMachine(opts?: {
         capabilities: ["cpu", "x64"],
         cpuTopology: makeHybridTopology({
           cpusetEnforceable: opts?.cpusetEnforceable,
+          cpusetMethod: opts?.cpusetMethod,
           cpusetDetail: opts?.cpusetDetail,
         }),
       },
@@ -108,6 +113,7 @@ describe("M4 UI — Multi-pool CPU pinning, 3A/1A/4A/2A contracts, YAML round-tr
   let draftsMod: typeof CampaignDraftsMod;
   let campaignsMod: typeof CampaignsViewMod;
   let runConfigErrorsMod: typeof RunConfigErrorsMod;
+  let fieldMod: typeof FieldMod;
 
   before(async () => {
     vite = await createServer({
@@ -133,6 +139,9 @@ describe("M4 UI — Multi-pool CPU pinning, 3A/1A/4A/2A contracts, YAML round-tr
     runConfigErrorsMod = (await vite.ssrLoadModule(
       "/src/app/run-config-errors.ts",
     )) as typeof RunConfigErrorsMod;
+    fieldMod = (await vite.ssrLoadModule(
+      resolve(UI_ROOT, "../design-system/src/parts/field.tsx"),
+    )) as typeof FieldMod;
   });
 
   after(async () => {
@@ -700,5 +709,485 @@ describe("M4 UI — Multi-pool CPU pinning, 3A/1A/4A/2A contracts, YAML round-tr
     assert.match(skillMd, /cpuCoreClass: p_core/);
     assert.match(skillMd, /cpuSmtPolicy: one_thread_per_core/);
     assert.match(skillMd, /cpusetEnforceable/);
+  });
+
+  it("persists post-patch guided draft mode/device/allocation/parallelism/extensions and aborts stale save generations after reset (#13)", async () => {
+    const hybrid = makeHybridCpuMachine();
+    const patchedYaml = [
+      "name: microgpt-goal-pinned",
+      "mode: goal",
+      "device: cpu",
+      "repo: https://github.com/example/microgpt",
+      "build: cc -O3 src/train.c -o build/train",
+      "run: ./build/train --verify",
+      "goals:",
+      "  - name: pass-suite",
+      "    check: ./build/train --check",
+      "resources:",
+      "  pools:",
+      "    - poolId: worker-p",
+      "      role: worker",
+      "      machineId: mach_cpu_hybrid",
+      "      gpuShare: 0",
+      "      cpuCores: 4",
+      "      cpuCoreClass: p_core",
+      "      cpuSmtPolicy: one_thread_per_core",
+      '      cpuSet: "0,2,4,6"',
+      "parallelism:",
+      "  workerLanes: 2",
+      "  judgeConcurrency: 1",
+      "extensions:",
+      "  web:",
+      "    enabled: true",
+      "    inheritWorkspaceDefaults: false",
+    ].join("\n");
+
+    const prePatchDraft: CampaignDraftMod.StructuredDraft = {
+      ...draftMod.INITIAL_DRAFT,
+      name: "stale-hill-climb",
+      mode: "hill_climb",
+      device: "cuda",
+      repoUrl: "https://github.com/example/old-repo",
+    };
+
+    const next = campaignsMod.computeGuidedDraftPatchState(
+      {
+        draft: prePatchDraft,
+        allocation: {},
+        parallelism: undefined,
+        modelConfig: {},
+        providers: [],
+        catalog: undefined,
+        knowledge: draftMod.EMPTY_KNOWLEDGE,
+        gitAuthChoice: "auto",
+        machines: [hybrid],
+        runs: [],
+      },
+      {
+        yaml: patchedYaml,
+        gitCredentialId: "gcred_pinned_1",
+        summary: "Switched to goal mode with P-core pinning",
+      },
+    );
+
+    const saveInput = campaignsMod.buildCampaignDraftSaveInput(
+      {
+        draft: prePatchDraft,
+        effectiveRepoUrl: prePatchDraft.repoUrl,
+        activeYaml: "name: stale-hill-climb\nmode: hill_climb\n",
+        rawYamlMode: false,
+        allocation: {},
+        parallelism: undefined,
+        modelConfig: {},
+        extensions: undefined,
+        gitAuthChoice: "auto",
+        step: "guided",
+        guidedEntry: "guided",
+        guidedSessionId: "sess_1",
+        guidedScopeId: "scope_1",
+        dryRun: null,
+        lastPatchSummary: "",
+      },
+      {
+        yaml: next.yaml,
+        name: next.draft.name,
+        mode: next.draft.mode,
+        device: next.draft.device,
+        repoUrl: next.draft.repoUrl,
+        allocation: next.allocation,
+        parallelism: next.parallelism,
+        extensions: next.extensions,
+        rawYamlMode: next.rawYamlMode,
+        gitAuthChoice: next.gitAuthChoice,
+        summaryNote: next.summaryNote,
+      },
+    );
+
+    // Persisted payload must carry fresh post-patch fields rather than stale pre-patch React state
+    assert.equal(saveInput.name, "microgpt-goal-pinned");
+    assert.equal(saveInput.mode, "goal");
+    assert.equal(saveInput.device, "cpu");
+    assert.equal(saveInput.repoUrl, "https://github.com/example/microgpt");
+    assert.equal(saveInput.gitCredentialId, "gcred_pinned_1");
+    assert.equal(saveInput.summaryNote, "Switched to goal mode with P-core pinning");
+    const ss = draftsMod.parseDraftStructuredState(saveInput.structuredState);
+    assert.equal(ss.device, "cpu");
+    assert.equal(ss.rawYamlMode, false);
+    assert.equal(ss.allocation?.pools?.length, 1);
+    assert.equal(ss.allocation?.pools?.[0]?.cpuSet, "0,2,4,6");
+    assert.equal(ss.allocation?.machines?.[0]?.machineId, "mach_cpu_hybrid");
+    assert.equal(ss.parallelism?.workerLanes, 2);
+    assert.equal(ss.extensions?.web?.enabled, true);
+    assert.equal(ss.gitAuthChoice, "gcred_pinned_1");
+
+    // Complex limits YAML sets rawYamlMode: true in persisted structuredState
+    const rawNext = campaignsMod.computeGuidedDraftPatchState(
+      {
+        draft: prePatchDraft,
+        allocation: {},
+        parallelism: undefined,
+        modelConfig: {},
+        providers: [],
+        catalog: undefined,
+        knowledge: draftMod.EMPTY_KNOWLEDGE,
+        gitAuthChoice: "auto",
+        machines: [hybrid],
+        runs: [],
+      },
+      {
+        yaml: "name: raw-limits\nmode: hill_climb\ndevice: cpu\nrun: ./bench\nlimits:\n  maxFailedAttempts: 3\n",
+      },
+    );
+    const rawSaveInput = campaignsMod.buildCampaignDraftSaveInput(
+      {
+        draft: prePatchDraft,
+        effectiveRepoUrl: prePatchDraft.repoUrl,
+        activeYaml: "",
+        rawYamlMode: false,
+        allocation: {},
+        modelConfig: {},
+        gitAuthChoice: "auto",
+        step: "guided",
+        guidedEntry: "guided",
+        guidedSessionId: "",
+        guidedScopeId: "",
+        dryRun: null,
+        lastPatchSummary: "",
+      },
+      {
+        yaml: rawNext.yaml,
+        name: rawNext.draft.name,
+        mode: rawNext.draft.mode,
+        device: rawNext.draft.device,
+        repoUrl: rawNext.draft.repoUrl,
+        allocation: rawNext.allocation,
+        parallelism: rawNext.parallelism,
+        extensions: rawNext.extensions,
+        rawYamlMode: rawNext.rawYamlMode,
+        gitAuthChoice: rawNext.gitAuthChoice,
+        summaryNote: rawNext.summaryNote,
+      },
+    );
+    assert.equal(
+      draftsMod.parseDraftStructuredState(rawSaveInput.structuredState).rawYamlMode,
+      true,
+    );
+
+    // Save generation guard: in-flight save whose generation is superseded by reset/switch must abort cleanly
+    let saveGen = 1;
+    let resolveDeferred: ((val: ApiMod.CampaignDraftDetail | null) => void) | undefined;
+    const deferred = new Promise<ApiMod.CampaignDraftDetail | null>((res) => {
+      resolveDeferred = res;
+    });
+    let started = 0;
+    let savedDraftId = "";
+    let failed = 0;
+    const inFlight = campaignsMod.runGuardedDraftSave({
+      saveGen,
+      getSaveGen: () => saveGen,
+      isBlocked: () => false,
+      save: () => deferred,
+      onStart: () => {
+        started += 1;
+      },
+      onSaved: (saved) => {
+        savedDraftId = saved.draftId;
+      },
+      onFailed: () => {
+        failed += 1;
+      },
+    });
+    assert.equal(started, 1);
+
+    // User resets/switches draft before save resolves
+    saveGen += 1;
+    resolveDeferred?.({
+      draftId: "draft_stale_99",
+      name: "stale",
+      mode: "hill_climb",
+      entry: "guided",
+      status: "draft",
+      templateId: null,
+      blankMode: null,
+      repoUrl: null,
+      device: "cpu",
+      gitCredentialId: null,
+      yaml: "name: stale\nmode: hill_climb\n",
+      structuredState: {},
+      guidedSessionId: null,
+      guidedScopeId: null,
+      lastDryRun: null,
+      dryRunValid: null,
+      summaryNote: null,
+      launchedRunId: null,
+      createdAt: "2026-12-27T00:00:00Z",
+      updatedAt: "2026-12-27T00:00:00Z",
+    });
+    const staleResult = await inFlight;
+    assert.equal(staleResult, false);
+    assert.equal(
+      savedDraftId,
+      "",
+      "Stale in-flight save must not mutate activeDraftId after reset",
+    );
+    assert.equal(failed, 0);
+
+    // Queued save whose generation is already stale must never invoke save()
+    let staleSaveInvoked = false;
+    const preAborted = await campaignsMod.runGuardedDraftSave({
+      saveGen: 1,
+      getSaveGen: () => saveGen,
+      isBlocked: () => false,
+      save: async () => {
+        staleSaveInvoked = true;
+        return null;
+      },
+      onStart: () => {
+        started += 1;
+      },
+      onSaved: (saved) => {
+        savedDraftId = saved.draftId;
+      },
+      onFailed: () => {
+        failed += 1;
+      },
+    });
+    assert.equal(preAborted, false);
+    assert.equal(staleSaveInvoked, false);
+
+    // Matching generation commits normally
+    const okResult = await campaignsMod.runGuardedDraftSave({
+      saveGen,
+      getSaveGen: () => saveGen,
+      isBlocked: () => false,
+      save: async () => ({
+        draftId: "draft_fresh_2",
+        name: "fresh",
+        mode: "goal",
+        entry: "guided",
+        status: "draft",
+        templateId: null,
+        blankMode: null,
+        repoUrl: null,
+        device: "cpu",
+        gitCredentialId: null,
+        yaml: "name: fresh\nmode: goal\n",
+        structuredState: {},
+        guidedSessionId: null,
+        guidedScopeId: null,
+        lastDryRun: null,
+        dryRunValid: null,
+        summaryNote: null,
+        launchedRunId: null,
+        createdAt: "2026-12-27T00:00:00Z",
+        updatedAt: "2026-12-27T00:00:00Z",
+      }),
+      onStart: () => {
+        started += 1;
+      },
+      onSaved: (saved) => {
+        savedDraftId = saved.draftId;
+      },
+      onFailed: () => {
+        failed += 1;
+      },
+    });
+    assert.equal(okResult, true);
+    assert.equal(savedDraftId, "draft_fresh_2");
+  });
+
+  it("preserves explicit CPU pools across compute refresh fallback and scopes submit CPU validation to target machines (#14)", () => {
+    const onlineGood = makeHybridCpuMachine({
+      machineId: "mach_good",
+      name: "cpu-good",
+      status: "online",
+      cpusetEnforceable: true,
+    });
+    const offlineBad = makeHybridCpuMachine({
+      machineId: "mach_offline_bad",
+      name: "offline-box",
+      status: "offline",
+      cpusetEnforceable: false,
+      cpusetDetail: "offline host cannot pin",
+    });
+    const onlineUnattachedBad = makeHybridCpuMachine({
+      machineId: "mach_unattached_bad",
+      name: "rootless-other",
+      status: "online",
+      cpusetEnforceable: false,
+      cpusetDetail: "cgroup v2 cpuset not delegated",
+    });
+
+    const explicitPools: ApiMod.ResourcePoolEntry[] = [
+      {
+        poolId: "worker-p",
+        role: "worker",
+        machineId: "mach_good",
+        gpuShare: 0,
+        cpuCores: 4,
+        cpuCoreClass: "p_core",
+        cpuSmtPolicy: "one_thread_per_core",
+        cpuSet: "0,2,4,6",
+      },
+    ];
+
+    const unscopedPinnedPools: ApiMod.ResourcePoolEntry[] = [
+      {
+        poolId: "judge-p",
+        role: "judge",
+        gpuShare: 0,
+        cpuCores: 2,
+        cpuCoreClass: "p_core",
+        cpuSmtPolicy: "one_thread_per_core",
+        cpuSet: "0,2",
+      },
+    ];
+
+    // Unscoped hydrated/YAML pools without machines[] hit !hasMatching fallback and preserve pools
+    const reconciledUnscoped = campaignsMod.reconcileAllocationOnComputeRefresh({
+      prev: { pools: unscopedPinnedPools },
+      mode: "hill_climb",
+      device: "cpu",
+      allocTouched: true,
+      machines: [onlineGood],
+      runs: [],
+    });
+    assert.equal(reconciledUnscoped.machines?.length, 1);
+    assert.equal(reconciledUnscoped.machines?.[0]?.machineId, "mach_good");
+    assert.deepEqual(reconciledUnscoped.pools, unscopedPinnedPools);
+
+    // Stale offline attached machine hits !hasMatching fallback to online host while preserving explicit pools
+    const reconciledOfflineFallback = campaignsMod.reconcileAllocationOnComputeRefresh({
+      prev: {
+        machines: [{ machineId: "mach_offline_bad", cpuCores: 4 }],
+        pools: explicitPools,
+      },
+      mode: "hill_climb",
+      device: "cpu",
+      allocTouched: true,
+      machines: [onlineGood, offlineBad],
+      runs: [],
+    });
+    assert.equal(reconciledOfflineFallback.machines?.length, 1);
+    assert.equal(reconciledOfflineFallback.machines?.[0]?.machineId, "mach_good");
+    assert.deepEqual(reconciledOfflineFallback.pools, explicitPools);
+
+    // Research mode clears allocation completely
+    const researchReconciled = campaignsMod.reconcileAllocationOnComputeRefresh({
+      prev: { pools: explicitPools, machines: [{ machineId: "mach_good", cpuCores: 4 }] },
+      mode: "research",
+      device: "cpu",
+      allocTouched: true,
+      machines: [onlineGood],
+      runs: [],
+    });
+    assert.deepEqual(researchReconciled, {});
+
+    // Scoped submit validation: unscoped pinned pool attached to onlineGood must ignore offlineBad & onlineUnattachedBad
+    const allMachines = [onlineGood, offlineBad, onlineUnattachedBad];
+    const attachedTargets = campaignsMod.selectCpuPoolValidationMachines({
+      machines: allMachines,
+      allocation: {
+        machines: [{ machineId: "mach_good", cpuCores: 8 }],
+        pools: unscopedPinnedPools,
+      },
+      device: "cpu",
+    });
+    assert.deepEqual(
+      attachedTargets.map((m) => m.machineId),
+      ["mach_good"],
+    );
+    for (const m of attachedTargets) {
+      assert.deepEqual(
+        validateMachineCpuPools(unscopedPinnedPools, m, { mode: "hill_climb" }).errors,
+        [],
+      );
+    }
+    // Confirm the unattached host would indeed fail if mistakenly validated
+    assert.ok(
+      validateMachineCpuPools(unscopedPinnedPools, onlineUnattachedBad, { mode: "hill_climb" })
+        .errors.length > 0,
+    );
+
+    // Pool-referenced machineId scopes validation even without explicit machines[]
+    const poolScopedTargets = campaignsMod.selectCpuPoolValidationMachines({
+      machines: allMachines,
+      allocation: { pools: explicitPools },
+      device: "cpu",
+    });
+    assert.deepEqual(
+      poolScopedTargets.map((m) => m.machineId),
+      ["mach_good"],
+    );
+
+    // Without explicit attachment or pool machineId, falls back to online matching-device machines (excluding offline)
+    const fallbackTargets = campaignsMod.selectCpuPoolValidationMachines({
+      machines: allMachines,
+      allocation: { pools: unscopedPinnedPools },
+      device: "cpu",
+    });
+    assert.deepEqual(
+      fallbackTargets.map((m) => m.machineId),
+      ["mach_good", "mach_unattached_bad"],
+    );
+  });
+
+  it("keeps Fold open when defaultOpen flips true -> false and labels taskset pinning honestly (#15)", () => {
+    // Initial SSR respects defaultOpen
+    const FoldCmp = fieldMod.Fold as ComponentType<{ title?: string; defaultOpen?: boolean }>;
+    const closedHtml = renderToStaticMarkup(
+      createElement(FoldCmp, { title: "Advanced", defaultOpen: false }, "Body"),
+    );
+    assert.match(closedHtml, /<details class="group border-y">/);
+    assert.doesNotMatch(closedHtml, /<details open=/);
+
+    const openHtml = renderToStaticMarkup(
+      createElement(FoldCmp, { title: "Advanced", defaultOpen: true }, "Body"),
+    );
+    assert.match(openHtml, /<details open="" class="group border-y">/);
+
+    // One-way transition: false -> true opens, true -> false never slams shut mid-edit
+    assert.equal(fieldMod.resolveFoldOpen(false, true), true);
+    assert.equal(fieldMod.resolveFoldOpen(true, false), true);
+    assert.equal(fieldMod.resolveFoldOpen(false, false), false);
+    assert.equal(fieldMod.resolveFoldOpen(true, true), true);
+
+    // Verify Fold wires local open state + one-way effect + onToggle (not stateless open={defaultOpen || undefined})
+    const fieldSrc = readFileSync(resolve(UI_ROOT, "../design-system/src/parts/field.tsx"), "utf8");
+    assert.doesNotMatch(fieldSrc, /open=\{defaultOpen \|\| undefined\}/);
+    assert.match(fieldSrc, /useState\(Boolean\(defaultOpen\)\)/);
+    assert.match(fieldSrc, /onToggle=\{\(e\) => setOpen\(e\.currentTarget\.open\)\}/);
+
+    // Taskset runner renders "Pin (taskset)" instead of hardcoded "Pin (--cpuset-cpus)"
+    const tasksetMachine = makeHybridCpuMachine({
+      machineId: "mach_taskset",
+      name: "cpu-taskset-01",
+      cpusetEnforceable: true,
+      cpusetMethod: "taskset",
+    });
+    const tasksetPool: ApiMod.ResourcePoolEntry = {
+      poolId: "worker-ts",
+      role: "worker",
+      machineId: "mach_taskset",
+      gpuShare: 0,
+      cpuCores: 2,
+      cpuCoreClass: "p_core",
+      cpuSmtPolicy: "one_thread_per_core",
+      cpuSet: "0,2",
+    };
+    const tasksetHtml = renderToStaticMarkup(
+      createElement(pickerMod.ResourceAllocationPicker, {
+        multiMachine: true,
+        mode: "hill_climb",
+        targetDevice: "cpu",
+        machines: [tasksetMachine],
+        runs: [],
+        value: { pools: [tasksetPool] },
+        pools: [tasksetPool],
+        onChange: () => {},
+      }),
+    );
+    assert.match(tasksetHtml, /Pin \(<span class="font-mono">taskset<\/span>\)/);
+    assert.match(tasksetHtml, /data-testid="cpu-pin-cap-badge-mach_taskset"[^>]*>taskset</);
   });
 });

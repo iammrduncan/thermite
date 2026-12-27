@@ -1,5 +1,5 @@
 import { ChevronRightIcon } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useState } from "react";
 import { cn } from "../lib/utils.ts";
 import { Input } from "../primitives/input.tsx";
 import { NativeSelect } from "../primitives/native-select.tsx";
@@ -137,6 +137,11 @@ export function Segmented<T extends string>({
   );
 }
 
+/** One-way Fold open transition: auto-opens when `defaultOpen` becomes true, never forces shut on false. */
+export function resolveFoldOpen(currentOpen: boolean, defaultOpen: boolean): boolean {
+  return defaultOpen ? true : currentOpen;
+}
+
 /** A collapsible section closed by default, e.g. Advanced form options or example code. */
 export function Fold({
   title = "Advanced",
@@ -147,8 +152,12 @@ export function Fold({
   defaultOpen?: boolean;
   children: ReactNode;
 }) {
+  const [open, setOpen] = useState(Boolean(defaultOpen));
+  useEffect(() => {
+    setOpen((prev) => resolveFoldOpen(prev, Boolean(defaultOpen)));
+  }, [defaultOpen]);
   return (
-    <details open={defaultOpen || undefined} className="group border-y">
+    <details open={open} onToggle={(e) => setOpen(e.currentTarget.open)} className="group border-y">
       <summary className="flex min-h-14 cursor-pointer list-none items-center gap-2 font-semibold outline-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
         <ChevronRightIcon
           className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-90"

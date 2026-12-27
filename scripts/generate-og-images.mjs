@@ -206,6 +206,7 @@ function renderFlameMark(x, y, size, idPrefix) {
  *   footerRight: string;
  *   apiMeta?: { method: string; path: string; actionName: string; scope?: string };
  *   pluginMeta?: { tierLabel: string; license: string; kind: string };
+ *   pricingMeta?: { ossPluginCount: number };
  *   docSection?: string;
  * }} OgCardSpec
  */
@@ -358,6 +359,9 @@ function renderRightVisual(spec) {
   }
 
   if (spec.family === "pricing") {
+    const ossPluginsLine = spec.pricingMeta?.ossPluginCount
+      ? `Apache-2.0 · Core + ${spec.pricingMeta.ossPluginCount} plugins`
+      : "Apache-2.0 · Core + OSS plugins";
     return `
       <g>
         <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="#f7f9fc" stroke="#dce4ef" stroke-width="1.5" />
@@ -365,7 +369,7 @@ function renderRightVisual(spec) {
         <line x1="${x + 22}" y1="${y + 52}" x2="${x + w - 22}" y2="${y + 52}" stroke="#dce4ef" stroke-width="1" />
         <rect x="${x + 22}" y="${y + 72}" width="268" height="62" rx="8" fill="#ffffff" stroke="#0c5db9" stroke-width="1.8" />
         <text x="${x + 38}" y="${y + 98}" fill="#0c5db9" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="15" font-weight="700">Open Source · Free</text>
-        <text x="${x + 38}" y="${y + 120}" fill="#4b5a72" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="13">Apache-2.0 · Core + 20 plugins</text>
+        <text x="${x + 38}" y="${y + 120}" fill="#4b5a72" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="13">${escXml(ossPluginsLine)}</text>
         <rect x="${x + 22}" y="${y + 148}" width="268" height="62" rx="8" fill="#ffffff" stroke="#dce4ef" stroke-width="1.5" />
         <text x="${x + 38}" y="${y + 174}" fill="#0b1220" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="15" font-weight="700">Pro · Self-hosted plugins</text>
         <text x="${x + 38}" y="${y + 196}" fill="#4b5a72" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="13">Teams under $10M revenue</text>
@@ -525,6 +529,9 @@ function buildCardSpec(htmlRelPath, ctx, meta) {
   }
 
   if (route === "/pricing/") {
+    const ossPluginCount = [...ctx.pluginsBySlug.values()].filter(
+      (p) => p.tier !== "pro" && p.tier !== "enterprise",
+    ).length;
     return {
       route,
       title: meta.title,
@@ -535,6 +542,7 @@ function buildCardSpec(htmlRelPath, ctx, meta) {
       family: "pricing",
       versionLabel: ctx.versionLabel,
       footerRight: `${ctx.versionLabel} · Apache-2.0 Core`,
+      pricingMeta: { ossPluginCount },
     };
   }
 
@@ -570,7 +578,7 @@ function buildCardSpec(htmlRelPath, ctx, meta) {
     const slug = route.replace(/^\/plugins\/|\/$/g, "");
     const plugin = slug ? ctx.pluginsBySlug.get(slug) : undefined;
     const tierLabel = !plugin
-      ? "26 Plugins"
+      ? `${ctx.pluginsBySlug.size} Plugins`
       : plugin.bundled
         ? "Bundled Core"
         : plugin.tier === "pro"
@@ -633,7 +641,11 @@ function buildCardSpec(htmlRelPath, ctx, meta) {
       apiMeta: {
         method: isCli ? "CLI" : isAuth ? "AUTH" : "API",
         path: isCli ? "thermite <command>" : isAuth ? "/v1/* · /mcp · SSE" : "/v1/openapi.json",
-        actionName: isCli ? "thermite join / run" : isAuth ? "PolicyGrant" : "146 live actions",
+        actionName: isCli
+          ? "thermite join / run"
+          : isAuth
+            ? "PolicyGrant"
+            : `${ctx.apiByRoute.size} live actions`,
       },
     };
   }

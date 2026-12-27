@@ -1437,7 +1437,11 @@ function CpuPinPoolRow({
 
         <div className="flex flex-col gap-1">
           <label htmlFor={`${rowId}-cpuset`} className="text-[11px] font-medium text-quiet">
-            Pin (<span className="font-mono">--cpuset-cpus</span>)
+            Pin (
+            <span className="font-mono">
+              {topo?.cpusetMethod === "taskset" ? "taskset" : "--cpuset-cpus"}
+            </span>
+            )
           </label>
           <P.Input
             id={`${rowId}-cpuset`}

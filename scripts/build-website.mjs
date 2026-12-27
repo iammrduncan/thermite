@@ -72,7 +72,7 @@ const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "..");
 export const THERMITE_REPO_REF = process.env.THERMITE_REPO_REF?.trim() || "main";
 const GITHUB_REPO_URL = "https://github.com/iammrduncan/thermite";
 
-/** All 146 default-on actions documented on the public Website API surface (90 Core + 56 Bundled). */
+/** All default-on actions documented on the public Website API surface (Core + Bundled). */
 export const ALL_WEBSITE_API_ACTIONS = /** @type {readonly ActionDef[]} */ ([
   ...CORE_ACTIONS,
   ...BUNDLED_PLUGIN_ACTION_SPECS,
@@ -1906,14 +1906,14 @@ function generateApiPages(apiDir, catalog) {
     },
   );
 
-  // 2. `/api/index.md` — concise overview + grouped index for all 146 default-on actions
+  // 2. `/api/index.md` — concise overview + grouped index for all default-on actions
   /** @type {string[]} */
   const overview = [
     `Use the same **${summary.totalActions} default-on actions** (${coreCount} Core + ${bundledCount} Bundled Control Plugin actions) across REST (\`/v1/*\`), policy-filtered Streamable HTTP MCP (\`POST /mcp\`), and the \`thermite\` CLI. Control also serves its live catalog (including any installed external plugins) at \`/v1/catalog.json\`, its OpenAPI 3.1 schema at \`/v1/openapi.json\`, and an interactive Try-It Portal at \`/docs\`.`,
     [
       "- [Authentication & Protocols](/api/authentication-and-protocols/) — Bearer tokens vs. session cookies, error codes, cursor pagination, Live SSE (`/v1/runs/:runId/live` & `/v1/logs/live`), Streamable HTTP MCP, and special non-action routes",
       "- [CLI & Host Commands](/api/cli/) — ergonomic CLI workflows, dynamic `thermite plugin` dispatch, and host lifecycle commands",
-      "- [OpenAPI 3.1 JSON](/api/openapi.json) — static OpenAPI spec for all 146 default-on actions",
+      `- [OpenAPI 3.1 JSON](/api/openapi.json) — static OpenAPI spec for all ${summary.totalActions} default-on actions`,
       "- [API Catalog JSON](/api/catalog.json) — static catalog with sanitized schemas, examples, and `PolicyGrant` coverage",
     ].join("\n"),
     "## Quick start: create a campaign and start a run",
@@ -1989,8 +1989,7 @@ function generateApiPages(apiDir, catalog) {
   );
 
   page("index", "REST, MCP and CLI", overview, {
-    description:
-      "Complete REST, Streamable HTTP MCP, and CLI reference for all 146 default-on Thermite Core and Bundled Plugin actions.",
+    description: `Complete REST, Streamable HTTP MCP, and CLI reference for all ${summary.totalActions} default-on Thermite Core and Bundled Plugin actions.`,
     sidebar: { label: "Overview", order: 0 },
   });
 
@@ -2219,7 +2218,7 @@ function extractH2Headings(markdown) {
 /**
  * Generates a compact `out/llms-small.txt` (< 150 KiB) combining full core onboarding/architecture
  * docs, a complete structured outline of every `/docs/` guide with `.md` links, the Auth/Protocols
- * and CLI guides, and a compact 146-action `/api/` index — while leaving `out/llms-full.txt`,
+ * and CLI guides, and a compact `/api/` action index — while leaving `out/llms-full.txt`,
  * `out/_llms-txt/docs.txt`, and `out/_llms-txt/api.txt` complete.
  * @param {string} repoDir
  * @param {string} outDir
@@ -2293,7 +2292,7 @@ function writeCompactLlmsSmall(repoDir, outDir, catalog) {
     parts.push(`# ${heading} (${url})\n\n${stripForCompactLlms(readFileSync(file, "utf8"))}`);
   }
 
-  // 4. Compact 146-action API index (Core + Bundled Plugins)
+  // 4. Compact API action index (Core + Bundled Plugins)
   const apiIndexLines = [
     `# API Action Index (${catalog.summary.totalActions} Default-On Actions — /api/)`,
     "Fetch `/api/<group>/<action>.md` for parameter tables, `curl`/CLI/MCP examples, and response schemas, or `/api/openapi.json` & `/api/catalog.json` for machine-readable specs.",

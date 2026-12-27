@@ -112,6 +112,38 @@ async function settle(page, extraMs = 350) {
   if (extraMs > 0) await sleep(extraMs);
 }
 
+/** @param {Page} page @param {string} targetId @param {string} [scopeSelector] */
+async function waitChartPaint(page, targetId, scopeSelector = "") {
+  try {
+    await page.waitForFunction(
+      (selector) => {
+        const g = /** @type {any} */ (globalThis);
+        const root = selector ? g.document.querySelector(selector) : g.document;
+        if (!root) return false;
+        const hasCanvas = Array.from(root.querySelectorAll("canvas")).some(
+          (/** @type {any} */ c) =>
+            c.width > 0 && c.height > 0 && c.getBoundingClientRect().width > 20,
+        );
+        if (hasCanvas) return true;
+        return Array.from(root.querySelectorAll("svg")).some((/** @type {any} */ svg) => {
+          const rect = svg.getBoundingClientRect();
+          return (
+            rect.width > 80 &&
+            rect.height > 60 &&
+            svg.querySelector("path, circle, polyline, line") !== null
+          );
+        });
+      },
+      scopeSelector,
+      { timeout: 15_000 },
+    );
+  } catch (err) {
+    throw new Error(
+      `[${targetId}] Timed out waiting for chart (<canvas> or <svg>) paint: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 /** @param {Page} page @param {string} targetId */
 async function waitCanvas(page, targetId) {
   try {
@@ -432,7 +464,7 @@ const TARGETS = [
         `${env.devBaseUrl}/#/runs/${encodeURIComponent(env.demo.seedIds.runId ?? "")}`,
       );
       await waitId(page, "summary-hill-climb");
-      await waitCanvas(page, "run-summary-hillclimb");
+      await waitChartPaint(page, "run-summary-hillclimb", '[data-testid="summary-hill-climb"]');
       await settle(page);
     },
   },
