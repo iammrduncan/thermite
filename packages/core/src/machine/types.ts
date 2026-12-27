@@ -496,7 +496,20 @@ export type CampaignRuntimeSpec = R<{
   hostEnvAllowlist?: Strs;
   buildCache?: CampaignBuildCacheSpec;
 }>;
-type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
+export type VerifiedCitationRecord = R<{
+  sourceId: string;
+  url: string;
+  title: string;
+  quote: string;
+  claim?: string;
+}>;
+type Round = {
+  decision: ResearchDecision;
+  certainty: Certainty;
+  summary: string;
+  verifiedCitations?: readonly VerifiedCitationRecord[];
+  rejectedCitationsCount?: number;
+};
 export type ResearchRoundEntry = R<Round & { recordedAt: number }>;
 export type ResearchQuestionSpec = R<{
   id: string;

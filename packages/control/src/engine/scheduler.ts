@@ -30,7 +30,6 @@ import {
   type WorktreeManager,
 } from "../walls/index.ts";
 import {
-  appendExtensionPrompt,
   extractSafeManifestMeta,
   type GetAgentExtensionApprovalsFn,
   type GetCampaignExtensionsFn,
@@ -709,6 +708,7 @@ export type ResearchLaneRequest = R<
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
     campaignExtensions?: P.CampaignExtensions;
+    onCitation?: (citation: Res.ResearchCitation, hypothesisId: string) => void;
     shouldStop?: () => Promise<boolean> | boolean;
   } & EpochProv
 >;
@@ -824,6 +824,155 @@ export function scheduleInterleavedBlocks(count: number): BlockOrder[] {
     throw new ThermiteError("VALIDATION_ERROR", `Block count must be positive: ${count}`);
   return Array.from({ length: count }, (_, i) => (i % 2 === 0 ? "AB" : "BA"));
 }
+export const MAX_CONTROL_INSTRUCTIONS_BYTES = 60 * 1024;
+export const MAX_DIRECTIVES_SECTION_BYTES = 16 * 1024;
+
+export function truncateUtf8Text(
+  text: string,
+  maxBytes: number,
+  suffix = "\n… [truncated]",
+): string {
+  if (maxBytes <= 0 || !text) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffixBytes = suffix ? Buffer.byteLength(suffix, "utf8") : 0;
+  const budget = suffixBytes < maxBytes ? maxBytes - suffixBytes : maxBytes;
+  let used = 0;
+  let end = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (used + charBytes > budget) break;
+    used += charBytes;
+    i += step;
+    end = i;
+  }
+  const head = text.slice(0, end).trimEnd();
+  return suffixBytes < maxBytes ? `${head}${suffix}` : head;
+}
+
+function capInstructionsHeadTail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const rawBytes = Buffer.byteLength(text, "utf8");
+  const marker = `\n… [instructions capped at ${maxBytes} UTF-8 bytes; original was ${rawBytes} bytes] …\n`;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const avail = maxBytes - markerBytes;
+  if (avail < 128) return truncateUtf8Text(text, maxBytes, "");
+  const headBudget = Math.floor(avail * 0.65);
+  const tailBudget = Math.max(0, avail - headBudget);
+  const head = truncateUtf8Text(text, headBudget, "");
+  const buf = Buffer.from(text, "utf8");
+  let start = Math.max(0, buf.byteLength - tailBudget);
+  while (start < buf.byteLength && ((buf[start] ?? 0) & 0xc0) === 0x80) start += 1;
+  const tail = buf.subarray(start).toString("utf8");
+  return `${head}${marker}${tail}`;
+}
+
+export function formatBoundedDirectivesSection(
+  dirs: readonly M.ScopedDirective[],
+  opts?: R<{
+    laneId?: string;
+    maxBytes?: number;
+    header?: string;
+    includeMeta?: boolean;
+  }>,
+): string {
+  if (!dirs.length) return "";
+  const header = opts?.header ?? "Active Directives:";
+  const maxBytes = Math.max(256, opts?.maxBytes ?? MAX_DIRECTIVES_SECTION_BYTES);
+  const headerBytes = Buffer.byteLength(`${header}\n`, "utf8");
+  const formatRow = (d: M.ScopedDirective) => {
+    if (opts?.includeMeta) {
+      const src = d.sourceRole ? `, source=${d.sourceRole}` : "";
+      const lane = d.laneId ? `, lane=${d.laneId}` : "";
+      return `- [${d.id}] (${d.kind}${src}${lane}) ${d.instruction}`;
+    }
+    const ps = [d.pathPattern && `path=${d.pathPattern}`, d.condition && `when=${d.condition}`];
+    const sc = ps.filter(Boolean).join(", ");
+    return `- [${d.kind.toUpperCase()}${sc ? ` (${sc})` : ""}] ${d.instruction}`;
+  };
+  const allRows = dirs.map(formatRow);
+  const full = `${header}\n${allRows.join("\n")}`;
+  if (Buffer.byteLength(full, "utf8") <= maxBytes) return full;
+
+  // Priority: (1) owner directives in original order, (2) newest lane-scoped directives,
+  // (3) newest run-wide non-owner directives. Kept directives render in their original order.
+  const laneId = opts?.laneId;
+  const indexed = dirs.map((d, idx) => ({ d, idx, row: allRows[idx] ?? "" }));
+  const ownerItems = indexed.filter((x) => x.d.sourceRole === "owner");
+  const laneItems = indexed
+    .filter((x) => x.d.sourceRole !== "owner" && laneId && x.d.laneId === laneId)
+    .reverse();
+  const otherItems = indexed
+    .filter((x) => x.d.sourceRole !== "owner" && (!laneId || x.d.laneId !== laneId))
+    .reverse();
+  const ordered = [...ownerItems, ...laneItems, ...otherItems];
+
+  const footerReserve = Buffer.byteLength(
+    `\n- … (${dirs.length} older directive(s) omitted to stay within prompt budget)`,
+    "utf8",
+  );
+  let used = headerBytes;
+  const kept = new Map<number, string>();
+  for (const item of ordered) {
+    const rowBytes = Buffer.byteLength(item.row, "utf8") + (kept.size > 0 ? 1 : 0);
+    const needFooter = kept.size + 1 < dirs.length ? footerReserve : 0;
+    if (used + rowBytes + needFooter <= maxBytes) {
+      kept.set(item.idx, item.row);
+      used += rowBytes;
+    }
+  }
+  if (kept.size === 0 && ordered[0]) {
+    const avail = Math.max(64, maxBytes - headerBytes - footerReserve);
+    kept.set(ordered[0].idx, truncateUtf8Text(ordered[0].row, avail, "…"));
+  }
+  const keptRows = [...kept.entries()].sort((a, b) => a[0] - b[0]).map(([, r]) => r);
+  const omitted = dirs.length - keptRows.length;
+  if (omitted > 0) {
+    keptRows.push(`- … (${omitted} older directive(s) omitted to stay within prompt budget)`);
+  }
+  return `${header}\n${keptRows.join("\n")}`;
+}
+
+export function composeBoundedInstructions(
+  parts: R<{
+    core: string;
+    kbBrief?: string;
+    extensionPrompt?: string;
+    steering?: string;
+    maxBytes?: number;
+  }>,
+): string {
+  const maxBytes = Math.max(
+    512,
+    Math.min(MAX_CONTROL_INSTRUCTIONS_BYTES, parts.maxBytes ?? MAX_CONTROL_INSTRUCTIONS_BYTES),
+  );
+  const coreTrim = parts.core.trimEnd();
+  const steerTrim = parts.steering?.trim() ?? "";
+  let out = coreTrim;
+  if (steerTrim) {
+    out = out ? `${out}\n\n${steerTrim}` : steerTrim;
+  }
+  if (Buffer.byteLength(out, "utf8") > maxBytes) {
+    return capInstructionsHeadTail(out, maxBytes);
+  }
+  const optionalBlocks = [parts.kbBrief?.trim() ?? "", parts.extensionPrompt?.trim() ?? ""].filter(
+    Boolean,
+  );
+  for (const block of optionalBlocks) {
+    const curBytes = Buffer.byteLength(out, "utf8");
+    const sep = out ? "\n\n" : "";
+    const sepBytes = sep.length;
+    const rem = maxBytes - curBytes - sepBytes;
+    if (rem < 64) break;
+    const fitted = Buffer.byteLength(block, "utf8") <= rem ? block : truncateUtf8Text(block, rem);
+    if (fitted) out = `${out}${sep}${fitted}`;
+  }
+  return Buffer.byteLength(out, "utf8") <= maxBytes ? out : capInstructionsHeadTail(out, maxBytes);
+}
+
 export function buildTurnInstructions(
   base: string,
   run: M.RunState,
@@ -844,13 +993,27 @@ export function buildTurnInstructions(
     ? new Set(rawDismissed.filter((x): x is string => typeof x === "string"))
     : null;
   const dirs = M.selectActiveDirectives(run, laneId, now).filter((d) => !dismissed?.has(d.id));
-  if (!dirs.length) return editablePaths === undefined ? base : out;
-  const rows = dirs.map((d) => {
-    const ps = [d.pathPattern && `path=${d.pathPattern}`, d.condition && `when=${d.condition}`];
-    const sc = ps.filter(Boolean).join(", ");
-    return `- [${d.kind.toUpperCase()}${sc ? ` (${sc})` : ""}] ${d.instruction}`;
-  });
-  return `${out}\n\nActive Directives:\n${rows.join("\n")}`;
+  if (!dirs.length) {
+    const plain = editablePaths === undefined ? base : out;
+    return Buffer.byteLength(plain, "utf8") <= MAX_CONTROL_INSTRUCTIONS_BYTES
+      ? plain
+      : capInstructionsHeadTail(plain, MAX_CONTROL_INSTRUCTIONS_BYTES);
+  }
+  const baseBytes = Buffer.byteLength(out, "utf8");
+  const ownerBytes = dirs
+    .filter((d) => d.sourceRole === "owner")
+    .reduce((acc, d) => acc + Buffer.byteLength(d.instruction, "utf8") + 32, 0);
+  const availForDirs = Math.max(0, MAX_CONTROL_INSTRUCTIONS_BYTES - baseBytes - 2);
+  const dirBudget = Math.min(
+    availForDirs,
+    Math.max(MAX_DIRECTIVES_SECTION_BYTES, ownerBytes + 256),
+  );
+  const section =
+    dirBudget >= 256 ? formatBoundedDirectivesSection(dirs, { laneId, maxBytes: dirBudget }) : "";
+  const combined = section ? `${out}\n\n${section}` : out;
+  return Buffer.byteLength(combined, "utf8") <= MAX_CONTROL_INSTRUCTIONS_BYTES
+    ? combined
+    : capInstructionsHeadTail(combined, MAX_CONTROL_INSTRUCTIONS_BYTES);
 }
 export function evaluateThreshold(actual: number, op: ThresholdOp, expected: number): boolean {
   if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
@@ -1767,30 +1930,78 @@ export function buildIdeaQueueTools(opts: BuildIdeaQueueToolsOptions): P.Harness
 
   return [proposeTool, listTool, updateTool, dismissTool];
 }
-function buildResearchTools(sources: readonly Res.ArchivedSource[], out: Res.ResearchCitation[]) {
+export function buildReadOnlyResearchSourceTools(
+  sources: readonly Res.ArchivedSource[],
+): readonly P.HarnessTool[] {
   const byId = new Map(sources.map((s) => [s.sourceId, s]));
-  const [sid, ck, cr] = [["sourceId"], ["sourceId", "quote", "claim"], ["sourceId", "quote"]];
+  const sid = ["sourceId"];
   const read: P.HarnessTool["execute"] = async (i) => {
     const s = byId.get(str(of(i).sourceId));
     if (!s) throw new ThermiteError("NOT_FOUND", `Unknown sourceId: ${str(of(i).sourceId)}`);
     return s.text;
   };
+  const list = async () => sources.map(({ sourceId, title, url }) => ({ sourceId, title, url }));
+  const defs: ToolDef[] = [
+    ["list_sources", "List Control-archived primary sources.", [], [], false, list],
+    ["read_source", "Read Control-archived primary source text.", sid, sid, false, read],
+  ];
+  return defs.map(mkTool);
+}
+
+function buildResearchTools(
+  sources: readonly Res.ArchivedSource[],
+  out: Res.ResearchCitation[],
+  opts?: R<{ onCitation?: (citation: Res.ResearchCitation) => void }>,
+) {
+  const byId = new Map(sources.map((s) => [s.sourceId, s]));
+  const [ck, cr] = [
+    ["sourceId", "quote", "claim"],
+    ["sourceId", "quote"],
+  ];
   const cite: P.HarnessTool["execute"] = async (i) => {
     const o = of(i);
     const claim = typeof o.claim === "string" ? o.claim : undefined;
     const c: Res.ResearchCitation = { sourceId: str(o.sourceId), quote: str(o.quote), claim };
     out.push(c);
+    opts?.onCitation?.(c);
     const s = byId.get(c.sourceId);
-    return { verified: Boolean(s && Res.verifyQuote(s.text, c.quote)) };
+    if (!s) {
+      return {
+        verified: false,
+        reason: `Unknown sourceId "${c.sourceId}". Call list_sources to inspect archived sourceIds.`,
+      };
+    }
+    const normQuote = c.quote.replace(/\s+/g, " ").trim();
+    if (normQuote.length < 8) {
+      return {
+        verified: false,
+        reason: "Quote must be at least 8 characters long after whitespace normalization.",
+      };
+    }
+    if (!Res.verifyQuote(s.text, c.quote)) {
+      return {
+        verified: false,
+        reason: `Quote did not match verbatim in archived source "${c.sourceId}". Copy an exact contiguous substring from read_source without "..." ellipses or paraphrasing (split disjoint excerpts into separate record_citation calls).`,
+      };
+    }
+    return { verified: true, sourceId: s.sourceId, url: s.url };
   };
-  const list = async () => sources.map(({ sourceId, title, url }) => ({ sourceId, title, url }));
-  const defs: ToolDef[] = [
-    ["list_sources", "List archived sources.", [], [], false, list],
-    ["read_source", "Read archived source.", sid, sid, false, read],
-    ["record_citation", "Record verbatim quote.", ck, cr, true, cite],
+  return [
+    ...buildReadOnlyResearchSourceTools(sources),
+    mkTool([
+      "record_citation",
+      "Record a verbatim contiguous quote from an archived source (exact substring of read_source output, no '...' ellipses).",
+      ck,
+      cr,
+      true,
+      cite,
+    ]),
   ];
-  return defs.map(mkTool);
 }
+const MAX_HYPOTHESIS_ROUND_SUMMARY_CHARS = 8_000;
+const MAX_ROUND_VERIFIED_CITATIONS = 24;
+const MAX_ROUND_CITATION_QUOTE_CHARS = 1_200;
+const MAX_ROUND_CITATION_CLAIM_CHARS = 300;
 const RESEARCH_DECISIONS = new Set<M.ResearchDecision>([
   "support",
   "refute",
@@ -1821,7 +2032,7 @@ function parseHypothesisRoundPayload(raw: unknown): CapturedHypothesisRound | nu
   return {
     decision: dec as M.ResearchDecision,
     certainty: cert as M.Certainty,
-    summary: summary.slice(0, 1_000),
+    summary: summary.slice(0, MAX_HYPOTHESIS_ROUND_SUMMARY_CHARS),
     ...(o.settled === true ? { settled: true } : {}),
   };
 }
@@ -1842,7 +2053,7 @@ function buildRecordHypothesisRoundTool(
   return {
     name: "record_hypothesis_round",
     description:
-      "Record the structured outcome of this research round (decision, certainty, summary). Independent Reviewer assigns AnswerGrade — workers cannot self-settle questions.",
+      "Record the structured outcome of this research round (decision, certainty, summary up to 8000 chars). Independent Reviewer grades this summary alongside your verified record_citation quotes — workers cannot self-settle questions.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2542,7 +2753,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       if (!sw()) {
         const queuedSteers = deps.steering?.consumePendingSteers(t.runId, t.laneId) ?? [];
         consumedSteers.push(...queuedSteers);
-        const instr = appendPendingSteers(t.instr, queuedSteers);
+        const rawInstr = appendPendingSteers(t.instr, queuedSteers);
+        const instr =
+          Buffer.byteLength(rawInstr, "utf8") <= MAX_CONTROL_INSTRUCTIONS_BYTES
+            ? rawInstr
+            : capInstructionsHeadTail(rawInstr, MAX_CONTROL_INSTRUCTIONS_BYTES);
         const s2 = { instructions: instr, tools: t.tools, workspaceDir: t.ws };
         session = await deps.harness.openSession({ ...s1, ...s2 });
         deps.steering?.registerSession({
@@ -5491,8 +5706,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const baseInstr = hasRequestResearch
           ? `${rawBaseInstr.trimEnd()}\n\nIf you need external documentation, API specs, papers, or library verification, call request_research({ question, context?, urgency? }) — Teacher will research asynchronously and save verified URL-cited notes to research/ in the KB while you keep working.`
           : rawBaseInstr;
-        const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
-        const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
+        const instr = composeBoundedInstructions({
+          core: baseInstr,
+          kbBrief,
+          extensionPrompt: resolvedExt.promptMarkdown,
+        });
         const t1 = {
           runId,
           attemptId,
@@ -7623,8 +7841,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         readAttemptDiff: deps.readAttemptDiff,
         readAttemptLogs: deps.readAttemptLogs,
       });
+      const roundCollected: Res.ResearchCitation[] = [];
       const baseResearchTools = [
-        ...buildResearchTools(archived, collected),
+        ...buildResearchTools(archived, roundCollected, {
+          onCitation: (c) => {
+            collected.push(c);
+            req.onCitation?.(c, lane.hypothesisId);
+          },
+        }),
         ...researchInspectTools,
         roundTool,
         ...(proposeQuestionTool ? [proposeQuestionTool] : []),
@@ -7643,12 +7867,21 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const baseInstr = buildTurnInstructions(req.instructions, curRun, lane.laneId, now());
       const stanceBlock = lane.stance ? `\n\nAssigned Perspective:\n${lane.stance}` : "";
       const thesisBlock = req.thesis?.trim() ? `\n\nWorking Thesis:\n${req.thesis.trim()}` : "";
-      const instrWithKb = `${baseInstr.trimEnd()}${thesisBlock}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
-      const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
-      const priorSummary = curHyp?.history.length
-        ? `\n\nPrevious rounds for ${lane.hypothesisId}:\n${curHyp.history
-            .slice(-5)
-            .map((h, i) => `- Round ${i + 1}: ${h.decision} (${h.certainty}) — ${h.summary}`)
+      const instr = composeBoundedInstructions({
+        core: `${baseInstr.trimEnd()}${thesisBlock}${stanceBlock}`,
+        kbBrief,
+        extensionPrompt: resolvedExt.promptMarkdown,
+      });
+      const recentHistory = curHyp?.history.slice(-5) ?? [];
+      const priorSummary = recentHistory.length
+        ? `\n\nPrevious rounds for ${lane.hypothesisId}:\n${recentHistory
+            .map((h, i) => {
+              const isLatest = i === recentHistory.length - 1;
+              const limit = isLatest ? 2_000 : 600;
+              const snippet =
+                h.summary.length > limit ? `${h.summary.slice(0, limit)}…` : h.summary;
+              return `- Round ${(curHyp?.history.length ?? recentHistory.length) - recentHistory.length + i + 1}: ${h.decision} (${h.certainty}) — ${snippet}`;
+            })
             .join("\n")}`
         : "";
       const qSpec = curRun.researchQuestions?.find(
@@ -7657,7 +7890,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const gradeLine = qSpec
         ? `\nCurrent Judge grade: ${qSpec.grade ?? "unanswered"} (target=${qSpec.targetGrade ?? curRun.researchTargetGrade ?? "solid"})`
         : "";
-      const prompt = `Objective / Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${gradeLine}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather verbatim evidence${proposeQuestionTool ? " (and propose_research_question if a key sub-question emerges)" : ""}, then call record_hypothesis_round with your decision, certainty, and summary. Independent Reviewer assigns AnswerGrade.`;
+      const prompt = `Objective / Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${gradeLine}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather exact contiguous verbatim quotes (no "..." ellipses — split disjoint excerpts into separate record_citation calls)${proposeQuestionTool ? " and propose_research_question if a key sub-question emerges" : ""}, then call record_hypothesis_round with your decision, certainty, and self-contained summary (up to 8,000 chars). Independent Reviewer grades your record_hypothesis_round summary and Control-verified record_citation quotes directly (Reviewer does not read worker KB slots).`;
       const turn = await runTurn({
         runId,
         attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
@@ -7698,6 +7931,27 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           summary:
             turn.text.trim().slice(0, 400) || `Round ${roundIdx} produced no structured decision`,
         };
+      const { verified: roundVerifiedRaw, rejected: roundRejected } = Res.verifyCitations(
+        archived,
+        roundCollected,
+      );
+      const seenCiteKeys = new Set<string>();
+      const roundVerified: M.VerifiedCitationRecord[] = [];
+      for (const vc of roundVerifiedRaw) {
+        if (roundVerified.length >= MAX_ROUND_VERIFIED_CITATIONS) break;
+        const normQ = vc.quote.replace(/\s+/g, " ").trim();
+        const key = `${vc.sourceId}\0${normQ}`;
+        if (seenCiteKeys.has(key)) continue;
+        seenCiteKeys.add(key);
+        const claimTrim = vc.claim?.trim();
+        roundVerified.push({
+          sourceId: vc.sourceId,
+          url: vc.url,
+          title: vc.title,
+          quote: normQ.slice(0, MAX_ROUND_CITATION_QUOTE_CHARS),
+          ...(claimTrim ? { claim: claimTrim.slice(0, MAX_ROUND_CITATION_CLAIM_CHARS) } : {}),
+        });
+      }
       // REQ-099: Workers NEVER self-settle via `settled: true` or `maxRounds`.
       const roundRes = await dispatch({
         type: "research.round_recorded",
@@ -7706,6 +7960,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         decision: parsed.decision,
         certainty: parsed.certainty,
         summary: parsed.summary,
+        ...(roundVerified.length ? { verifiedCitations: roundVerified } : {}),
+        ...(roundRejected.length ? { rejectedCitationsCount: roundRejected.length } : {}),
       });
       const reviewerTriggered = roundRes.effects.some(
         (ef) =>
@@ -7856,8 +8112,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       laneId,
       now(),
     );
-    const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
-    const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
+    const instr = composeBoundedInstructions({
+      core: baseInstr,
+      kbBrief,
+      extensionPrompt: resolvedExt.promptMarkdown,
+    });
     const hypSummaryLines = Object.values(run.hypotheses).map((h) => {
       const last = h.history.at(-1);
       return `- ${h.hypothesisId} (${h.status}): ${last ? `${last.decision}/${last.certainty} — ${last.summary}` : "no rounds"}`;
@@ -8101,8 +8360,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       baseTools: baseSessionTools,
     });
     const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
-    const instrWithKb = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
-    const instr = appendExtensionPrompt(instrWithKb, resolvedExt.promptMarkdown);
+    const instr = composeBoundedInstructions({
+      core: baseInstr,
+      kbBrief,
+      extensionPrompt: resolvedExt.promptMarkdown,
+    });
     const t1 = { runId, attemptId: aid, laneId, sid: safeSid(runId, "research") };
     const t2 = { role: "research" as const, instr, prompt: req.prompt };
     const turn = await runTurn({

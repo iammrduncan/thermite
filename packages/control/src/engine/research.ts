@@ -186,7 +186,18 @@ const E_PAIRS: readonly [string, string][] = [
   ["&nbsp;", " "],
 ];
 const ENT: R<Record<string, string>> = Object.fromEntries(E_PAIRS);
-const dec = (s: string) => s.replace(/&(?:amp|lt|gt|quot|#39|apos|nbsp);/g, (m) => ENT[m] ?? m);
+const decNumeric = (raw: string, radix: 10 | 16, fallback: string) => {
+  const cp = Number.parseInt(raw, radix);
+  if (!Number.isFinite(cp) || cp < 0x09 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return fallback;
+  }
+  return String.fromCodePoint(cp);
+};
+const dec = (s: string) =>
+  s
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex: string) => decNumeric(hex, 16, m))
+    .replace(/&#(\d+);/g, (m, digits: string) => decNumeric(digits, 10, m))
+    .replace(/&(?:amp|lt|gt|quot|#39|apos|nbsp);/g, (m) => ENT[m] ?? m);
 const normWs = (s: string) => s.replace(/\s+/g, " ").trim();
 
 function inferSourceExt(contentType: string, isHtml: boolean, url: string): string {

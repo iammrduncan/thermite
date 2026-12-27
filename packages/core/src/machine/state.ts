@@ -598,27 +598,82 @@ export const selectActiveDirectives = (run: RunState, laneId: string | undefined
   );
 };
 
+export const MAX_NON_OWNER_DIRECTIVES = 64;
+
+export type MergeDirectivesOptions = Readonly<{
+  replaceRoles?: readonly (T.LegacyAdvisorRole | "owner")[];
+  /**
+   * When set alongside `replaceRoles`, restricts superseding to existing directives whose
+   * `laneId` matches one of these values (`undefined` matches unscoped/run-wide directives).
+   * When omitted, all directives matching `replaceRoles` are superseded regardless of `laneId`.
+   */
+  replaceLaneScopes?: readonly (string | undefined)[];
+  /**
+   * Optional default `laneId` stamped onto incoming directives that omit `laneId`.
+   */
+  defaultLaneId?: string;
+}>;
+
 export function mergeDirectives(
   existing: Dirs,
   incoming: Dirs,
   role: T.LegacyAdvisorRole | "owner",
   now: number,
-  opts?: Readonly<{ replaceRoles?: readonly (T.LegacyAdvisorRole | "owner")[] }>,
-) {
+  opts?: MergeDirectivesOptions,
+): readonly T.ScopedDirective[] {
   const replaceSet = opts?.replaceRoles?.length ? new Set(opts.replaceRoles) : null;
+  const hasLaneFilter = opts?.replaceLaneScopes !== undefined;
+  const replaceLaneSet = hasLaneFilter ? new Set(opts.replaceLaneScopes) : null;
+  const defaultLaneId = opts?.defaultLaneId?.trim() || undefined;
   const map = new Map<string, T.ScopedDirective>();
+  let droppedAny = false;
   for (const d of existing) {
-    if (d.expiresAt !== undefined && d.expiresAt <= now) continue;
-    if (replaceSet && d.sourceRole !== undefined && replaceSet.has(d.sourceRole)) continue;
+    if (d.expiresAt !== undefined && d.expiresAt <= now) {
+      droppedAny = true;
+      continue;
+    }
+    if (
+      replaceSet &&
+      d.sourceRole !== undefined &&
+      replaceSet.has(d.sourceRole) &&
+      (!hasLaneFilter || replaceLaneSet?.has(d.laneId))
+    ) {
+      droppedAny = true;
+      continue;
+    }
     map.set(d.id, d);
   }
+  let addedAny = false;
   for (const d of incoming) {
     if (d.expiresAt !== undefined && d.expiresAt <= now) continue;
     const nextRole = replaceSet?.has(role) ? role : (d.sourceRole ?? role);
     if (nextRole !== "owner" && map.get(d.id)?.sourceRole === "owner") continue;
-    map.set(d.id, { ...d, sourceRole: nextRole, createdAt: d.createdAt ?? now });
+    const laneId = d.laneId?.trim() || defaultLaneId;
+    const { laneId: _dropLane, ...rest } = d;
+    map.set(d.id, {
+      ...rest,
+      ...(laneId !== undefined ? { laneId } : {}),
+      sourceRole: nextRole,
+      createdAt: d.createdAt ?? now,
+    });
+    addedAny = true;
   }
-  return Array.from(map.values());
+  if (!droppedAny && !addedAny) return existing;
+  const merged = Array.from(map.values());
+  let nonOwnerCount = 0;
+  for (const d of merged) {
+    if (d.sourceRole !== "owner") nonOwnerCount += 1;
+  }
+  if (nonOwnerCount <= MAX_NON_OWNER_DIRECTIVES) return merged;
+  let toDrop = nonOwnerCount - MAX_NON_OWNER_DIRECTIVES;
+  return merged.filter((d) => {
+    if (d.sourceRole === "owner") return true;
+    if (toDrop > 0) {
+      toDrop -= 1;
+      return false;
+    }
+    return true;
+  });
 }
 
 const sameScope = (a: T.NeedScope, b: T.NeedScope) =>

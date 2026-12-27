@@ -6,7 +6,12 @@ const G2 = { requiresCustomEffortFetchShim: false, requiresHostToolCap: true } a
 const G3 = { customEffortRequiresListedModel: true, nativeOpenAiNestedUsage: true } as const;
 const G4 = { requiresSseUsageScanner: true, requiresLoopbackLanRewrite: true } as const;
 const G5 = { requiresFetchBudgetAndStallGuards: true, coercesTypedToolArgs: true } as const;
-const G6 = { hostToolHardLimitBytes: 64 * 1024, recommendedHostToolCapBytes: 60 * 1024 } as const;
+const G6 = {
+  hostToolHardLimitBytes: 64 * 1024,
+  recommendedHostToolCapBytes: 60 * 1024,
+  instructionsHardLimitBytes: 64 * 1024,
+  recommendedInstructionsCapBytes: 60 * 1024,
+} as const;
 export const LIBFX_GAP_PROFILE = { ...G1, ...G2, ...G3, ...G4, ...G5, ...G6 } as const;
 
 export type LibfxGapProfile = typeof LIBFX_GAP_PROFILE;

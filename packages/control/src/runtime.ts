@@ -2395,7 +2395,12 @@ export async function bootControlRuntime(
     };
     const researchEpochCache = new Map<
       string,
-      { archived: ArchivedSource[]; blocked: BlockedSeed[]; citations: ResearchCitation[] }
+      {
+        archived: ArchivedSource[];
+        blocked: BlockedSeed[];
+        citations: ResearchCitation[];
+        citationsByHypothesis: Map<string, ResearchCitation[]>;
+      }
     >();
     const clearResearchEpochCache = (runId: string) => {
       const prefix = `${runId}:`;
@@ -3872,6 +3877,24 @@ export async function bootControlRuntime(
         getState: () => rec.getState(),
         readAttemptDiff: attemptRead.readAttemptDiff,
         readAttemptLogs: attemptRead.readAttemptLogs,
+        getResearchEvidence: (run: RunState, hypothesisId: string) => {
+          const exactKey = `${run.runId}:${run.judgeEpoch ?? 1}:${run.judgeContractDigest ?? ""}`;
+          let entry = researchEpochCache.get(exactKey);
+          if (!entry) {
+            const prefix = `${run.runId}:${run.judgeEpoch ?? 1}:`;
+            for (const [k, v] of researchEpochCache.entries()) {
+              if (k.startsWith(prefix)) {
+                entry = v;
+                break;
+              }
+            }
+          }
+          if (!entry) return null;
+          return {
+            archived: entry.archived,
+            citations: entry.citationsByHypothesis.get(hypothesisId) ?? [],
+          };
+        },
         buildWorkspaceTools: async (
           run: RunState,
           targetAttempt: ControlState["attempts"][string] | undefined,
@@ -4874,6 +4897,7 @@ export async function bootControlRuntime(
               archived: [...fetched.archived],
               blocked: [...fetched.blocked],
               citations: [],
+              citationsByHypothesis: new Map(),
             };
             researchEpochCache.set(cacheKey, epochSeeds);
             if (needsResBase && pendingResBase) {
@@ -5096,7 +5120,7 @@ export async function bootControlRuntime(
                 picked.modelKey && picked.modelKey !== picked.laneId
                   ? curRun.config.models?.lanes?.[picked.modelKey]
                   : undefined;
-              const lRes = await engine.runResearchLane({
+              await engine.runResearchLane({
                 runId,
                 topic: curTopic,
                 lane: picked,
@@ -5108,6 +5132,12 @@ export async function bootControlRuntime(
                 judgeEpoch: coordinatorEpoch,
                 judgeDigest: coordinatorDigest,
                 ...(specOverride ? { specOverride } : {}),
+                onCitation: (citation, hypothesisId) => {
+                  epochSeeds.citations.push(citation);
+                  const list = epochSeeds.citationsByHypothesis.get(hypothesisId) ?? [];
+                  list.push(citation);
+                  epochSeeds.citationsByHypothesis.set(hypothesisId, list);
+                },
                 shouldStop: async () => {
                   if (handle.draining || laneSignal.aborted || signal.aborted || closed)
                     return true;
@@ -5123,9 +5153,6 @@ export async function bootControlRuntime(
                   return false;
                 },
               });
-              if (lRes.citations.length) {
-                epochSeeds.citations.push(...lRes.citations);
-              }
             } catch (err) {
               if (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
                 laneErrors.push(err);

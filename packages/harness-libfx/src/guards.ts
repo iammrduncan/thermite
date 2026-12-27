@@ -15,6 +15,8 @@ import {
 
 export const LIBFX_PIN = "0.0.18" as const;
 export const HOST_TOOL_CAP_BYTES = 60 * 1024;
+export const LIBFX_INSTRUCTIONS_HARD_LIMIT_BYTES = 64 * 1024;
+export const RECOMMENDED_INSTRUCTIONS_CAP_BYTES = 60 * 1024;
 export const DEFAULT_STALL_MS = 120_000 as const;
 export const TOOL_OUTPUT_BUFFER_SCHEME = "buffer://tool-output/" as const;
 export const DEFAULT_TOOL_OUTPUT_BUFFER_MAX_ENTRIES = 32;
@@ -110,6 +112,43 @@ function sliceUtf8TailBytes(bytes: Uint8Array, maxBytes: number): S {
   let start = bytes.byteLength - maxBytes;
   while (start < bytes.byteLength && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++;
   return decFatal.decode(bytes.subarray(start));
+}
+
+export type CapInstructionsResult = Readonly<{
+  text: string;
+  truncated: boolean;
+  originalBytes: number;
+  cappedBytes: number;
+}>;
+
+/**
+ * Caps `instructions` to `<= maxBytes` UTF-8 bytes without splitting multi-byte code points,
+ * preserving both the head (core instructions / owner rules) and tail (latest steering / notices)
+ * so `libfx` never throws `RangeError: instructions exceed the 65536 byte libfx limit`.
+ */
+export function capInstructions(
+  instructions: string,
+  maxBytes = LIBFX_INSTRUCTIONS_HARD_LIMIT_BYTES,
+): CapInstructionsResult {
+  const limit = Math.max(1, Math.min(LIBFX_INSTRUCTIONS_HARD_LIMIT_BYTES, Math.floor(maxBytes)));
+  const rawBytes = enc.encode(instructions);
+  const originalBytes = rawBytes.byteLength;
+  if (originalBytes <= limit) {
+    return { text: instructions, truncated: false, originalBytes, cappedBytes: originalBytes };
+  }
+  const marker = `\n… [instructions capped at ${limit} UTF-8 bytes; original was ${originalBytes} bytes] …\n`;
+  const markerBytes = enc.encode(marker).byteLength;
+  const avail = Math.max(0, limit - markerBytes);
+  let text: string;
+  if (avail >= 128) {
+    const headBudget = Math.floor(avail * 0.65);
+    const tailBudget = Math.max(0, avail - headBudget);
+    text = `${sliceUtf8HeadBytes(rawBytes, headBudget)}${marker}${sliceUtf8TailBytes(rawBytes, tailBudget)}`;
+  } else {
+    text = sliceUtf8HeadBytes(rawBytes, limit);
+  }
+  const cappedBytes = enc.encode(text).byteLength;
+  return { text, truncated: true, originalBytes, cappedBytes };
 }
 
 function countLines(text: S): number {

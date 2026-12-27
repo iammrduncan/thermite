@@ -3024,14 +3024,39 @@ function reducePersisted(
     case "advisor.completed": {
       if (!run) return noop(s);
       const cur = run.activeDirectives;
-      const dirs =
-        e.role === "teacher"
-          ? e.directives !== undefined
-            ? S.mergeDirectives(cur, e.directives, "teacher", now, { replaceRoles: ["teacher"] })
-            : cur
-          : e.directives?.length
-            ? S.mergeDirectives(cur, e.directives, e.role, now)
-            : cur;
+      let dirs = cur;
+      if (e.role === "teacher") {
+        if (e.directives !== undefined) {
+          dirs = S.mergeDirectives(cur, e.directives, "teacher", now, {
+            replaceRoles: ["teacher"],
+          });
+        }
+      } else {
+        const researchLaneScope =
+          run.mode === "research" && e.targetId?.trim() ? e.targetId.trim() : undefined;
+        const incoming = e.directives ?? [];
+        const hasStructuredClear = e.directives !== undefined || e.finding?.kind === "clean";
+        if (incoming.length > 0 || hasStructuredClear) {
+          const scopes = new Set<string | undefined>();
+          if (researchLaneScope) {
+            scopes.add(researchLaneScope);
+            for (const d of incoming) scopes.add(d.laneId?.trim() || researchLaneScope);
+          } else if (incoming.length > 0) {
+            for (const d of incoming) scopes.add(d.laneId?.trim() || undefined);
+          } else {
+            const targetLane =
+              (e.targetId ? s.attempts[e.targetId]?.laneId : undefined) ??
+              (e.targetId && S.isConfiguredWorkerLaneId(run, e.targetId) ? e.targetId : undefined);
+            if (targetLane) scopes.add(targetLane);
+            scopes.add(undefined);
+          }
+          dirs = S.mergeDirectives(cur, incoming, e.role, now, {
+            replaceRoles: [e.role],
+            replaceLaneScopes: [...scopes],
+            ...(researchLaneScope ? { defaultLaneId: researchLaneScope } : {}),
+          });
+        }
+      }
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
       const clearedTeacher =
         e.role === "teacher"

@@ -502,10 +502,27 @@ export function canWrapUpResearch(
 export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv): BreakerOut {
   let run = r0;
   const { runId } = run;
-  const { hypothesisId: hid, decision, certainty, summary } = ev;
+  const {
+    hypothesisId: hid,
+    decision,
+    certainty,
+    summary,
+    verifiedCitations,
+    rejectedCitationsCount,
+  } = ev;
   const prev = run.hypotheses[hid];
   const prevLast = prev?.history.at(-1);
-  const history = [...(prev?.history ?? []), { decision, certainty, summary, recordedAt: ctx.now }];
+  const entry: T.ResearchRoundEntry = {
+    decision,
+    certainty,
+    summary,
+    recordedAt: ctx.now,
+    ...(verifiedCitations?.length ? { verifiedCitations } : {}),
+    ...(rejectedCitationsCount !== undefined && rejectedCitationsCount > 0
+      ? { rejectedCitationsCount }
+      : {}),
+  };
+  const history = [...(prev?.history ?? []), entry];
   const slice = prev?.resumedAtRound ? history.slice(prev.resumedAtRound) : history;
   const rawOsc = run.config.oscillationRounds;
   const explicitOsc =

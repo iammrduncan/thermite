@@ -38,6 +38,7 @@ type O2 = {
   toolOutputMaxBytes?: number;
   exposeReadToolOutput?: boolean;
   defaultStallMs?: number;
+  maxInstructionsBytes?: number;
   getModelSubscriptionCostWithApiPricing?: () => boolean;
 };
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
@@ -494,7 +495,11 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const cp = cpB !== undefined ? { checkpointAfterBytes: cpB } : {};
   const p = spec.persistence;
   const store: Fx.FxEngineStorage = p ? { persistence: p, ...cp } : {};
-  const s1 = { ...store, sessionId: spec.sessionId, instructions: spec.instructions, tools };
+  const cappedInstructions = G.capInstructions(
+    spec.instructions,
+    opts.maxInstructionsBytes ?? G.LIBFX_INSTRUCTIONS_HARD_LIMIT_BYTES,
+  );
+  const s1 = { ...store, sessionId: spec.sessionId, instructions: cappedInstructions.text, tools };
   const prov: HookProv = {
     providerId: spec.provider.id,
     modelId: id,
