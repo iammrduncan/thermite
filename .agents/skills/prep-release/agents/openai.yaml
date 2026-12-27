@@ -1,0 +1,4 @@
+interface:
+  display_name: "Prep Release"
+  short_description: "Review, document, and check a Thermite release branch before cutting"
+  default_prompt: "Use $prep-release to get the open release branch ready to cut."

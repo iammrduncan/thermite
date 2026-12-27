@@ -102,6 +102,15 @@ jobs:
               echo "::error::Git tag $GITHUB_REF_NAME must match v$pkg (from package.json)."
               exit 1
             fi
+            notes="docs/releases/$version.md"
+            if ! grep -Eq "^## v?$version( |$)" docs/changelog.md; then
+              echo "::error::docs/changelog.md has no section for v$version."
+              exit 1
+            fi
+            if [ "$(head -n 1 "$notes" 2>/dev/null)" != "Thermite v$version is out!" ]; then
+              echo "::error::$notes must exist and open with: Thermite v$version is out!"
+              exit 1
+            fi
             tag="$GITHUB_REF_NAME"
           else
             version="$pkg"
@@ -399,13 +408,19 @@ jobs:
 
           node -e '
             const fs = require("node:fs");
-            const { IMAGE_REPO, TAG, PRERELEASE, REPO_URL, DIGEST, PINNED_IMAGE, COMPOSE_SHA } = process.env;
-            const lines = [`# Thermite ${TAG}`, ""];
-            if (PRERELEASE === "true") {
-              lines.push(
-                `> **Pre-release (${TAG}):** Thermite v1 alpha release. Keep backups of any existing v0.2 installation (\`release/v0.2\` preserves the v0.2.x line permanently). See the [changelog](${REPO_URL}/blob/${TAG}/docs/changelog.md) for highlights.`,
-                "",
-              );
+            const { IMAGE_REPO, VERSION, TAG, PRERELEASE, REPO_URL, DIGEST, PINNED_IMAGE, COMPOSE_SHA } = process.env;
+            const notesPath = `docs/releases/${VERSION}.md`;
+            const lines = [];
+            if (fs.existsSync(notesPath)) {
+              lines.push(fs.readFileSync(notesPath, "utf8").trimEnd(), "", "---", "");
+            } else {
+              lines.push(`# Thermite ${TAG}`, "");
+              if (PRERELEASE === "true") {
+                lines.push(
+                  `> **Pre-release (${TAG}):** Thermite v1 alpha release. Keep backups of any existing v0.2 installation (\`release/v0.2\` preserves the v0.2.x line permanently). See the [changelog](${REPO_URL}/blob/${TAG}/docs/changelog.md) for highlights.`,
+                  "",
+                );
+              }
             }
             lines.push(
               "## Verified Container Image",
